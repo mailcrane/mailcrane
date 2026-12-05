@@ -360,6 +360,10 @@ fn apply_and_queue_in_tx(
                 mirrored
             ])?;
         }
+        // #1476: a draft whose copy this deletes or moves away goes with it.
+        if matches!(kind, OpKind::Move | OpKind::Expunge) {
+            super::drafts::mark_retired_in_tx(tx, op)?;
+        }
         Some(OpId(op))
     })
 }
@@ -1700,6 +1704,10 @@ impl Store {
     /// messages back with their new UIDs).
     pub fn complete_op(&self, op: OpId, remove_messages: bool) -> Result<(), StoreError> {
         let tx = self.write_tx()?;
+        // #1476: the drafts whose copy the user deleted or moved away go with
+        // it, so no upload puts it back. Before the op's rows go: a copy
+        // without a known UID is matched by its row's Message-ID.
+        super::drafts::retire_in_tx(&tx, op.0)?;
         // #1156: the Message-IDs of the op's rows, read before they go, for their hides.
         let gone = match op_folder(&tx, op)? {
             Some((kind @ (OpKind::Expunge | OpKind::Move), folder)) => {

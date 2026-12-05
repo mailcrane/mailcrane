@@ -891,3 +891,238 @@ async fn a_move_whose_expunge_cant_be_queued_changes_nothing() {
     );
     assert!(store.pending_ops(account).expect("ops").is_empty());
 }
+
+const OLD_ID: &str = "old1@example.org";
+
+/// A server with Drafts holding another device's draft, Archive and (with
+/// `trash`) Trash: the account set up, Drafts synced and the draft opened, as
+/// tapping it in the Drafts list does (#1476).
+async fn opened_from_drafts(trash: bool) -> (FakeImap, Store, AccountId, MessageId, DraftId) {
+    let mut builder = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![])
+        .folder("Drafts", vec![])
+        .special_use("Drafts", "\\Drafts")
+        .folder("Archive", vec![])
+        .special_use("Archive", "\\Archive");
+    if trash {
+        builder = builder
+            .folder("Trash", vec![])
+            .special_use("Trash", "\\Trash");
+    }
+    let imap = builder.start().await.expect("starts");
+    imap.mailbox()
+        .append(
+            "Drafts",
+            format!(
+                "From: alice@example.org\r\nTo: bob@example.net\r\nSubject: Old\r\n\
+                 Message-ID: <{OLD_ID}>\r\n\r\nFrom another device\r\n"
+            )
+            .into_bytes(),
+            vec!["\\Draft".into(), "\\Seen".into()],
+        )
+        .await
+        .expect("appended");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let drafts_id = drafts_folder(&store, account)
+        .expect("read")
+        .expect("has drafts");
+    let mut session = connect(&imap).await;
+    {
+        let listener = Events::default();
+        let mut syncer = FolderSyncer::new(
+            &store,
+            &mut session,
+            &listener,
+            account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(drafts_id).await.expect("sync");
+        let message = store.list_messages(drafts_id, 10, 0).expect("list")[0].id;
+        syncer.fetch_body(message).await.expect("body");
+    }
+    session.logout().await;
+    let message = store.list_messages(drafts_id, 10, 0).expect("list")[0].id;
+    let id = open_draft(&store, message, NOW).expect("opened");
+    (imap, store, account, message, id)
+}
+
+/// The draft's copies in `folder` on the server, not flagged `\Deleted`.
+async fn copies_in(imap: &FakeImap, folder: &str) -> Vec<String> {
+    imap.mailbox()
+        .messages(folder)
+        .await
+        .into_iter()
+        .filter(|m| !m.flags.iter().any(|f| f == "\\Deleted"))
+        .map(|m| String::from_utf8_lossy(&m.raw).into_owned())
+        .filter(|text| text.contains(OLD_ID))
+        .collect()
+}
+
+async fn replay_and_upload(
+    imap: &FakeImap,
+    store: &Store,
+    account: AccountId,
+    now: i64,
+) -> UploadReport {
+    let mut session = connect(imap).await;
+    replay(store, &mut session, &Events::default(), account, now)
+        .await
+        .expect("replay");
+    session.logout().await;
+    upload(imap, store, account, now).await
+}
+
+fn act(store: &Store, message: MessageId, action: crate::actions::Action) {
+    crate::actions::apply_undoable_action(
+        store,
+        &[message],
+        action,
+        NOW + 2,
+        NOW + 8,
+        &Events::default(),
+    )
+    .expect("applied");
+}
+
+/// Closing compose saves the draft with its own fields, then it is deleted
+/// from the Drafts list (#1476). It used to come back: the save made it
+/// dirty, the delete only moved its copy, and the upload appended it again.
+/// With an edit saved before the delete, the edit goes with it.
+#[tokio::test]
+async fn a_draft_deleted_from_the_drafts_list_stays_deleted() {
+    for edited in [false, true] {
+        let (imap, store, account, message, id) = opened_from_drafts(true).await;
+        let mut fields = store.get_draft(id).expect("read").expect("kept").fields;
+        if edited {
+            fields.body = "Edited here".into();
+        }
+        save_draft(&store, account, Some(id), &fields, NOW + 1).expect("saved");
+        act(&store, message, crate::actions::Action::Delete);
+
+        replay_and_upload(&imap, &store, account, NOW + 10).await;
+        // A later round changes nothing.
+        let report = replay_and_upload(&imap, &store, account, NOW + 20).await;
+        assert_eq!(report.uploaded, 0, "edited: {edited}");
+        let drafts = copies_in(&imap, "Drafts").await;
+        assert!(drafts.is_empty(), "edited: {edited}: {drafts:?}");
+        let trash = copies_in(&imap, "Trash").await;
+        assert_eq!(trash.len(), 1, "edited: {edited}");
+        assert!(trash[0].contains("From another device"), "the local edit is dropped");
+        assert!(store.list_drafts(account).expect("list").is_empty(), "edited: {edited}");
+    }
+}
+
+/// While the delete is held for Undo, no upload sends its draft (#1476).
+#[tokio::test]
+async fn a_held_delete_uploads_nothing_for_its_draft() {
+    let (imap, store, account, message, id) = opened_from_drafts(true).await;
+    let mut fields = store.get_draft(id).expect("read").expect("kept").fields;
+    fields.body = "Edited here".into();
+    save_draft(&store, account, Some(id), &fields, NOW + 1).expect("saved");
+    act(&store, message, crate::actions::Action::Delete);
+    let report = replay_and_upload(&imap, &store, account, NOW + 3).await;
+    assert_eq!((report.uploaded, report.remaining), (0, 0));
+    let live = copies_in(&imap, "Drafts").await;
+    assert_eq!(live.len(), 1);
+    assert!(live[0].contains("From another device"), "nothing appended");
+    assert!(copies_in(&imap, "Trash").await.is_empty());
+}
+
+/// Undo within the hold: the op goes, the copy stays in Drafts, the draft
+/// stays, and its next edit uploads as before (#1476).
+#[tokio::test]
+async fn undoing_the_delete_keeps_the_draft() {
+    let (imap, store, account, message, id) = opened_from_drafts(true).await;
+    let fields = store.get_draft(id).expect("read").expect("kept").fields;
+    save_draft(&store, account, Some(id), &fields, NOW + 1).expect("saved");
+    act(&store, message, crate::actions::Action::Delete);
+    assert!(crate::actions::undo(&store, message, &Events::default()).expect("undo"));
+    replay_and_upload(&imap, &store, account, NOW + 10).await;
+    assert_eq!(copies_in(&imap, "Drafts").await.len(), 1);
+    assert!(copies_in(&imap, "Trash").await.is_empty());
+    let kept: Vec<DraftId> = store
+        .list_drafts(account)
+        .expect("list")
+        .iter()
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(kept, vec![id]);
+
+    let mut edited = fields;
+    edited.body = "Finished here".into();
+    save_draft(&store, account, Some(id), &edited, NOW + 11).expect("saved");
+    let report = upload(&imap, &store, account, NOW + 11).await;
+    assert_eq!(report.uploaded, 1);
+    let live = copies_in(&imap, "Drafts").await;
+    assert_eq!(live.len(), 1);
+    assert!(live[0].contains("Finished here"));
+}
+
+/// A move to another folder, Archive, and a delete for good (no Trash, so
+/// an expunge) out of Drafts retire the draft too (#1476).
+#[tokio::test]
+async fn moving_archiving_or_expunging_a_draft_retires_it() {
+    for case in ["move", "archive", "expunge"] {
+        let (imap, store, account, message, id) = opened_from_drafts(case != "expunge").await;
+        let mut fields = store.get_draft(id).expect("read").expect("kept").fields;
+        fields.body = "Edited here".into();
+        save_draft(&store, account, Some(id), &fields, NOW + 1).expect("saved");
+        let action = match case {
+            "move" => {
+                let inbox = store
+                    .list_folders(account)
+                    .expect("folders")
+                    .into_iter()
+                    .find(|f| f.details.remote_name == "INBOX")
+                    .expect("inbox");
+                crate::actions::Action::Move { to: inbox.id }
+            }
+            "archive" => crate::actions::Action::Archive,
+            _ => crate::actions::Action::Delete,
+        };
+        act(&store, message, action);
+        replay_and_upload(&imap, &store, account, NOW + 10).await;
+        assert!(copies_in(&imap, "Drafts").await.is_empty(), "{case}");
+        let elsewhere = match case {
+            "move" => copies_in(&imap, "INBOX").await.len(),
+            "archive" => copies_in(&imap, "Archive").await.len(),
+            _ => 0,
+        };
+        assert_eq!(elsewhere, usize::from(case != "expunge"), "{case}");
+        assert!(store.list_drafts(account).expect("list").is_empty(), "{case}");
+    }
+}
+
+/// Snoozing a message in Drafts (the spec's "same root cause" check): the
+/// move goes through the snooze, not the action queue, so the draft stays
+/// as it is, clean, and no upload adds a copy (#1476).
+#[tokio::test]
+async fn snoozing_a_draft_keeps_it_and_uploads_nothing() {
+    let (imap, store, account, message, id) = opened_from_drafts(true).await;
+    let fields = store.get_draft(id).expect("read").expect("kept").fields;
+    save_draft(&store, account, Some(id), &fields, NOW + 1).expect("saved");
+    crate::snooze::snooze(&store, &[message], NOW + 3_600, &Events::default()).expect("snoozed");
+    let report = upload(&imap, &store, account, NOW + 2).await;
+    assert_eq!(report.uploaded, 0);
+    let draft = store.get_draft(id).expect("read").expect("kept");
+    assert!(!draft.dirty);
+    assert_eq!(copies_in(&imap, "Drafts").await.len(), 1);
+}
+
+/// Saving a draft with the fields it has changes nothing; one changed
+/// character makes a new version to upload (#1476).
+#[tokio::test]
+async fn saving_unchanged_fields_keeps_the_version() {
+    let (_imap, store, account, _, id) = opened_from_drafts(true).await;
+    let before = store.get_draft(id).expect("read").expect("kept");
+    save_draft(&store, account, Some(id), &before.fields, NOW + 1).expect("saved");
+    let after = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!((after.version, after.dirty), (before.version, false));
+    let mut changed = before.fields.clone();
+    changed.subject.push('!');
+    save_draft(&store, account, Some(id), &changed, NOW + 2).expect("saved");
+    let after = store.get_draft(id).expect("read").expect("kept");
+    assert_eq!((after.version, after.dirty), (before.version + 1, true));
+}

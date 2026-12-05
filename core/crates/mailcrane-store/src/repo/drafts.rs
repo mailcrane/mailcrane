@@ -180,6 +180,61 @@ fn write_attachments(
     Ok(())
 }
 
+/// `fields` as a save stores them and a read gives them back: empty recipient
+/// entries dropped and line breaks in them made spaces, the references split
+/// on whitespace, and only the files that fit.
+fn as_stored(fields: &DraftFields) -> DraftFields {
+    DraftFields {
+        to: split_lines(&join_lines(&fields.to)),
+        cc: split_lines(&join_lines(&fields.cc)),
+        bcc: split_lines(&join_lines(&fields.bcc)),
+        references: fields
+            .references
+            .join(" ")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+        attachments: fields.attachments[..fitting(&fields.attachments)].to_vec(),
+        ..fields.clone()
+    }
+}
+
+/// Whether draft `d` owns a copy that pending op `o` still holds (#1476): in
+/// the op's folder, with one of its UIDs or, for a copy whose UID isn't known
+/// (no UIDPLUS and a failed search), the Message-ID of one of its rows.
+const OWNS_OP_COPY: &str = "d.server_folder_id = o.folder_id AND EXISTS \
+    (SELECT 1 FROM pending_op_messages pm WHERE pm.op_id = o.id AND (pm.uid = d.server_uid \
+     OR (d.server_uid IS NULL AND EXISTS (SELECT 1 FROM messages m WHERE m.id = pm.message_id \
+         AND m.folder_id = o.folder_id AND m.uid = pm.uid \
+         AND m.message_id_header = d.message_id_header))))";
+
+/// A move or expunge `op` was just queued inside `tx` (#1476): every draft of
+/// its account that owns one of its copies is marked as going with it.
+pub(crate) fn mark_retired_in_tx(tx: &rusqlite::Transaction<'_>, op: i64) -> Result<(), StoreError> {
+    tx.execute(
+        &format!(
+            "UPDATE drafts SET retired_by_op = ?1 WHERE id IN (SELECT d.id FROM drafts d \
+             JOIN pending_ops o ON o.id = ?1 AND o.account_id = d.account_id \
+             AND o.kind IN ('move', 'expunge') WHERE {OWNS_OP_COPY})"
+        ),
+        params![op],
+    )?;
+    Ok(())
+}
+
+/// Op `op` completed on the server (#1476): deletes the drafts marked as going
+/// with it whose copy it still holds (an Undo of one message of a bulk action
+/// took that one out). Called before the op and its rows are deleted.
+pub(crate) fn retire_in_tx(tx: &rusqlite::Transaction<'_>, op: i64) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        &format!(
+            "DELETE FROM drafts WHERE id IN (SELECT d.id FROM drafts d \
+             JOIN pending_ops o ON o.id = d.retired_by_op WHERE o.id = ?1 AND {OWNS_OP_COPY})"
+        ),
+        params![op],
+    )?)
+}
+
 /// Writes a new dirty draft inside `tx`, which the caller commits: on its
 /// own ([`Store::create_draft`]) or with the outbox row it replaces
 /// ([`Store::outbox_to_draft`], #1151).
@@ -314,19 +369,32 @@ impl Store {
 
     /// Saves new content for a draft and marks it for upload (now, without
     /// back-off: the user is active). Returns whether it exists.
+    ///
+    /// Content equal to what is stored, as it would be stored, changes nothing
+    /// (#1476): closing compose on a draft opened from the Drafts folder doesn't
+    /// make it dirty, so no upload adds a copy back. A real change also clears
+    /// a mark from a queued delete or move of its copy: the user is still
+    /// working on it, so it is kept and uploaded once that op is done.
     pub fn update_draft(
         &self,
         id: DraftId,
         fields: &DraftFields,
         now: i64,
     ) -> Result<bool, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
+        let Some(stored) = self.draft_row(id)? else {
+            return Ok(false);
+        };
+        let stored = self.with_attachments(stored)?;
+        if stored.fields == as_stored(fields) {
+            return Ok(true);
+        }
         let n = tx.execute(
             "UPDATE drafts SET to_list = ?2, cc_list = ?3, bcc_list = ?4, subject = ?5, \
              body = ?6, in_reply_to = ?7, references_list = ?8, dirty = 1, attempts = 0, \
              next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
-             rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14 \
-             WHERE id = ?1",
+             rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14, \
+             retired_by_op = NULL WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -463,6 +531,19 @@ impl Store {
             drafts.push(from_row(r)?);
         }
         Ok(drafts)
+    }
+
+    /// The account's drafts that go with a queued delete or move of their copy
+    /// (#1476): no upload sends them, as the copy is leaving the Drafts folder
+    /// and the draft goes once that op is done. An Undo makes them ordinary
+    /// drafts again.
+    pub fn retiring_drafts(&self, account: AccountId) -> Result<Vec<DraftId>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT d.id FROM drafts d JOIN pending_ops o ON o.id = d.retired_by_op \
+             WHERE d.account_id = ?1 AND {OWNS_OP_COPY}"
+        ))?;
+        let rows = stmt.query_map(params![account.0], |r| r.get(0).map(DraftId))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// UIDs in `folder` that belong to drafts other than `except`.

@@ -387,10 +387,13 @@ pub async fn upload_drafts(
     now: i64,
 ) -> Result<UploadReport, SyncError> {
     let mut report = UploadReport::default();
+    // Not one whose copy is being deleted or moved away: the draft goes with
+    // that copy once the op is done (#1476).
+    let retiring = store.retiring_drafts(account)?;
     let pending: Vec<Draft> = store
         .list_drafts(account)?
         .into_iter()
-        .filter(|d| d.dirty)
+        .filter(|d| d.dirty && !retiring.contains(&d.id))
         .collect();
     if pending.is_empty() {
         return Ok(report);
