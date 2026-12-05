@@ -209,6 +209,38 @@ pub struct OutboxMessage {
     pub draft_message_id: Option<String>,
     /// That draft's uploaded copy, if it had one: Undo gives it back (#1042).
     pub draft_server_copy: Option<ServerCopy>,
+    /// `raw` is OpenPGP-encrypted (#527), and the row holds no plaintext:
+    /// [`DraftFields::body`] is empty and [`DraftFields::rich_json`] is
+    /// `None`. Edit and Undo decrypt `raw` to get the text back.
+    pub encrypted: bool,
+}
+
+/// A Bcc recipient's copy of an encrypted outbox message (#527): encrypted
+/// to that recipient and the sender only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboxBccCopy {
+    /// Its place among the message's copies, from 0.
+    pub position: u32,
+    /// The one address it goes to.
+    pub address: String,
+    pub raw: Vec<u8>,
+    /// The server accepted it.
+    pub sent: bool,
+    /// The server refused its address for good (#1537 review): done with,
+    /// but nobody got it.
+    pub refused: bool,
+}
+
+impl std::fmt::Debug for OutboxBccCopy {
+    // No address in logs (AGENTS.md §4.4).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboxBccCopy")
+            .field("position", &self.position)
+            .field("raw", &self.raw.len())
+            .field("sent", &self.sent)
+            .field("refused", &self.refused)
+            .finish_non_exhaustive()
+    }
 }
 
 fn lines(entries: &[String]) -> String {
@@ -231,7 +263,7 @@ const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, schedule_mode, priority, rich_json, draft_message_id, draft_server_folder_id, \
-    draft_server_uid";
+    draft_server_uid, encrypted, pgp_sign, pgp_encrypt";
 
 /// Every column of `outbox`, which `outbox_deleted` holds too (#1364): a
 /// deleted message moves there and back with nothing lost. A column added
@@ -240,7 +272,7 @@ const MOVED_COLS: &str = "id, account_id, raw, envelope_from, envelope_to, messa
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, copy_next_attempt_at, schedule_mode, priority, rich_json, draft_message_id, \
-    draft_server_folder_id, draft_server_uid";
+    draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, pgp_encrypt";
 
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
@@ -265,6 +297,10 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
             forward_of: None,
             // Inside `raw`, the built message.
             attachments: Vec::new(),
+            security: crate::DraftSecurity {
+                sign: r.get(30)?,
+                encrypt: r.get(31)?,
+            },
         },
         state: OutboxState::parse(&r.get::<_, String>(13)?)?,
         attempts: narrow(r.get(14)?, "attempts")?,
@@ -285,6 +321,7 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
             }),
             _ => None,
         },
+        encrypted: r.get(29)?,
     })
 }
 
@@ -292,41 +329,139 @@ impl Store {
     /// Puts a message in the outbox, queued and due at `now` (or at its
     /// `not_before`, if later).
     pub fn insert_outbox(&self, m: &NewOutboxMessage, now: i64) -> Result<OutboxId, StoreError> {
-        let f = &m.fields;
-        self.conn.execute(
-            "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, message_id_header, \
-             to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, \
-             next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json, \
-             draft_message_id, draft_server_folder_id, draft_server_uid) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21)",
-            params![
-                m.account_id.0,
-                m.raw,
-                m.envelope_from,
-                lines(&m.envelope_to),
-                m.message_id_header,
-                lines(&f.to),
-                lines(&f.cc),
-                lines(&f.bcc),
-                f.subject,
-                f.body,
-                f.in_reply_to,
-                f.references.join(" "),
-                now.max(m.not_before),
-                m.not_before,
-                now,
-                if m.scheduled { "pending" } else { "none" },
-                f.priority.as_str(),
-                f.rich_json,
-                m.draft_message_id,
-                m.draft_server_copy.map(|c| c.folder.0),
-                m.draft_server_copy.map(|c| c.uid)
-            ],
-        )?;
-        Ok(OutboxId(self.conn.last_insert_rowid()))
+        insert_row(&self.conn, m, false, now)
     }
 
+    /// [`Store::insert_outbox`] for an encrypted message (#527), with its
+    /// Bcc copies, in one transaction. `m.fields` must hold no plaintext
+    /// (no body, no rich text): the row is marked `encrypted`.
+    pub fn insert_outbox_encrypted(
+        &self,
+        m: &NewOutboxMessage,
+        bcc: &[(String, Vec<u8>)],
+        now: i64,
+    ) -> Result<OutboxId, StoreError> {
+        let tx = self.write_tx()?;
+        let id = insert_row(&tx, m, true, now)?;
+        for (position, (address, raw)) in (0_i64..).zip(bcc) {
+            tx.execute(
+                "INSERT INTO outbox_bcc_copies (outbox_id, account_id, position, address, raw)                  VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id.0, m.account_id.0, position, address, raw],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Outbox message `id`'s Bcc copies (#527), in order.
+    pub fn outbox_bcc_copies(&self, id: OutboxId) -> Result<Vec<OutboxBccCopy>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT position, address, raw, sent, refused FROM outbox_bcc_copies              WHERE outbox_id = ?1 ORDER BY position",
+        )?;
+        let mut rows = stmt.query(params![id.0])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(OutboxBccCopy {
+                position: narrow(r.get(0)?, "position")?,
+                address: r.get(1)?,
+                raw: r.get(2)?,
+                sent: r.get(3)?,
+                refused: r.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Marks Bcc copies of outbox message `id` as accepted by the server
+    /// (#527), so no retry sends them again.
+    pub fn outbox_bcc_sent(&self, id: OutboxId, positions: &[u32]) -> Result<(), StoreError> {
+        for position in positions {
+            self.conn.execute(
+                "UPDATE outbox_bcc_copies SET sent = 1 WHERE outbox_id = ?1 AND position = ?2",
+                params![id.0, position],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Marks Bcc copies of message `id` refused for good (#1537 review):
+    /// not sent again, and not counted as delivered.
+    pub fn outbox_bcc_refused(&self, id: OutboxId, positions: &[u32]) -> Result<(), StoreError> {
+        for position in positions {
+            self.conn.execute(
+                "UPDATE outbox_bcc_copies SET refused = 1 WHERE outbox_id = ?1 AND position = ?2",
+                params![id.0, position],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether message `id` has Bcc copies (#527), without reading them.
+    pub fn outbox_has_bcc_copies(&self, id: OutboxId) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox_bcc_copies WHERE outbox_id = ?1)",
+            params![id.0],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether any of message `id`'s Bcc copies was delivered (#527),
+    /// without reading them.
+    pub fn outbox_bcc_any_sent(&self, id: OutboxId) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox_bcc_copies WHERE outbox_id = ?1 AND sent = 1)",
+            params![id.0],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+fn insert_row(
+    conn: &rusqlite::Connection,
+    m: &NewOutboxMessage,
+    encrypted: bool,
+    now: i64,
+) -> Result<OutboxId, StoreError> {
+    let f = &m.fields;
+    conn.execute(
+        "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, message_id_header, \
+             to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, \
+             next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json, \
+             draft_message_id, draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, \
+             pgp_encrypt) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+        params![
+            m.account_id.0,
+            m.raw,
+            m.envelope_from,
+            lines(&m.envelope_to),
+            m.message_id_header,
+            lines(&f.to),
+            lines(&f.cc),
+            lines(&f.bcc),
+            f.subject,
+            f.body,
+            f.in_reply_to,
+            f.references.join(" "),
+            now.max(m.not_before),
+            m.not_before,
+            now,
+            if m.scheduled { "pending" } else { "none" },
+            f.priority.as_str(),
+            f.rich_json,
+            m.draft_message_id,
+            m.draft_server_copy.map(|c| c.folder.0),
+            m.draft_server_copy.map(|c| c.uid),
+            encrypted,
+            f.security.sign,
+            f.security.encrypt
+        ],
+    )?;
+    Ok(OutboxId(conn.last_insert_rowid()))
+}
+
+impl Store {
     pub fn get_outbox(&self, id: OutboxId) -> Result<Option<OutboxMessage>, StoreError> {
         let sql = format!("SELECT {COLS} FROM outbox WHERE id = ?1");
         let mut stmt = self.conn.prepare(&sql)?;
@@ -668,6 +803,17 @@ impl Store {
         let Some(message) = self.get_outbox(id)? else {
             return Ok(None);
         };
+        // A message past taking back isn't decrypted or parsed first (#1537
+        // review): no screen-lock prompt for a TooLate. The DELETE below
+        // checks again under the lock.
+        let can_take = match message.state {
+            OutboxState::Queued => true,
+            OutboxState::Failed => !only_if_queued,
+            _ => false,
+        };
+        if !can_take || self.outbox_bcc_any_sent(id)? {
+            return Ok(None);
+        }
         // Outside the lock: parsing a message of up to 35 MB mustn't keep
         // sync waiting on its busy timeout (#1168 review). The raw message
         // never changes once queued, so this stays valid.
@@ -677,10 +823,14 @@ impl Store {
         // between, and the message would go out (#1151 review). Dropped
         // without a commit on every early return, which rolls back.
         let tx = self.write_tx()?;
+        // A message some of whose Bcc copies went out (#527) is past taking
+        // back: sent again, those recipients would get it twice.
         let taken = if only_if_queued {
-            "DELETE FROM outbox WHERE id = ?1 AND state = 'queued'"
+            "DELETE FROM outbox WHERE id = ?1 AND state = 'queued' \
+             AND NOT EXISTS (SELECT 1 FROM outbox_bcc_copies WHERE outbox_id = ?1 AND sent = 1)"
         } else {
-            "DELETE FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed')"
+            "DELETE FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed') \
+             AND NOT EXISTS (SELECT 1 FROM outbox_bcc_copies WHERE outbox_id = ?1 AND sent = 1)"
         };
         if tx.execute(taken, params![id.0]).map_err(StoreError::from)? == 0 {
             return Ok(None);

@@ -561,7 +561,15 @@ impl Harness {
         {
             let db = rusqlite::Connection::open(db_path(self.dir.path())).expect("db");
             db.execute_batch(
-                "DROP TABLE autocrypt_peers;
+                "DROP TRIGGER outbox_bcc_copies_outbox_deleted;
+                 DROP TRIGGER outbox_bcc_copies_held_deleted;
+                 DROP TABLE outbox_bcc_copies;
+                 ALTER TABLE outbox DROP COLUMN encrypted;
+                 ALTER TABLE drafts DROP COLUMN pgp_sign;
+                 ALTER TABLE drafts DROP COLUMN pgp_encrypt;
+                 ALTER TABLE outbox DROP COLUMN pgp_sign;
+                 ALTER TABLE outbox DROP COLUMN pgp_encrypt;
+                 DROP TABLE autocrypt_peers;
                  ALTER TABLE accounts DROP COLUMN autocrypt_prefer_encrypt;
                  ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
                  ALTER TABLE local_colours DROP COLUMN kept_sessions_json;

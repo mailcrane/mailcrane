@@ -79,6 +79,7 @@ fn queue(db: &Db, with_attachment: bool) -> OutboxId {
 
 fn queue_as(db: &Db, subject: &str, with_attachment: bool) -> OutboxId {
     let draft = ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: db.account,
         to: vec!["Bob <bob@example.net>".into()],

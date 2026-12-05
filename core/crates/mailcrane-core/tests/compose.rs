@@ -73,6 +73,7 @@ mod compose {
 
     fn draft(account: AccountId) -> ComposeDraft {
         ComposeDraft {
+            security: Default::default(),
             priority: Default::default(),
             account_id: account,
             to: vec!["Bob Example <bob@example.net>".into()],

@@ -64,6 +64,7 @@ fn options(s: &Setup) -> core::SendOptions {
 
 fn draft(s: &Setup, subject: &str) -> ComposeDraft {
     ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: s.account,
         to: vec!["Bob <bob@example.net>".into()],
@@ -89,7 +90,8 @@ async fn send_goes_out_at_once_when_it_can() {
         result,
         SendResult {
             rejected: vec![],
-            queued: false
+            queued: false,
+            partly_failed: false
         }
     );
     assert_eq!(s.smtp.sent().await.len(), 1);

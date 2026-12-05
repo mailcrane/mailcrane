@@ -51,6 +51,16 @@ pub struct DraftFields {
     /// The files attached, in order. In the outbox they're inside the built
     /// message (`raw`) instead, and this is empty.
     pub attachments: Vec<DraftAttachment>,
+    /// Sign or encrypt with OpenPGP when sent (#527).
+    pub security: DraftSecurity,
+}
+
+/// The OpenPGP choices made in compose (#527), kept with the draft and the
+/// outbox message so Undo and Edit bring them back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DraftSecurity {
+    pub sign: bool,
+    pub encrypt: bool,
 }
 
 /// A stored draft.
@@ -94,7 +104,8 @@ fn split_lines(text: &str) -> Vec<String> {
 
 const COLS: &str = "id, account_id, to_list, cc_list, bcc_list, subject, body, in_reply_to, \
     references_list, message_id_header, server_folder_id, server_uid, dirty, attempts, \
-    next_attempt_at, version, updated_at, is_conflict, priority, rich_json, forward_of";
+    next_attempt_at, version, updated_at, is_conflict, priority, rich_json, forward_of, \
+    pgp_sign, pgp_encrypt";
 
 fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     let folder: Option<i64> = r.get(10)?;
@@ -116,6 +127,10 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
             forward_of: r.get::<_, Option<i64>>(20)?.map(crate::MessageId),
             // Read by `with_attachments`.
             attachments: Vec::new(),
+            security: DraftSecurity {
+                sign: r.get(21)?,
+                encrypt: r.get(22)?,
+            },
         },
         message_id_header: r.get(9)?,
         server_folder_id: folder.map(FolderId),
@@ -178,8 +193,8 @@ pub(crate) fn insert_draft(
     tx.execute(
         "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
          in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
-         priority, rich_json, forward_of) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
+         priority, rich_json, forward_of, pgp_sign, pgp_encrypt) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             account.0,
             join_lines(&fields.to),
@@ -193,7 +208,9 @@ pub(crate) fn insert_draft(
             now,
             fields.priority.as_str(),
             fields.rich_json,
-            fields.forward_of.map(|m| m.0)
+            fields.forward_of.map(|m| m.0),
+            fields.security.sign,
+            fields.security.encrypt
         ],
     )?;
     let id = DraftId(tx.last_insert_rowid());
@@ -264,7 +281,8 @@ impl Store {
             "UPDATE drafts SET to_list = ?2, cc_list = ?3, bcc_list = ?4, subject = ?5, \
              body = ?6, in_reply_to = ?7, references_list = ?8, dirty = 1, attempts = 0, \
              next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
-             rich_json = ?11, forward_of = ?12 WHERE id = ?1",
+             rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14 \
+             WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -277,7 +295,9 @@ impl Store {
                 now,
                 fields.priority.as_str(),
                 fields.rich_json,
-                fields.forward_of.map(|m| m.0)
+                fields.forward_of.map(|m| m.0),
+                fields.security.sign,
+                fields.security.encrypt
             ],
         )?;
         // The new version's attachments replace the old ones, as many as fit.

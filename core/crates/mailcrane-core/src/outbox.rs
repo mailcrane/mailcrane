@@ -16,7 +16,7 @@ mod save_sent;
 mod schedule;
 
 pub use save_sent::{save_sent_copies, SaveReport, SENT_FOLDER_NAME};
-pub use schedule::{decide_scheduled, reschedule, schedule};
+pub use schedule::{decide_scheduled, reschedule, schedule, schedule_protected};
 
 use mailcrane_imap::Session;
 use mailcrane_store::{
@@ -25,9 +25,10 @@ use mailcrane_store::{
 };
 
 use crate::compose::{
-    build_for_sending, prepared, send_prepared, send_settings, ComposeDraft, PreparedSend,
-    SendError, SendOptions,
+    build_for_sending, build_protected, prepared, send_prepared_attempt, send_settings,
+    BuiltMessage, ComposeDraft, PreparedSend, SendAttempt, SendError, SendOptions,
 };
+use crate::secret_at_rest::KeyWrap;
 use crate::secrets::SecretStore;
 
 /// How long a message waits before the outbox looks at it again while its
@@ -84,6 +85,9 @@ pub fn error_code(error: &SendError) -> &'static str {
         SendError::AuthFailed => "auth",
         SendError::Timeout => "timeout",
         SendError::RecipientsRejected { .. } => "recipients_rejected",
+        SendError::MissingKeys { .. } => "missing_keys",
+        SendError::NoOwnKey => "no_own_key",
+        SendError::KeyUnavailable => "key_unavailable",
         SendError::Refused { temporary: true } => "refused_temporary",
         SendError::Refused { temporary: false } => "refused",
         SendError::Internal => "internal",
@@ -107,6 +111,10 @@ pub fn enqueue(
 /// and its next upload replaces the draft's server copy instead of adding
 /// a second one (#1042). A draft that no longer exists, or belongs to
 /// another account, is ignored.
+///
+/// A draft that asks to be signed or encrypted needs the key wrap: use
+/// [`enqueue_protected`]. Here it is refused with
+/// [`SendError::KeyUnavailable`].
 pub fn enqueue_from_draft(
     store: &Store,
     draft: &ComposeDraft,
@@ -114,7 +122,55 @@ pub fn enqueue_from_draft(
     not_before: i64,
     now: i64,
 ) -> Result<OutboxId, SendError> {
+    if draft.security.any() {
+        return Err(SendError::KeyUnavailable);
+    }
     let built = build_for_sending(store, draft)?;
+    insert(store, draft, from, not_before, now, built, false, &[])
+}
+
+/// [`enqueue_from_draft`] with the draft's OpenPGP choices applied (#527):
+/// signed or encrypted now with the keys on file (`kw` unlocks the user's
+/// own, which may ask for the screen lock), so a missing key shows at once
+/// ([`SendError::MissingKeys`]) and nothing is queued.
+///
+/// An encrypted message's row keeps no plaintext: the body and rich text
+/// are left out (the Subject stays, as it does in the message's outer
+/// header), and Edit and Undo decrypt the message, which is encrypted to
+/// the sender too. Each Bcc recipient gets a copy of their own, encrypted to
+/// them and the sender only, sent with the message and taken back with it.
+pub fn enqueue_protected(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    draft: &ComposeDraft,
+    from: Option<DraftId>,
+    not_before: i64,
+    now: i64,
+) -> Result<OutboxId, SendError> {
+    let protected = build_protected(store, kw, draft, now)?;
+    insert(
+        store,
+        draft,
+        from,
+        not_before,
+        now,
+        protected.built,
+        protected.encrypted,
+        &protected.bcc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert(
+    store: &Store,
+    draft: &ComposeDraft,
+    from: Option<DraftId>,
+    not_before: i64,
+    now: i64,
+    built: BuiltMessage,
+    encrypted: bool,
+    bcc: &[(String, Vec<u8>)],
+) -> Result<OutboxId, SendError> {
     // Kept only for a draft of the account it is sent from: a draft whose
     // account was switched in compose is sent as a new message, so Undo
     // gives it a fresh Message-ID and the old account's copy stays alone.
@@ -123,25 +179,31 @@ pub fn enqueue_from_draft(
         None => None,
     }
     .filter(|o| o.account_id == draft.account_id);
-    store
-        .insert_outbox(
-            &NewOutboxMessage {
-                account_id: draft.account_id,
-                raw: built.raw,
-                envelope_from: built.envelope.from,
-                envelope_to: built.envelope.to,
-                message_id_header: built.message_id,
-                // Every compose field but the attachments, which are in
-                // `raw` with a forward's original ones (#975).
-                fields: crate::drafts::text_fields_of_compose(draft),
-                not_before,
-                scheduled: false,
-                draft_message_id: origin.as_ref().map(|o| o.message_id.clone()),
-                draft_server_copy: origin.and_then(|o| o.server_copy),
-            },
-            now,
-        )
-        .map_err(|_| SendError::Storage)
+    // Every compose field but the attachments, which are in `raw` with a
+    // forward's original ones (#975). Encrypted: no plaintext at rest.
+    let mut fields = crate::drafts::text_fields_of_compose(draft);
+    if encrypted {
+        fields.body = String::new();
+        fields.rich_json = None;
+    }
+    let message = NewOutboxMessage {
+        account_id: draft.account_id,
+        raw: built.raw,
+        envelope_from: built.envelope.from,
+        envelope_to: built.envelope.to,
+        message_id_header: built.message_id,
+        fields,
+        not_before,
+        scheduled: false,
+        draft_message_id: origin.as_ref().map(|o| o.message_id.clone()),
+        draft_server_copy: origin.and_then(|o| o.server_copy),
+    };
+    if encrypted {
+        store.insert_outbox_encrypted(&message, bcc, now)
+    } else {
+        store.insert_outbox(&message, now)
+    }
+    .map_err(|_| SendError::Storage)
 }
 
 /// How one send attempt ended.
@@ -168,18 +230,40 @@ pub fn prepare(
     let Some(message) = store.get_outbox(id).map_err(|_| SendError::Storage)? else {
         return Ok(None);
     };
+    // An encrypted message's Bcc copies still to send (#527), read before
+    // the claim: a failed read leaves it queued, not stuck in `sending`.
+    // Those an earlier attempt finished with still count (#1537 review).
+    let mut bcc = Vec::new();
+    let mut before = crate::compose::CopiesBefore::default();
+    if message.encrypted {
+        for c in store
+            .outbox_bcc_copies(id)
+            .map_err(|_| SendError::Storage)?
+        {
+            if c.sent {
+                before.delivered += 1;
+            } else if c.refused {
+                before.refused.push(c.address);
+            } else {
+                bcc.push((c.position, c.address, c.raw));
+            }
+        }
+    }
     if !store.claim_outbox(id).map_err(|_| SendError::Storage)? {
         return Ok(None);
     }
     match send_settings(store, secrets, message.account_id, options) {
-        Ok(transport) => Ok(Some(prepared(
-            transport,
-            mailcrane_smtp::Envelope {
-                from: message.envelope_from,
-                to: message.envelope_to,
-            },
-            message.raw,
-        ))),
+        Ok(transport) => Ok(Some(
+            prepared(
+                transport,
+                mailcrane_smtp::Envelope {
+                    from: message.envelope_from,
+                    to: message.envelope_to,
+                },
+                message.raw,
+            )
+            .with_bcc(bcc, before),
+        )),
         // Signed out (#766): [`record`] keeps it queued with the reason; not a
         // failure, and not an attempt.
         Err(SendError::SignInAgain) => Err(SendError::SignInAgain),
@@ -191,6 +275,47 @@ pub fn prepare(
             Err(error)
         }
     }
+}
+
+/// [`record`] for a [`SendAttempt`]: first marks the Bcc copies the server
+/// accepted or refused (#527), so a retry sends only the rest. The sender
+/// marks each one as it goes ([`mark_copy_done`]); this catches any it
+/// couldn't.
+pub fn record_attempt(
+    store: &Store,
+    id: OutboxId,
+    attempt: SendAttempt,
+    now: i64,
+) -> Result<SendOutcome, StoreError> {
+    if !attempt.bcc_sent.is_empty() {
+        store.outbox_bcc_sent(id, &attempt.bcc_sent)?;
+    }
+    if !attempt.bcc_refused.is_empty() {
+        store.outbox_bcc_refused(id, &attempt.bcc_refused)?;
+    }
+    record(store, id, attempt.result, now)
+}
+
+/// Marks Bcc copy `position` of message `id` done the moment the server
+/// takes it (`delivered`) or refuses its address for good (#527, #1537
+/// review), so an attempt cut short never sends it twice. A failed write is
+/// left to [`record_attempt`], which marks it again.
+pub fn mark_copy_done(store: &Store, id: OutboxId, position: u32, delivered: bool) {
+    let marked = if delivered {
+        store.outbox_bcc_sent(id, &[position])
+    } else {
+        store.outbox_bcc_refused(id, &[position])
+    };
+    if marked.is_err() {
+        tracing::warn!("couldn't mark a Bcc copy done yet");
+    }
+}
+
+/// Whether any of message `id`'s Bcc copies was delivered (#527): past
+/// taking back, as sending it again would reach those recipients twice. A
+/// refused copy doesn't count: nobody got it (#1537 review).
+pub fn partly_sent(store: &Store, id: OutboxId) -> Result<bool, StoreError> {
+    store.outbox_bcc_any_sent(id)
 }
 
 /// Records how sending message `id` went and decides what happens next.
@@ -292,8 +417,11 @@ pub async fn send_one(
         }
         Err(error) => return Ok(Some(SendOutcome::Failed { error })),
     };
-    let result = send_prepared(prepared).await;
-    record(store, id, result, now).map(Some)
+    let attempt = send_prepared_attempt(prepared, |position, delivered| {
+        mark_copy_done(store, id, position, delivered)
+    })
+    .await;
+    record_attempt(store, id, attempt, now).map(Some)
 }
 
 /// What one [`send_due`] did.
@@ -388,7 +516,19 @@ pub async fn recover_interrupted(
 /// if it's too late. Both happen or neither does (#1151): on an error the message
 /// is still queued, and will be sent.
 pub fn undo_send(store: &Store, id: OutboxId, now: i64) -> Result<Option<DraftId>, OutboxError> {
-    to_draft(store, id, true, now)
+    to_draft(store, None, id, true, now)
+}
+
+/// [`undo_send`] that can take back an encrypted message (#527): `kw`
+/// unlocks the sender's own key to decrypt its text, which the outbox
+/// doesn't keep in the clear.
+pub fn undo_send_protected(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    id: OutboxId,
+    now: i64,
+) -> Result<Option<DraftId>, OutboxError> {
+    to_draft(store, Some(kw), id, true, now)
 }
 
 /// Turns outbox message `id` into a draft, in one store transaction
@@ -397,6 +537,7 @@ pub fn undo_send(store: &Store, id: OutboxId, now: i64) -> Result<Option<DraftId
 /// if it had one and no draft holds it now (#1042).
 fn to_draft(
     store: &Store,
+    kw: Option<&dyn KeyWrap>,
     id: OutboxId,
     only_if_queued: bool,
     now: i64,
@@ -413,7 +554,12 @@ fn to_draft(
                 crate::drafts::DraftError::Store(s) => OutboxError::Store(s),
                 _ => OutboxError::NotFound,
             })?;
-        Ok((fields_with_attachments(message), message_id))
+        let fields = if message.encrypted {
+            decrypted_fields(store, kw.ok_or(OutboxError::Locked)?, message)?
+        } else {
+            fields_with_attachments(message)
+        };
+        Ok((fields, message_id))
     })
 }
 
@@ -426,12 +572,43 @@ fn fields_with_attachments(m: &mailcrane_store::OutboxMessage) -> DraftFields {
     }
 }
 
+/// An encrypted outbox message's fields (#527): its text and attachments
+/// decrypted from `raw` with the sender's own key. The rich text isn't
+/// kept, so the draft comes back as its plain text.
+fn decrypted_fields(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    m: &mailcrane_store::OutboxMessage,
+) -> Result<DraftFields, OutboxError> {
+    let opened = crate::pgp::open_stored(store, kw, &m.raw, &m.envelope_from)
+        .map_err(|_| OutboxError::Locked)?;
+    let content = opened
+        .and_then(|o| o.content)
+        .filter(|c| c.kind == crate::pgp::ContentKind::Entity)
+        .ok_or(OutboxError::Locked)?;
+    let body = mailcrane_mime::parse_message(&content.bytes)
+        .ok()
+        .and_then(|p| p.text_plain)
+        .unwrap_or_default();
+    Ok(DraftFields {
+        body,
+        rich_json: None,
+        attachments: crate::drafts::attachments_in(&content.bytes),
+        ..m.fields.clone()
+    })
+}
+
 /// Why an outbox call on one message failed.
 #[derive(Debug, thiserror::Error)]
 pub enum OutboxError {
     /// The message doesn't exist, or is being sent right now.
     #[error("not found or busy")]
     NotFound,
+    /// The message is encrypted (#527) and the sender's own key couldn't
+    /// decrypt it: the screen lock is needed, or the key is gone. Nothing
+    /// changed.
+    #[error("the encrypted message couldn't be opened")]
+    Locked,
     /// The local database failed.
     #[error("store error: {0}")]
     Store(#[from] StoreError),
@@ -536,5 +713,16 @@ pub fn purge_deleted(store: &Store, now: i64) -> Result<usize, StoreError> {
 /// Both happen or neither does (#1151): on an error the message stays in
 /// the outbox as it was.
 pub fn edit(store: &Store, id: OutboxId, now: i64) -> Result<DraftId, OutboxError> {
-    to_draft(store, id, false, now)?.ok_or(OutboxError::NotFound)
+    to_draft(store, None, id, false, now)?.ok_or(OutboxError::NotFound)
+}
+
+/// [`edit`] that can take back an encrypted message (#527), decrypting its
+/// text with the sender's own key through `kw`.
+pub fn edit_protected(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    id: OutboxId,
+    now: i64,
+) -> Result<DraftId, OutboxError> {
+    to_draft(store, Some(kw), id, false, now)?.ok_or(OutboxError::NotFound)
 }

@@ -73,6 +73,11 @@ pub enum OutboxFailure {
     /// The local database failed.
     #[error("storage failure")]
     Storage,
+    /// The message is encrypted (#527) and the sender's own key couldn't
+    /// open it (the screen lock, or the key wrap isn't installed). Nothing
+    /// changed.
+    #[error("the encrypted message couldn't be opened")]
+    Locked,
 }
 
 impl From<OutboxError> for OutboxFailure {
@@ -80,6 +85,7 @@ impl From<OutboxError> for OutboxFailure {
         match e {
             OutboxError::NotFound => Self::NotFound,
             OutboxError::Store(_) => Self::Storage,
+            OutboxError::Locked => Self::Locked,
         }
     }
 }
@@ -91,7 +97,24 @@ fn open(db_path: &str) -> Result<Store, OutboxFailure> {
 fn enqueue_draft(db_path: &str, draft: ComposeDraft) -> Result<OutboxId, SendFailure> {
     let store = Store::open(db_path).map_err(|_| SendFailure::Storage)?;
     let draft: core::ComposeDraft = draft.into();
-    Ok(outbox::enqueue(&store, &draft, 0, now())?)
+    Ok(enqueue_core(&store, &draft, None, 0, now())?)
+}
+
+/// Queues `draft`, signed or encrypted first when it asks for that (#527):
+/// the sender's own key is reached through the installed key wrap.
+pub(crate) fn enqueue_core(
+    store: &Store,
+    draft: &core::ComposeDraft,
+    from: Option<mailcrane_store::DraftId>,
+    not_before: i64,
+    now: i64,
+) -> Result<OutboxId, core::SendError> {
+    if draft.security.any() {
+        let kw = crate::key_wrap::key_wrap().map_err(|_| core::SendError::KeyUnavailable)?;
+        outbox::enqueue_protected(store, kw.as_ref(), draft, from, not_before, now)
+    } else {
+        outbox::enqueue_from_draft(store, draft, from, not_before, now)
+    }
 }
 
 /// Claims and prepares a message; in its own function so the `Store` (not
@@ -109,17 +132,40 @@ fn prepare_one(
 fn record_one(
     db_path: &str,
     id: OutboxId,
-    result: Result<core::SendReport, core::SendError>,
+    attempt: core::SendAttempt,
 ) -> Result<SendOutcome, core::SendError> {
     let store = Store::open(db_path).map_err(|_| core::SendError::Storage)?;
-    outbox::record(&store, id, result, now()).map_err(|_| core::SendError::Storage)
+    outbox::record_attempt(&store, id, attempt, now()).map_err(|_| core::SendError::Storage)
 }
 
 /// Takes a message the send refused for good back out at once, with no
-/// Undo hold (#1364): compose shows the error and keeps the draft.
-fn delete_quietly(db_path: &str, id: OutboxId) {
-    if let Ok(store) = Store::open(db_path) {
-        let _ = store.take_outbox(id);
+/// Undo hold (#1364): compose shows the error and keeps the draft. Returns
+/// true only if it was taken out. It stays in the outbox, as the one copy,
+/// if some of its Bcc copies already went (#527: sent again from compose,
+/// they would arrive twice), or if the store can't tell or can't take it
+/// (#1537 review: compose keeping it too would send it twice).
+fn delete_quietly(db_path: &str, id: OutboxId) -> bool {
+    let Ok(store) = Store::open(db_path) else {
+        return false;
+    };
+    match outbox::partly_sent(&store, id) {
+        // `None`: gone already (nothing to send twice), or being sent
+        // right now and not taken.
+        Ok(false) => match store.take_outbox(id) {
+            Ok(Some(_)) => true,
+            Ok(None) => matches!(store.get_outbox(id), Ok(None)),
+            Err(_) => false,
+        },
+        Ok(true) | Err(_) => false,
+    }
+}
+
+/// Marks a Bcc copy done as the server takes or refuses it (#527), with a
+/// store of its own so the send's future stays `Send`.
+fn mark_copy_done(db_path: &str, id: OutboxId, position: u32, delivered: bool) {
+    match Store::open(db_path) {
+        Ok(store) => outbox::mark_copy_done(&store, id, position, delivered),
+        Err(_) => tracing::warn!("couldn't mark a Bcc copy done yet"),
     }
 }
 
@@ -131,6 +177,9 @@ fn delete_quietly(db_path: &str, id: OutboxId) {
 ///   it stays in the outbox and the background sender retries it.
 /// - Invalid or refused for good: the error, and the message is taken out
 ///   of the outbox again, so the compose screen keeps it to fix and resend.
+/// - Refused for good once part of it went, or when it can't be taken out:
+///   `SendResult { rejected, partly_failed: true }`; it stays in the outbox
+///   as failed, where Retry sends only the rest (#1537 review).
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn send_via_outbox(
     db_path: String,
@@ -165,12 +214,17 @@ pub(crate) async fn send_via_outbox_with(
             return Ok(SendResult {
                 rejected: Vec::new(),
                 queued: true,
+                partly_failed: false,
             })
         }
         // Signed out (#766): kept queued with the reason, and the compose
         // screen says to sign in again (#867 review).
         Err(core::SendError::SignInAgain) => {
-            record_one(db_path, id, Err(core::SendError::SignInAgain))?;
+            record_one(
+                db_path,
+                id,
+                core::SendAttempt::failed(core::SendError::SignInAgain),
+            )?;
             return Err(core::SendError::SignInAgain.into());
         }
         Err(e) => {
@@ -178,11 +232,15 @@ pub(crate) async fn send_via_outbox_with(
             return Err(e.into());
         }
     };
-    let result = core::send_prepared(prepared).await;
+    let result = core::send_prepared_attempt(prepared, |position, delivered| {
+        mark_copy_done(db_path, id, position, delivered)
+    })
+    .await;
     match record_one(db_path, id, result)? {
         SendOutcome::Sent { rejected } => Ok(SendResult {
             rejected,
             queued: false,
+            partly_failed: false,
         }),
         // Kept queued, but the user is told to sign in again (#867 review).
         SendOutcome::Queued {
@@ -192,10 +250,25 @@ pub(crate) async fn send_via_outbox_with(
         SendOutcome::Queued { .. } => Ok(SendResult {
             rejected: Vec::new(),
             queued: true,
+            partly_failed: false,
         }),
         SendOutcome::Failed { error } => {
-            delete_quietly(db_path, id);
-            Err(error.into())
+            if delete_quietly(db_path, id) {
+                Err(error.into())
+            } else {
+                // It stays in the outbox as failed, not queued: the
+                // background sender won't retry it, so compose says so
+                // and who was refused (#1537 review).
+                let rejected = match error {
+                    core::SendError::RecipientsRejected { rejected } => rejected,
+                    _ => Vec::new(),
+                };
+                Ok(SendResult {
+                    rejected,
+                    queued: false,
+                    partly_failed: true,
+                })
+            }
         }
     }
 }
@@ -217,7 +290,7 @@ pub fn enqueue_with_delay(
     let now = now();
     let not_before = now.saturating_add(i64::from(delay_secs));
     let from = draft_id.map(mailcrane_store::DraftId);
-    Ok(outbox::enqueue_from_draft(&store, &draft, from, not_before, now)?.0)
+    Ok(enqueue_core(&store, &draft, from, not_before, now)?.0)
 }
 
 /// What became of an Undo send.
@@ -237,14 +310,24 @@ pub enum UndoSendOutcome {
 pub fn undo_send(db_path: String, outbox_id: i64) -> Result<UndoSendOutcome, OutboxFailure> {
     let store = open(&db_path)?;
     Ok(
-        match outbox::undo_send(&store, OutboxId(outbox_id), now()).map_err(|e| match e {
+        match undo_core(&store, OutboxId(outbox_id)).map_err(|e| match e {
             // Not "too late": the message is still queued (#1151).
             OutboxError::NotFound | OutboxError::Store(_) => OutboxFailure::Storage,
+            OutboxError::Locked => OutboxFailure::Locked,
         })? {
             Some(draft) => UndoSendOutcome::Draft { draft_id: draft.0 },
             None => UndoSendOutcome::TooLate,
         },
     )
+}
+
+/// [`outbox::undo_send`], decrypting an encrypted message (#527) with the
+/// sender's own key when the key wrap is installed.
+fn undo_core(store: &Store, id: OutboxId) -> Result<Option<mailcrane_store::DraftId>, OutboxError> {
+    match crate::key_wrap::key_wrap() {
+        Ok(kw) => outbox::undo_send_protected(store, kw.as_ref(), id, now()),
+        Err(_) => outbox::undo_send(store, id, now()),
+    }
 }
 
 /// Scheduled send (M4-07): validates and queues the draft to go out at
@@ -259,7 +342,13 @@ pub fn schedule_message(
 ) -> Result<i64, SendFailure> {
     let store = Store::open(&db_path).map_err(|_| SendFailure::Storage)?;
     let draft: core::ComposeDraft = draft.into();
-    Ok(outbox::schedule(&store, &draft, send_at, now())?.0)
+    let id = if draft.security.any() {
+        let kw = crate::key_wrap::key_wrap().map_err(|_| SendFailure::KeyUnavailable)?;
+        outbox::schedule_protected(&store, kw.as_ref(), &draft, send_at, now())?
+    } else {
+        outbox::schedule(&store, &draft, send_at, now())?
+    };
+    Ok(id.0)
 }
 
 /// Moves a scheduled message that hasn't gone out (or to the server).
@@ -352,13 +441,21 @@ pub(crate) async fn send_outbox_with(
             // Signed out for sending (#766): kept queued with the reason, and
             // the rest wait too (no login is tried).
             Err(core::SendError::SignInAgain) => {
-                record_one(db_path, id, Err(core::SendError::SignInAgain)).map_err(storage)?;
+                record_one(
+                    db_path,
+                    id,
+                    core::SendAttempt::failed(core::SendError::SignInAgain),
+                )
+                .map_err(storage)?;
                 break;
             }
             // Claimed elsewhere, or failed for good (recorded already).
             Ok(None) | Err(_) => continue,
         };
-        let result = core::send_prepared(prepared).await;
+        let result = core::send_prepared_attempt(prepared, |position, delivered| {
+            mark_copy_done(db_path, id, position, delivered)
+        })
+        .await;
         if let SendOutcome::Queued { .. } = record_one(db_path, id, result).map_err(storage)? {
             break;
         }
@@ -484,7 +581,13 @@ pub fn undo_delete_outbox(db_path: String, outbox_id: i64) -> Result<bool, Outbo
 /// the draft id, for the compose screen.
 #[uniffi::export]
 pub fn edit_outbox(db_path: String, outbox_id: i64) -> Result<i64, OutboxFailure> {
-    Ok(outbox::edit(&open(&db_path)?, OutboxId(outbox_id), now())?.0)
+    let store = open(&db_path)?;
+    let id = OutboxId(outbox_id);
+    Ok(match crate::key_wrap::key_wrap() {
+        Ok(kw) => outbox::edit_protected(&store, kw.as_ref(), id, now()),
+        Err(_) => outbox::edit(&store, id, now()),
+    }?
+    .0)
 }
 
 #[uniffi::export]

@@ -1156,6 +1156,10 @@ internal fun SendFailure.toComposeError(): ComposeError =
         is SendFailure.RecipientsRejected -> ComposeError.ALL_REJECTED
         is SendFailure.Refused -> if (temporary) ComposeError.REFUSED_TEMPORARY else ComposeError.REFUSED_PERMANENT
         is SendFailure.Internal, is SendFailure.NotReady -> ComposeError.UNEXPECTED
+        // OpenPGP send (#527): compose doesn't ask for it yet, so these can't
+        // come back; the security controls bring their own messages.
+        is SendFailure.MissingKeys, is SendFailure.NoOwnKey, is SendFailure.KeyUnavailable ->
+            ComposeError.UNEXPECTED
     }
 
 /** Most recipient suggestions shown at once. */
