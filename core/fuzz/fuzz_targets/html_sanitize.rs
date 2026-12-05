@@ -25,17 +25,19 @@ fuzz_target!(|data: &[u8]| {
     let Some(html) = message.text_html.as_ref() else {
         return;
     };
+    // The reader's quote split (#1376). With no quote the rest is the whole body, already sanitised
+    // below, so the parts are sanitised only when there is one: sanitising the body again doubled the
+    // cost of a work-budget input past libFuzzer's timeout.
+    let (rest, quote) = split_html_quote(html);
     for allow_remote_content in [false, true] {
         let opts = SanitizeOptions {
             allow_remote_content,
             cid_url,
         };
         let _ = sanitize_html(html, &opts);
-        // The reader's quote split (#1376), and each part sanitised on its own.
-        let (rest, quote) = split_html_quote(html);
-        let _ = sanitize_html(&rest, &opts);
-        if let Some(quote) = quote {
-            let _ = sanitize_html(&quote, &opts);
+        if let Some(quote) = &quote {
+            let _ = sanitize_html(&rest, &opts);
+            let _ = sanitize_html(quote, &opts);
         }
     }
 });
