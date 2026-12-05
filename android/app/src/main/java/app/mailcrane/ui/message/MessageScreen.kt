@@ -3,6 +3,7 @@ package app.mailcrane.ui.message
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.res.Resources
 import android.net.Uri
 import android.os.Build
@@ -550,7 +551,10 @@ private fun Message(
             is MessageBody.Plain -> PlainBody(body.text, onOpenLink)
             is MessageBody.Html -> {
                 val dark = LocalDarkTheme.current
-                val darken = dark && LocalDarkMessageBodies.current && darkeningSupported
+                val configNight =
+                    (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                        Configuration.UI_MODE_NIGHT_YES
+                val darken = shouldDarken(dark, LocalDarkMessageBodies.current, Build.VERSION.SDK_INT, configNight)
                 val webView = @Composable { m: Modifier ->
                     SafeWebView(
                         html = body.html,
@@ -1133,8 +1137,19 @@ internal fun quoteHeader(
         }
     }
 
-/** Darkening HTML mail needs Android 13's algorithmic darkening. */
-private val darkeningSupported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+/**
+ * Whether the reader darkens an HTML message rather than showing it on the paper card (#1602).
+ * Darkening needs Android 13's algorithmic darkening, which WebView applies only when the
+ * activity's configuration is night. The in-app Dark theme reaches the configuration only
+ * after `LaunchThemeMirror` runs, so until then (or if that call fails) a darkened page would
+ * be transparent with black text on the dark screen.
+ */
+internal fun shouldDarken(
+    darkTheme: Boolean,
+    darkBodies: Boolean,
+    sdkInt: Int,
+    configNight: Boolean,
+): Boolean = darkTheme && darkBodies && sdkInt >= Build.VERSION_CODES.TIRAMISU && configNight
 
 /** Opens a tapped link in the browser or mail app; never inside Mailcrane. */
 internal fun openLink(
