@@ -414,7 +414,8 @@ pub fn encrypt_to_self(
     let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
     let fit: Vec<&Usable> = rows.iter().filter(|u| u.encrypt).collect();
     let own = newest_for(&fit, &draft.from.email, true).ok_or(ProtectError::NoOwnKey)?;
-    let parts = build_parts(draft)?;
+    let mut parts = build_parts(draft)?;
+    protect_subject(&mut parts);
     if parts.entity.len() > MAX_ENCRYPT_BYTES {
         return Err(ComposeError::TooLarge {
             max: MAX_ENCRYPT_BYTES,
@@ -423,6 +424,43 @@ pub fn encrypt_to_self(
     }
     let armored = mailcrane_pgp::encrypt(&parts.entity, &[&own.public_key], None, now)?;
     Ok(pgp_encrypted_message(&parts, &armored))
+}
+
+/// The placeholder Subject of an encrypted draft's outer headers (RFC 9788
+/// §4.2.1 suggests "...").
+const HIDDEN_SUBJECT: &[u8] = b"Subject: ...\r\n";
+
+/// Moves the Subject into the encrypted entity, as a protected header (RFC
+/// 9788 §2), and leaves the placeholder outside: a subject another client hid
+/// stays hidden when the draft is uploaded again (#1581 review), and the
+/// draft's own never reaches the server in the clear. Opening the copy reads
+/// the inner one back (`drafts::fields_from_server`). A draft without a
+/// subject is left as it is.
+fn protect_subject(parts: &mut mailcrane_mime::MessageParts) {
+    let mut outer = Vec::with_capacity(parts.headers.len());
+    let mut subject = Vec::new();
+    let mut in_subject = false;
+    for line in parts.headers.split_inclusive(|&b| b == b'\n') {
+        let folded = line.first().is_some_and(|b| *b == b' ' || *b == b'\t');
+        if !folded {
+            in_subject = line.len() >= 8 && line[..8].eq_ignore_ascii_case(b"subject:");
+        }
+        if in_subject {
+            subject.extend_from_slice(line);
+        } else {
+            outer.extend_from_slice(line);
+        }
+    }
+    let empty = subject[subject.len().min(8)..]
+        .iter()
+        .all(|b| b.is_ascii_whitespace());
+    if empty {
+        return;
+    }
+    outer.extend_from_slice(HIDDEN_SUBJECT);
+    subject.extend_from_slice(&parts.entity);
+    parts.headers = outer;
+    parts.entity = subject;
 }
 
 /// A stored key with what it says about itself at `now`.

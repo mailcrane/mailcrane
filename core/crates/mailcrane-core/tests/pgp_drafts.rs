@@ -155,9 +155,15 @@ impl World {
 
     /// Stores `raw` as a downloaded message in `folder`.
     fn stored(&self, folder: FolderId, uid: u32, raw: &[u8]) -> MessageId {
+        let id = self.header_only(folder, uid, raw);
+        self.store.store_body(id, raw, NOW).expect("body");
+        id
+    }
+
+    /// Stores the header row of `raw` in `folder`, its body not downloaded yet.
+    fn header_only(&self, folder: FolderId, uid: u32, raw: &[u8]) -> MessageId {
         let parsed = parse_message(raw).expect("parses");
-        let id = self
-            .store
+        self.store
             .upsert_message_header(&NewMessageHeader {
                 folder_id: folder,
                 uid,
@@ -178,9 +184,7 @@ impl World {
                 has_attachments: false,
                 snippet: String::new(),
             })
-            .expect("header");
-        self.store.store_body(id, raw, NOW).expect("body");
-        id
+            .expect("header")
     }
 
     /// `message` encrypted to alice's key only, as another client would make it.
@@ -235,9 +239,14 @@ async fn an_encrypted_draft_reaches_the_server_encrypted_to_the_sender_only() {
     let parsed = parse_message(raw).expect("parses");
     assert_eq!(
         parsed.subject.as_deref(),
-        Some("Plans"),
-        "the Subject stays"
+        Some("..."),
+        "the Subject is hidden (RFC 9788 §4.2.1)"
     );
+    let outer_headers = &raw[..raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("headers")];
+    assert!(!contains(outer_headers, "Plans"), "no subject in the clear");
     assert!(contains(raw, "multipart/encrypted"));
 
     // alice reads it with her own key.
@@ -247,6 +256,10 @@ async fn an_encrypted_draft_reaches_the_server_encrypted_to_the_sender_only() {
     let content = opened.content.expect("decrypts");
     assert_eq!(content.kind, ContentKind::Entity);
     assert!(contains(&content.bytes, CANARY));
+    assert!(
+        contains(&content.bytes, "Subject: Plans\r\n"),
+        "the Subject is a protected header inside"
+    );
 
     // bob, a recipient of the message once it's sent, can't read the draft.
     let mut bobs = || Secrets {
@@ -390,15 +403,52 @@ async fn an_encrypted_copy_changed_elsewhere_stays_on_the_server() {
     let ours = w.store.get_draft(id).expect("read").expect("draft");
     let their_uid = 2;
     assert_ne!(ours.server_uid, Some(their_uid));
-    let message = w.stored(w.folder(Some(FolderRole::Drafts)), their_uid, &theirs);
+    let drafts_folder = w.folder(Some(FolderRole::Drafts));
+    // Without its body, it isn't taken for ours.
+    let message = w.header_only(drafts_folder, their_uid, &theirs);
+    assert!(matches!(
+        open_draft_protected(&w.store, &w.kw, message, NOW + 2),
+        Err(DraftError::BodyNotDownloaded)
+    ));
+    w.store.store_body(message, &theirs, NOW).expect("body");
     let opened = open_draft_protected(&w.store, &w.kw, message, NOW + 2).expect("opens");
     assert_ne!(opened, id);
+    // Opened again, it's the same conflict copy, not another one.
+    let again = open_draft_protected(&w.store, &w.kw, message, NOW + 3).expect("opens");
+    assert_eq!(again, opened);
+    assert_eq!(w.store.list_drafts(w.account).expect("drafts").len(), 2);
     let copy = w.store.get_draft(opened).expect("read").expect("draft");
     assert!(copy.is_conflict);
     assert!(copy.fields.body.contains(CANARY));
     assert_ne!(copy.message_id_header, ours.message_id_header);
     let ours_after = w.store.get_draft(id).expect("read").expect("draft");
     assert!(ours_after.fields.body.contains("second"), "ours unchanged");
+}
+
+/// A draft whose PGP/MIME structure is broken (one part, not RFC 3156 §4's two) counts as
+/// encrypted: it doesn't open, rather than as a plain draft whose text is the armor, which an
+/// edit would then upload in the clear over the real one.
+#[tokio::test]
+async fn a_malformed_encrypted_draft_does_not_open_as_a_plain_one() {
+    let w = world(true).await;
+    let raw = format!(
+        "From: {USER}\r\nSubject: Broken\r\nMessage-ID: <broken@example.org>\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/encrypted; \
+         protocol=\"application/pgp-encrypted\"; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: application/octet-stream\r\n\r\n\
+         -----BEGIN PGP MESSAGE-----\r\n\r\nwcBMA\r\n-----END PGP MESSAGE-----\r\n--b--\r\n"
+    );
+    let message = w.stored(w.folder(Some(FolderRole::Drafts)), 9, raw.as_bytes());
+
+    assert!(matches!(
+        open_draft(&w.store, message, NOW),
+        Err(DraftError::Locked)
+    ));
+    assert!(matches!(
+        open_draft_protected(&w.store, &w.kw, message, NOW),
+        Err(DraftError::Locked)
+    ));
+    assert!(w.store.list_drafts(w.account).expect("drafts").is_empty());
 }
 
 /// An encrypted draft another client saved with protected headers (RFC 9788 §2: the outer
@@ -436,6 +486,22 @@ async fn an_encrypted_draft_with_protected_headers_opens_with_its_real_subject()
     let reply =
         prepare_reply_protected(&w.store, &w.kw, message, ReplyKind::Reply, "x").expect("ready");
     assert_eq!(reply.subject, "Re: The real plan");
+
+    // Edited and uploaded again, its subject stays hidden (#1581 review).
+    let mut edited = draft.fields.clone();
+    edited.body = format!("{CANARY}\nand more\n");
+    save_draft(&w.store, w.account, Some(id), &edited, NOW + 1).expect("saved");
+    w.upload(NOW + 1).await;
+    let copies = w.server_drafts().await;
+    let copy = copies
+        .iter()
+        .find(|c| contains(c, "multipart/encrypted"))
+        .expect("uploaded encrypted");
+    assert!(!contains(copy, "The real plan"), "no subject in the clear");
+    assert_eq!(
+        parse_message(copy).expect("parses").subject.as_deref(),
+        Some("...")
+    );
 }
 
 /// A reply to an inline-PGP encrypted message (a text/plain body holding a PGP MESSAGE block)

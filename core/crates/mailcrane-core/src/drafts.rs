@@ -11,7 +11,6 @@
 use std::collections::BTreeSet;
 
 use mailcrane_imap::{AppendFlags, ChangeError, ImapError, Session, SystemFlag};
-use mailcrane_mime::protected::{protection, InlineKind, Protection};
 use mailcrane_mime::{
     build_message, new_message_id, parse_address_list, parse_message, Address, OutgoingMessage,
     TransferEncoding,
@@ -118,15 +117,7 @@ fn fields_of(raw: &[u8]) -> DraftFields {
     }
 }
 
-/// Whether `raw` is an encrypted message: PGP/MIME (RFC 3156 §4) or an
-/// inline `-----BEGIN PGP MESSAGE-----` body (RFC 4880 §6.2).
-pub(crate) fn is_encrypted(raw: &[u8]) -> bool {
-    match protection(raw) {
-        Ok(Protection::Encrypted(_)) => true,
-        Ok(Protection::Inline(i)) => i.kind == InlineKind::Encrypted,
-        _ => false,
-    }
-}
+pub(crate) use crate::sync::is_encrypted;
 
 /// What an encrypted message decrypts to with the user's own keys, or
 /// `None` when it can't be decrypted (see [`DraftError::Locked`]). It stays
@@ -219,29 +210,43 @@ fn open_draft_with(
         .and_then(|r| parse_message(r).ok())
         .and_then(|p| p.message_id)
         .or(header.details.message_id_header.clone());
+    let folder = store
+        .get_folder(header.details.folder_id)?
+        .ok_or(DraftError::NotFound)?;
+    let account = folder.details.account_id;
+    let uid = header.details.uid;
+    // The draft linked to this very server copy: ours, or a conflict copy
+    // opened from it before (#1581 review), so a second open adds none.
+    if let Some(linked) = store
+        .list_drafts(account)?
+        .into_iter()
+        .find(|d| d.server_folder_id == Some(folder.id) && d.server_uid == Some(uid))
+    {
+        return Ok(linked.id);
+    }
     let existing = known_id
         .as_deref()
         .map(|id| store.find_draft(id))
         .transpose()?
         .flatten();
-    // Another device's encrypted copy of a draft this device has too: the
-    // upload left it on the server, as it couldn't decrypt it there (see
-    // `upload_one`). It opens as a conflict copy, so its edits aren't hidden
-    // behind the local draft that shares its Message-ID.
-    let foreign_copy = existing.as_ref().is_some_and(|d| {
-        d.server_folder_id == Some(header.details.folder_id)
-            && d.server_uid.is_some_and(|uid| uid != header.details.uid)
-            && raw.as_deref().is_some_and(is_encrypted)
+    // Another copy of a draft this device has, under the same Message-ID.
+    let other_copy = existing.as_ref().is_some_and(|d| {
+        d.server_folder_id == Some(folder.id) && d.server_uid.is_some_and(|u| u != uid)
     });
+    // Its body decides what it is, so it waits for the body rather than open
+    // our draft in its place.
+    if other_copy && raw.is_none() {
+        return Err(DraftError::BodyNotDownloaded);
+    }
+    // Another device's encrypted copy: the upload left it on the server, as it
+    // couldn't decrypt it there (see `upload_one`). It opens as a conflict
+    // copy, so its edits aren't hidden behind the local draft.
+    let foreign_copy = other_copy && raw.as_deref().is_some_and(is_encrypted);
     if let Some(existing) = existing.filter(|_| !foreign_copy) {
         return Ok(existing.id);
     }
-    let folder = store
-        .get_folder(header.details.folder_id)?
-        .ok_or(DraftError::NotFound)?;
     let raw = raw.ok_or(DraftError::BodyNotDownloaded)?;
     let fields = fields_from_server(store, kw, &raw).ok_or(DraftError::Locked)?;
-    let account = folder.details.account_id;
     let message_id = match known_id {
         Some(id) if !foreign_copy => id,
         _ => fresh_message_id(store, account)?,
@@ -252,7 +257,7 @@ fn open_draft_with(
         &message_id,
         ServerCopy {
             folder: folder.id,
-            uid: header.details.uid,
+            uid,
         },
         foreign_copy,
         now,
@@ -351,7 +356,7 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
             // Tried again with the backoff, so a key imported later uploads
             // it without an edit.
             ProtectError::NoOwnKey => ChangeError::Refused { transient: true },
-            // No own key, too large or unbuildable: it waits for a change.
+            // Too large or unbuildable: it waits for a change.
             _ => ChangeError::Refused { transient: false },
         });
     }

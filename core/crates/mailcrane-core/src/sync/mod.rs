@@ -4,6 +4,8 @@ mod convert;
 pub mod follow;
 mod incremental;
 mod initial;
+
+pub(crate) use initial::is_encrypted;
 mod jmap;
 mod live;
 mod local;
