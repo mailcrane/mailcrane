@@ -9,7 +9,8 @@
 //! `WWW-Authenticate`), or a 200 whose JSON object has `capabilities` with
 //! `urn:ietf:params:jmap:core`. A redirect is followed, at most 3 hops, only
 //! to `https:` and only to a host of the same site as the one first probed
-//! ([`same_site`]); the URL that answered is offered as the session URL.
+//! ([`same_site`]); the URL first probed is offered as the session URL, and
+//! `check_jmap_account` follows the redirects again with its own rules.
 //!
 //! Trust is that of the IMAP sources ([`super::wellknown`], [`super::srv`]):
 //! a domain that is itself a listed public or hosting suffix gets no
@@ -19,9 +20,10 @@
 //! `check_jmap_account` (#1191).
 
 use mailcrane_mime::org;
+use tokio::time::Instant;
 
 use super::dns::{parse_srv, RecordType};
-use super::{mx, valid_host, DnsResolver, HttpFetcher};
+use super::{mx, valid_host, DiscoveryError, DnsResolver, HttpFetcher};
 
 /// Where a JMAP server was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,16 +37,21 @@ pub enum JmapSource {
 /// A JMAP server to offer the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredJmap {
-    /// The URL that answered as a JMAP session resource: what setup puts in
-    /// the server field.
+    /// The `/.well-known/jmap` URL probed, which answered (perhaps through
+    /// redirects) as a JMAP session resource: what setup puts in the server
+    /// field.
     pub session_url: String,
-    /// Its host, to show the user before any password is sent.
+    /// Its host, with the port when it isn't 443, to show the user before
+    /// any password is sent.
     pub host: String,
     pub source: JmapSource,
 }
 
 /// Most redirects followed from the first URL (as [`super::fetch`] does).
 const MAX_REDIRECTS: usize = 3;
+
+/// Most SRV targets probed, in order.
+const MAX_SRV_TARGETS: usize = 3;
 
 /// The capability every JMAP session object lists (RFC 8620 §2).
 const CORE_CAPABILITY: &str = "urn:ietf:params:jmap:core";
@@ -83,36 +90,52 @@ pub fn same_site(origin: &str, host: &str) -> bool {
     }
 }
 
-/// Probes `start` and follows its redirects; the URL that answered as a
-/// JMAP session resource, if one did.
-async fn probe_chain<F: HttpFetcher>(start: url::Url, http: &F) -> Option<url::Url> {
-    let origin = start.host_str()?.to_owned();
-    let mut current = start;
+/// Probes `start` and follows its redirects; whether a URL along the way
+/// answered as a JMAP session resource.
+async fn probe_chain<F: HttpFetcher>(start: &url::Url, http: &F) -> bool {
+    let Some(origin) = start.host_str() else {
+        return false;
+    };
+    let mut current = start.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let reply = http.probe(&current).await.ok()?;
+        let Ok(reply) = http.probe(&current).await else {
+            return false;
+        };
         match reply.status {
-            401 => return Some(current),
-            200..=299 => return is_session(&reply.body).then_some(current),
+            401 => return true,
+            200..=299 => return is_session(&reply.body),
             301 | 302 | 303 | 307 | 308 => {
-                let next = current.join(reply.location.as_deref()?).ok()?;
+                let Some(next) = reply.location.as_deref().and_then(|l| current.join(l).ok())
+                else {
+                    return false;
+                };
                 let allowed = next.scheme() == "https"
                     && next.username().is_empty()
                     && next.password().is_none()
-                    && matches!(next.host(), Some(url::Host::Domain(h)) if same_site(&origin, h));
+                    && matches!(next.host(), Some(url::Host::Domain(h)) if same_site(origin, h));
                 if !allowed {
-                    return None;
+                    return false;
                 }
                 current = next;
             }
-            _ => return None,
+            _ => return false,
         }
     }
-    None
+    false
 }
 
+/// The server to offer when `url` answered. The URL offered is the one
+/// first probed, not a redirect target: `check_jmap_account` follows the
+/// redirects again under its own credential rules (#1172, #1177), and the
+/// host it binds the credentials to is the one the user is shown. A port
+/// other than 443 is shown with the host.
 fn found(url: url::Url, source: JmapSource) -> Option<DiscoveredJmap> {
+    let host = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str()?),
+        None => url.host_str()?.to_owned(),
+    };
     Some(DiscoveredJmap {
-        host: url.host_str()?.to_owned(),
+        host,
         session_url: url.into(),
         source,
     })
@@ -124,11 +147,15 @@ async fn well_known<F: HttpFetcher>(domain: &str, http: &F) -> Option<Discovered
         return None;
     }
     let url = url::Url::parse(&format!("https://{domain}/.well-known/jmap")).ok()?;
-    found(probe_chain(url, http).await?, JmapSource::WellKnown)
+    if !probe_chain(&url, http).await {
+        return None;
+    }
+    found(url, JmapSource::WellKnown)
 }
 
-/// The first usable `_jmap._tcp.<domain>` target, probed at its
-/// `/.well-known/jmap`. `.` or port 0 means no service (RFC 2782).
+/// The `_jmap._tcp.<domain>` targets in order (RFC 2782), each probed at
+/// its `/.well-known/jmap` until one answers. `.` or port 0 means no
+/// service.
 async fn srv<F: HttpFetcher, R: DnsResolver>(
     domain: &str,
     http: &F,
@@ -140,26 +167,42 @@ async fn srv<F: HttpFetcher, R: DnsResolver>(
     let answer = dns
         .query(&format!("_jmap._tcp.{domain}"), RecordType::Srv)
         .await?;
-    let target = parse_srv(&answer)?
-        .into_iter()
-        .find(|s| s.port != 0 && valid_host(&s.target))?;
-    let url = url::Url::parse(&format!(
-        "https://{}:{}/.well-known/jmap",
-        target.target, target.port
-    ))
-    .ok()?;
-    found(probe_chain(url, http).await?, JmapSource::Srv)
+    for target in parse_srv(&answer)?.into_iter().take(MAX_SRV_TARGETS) {
+        if target.port == 0 || !valid_host(&target.target) {
+            continue;
+        }
+        let Ok(url) = url::Url::parse(&format!(
+            "https://{}:{}/.well-known/jmap",
+            target.target, target.port
+        )) else {
+            continue;
+        };
+        if probe_chain(&url, http).await {
+            return found(url, JmapSource::Srv);
+        }
+    }
+    None
 }
 
 /// A JMAP server for `domain`: its own well-known URL first, then SRV. Both
-/// run together; the caller bounds the time.
+/// run together, each until `deadline`, so one that never answers doesn't
+/// lose what the other found. `Timeout` only when neither found a server
+/// and one ran out of time.
 pub async fn lookup_jmap<F: HttpFetcher, R: DnsResolver>(
     domain: &str,
     http: &F,
     dns: &R,
-) -> Option<DiscoveredJmap> {
-    let (a, b) = tokio::join!(well_known(domain, http), srv(domain, http, dns));
-    a.or(b)
+    deadline: Instant,
+) -> Result<DiscoveredJmap, DiscoveryError> {
+    let (a, b) = tokio::join!(
+        tokio::time::timeout_at(deadline, well_known(domain, http)),
+        tokio::time::timeout_at(deadline, srv(domain, http, dns)),
+    );
+    match (a, b) {
+        (Ok(Some(found)), _) | (_, Ok(Some(found))) => Ok(found),
+        (Err(_), _) | (_, Err(_)) => Err(DiscoveryError::Timeout),
+        _ => Err(DiscoveryError::NotFound),
+    }
 }
 
 #[cfg(test)]
@@ -265,7 +308,7 @@ mod tests {
     const WELL_KNOWN: &str = "https://example.org/.well-known/jmap";
 
     async fn lookup(http: &FakeProbe, dns: &FakeDns) -> Option<DiscoveredJmap> {
-        lookup_jmap("example.org", http, dns).await
+        lookup_jmap("example.org", http, dns, far()).await.ok()
     }
 
     #[tokio::test]
@@ -277,7 +320,10 @@ mod tests {
             .answer(WELL_KNOWN, 307, Some("/jmap/session"), b"")
             .answer(session, 401, None, b"");
         let found = lookup(&http, &FakeDns::default()).await.expect("jmap");
-        assert_eq!(found.session_url, session);
+        assert_eq!(
+            found.session_url, WELL_KNOWN,
+            "the probed URL, not the target"
+        );
         assert_eq!(found.host, "example.org");
         assert_eq!(found.source, JmapSource::WellKnown);
         assert_eq!(http.seen(), [WELL_KNOWN, session]);
@@ -331,7 +377,7 @@ mod tests {
                 .answer(WELL_KNOWN, 301, Some(target), b"")
                 .answer(target, 401, None, b"");
             let found = lookup(&http, &FakeDns::default()).await.expect(target);
-            assert_eq!(found.session_url, target);
+            assert_eq!(found.session_url, WELL_KNOWN, "{target}");
         }
 
         // http:, another registrable domain, credentials in the URL, an IP
@@ -365,7 +411,7 @@ mod tests {
         };
         let three = chain(3);
         let found = lookup(&three, &FakeDns::default()).await.expect("3 hops");
-        assert_eq!(found.session_url, hop(3));
+        assert_eq!(found.session_url, WELL_KNOWN);
         let four = chain(4);
         assert_eq!(lookup(&four, &FakeDns::default()).await, None);
         assert_eq!(four.seen().len(), 4, "the fourth redirect isn't followed");
@@ -381,7 +427,7 @@ mod tests {
         let http = FakeProbe::default().answer(at, 401, None, b"");
         let found = lookup(&http, &dns).await.expect("jmap");
         assert_eq!(found.session_url, at);
-        assert_eq!(found.host, "jmap.provider.net");
+        assert_eq!(found.host, "jmap.provider.net:8443");
         assert_eq!(found.source, JmapSource::Srv);
 
         // The well-known answer wins over SRV.
@@ -410,12 +456,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn srv_targets_are_tried_in_order_until_one_answers() {
+        let dns = FakeDns::default().srv(
+            "_jmap._tcp.example.org",
+            &[
+                srv_record(10, 1, 443, "backup.example.org"),
+                srv_record(0, 1, 443, "down.example.org"),
+            ],
+        );
+        let down = "https://down.example.org/.well-known/jmap";
+        let backup = "https://backup.example.org/.well-known/jmap";
+        let http = FakeProbe::default().answer(backup, 401, None, b"");
+        let found = lookup(&http, &dns).await.expect("jmap");
+        assert_eq!(found.session_url, backup);
+        assert_eq!(found.host, "backup.example.org", "443 isn't shown");
+        let seen = http.seen();
+        let at = |u: &str| seen.iter().position(|s| s == u).expect(u);
+        assert!(at(down) < at(backup), "{seen:?}");
+    }
+
+    /// Far enough that no test without a paused clock reaches it.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_lookup_that_never_answers_keeps_what_the_other_found() {
+        let at = "https://jmap.provider.net/.well-known/jmap";
+        let dns = FakeDns::default().srv(
+            "_jmap._tcp.example.org",
+            &[srv_record(0, 1, 443, "jmap.provider.net")],
+        );
+        // The well-known answers; the SRV target hangs.
+        let http = FakeProbe::default()
+            .answer(WELL_KNOWN, 401, None, b"")
+            .hang(at);
+        let found = discover_jmap_with("ana@example.org", &http, &dns)
+            .await
+            .expect("well-known");
+        assert_eq!(found.source, JmapSource::WellKnown);
+
+        // The SRV target answers; the well-known hangs.
+        let http = FakeProbe::default()
+            .answer(at, 401, None, b"")
+            .hang(WELL_KNOWN);
+        let found = discover_jmap_with("ana@example.org", &http, &dns)
+            .await
+            .expect("srv");
+        assert_eq!(found.source, JmapSource::Srv);
+    }
+
+    #[tokio::test]
     async fn a_suffix_domain_gets_no_well_known_probe() {
         // #1181, #1257: a stranger can claim a host there.
         for domain in ["herokuapp.com", "co.uk", "duckdns.org"] {
             let http = FakeProbe::default();
             let dns = FakeDns::default();
-            assert_eq!(lookup_jmap(domain, &http, &dns).await, None);
+            assert_eq!(lookup_jmap(domain, &http, &dns, far()).await.ok(), None);
             assert!(http.seen().is_empty(), "{domain}: {:?}", http.seen());
         }
     }

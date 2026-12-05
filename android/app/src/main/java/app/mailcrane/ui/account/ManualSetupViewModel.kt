@@ -169,7 +169,18 @@ class ManualSetupViewModel
         fun onPasswordChange(value: String) = edit(Field.PASSWORD) { copy(password = value) }
 
         fun onJmapChange(value: Boolean) =
-            _state.update { it.copy(jmap = value, fieldErrors = emptyMap(), error = null) }
+            _state.update {
+                val found = it.found
+                // Choosing between found JMAP and IMAP (#1652) also picks the username: the full address for
+                // JMAP, the found one for IMAP. The form keeps what the user typed.
+                val username =
+                    if (it.step == SetupStep.CONFIRM && found != null && it.foundJmap != null) {
+                        if (value) it.email.trim() else found.username
+                    } else {
+                        it.username
+                    }
+                it.copy(jmap = value, username = username, fieldErrors = emptyMap(), error = null)
+            }
 
         // The core reports a bad JMAP server under the incoming-server field.
         fun onJmapServerChange(value: String) = edit(Field.IMAP_HOST) { copy(jmapServer = value) }
@@ -409,22 +420,25 @@ class ManualSetupViewModel
 
         /**
          * The confirm step for what was found: JMAP chosen when there is one (#1652), with its session URL in
-         * the JMAP server field; IMAP and SMTP filled in beneath, when found, for the user to pick instead.
+         * the JMAP server field and the full address as its username; IMAP and SMTP filled in beneath, when
+         * found, for the user to pick instead. Mail that Google handles keeps IMAP chosen, with its sign-in
+         * button: Google serves no JMAP, so a 401 from the domain's own website is no reason to hide it.
          */
         private fun ManualSetupUiState.withFound(
             found: DiscoveredSettings?,
             jmap: DiscoveredJmapSettings?,
             email: String,
         ): ManualSetupUiState {
+            val chooseJmap = jmap != null && found?.handledByGoogle != true
             val base =
                 copy(
                     discovering = false,
                     step = SetupStep.CONFIRM,
                     found = found,
                     foundJmap = jmap,
-                    jmap = jmap != null,
+                    jmap = chooseJmap,
                     jmapServer = jmap?.sessionUrl ?: jmapServer,
-                    username = found?.username ?: username.ifBlank { email },
+                    username = if (chooseJmap) email else found?.username ?: username.ifBlank { email },
                 )
             return if (found == null) {
                 base

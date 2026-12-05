@@ -317,8 +317,5 @@ pub async fn discover_jmap_with<F: HttpFetcher, R: DnsResolver>(
     dns: &R,
 ) -> Result<DiscoveredJmap, DiscoveryError> {
     let email = Email::parse(email).ok_or(DiscoveryError::InvalidEmail)?;
-    tokio::time::timeout(TOTAL_BUDGET, jmap::lookup_jmap(&email.domain, http, dns))
-        .await
-        .map_err(|_| DiscoveryError::Timeout)?
-        .ok_or(DiscoveryError::NotFound)
+    jmap::lookup_jmap(&email.domain, http, dns, Instant::now() + TOTAL_BUDGET).await
 }

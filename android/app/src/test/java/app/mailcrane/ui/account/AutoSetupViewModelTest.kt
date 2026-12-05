@@ -273,6 +273,42 @@ class AutoSetupViewModelTest {
     }
 
     @Test
+    fun jmapLogsInWithTheAddressAndImapWithItsFoundUsername() {
+        // #1652 self-review: an IMAP source may name a username that isn't the address.
+        val core = FakeCore({ listOf(found.copy(username = "ana")) }, jmap = { foundJmap })
+        val vm = ManualSetupViewModel(core)
+        vm.typeCredentials()
+        vm.discover()
+        assertEquals("ana@example.org", vm.state.value.username)
+        vm.onJmapChange(false)
+        assertEquals("ana", vm.state.value.username)
+        vm.onJmapChange(true)
+        vm.submit()
+        assertEquals("ana@example.org", core.lastJmap?.username)
+
+        val imap = FakeCore({ listOf(found.copy(username = "ana")) }, jmap = { foundJmap })
+        val other = ManualSetupViewModel(imap)
+        other.typeCredentials()
+        other.discover()
+        other.onJmapChange(false)
+        other.submit()
+        assertEquals("ana", imap.lastConfig?.username)
+    }
+
+    @Test
+    fun mailGoogleHandlesKeepsImapChosenWithJmapOffered() {
+        // Google serves no JMAP: a 401 from the domain's website mustn't hide the Google sign-in.
+        val core = FakeCore({ listOf(found.copy(handledByGoogle = true)) }, jmap = { foundJmap })
+        val vm = ManualSetupViewModel(core, googleSignIn = true)
+        vm.onEmailChange("ana@example.org")
+        vm.discover()
+        val s = vm.state.value
+        assertEquals(SetupStep.CONFIRM, s.step)
+        assertEquals(foundJmap, s.foundJmap)
+        assertFalse(s.jmap)
+    }
+
+    @Test
     fun noJmapBehavesAsBefore() {
         // A failed JMAP lookup is no JMAP: IMAP setup goes on as before.
         val core = FakeCore({ listOf(found) }, jmap = { throw IllegalStateException("boom") })
