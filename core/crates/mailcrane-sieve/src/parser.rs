@@ -26,7 +26,9 @@ pub struct Limits {
     /// Bytes alone don't bound memory: a 4 MiB answer of `"a" "a" ...` is
     /// about 1M tokens, each an owned `String` (#1513). The largest real
     /// answer is a `LISTSCRIPTS` of `max_lines` lines of `"name" ACTIVE`,
-    /// 20 000 tokens; a `CAPABILITY` greeting is a few dozen.
+    /// 20 000 tokens; a `CAPABILITY` greeting is a few dozen. Raising
+    /// `max_lines` past 25 000 needs this raised too (2 per line). The
+    /// status line counts, so 0 refuses even a bare `OK`.
     pub max_tokens: usize,
 }
 
@@ -51,7 +53,8 @@ pub enum ParseError {
     /// A line is longer than [`Limits::max_line`].
     #[error("response line too long")]
     LineTooLong,
-    /// A literal, the line count or the whole response is over its limit.
+    /// A literal, the line count, the token count or the whole response is
+    /// over its limit.
     #[error("response too large")]
     TooLarge,
     /// Not valid ManageSieve.

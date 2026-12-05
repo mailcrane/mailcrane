@@ -24,7 +24,13 @@ fn fixtures_parse_completely() {
         if path.ends_with("getscript-quota.sieve") {
             assert_eq!(statuses, [Status::Ok, Status::No, Status::Bye]);
         }
+        if path.ends_with("listscripts-max.sieve") {
+            // #1513: the longest list the default limits allow fits the
+            // token cap.
+            let (r, _) = parse_response(&bytes).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            assert_eq!(r.data.len(), 10_000);
+        }
         seen += 1;
     }
-    assert_eq!(seen, 3);
+    assert_eq!(seen, 4);
 }
