@@ -3060,6 +3060,48 @@ async fn an_upgraded_slashed_folder_is_renamed_in_place() {
     );
 }
 
+/// #1434 review, round 2: a mailbox named "a/b" created after the upgrade
+/// shared nothing with the child "b" of "a": the child's mail and queued
+/// actions stay, and nothing is reported as reset.
+#[tokio::test]
+async fn a_slashed_mailbox_created_later_leaves_its_neighbour_alone() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_core::events::{CoreEvent, SyncErrorKind};
+    let s = setup_mailboxes(
+        &[("m1", "a", None), ("m2", "b", Some("m1"))],
+        vec![email("e2", "m2", "2026-11-21T08:00:00Z", true)],
+    )
+    .await;
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    let child = folder_of(&s, "m2");
+    j.sync_folder(child).await.expect("sync child");
+    let message = s.store.list_messages(child, 10, 0).expect("list")[0].id;
+    apply_action(&s.store, &[message], Action::Flag, 0, &NoListener).expect("flag");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 1);
+
+    s.server.add_mailbox("m3", "a/b", None);
+    j.refresh_mailboxes().await.expect("refresh again");
+    assert_ne!(folder_of(&s, "m3"), child);
+    assert_eq!(subjects(&s.store, child), ["Subject e2"], "kept");
+    assert_eq!(
+        s.store.count_pending_ops(s.account).expect("count"),
+        1,
+        "still queued"
+    );
+    let reset = events.0.lock().expect("lock").iter().any(|e| {
+        matches!(
+            e,
+            CoreEvent::ActionFailed {
+                reason: SyncErrorKind::FolderReset,
+                ..
+            }
+        )
+    });
+    assert!(!reset, "no action failed");
+}
+
 /// #1434 review: an install whose one "a/b" folder held both the child
 /// "b"'s mail and the mailbox named "a/b"'s, mapped to the child, fills
 /// that folder again, so the other mailbox's mail leaves it for its own.

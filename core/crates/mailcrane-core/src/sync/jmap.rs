@@ -24,6 +24,10 @@ use std::collections::{BTreeSet, HashMap};
 const EMAIL: &str = "Email";
 /// The `Mailbox` data type's state key in the store.
 const MAILBOX: &str = "Mailbox";
+/// Kept in `jmap_state` beside the data types' states: set once the account's mailboxes
+/// were refreshed with escaped paths, so [`merged_by_a_slash`] runs on its first refresh
+/// after the upgrade only (#1434 review). Never a JMAP data type's name.
+const ESCAPED_PATHS: &str = "mailcrane:escaped-paths";
 /// Failed first syncs in a row after which a folder that holds some mail counts as synced (#1347).
 const FIRST_SYNC_GIVE_UP: u32 = 3;
 /// Ids per `Email/get` call.
@@ -717,12 +721,25 @@ impl<'a> JmapSyncer<'a> {
             .into_iter()
             .map(|f| (f.id, f.details.remote_name))
             .collect();
+        // Before #1434, a mailbox named "a/b" and the child "b" of "a" could share a folder; only
+        // the first refresh since can tell. Later, a new mailbox named "a/b" looks the same but
+        // shared nothing: its neighbour's mail and queued actions stay (#1434 review).
+        let upgrading = self
+            .store
+            .jmap_state(self.account, ESCAPED_PATHS)?
+            .is_none();
         let applied = self.store.apply_jmap_mailboxes(self.account, &rows)?;
-        for folder in merged_by_a_slash(&rows, &applied.ids, &before) {
-            self.forget_and_report(folder)?;
+        if upgrading {
+            for folder in merged_by_a_slash(&rows, &applied.ids, &before) {
+                self.forget_and_report(folder)?;
+            }
         }
         // Only once the list is saved: a failure asks for it again.
         self.store.set_jmap_state(self.account, MAILBOX, &state)?;
+        if upgrading {
+            self.store
+                .set_jmap_state(self.account, ESCAPED_PATHS, "1")?;
+        }
         for folder in applied.removed.iter().chain(&applied.renamed) {
             self.listener
                 .on_event(CoreEvent::FolderChanged { folder_id: *folder });
@@ -1469,40 +1486,38 @@ fn leaf(path: &str) -> &str {
 
 /// The folders that may hold two mailboxes' mail since before #1434, when
 /// paths joined raw names: a mailbox named `a/b` and the child `b` of `a`
-/// shared one `a/b` folder. That happens on the first refresh after the
-/// upgrade, when such a mailbox's folder is new or leaves the unescaped
-/// path, while another listed mailbox is at that path: both folders that
-/// existed `before` (folder → path) are returned, to fill again from the
-/// server.
+/// shared one `a/b` folder. Run on the first refresh after the upgrade only
+/// (the caller's to check: later, a new mailbox named `a/b` looks the same).
+/// Mailboxes whose old, unescaped paths are equal shared a folder if one of
+/// their folders was still at that path `before` (folder → path): their
+/// folders that existed `before` are returned, to fill again from the
+/// server. Comparing the old paths, not an old path against the new ones,
+/// keeps a name holding `%` from matching another (#1434 review), and finds
+/// the merge again on a retry after a failed refresh, while the old folder
+/// still has its path.
 fn merged_by_a_slash(
     rows: &[(String, NewFolder)],
     ids: &[(String, FolderId)],
     before: &HashMap<FolderId, String>,
 ) -> BTreeSet<FolderId> {
     let folder_of: HashMap<&str, FolderId> = ids.iter().map(|(id, f)| (id.as_str(), *f)).collect();
-    let at_path: HashMap<&str, FolderId> = rows
-        .iter()
-        .filter_map(|(id, f)| Some((f.remote_name.as_str(), *folder_of.get(id.as_str())?)))
-        .collect();
-    let mut merged = BTreeSet::new();
+    let mut by_old_path: HashMap<String, Vec<FolderId>> = HashMap::new();
     for (id, f) in rows {
-        let Some(&folder) = folder_of.get(id.as_str()) else {
-            continue;
-        };
-        let raw = jmap_path_names(&f.remote_name).join("/");
-        if raw == f.remote_name {
-            continue;
+        if let Some(&folder) = folder_of.get(id.as_str()) {
+            by_old_path
+                .entry(jmap_path_names(&f.remote_name).join("/"))
+                .or_default()
+                .push(folder);
         }
-        if before.get(&folder).is_some_and(|old| *old != raw) {
-            continue;
-        }
-        let Some(&other) = at_path.get(raw.as_str()) else {
-            continue;
-        };
-        for found in [folder, other] {
-            if before.contains_key(&found) {
-                merged.insert(found);
-            }
+    }
+    let mut merged = BTreeSet::new();
+    for (old_path, folders) in by_old_path {
+        let shared = folders.len() > 1
+            && folders
+                .iter()
+                .any(|f| before.get(f).is_some_and(|p| *p == old_path));
+        if shared {
+            merged.extend(folders.into_iter().filter(|f| before.contains_key(f)));
         }
     }
     merged
@@ -1562,8 +1577,77 @@ fn unescape_segment(segment: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod path_tests {
-    use super::{escape_segment, jmap_path_names, unescape_segment};
+    use super::{escape_segment, jmap_path_names, merged_by_a_slash, unescape_segment};
+    use mailcrane_store::{AccountId, FolderId, NewFolder};
     use proptest::prelude::*;
+    use std::collections::HashMap;
+
+    /// Mailbox `id` at (new, escaped) `path`, in folder `folder`.
+    fn row(id: &str, path: &str) -> (String, NewFolder) {
+        let f = NewFolder {
+            account_id: AccountId(1),
+            remote_name: path.into(),
+            display_name: String::new(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        };
+        (id.into(), f)
+    }
+
+    fn merged(listed: &[(&str, &str, i64)], before: &[(i64, &str)]) -> Vec<i64> {
+        let rows: Vec<_> = listed.iter().map(|(id, path, _)| row(id, path)).collect();
+        let ids: Vec<_> = listed
+            .iter()
+            .map(|(id, _, f)| ((*id).to_string(), FolderId(*f)))
+            .collect();
+        let before: HashMap<_, _> = before
+            .iter()
+            .map(|(f, p)| (FolderId(*f), (*p).to_string()))
+            .collect();
+        merged_by_a_slash(&rows, &ids, &before)
+            .into_iter()
+            .map(|f| f.0)
+            .collect()
+    }
+
+    /// #1434 review: mailboxes share a folder only if their old paths were equal; a `%` in a
+    /// name neither makes nor hides a match.
+    #[test]
+    fn only_mailboxes_with_one_old_path_shared_a_folder() {
+        // Child "b" of "a" kept folder 2 at "a/b"; the one named "a/b" is new (3).
+        assert_eq!(
+            merged(&[("m2", "a/b", 2), ("m3", "a%2Fb", 3)], &[(2, "a/b")]),
+            [2]
+        );
+        // Retried after a failed refresh: both folders exist, the old one at its old path.
+        assert_eq!(
+            merged(
+                &[("m2", "a/b", 2), ("m3", "a%2Fb", 3)],
+                &[(2, "a/b"), (3, "a%2Fb")]
+            ),
+            [2, 3]
+        );
+        // A name holding "%" (old path "a/b%" for both).
+        assert_eq!(
+            merged(
+                &[("m2", "a/b%25", 2), ("m3", "a%2Fb%25", 3)],
+                &[(2, "a/b%")]
+            ),
+            [2]
+        );
+        // Named literally "a%2Fb" (old path "a%2Fb") and named "a/b" (old path "a/b"): apart.
+        assert!(merged(
+            &[("z", "a%252Fb", 1), ("x", "a%2Fb", 2)],
+            &[(1, "a%2Fb"), (2, "a/b")]
+        )
+        .is_empty());
+    }
 
     #[test]
     fn names_with_a_slash_or_percent_are_escaped() {
