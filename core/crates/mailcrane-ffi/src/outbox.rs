@@ -227,9 +227,11 @@ pub(crate) async fn send_via_outbox_with(
             })
         }
         // Failed before anything was sent (no password, no server): an
-        // error, whether or not the row could be taken back out; one left
-        // behind stays failed and is never retried by itself, so compose
-        // keeping the draft can't send it twice (#1493 review).
+        // error, whether or not the row could be taken back out, since
+        // Android reads only `queued` and would say "sent" (#1493 review).
+        // A row left behind stays failed: the background sender never tries
+        // it, only Retry in the Outbox does, so it's sent twice only if the
+        // user sends both copies.
         Err(NotPrepared::Recorded(SendOutcome::Failed { error })) => {
             delete_quietly(db_path, id);
             return Err(error.into());
@@ -246,9 +248,17 @@ pub(crate) async fn send_via_outbox_with(
                 partly_failed: false,
             })
         }
-        // Claimed and left `sending` (take_outbox can't take it): the store
-        // failed, so say so (#1493 review).
-        Err(NotPrepared::Unrecorded(_)) => return Err(core::SendError::Storage.into()),
+        // Claimed and left `sending`, which take_outbox can't take:
+        // `recover_interrupted` queues it again and the background sender
+        // tries it, so it's queued, and compose mustn't keep a copy to send
+        // twice (#1493 review).
+        Err(NotPrepared::Unrecorded(_)) => {
+            return Ok(SendResult {
+                rejected: Vec::new(),
+                queued: true,
+                partly_failed: false,
+            })
+        }
     };
     match outcome {
         SendOutcome::Sent { rejected } => Ok(SendResult {
