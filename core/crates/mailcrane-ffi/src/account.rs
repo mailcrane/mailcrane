@@ -574,11 +574,13 @@ pub(crate) async fn sign_in_again_with(
     crate::oauth::attach_with(secrets, &scope, sign_in_id, account_id)
         .map_err(|_| AddAccountError::SaveFailed)?;
     // Removed between that check and the attach (#1416): the refresh token
-    // just stored goes again. A read error counts as removed.
-    let still = Store::open(db_path)
+    // just stored goes again. A read error keeps it: a removal in this
+    // process left a tombstone that `attach_with` already honoured (#1508),
+    // and the removal deletes the secrets once more after the row (#1416).
+    let gone = Store::open(db_path)
         .and_then(|store| store.oauth_provider(mailcrane_store::AccountId(account_id)))
-        .is_ok_and(|provider| provider.is_some());
-    if !still {
+        .is_ok_and(|provider| provider.is_none());
+    if gone {
         let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(account_id);
         if secrets.delete(&key).is_err() {
             tracing::warn!(
@@ -1375,19 +1377,23 @@ pub(crate) fn remove_account_revoking(
     let cache = mailcrane_core::oauth::token_cache();
     let scope = store.cache_scope().to_owned();
     cache.remove_account(&scope, account_id);
+    // A failed removal lifts the tombstone only while the row is still
+    // there: another removal (a double tap) may have deleted it meanwhile.
+    let failed = || {
+        if matches!(store.get_account(id), Ok(Some(_))) {
+            cache.removal_failed(&scope, account_id);
+        }
+        RemoveAccountFailure::Storage
+    };
     if mailcrane_core::secrets::delete_account_secrets(secrets, account_id).is_err() {
         // The account stays, so it may keep tokens again.
-        cache.removal_failed(&scope, account_id);
-        return Err(RemoveAccountFailure::Storage);
+        return Err(failed());
     }
     match store.delete_account(id) {
         Ok(true) => {}
         // Already gone: the tombstone stays.
         Ok(false) => return Err(RemoveAccountFailure::NotFound),
-        Err(_) => {
-            cache.removal_failed(&scope, account_id);
-            return Err(RemoveAccountFailure::Storage);
-        }
+        Err(_) => return Err(failed()),
     }
     // A write that raced the first pass (a password update finishing its
     // check, #1416) is removed here. The row is gone, so a failure is only

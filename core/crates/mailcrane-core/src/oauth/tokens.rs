@@ -99,9 +99,12 @@ impl TokenCache {
         let mut inner = self.lock();
         if inner.removed.contains(&key) {
             drop(inner);
-            if secrets
-                .delete(&SecretKey::oauth_refresh_token(account))
-                .is_err()
+            // Only a token this save wrote: one already stored is the
+            // removal's to delete, and stays if the removal fails.
+            if tokens.refresh_token.is_some()
+                && secrets
+                    .delete(&SecretKey::oauth_refresh_token(account))
+                    .is_err()
             {
                 tracing::warn!(account, "couldn't delete a removed account's token");
             }

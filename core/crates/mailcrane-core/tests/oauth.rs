@@ -3,7 +3,7 @@
 #![allow(clippy::expect_used)] // test helpers may panic
 
 use mailcrane_core::oauth::{begin, complete, OAuthError, OAuthProvider, TokenCache};
-use mailcrane_core::secrets::{SecretKey, SecretStore};
+use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
 use mailcrane_testkit::{FakeTokenEndpoint, MemorySecretStore};
 use std::time::Duration;
 
@@ -230,6 +230,29 @@ async fn a_removal_blocks_only_its_own_account_until_it_fails() {
         .save(&secrets, "file:b.db", 1, &sign_in(&server).await, 0)
         .expect("kept again");
     assert_eq!(cache.cached("file:b.db", 1, 60), Some(again));
+}
+
+/// #1508 review: a refresh with no new refresh token, finishing during a
+/// removal, leaves the stored one to the removal, so a removal that fails
+/// keeps a working account.
+#[tokio::test]
+async fn a_save_during_removal_deletes_only_a_token_it_wrote() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let key = SecretKey::oauth_refresh_token(1);
+    secrets
+        .put(&key, &Secret::from_string("stored".into()))
+        .expect("put");
+    let cache = TokenCache::new();
+    cache.remove_account("file:a.db", 1);
+    let mut tokens = sign_in(&server).await;
+    tokens.refresh_token = None;
+    assert_eq!(
+        cache.save(&secrets, "file:a.db", 1, &tokens, 0),
+        Err(OAuthError::ReauthRequired)
+    );
+    assert!(secrets.get(&key).expect("read").is_some(), "still stored");
+    assert_eq!(cache.cached("file:a.db", 1, 60), None);
 }
 
 /// #1508, RFC 7009 §2.1: the refresh token is posted with its type hint, and stops working.

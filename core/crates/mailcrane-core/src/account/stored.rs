@@ -263,6 +263,11 @@ async fn log_in(
         // login is tried, and the app asks the user to sign in again (#663).
         // Sign in again only if the refresh token is really gone (#740
         // review): an unknown provider, say, is a permanent login error.
+        // Removed while the refresh was out (#1508, #1416): gone, as before
+        // the login (#1452), not an authentication failure.
+        Err(CredentialError::ReauthRequired) if matches!(store.get_account(account), Ok(None)) => {
+            return Err(SyncErrorKind::NotFound)
+        }
         Err(CredentialError::ReauthRequired) => {
             return Err(match needs_sign_in(store, secrets, account) {
                 Ok(true) => SyncErrorKind::SignInAgain,

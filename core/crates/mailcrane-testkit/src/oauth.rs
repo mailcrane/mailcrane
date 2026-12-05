@@ -241,6 +241,13 @@ fn revoke(state: &Mutex<State>, body: &[u8]) -> (StatusCode, Vec<u8>) {
             b"<html><body>Service unavailable</body></html>".to_vec(),
         );
     }
+    // A public client must name itself (RFC 7009 §2.1, RFC 6749 §2.3.1).
+    if field("client_id").is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "invalid_client"}).to_string().into_bytes(),
+        );
+    }
     let token = field("token");
     s.refresh_tokens.retain(|t| t != &token);
     s.revoked.push((token, field("token_type_hint")));

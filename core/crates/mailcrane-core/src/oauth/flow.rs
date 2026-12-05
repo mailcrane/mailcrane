@@ -206,6 +206,8 @@ pub async fn revoke(
     let body = form(&[
         ("token", refresh_token),
         ("token_type_hint", "refresh_token"),
+        // A public client names itself (RFC 7009 §2.1, RFC 6749 §2.3.1).
+        ("client_id", &provider.client_id),
     ]);
     // Only the status is read: RFC 7009 §2.2 gives the body no meaning.
     let reply = post_form(endpoint, body, extra_roots, timeout).await?;
