@@ -17,13 +17,16 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
@@ -135,9 +138,16 @@ class ConversationContentTest {
             .assertIsDisplayed()
             .assert(hasClickLabel("Show"))
             .performClick()
-        assertEquals(setOf(2L), revealed)
+        assertEquals(setOf(2L, 3L, 4L, 5L), revealed)
         compose.onNodeWithText("4 earlier messages").assertDoesNotExist()
-        for (id in 2..5) compose.onNodeWithContentDescription("Sender$id", substring = true).assertExists()
+        // The list composes only what's on screen: scroll to each row (a small test screen doesn't hold them all).
+        for (id in 2..5) {
+            compose
+                .onNodeWithTag(
+                    "conversation",
+                ).performScrollToNode(hasContentDescription("Sender$id", substring = true))
+            compose.onNodeWithContentDescription("Sender$id", substring = true).assertExists()
+        }
         assertEquals("only the expanded message's body", setOf(6L), composed)
     }
 
@@ -198,10 +208,14 @@ class ConversationContentTest {
                 )
             }
         }
+        // The list composes only what's on screen: scroll to each card (a small test screen doesn't hold both).
+        val list = compose.onNodeWithTag("conversation")
+        list.performScrollToNode(hasTestTag("message-plain"))
         compose.onNodeWithTag("message-plain").assertExists()
+        list.performScrollToNode(hasTestTag("message-html"))
         compose.onNodeWithTag("message-html").assertExists()
-        compose.onAllNodesWithTag(CARD_ACTIONS).assertCountEquals(2)
-        compose.onAllNodesWithText("Open message").assertCountEquals(2)
+        list.performScrollToNode(hasText("Open message"))
+        compose.onAllNodesWithTag(CARD_ACTIONS)[0].assertExists()
     }
 
     /** #1383: a card still loading shows a progress line in place; a failed one says why and offers Try again. */

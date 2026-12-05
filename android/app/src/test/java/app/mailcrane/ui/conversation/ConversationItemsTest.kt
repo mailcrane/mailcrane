@@ -89,6 +89,36 @@ class ConversationItemsTest {
         )
     }
 
+    /** #1383 self-review: rows the user opened never fold again when a message among them is expanded. */
+    @Test
+    fun anOpenedFoldStaysOpenWhenAMessageInItIsExpanded() {
+        val messages = thread(10)
+        val opened = (2L..9L).toSet()
+        assertEquals(
+            listOf("C1", "C2", "C3", "C4", "E5", "C6", "C7", "C8", "C9", "E10"),
+            names(conversationItems(messages, setOf(5L, 10L), opened)),
+        )
+    }
+
+    /** #1383 self-review: a message the user just collapsed (so revealed) keeps its row; its run doesn't fold. */
+    @Test
+    fun aRunHoldingACollapsedMessageDoesNotFold() {
+        val messages = thread(9)
+        assertEquals(
+            (1..8).map { "C$it" } + "E9",
+            names(conversationItems(messages, setOf(9L), revealedFolds = setOf(5L))),
+        )
+    }
+
+    private fun names(items: List<ConversationItem>) =
+        items.map {
+            when (it) {
+                is Collapsed -> "C${it.message.id}"
+                is Expanded -> "E${it.message.id}"
+                is Fold -> "F${it.firstId}x${it.count}"
+            }
+        }
+
     @Test
     fun keysAreUniqueAcrossMessagesAndFolds() {
         val messages = thread(24, 10, 17)
