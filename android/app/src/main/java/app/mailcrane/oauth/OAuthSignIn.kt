@@ -20,7 +20,7 @@ sealed interface OAuthResult {
     /** The browser came back with a redirect; the code is being exchanged. A result follows. */
     data object Returned : OAuthResult
 
-    /** Signed in: pass [signInId] to `oauthAttach` once the account is saved. */
+    /** Signed in: pass [signInId] to `addAccountGoogle` or `signInAgain`. */
     data class SignedIn(
         val signInId: String,
     ) : OAuthResult

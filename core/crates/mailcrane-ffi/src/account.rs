@@ -1092,6 +1092,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sign_in_for_another_address_leaves_the_accounts_secrets_as_they_were() {
+        // #1453: with `oauth_attach` gone, signing in again is the only way to put a finished sign-in on an
+        // existing account. A sign-in made for b@example.net can't log in to a@example.org's server, so it is
+        // refused, and a's stored refresh token is the one it had before.
+        use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
+        use mailcrane_testkit::{FakeImap, FakeSmtp, FakeTokenEndpoint, MemorySecretStore};
+        let tokens = FakeTokenEndpoint::start().await.expect("token endpoint");
+        let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+        // a's server takes only a's own token.
+        let imap = FakeImap::builder()
+            .user("a@example.org", "unused")
+            .xoauth2_token("a-token")
+            .start()
+            .await
+            .expect("fake imap");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("mail.db").to_string_lossy().into_owned();
+        let id = {
+            let store = Store::open(&db_path).expect("store");
+            let id = store
+                .insert_account(&mailcrane_store::NewAccount {
+                    display_name: "A".into(),
+                    email: "a@example.org".into(),
+                    imap_host: "localhost".into(),
+                    imap_port: imap.addr().port(),
+                    imap_security: mailcrane_store::Security::Tls,
+                    smtp_host: "localhost".into(),
+                    smtp_port: smtp.addr().port(),
+                    smtp_security: mailcrane_store::Security::Tls,
+                    username: "a@example.org".into(),
+                })
+                .expect("account");
+            assert!(store.set_oauth_provider(id, Some("google")).expect("oauth"));
+            id.0
+        };
+        let secrets = MemorySecretStore::new();
+        let key = SecretKey::oauth_refresh_token(id);
+        secrets
+            .put(&key, &Secret::from_string("a-refresh".into()))
+            .expect("put");
+        // Every key, and the one value an account has.
+        let snapshot = |s: &MemorySecretStore| {
+            let value = s.get(&key).expect("read").map(|v| v.expose().to_owned());
+            (s.keys(), value)
+        };
+        let before = snapshot(&secrets);
+
+        // b's sign-in: its token is b's, which a's server refuses.
+        let (b_sign_in, b_token) = signed_in(&tokens).await;
+        assert_ne!(b_token, "a-token");
+        let options = core::SetupOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+        };
+        assert_eq!(
+            sign_in_again_with(&db_path, &secrets, &b_sign_in, id, &options).await,
+            Err(AddAccountError::AuthFailed {
+                server: MailServer::Imap
+            })
+        );
+        assert_eq!(snapshot(&secrets), before);
+        assert_eq!(
+            before,
+            (vec![key.as_str().to_owned()], Some(b"a-refresh".to_vec()))
+        );
+        assert_eq!(
+            mailcrane_core::oauth::token_cache().cached(&Store::scope_of(&db_path), id, 60),
+            None,
+            "b's access token isn't cached for a"
+        );
+    }
+
+    #[tokio::test]
     async fn a_duplicate_is_refused_before_any_server_is_contacted() {
         // #346: the account is already in the database; its servers don't
         // exist, so reaching them would fail with CannotConnect instead.

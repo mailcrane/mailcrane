@@ -402,7 +402,7 @@ async fn a_refresh_that_finishes_after_removal_caches_nothing() {
 
 #[tokio::test]
 async fn a_sign_in_attached_after_removal_stores_nothing() {
-    // #1508: `oauth_attach` for an account removed meanwhile.
+    // #1508: `attach_with` for an account removed meanwhile.
     let server = FakeTokenEndpoint::start().await.expect("server");
     let (sign_in_id, _) = finished_sign_in(&server).await;
     let dir = tempfile::tempdir().expect("tempdir");
