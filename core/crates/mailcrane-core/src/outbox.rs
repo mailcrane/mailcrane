@@ -232,17 +232,23 @@ pub fn prepare(
     };
     // An encrypted message's Bcc copies still to send (#527), read before
     // the claim: a failed read leaves it queued, not stuck in `sending`.
-    let bcc = if message.encrypted {
-        store
+    // Those an earlier attempt finished with still count (#1537 review).
+    let mut bcc = Vec::new();
+    let mut before = crate::compose::CopiesBefore::default();
+    if message.encrypted {
+        for c in store
             .outbox_bcc_copies(id)
             .map_err(|_| SendError::Storage)?
-            .into_iter()
-            .filter(|c| !c.sent)
-            .map(|c| (c.position, c.address, c.raw))
-            .collect()
-    } else {
-        Vec::new()
-    };
+        {
+            if c.sent {
+                before.delivered += 1;
+            } else if c.refused {
+                before.refused.push(c.address);
+            } else {
+                bcc.push((c.position, c.address, c.raw));
+            }
+        }
+    }
     if !store.claim_outbox(id).map_err(|_| SendError::Storage)? {
         return Ok(None);
     }
@@ -256,7 +262,7 @@ pub fn prepare(
                 },
                 message.raw,
             )
-            .with_bcc(bcc),
+            .with_bcc(bcc, before),
         )),
         // Signed out (#766): [`record`] keeps it queued with the reason; not a
         // failure, and not an attempt.
@@ -272,8 +278,9 @@ pub fn prepare(
 }
 
 /// [`record`] for a [`SendAttempt`]: first marks the Bcc copies the server
-/// accepted (#527), so a retry sends only the rest. The sender marks each
-/// one as it goes ([`mark_copy_sent`]); this catches any it couldn't.
+/// accepted or refused (#527), so a retry sends only the rest. The sender
+/// marks each one as it goes ([`mark_copy_done`]); this catches any it
+/// couldn't.
 pub fn record_attempt(
     store: &Store,
     id: OutboxId,
@@ -283,22 +290,32 @@ pub fn record_attempt(
     if !attempt.bcc_sent.is_empty() {
         store.outbox_bcc_sent(id, &attempt.bcc_sent)?;
     }
+    if !attempt.bcc_refused.is_empty() {
+        store.outbox_bcc_refused(id, &attempt.bcc_refused)?;
+    }
     record(store, id, attempt.result, now)
 }
 
-/// Marks Bcc copy `position` of message `id` sent the moment the server
-/// takes it (#527), so an attempt cut short never sends it twice. A failed
-/// write is left to [`record_attempt`], which marks it again.
-pub fn mark_copy_sent(store: &Store, id: OutboxId, position: u32) {
-    if store.outbox_bcc_sent(id, &[position]).is_err() {
-        tracing::warn!("couldn't mark a Bcc copy sent yet");
+/// Marks Bcc copy `position` of message `id` done the moment the server
+/// takes it (`delivered`) or refuses its address for good (#527, #1537
+/// review), so an attempt cut short never sends it twice. A failed write is
+/// left to [`record_attempt`], which marks it again.
+pub fn mark_copy_done(store: &Store, id: OutboxId, position: u32, delivered: bool) {
+    let marked = if delivered {
+        store.outbox_bcc_sent(id, &[position])
+    } else {
+        store.outbox_bcc_refused(id, &[position])
+    };
+    if marked.is_err() {
+        tracing::warn!("couldn't mark a Bcc copy done yet");
     }
 }
 
-/// Whether any of message `id`'s Bcc copies already went out (#527): past
-/// taking back, as sending it again would reach those recipients twice.
+/// Whether any of message `id`'s Bcc copies was delivered (#527): past
+/// taking back, as sending it again would reach those recipients twice. A
+/// refused copy doesn't count: nobody got it (#1537 review).
 pub fn partly_sent(store: &Store, id: OutboxId) -> Result<bool, StoreError> {
-    Ok(store.outbox_bcc_copies(id)?.iter().any(|c| c.sent))
+    store.outbox_bcc_any_sent(id)
 }
 
 /// Records how sending message `id` went and decides what happens next.
@@ -400,8 +417,10 @@ pub async fn send_one(
         }
         Err(error) => return Ok(Some(SendOutcome::Failed { error })),
     };
-    let attempt =
-        send_prepared_attempt(prepared, |position| mark_copy_sent(store, id, position)).await;
+    let attempt = send_prepared_attempt(prepared, |position, delivered| {
+        mark_copy_done(store, id, position, delivered)
+    })
+    .await;
     record_attempt(store, id, attempt, now).map(Some)
 }
 

@@ -529,6 +529,12 @@ pub struct SendResult {
     /// `send_via_outbox`; always false from `send`).
     #[uniffi(default = false)]
     pub queued: bool,
+    /// Part of it went (some Bcc copies of an encrypted message, #527) and
+    /// the rest failed for good: it stays in the outbox as failed, where
+    /// Retry sends only the rest. `rejected` lists the refused addresses
+    /// (#1537 review).
+    #[uniffi(default = false)]
+    pub partly_failed: bool,
 }
 
 /// Why the message was not sent. Nothing was sent in any of these cases.
@@ -666,6 +672,7 @@ async fn send_with(
     Ok(SendResult {
         rejected: report.rejected,
         queued: false,
+        partly_failed: false,
     })
 }
 

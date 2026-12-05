@@ -22,8 +22,11 @@ ALTER TABLE outbox_deleted ADD COLUMN pgp_encrypt INTEGER NOT NULL DEFAULT 0;
 
 -- One copy per Bcc recipient of an encrypted message, encrypted to that
 -- recipient and the sender only, so no recipient learns who else got it.
--- Copies go out before the main message, each marked `sent` once accepted:
--- a retry sends only the ones still unsent. Main sent means every copy is.
+-- Copies go out before the main message, each marked `sent` once accepted,
+-- or `refused` once the server refuses its address for good: a retry sends
+-- only the ones that are neither. Only `sent` means someone got it, so only
+-- `sent` puts the message past taking back. Main sent means every copy is
+-- done with.
 --
 -- No foreign key to `outbox`: Delete moves the row to `outbox_deleted` and
 -- Undo moves it back (#1364), and the copies stay put meanwhile. The
@@ -35,6 +38,7 @@ CREATE TABLE outbox_bcc_copies (
     address    TEXT NOT NULL,
     raw        BLOB NOT NULL,
     sent       INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
+    refused    INTEGER NOT NULL DEFAULT 0 CHECK (refused IN (0, 1)),
     PRIMARY KEY (outbox_id, position)
 );
 

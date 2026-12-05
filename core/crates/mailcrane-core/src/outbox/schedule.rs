@@ -99,7 +99,7 @@ pub async fn decide_scheduled(
             limit.is_some_and(|max| wait > 0 && u64::try_from(wait).is_ok_and(|w| w <= max));
         // An encrypted message with Bcc copies (#527) is more than one
         // message: this device sends them all at the time.
-        let has_copies = message.encrypted && !store.outbox_bcc_copies(message.id)?.is_empty();
+        let has_copies = message.encrypted && store.outbox_has_bcc_copies(message.id)?;
         if !server_can_hold || has_copies {
             store.set_schedule_mode(message.id, ScheduleMode::Device)?;
             continue;

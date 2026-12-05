@@ -370,6 +370,7 @@ async fn a_retry_sends_only_the_bcc_copies_not_yet_accepted() {
         SendAttempt {
             result: Err(SendError::CannotConnect),
             bcc_sent: vec![carol],
+            bcc_refused: vec![],
         },
         NOW,
     )
@@ -473,11 +474,13 @@ async fn each_bcc_copy_is_marked_sent_as_the_server_takes_it() {
         .unwrap()
         .unwrap();
     let mut marked = Vec::new();
-    let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |position| {
-        mark_copy_sent(&w.store, id, position);
-        marked.push(position);
-    })
-    .await;
+    let attempt =
+        mailcrane_core::compose::send_prepared_attempt(prepared, |position, delivered| {
+            assert!(delivered);
+            mark_copy_done(&w.store, id, position, delivered);
+            marked.push(position);
+        })
+        .await;
     marked.sort();
     assert_eq!(marked, [0, 1]);
     // Not recorded yet (as if the app stopped here), and both are already marked.
@@ -547,4 +550,108 @@ async fn a_scheduled_message_with_bcc_copies_is_sent_by_this_device() {
         2,
         "carol's copy and the main message"
     );
+}
+
+/// #1537 review: a copy delivered in an earlier attempt still counts. Carol's copy went, then the
+/// connection dropped; on the retry the server refuses Bob for good. Carol has it, so it was sent,
+/// with Bob refused, and not failed.
+#[tokio::test]
+async fn a_retry_counts_the_copies_an_earlier_attempt_delivered() {
+    let smtp = FakeSmtp::builder()
+        .fault(Fault::RejectRecipient("bob@example.org".into()))
+        .start()
+        .await
+        .expect("fake smtp");
+    let w = world_on(smtp).await;
+    let id = w
+        .enqueue(
+            &w.draft(&["bob@example.org"], &["carol@example.org"], BOTH),
+            0,
+        )
+        .unwrap();
+    assert!(prepare(&w.store, &w.secrets, id, &w.options())
+        .unwrap()
+        .is_some());
+    let outcome = record_attempt(
+        &w.store,
+        id,
+        SendAttempt {
+            result: Err(SendError::CannotConnect),
+            bcc_sent: vec![0],
+            bcc_refused: vec![],
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
+
+    let report = w.send_due(NOW + 3_600).await;
+    assert_eq!((report.sent, report.failed), (1, 0));
+    let row = w.store.get_outbox(id).unwrap().unwrap();
+    assert_eq!(row.state, OutboxState::Sent);
+    assert_eq!(row.rejected, ["bob@example.org"]);
+}
+
+/// #1537 review: a copy whose address is refused for good is done with but not delivered. With
+/// it the only recipient, the send failed, nothing went out, and the message can still be taken
+/// back to fix the address.
+#[tokio::test]
+async fn a_refused_bcc_copy_isnt_counted_as_delivered() {
+    let smtp = FakeSmtp::builder()
+        .fault(Fault::RejectRecipient("carol@example.org".into()))
+        .start()
+        .await
+        .expect("fake smtp");
+    let w = world_on(smtp).await;
+    let id = w
+        .enqueue(&w.draft(&[], &["carol@example.org"], BOTH), 0)
+        .unwrap();
+    let report = w.send_due(NOW).await;
+    assert_eq!((report.sent, report.failed), (0, 1));
+    let copies = w.store.outbox_bcc_copies(id).unwrap();
+    assert!(copies[0].refused && !copies[0].sent, "{copies:?}");
+    assert!(!partly_sent(&w.store, id).unwrap());
+    let edited = edit_protected(&w.store, &w.kw, id, NOW).unwrap();
+    assert_eq!(
+        w.store.get_draft(edited).unwrap().unwrap().fields.bcc,
+        ["carol@example.org"]
+    );
+}
+
+/// #1537 review: a refused copy isn't sent again on a retry, and its address is still reported.
+#[tokio::test]
+async fn a_retry_reports_a_copy_refused_earlier_and_doesnt_send_it_again() {
+    let w = world().await;
+    let id = w
+        .enqueue(
+            &w.draft(&["bob@example.org"], &["carol@example.org"], BOTH),
+            0,
+        )
+        .unwrap();
+    assert!(prepare(&w.store, &w.secrets, id, &w.options())
+        .unwrap()
+        .is_some());
+    record_attempt(
+        &w.store,
+        id,
+        SendAttempt {
+            result: Err(SendError::CannotConnect),
+            bcc_sent: vec![],
+            bcc_refused: vec![0],
+        },
+        NOW,
+    )
+    .unwrap();
+    let report = w.send_due(NOW + 3_600).await;
+    assert_eq!(report.sent, 1);
+    let to: Vec<_> = w
+        .smtp
+        .sent()
+        .await
+        .iter()
+        .map(|m| m.envelope_to.join(","))
+        .collect();
+    assert_eq!(to, ["bob@example.org"]);
+    let row = w.store.get_outbox(id).unwrap().unwrap();
+    assert_eq!(row.rejected, ["carol@example.org"]);
 }

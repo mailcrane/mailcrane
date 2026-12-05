@@ -140,25 +140,32 @@ fn record_one(
 
 /// Takes a message the send refused for good back out at once, with no
 /// Undo hold (#1364): compose shows the error and keeps the draft. Returns
-/// false, leaving it in the outbox, if some of its Bcc copies already went
-/// (#527): sent again from compose, they would arrive twice.
+/// true only if it was taken out. It stays in the outbox, as the one copy,
+/// if some of its Bcc copies already went (#527: sent again from compose,
+/// they would arrive twice), or if the store can't tell or can't take it
+/// (#1537 review: compose keeping it too would send it twice).
 fn delete_quietly(db_path: &str, id: OutboxId) -> bool {
     let Ok(store) = Store::open(db_path) else {
-        return true;
-    };
-    if !matches!(outbox::partly_sent(&store, id), Ok(false)) {
         return false;
+    };
+    match outbox::partly_sent(&store, id) {
+        // `None`: gone already (nothing to send twice), or being sent
+        // right now and not taken.
+        Ok(false) => match store.take_outbox(id) {
+            Ok(Some(_)) => true,
+            Ok(None) => matches!(store.get_outbox(id), Ok(None)),
+            Err(_) => false,
+        },
+        Ok(true) | Err(_) => false,
     }
-    let _ = store.take_outbox(id);
-    true
 }
 
-/// Marks a Bcc copy sent as the server takes it (#527), with a store of its
-/// own so the send's future stays `Send`.
-fn mark_copy_sent(db_path: &str, id: OutboxId, position: u32) {
+/// Marks a Bcc copy done as the server takes or refuses it (#527), with a
+/// store of its own so the send's future stays `Send`.
+fn mark_copy_done(db_path: &str, id: OutboxId, position: u32, delivered: bool) {
     match Store::open(db_path) {
-        Ok(store) => outbox::mark_copy_sent(&store, id, position),
-        Err(_) => tracing::warn!("couldn't mark a Bcc copy sent yet"),
+        Ok(store) => outbox::mark_copy_done(&store, id, position, delivered),
+        Err(_) => tracing::warn!("couldn't mark a Bcc copy done yet"),
     }
 }
 
@@ -170,6 +177,9 @@ fn mark_copy_sent(db_path: &str, id: OutboxId, position: u32) {
 ///   it stays in the outbox and the background sender retries it.
 /// - Invalid or refused for good: the error, and the message is taken out
 ///   of the outbox again, so the compose screen keeps it to fix and resend.
+/// - Refused for good once part of it went, or when it can't be taken out:
+///   `SendResult { rejected, partly_failed: true }`; it stays in the outbox
+///   as failed, where Retry sends only the rest (#1537 review).
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn send_via_outbox(
     db_path: String,
@@ -204,6 +214,7 @@ pub(crate) async fn send_via_outbox_with(
             return Ok(SendResult {
                 rejected: Vec::new(),
                 queued: true,
+                partly_failed: false,
             })
         }
         // Signed out (#766): kept queued with the reason, and the compose
@@ -221,13 +232,15 @@ pub(crate) async fn send_via_outbox_with(
             return Err(e.into());
         }
     };
-    let result =
-        core::send_prepared_attempt(prepared, |position| mark_copy_sent(db_path, id, position))
-            .await;
+    let result = core::send_prepared_attempt(prepared, |position, delivered| {
+        mark_copy_done(db_path, id, position, delivered)
+    })
+    .await;
     match record_one(db_path, id, result)? {
         SendOutcome::Sent { rejected } => Ok(SendResult {
             rejected,
             queued: false,
+            partly_failed: false,
         }),
         // Kept queued, but the user is told to sign in again (#867 review).
         SendOutcome::Queued {
@@ -237,16 +250,23 @@ pub(crate) async fn send_via_outbox_with(
         SendOutcome::Queued { .. } => Ok(SendResult {
             rejected: Vec::new(),
             queued: true,
+            partly_failed: false,
         }),
         SendOutcome::Failed { error } => {
             if delete_quietly(db_path, id) {
                 Err(error.into())
             } else {
-                // Part of it went: it stays in the outbox as failed, where
-                // Retry sends only the rest, and compose closes.
+                // It stays in the outbox as failed, not queued: the
+                // background sender won't retry it, so compose says so
+                // and who was refused (#1537 review).
+                let rejected = match error {
+                    core::SendError::RecipientsRejected { rejected } => rejected,
+                    _ => Vec::new(),
+                };
                 Ok(SendResult {
-                    rejected: Vec::new(),
-                    queued: true,
+                    rejected,
+                    queued: false,
+                    partly_failed: true,
                 })
             }
         }
@@ -432,9 +452,10 @@ pub(crate) async fn send_outbox_with(
             // Claimed elsewhere, or failed for good (recorded already).
             Ok(None) | Err(_) => continue,
         };
-        let result =
-            core::send_prepared_attempt(prepared, |position| mark_copy_sent(db_path, id, position))
-                .await;
+        let result = core::send_prepared_attempt(prepared, |position, delivered| {
+            mark_copy_done(db_path, id, position, delivered)
+        })
+        .await;
         if let SendOutcome::Queued { .. } = record_one(db_path, id, result).map_err(storage)? {
             break;
         }

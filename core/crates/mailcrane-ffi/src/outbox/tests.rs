@@ -90,7 +90,8 @@ async fn send_goes_out_at_once_when_it_can() {
         result,
         SendResult {
             rejected: vec![],
-            queued: false
+            queued: false,
+            partly_failed: false
         }
     );
     assert_eq!(s.smtp.sent().await.len(), 1);

@@ -276,6 +276,18 @@ pub struct PreparedSend {
     /// Bcc copies of an encrypted message still to send (#527), each to its
     /// one address, before `message`: (position, address, message).
     bcc: Vec<(u32, String, Vec<u8>)>,
+    /// What earlier attempts did with the other copies (#1537 review).
+    copies_before: CopiesBefore,
+}
+
+/// The Bcc copies earlier attempts finished with (#1537 review): a retry
+/// sends only the rest, but still counts these.
+#[derive(Debug, Default)]
+pub(crate) struct CopiesBefore {
+    /// How many the server accepted: someone has the message.
+    pub(crate) delivered: usize,
+    /// The addresses it refused for good, reported again as refused.
+    pub(crate) refused: Vec<String>,
 }
 
 /// How one [`send_prepared_attempt`] went: the result, and which Bcc copies
@@ -286,6 +298,9 @@ pub struct SendAttempt {
     pub result: Result<SendReport, SendError>,
     /// Positions of the Bcc copies accepted.
     pub bcc_sent: Vec<u32>,
+    /// Positions of the Bcc copies whose address was refused for good
+    /// (#1537 review): done with, but not delivered.
+    pub bcc_refused: Vec<u32>,
 }
 
 impl SendAttempt {
@@ -294,6 +309,7 @@ impl SendAttempt {
         Self {
             result: Err(error),
             bcc_sent: Vec::new(),
+            bcc_refused: Vec::new(),
         }
     }
 }
@@ -611,13 +627,20 @@ pub(crate) fn prepared(transport: Transport, envelope: Envelope, message: Vec<u8
         envelope,
         message,
         bcc: Vec::new(),
+        copies_before: CopiesBefore::default(),
     }
 }
 
 impl PreparedSend {
-    /// Adds the Bcc copies still to send (#527).
-    pub(crate) fn with_bcc(mut self, bcc: Vec<(u32, String, Vec<u8>)>) -> Self {
+    /// Adds the Bcc copies still to send (#527), and what earlier attempts
+    /// did with the others.
+    pub(crate) fn with_bcc(
+        mut self,
+        bcc: Vec<(u32, String, Vec<u8>)>,
+        copies_before: CopiesBefore,
+    ) -> Self {
         self.bcc = bcc;
+        self.copies_before = copies_before;
         self
     }
 }
@@ -692,23 +715,29 @@ pub fn prepare_send(
 
 /// Sends a prepared message.
 pub async fn send_prepared(prepared: PreparedSend) -> Result<SendReport, SendError> {
-    send_prepared_attempt(prepared, |_| {}).await.result
+    send_prepared_attempt(prepared, |_, _| {}).await.result
 }
 
 /// [`send_prepared`], saying which Bcc copies went (#527): each copy first,
-/// to its one address, then the main message. `copy_sent` is called with a
-/// copy's position as soon as the server accepts it, so a stop part-way
-/// (the app killed, the connection lost) never sends it again.
+/// to its one address, then the main message. `copy_done` is called with a
+/// copy's position as soon as the server accepts it (`true`) or refuses its
+/// address for good (`false`), so a stop part-way (the app killed, the
+/// connection lost) never sends it again.
 ///
 /// A copy whose one address the server refuses is listed in the report's
 /// `rejected`, as a refused To or Cc address is, and the rest still go. Any
-/// other failure stops it there.
+/// other failure stops it there. Copies an earlier attempt finished with
+/// count as they did then (#1537 review).
 pub async fn send_prepared_attempt(
     prepared: PreparedSend,
-    mut copy_sent: impl FnMut(u32),
+    mut copy_done: impl FnMut(u32, bool),
 ) -> SendAttempt {
     let mut bcc_sent = Vec::new();
-    let mut rejected = Vec::new();
+    let mut bcc_refused = Vec::new();
+    let CopiesBefore {
+        delivered: delivered_before,
+        refused: mut rejected,
+    } = prepared.copies_before;
     let mut filed_in_sent = false;
     let last_copy = prepared.bcc.len().checked_sub(1);
     let only_copies = prepared.envelope.to.is_empty();
@@ -725,24 +754,27 @@ pub async fn send_prepared_attempt(
             Ok(report) => {
                 rejected.extend(report.rejected);
                 filed_in_sent |= report.filed_in_sent;
-                copy_sent(position);
+                copy_done(position, true);
                 bcc_sent.push(position);
             }
             Err(SendError::RecipientsRejected { rejected: refused }) => {
-                // Refused for good: done with, like a refused To address.
+                // Refused for good: done with, like a refused To address,
+                // but nobody got it (#1537 review).
                 rejected.extend(refused);
-                copy_sent(position);
-                bcc_sent.push(position);
+                copy_done(position, false);
+                bcc_refused.push(position);
             }
             Err(error) => {
                 return SendAttempt {
                     result: Err(error),
                     bcc_sent,
+                    bcc_refused,
                 }
             }
         }
     }
-    let copies_accepted = bcc_sent.len() > rejected.len();
+    // Someone has it, from this attempt or an earlier one (#1537 review).
+    let copies_accepted = delivered_before + bcc_sent.len() > 0;
     let main = if only_copies {
         Ok(SendReport {
             rejected: Vec::new(),
@@ -786,7 +818,11 @@ pub async fn send_prepared_attempt(
         }
         Err(error) => Err(error),
     };
-    SendAttempt { result, bcc_sent }
+    SendAttempt {
+        result,
+        bcc_sent,
+        bcc_refused,
+    }
 }
 
 /// Sends one message over the account's transport. `file_in_sent`: a JMAP

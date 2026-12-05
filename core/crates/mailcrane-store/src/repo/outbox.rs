@@ -226,6 +226,9 @@ pub struct OutboxBccCopy {
     pub raw: Vec<u8>,
     /// The server accepted it.
     pub sent: bool,
+    /// The server refused its address for good (#1537 review): done with,
+    /// but nobody got it.
+    pub refused: bool,
 }
 
 impl std::fmt::Debug for OutboxBccCopy {
@@ -235,6 +238,7 @@ impl std::fmt::Debug for OutboxBccCopy {
             .field("position", &self.position)
             .field("raw", &self.raw.len())
             .field("sent", &self.sent)
+            .field("refused", &self.refused)
             .finish_non_exhaustive()
     }
 }
@@ -352,7 +356,7 @@ impl Store {
     /// Outbox message `id`'s Bcc copies (#527), in order.
     pub fn outbox_bcc_copies(&self, id: OutboxId) -> Result<Vec<OutboxBccCopy>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT position, address, raw, sent FROM outbox_bcc_copies              WHERE outbox_id = ?1 ORDER BY position",
+            "SELECT position, address, raw, sent, refused FROM outbox_bcc_copies              WHERE outbox_id = ?1 ORDER BY position",
         )?;
         let mut rows = stmt.query(params![id.0])?;
         let mut out = Vec::new();
@@ -362,6 +366,7 @@ impl Store {
                 address: r.get(1)?,
                 raw: r.get(2)?,
                 sent: r.get(3)?,
+                refused: r.get(4)?,
             });
         }
         Ok(out)
@@ -377,6 +382,37 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// Marks Bcc copies of message `id` refused for good (#1537 review):
+    /// not sent again, and not counted as delivered.
+    pub fn outbox_bcc_refused(&self, id: OutboxId, positions: &[u32]) -> Result<(), StoreError> {
+        for position in positions {
+            self.conn.execute(
+                "UPDATE outbox_bcc_copies SET refused = 1 WHERE outbox_id = ?1 AND position = ?2",
+                params![id.0, position],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether message `id` has Bcc copies (#527), without reading them.
+    pub fn outbox_has_bcc_copies(&self, id: OutboxId) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox_bcc_copies WHERE outbox_id = ?1)",
+            params![id.0],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether any of message `id`'s Bcc copies was delivered (#527),
+    /// without reading them.
+    pub fn outbox_bcc_any_sent(&self, id: OutboxId) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox_bcc_copies WHERE outbox_id = ?1 AND sent = 1)",
+            params![id.0],
+            |r| r.get(0),
+        )?)
     }
 }
 
@@ -767,6 +803,17 @@ impl Store {
         let Some(message) = self.get_outbox(id)? else {
             return Ok(None);
         };
+        // A message past taking back isn't decrypted or parsed first (#1537
+        // review): no screen-lock prompt for a TooLate. The DELETE below
+        // checks again under the lock.
+        let can_take = match message.state {
+            OutboxState::Queued => true,
+            OutboxState::Failed => !only_if_queued,
+            _ => false,
+        };
+        if !can_take || self.outbox_bcc_any_sent(id)? {
+            return Ok(None);
+        }
         // Outside the lock: parsing a message of up to 35 MB mustn't keep
         // sync waiting on its busy timeout (#1168 review). The raw message
         // never changes once queued, so this stays valid.
