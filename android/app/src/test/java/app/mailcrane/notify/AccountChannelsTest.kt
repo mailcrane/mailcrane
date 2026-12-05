@@ -14,6 +14,7 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.WokenMessage
 import app.mailcrane.widget.EXTRA_MESSAGE_ID
+import app.mailcrane.widget.WidgetRefresh
 import app.mailcrane.work.SnoozeNotifier
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -259,19 +260,25 @@ class AccountChannelsTest {
         runTest {
             val pruned = mutableListOf<Set<Long>>()
             val channels = AccountChannels { pruned += it }
-            val ok = pruneAtStart({ throw SyncFailure.Failed(SyncErrorKind.STORAGE) }, channels)
+            var redraws = 0
+            val widgets = WidgetRefresh { redraws++ }
+            val ok = pruneAtStart({ throw SyncFailure.Failed(SyncErrorKind.STORAGE) }, channels, widgets)
             assertFalse(ok)
             assertEquals(emptyList<Set<Long>>(), pruned)
-            val other = pruneAtStart({ throw IllegalStateException("no store") }, channels)
+            val other = pruneAtStart({ throw IllegalStateException("no store") }, channels, widgets)
             assertFalse(other)
             assertEquals(emptyList<Set<Long>>(), pruned)
+            assertEquals(0, redraws)
         }
 
     @Test
     fun theStartPruneUsesTheAccountsRead() =
         runTest {
             val pruned = mutableListOf<Set<Long>>()
-            assertTrue(pruneAtStart({ setOf(7L) }, AccountChannels { pruned += it }))
+            var redraws = 0
+            assertTrue(pruneAtStart({ setOf(7L) }, AccountChannels { pruned += it }, WidgetRefresh { redraws++ }))
             assertEquals(listOf(setOf(7L)), pruned)
+            // The widget redraws too, so a removed account's rows don't outlive a start (#1594 review).
+            assertEquals(1, redraws)
         }
 }

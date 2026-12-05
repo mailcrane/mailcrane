@@ -242,10 +242,11 @@ class AccountsViewModel
         }
 
         /**
-         * Removes account [id] (the screen has asked first) and shows another one, if any. Once it's removed,
-         * the notifications and channel of every account not in the re-read list go, and the widget redraws
-         * (#1324, #1439): the whole list, so a late new-mail post for [id] is caught too. A failed removal or
-         * re-read takes nothing away.
+         * Removes account [id] (the screen has asked first) and shows another one, if any. Once it's removed and
+         * shown gone, the notifications and channel of every account not in the re-read list go, and the widget
+         * redraws (#1324, #1439): the whole list, so a new-mail post for [id] made before the re-read is caught
+         * too. One made after the prune stays until the next start's sweep. A failed removal or re-read takes
+         * nothing away.
          */
         fun remove(id: Long) {
             viewModelScope.launch {
@@ -272,15 +273,16 @@ class AccountsViewModel
                     } catch (_: SyncFailure) {
                         null
                     }
-                if (removed && listed != null) {
-                    channels.prune(listed.map { it.id }.toSet())
-                    widgets.refresh()
-                }
                 // A failed re-read keeps the accounts shown, less the one just removed (#808 review); one whose
                 // removal failed stays.
                 val kept = _state.value.accounts?.filterNot { removed && it.id == id }
                 val shown = listed ?: kept ?: return@launch
+                // Shown gone first, so a notification tap for it meanwhile gets the "removed" toast (#1594 review).
                 reload(preferred = _state.value.currentId?.takeIf { it != id }, listed = shown)
+                if (removed && listed != null) {
+                    channels.prune(listed.map { it.id }.toSet())
+                    widgets.refresh()
+                }
             }
         }
     }

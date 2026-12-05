@@ -57,12 +57,14 @@ internal fun pruneAccounts(
 
 /**
  * The start-up prune (#1324, #1439): reads the accounts with [readAccountIds] and prunes against
- * them, which also catches a channel or notification a late new-mail post made after a removal. A
- * failed read prunes nothing and logs only the error's class (AGENTS.md §4.4). Returns whether it pruned.
+ * them, which also catches a channel or notification a late new-mail post made after a removal, and
+ * redraws the widget, so no removed account's rows outlive a start (#1594 review). A failed read prunes
+ * and redraws nothing, and logs only the error's class (AGENTS.md §4.4). Returns whether it pruned.
  */
 internal suspend fun pruneAtStart(
     readAccountIds: suspend () -> Set<Long>,
     channels: AccountChannels,
+    widgets: WidgetRefresh,
 ): Boolean {
     val live =
         try {
@@ -74,6 +76,7 @@ internal suspend fun pruneAtStart(
             return false
         }
     channels.prune(live)
+    widgets.refresh()
     return true
 }
 
@@ -84,11 +87,12 @@ class StaleAccountSweep
     constructor(
         private val core: MailcraneCore,
         private val channels: AccountChannels,
+        private val widgets: WidgetRefresh,
     ) {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         fun start() {
-            scope.launch { pruneAtStart({ core.listAccounts().map { it.id }.toSet() }, channels) }
+            scope.launch { pruneAtStart({ core.listAccounts().map { it.id }.toSet() }, channels, widgets) }
         }
     }
 
