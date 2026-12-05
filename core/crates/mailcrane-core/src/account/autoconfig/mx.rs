@@ -48,6 +48,39 @@ fn is_hand_listed_suffix(d: &str) -> bool {
     org::is_listed_suffix(&d) || auth::is_multi_part_suffix(&d) || org::under_nested_hosting(&d)
 }
 
+/// Whether `host` is `parent` or a name under it that `parent`'s owner
+/// holds: no suffix of our lists or of the Public Suffix List lies between
+/// them, `host` included (`evil.app.os.fedoraproject.org` is a tenant of
+/// `app.os.fedoraproject.org`, not `fedoraproject.org`'s, #1682 review).
+/// Both lower case, without a trailing dot. A `parent` that is a suffix
+/// itself holds only itself.
+pub(crate) fn held_by(parent: &str, host: &str) -> bool {
+    if host == parent {
+        return true;
+    }
+    if is_suffix(parent) {
+        return false;
+    }
+    let Some(rest) = host.strip_suffix(parent) else {
+        return false;
+    };
+    if !rest.ends_with('.') {
+        return false;
+    }
+    // Each name from `host` up to, not including, `parent`.
+    let mut d = host;
+    while d.len() > parent.len() {
+        if is_suffix(d) {
+            return false;
+        }
+        let Some((_, up)) = d.split_once('.') else {
+            return false;
+        };
+        d = up;
+    }
+    true
+}
+
 /// The one owner of `host` (any case, one trailing dot allowed), for the
 /// gates that let one host vouch for another (Sieve SRV targets, JMAP
 /// redirects): its registrable domain when the suffix above it is
@@ -77,9 +110,11 @@ pub(crate) fn site(host: &str) -> Option<String> {
 /// it isn't at or under a shared hosting suffix we list, and it isn't a
 /// suffix itself. `None` otherwise (an unknown TLD, `mx.example.info.pl`,
 /// `x.y.run.app`, an IP address), and then nothing is fetched. Nor is
-/// anything under a private suffix of the Public Suffix List
-/// (`mx.alice.pythonanywhere.com`), whose registrable domain under a TLD we
-/// list is that suffix itself (#1651).
+/// anything under a private suffix of the Public Suffix List directly under
+/// a TLD we list (`mx.alice.pythonanywhere.com`), whose registrable domain
+/// there is that suffix itself (#1651). Under a deeper one
+/// (`mx.alice.dyn.cosidns.de`) it is the suffix operator's domain
+/// (`cosidns.de`), which a tenant can't claim.
 pub fn network_domain(exchange: &str) -> Option<String> {
     org::known_registrable_domain(exchange).filter(|d| valid_host(d) && !is_suffix(d))
 }
@@ -183,6 +218,24 @@ mod tests {
     /// #1651: a suffix that only the Public Suffix List names, private
     /// (`github.io`), wildcard (`*.ck`) or in Unicode, is a suffix too; a
     /// name below it, or a wildcard's exception (`!www.ck`), isn't.
+    #[test]
+    fn held_by_stops_at_every_suffix_between() {
+        assert!(held_by("example.org", "example.org"));
+        assert!(held_by("example.org", "a.b.example.org"));
+        assert!(held_by("fedoraproject.org", "jmap.os.fedoraproject.org"));
+        assert!(!held_by("example.org", "badexample.org"));
+        assert!(!held_by("example.org", "example.net"));
+        assert!(!held_by("fedoraproject.org", "app.os.fedoraproject.org"));
+        assert!(!held_by(
+            "fedoraproject.org",
+            "evil.app.os.fedoraproject.org"
+        ));
+        assert!(!held_by("cosidns.de", "mallory.dyn.cosidns.de"));
+        assert!(!held_by("pythonanywhere.com", "alice.pythonanywhere.com"));
+        assert!(!held_by("co.uk", "example.co.uk"));
+        assert!(held_by("co.uk", "co.uk"));
+    }
+
     #[test]
     fn sites() {
         let s = |h: &str| site(h);

@@ -78,8 +78,10 @@ pub fn same_site(origin: &str, host: &str) -> bool {
     if !valid_host(&host) {
         return false;
     }
-    // A suffix (`pythonanywhere.com`) covers only itself, never its tenants.
-    if host == origin || (!mx::is_suffix(&origin) && host.ends_with(&format!(".{origin}"))) {
+    // A suffix (`pythonanywhere.com`) covers only itself, never its tenants,
+    // nor does a name over a deeper suffix (`cosidns.de` over
+    // `dyn.cosidns.de`, #1682 review).
+    if mx::held_by(&origin, &host) {
         return true;
     }
     match (mx::site(&origin), mx::site(&host)) {
@@ -534,6 +536,15 @@ mod tests {
         // And of a private suffix only the Public Suffix List names (#1651).
         assert!(!same_site("a.pythonanywhere.com", "b.pythonanywhere.com"));
         assert!(!same_site("pythonanywhere.com", "b.pythonanywhere.com"));
+        // Nor a tenant of a deeper private suffix under the origin (#1682
+        // review); a plain name under it still is the origin's.
+        assert!(!same_site("cosidns.de", "mallory.dyn.cosidns.de"));
+        assert!(!same_site("cosidns.de", "dyn.cosidns.de"));
+        assert!(!same_site(
+            "fedoraproject.org",
+            "evil.app.os.fedoraproject.org"
+        ));
+        assert!(same_site("fedoraproject.org", "jmap.os.fedoraproject.org"));
         assert!(!same_site(
             "mail.alice.pythonanywhere.com",
             "mallory.pythonanywhere.com"

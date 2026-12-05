@@ -13,7 +13,7 @@
 //! place and changes nothing locally.
 
 use crate::account::autoconfig::dns::{parse_srv, RecordType};
-use crate::account::autoconfig::mx::{is_suffix, site};
+use crate::account::autoconfig::mx::{held_by, site};
 use crate::account::autoconfig::DnsResolver;
 pub use mailcrane_sieve::script::Extensions;
 use mailcrane_sieve::script::{self, Field, Flag, Moving, ScriptRule, Test};
@@ -310,10 +310,11 @@ fn needs_check(state: Option<&ServerRules>, script_hash: Option<&str>, now: i64)
 /// count (#1415):
 ///
 /// 1. the IMAP host itself;
-/// 2. the address's domain or a host under it, unless that domain is itself
-///    a public suffix ([`is_suffix`]: `co.uk`, `herokuapp.com`, and since
-///    #1651 every suffix of the Public Suffix List, such as `github.io`),
-///    which then covers only itself;
+/// 2. the address's domain or a host under it that the domain's owner
+///    holds ([`held_by`]): a domain that is itself a public suffix (`co.uk`,
+///    `herokuapp.com`, and since #1651 every suffix of the Public Suffix
+///    List, such as `github.io`) covers only itself, and no suffix may lie
+///    between them (`app.os.fedoraproject.org`, #1682 review);
 /// 3. a host at or under the IMAP host's parent that has the same
 ///    registrable domain as the IMAP host, when the public suffix above it
 ///    is positively known ([`site`]:
@@ -353,7 +354,9 @@ fn trusted_target(target: &str, login: &SieveLogin) -> bool {
         return true;
     }
     let under = |d: &str| t.strip_suffix(d).is_some_and(|rest| rest.ends_with('.'));
-    if !domain.is_empty() && (t == domain || (!is_suffix(&domain) && under(&domain))) {
+    // Under the address domain only with no suffix in between: a tenant of
+    // `app.os.fedoraproject.org` isn't `fedoraproject.org`'s (#1682 review).
+    if !domain.is_empty() && held_by(&domain, &t) {
         return true;
     }
     let Some(r) = site(&imap) else {

@@ -409,6 +409,32 @@ fn srv_targets_never_cross_a_public_suffix() {
             "sieve.alice.pythonanywhere.com",
             true,
         ),
+        // A deeper private suffix under the address domain: its tenants
+        // aren't the domain's (#1682 review).
+        (
+            "imap.example.org",
+            "fedoraproject.org",
+            "evil.app.os.fedoraproject.org",
+            false,
+        ),
+        (
+            "imap.example.org",
+            "fedoraproject.org",
+            "app.os.fedoraproject.org",
+            false,
+        ),
+        (
+            "imap.example.org",
+            "cosidns.de",
+            "mallory.dyn.cosidns.de",
+            false,
+        ),
+        (
+            "imap.example.org",
+            "fedoraproject.org",
+            "sieve.os.fedoraproject.org",
+            true,
+        ),
         ("mail.example.waw.pl", "example.net", "evil.waw.pl", false),
         ("mail.example.waw.pl", "example.net", "waw.pl", false),
         // Never wider than the parent: a sibling of the parent isn't trusted.
