@@ -1,6 +1,9 @@
 //! Limits and property tests.
 
-use mailcrane_mime::{limits, looks_like_html, parse_message, MimeError};
+use mailcrane_mime::{
+    attachment_part, attachments_of, inline_part, inline_parts, inline_parts_where, limits,
+    looks_like_html, parse_message, Disposition, MimeError,
+};
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
 
@@ -267,5 +270,278 @@ proptest! {
             .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
             .starts_with('<');
         prop_assert!(starts_with_tag || !looks_like_html(&text), "{:?}", text);
+    }
+}
+
+/// The fastest of three runs of `f` on `bytes`.
+fn fastest<T>(bytes: &[u8], f: impl Fn(&[u8]) -> T) -> Duration {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let _ = f(bytes);
+            start.elapsed()
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// A `multipart/<kind>` message of about 4 MiB: one large text part, then
+/// 990 small parts, each written by `part(i)` (headers and body, no
+/// boundary line).
+fn four_mebibytes_with_990_parts(kind: &str, part: impl Fn(usize) -> String) -> Vec<u8> {
+    let mut s = format!(
+        "Subject: many\r\nContent-Type: multipart/{kind}; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\n",
+    );
+    let line = "the quick brown fox jumps over the lazy dog, again and again\r\n";
+    while s.len() < 4 * 1024 * 1024 {
+        s.push_str(line);
+    }
+    for i in 0..990 {
+        s.push_str("--m\r\n");
+        s.push_str(&part(i));
+    }
+    s.push_str("--m--\r\n");
+    s.into_bytes()
+}
+
+/// `f` costs about one parse of `raw`: at most 10 times the fastest
+/// `parse_message` of the same bytes, plus 200 ms for a busy runner (#1555
+/// review). A parse per part would cost 990 times. A ratio, not a
+/// wall-clock bound (#673); the 30 s bound is only a hang guard.
+fn assert_about_one_parse<T>(raw: &[u8], what: &str, f: impl Fn(&[u8]) -> T) {
+    let _ = parse_message(raw);
+    let parse = fastest(raw, parse_message);
+    let took = fastest(raw, f);
+    assert!(
+        took < parse * 10 + Duration::from_millis(200),
+        "{what}: {took:?}, parse_message: {parse:?}"
+    );
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
+/// #1372: forwarding with 990 attachments parses the original once, not
+/// once per attachment.
+#[test]
+fn attachments_of_four_mebibytes_with_990_attachments_costs_one_parse() {
+    let raw = four_mebibytes_with_990_parts("mixed", |i| {
+        format!(
+            "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"f{i}.bin\"\r\n\r\nx{i}\r\n"
+        )
+    });
+    assert_eq!(attachments_of(&raw).map(|a| a.len()), Ok(990));
+    assert_about_one_parse(&raw, "attachments_of", attachments_of);
+}
+
+/// #1377: every `cid:` image of a message comes from one parse. In
+/// `multipart/related`, as `cid:` images are sent: in `multipart/mixed`
+/// mail-parser can file an inline image under the body only (RFC 8621
+/// body lists), outside `attachments()`, so `inline_part` never served
+/// those either.
+#[test]
+fn inline_parts_four_mebibytes_with_990_images_costs_one_parse() {
+    let raw = four_mebibytes_with_990_parts("related", |i| {
+        format!(
+            "Content-Type: image/png\r\nContent-Disposition: inline\r\nContent-ID: <img{i}@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n"
+        )
+    });
+    assert_eq!(inline_parts(&raw).map(|p| p.len()), Ok(990));
+    assert_about_one_parse(&raw, "inline_parts", inline_parts);
+}
+
+/// #1555 review: a large attachment with a Content-ID (Apple Mail gives
+/// every part one) is left out by type before it is copied, and `keep` is
+/// asked once per id, in message order.
+#[test]
+fn inline_parts_where_leaves_out_a_big_attachment_by_type() {
+    let pdf =
+        "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n".repeat(64 * 1024);
+    let raw = format!(
+        "Subject: x\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.org\">\r\n\
+         --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\
+         Content-ID: <doc@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+         {pdf}--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\n\
+         Content-ID: <logo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+         iVBORw0KGgo=\r\n--b--\r\n"
+    );
+    let asked = std::cell::RefCell::new(Vec::new());
+    let images = inline_parts_where(raw.as_bytes(), |t| {
+        asked.borrow_mut().push(t.to_owned());
+        t.starts_with("image/")
+    })
+    .map(|all| {
+        all.into_iter()
+            .map(|(id, p)| (id, p.mime_type, p.bytes))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        images,
+        Ok(vec![(
+            "logo@example.org".to_owned(),
+            "image/png".to_owned(),
+            b"\x89PNG\r\n\x1a\n".to_vec()
+        )])
+    );
+    assert_eq!(asked.into_inner(), ["application/pdf", "image/png"]);
+    // Without a filter the PDF is there too.
+    assert_eq!(inline_parts(raw.as_bytes()).map(|all| all.len()), Ok(2));
+}
+
+#[test]
+fn attachments_of_and_inline_parts_keep_the_limits() {
+    // The top-level multipart is a part too, so `many_parts(MAX_PARTS)`
+    // is already one over: both sides of the line, as `parse_message` sees it.
+    for raw in [
+        many_parts(limits::MAX_PARTS - 1),
+        many_parts(limits::MAX_PARTS),
+        many_parts(limits::MAX_PARTS + 1),
+    ] {
+        let expected = parse_message(&raw).map(|_| ());
+        assert_eq!(attachments_of(&raw).map(|_| ()), expected);
+        assert_eq!(inline_parts(&raw).map(|_| ()), expected);
+    }
+    let too_many = many_parts(limits::MAX_PARTS + 1);
+    assert_eq!(attachments_of(&too_many), Err(MimeError::TooManyParts));
+    assert_eq!(inline_parts(&too_many), Err(MimeError::TooManyParts));
+    let deep = nested_multipart(limits::MAX_DEPTH + 1);
+    assert_eq!(attachments_of(&deep), Err(MimeError::TooDeep));
+    assert_eq!(inline_parts(&deep), Err(MimeError::TooDeep));
+    let big = vec![b'a'; limits::MAX_INPUT_BYTES + 1];
+    assert_eq!(attachments_of(&big), Err(MimeError::TooLarge));
+    assert_eq!(inline_parts(&big), Err(MimeError::TooLarge));
+    assert_eq!(attachments_of(b""), Err(MimeError::Empty));
+    assert_eq!(inline_parts(b""), Err(MimeError::Empty));
+}
+
+/// One generated part: (disposition 0 none / 1 inline / 2 attachment,
+/// file name, Content-ID index or none, body kind, body text).
+type GenPart = (u8, Option<String>, Option<u8>, u8, String);
+
+fn gen_part() -> impl Strategy<Value = GenPart> {
+    (
+        0u8..3,
+        proptest::option::of("[a-zA-Z0-9 ._-]{0,12}"),
+        proptest::option::of(0u8..6),
+        0u8..4,
+        "[a-zA-Z0-9+/=]{0,40}",
+    )
+}
+
+/// A multipart message from generated parts: random dispositions, names
+/// (repeated or none), Content-IDs (repeated or none), types, and base64,
+/// broken base64, 7-bit, or a nested message with an attachment of its own.
+fn gen_message(kind: &str, parts: &[GenPart]) -> Vec<u8> {
+    let mut s = format!("Subject: gen\r\nContent-Type: multipart/{kind}; boundary=\"g\"\r\n\r\n");
+    s.push_str("--g\r\nContent-Type: text/html\r\n\r\n<p>hi <img src=\"cid:c0\"></p>\r\n");
+    for (disposition, name, cid, body_kind, body) in parts {
+        s.push_str("--g\r\n");
+        let (ctype, encoding, text) = match body_kind {
+            0 => ("image/png", "base64", body.clone()),
+            1 => ("image/svg+xml", "base64", format!("{body}@@!!")),
+            2 => ("application/pdf", "7bit", body.clone()),
+            _ => (
+                "message/rfc822",
+                "7bit",
+                format!(
+                    "Subject: inner\r\nContent-Type: multipart/mixed; boundary=\"i\"\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\ninner\r\n--i\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"inner.zip\"\r\nContent-ID: <c1>\r\n\r\n{body}\r\n--i--\r\n"
+                ),
+            ),
+        };
+        match name {
+            // No Content-Disposition: the name only as a `name=` parameter.
+            Some(n) if *disposition == 0 => {
+                s.push_str(&format!("Content-Type: {ctype}; name=\"{n}\"\r\n"));
+            }
+            _ => s.push_str(&format!("Content-Type: {ctype}\r\n")),
+        }
+        let filename = name
+            .as_ref()
+            .map(|n| format!("; filename=\"{n}\""))
+            .unwrap_or_default();
+        match disposition {
+            1 => s.push_str(&format!("Content-Disposition: inline{filename}\r\n")),
+            2 => s.push_str(&format!("Content-Disposition: attachment{filename}\r\n")),
+            _ => {}
+        }
+        if let Some(c) = cid {
+            s.push_str(&format!("Content-ID: <c{c}>\r\n"));
+        }
+        s.push_str(&format!(
+            "Content-Transfer-Encoding: {encoding}\r\n\r\n{text}\r\n"
+        ));
+    }
+    s.push_str("--g--\r\n");
+    s.into_bytes()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// #1372: `attachments_of` gives what the per-part API gives:
+    /// `parse_message`'s attachment parts, each through `attachment_part`.
+    #[test]
+    fn attachments_of_equals_the_per_part_api(
+        mixed in any::<bool>(),
+        parts in proptest::collection::vec(gen_part(), 0..40),
+    ) {
+        let raw = gen_message(if mixed { "mixed" } else { "related" }, &parts);
+        let reference = parse_message(&raw).and_then(|parsed| {
+            let mut out = Vec::new();
+            for info in parsed
+                .attachments
+                .iter()
+                .filter(|a| a.disposition == Disposition::Attachment)
+            {
+                if let Some(a) = attachment_part(&raw, &info.part_id)? {
+                    out.push(a);
+                }
+            }
+            Ok(out)
+        });
+        prop_assert_eq!(attachments_of(&raw), reference);
+    }
+
+    /// #1377: every entry of `inline_parts` is what `inline_part` finds
+    /// for that id, every Content-ID of the message has its one entry, and
+    /// an id that isn't there finds nothing in either.
+    #[test]
+    fn inline_parts_equals_inline_part(
+        mixed in any::<bool>(),
+        parts in proptest::collection::vec(gen_part(), 0..40),
+    ) {
+        let raw = gen_message(if mixed { "mixed" } else { "related" }, &parts);
+        let all = inline_parts(&raw);
+        let parsed = parse_message(&raw);
+        prop_assert_eq!(
+            all.as_ref().map(|_| ()).map_err(Clone::clone),
+            parsed.as_ref().map(|_| ()).map_err(Clone::clone)
+        );
+        let (Ok(all), Ok(parsed)) = (all, parsed) else {
+            return Ok(());
+        };
+        let mut keys: Vec<&String> = all.iter().map(|(id, _)| id).collect();
+        keys.sort();
+        keys.dedup();
+        prop_assert_eq!(keys.len(), all.len(), "an id is listed twice");
+        // Filtering by type keeps exactly the matching entries, in order
+        // (#1555 review).
+        let images = inline_parts_where(&raw, |t| t.starts_with("image/"));
+        let want: Vec<_> = all
+            .iter()
+            .filter(|(_, p)| p.mime_type.starts_with("image/"))
+            .cloned()
+            .collect();
+        prop_assert_eq!(images, Ok(want));
+        for id in parsed.attachments.iter().filter_map(|a| a.content_id.as_ref()) {
+            prop_assert!(id.is_empty() || all.iter().any(|(k, _)| k == id), "{} is missing", id);
+        }
+        for (id, part) in &all {
+            prop_assert_eq!(inline_part(&raw, id), Ok(Some(part.clone())));
+        }
+        for missing in ["c9", "nope@example.org", ""] {
+            prop_assert!(all.iter().all(|(k, _)| k != missing));
+            prop_assert_eq!(inline_part(&raw, missing), Ok(None));
+        }
     }
 }

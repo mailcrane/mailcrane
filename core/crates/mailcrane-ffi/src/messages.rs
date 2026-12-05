@@ -1,6 +1,7 @@
 //! Reading stored messages, as the apps call it: `list_messages` returns one
 //! page of a folder's message list, newest first; `get_message` returns one
-//! message ready to show, and `get_inline_part` the `cid:` images in it.
+//! message ready to show, and `get_inline_part` and `get_inline_parts` the
+//! `cid:` images in it.
 
 use mailcrane_core::secret_at_rest::KeyWrap;
 use mailcrane_core::{pgp, phishing, trusted_images};
@@ -326,7 +327,8 @@ pub const CID_URL_PREFIX: &str = "mailcrane-cid://part/";
 /// cut; a phone can't usefully show more as one text block.
 const MAX_PLAIN_CHARS: usize = 1_000_000;
 
-/// Image types `get_inline_part` serves. SVG is not one of them.
+/// Image types `get_inline_part` and `get_inline_parts` serve. SVG is not
+/// one of them.
 const INLINE_IMAGE_TYPES: &[&str] = &[
     "image/png",
     "image/jpeg",
@@ -595,6 +597,27 @@ impl std::fmt::Debug for InlinePart {
             .field("mime_type", &self.mime_type)
             .field("bytes", &self.bytes.len())
             .finish()
+    }
+}
+
+/// One inline image of a message, with the Content-ID it's served for.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InlineImage {
+    /// The Content-ID without angle brackets, as [`get_inline_part`] takes it.
+    pub content_id: String,
+    /// Lower-case `type/subtype`; always an image type.
+    pub mime_type: String,
+    /// The decoded bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for InlineImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print message content (AGENTS.md §4.4).
+        f.debug_struct("InlineImage")
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -1039,26 +1062,88 @@ fn get_inline_part_with(
     content_id: &str,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<Option<InlinePart>, SyncFailure> {
+    let found = with_inline_source(db_path, message_id, kw, |source| {
+        let part = source.and_then(|s| mailcrane_mime::inline_part(s, content_id).unwrap_or(None));
+        part.filter(|p| INLINE_IMAGE_TYPES.contains(&p.mime_type.as_str()))
+            .map(|p| InlinePart {
+                mime_type: p.mime_type,
+                bytes: p.bytes,
+            })
+    })?;
+    Ok(found.flatten())
+}
+
+/// Every inline image in the stored body of the message, for the app's
+/// `mailcrane-cid:` handler: one body read and one parse for all of them,
+/// however many `cid:` references the HTML holds (#1377). Each entry is
+/// what [`get_inline_part`] returns for its id; the first part wins when
+/// two share one. `None` if the body isn't downloaded. An empty list if
+/// the body can't be parsed or has no inline images, and for a decrypted
+/// inline-text OpenPGP message (no parts are shown). An encrypted message
+/// that can't be decrypted now (no key wrap) is searched as received, so
+/// its hidden images aren't in the list: callers that cache the list
+/// should cache it per message open. Reads only the local database, and
+/// decrypts as [`get_inline_part`] does. Unwrapping may block, as for
+/// [`get_message`], so call this off the main thread (not on the
+/// WebView's UI thread).
+#[uniffi::export]
+pub fn get_inline_parts(
+    db_path: String,
+    message_id: i64,
+) -> Result<Option<Vec<InlineImage>>, SyncFailure> {
+    let kw = crate::key_wrap::key_wrap().ok();
+    get_inline_parts_with(&db_path, message_id, kw.as_ref())
+}
+
+fn get_inline_parts_with(
+    db_path: &str,
+    message_id: i64,
+    kw: Option<&Arc<dyn KeyWrap>>,
+) -> Result<Option<Vec<InlineImage>>, SyncFailure> {
+    with_inline_source(db_path, message_id, kw, |source| {
+        // Only images are copied out: an attachment with a Content-ID is
+        // skipped before it's decoded (#1555 review).
+        let parts = source
+            .map(|s| {
+                mailcrane_mime::inline_parts_where(s, |t| INLINE_IMAGE_TYPES.contains(&t))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        parts
+            .into_iter()
+            .map(|(content_id, p)| InlineImage {
+                content_id,
+                mime_type: p.mime_type,
+                bytes: p.bytes,
+            })
+            .collect()
+    })
+}
+
+/// Reads the stored body of the message and calls `f` with the bytes its
+/// `cid:` images come from: the decrypted entity of an encrypted OpenPGP
+/// message (#526), `None` for decrypted inline text (no parts are shown),
+/// otherwise the message as received. `None` if the body isn't downloaded.
+fn with_inline_source<T>(
+    db_path: &str,
+    message_id: i64,
+    kw: Option<&Arc<dyn KeyWrap>>,
+    f: impl FnOnce(Option<&[u8]>) -> T,
+) -> Result<Option<T>, SyncFailure> {
     let store = Store::open(db_path).map_err(|_| storage())?;
     let Some(Stored { raw, opened }) = stored_or_opened(&store, MessageId(message_id), kw)? else {
         return Ok(None);
     };
-    let source: &[u8] = match opened.as_ref().map(|o| (&o.content, o.status.encryption)) {
+    let source: Option<&[u8]> = match opened.as_ref().map(|o| (&o.content, o.status.encryption)) {
         Some((Some(c), pgp::Encryption::Decrypted)) if c.kind == pgp::ContentKind::Entity => {
-            &c.bytes
+            Some(&c.bytes)
         }
         // Inline text: no parts are shown.
-        Some((_, pgp::Encryption::Decrypted)) => return Ok(None),
+        Some((_, pgp::Encryption::Decrypted)) => None,
         // Nothing decrypted: shown as received.
-        _ => &raw,
+        _ => Some(&raw),
     };
-    let part = mailcrane_mime::inline_part(source, content_id).unwrap_or(None);
-    Ok(part
-        .filter(|p| INLINE_IMAGE_TYPES.contains(&p.mime_type.as_str()))
-        .map(|p| InlinePart {
-            mime_type: p.mime_type,
-            bytes: p.bytes,
-        }))
+    Ok(Some(f(source)))
 }
 
 /// The decrypted entity of the stored message `id`, for a part inside it
@@ -1767,6 +1852,79 @@ b@example.net"
     }
 
     #[test]
+    fn get_inline_parts_serves_every_cid_image_from_one_read() {
+        let (_dir, path, folder) = setup();
+        let id = with_body(
+            &path,
+            folder,
+            1,
+            &fixture("mime", "multipart-related-cid.eml"),
+        );
+        let parts = get_inline_parts(path.clone(), id)
+            .expect("read")
+            .expect("body");
+        assert_eq!(
+            parts,
+            vec![InlineImage {
+                content_id: "logo@example.org".into(),
+                mime_type: "image/png".into(),
+                bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            }]
+        );
+        // A message whose body isn't downloaded, and an unknown id: `None`,
+        // never this message's parts.
+        let store = Store::open(&path).expect("store");
+        let no_body = store
+            .upsert_message_header(&header(folder, 2, 1_000))
+            .expect("insert");
+        drop(store);
+        assert_eq!(get_inline_parts(path.clone(), no_body.0), Ok(None));
+        assert_eq!(get_inline_parts(path, 9_999), Ok(None));
+    }
+
+    #[test]
+    fn get_inline_parts_serves_only_raster_images() {
+        let (_dir, path, folder) = setup();
+        let raw = b"Subject: x\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+            --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:s@example.org\">\r\n\
+            --b\r\nContent-Type: image/svg+xml\r\nContent-Disposition: inline\r\n\
+            Content-ID: <s@example.org>\r\n\r\n<svg onload=\"alert(1)\"/>\r\n\
+            --b\r\nContent-Type: text/html\r\nContent-Disposition: inline\r\n\
+            Content-ID: <h@example.org>\r\n\r\n<script>alert(1)</script>\r\n--b--\r\n";
+        let id = with_body(&path, folder, 1, raw);
+        assert_eq!(get_inline_parts(path, id), Ok(Some(vec![])));
+    }
+
+    #[test]
+    fn get_inline_parts_skips_a_big_attachment_with_a_content_id() {
+        // #1555 review: Apple Mail gives every part a Content-ID. A large
+        // PDF among the images isn't served, only the image is.
+        let (_dir, path, folder) = setup();
+        let pdf = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n"
+            .repeat(64 * 1024);
+        let raw = format!(
+            "Subject: x\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.org\">\r\n\
+             --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\
+             Content-ID: <doc@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             {pdf}--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\n\
+             Content-ID: <logo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             iVBORw0KGgo=\r\n--b--\r\n"
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        assert_eq!(
+            get_inline_parts(path, id),
+            Ok(Some(vec![InlineImage {
+                content_id: "logo@example.org".into(),
+                mime_type: "image/png".into(),
+                bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            }]))
+        );
+    }
+
+    #[test]
     fn inline_part_serves_only_raster_images() {
         let (_dir, path, folder) = setup();
         let raw = b"Subject: x\r\nMIME-Version: 1.0\r\n\
@@ -2329,10 +2487,23 @@ b@example.net"
             .expect("found");
         assert_eq!(part.mime_type, "image/png");
         assert!(part.bytes.starts_with(b"\x89PNG"));
-        // Not decrypted now (no key wrap): nothing inside it is shown.
+        // All the images at once come from the same decrypted entity (#1377).
+        let all = get_inline_parts_with(&path, id, Some(&kw))
+            .expect("read")
+            .expect("body");
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].content_id, "logo@example.org");
+        assert_eq!(all[0].bytes, part.bytes);
+        // Only the image: the decrypted HTML, with its canary, is no part.
+        assert!(all
+            .iter()
+            .all(|p| !has(&p.bytes, "canary-a83d5f10c2e97b64")));
+        // Not decrypted now (no key wrap): nothing inside it is shown. As
+        // received, the message has no part with a Content-ID at all.
         assert!(get_inline_part_with(&path, id, "logo@example.org", None)
             .expect("read")
             .is_none());
+        assert_eq!(get_inline_parts_with(&path, id, None), Ok(Some(vec![])));
         assert!(!has(&on_disk(&path), "canary-a83d5f10c2e97b64"));
     }
 
