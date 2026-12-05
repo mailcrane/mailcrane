@@ -92,6 +92,10 @@ class ForgetClosedStateTest {
         thread = 8
         compose.waitForIdle()
         compose.onNodeWithText("subject 1").assertIsDisplayed()
+        // Back to thread 7: thread 8 replaced it, so its state was forgotten and it starts at the top.
+        thread = 7
+        compose.waitForIdle()
+        compose.onNodeWithText("subject 1").assertIsDisplayed()
     }
 
     private fun androidx.compose.ui.test.junit4.ComposeContentTestRule.scrollToEnd() {

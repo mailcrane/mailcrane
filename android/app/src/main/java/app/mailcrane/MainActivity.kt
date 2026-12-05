@@ -12,7 +12,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -24,6 +23,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -53,6 +53,8 @@ import app.mailcrane.ui.theme.LaunchThemeMirror
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import app.mailcrane.ui.theme.LocalMailboxDensity
+import app.mailcrane.ui.theme.MailcraneDarkColors
+import app.mailcrane.ui.theme.MailcraneLightColors
 import app.mailcrane.ui.theme.MailcraneTheme
 import app.mailcrane.ui.theme.ThemeViewModel
 import app.mailcrane.ui.theme.applySystemBarStyle
@@ -105,8 +107,10 @@ class MainActivity : FragmentActivity() {
     /**
      * The in-app appearance choice goes to the system, so the next cold start's launch window and splash follow
      * it (#1178). Done here, in the background, because the call changes the app's configuration and would
-     * recreate a visible activity, cutting off the theme fade (#412). The change in the setting is picked up
-     * at the next [onStop]; the start-up call in onCreate covers a process that died before one.
+     * recreate a visible activity, cutting off the theme fade (#412). A setting changed and then a process death
+     * before the next [onStop] is mirrored at the following one, so the launch window lags by one start at worst.
+     * The configuration change recreates this stopped activity on the first return after a change, like a rotation
+     * does, so state kept only in `remember` (the J/K order) is lost once.
      */
     override fun onStop() {
         super.onStop()
@@ -173,10 +177,6 @@ class MainActivity : FragmentActivity() {
         // so a timeout never shows a blank frame (#1142 review); the reason goes to the log.
         // The view model is read here so its stored values start loading now.
         val theme = themeModel
-        // Once the stored choice is read, mirror it if it isn't the one mirrored last (#1178).
-        lifecycleScope.launch {
-            theme.appearance.first { it != null }?.let { launchThemeMirror.mirror(it.mode) }
-        }
         val gaveUp = mutableStateOf(false)
         var composed = false
         findViewById<android.view.View>(android.R.id.content).holdFirstFrameUntil(
@@ -202,10 +202,16 @@ class MainActivity : FragmentActivity() {
             val contactPhotos = storedPhotos ?: NoContactPhotos
             val dark =
                 when (appearance.mode) {
-                    ThemeMode.SYSTEM -> isSystemInDarkTheme()
+                    ThemeMode.SYSTEM -> LaunchThemeMirror.deviceIsDark()
                     ThemeMode.LIGHT -> false
                     ThemeMode.DARK -> true
                 }
+            // The window behind the UI follows the shown theme, not the launch theme's system-driven colour: below
+            // API 31 an in-app Dark on a light phone would otherwise show white in keyboard animations (#1178).
+            SideEffect {
+                val background = if (dark) MailcraneDarkColors.background else MailcraneLightColors.background
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(background.toArgb()))
+            }
             // Status and navigation bar icons readable on the theme actually shown, including the in-app
             // Light/Dark choice (#412).
             FollowSystemBars(dark)

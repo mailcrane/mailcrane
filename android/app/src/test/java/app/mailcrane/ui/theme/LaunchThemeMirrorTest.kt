@@ -21,15 +21,44 @@ class LaunchThemeMirrorTest {
         var last: Int? = null
         val calls = mutableListOf<Int>()
         var fail = false
+
+        /** False models API below 31, where nothing is applied. */
+        var supported = true
         val mirror =
             LaunchThemeMirror(
                 lastMirrored = { last },
                 storeMirrored = { last = it },
                 applyNightMode = {
                     if (fail) throw SecurityException("odd OEM")
-                    calls += it
+                    if (supported) calls += it
+                    supported
                 },
             )
+    }
+
+    @Test
+    fun aModeNeverAppliedIsNotRecordedSoItIsMirroredAfterAnUpdate() {
+        val fake = Fake()
+        fake.supported = false
+        fake.mirror.mirror(ThemeMode.DARK)
+        assertEquals(null, fake.last)
+        // The phone updates to Android 12+: the same choice now reaches the system.
+        fake.supported = true
+        fake.mirror.mirror(ThemeMode.DARK)
+        assertEquals(listOf(2), fake.calls)
+        assertEquals(2, fake.last)
+    }
+
+    @Test
+    fun theDeviceIsLightByDefault() {
+        assertEquals(false, LaunchThemeMirror.deviceIsDark())
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "night", application = Application::class)
+    fun theDeviceIsDarkAtNight() {
+        // Reads the system's resources, which the app's own override (setApplicationNightMode) doesn't change.
+        assertEquals(true, LaunchThemeMirror.deviceIsDark())
     }
 
     @Test

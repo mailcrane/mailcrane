@@ -2,6 +2,8 @@ package app.mailcrane.ui.theme
 
 import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
+import android.content.res.Resources
 import android.os.Build
 import android.util.Log
 import app.mailcrane.settings.ThemeMode
@@ -12,22 +14,23 @@ import app.mailcrane.settings.ThemeMode
  * (#1178). Below API 31 it does nothing: the launch window then follows the system's night mode only.
  *
  * The call changes the app's `uiMode`, which recreates a visible activity and would cut off the theme fade
- * (#412), so callers mirror when the activity goes to the background, and once after start-up. It skips a call
+ * (#412), so callers mirror only when the activity goes to the background. It skips a call
  * when the mode is the one mirrored last. [applyNightMode] and the last-mirrored store are injected so a test
  * needs no device.
  */
 class LaunchThemeMirror(
     private val lastMirrored: () -> Int?,
     private val storeMirrored: (Int) -> Unit,
-    private val applyNightMode: (Int) -> Unit,
+    private val applyNightMode: (Int) -> Boolean,
 ) {
     /** Sets the system's night mode for this app from [mode], unless it already is. Never throws. */
     fun mirror(mode: ThemeMode) {
         val night = nightModeFor(mode)
         try {
             if (lastMirrored() == night) return
-            applyNightMode(night)
-            storeMirrored(night)
+            // Only a mode the system took is recorded: below API 31 nothing is applied, so after an update to
+            // API 31+ the choice is still mirrored once.
+            if (applyNightMode(night)) storeMirrored(night)
         } catch (e: Exception) {
             // An odd OEM build: the launch window keeps following the system, and a start goes on.
             Log.w(TAG, "could not mirror the theme to the system", e)
@@ -47,6 +50,14 @@ class LaunchThemeMirror(
                 ThemeMode.DARK -> UiModeManager.MODE_NIGHT_YES
             }
 
+        /**
+         * Whether the device itself is in night mode. The app's own configuration is overridden by the mirror on
+         * API 31+, so System must read the system's, or choosing System after Dark would stay dark (#1178).
+         */
+        fun deviceIsDark(): Boolean =
+            Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+                Configuration.UI_MODE_NIGHT_YES
+
         /** The mirror for the real system; a no-op below API 31. */
         fun forContext(context: Context): LaunchThemeMirror {
             val app = context.applicationContext
@@ -55,9 +66,14 @@ class LaunchThemeMirror(
                 lastMirrored = { if (prefs.contains(KEY_LAST)) prefs.getInt(KEY_LAST, 0) else null },
                 storeMirrored = { prefs.edit().putInt(KEY_LAST, it).apply() },
                 applyNightMode = { night ->
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        app.getSystemService(UiModeManager::class.java)?.setApplicationNightMode(night)
-                    }
+                    val manager =
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            app.getSystemService(UiModeManager::class.java)
+                        } else {
+                            null
+                        }
+                    manager?.setApplicationNightMode(night)
+                    manager != null
                 },
             )
         }
