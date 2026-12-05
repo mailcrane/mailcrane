@@ -216,6 +216,22 @@ fn an_invalid_header_beside_a_valid_one_doesnt_void_it() {
     assert_eq!(bob(&s, a).public_key, None);
 }
 
+/// The same with a whole message from `tests/fixtures/autocrypt`: the list's header for its own
+/// address leaves alice's valid one counting.
+#[test]
+fn the_list_header_fixture_keeps_the_senders_key() {
+    let path = format!(
+        "{}/../../../tests/fixtures/autocrypt/list-header.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read(path).unwrap();
+    let (s, a) = ann();
+    intake(&s, a, None, &raw, now()).unwrap();
+    let alice = s.autocrypt_peer(a, "alice@example.org").unwrap().unwrap();
+    assert!(alice.public_key.is_some());
+    assert!(alice.prefer_encrypt);
+}
+
 /// Level 1 "Updating Autocrypt Peer State": which messages don't count at all.
 #[test]
 fn messages_that_dont_count() {
@@ -633,6 +649,11 @@ fn a_hand_imported_key_and_a_note_to_self() {
         Recommendation::Available,
         "a note to self"
     );
+    assert_eq!(
+        recommend(s, a, &["alice@example.org"], true, n).unwrap(),
+        Recommendation::Encrypt,
+        "a note to self replying to an encrypted message"
+    );
     s.set_autocrypt_prefer_encrypt(a, true).unwrap();
     assert_eq!(
         recommend(s, a, &["Alice@example.org"], false, n).unwrap(),
@@ -861,6 +882,40 @@ fn a_single_recipient_gets_no_gossip() {
         ..d
     };
     assert!(gossiped(&b, &encrypted(&alice, &d).main).is_empty());
+}
+
+/// Sending from an alias, the account's own address in Cc is self too: never gossiped and not a
+/// second recipient (self-review 2 on #1517).
+#[test]
+fn the_account_address_beside_an_alias_from_is_never_gossiped() {
+    let b = seat("b@example.org");
+    let c = seat("c@example.org");
+    let alice = sender(&[&b, &c]);
+    pgp::generate(
+        &alice.store,
+        &alice.kw,
+        "Alias <al@example.org>",
+        Some(alice.account),
+        WrapPolicy::Plain,
+        now() - DAY,
+    )
+    .unwrap();
+    let d = OutgoingMessage {
+        from: addr("al@example.org"),
+        to: vec![addr("b@example.org")],
+        cc: vec![addr("Alice@example.org")],
+        body_text: "hello".into(),
+        ..OutgoingMessage::default()
+    };
+    assert!(gossiped(&b, &encrypted(&alice, &d).main).is_empty());
+    let d = OutgoingMessage {
+        to: vec![addr("b@example.org"), addr("c@example.org")],
+        ..d
+    };
+    assert_eq!(
+        gossiped(&b, &encrypted(&alice, &d).main),
+        ["b@example.org", "c@example.org"]
+    );
 }
 
 /// Autocrypt is the second source of recipient keys: a key known only from bob's header encrypts.
