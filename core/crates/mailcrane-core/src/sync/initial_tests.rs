@@ -1349,6 +1349,33 @@ fn a_repair_without_a_body_uses_the_old_snippets_visible_text() {
     assert_eq!(repairs_queued(&dir), 0);
 }
 
+/// #1246: a row whose repair fails leaves the queue unchanged, and the rows
+/// after it are still repaired, so one bad row can't stall the queue.
+#[test]
+fn a_row_whose_repair_fails_is_dequeued_and_the_next_is_repaired() {
+    let (dir, store, _account, folder) = setup_reusing_unsynced();
+    let bad = stored_header(&store, folder, 1);
+    let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\nHi\r\n";
+    assert!(store.store_parsed_body(bad, raw, 1, "", &[]).expect("body"));
+    stored_before_1244(&dir, bad, "<html>Bad", "");
+    // A body that isn't a blob: reading it fails.
+    let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
+    conn.execute(
+        "UPDATE message_bodies SET raw = 42 WHERE message_id = ?1",
+        rusqlite::params![bad.0],
+    )
+    .expect("break the body");
+    drop(conn);
+    assert!(store.get_body(bad).is_err(), "the repair of this row fails");
+    let good = stored_header(&store, folder, 2);
+    stored_before_1244(&dir, good, "<html><body><p>Hi Bob", "Hi Bob");
+
+    assert_eq!(super::repair_snippets(&store, 500).expect("repair"), 2);
+    assert_eq!(snippet_of(&store, bad), "<html>Bad", "left as it was");
+    assert_eq!(snippet_of(&store, good), "Hi Bob");
+    assert_eq!(repairs_queued(&dir), 0);
+}
+
 /// #1246: a row deleted after it was queued takes its queue row with it.
 #[test]
 fn a_repair_skips_a_message_deleted_while_queued() {
