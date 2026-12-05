@@ -26,7 +26,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 
@@ -117,8 +116,6 @@ private fun AttachNotice(
                     text = refusedLine(file, limit, context),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -145,7 +142,8 @@ private fun refusedLine(
                 stringResource(
                     R.string.compose_attach_refused_size,
                     file.name,
-                    Formatter.formatShortFileSize(context, it),
+                    // Not rounded to whole MB, so a file just over the limit never reads as the limit itself.
+                    Formatter.formatFileSize(context, it),
                     limit,
                 )
             } ?: stringResource(R.string.compose_attach_refused_large, file.name, limit)

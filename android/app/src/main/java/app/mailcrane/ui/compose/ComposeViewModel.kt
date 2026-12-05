@@ -735,6 +735,7 @@ class ComposeViewModel
          */
         fun addAttachments(picked: PickedFiles) {
             if (picked.files.isEmpty() && picked.refused.isEmpty()) return
+            var addedAny = false
             _state.update { s ->
                 var total = s.attachments.sumOf { it.bytes.size.toLong() }
                 val added = mutableListOf<ComposeAttachment>()
@@ -748,10 +749,11 @@ class ComposeViewModel
                         total += size
                     }
                 }
+                addedAny = added.isNotEmpty()
                 s.copy(attachments = s.attachments + added, attachNotice = refused.ifEmpty { null })
             }
-            // Kept by autosave too, not only on close (#1414).
-            if (picked.files.isNotEmpty()) scheduleSave()
+            // Kept by autosave too, not only on close (#1414); nothing to save when every file was refused.
+            if (addedAny) scheduleSave()
         }
 
         /** The person closed the notice about files that weren't attached. */
@@ -1262,7 +1264,7 @@ internal fun SendFailure.toComposeError(): ComposeError =
 private const val MAX_SUGGESTIONS = 8
 
 /** Many providers refuse messages over this size (M2-04). */
-const val ATTACHMENT_WARNING_BYTES = 25L * 1024 * 1024
+const val ATTACHMENT_WARNING_BYTES = 25_000_000L
 
 /** Whether the attached files add up to more than [ATTACHMENT_WARNING_BYTES]. */
 val ComposeUiState.attachmentsTooLarge: Boolean

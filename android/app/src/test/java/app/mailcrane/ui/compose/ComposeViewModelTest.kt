@@ -1904,7 +1904,7 @@ class ComposeViewModelTest {
     @Test
     fun overTwentyFiveMegabytesWarns() {
         val vm = started()
-        vm.addAttachments(picked(file("big.bin", 26 * 1024 * 1024)))
+        vm.addAttachments(picked(file("big.bin", 26 * MB)))
         assertTrue(vm.state.value.attachmentsTooLarge)
         assertNull(vm.state.value.attachNotice)
     }

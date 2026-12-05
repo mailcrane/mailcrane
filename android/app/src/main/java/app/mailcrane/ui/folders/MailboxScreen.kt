@@ -450,7 +450,7 @@ fun MailboxScreen(
             // after a rotation or a return to the mailbox, and goes as soon as the attempt ends.
             val outboxSending by outbox.sendingNow.collectAsStateWithLifecycle()
             val sendingNow =
-                sendingCount(outboxEntries, outboxSending, nowSeconds(ticking = outboxSending, entries = outboxEntries))
+                sendingCount(outboxEntries, outboxSending, nowSeconds(ticking = outboxSending))
             // Counted again whenever the drawer opens, so the Outbox entry is current.
             LaunchedEffect(drawerState.isOpen) { outbox.refresh() }
             val scope = rememberCoroutineScope()

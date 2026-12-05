@@ -24,7 +24,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,7 +67,6 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -301,7 +299,7 @@ fun OutboxContent(
     onUndoTapped: (Any) -> Unit = {},
     sendingNow: Boolean = false,
 ) {
-    val now = nowSeconds(ticking = sendingNow, entries = entries)
+    val now = nowSeconds(ticking = sendingNow)
     Scaffold(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
@@ -430,29 +428,13 @@ fun SendingStrip(
 }
 
 /**
- * The wall clock in Unix seconds for [isBeingSent]. While [ticking], it is read again each time one of [entries]
- * falls due, so a row that falls due during a send attempt is shown as being sent without waiting for the next
- * re-read (#1314 review). It waits only for rows that will fall due, so it never ticks without end.
+ * The time in Unix seconds that [isBeingSent] compares due times with: read when a send attempt starts ([ticking]
+ * turns true) and kept until it ends, because the core picks the due messages once, at the start of an attempt. A row
+ * that falls due mid-attempt (its Undo send window ends, say) goes out in the next attempt, so it isn't shown as being
+ * sent in this one (#1314 review).
  */
 @Composable
-fun nowSeconds(
-    ticking: Boolean,
-    entries: List<OutboxEntry>,
-): Long {
-    val now = remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
-    LaunchedEffect(ticking, entries) {
-        now.longValue = System.currentTimeMillis() / 1000
-        while (ticking) {
-            val next =
-                entries
-                    .filter { it.state == OutboxEntryState.QUEUED && it.nextAttemptAt > now.longValue }
-                    .minOfOrNull { it.nextAttemptAt } ?: break
-            delay((next - now.longValue) * 1000)
-            now.longValue = System.currentTimeMillis() / 1000
-        }
-    }
-    return now.longValue
-}
+fun nowSeconds(ticking: Boolean): Long = remember(ticking) { System.currentTimeMillis() / 1000 }
 
 /**
  * Whether [entry] goes out in the send attempt running now (#1314), with [sendingNow] true while one runs for its

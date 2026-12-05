@@ -198,7 +198,8 @@ class ComposeContentTest {
         val size = { bytes: Long -> Formatter.formatShortFileSize(context, bytes) }
         val refused =
             listOf(
-                RefusedFile("huge.bin", RefusedReason.TOO_LARGE, 60_000_000),
+                // Just over the limit: its size must not round to the limit's own "35 MB".
+                RefusedFile("huge.bin", RefusedReason.TOO_LARGE, 35_300_000),
                 RefusedFile("stream.bin", RefusedReason.TOO_LARGE),
                 RefusedFile("gone.txt", RefusedReason.UNREADABLE),
             )
@@ -213,9 +214,10 @@ class ComposeContentTest {
         }
         val limit = size(MAX_ATTACHMENT_BYTES)
         compose.onNodeWithText("3 files weren’t attached", substring = true).assertIsDisplayed()
-        val huge = context.getString(R.string.compose_attach_refused_size, "huge.bin", size(60_000_000), limit)
+        val exact = Formatter.formatFileSize(context, 35_300_000)
+        val huge = context.getString(R.string.compose_attach_refused_size, "huge.bin", exact, limit)
         compose.onNodeWithText(huge, substring = true).assertIsDisplayed()
-        assertTrue(huge, "60 MB" in huge && "35 MB" in huge)
+        assertTrue(huge, "35.30 MB" in huge && "35 MB at most" in huge)
         compose
             .onNodeWithText(
                 context.getString(R.string.compose_attach_refused_large, "stream.bin", limit),

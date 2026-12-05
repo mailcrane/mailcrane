@@ -1,6 +1,10 @@
 package app.mailcrane.ui.compose
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -165,5 +169,28 @@ class OutboxViewModelSendingTest {
         assertTrue(vm.sendingNow.value)
         running.value = emptySet()
         assertFalse(vm.sendingNow.value)
+    }
+
+    // The core picks an attempt's due messages once, at its start, so a row that falls due mid-attempt isn't this
+    // attempt's: the time stays the attempt's start until the attempt ends (#1314 review).
+    @Test
+    fun theClockIsReadWhenAnAttemptStartsAndKeptUntilItEnds() {
+        var ticking by mutableStateOf(true)
+        var other by mutableIntStateOf(0)
+        val seen = mutableListOf<Long>()
+        compose.setContent {
+            other.let { seen += nowSeconds(ticking) }
+        }
+        compose.waitForIdle()
+        val start = seen.last()
+        Thread.sleep(1_100)
+        other++
+        compose.waitForIdle()
+        assertEquals(start, seen.last())
+        ticking = false
+        compose.waitForIdle()
+        ticking = true
+        compose.waitForIdle()
+        assertTrue(seen.last() > start)
     }
 }
