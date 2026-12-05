@@ -898,11 +898,22 @@ class ComposeViewModel
 
         fun setPlainTextOnly(plain: Boolean) = _state.update { it.copy(plainTextOnly = plain) }
 
-        fun dismissError() = _state.update { it.copy(error = null, errorAddresses = emptyList()) }
+        fun dismissError() {
+            bannerHadMarks = false
+            _state.update { it.copy(error = null, errorAddresses = emptyList()) }
+        }
+
+        /**
+         * Whether the "some addresses aren't valid" banner has shown a marked chip (#1461 review): only then can edits
+         * fix it. A server's banner that marked none (an entry it named that the field doesn't have) stays until
+         * dismissed or the next Send, however the person types.
+         */
+        private var bannerHadMarks = false
 
         fun send() {
             val current = _state.value
             if (!current.canSend) return
+            bannerHadMarks = false
             val committed =
                 current.copy(
                     to = current.to.committed(),
@@ -1209,6 +1220,8 @@ class ComposeViewModel
             which: RecipientField,
             change: (RecipientFieldState) -> RecipientFieldState,
         ) {
+            val before = _state.value
+            if (before.error == ComposeError.INVALID_RECIPIENTS && before.hasMarkedChip()) bannerHadMarks = true
             _state.update { s ->
                 val edited =
                     when (which) {
@@ -1216,17 +1229,15 @@ class ComposeViewModel
                         RecipientField.CC -> s.copy(cc = change(s.cc))
                         RecipientField.BCC -> s.copy(bcc = change(s.bcc))
                     }
-                // The "some addresses aren't valid" banner goes once the bad ones are fixed (#1461), rather than at the
-                // next Send. Only when this edit fixed the last: a server's banner that marked no chip stays.
-                if (edited.error == ComposeError.INVALID_RECIPIENTS &&
-                    !s.allAddressesValid() &&
-                    edited.allAddressesValid()
-                ) {
+                // The "some addresses aren't valid" banner goes once every address is valid (#1461), rather than at
+                // the next Send: chips and anything typed, so a bad chip put back as text keeps it until fixed.
+                if (edited.error == ComposeError.INVALID_RECIPIENTS && bannerHadMarks && edited.allAddressesValid()) {
                     edited.copy(error = null, errorAddresses = emptyList())
                 } else {
                     edited
                 }
             }
+            if (_state.value.error != ComposeError.INVALID_RECIPIENTS) bannerHadMarks = false
             scheduleSave()
         }
 
@@ -1372,3 +1383,6 @@ internal fun rebaseEdit(
 
 /** Every recipient field holds only valid addresses (#1461). */
 private fun ComposeUiState.allAddressesValid(): Boolean = to.allValid && cc.allValid && bcc.allValid
+
+/** Some chip shows a problem, so the banner points at something to fix. */
+private fun ComposeUiState.hasMarkedChip(): Boolean = (to.chips + cc.chips + bcc.chips).any { !it.isValid }

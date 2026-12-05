@@ -1988,6 +1988,13 @@ class ComposeViewModelTest {
         assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
         vm.removeRecipient(RecipientField.TO, 1)
         assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
+        // Typing a new address one key at a time doesn't clear it either (review round 1).
+        for (end in 1.."dave@example.com".length) {
+            vm.onRecipientInput(RecipientField.CC, "dave@example.com".take(end))
+        }
+        assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
+        vm.commitRecipient(RecipientField.CC)
+        assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
     }
 
     @Test
