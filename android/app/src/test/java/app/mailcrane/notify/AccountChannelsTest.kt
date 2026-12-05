@@ -139,14 +139,13 @@ class AccountChannelsTest {
         // QA's device: stale mail-1 and mail-3 under the same address as the live mail-7.
         MailNotifier.ensureChannel(context, 1, "test@example.org")
         MailNotifier.ensureChannel(context, 3, "test@example.org")
-        // The live account's channel, which the user turned up (made that way, as an existing channel's
-        // importance can't be raised by the app).
+        // The live account's channel, which the user turned up. Made that way directly: the app can't raise
+        // an existing channel's importance, and recreating it through ensureChannel would lower it again.
         manager.createNotificationChannel(
             NotificationChannel("mail-7", "test@example.org", NotificationManager.IMPORTANCE_HIGH).apply {
                 group = "accounts"
             },
         )
-        MailNotifier.ensureChannel(context, 7, "test@example.org")
         val others =
             listOf(
                 "always-on",
