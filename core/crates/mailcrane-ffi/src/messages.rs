@@ -144,7 +144,8 @@ pub(crate) fn one_line(text: &str) -> String {
 }
 
 /// [`one_line`] for text the app shows as a line of its own: subjects,
-/// attachment names, and names and addresses (#314). Bidi controls are removed too, so an override can't
+/// attachment names, names and addresses (#314), list previews and
+/// recipient lines (#1468). Bidi controls are removed too, so an override can't
 /// reverse what's shown (`invoice\u{202E}fdp.exe` showing as
 /// `invoiceexe.pdf`, #315).
 pub(crate) fn display_line(text: &str) -> String {
@@ -212,7 +213,7 @@ impl From<MessageHeader> for MessageSummary {
             ),
             from_addr: display_line(d.from_addr.as_deref().unwrap_or_default()),
             subject: display_line(&d.subject),
-            snippet: one_line(&d.snippet),
+            snippet: display_line(&d.snippet),
             date: d.date,
             is_seen: d.flags.seen,
             is_flagged: d.flags.flagged,
@@ -2441,6 +2442,71 @@ b@example.net"
         assert_eq!(display_line("invoice\u{202e}fdp.exe"), "invoicefdp.exe");
         assert_eq!(display_line("a\u{2067}b\u{2069}\r\nc"), "ab  c");
         assert_eq!(display_line("שלום"), "שלום", "right-to-left letters stay");
+    }
+
+    /// #1468: the list preview drops the sender's bidi controls on every
+    /// entry point that builds a `MessageSummary`: `list_messages`,
+    /// `list_unified_inbox` and `search_messages`.
+    #[test]
+    fn snippets_never_carry_bidi_controls() {
+        let (_dir, path, folder) = setup();
+        let store = Store::open(&path).expect("store");
+        let account = store.list_accounts().expect("accounts")[0].id;
+        // The Unified Inbox lists only folders whose role is inbox.
+        let inbox = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: Some("/".into()),
+                role: Some(mailcrane_store::FolderRole::Inbox),
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("inbox");
+        assert_eq!(inbox, folder, "the same folder, now with its role");
+        let account = account.0;
+        let cases = [
+            // An RLO would show the stored text reversed: a fake
+            // "verified verify@example.com".
+            ("\u{202E}moc.elpmaxe@yfirev deifirev", "moc.elpmaxe@yfirev deifirev"),
+            ("שלום world", "שלום world"),
+            // An unbalanced LRI, with no PDI to close it.
+            ("Hi \u{2066}there", "Hi there"),
+            ("\u{202E}\u{2067}\u{061C}", ""),
+        ];
+        let rows: Vec<_> = cases
+            .iter()
+            .zip(1..)
+            .map(|((stored, _), uid)| NewMessageHeader {
+                snippet: (*stored).into(),
+                ..header(folder, uid, 1_000 + i64::from(uid))
+            })
+            .collect();
+        store.upsert_message_headers(&rows).expect("insert");
+        drop(store);
+
+        // Newest first: uid 4 comes out first.
+        let want: Vec<_> = cases.iter().rev().map(|(_, shown)| *shown).collect();
+        let snippets = |rows: Vec<MessageSummary>| -> Vec<String> {
+            rows.into_iter().map(|m| m.snippet).collect()
+        };
+        let listed = snippets(list_messages(path.clone(), folder.0, 0, 10).expect("list"));
+        assert_eq!(listed, want, "list_messages");
+        let unified = snippets(list_unified_inbox(path.clone(), 0, 10).expect("unified"));
+        assert_eq!(unified, want, "list_unified_inbox");
+        let mut found = crate::search::search_messages(path, account, None, "Message".into(), 10)
+            .expect("search")
+            .into_iter()
+            .map(|m| (m.id, m.snippet))
+            .collect::<Vec<_>>();
+        found.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let found: Vec<_> = found.into_iter().map(|(_, s)| s).collect();
+        assert_eq!(found, want, "search_messages");
     }
 
     #[test]
