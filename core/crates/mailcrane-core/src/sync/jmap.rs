@@ -239,7 +239,11 @@ impl<'a> JmapSyncer<'a> {
         )
         .await?;
         let state = update.state().to_owned();
-        if since.as_deref() == Some(state.as_str()) {
+        // Only changes can be skipped by state: a whole list is always
+        // applied, since a server that gives no state (stored as "") would
+        // otherwise never update it (#1680 review).
+        let changes = matches!(update, mailcrane_jmap::IdentityUpdate::Changes { .. });
+        if changes && since.as_deref() == Some(state.as_str()) {
             return Ok(());
         }
         let change = match update {
