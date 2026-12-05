@@ -43,7 +43,9 @@ pub struct KeyInfo {
     /// key if its flags allow encryption, and every subkey with a verified
     /// binding whose flags allow encryption. Expired and revoked subkeys are
     /// listed too: they no longer encrypt, but they still decrypt mail sent
-    /// to them before.
+    /// to them before. So is a key with no valid self-signature left (every
+    /// user id revoked): its bound subkeys, and its primary if the algorithm
+    /// can encrypt, since its flags are then unknown.
     pub decryption_ids: Vec<KeyRef>,
 }
 
@@ -155,7 +157,9 @@ impl KeyInfo {
         let mut can_encrypt =
             self_signed && allows(primary_flags.as_ref(), Use::Encrypt) && algorithm.can_encrypt();
         let mut decryption_ids = Vec::new();
-        if can_encrypt {
+        // Without a self-signature the primary's flags are unknown: it may still be the key old
+        // mail was encrypted to (#1621 review), so for decryption its algorithm decides.
+        if can_encrypt || (!self_signed && algorithm.can_encrypt()) {
             decryption_ids.push(KeyRef {
                 key_id: hex_upper(primary.legacy_key_id().as_ref()),
                 fingerprint: format!("{:X}", primary.fingerprint()),
@@ -163,11 +167,10 @@ impl KeyInfo {
         }
 
         for sub in &key.public_subkeys {
-            if !self_signed {
-                break;
-            }
             // For decryption the newest verified binding (0x18) counts, even
-            // when a revocation or an expiry came after it.
+            // when a revocation or an expiry came after it, and even when the
+            // key has no valid self-signature left (every user id revoked,
+            // #1621 review): the binding is the primary's own word.
             let bound = sub
                 .signatures
                 .iter()
@@ -185,6 +188,10 @@ impl KeyInfo {
                         fingerprint: format!("{:X}", sub.key.fingerprint()),
                     });
                 }
+            }
+            // For use (encrypting to it, signing with it) the key must say something about itself.
+            if !self_signed {
+                continue;
             }
             let latest = sub
                 .signatures

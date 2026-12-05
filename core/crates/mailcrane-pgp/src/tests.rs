@@ -629,6 +629,48 @@ fn decryption_ids_list_the_encryption_subkey_not_a_signing_primary() {
 }
 
 #[test]
+fn a_key_with_no_self_signature_left_still_lists_its_decryption_keys() {
+    // #1621 review: every user id gone (as when each one's newest certification is a revocation)
+    // and no direct-key signature. It can't be used to encrypt or sign, but mail already sent to
+    // its subkey still opens with it.
+    let mut alice = public_fixture("alice.pub.asc");
+    alice.details.users.clear();
+    assert!(alice.details.direct_signatures.is_empty());
+    let info = KeyInfo::from_public(&alice).unwrap();
+    assert!(!info.can_encrypt && !info.can_sign);
+    assert_eq!(
+        info.decryption_ids,
+        vec![key_ref(
+            "34431318B89C8E5A",
+            "3BB4B38479300C3C640AD22D34431318B89C8E5A"
+        )]
+    );
+    // Alice's primary is EdDSA, which can't encrypt: not listed. A sign-only key stays out.
+    let mut carol = public_fixture("carol-sign-only.pub.asc");
+    carol.details.users.clear();
+    assert!(KeyInfo::from_public(&carol)
+        .unwrap()
+        .decryption_ids
+        .is_empty());
+    // Bob's RSA primary is [SC] by its flags, so not listed while they can be read; with them
+    // gone, the algorithm decides and RSA can encrypt.
+    let bob = public_fixture("bob-rsa.pub.asc");
+    let signed = KeyInfo::from_public(&bob).unwrap();
+    assert!(!signed
+        .decryption_ids
+        .iter()
+        .any(|r| r.fingerprint == signed.fingerprint));
+    let mut bob = bob;
+    bob.details.users.clear();
+    bob.details.direct_signatures.clear();
+    let unsigned = KeyInfo::from_public(&bob).unwrap();
+    assert!(unsigned
+        .decryption_ids
+        .iter()
+        .any(|r| r.fingerprint == unsigned.fingerprint && r.key_id == unsigned.key_id));
+}
+
+#[test]
 fn expired_and_revoked_subkeys_still_decrypt() {
     // #1433: they no longer encrypt, but mail sent to them before still
     // opens with them (make-recipients.sh's gpg output).
