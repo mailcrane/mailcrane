@@ -424,14 +424,15 @@ fn outgoing(
     draft: &ComposeDraft,
     calendar: Option<mailcrane_mime::CalendarPart>,
 ) -> Result<(OutgoingMessage, Envelope, String, Option<String>), SendError> {
-    let mut recipients = validate_recipients(draft)?;
+    let recipients = validate_recipients(draft)?;
     let account = store
         .get_account(draft.account_id)
         .map_err(|_| SendError::Storage)?
         .ok_or(SendError::AccountNotFound)?
         .details;
-    // From, Reply-To and Bcc from the chosen identity (#1661); the account's
-    // own address without one.
+    // From and Reply-To from the chosen identity (#1661); the account's own
+    // address without one. Its Bcc isn't added here: compose puts it in the
+    // field, and what the field holds is sent (#1675 review).
     let sender = identity::sender(
         store,
         draft.account_id,
@@ -439,24 +440,6 @@ fn outgoing(
         &account.email,
         draft.identity.as_ref(),
     )?;
-    // The identity's Bcc joins the visible one (compose shows it there too),
-    // each address once.
-    for extra in sender.bcc {
-        let known = recipients
-            .to
-            .iter()
-            .chain(&recipients.cc)
-            .chain(&recipients.bcc)
-            .any(|a| a.email.eq_ignore_ascii_case(&extra.email));
-        if !known {
-            recipients.bcc.push(extra);
-        }
-    }
-    // The limit counts the identity's Bcc too (build checks it again).
-    let total = recipients.to.len() + recipients.cc.len() + recipients.bcc.len();
-    if total > mailcrane_mime::build::MAX_RECIPIENTS {
-        return Err(SendError::TooManyRecipients);
-    }
     let from = sender.from;
     let envelope = Envelope {
         from: from.email.clone(),
@@ -468,6 +451,18 @@ fn outgoing(
         .map(|(_, d)| d)
         .unwrap_or_default();
     let message_id = mailcrane_mime::new_message_id(domain).map_err(|_| SendError::Internal)?;
+    // Autocrypt Level 1 "The Autocrypt Header": on every message the account sends, when From
+    // has a key of its own (#528, #1675 review). It never stops a send.
+    let autocrypt = crate::pgp::autocrypt::outgoing_header(
+        store,
+        draft.account_id,
+        &from.email,
+        crate::pgp::autocrypt::unix_now(),
+    )
+    .unwrap_or_else(|e| {
+        tracing::debug!(error = %e, "no Autocrypt header");
+        None
+    });
     let message = OutgoingMessage {
         priority: draft.priority,
         from,
@@ -486,17 +481,7 @@ fn outgoing(
         attachments: all_attachments(store, draft)?,
         rich: draft.rich.clone(),
         calendar,
-        // Autocrypt Level 1 "The Autocrypt Header": on every message the account sends, when it
-        // has a key of its own (#528). It never stops a send.
-        autocrypt: crate::pgp::autocrypt::outgoing_header(
-            store,
-            draft.account_id,
-            crate::pgp::autocrypt::unix_now(),
-        )
-        .unwrap_or_else(|e| {
-            tracing::debug!(error = %e, "no Autocrypt header");
-            None
-        }),
+        autocrypt,
     };
     Ok((message, envelope, message_id, sender.identity_id))
 }

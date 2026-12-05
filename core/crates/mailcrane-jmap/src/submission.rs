@@ -129,8 +129,6 @@ fn envelope_address(a: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || "<>,;".contains(c))
 }
 
-/// Text with control characters (bidi overrides included) taken out,
-/// capped at `max` characters.
 /// A state string (RFC 8620 §5.1), kept exactly: one with control
 /// characters or longer than 255 is no state at all (empty), so the next
 /// refresh reads everything rather than send a state the server never gave.
@@ -141,6 +139,8 @@ fn state_of(v: Option<&Value>) -> String {
         .to_owned()
 }
 
+/// Text with control characters (bidi overrides included) taken out,
+/// capped at `max` characters.
 fn clean_text(v: Option<&Value>, max: usize) -> String {
     v.and_then(Value::as_str)
         .unwrap_or_default()

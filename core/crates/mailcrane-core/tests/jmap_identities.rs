@@ -7,13 +7,15 @@
 use mailcrane_core::compose::{
     prepare_reply, send, ComposeDraft, ComposeIdentity, ReplyKind, SendError, SendOptions,
 };
-use mailcrane_core::drafts::{compose_of_fields, fields_of_compose, save_draft};
+use mailcrane_core::drafts::{compose_of_fields, fields_of_compose, open_draft, save_draft};
 use mailcrane_core::events::NoListener;
+use mailcrane_core::pgp;
+use mailcrane_core::secret_at_rest::WrapPolicy;
 use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
 use mailcrane_core::sync::{JmapSyncer, SyncConfig};
 use mailcrane_jmap::{Auth, ClientConfig};
-use mailcrane_store::{AccountId, NewAccount, Security, Store};
-use mailcrane_testkit::{FakeEmail, FakeJmap, MemorySecretStore};
+use mailcrane_store::{AccountId, FolderRole, NewAccount, Security, Store};
+use mailcrane_testkit::{FakeEmail, FakeJmap, MemoryKeyWrap, MemorySecretStore};
 use serde_json::json;
 use std::time::Duration;
 
@@ -28,6 +30,10 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
+    setup_with(Store::open_in_memory().expect("store")).await
+}
+
+async fn setup_with(store: Store) -> Setup {
     let server = FakeJmap::builder()
         .email(FakeEmail {
             id: "m1".into(),
@@ -58,7 +64,6 @@ async fn setup() -> Setup {
         .start()
         .await
         .expect("server");
-    let store = Store::open_in_memory().expect("store");
     let account = store
         .insert_jmap_account(
             &NewAccount {
@@ -245,19 +250,21 @@ async fn an_account_that_cannot_send_keeps_no_identities() {
 
 /// Criteria 5 and 6: sent as admin@, the submission names the admin
 /// identity, From and the envelope are admin@, the identity's Reply-To is
-/// written and its Bcc gets a copy without a header.
+/// written and its Bcc gets a copy without a header. Compose puts that Bcc
+/// in the field; the send takes the field as it is (#1675 review).
 #[tokio::test]
 async fn sending_as_an_identity_uses_its_address_reply_to_and_bcc() {
     let s = setup().await;
     s.server.put_identity(admin());
     syncer(&s).await.refresh_mailboxes().await.expect("refresh");
-    let d = draft(
+    let mut d = draft(
         &s,
         Some(ComposeIdentity {
             identity_id: "id-admin".into(),
             email: "admin@example.org".into(),
         }),
     );
+    d.bcc = vec!["archive@example.org".into()];
     send_draft(&s, &d).await.expect("sent");
     let submissions = s.server.submissions();
     assert_eq!(submissions.len(), 1);
@@ -311,22 +318,171 @@ async fn an_identity_removed_since_the_sync_is_refused() {
     assert!(s.server.submissions().is_empty());
 }
 
-/// #1661 review: the identity's Bcc counts towards the recipient limit.
+/// #1675 review: an identity's Bcc the user took out of the field gets no
+/// copy. The field is what is sent; the send never adds it back.
 #[tokio::test]
-async fn an_identity_bcc_over_the_recipient_limit_is_refused() {
+async fn an_identity_bcc_taken_out_of_the_field_gets_no_copy() {
     let s = setup().await;
     s.server.put_identity(admin());
     syncer(&s).await.refresh_mailboxes().await.expect("refresh");
-    let mut d = draft(
+    let d = draft(
         &s,
         Some(ComposeIdentity {
             identity_id: "id-admin".into(),
             email: "admin@example.org".into(),
         }),
     );
-    d.to = (0..500).map(|i| format!("r{i}@example.net")).collect();
-    assert_eq!(send_draft(&s, &d).await, Err(SendError::TooManyRecipients));
+    send_draft(&s, &d).await.expect("sent");
+    let submissions = s.server.submissions();
+    assert!(!submissions.is_empty());
+    for sub in submissions {
+        assert_eq!(sub.identity_id, "id-admin");
+        assert!(
+            !sub.rcpt_to.contains(&"archive@example.org".to_string()),
+            "{:?}",
+            sub.rcpt_to
+        );
+    }
+}
+
+/// #1675 review: sent as an alias with no key of its own, the message
+/// carries no Autocrypt header, whose addr must be From (Level 1 "The
+/// Autocrypt Header") and would otherwise name the account's address. From
+/// the account's own address it has one.
+#[tokio::test]
+async fn an_alias_without_a_key_of_its_own_sends_no_autocrypt_header() {
+    let s = setup().await;
+    s.server.put_identity(admin());
+    syncer(&s).await.refresh_mailboxes().await.expect("refresh");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let now = i64::try_from(now).expect("time");
+    pgp::generate(
+        &s.store,
+        &MemoryKeyWrap::new(),
+        "Alice <alice@example.org>",
+        Some(s.account),
+        WrapPolicy::Plain,
+        now - 86_400,
+    )
+    .expect("key");
+    send_draft(&s, &draft(&s, None)).await.expect("sent");
+    let admin = ComposeIdentity {
+        identity_id: "id-admin".into(),
+        email: "admin@example.org".into(),
+    };
+    send_draft(&s, &draft(&s, Some(admin))).await.expect("sent");
+    let submissions = s.server.submissions();
+    assert_eq!(submissions.len(), 2);
+    let autocrypt = |i: usize| {
+        let raw = s.server.email_raw(&submissions[i].email_id).expect("raw");
+        mailcrane_mime::autocrypt::autocrypt_fields(&raw)
+            .expect("fields")
+            .autocrypt
+    };
+    assert_eq!(autocrypt(0).len(), 1);
+    assert!(autocrypt(0)[0].contains("alice@example.org"));
+    assert!(autocrypt(1).is_empty(), "{:?}", autocrypt(1));
+}
+
+/// #1675 review: a draft opened from its server copy (another device's,
+/// or one this device lost) gets its identity back from its From: an exact
+/// address first, then a wildcard. A From no identity covers is kept as it
+/// is, never replaced by the account's address.
+#[tokio::test]
+async fn a_draft_from_its_server_copy_gets_its_identity_back() {
+    let s = setup().await;
+    s.server.put_identity(admin());
+    s.server
+        .put_identity(json!({"id": "id-any", "name": "", "email": "*@example.com"}));
+    for (id, from) in [
+        ("d1", "Admin <ADMIN@example.org>"),
+        ("d2", "Sales <sales@example.com>"),
+        ("d3", "Old <old@example.net>"),
+        ("d4", "Alice <alice@example.org>"),
+    ] {
+        s.server.deliver(FakeEmail {
+            id: id.into(),
+            mailbox_id: "mb-drafts".into(),
+            received_at: "2026-11-21T08:00:00Z".into(),
+            subject: id.into(),
+            from: from.into(),
+            seen: true,
+            raw: format!(
+                "From: {from}\r\nTo: bob@example.net\r\nSubject: {id}\r\n\
+                 Message-ID: <{id}@example.org>\r\n\r\nDraft\r\n"
+            ),
+        });
+    }
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    let drafts = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(FolderRole::Drafts))
+        .expect("drafts")
+        .id;
+    j.sync_folder(drafts).await.expect("sync");
+    let mut got = std::collections::BTreeMap::new();
+    for m in s.store.list_messages(drafts, 10, 0).expect("list") {
+        j.fetch_body(m.id).await.expect("body");
+        let id = open_draft(&s.store, m.id, 0).expect("open");
+        let saved = s.store.get_draft(id).expect("get").expect("draft");
+        got.insert(
+            m.details.subject.clone(),
+            compose_of_fields(s.account, saved.fields),
+        );
+    }
+    // The kept From is refused when sent, never sent from alice@ instead.
+    assert_eq!(
+        send_draft(&s, &got["d3"]).await,
+        Err(SendError::InvalidSender)
+    );
     assert!(s.server.submissions().is_empty());
+    let got: std::collections::BTreeMap<_, _> =
+        got.into_iter().map(|(k, d)| (k, d.identity)).collect();
+    let identity = |id: &str, email: &str| {
+        Some(ComposeIdentity {
+            identity_id: id.into(),
+            email: email.into(),
+        })
+    };
+    assert_eq!(got["d1"], identity("id-admin", "admin@example.org"));
+    assert_eq!(got["d2"], identity("id-any", "sales@example.com"));
+    assert_eq!(got["d3"], identity("", "old@example.net"));
+    // The fake server's own identity for the account.
+    assert_eq!(got["d4"], identity("id-1", "alice@example.org"));
+}
+
+/// #1675 review: reply, reply all and forward never fail because the
+/// identities can't be read; they start with no identity instead.
+#[tokio::test]
+async fn a_reply_without_readable_identities_starts_with_none() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    s.server.put_identity(admin());
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("refresh")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let message = s.store.list_messages(inbox, 10, 0).expect("list")[0].id;
+    j.fetch_body(message).await.expect("body");
+    rusqlite::Connection::open(&path)
+        .expect("db")
+        .execute_batch("DROP TABLE jmap_identities;")
+        .expect("drop");
+    for kind in [ReplyKind::Reply, ReplyKind::ReplyAll, ReplyKind::Forward] {
+        let reply = prepare_reply(&s.store, message, kind, "wrote:").expect("reply");
+        assert_eq!(reply.identity, None, "{kind:?}");
+    }
 }
 
 /// #1661 review: a plain reply to a note to self on the alias goes back to

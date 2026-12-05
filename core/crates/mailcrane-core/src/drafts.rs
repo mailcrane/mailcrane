@@ -26,6 +26,7 @@ pub use fields::{compose_of_fields, fields_of_compose};
 
 use crate::actions::backoff_secs;
 use crate::compose::reply::format_entry;
+use crate::compose::ComposeIdentity;
 use crate::pgp::{Content, ContentKind, ProtectError};
 use crate::secret_at_rest::KeyWrap;
 use crate::sync::SyncError;
@@ -128,10 +129,54 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         attachments: attachments_in(raw),
         // A plain copy: encryption stays off, as it was when it was saved.
         security: Default::default(),
-        // Which identity isn't in the copy: compose picks the default.
+        // Which identity isn't in the copy: `copy_identity` finds it from
+        // the From address.
         identity_id: None,
         identity_email: None,
     }
+}
+
+/// The identity a server copy of a draft of `account` was saved as, from
+/// its From (#1675 review): the identity with that address, ignoring case,
+/// else a wildcard that covers it, sent from that address. A From no
+/// identity covers is kept as it is (with no identity id), so the copy is
+/// never sent from the account's address instead; sending it checks it
+/// against the identities again. The account's own address, and every
+/// draft of an account without identities (IMAP), need none.
+fn copy_identity(store: &Store, account: AccountId, raw: &[u8]) -> Option<ComposeIdentity> {
+    let from = parse_message(raw).ok()?.from.into_iter().next()?.email;
+    let protocol = store.account_protocol(account).ok().flatten()?;
+    if !matches!(protocol, mailcrane_store::Protocol::Jmap { .. }) {
+        return None;
+    }
+    let identities = store.jmap_identities(account).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "identities unreadable; a draft keeps its From");
+        Vec::new()
+    });
+    let found = identities
+        .iter()
+        .find(|i| !i.email.starts_with("*@") && i.email.eq_ignore_ascii_case(&from))
+        .or_else(|| {
+            identities
+                .iter()
+                .find(|i| crate::compose::identity::wildcard_matches(&i.email, &from))
+        });
+    if let Some(i) = found {
+        let email = if i.email.starts_with("*@") {
+            from
+        } else {
+            i.email.clone()
+        };
+        return Some(ComposeIdentity {
+            identity_id: i.identity_id.clone(),
+            email,
+        });
+    }
+    let own = store.get_account(account).ok().flatten()?.details.email;
+    (!own.trim().eq_ignore_ascii_case(&from)).then(|| ComposeIdentity {
+        identity_id: String::new(),
+        email: from,
+    })
 }
 
 pub(crate) use crate::sync::is_encrypted;
@@ -158,8 +203,22 @@ pub(crate) fn decrypted(store: &Store, kw: &dyn KeyWrap, raw: &[u8]) -> Option<C
 /// (protected headers, RFC 9788 §2, whose outer Subject is a placeholder
 /// such as `...`) win over the outer ones. `None` when it's encrypted and
 /// can't be decrypted: an empty draft in its place could replace the real
-/// one.
-fn fields_from_server(store: &Store, kw: Option<&dyn KeyWrap>, raw: &[u8]) -> Option<DraftFields> {
+/// one. The identity is the one its From names ([`copy_identity`]).
+fn fields_from_server(
+    store: &Store,
+    kw: Option<&dyn KeyWrap>,
+    account: AccountId,
+    raw: &[u8],
+) -> Option<DraftFields> {
+    let mut fields = fields_from_copy(store, kw, raw)?;
+    if let Some(identity) = copy_identity(store, account, raw) {
+        fields.identity_id = Some(identity.identity_id);
+        fields.identity_email = Some(identity.email);
+    }
+    Some(fields)
+}
+
+fn fields_from_copy(store: &Store, kw: Option<&dyn KeyWrap>, raw: &[u8]) -> Option<DraftFields> {
     if !is_encrypted(raw) {
         return Some(fields_of(raw));
     }
@@ -263,7 +322,7 @@ fn open_draft_with(
         return Ok(existing.id);
     }
     let raw = raw.ok_or(DraftError::BodyNotDownloaded)?;
-    let fields = fields_from_server(store, kw, &raw).ok_or(DraftError::Locked)?;
+    let fields = fields_from_server(store, kw, account, &raw).ok_or(DraftError::Locked)?;
     let message_id = match known_id {
         Some(id) if !foreign_copy => id,
         _ => fresh_message_id(store, account)?,
@@ -337,9 +396,9 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         .details;
     let f = &draft.fields;
     // The chosen identity's From and Reply-To (#1661), so changing it in
-    // compose rewrites the copy on the next save. One the account can no
-    // longer send as falls back to the account's address: the copy is
-    // still saved, and sending it checks again.
+    // compose rewrites the copy on the next save. One no stored identity
+    // covers keeps its address, never the account's (#1675 review): the
+    // copy is still saved, and sending it checks again.
     let choice = fields::identity_of_fields(f);
     let sender = crate::compose::identity::sender(
         store,
@@ -349,15 +408,19 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         choice.as_ref(),
     )
     .or_else(|_| {
-        crate::compose::identity::sender(
+        let mut own = crate::compose::identity::sender(
             store,
             draft.account_id,
             &account.display_name,
             &account.email,
             None,
-        )
+        )?;
+        if let Some(c) = choice.as_ref().filter(|c| !c.email.trim().starts_with('*')) {
+            own.from.email.clone_from(&c.email);
+        }
+        Ok(own)
     })
-    .map_err(|_| ChangeError::Refused { transient: true })?;
+    .map_err(|_: crate::compose::SendError| ChangeError::Refused { transient: true })?;
     let message = OutgoingMessage {
         priority: crate::mime_priority(f.priority),
         from: sender.from,
@@ -540,7 +603,7 @@ async fn upload_one(
         // screen lock): it stays on the server, where the user opens it from
         // the Drafts folder as a conflict copy (`open_draft_protected`),
         // rather than come in as an empty draft.
-        let Some(fields) = fields_from_server(store, None, &raw) else {
+        let Some(fields) = fields_from_server(store, None, draft.account_id, &raw) else {
             continue;
         };
         let id = new_message_id(

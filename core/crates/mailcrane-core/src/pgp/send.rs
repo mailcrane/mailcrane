@@ -265,10 +265,13 @@ pub fn protect(
     {
         None
     } else {
-        super::autocrypt::outgoing_header(store, account, now).unwrap_or_else(|e| {
-            tracing::debug!(error = %e, "no Autocrypt header on a protected message");
-            None
-        })
+        // From's own key only: never the account's under an alias (#1675 review).
+        super::autocrypt::outgoing_header(store, account, &draft.from.email, now).unwrap_or_else(
+            |e| {
+                tracing::debug!(error = %e, "no Autocrypt header on a protected message");
+                None
+            },
+        )
     };
     let parts_for = |draft: &OutgoingMessage| -> Result<_, ProtectError> {
         let mut parts = build_parts(draft)?;

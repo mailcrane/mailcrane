@@ -430,6 +430,17 @@ fn an_identity_alias_without_a_key_uses_the_accounts() {
         let opened = open_as(&p.main, reader);
         assert_eq!(opened.status.encryption, Encryption::Decrypted);
     }
+    // #1675 review: but no Autocrypt header, whose addr must be From
+    // (Level 1) and would name the account's address. From the account's
+    // own address, it has one.
+    let autocrypt = |raw: &[u8]| {
+        mailcrane_mime::autocrypt::autocrypt_fields(raw)
+            .unwrap()
+            .autocrypt
+    };
+    assert!(autocrypt(&p.main).is_empty());
+    let own = protect(&w, &draft(&["grace@example.org"], &[]), BOTH).unwrap();
+    assert_eq!(autocrypt(&own.main).len(), 1);
     let copy = pgp::encrypt_to_self(&w.store, w.account, &d, NOW).unwrap();
     let opened = open_as(&copy, alice_secret());
     assert_eq!(opened.status.encryption, Encryption::Decrypted);
