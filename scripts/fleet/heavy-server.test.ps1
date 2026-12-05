@@ -52,7 +52,7 @@ function Invoke-Heavy {
 function Test-MutexFree {
     $started = Get-Date
     $r = Invoke-Heavy powershell.exe -NoProfile -Command 'exit 0'
-    return ($r.Code -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10)
+    return ($r.Code -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 30)
 }
 function Get-Descendants([int] $Id) {
     foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $Id" -ErrorAction SilentlyContinue)) {

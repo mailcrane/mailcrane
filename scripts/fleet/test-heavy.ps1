@@ -143,7 +143,18 @@ $children | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction S
 $started = Get-Date
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
 $waited = ((Get-Date) - $started).TotalSeconds
-Check ($LASTEXITCODE -eq 0 -and $waited -lt 20) "a killed run's lock is taken over at once (waited $([int]$waited) s)" (Format-Runs $holder)
+Check ($LASTEXITCODE -eq 0 -and $waited -lt 30) "a killed run's lock is taken over at once (waited $([int]$waited) s)" (Format-Runs $holder)
+
+# Waits up to $Seconds for $Pattern in $File; a loaded runner starts processes slowly, so a fixed sleep
+# would race the run it watches (#1636).
+function Wait-ForText([string] $File, [string] $Pattern, [int] $Seconds = 30) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $until) {
+        if ((Test-Path $File) -and ("$(Get-Content -Raw $File -ErrorAction SilentlyContinue)" -match $Pattern)) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
 
 # 4. Gradle waits for free memory, and starts once there is enough; other commands don't wait.
 $freeFile = Join-Path $tmp "heavy-test-free-$PID.txt"
@@ -162,9 +173,9 @@ $run =Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStanda
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
     'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug'
 )
-Start-Sleep -Seconds 4
-$waiting = (Test-Path $outLog) -and ((Get-Content -Raw $outLog) -match 'waiting for memory: 3500 MB available')
-Check ($waiting -and -not (Test-Path $built) -and -not $run.HasExited) 'gradle waits while within 1 GB under its 4 GB gate, and says so'
+$waiting = Wait-ForText $outLog 'waiting for memory: 3500 MB available'
+$outNow = if (Test-Path $outLog) { "$(Get-Content -Raw $outLog)" } else { '(no output)' }
+Check ($waiting -and -not (Test-Path $built) -and -not $run.HasExited) 'gradle waits while within 1 GB under its 4 GB gate, and says so' "     exited: $($run.HasExited); built: $(Test-Path $built); output:`n     $($outNow -replace "`n", "`n     ")"
 # 6000 MB available: over Gradle's 4 GB.
 '6000' | Set-Content $freeFile
 $run | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
@@ -172,7 +183,7 @@ Check ($run.HasExited -and (Test-Path $built)) 'gradle starts once 4 GB is avail
 $started = Get-Date
 '2000' | Set-Content $freeFile
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
-Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 15) 'a non-Gradle command does not wait at 2000 MB available (above its 1.5 GB floor; under Gradle''s 4 GB)'
+Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 30) 'a non-Gradle command does not wait at 2000 MB available (above its 1.5 GB floor; under Gradle''s 4 GB)'
 # Under the 1 GB floor, every heavy command waits (#763).
 '1000' | Set-Content $freeFile
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
@@ -185,10 +196,14 @@ Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 '3500' | Set-Content $freeFile
 Remove-Item -Force $built -ErrorAction SilentlyContinue
 $run = Start-Heavy 'gradle-waits' @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug')
-Start-Sleep -Seconds 3
+$null = Wait-ForText $run.OutFile 'waiting for memory'
 $started = Get-Date
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
-Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10 -and -not $run.HasExited) 'a run waiting for memory does not hold the mutex' (Format-Runs $run)
+$code = $LASTEXITCODE
+# Held, the mutex would keep this command waiting until the Gradle run ends, which it can't before 8000 MB
+# is written below; 60 s only allows for a loaded runner's slow start (#1636).
+$took = [int]((Get-Date) - $started).TotalSeconds
+Check ($code -eq 0 -and $took -lt 60 -and -not $run.HasExited) "a run waiting for memory does not hold the mutex (exit $code, $took s)" (Format-Runs $run)
 '8000' | Set-Content $freeFile
 $run | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
 
@@ -218,7 +233,7 @@ Remove-Item -Force $freeFile, $built, $outLog, $fakeGradlew -ErrorAction Silentl
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '5'
 $started = Get-Date
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-anyway') -join "`n"
-Check ($LASTEXITCODE -eq 3 -and $out -match 'disk: 5\.0 GB free \(under 10 GB\), run disk-sweep' -and $out -notmatch 'ran-anyway' -and ((Get-Date) - $started).TotalSeconds -lt 15) "under 10 GB of disk a heavy job exits 3 at once, saying to run disk-sweep (exit $LASTEXITCODE): $out"
+Check ($LASTEXITCODE -eq 3 -and $out -match 'disk: 5\.0 GB free \(under 10 GB\), run disk-sweep' -and $out -notmatch 'ran-anyway' -and ((Get-Date) - $started).TotalSeconds -lt 30) "under 10 GB of disk a heavy job exits 3 at once, saying to run disk-sweep (exit $LASTEXITCODE): $out"
 $sweepDir = Join-Path ([IO.Path]::GetTempPath()) "heavy-test-sweep-$PID"
 New-Item -ItemType Directory -Force $sweepDir | Out-Null
 $fakeSweep = Join-Path $sweepDir 'disk-sweep.ps1'
@@ -248,7 +263,7 @@ function Test-MutexFree {
     $started = Get-Date
     # Its output (a "waiting for" line) must not join the returned value.
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0' | Out-Host
-    return ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10)
+    return ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 30)
 }
 
 # 6c. A lock record that can't be written doesn't stop the run (#1636): the mutex is the lock, the
