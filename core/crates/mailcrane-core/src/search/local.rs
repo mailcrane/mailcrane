@@ -2,7 +2,7 @@
 
 use mailcrane_store::{AccountId, FolderId, MessageHeader, SearchFilter, Store, StoreError};
 
-use super::query::SearchQuery;
+use super::query::{role_for_keyword, SearchQuery};
 
 /// `term` as an FTS5 string: in double quotes, with quotes doubled. Inside
 /// quotes, FTS5 reads nothing as syntax. `None` for a term with no letters
@@ -82,6 +82,7 @@ fn search(
         account_name: q.account.clone(),
         folder,
         folder_name: q.folder.clone(),
+        folder_role: q.folder.as_deref().and_then(role_for_keyword),
         fts: fts_expression(q),
         unread: q.unread,
         flagged: q.flagged,

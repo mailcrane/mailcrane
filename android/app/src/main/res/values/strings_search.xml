@@ -21,4 +21,6 @@
     <string name="search_server_failed">The server couldn\'t be searched. Only this phone was searched.</string>
     <!-- A notice when Search the server had nothing to ask this folder's server: the search only uses filters this phone checks, or names another folder or account (#1339). -->
     <string name="search_server_not_asked">This search can\'t be sent to this folder\'s server. Only this phone was searched.</string>
+    <!-- Above the results, or in place of "No results", when an after: or before: date in the query couldn't be read (#1406); the search looked for it as a word instead. %1$s is the date as typed (at most 40 characters). Keep YYYY-MM-DD and 2026-12-03 as they are: that is the format to type. -->
+    <string name="search_date_not_understood">Couldn\'t read the date “%1$s”. Write dates as YYYY-MM-DD, for example 2026-12-03.</string>
 </resources>

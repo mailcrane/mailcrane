@@ -1,6 +1,6 @@
 use super::*;
 use crate::search::parse_query;
-use mailcrane_store::{Flags, NewAccount, NewFolder, NewMessageHeader, Security};
+use mailcrane_store::{Flags, FolderRole, NewAccount, NewFolder, NewMessageHeader, Security};
 
 struct Fixture {
     store: Store,
@@ -264,6 +264,128 @@ fn every_account_is_searched_and_account_narrows_it() {
     assert!(subjects(&f, "lunch account:example.net").is_empty());
 }
 
+/// A folder of `account` named `name` on the server, with `role`.
+fn folder_with_role(
+    store: &Store,
+    account: AccountId,
+    name: &str,
+    role: Option<FolderRole>,
+) -> FolderId {
+    store
+        .upsert_folder(&NewFolder {
+            account_id: account,
+            remote_name: name.into(),
+            display_name: name.into(),
+            delimiter: Some("/".into()),
+            role,
+            uidvalidity: Some(1),
+            uidnext: Some(1),
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("folder")
+}
+
+/// #1404: `in:` finds a standard folder by the role the drawer names it by,
+/// whatever the server calls it, and by its name as before. The oracle is the
+/// folder each test message was stored in, with the role the fixture gave it.
+#[test]
+fn in_matches_folder_roles() {
+    let f = fixture();
+    let junk = folder_with_role(&f.store, f.account, "Junk", Some(FolderRole::Spam));
+    let deleted = folder_with_role(
+        &f.store,
+        f.account,
+        "Deleted Items",
+        Some(FolderRole::Trash),
+    );
+    let all_mail = folder_with_role(
+        &f.store,
+        f.account,
+        "[Gmail]/All Mail",
+        Some(FolderRole::All),
+    );
+    let mine = folder_with_role(&f.store, f.account, "Spam reports", None);
+    add(&f, f.inbox, 1, "in the inbox", "x@example.org", 100);
+    add(&f, junk, 1, "in junk", "x@example.org", 200);
+    add(&f, deleted, 1, "in the bin", "x@example.org", 300);
+    add(&f, all_mail, 1, "in all mail", "x@example.org", 400);
+    add(&f, mine, 1, "in my spam folder", "x@example.org", 500);
+    let work = f
+        .store
+        .list_folders(f.account)
+        .expect("folders")
+        .into_iter()
+        .find(|x| x.details.remote_name == "Work")
+        .expect("work")
+        .id;
+    add(&f, work, 1, "at work", "x@example.org", 600);
+
+    // By role, any case; a user folder named "Spam ..." matches by its name too.
+    for query in ["in:spam", "in:Spam", "in:SPAM"] {
+        assert_eq!(
+            subjects(&f, query),
+            ["in my spam folder", "in junk"],
+            "{query}"
+        );
+    }
+    assert_eq!(subjects(&f, "in:junk"), ["in junk"]);
+    assert_eq!(subjects(&f, "in:trash"), ["in the bin"]);
+    assert_eq!(subjects(&f, "in:bin"), ["in the bin"]);
+    assert_eq!(subjects(&f, "in:all"), ["in all mail"]);
+    assert_eq!(subjects(&f, "in:\"all mail\""), ["in all mail"]);
+    assert!(subjects(&f, "in:archive").is_empty());
+    // By name, unchanged: partial names too, and a role keyword never widens a partial one.
+    assert_eq!(subjects(&f, "in:Work"), ["at work"]);
+    assert_eq!(subjects(&f, "in:jun"), ["in junk"]);
+    assert_eq!(subjects(&f, "in:sp"), ["in my spam folder"]);
+    // With a folder-scoped search, both apply.
+    let scoped = local_search(
+        &f.store,
+        f.account,
+        Some(f.inbox),
+        &parse_query("in:spam"),
+        10,
+    )
+    .expect("search");
+    assert!(scoped.is_empty());
+}
+
+/// #1404: an account with no spam folder finds nothing for `in:spam`, and a
+/// search of every account finds each account's spam folder.
+#[test]
+fn in_spam_across_accounts() {
+    let f = fixture();
+    add(&f, f.inbox, 1, "nothing to see", "x@example.org", 100);
+    assert!(subjects(&f, "in:spam").is_empty());
+    let other = f
+        .store
+        .insert_account(&NewAccount {
+            display_name: "Ann".into(),
+            email: "ann@example.net".into(),
+            imap_host: "imap.example.net".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "smtp.example.net".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "ann".into(),
+        })
+        .expect("account");
+    let mine = folder_with_role(&f.store, f.account, "Junk E-mail", Some(FolderRole::Spam));
+    let hers = folder_with_role(&f.store, other, "Bulk", Some(FolderRole::Spam));
+    add(&f, mine, 1, "my spam", "x@example.org", 200);
+    add(&f, hers, 1, "her spam", "x@example.org", 300);
+    let all: Vec<String> = local_search_all(&f.store, &parse_query("in:spam"), 100)
+        .expect("search")
+        .into_iter()
+        .map(|m| m.details.subject)
+        .collect();
+    assert_eq!(all, ["her spam", "my spam"]);
+}
+
 /// #262: `label:` finds a colour set on the server (any case) or kept on
 /// this device, and nothing else; several labels must all be there.
 #[test]
@@ -416,6 +538,7 @@ mod label_matches_the_dots {
                         account_name: None,
                         folder: None,
                         folder_name: None,
+                        folder_role: None,
                         fts: None,
                         unread: false,
                         flagged: false,

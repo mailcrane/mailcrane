@@ -1265,6 +1265,7 @@ fn found(store: &Store, word: &str) -> usize {
             account_name: None,
             folder: None,
             folder_name: None,
+            folder_role: None,
             fts: Some(format!("\"{word}\"")),
             unread: false,
             flagged: false,
