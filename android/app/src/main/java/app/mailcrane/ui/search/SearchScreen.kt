@@ -369,7 +369,11 @@ class SearchViewModel
                 return
             }
             // The server's matches for this query stay listed (#1339), as stored now: one a sync removed leaves.
-            val asked = _state.value.takeIf { it.query.trim() == query.trim() }?.serverMatches.orEmpty()
+            val asked =
+                _state.value
+                    .takeIf { it.query.trim() == query.trim() }
+                    ?.serverMatches
+                    .orEmpty()
             val matches =
                 if (asked.isEmpty()) {
                     asked

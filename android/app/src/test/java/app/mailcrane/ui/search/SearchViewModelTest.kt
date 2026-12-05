@@ -337,7 +337,9 @@ class SearchViewModelTest {
         )
     }
 
-    private fun ids(vm: SearchViewModel) = vm.state.value.results?.map { it.id }
+    private fun ids(vm: SearchViewModel) =
+        vm.state.value.results
+            ?.map { it.id }
 
     private fun changed(core: FakeSearch) {
         assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
