@@ -692,10 +692,16 @@ fun SearchContent(
             )
             if (state.searchingServer) LinearProgressIndicator(Modifier.fillMaxWidth())
             val results = state.results
+            // Only for the query the results are for, so a date still being typed isn't called unreadable (#1406).
+            val badDates =
+                state.filters.unreadableDates.takeIf { state.resultsQuery != null && state.resultsQuery == state.query.trim() }
+                    .orEmpty()
             when {
                 state.query.isBlank() -> RecentSearches(recent, onRecent, onClearRecent)
                 state.failed && results.isNullOrEmpty() -> SearchFailed(onRetry)
                 results == null -> Unit
+                // Nothing found because a date wasn't read: say that, not "No results" (#1406).
+                results.isEmpty() && !state.searchingServer && badDates.isNotEmpty() -> DateNotUnderstood(badDates)
                 results.isEmpty() && !state.searchingServer -> {
                     Box(Modifier.fillMaxSize()) {
                         SearchNoResultsState(
@@ -712,6 +718,7 @@ fun SearchContent(
                 }
                 else -> {
                     if (state.failed) SearchFailed(onRetry)
+                    DateNotUnderstood(badDates)
                     Results(results, onOpenMessage)
                 }
             }
@@ -994,6 +1001,24 @@ private fun SearchFailed(onRetry: () -> Unit) {
     ) {
         Text(stringResource(R.string.search_failed))
         TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+    }
+}
+
+/**
+ * One line for each `after:` or `before:` date the core couldn't read (#1406), so the search for it as a word isn't
+ * mistaken for a date filter. Plain text, read by TalkBack as it shows. Nothing for no [dates].
+ */
+@Composable
+internal fun DateNotUnderstood(dates: List<String>) {
+    if (dates.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        for (date in dates) {
+            Text(
+                stringResource(R.string.search_date_not_understood, date),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

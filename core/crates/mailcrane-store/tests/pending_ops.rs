@@ -1731,6 +1731,7 @@ fn every_reader_agrees_on_a_hidden_copy() -> R {
             account_name: None,
             folder: None,
             folder_name: None,
+            folder_role: None,
             fts: None,
             unread: false,
             flagged: false,

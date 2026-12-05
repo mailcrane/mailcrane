@@ -1,7 +1,7 @@
 //! Parsing a search query. Never fails: anything it doesn't understand is
 //! searched as words.
 
-use mailcrane_store::ColourLabel;
+use mailcrane_store::{ColourLabel, FolderRole};
 
 /// A parsed query.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,6 +33,46 @@ pub struct SearchQuery {
     /// `label:<colour>` (#262): each must be set, on the server or kept on
     /// this device.
     pub labels: Vec<ColourLabel>,
+    /// The value of each `after:`/`before:` this couldn't read as a date
+    /// (#1406), so the app can say so: at most [`MAX_UNREADABLE_DATES`], in
+    /// order, each cut to [`MAX_UNREADABLE_DATE_CHARS`] characters, without
+    /// control or invisible characters. The token is still searched as a
+    /// word, as before.
+    pub unreadable_dates: Vec<String>,
+}
+
+/// Most unreadable dates listed in [`SearchQuery::unreadable_dates`].
+pub const MAX_UNREADABLE_DATES: usize = 3;
+/// Longest unreadable date listed, in characters.
+pub const MAX_UNREADABLE_DATE_CHARS: usize = 40;
+
+/// The folder role `in:<value>` names (#1404), so `in:spam` finds the folder
+/// the drawer calls Spam whatever the server calls it. The whole value,
+/// trimmed, ASCII case-insensitive; the keywords are English, as the drawer
+/// shows (a translated drawer name doesn't match a role, only by name).
+pub fn role_for_keyword(value: &str) -> Option<FolderRole> {
+    let v = value.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "inbox" => Some(FolderRole::Inbox),
+        "drafts" | "draft" => Some(FolderRole::Drafts),
+        "sent" => Some(FolderRole::Sent),
+        "archive" => Some(FolderRole::Archive),
+        "spam" | "junk" => Some(FolderRole::Spam),
+        "trash" | "bin" | "deleted" => Some(FolderRole::Trash),
+        "all" | "all mail" | "allmail" => Some(FolderRole::All),
+        _ => None,
+    }
+}
+
+/// `value` as [`SearchQuery::unreadable_dates`] lists it: without control or
+/// invisible characters (bidi controls among them, so the note showing it
+/// can't be reordered), cut to [`MAX_UNREADABLE_DATE_CHARS`].
+fn shown_date(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| !c.is_control() && !mailcrane_mime::is_invisible(c))
+        .take(MAX_UNREADABLE_DATE_CHARS)
+        .collect()
 }
 
 /// The colour flag `value` names (#262): its English name (`important`,
@@ -312,8 +352,20 @@ pub fn parse_query(text: &str) -> SearchQuery {
                 q.flagged = true;
                 true
             }
-            ("after", v) => parse_date(v).map(|d| q.after = Some(d)).is_some(),
-            ("before", v) => parse_date(v).map(|d| q.before = Some(d)).is_some(),
+            ("after" | "before", v) => {
+                let date = parse_date(v);
+                match date {
+                    Some(d) if key.eq_ignore_ascii_case("after") => q.after = Some(d),
+                    Some(d) => q.before = Some(d),
+                    None => {
+                        let shown = shown_date(v);
+                        if !shown.is_empty() && q.unreadable_dates.len() < MAX_UNREADABLE_DATES {
+                            q.unreadable_dates.push(shown);
+                        }
+                    }
+                }
+                date.is_some()
+            }
             _ => false,
         };
         if !handled {
@@ -498,5 +550,89 @@ mod tests {
             with_filter("label:pony report", Filter::Label, Some("work")),
             "label:pony report label:work"
         );
+    }
+
+    #[test]
+    fn role_for_keyword_reads_every_role_keyword() {
+        // The keywords from #1404's spec and RFC 6154's special-use names.
+        for (word, role) in [
+            ("inbox", FolderRole::Inbox),
+            ("drafts", FolderRole::Drafts),
+            ("draft", FolderRole::Drafts),
+            ("sent", FolderRole::Sent),
+            ("archive", FolderRole::Archive),
+            ("spam", FolderRole::Spam),
+            ("junk", FolderRole::Spam),
+            ("trash", FolderRole::Trash),
+            ("bin", FolderRole::Trash),
+            ("deleted", FolderRole::Trash),
+            ("all", FolderRole::All),
+            ("all mail", FolderRole::All),
+            ("allmail", FolderRole::All),
+            ("SPAM", FolderRole::Spam),
+            ("Spam", FolderRole::Spam),
+            ("  Junk ", FolderRole::Spam),
+            ("All Mail", FolderRole::All),
+        ] {
+            assert_eq!(role_for_keyword(word), Some(role), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn role_for_keyword_takes_only_a_whole_keyword() {
+        for word in ["", " ", "spa", "sp", "Spam folder", "work", "[Gmail]/Spam", "spam!", "ｓｐａｍ"] {
+            assert_eq!(role_for_keyword(word), None, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn unreadable_dates_are_listed_and_still_searched() {
+        // #1406. The oracle is the calendar: 2026 has no month 13 and February 2026 has
+        // 28 days; years run 1 to 9999 in YYYY-MM-DD.
+        let q = parse_query("before:abc");
+        assert_eq!(q.unreadable_dates, ["abc"]);
+        assert_eq!(q.words, ["before:abc"]);
+        assert_eq!(q.before, None);
+        for (text, value) in [
+            ("after:2026-13-45", "2026-13-45"),
+            ("before:2026-02-30", "2026-02-30"),
+            ("after:yesterday", "yesterday"),
+            ("before:0000-01-01", "0000-01-01"),
+            ("after:10000-01-01", "10000-01-01"),
+            ("before:２０２６-12-01", "２０２６-12-01"),
+            ("BEFORE:abc", "abc"),
+        ] {
+            assert_eq!(parse_query(text).unreadable_dates, [value], "{text}");
+        }
+        for text in ["after:2026-11-01", "before:2026-1-5", "before:", "before:\"\"", "lunch"] {
+            assert!(parse_query(text).unreadable_dates.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn unreadable_dates_beside_good_ones() {
+        let q = parse_query("after:2026-11-01 before:abc");
+        assert_eq!(q.after, Some(1_793_491_200)); // 2026-11-01T00:00:00Z
+        assert_eq!(q.unreadable_dates, ["abc"]);
+        // A repeated key: the good one sets it, and the bad one is still listed.
+        let q = parse_query("before:abc before:2026-12-01");
+        assert_eq!(q.before, Some(1_796_083_200)); // 2026-12-01T00:00:00Z
+        assert_eq!(q.unreadable_dates, ["abc"]);
+    }
+
+    #[test]
+    fn unreadable_dates_are_capped_cut_and_cleaned() {
+        let q = parse_query("before:a after:b before:c after:d");
+        assert_eq!(q.unreadable_dates, ["a", "b", "c"]);
+        assert_eq!(q.words.len(), 4);
+        let long = "x".repeat(1_000);
+        let q = parse_query(&format!("before:{long}"));
+        assert_eq!(q.unreadable_dates, ["x".repeat(40)]);
+        // Bidi and other format characters go, so the note can't be reordered by the value.
+        let q = parse_query("before:\"a\u{202E}b\u{200B}c\u{2066}\"");
+        assert_eq!(q.unreadable_dates, ["abc"]);
+        // Nothing visible left: nothing to show.
+        let q = parse_query("before:\u{202E}");
+        assert!(q.unreadable_dates.is_empty());
     }
 }
