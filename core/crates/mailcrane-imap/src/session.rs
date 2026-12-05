@@ -5,7 +5,7 @@ use crate::connection::{connect_tcp, within, Connection, Io};
 use crate::error::ImapError;
 use crate::parser::{Code, Condition, Limits, RespText, Response, StatusKind, Untagged};
 use crate::{b64, mutf7, roles, tls, ImapAuth, Secret, ServerQuirk};
-use mailcrane_store::{AccountId, FolderId, FolderRole, NewFolder, Store, VirtualRole};
+use mailcrane_store::{AccountId, DroppedOp, FolderId, FolderRole, NewFolder, Store, VirtualRole};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -970,13 +970,18 @@ pub struct SavedFolders {
     pub ids: Vec<FolderId>,
     /// Folders the server no longer has, now removed with their messages.
     pub removed: Vec<FolderId>,
+    /// Moves queued into the removed folders, undone and dropped (#1430),
+    /// for the caller to report.
+    pub dropped: Vec<DroppedOp>,
 }
 
 /// Saves listed folders to the store in one transaction, keyed by their
 /// raw names. Sync state already stored (UIDVALIDITY, UIDNEXT,
 /// HIGHESTMODSEQ, subscription) is kept. Returns the folder ids in the same
 /// order as `folders`. On error nothing is saved. Folders the server no
-/// longer lists are removed (see [`save_folder_list`]).
+/// longer lists are removed (see [`save_folder_list`]). It drops what
+/// [`SavedFolders::dropped`] would report: the app's paths call
+/// [`save_folder_list`] and report it (#1430).
 pub fn save_folders(
     store: &Store,
     account: AccountId,
@@ -1125,8 +1130,12 @@ pub fn save_folder_list(
             }
         })
         .collect();
-    let ids = store.apply_folder_list(&renames, &rows, &removed)?;
-    Ok(SavedFolders { ids, removed })
+    let (ids, dropped) = store.apply_folder_list(&renames, &rows, &removed)?;
+    Ok(SavedFolders {
+        ids,
+        removed,
+        dropped,
+    })
 }
 
 /// The commands whose answer over a limit, once read past, keeps the

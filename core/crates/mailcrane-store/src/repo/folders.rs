@@ -88,19 +88,42 @@ impl Store {
 
     /// Deletes a folder and, with it, its messages and everything else
     /// stored for it (M4-22). Rules that moved mail to it are turned off
-    /// with a note (#323). Returns whether it existed.
+    /// with a note (#323), and moves queued into it are undone (#1430).
+    /// Returns whether it existed.
     pub fn delete_folder(&self, id: FolderId) -> Result<bool, StoreError> {
-        let tx = self.write_tx()?;
-        let n = self.remove_folder(id)?;
-        tx.commit()?;
-        Ok(n)
+        Ok(self.delete_folder_reporting(id)?.is_some())
     }
 
-    /// Removes one folder inside the caller's transaction. Every rule with
-    /// an action pointing at it is turned off and remembers the folder's
-    /// name (`rules.missing_folder`); the action itself goes with the
-    /// folder, as a move needs a folder.
-    fn remove_folder(&self, id: FolderId) -> Result<bool, StoreError> {
+    /// [`Store::delete_folder`], returning the moves queued into the folder
+    /// that it undid and dropped, so the user can be told (#1430); `None` if
+    /// the folder doesn't exist (then nothing is changed).
+    pub fn delete_folder_reporting(
+        &self,
+        id: FolderId,
+    ) -> Result<Option<Vec<crate::DroppedOp>>, StoreError> {
+        let tx = self.write_tx()?;
+        let dropped = self.remove_folder(&tx, id)?;
+        if dropped.is_none() {
+            // Rolled back: no folder, nothing changed.
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(dropped)
+    }
+
+    /// Removes one folder inside the caller's transaction `tx`. Moves queued
+    /// into it are undone and dropped first, and returned (#1430): the
+    /// `dest_folder_id` cascade would leave their messages hidden. Every
+    /// rule with an action pointing at it is turned off and remembers the
+    /// folder's name (`rules.missing_folder`); the action itself goes with
+    /// the folder, as a move needs a folder. `None` if there was no such
+    /// folder.
+    fn remove_folder(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: FolderId,
+    ) -> Result<Option<Vec<crate::DroppedOp>>, StoreError> {
+        let dropped = super::pending_ops::take_ops_into(tx, id)?;
         self.conn.execute(
             "UPDATE rules SET enabled = 0, \
              missing_folder = (SELECT display_name FROM folders WHERE id = ?1) \
@@ -110,19 +133,21 @@ impl Store {
         let n = self
             .conn
             .execute("DELETE FROM folders WHERE id = ?1", params![id.0])?;
-        Ok(n > 0)
+        Ok((n > 0).then_some(dropped))
     }
 
     /// Saves a folder list from the server in one transaction (#323):
     /// `renames` first (standard folders found again under a new name), then
     /// `rows` upserted, then `removed` taken out as [`Store::delete_folder`]
-    /// does. Returns the ids of `rows`, in order. On error nothing changes.
+    /// does. Returns the ids of `rows`, in order, and the moves queued into
+    /// the removed folders that it undid and dropped, oldest first per
+    /// folder (#1430). On error nothing changes.
     pub fn apply_folder_list(
         &self,
         renames: &[(FolderId, String, String)],
         rows: &[NewFolder],
         removed: &[FolderId],
-    ) -> Result<Vec<FolderId>, StoreError> {
+    ) -> Result<(Vec<FolderId>, Vec<crate::DroppedOp>), StoreError> {
         let tx = self.write_tx()?;
         for (id, remote, display) in renames {
             self.conn.execute(
@@ -134,11 +159,14 @@ impl Store {
         for f in rows {
             ids.push(self.upsert_folder(f)?);
         }
+        let mut dropped = Vec::new();
         for id in removed {
-            self.remove_folder(*id)?;
+            dropped.extend(self.remove_folder(&tx, *id)?.unwrap_or_default());
         }
+        // A move whose own folder went too has no messages left to show.
+        dropped.retain(|op| !removed.contains(&op.folder_id));
         tx.commit()?;
-        Ok(ids)
+        Ok((ids, dropped))
     }
 
     /// Returns the folder, or `None` if it doesn't exist.

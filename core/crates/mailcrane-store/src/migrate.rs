@@ -54,6 +54,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0046_outbox_deleted.sql"),
     include_str!("../migrations/0047_autocrypt_peers.sql"),
     include_str!("../migrations/0048_outbox_protected.sql"),
+    include_str!("../migrations/0049_undelete_op.sql"),
     include_str!("../migrations/0050_jmap_first_sync.sql"),
 ];
 
@@ -496,6 +497,111 @@ mod tests {
         assert!(insert("keyword_add", Some("$label2")).is_ok());
         assert!(insert("keyword_remove", None).is_err());
         assert!(insert("flag", Some("$label2")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_undelete_rebuild_keeps_every_queued_op_and_its_counter() -> R {
+        // #1435: 0049 adds the 'undelete' kind to pending_ops. Ops of every
+        // existing kind, with their keyword, step and messages, stay as they
+        // were, nothing else in the schema changes, the counter is the same,
+        // and an 'undelete' row can be inserted (without a keyword only).
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let earlier = before("-- Schema v49")?;
+        run(&mut conn, earlier)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO folders (id, account_id, remote_name, display_name, role) \
+             VALUES (1, 1, 'INBOX', 'Inbox', 'inbox'), (2, 1, 'X', 'X', NULL); \
+             INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size) \
+             VALUES (10, 1, 7, 's', 1, 1, 1); \
+             INSERT INTO pending_ops (account_id, kind, folder_id, dest_folder_id, step, \
+             attempts, next_attempt_at, created_at, last_error, keyword) VALUES \
+             (1, 'mark_read', 1, NULL, 0, 0, 0, 0, NULL, NULL), \
+             (1, 'mark_unread', 1, NULL, 0, 1, 5, 0, 'network', NULL), \
+             (1, 'flag', 1, NULL, 0, 0, 0, 0, NULL, NULL), \
+             (1, 'unflag', 1, NULL, 0, 0, 0, 0, NULL, NULL), \
+             (1, 'move', 1, 2, 2, 0, 0, 0, NULL, NULL), \
+             (1, 'expunge', 1, NULL, 1, 0, 0, 0, NULL, NULL), \
+             (1, 'keyword_add', 1, NULL, 0, 0, 0, 0, NULL, '$label1'), \
+             (1, 'keyword_remove', 1, NULL, 0, 0, 0, 0, NULL, '$label2'), \
+             (1, 'flag', 1, NULL, 0, 0, 0, 0, NULL, NULL); \
+             DELETE FROM pending_ops WHERE id = (SELECT max(id) FROM pending_ops); \
+             INSERT INTO pending_op_messages (op_id, message_id, uid) \
+             SELECT id, 10, 7 FROM pending_ops;",
+        )?;
+        let before_schema = schema(&conn)?;
+        let seq = |c: &Connection| -> Result<i64, rusqlite::Error> {
+            c.query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'pending_ops'",
+                [],
+                |r| r.get(0),
+            )
+        };
+        let seq_before = seq(&conn)?;
+        type Row = (
+            i64,
+            String,
+            Option<i64>,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+        );
+        let ops = |c: &Connection| -> Result<Vec<Row>, rusqlite::Error> {
+            c.prepare(
+                "SELECT id, kind, dest_folder_id, step, attempts, next_attempt_at, last_error, \
+                 keyword FROM pending_ops ORDER BY id",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect()
+        };
+        let ops_before = ops(&conn)?;
+        assert_eq!(ops_before.len(), 8);
+
+        let upto = earlier.len().saturating_add(1);
+        run(&mut conn, MIGRATIONS.get(..upto).ok_or("migrations")?)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(upto)?);
+        assert_eq!(ops(&conn)?, ops_before, "every queued op kept, with its id");
+        assert_eq!(seq(&conn)?, seq_before, "the counter is carried over");
+        let linked: i64 =
+            conn.query_row("SELECT count(*) FROM pending_op_messages", [], |r| r.get(0))?;
+        assert_eq!(linked, 8);
+        let after_schema = schema(&conn)?;
+        for (kind, name, sql) in &before_schema {
+            let after = after_schema
+                .iter()
+                .find(|(k, n, _)| k == kind && n == name)
+                .ok_or(format!("{kind} {name} is gone"))?;
+            if name != "pending_ops" {
+                assert_eq!(&after.2, sql, "{kind} {name} unchanged");
+            }
+        }
+        let insert = |kind: &str, keyword: Option<&str>| {
+            conn.execute(
+                "INSERT INTO pending_ops (account_id, kind, folder_id, next_attempt_at, \
+                 created_at, keyword) VALUES (1, ?1, 1, 0, 0, ?2)",
+                rusqlite::params![kind, keyword],
+            )
+        };
+        assert!(insert("undelete", None).is_ok());
+        assert!(insert("undelete", Some("$label1")).is_err());
+        assert!(insert("unknown", None).is_err());
         Ok(())
     }
 

@@ -267,3 +267,89 @@ async fn a_rejected_login_is_recorded_and_never_tried_again_until_signing_in() {
     let _ = connect(&store, &secrets, id, Some(imap.root_cert_der())).await;
     assert_eq!(imap.connections_accepted(), logins + 1);
 }
+
+#[tokio::test]
+async fn a_move_into_a_folder_gone_from_the_server_is_undone_and_reported() {
+    // #1430: the move was queued offline; another client deleted its
+    // destination. The message shows in the inbox again, with a notice.
+    let imap = fake(&["INBOX", "Work"]).await;
+    let store = Store::open_in_memory().expect("store");
+    let secrets = Secrets::default();
+    let id = account(&store, &secrets, &imap, PASSWORD);
+    let cert = imap.root_cert_der().to_vec();
+    let events = Events::default();
+    let mut session = connect(&store, &secrets, id, Some(&cert))
+        .await
+        .expect("logs in");
+    refresh_folders(&store, &mut session, id, &events)
+        .await
+        .expect("first");
+    let inbox = inbox_of(&store, id).expect("inbox").expect("inbox");
+    let work = store
+        .list_folders(id)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.remote_name == "Work")
+        .map(|f| f.id)
+        .expect("work");
+    let message = store
+        .upsert_message_header(&mailcrane_store::NewMessageHeader {
+            folder_id: inbox,
+            uid: 7,
+            message_id_header: Some("<7@example.org>".into()),
+            in_reply_to: None,
+            references_json: "[]".into(),
+            thread_id: None,
+            subject: "Hello".into(),
+            from_name: Some("Bob".into()),
+            from_addr: Some("bob@example.org".into()),
+            to_json: "[]".into(),
+            cc_json: "[]".into(),
+            date: 1_700_000_000,
+            internal_date: 1_700_000_000,
+            size: 10,
+            flags: mailcrane_store::Flags::default(),
+            keywords_json: "[]".into(),
+            has_attachments: false,
+            snippet: String::new(),
+        })
+        .expect("message");
+    store
+        .queue_op(
+            id,
+            mailcrane_store::OpKind::Move,
+            inbox,
+            Some(work),
+            &[mailcrane_store::OpMessage {
+                message_id: message,
+                uid: 7,
+            }],
+            100,
+        )
+        .expect("queue")
+        .expect("queued");
+    assert!(store.list_messages(inbox, 10, 0).expect("list").is_empty());
+
+    imap.mailbox().delete_folder("Work").await;
+    refresh_folders(&store, &mut session, id, &events)
+        .await
+        .expect("second");
+    session.logout().await;
+
+    let shown: Vec<_> = store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(shown, [message]);
+    assert_eq!(store.count_pending_ops(id).expect("count"), 0);
+    let events = events.0.lock().expect("lock").clone();
+    assert!(events.contains(&CoreEvent::MessagesChanged { folder_id: inbox }));
+    assert!(events.contains(&CoreEvent::ActionFailed {
+        account_id: id,
+        action: crate::events::ActionKind::Move,
+        message_ids: vec![message],
+        reason: crate::events::SyncErrorKind::NotFound,
+    }));
+}

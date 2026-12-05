@@ -13,6 +13,7 @@ import app.mailcrane.core.ComposeAttachment
 import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ComposeDraft
 import app.mailcrane.core.CoreLog
+import app.mailcrane.core.DraftFailure
 import app.mailcrane.core.DraftKind
 import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientEntry
@@ -215,6 +216,10 @@ data class ComposeUiState(
     val canSend: Boolean get() = !sending && !loadingContent && fromAccountId != null && hasValidRecipient
 
     val hasContent: Boolean
+        // A draft with only a file is kept too (#1554 review).
+        get() = hasText || attachments.isNotEmpty()
+
+    private val hasText: Boolean
         get() = !to.isEmpty || !cc.isEmpty || !bcc.isEmpty || subject.isNotBlank() || body.isNotBlank()
 
     /** The From picker is hidden when there is only one account. */
@@ -410,11 +415,31 @@ class ComposeViewModel
          */
         private var saveGeneration = 0L
 
-        /** Ends the message for any save still running (#1352). */
-        private fun endSaves() {
+        /**
+         * Ends the message for any save still running (#1352). Returns the accounts the draft moved off (#1254),
+         * for the caller to push once its own delete is queued, so their old copies go soon (#1554 review).
+         */
+        private fun endSaves(): List<Long> {
             saveJob?.cancel()
             saveGeneration++
+            return movedOff.toList().also { movedOff.clear() }
         }
+
+        /** Pushes [accounts] and [account], after the draft's delete is queued (#1554 review). */
+        private fun pushAll(
+            accounts: List<Long>,
+            account: Long?,
+        ) = (listOfNotNull(account) + accounts).distinct().forEach(core::uploadDraftsSoon)
+
+        /** Pushes [extra] and the accounts the draft moved off, so their server copies change soon (#1254). */
+        private fun pushMovedOff(extra: Long? = null) {
+            val accounts = (listOfNotNull(extra) + movedOff).distinct()
+            movedOff.clear()
+            accounts.forEach(core::uploadDraftsSoon)
+        }
+
+        /** The accounts this message's From was changed from: a draft moved off one leaves its delete to push (#1254). */
+        private val movedOff = mutableSetOf<Long>()
 
         /** Deletes [id] after any save still running, which may still write to it (#1352). */
         private suspend fun deleteAfterSaves(id: Long) = saveLock.withLock { deleteQuietly(id) }
@@ -455,11 +480,20 @@ class ComposeViewModel
             try {
                 // Not cancellable: the blocking call makes the draft anyway, and its id must not be lost (#1352).
                 withContext(NonCancellable) {
-                    val id = core.saveDraft(draftId, draft)
+                    val id =
+                        try {
+                            core.saveDraft(draftId, draft)
+                        } catch (e: DraftFailure.NotFound) {
+                            // Gone meanwhile, e.g. moved by a save that ran past a failed Send (#1554 review):
+                            // what's on screen is kept as a new draft.
+                            if (draftId == null) throw e
+                            core.saveDraft(null, draft)
+                        }
                     when {
                         generation == saveGeneration -> _state.update { it.copy(draftId = id) }
-                        // Sent, discarded or reset meanwhile: a draft made just now belongs to no message.
-                        draftId == null -> deleteQuietly(id)
+                        // Sent, discarded or reset meanwhile: a draft made just now (new, or moved to another
+                        // account, #1254) belongs to no message.
+                        id != draftId -> deleteQuietly(id)
                     }
                 }
                 true
@@ -613,6 +647,10 @@ class ComposeViewModel
             val before = _state.value.fromAccountId
             _state.update { it.copy(fromAccountId = accountId, error = null) }
             if (before == accountId) return
+            // Saved like any edit (#1254): the draft moves to the new account. Only a saved draft leaves
+            // anything on the old one (#1554 review).
+            if (_state.value.draftId != null) before?.let { movedOff += it }
+            scheduleSave()
             lookUpSignature(accountId)
         }
 
@@ -687,10 +725,13 @@ class ComposeViewModel
         fun addAttachments(files: List<ComposeAttachment>) {
             if (files.isEmpty()) return
             _state.update { it.copy(attachments = it.attachments + files) }
+            // Kept by autosave too, not only on close (#1414).
+            scheduleSave()
         }
 
         fun removeAttachment(index: Int) {
             _state.update { s -> s.copy(attachments = s.attachments.filterIndexed { i, _ -> i != index }) }
+            scheduleSave()
         }
 
         /** The contacts question was answered (either way); it isn't asked again. */
@@ -843,7 +884,7 @@ class ComposeViewModel
                     )
                 return
             }
-            endSaves()
+            val moved = endSaves()
             _state.value = committed.copy(sending = true)
             val draft =
                 ComposeDraft(
@@ -863,7 +904,7 @@ class ComposeViewModel
             viewModelScope.launch {
                 val delay = settings.undoSendSeconds.first()
                 if (delay > 0) {
-                    sendLater(draft, delay, committed.draftId)
+                    sendLater(draft, delay, committed.draftId, moved)
                     return@launch
                 }
                 val outcome =
@@ -874,7 +915,13 @@ class ComposeViewModel
                     } catch (e: Exception) {
                         Result.failure(e)
                     }
-                if (outcome.isSuccess) committed.draftId?.let { deleteAfterSaves(it) }
+                if (outcome.isSuccess) {
+                    committed.draftId?.let { deleteAfterSaves(it) }
+                    pushAll(moved, accountId.takeIf { committed.draftId != null })
+                } else {
+                    // Still this message's: the next close pushes them.
+                    movedOff += moved
+                }
                 _state.update { s ->
                     outcome.fold(
                         onSuccess = {
@@ -907,7 +954,7 @@ class ComposeViewModel
                 _state.value = committed.copy(error = ComposeError.INVALID_RECIPIENTS)
                 return
             }
-            endSaves()
+            val moved = endSaves()
             _state.value = committed.copy(sending = true, error = null)
             val draft =
                 ComposeDraft(
@@ -928,10 +975,12 @@ class ComposeViewModel
                 try {
                     core.scheduleMessage(draft, sendAt)
                     committed.draftId?.let { deleteAfterSaves(it) }
+                    pushAll(moved, accountId.takeIf { committed.draftId != null })
                     _state.update { it.copy(sending = false, result = ComposeResult.Scheduled(sendAt)) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    movedOff += moved
                     _state.update { it.withFailure(e) }
                     saveAgain()
                 }
@@ -943,6 +992,7 @@ class ComposeViewModel
             draft: ComposeDraft,
             delay: Int,
             draftId: Long?,
+            moved: List<Long>,
         ) {
             try {
                 // Before the call: the outbox's wait starts inside it, so Undo must not be offered
@@ -950,10 +1000,12 @@ class ComposeViewModel
                 val sentAt = clock.now()
                 val id = core.enqueueWithDelay(draft, delay, draftId)
                 draftId?.let { deleteAfterSaves(it) }
+                pushAll(moved, draft.accountId.takeIf { draftId != null })
                 _state.update { it.copy(sending = false, result = ComposeResult.Undoable(id, delay, sentAt)) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                movedOff += moved
                 _state.update { it.withFailure(e) }
                 saveAgain()
             }
@@ -983,10 +1035,21 @@ class ComposeViewModel
                             else -> it.copy(confirmingDiscard = true)
                         }
                     }
+                    // On the server soon, not at some later sync (#1471); autosaves wait for this, so each
+                    // pause in typing doesn't upload a version.
+                    // The accounts it moved off too, so their copies go as soon (#1254).
+                    val closed = _state.value
+                    if (closed.result == ComposeResult.SavedDraft) pushMovedOff(closed.fromAccountId)
                 } else {
                     // The draftId a save still running stores, read after it (#1352).
                     saveLock.withLock {
-                        if (generation == saveGeneration) _state.value.draftId?.let { deleteQuietly(it) }
+                        if (generation == saveGeneration) {
+                            _state.value.draftId?.let {
+                                deleteQuietly(it)
+                                // Its server copy's delete goes soon too (#1554 review).
+                                pushMovedOff(_state.value.fromAccountId)
+                            }
+                        }
                     }
                     if (generation != saveGeneration) return@launch
                     _state.update { it.copy(result = ComposeResult.Closed) }
@@ -1004,16 +1067,19 @@ class ComposeViewModel
                 }
             }
             // Closed at once: a save still running deletes the draft it makes (#1352).
-            if (_state.value.result == ComposeResult.Closed) endSaves()
+            if (_state.value.result == ComposeResult.Closed) endSaves().forEach(core::uploadDraftsSoon)
         }
 
         /** Discards the message and its saved draft. */
         fun confirmDiscard() {
-            endSaves()
+            val moved = endSaves()
             val id = _state.value.draftId
             _state.update { it.copy(confirmingDiscard = false) }
+            val account = _state.value.fromAccountId
             viewModelScope.launch {
+                // Pushed after the delete is queued: the draft may still be on an account it was moving off.
                 id?.let { deleteAfterSaves(it) }
+                pushAll(moved, account.takeIf { id != null })
                 _state.update { it.copy(result = ComposeResult.Closed) }
             }
         }
@@ -1036,7 +1102,7 @@ class ComposeViewModel
             loadJob?.cancel()
             loadGeneration++
             // Nor may a save still running give its draftId to the next one (#1352).
-            endSaves()
+            endSaves().forEach(core::uploadDraftsSoon)
             // Nor may a signature lookup for it land on the next one (#449).
             signatureGeneration++
             signatureToAdd = false

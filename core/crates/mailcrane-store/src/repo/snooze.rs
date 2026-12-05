@@ -60,8 +60,9 @@ pub struct SnoozeNotice {
     /// The subject the snooze kept when it was made (#1386), else the
     /// Snoozed folder row's when it woke; empty if neither was known.
     pub subject: String,
-    /// The sender (display name if not blank, else address), by the same
-    /// rule as [`SnoozeNotice::subject`].
+    /// The sender as `kept_sender_sql` picks it (the display name, or the
+    /// address when the name is blank or could claim an address or domain,
+    /// #1466), by the same rule as [`SnoozeNotice::subject`].
     pub sender: String,
     /// When it woke, unix seconds UTC.
     pub woken_at: i64,
@@ -125,7 +126,9 @@ pub struct Snooze {
     /// The message's subject when it was snoozed
     /// (`migrations/0045_snooze_snapshot.sql`, #1386); empty if unknown.
     pub subject: String,
-    /// Its sender then: display name if not blank, else address.
+    /// Its sender then, as `kept_sender_sql` picks it: the display name, or
+    /// the address when the name is blank or could claim an address or
+    /// domain (#1466).
     pub sender: String,
 }
 
@@ -265,11 +268,48 @@ fn from_row(r: &Row<'_>) -> Result<Snooze, StoreError> {
     })
 }
 
-/// Subject and sender of message row ?1, for a snooze's snapshot (#1386).
-/// The sender is the display name if it isn't blank, else the address, the
-/// rule new-mail notifications use.
-const SNAPSHOT: &str = "SELECT subject, COALESCE(NULLIF(TRIM(from_name), ''), from_addr, '') \
-    FROM messages WHERE id = ?1";
+/// The sender a snooze keeps for its notice, from the `messages` columns
+/// prefixed with `$p` (`""` or `"m."`): the display name, unless it is blank
+/// or could claim an address or domain, then the address (`''` if none).
+///
+/// The store can't run the look-alike check (#1466,
+/// `mailcrane_core::phishing::display_name_warning`), and the kept sender
+/// outlives the row, so nothing could check it later. That check only fires
+/// on a name holding a dot, or a form its `normalise` maps to one (U+FF0E,
+/// U+FE52, U+3002), against an address with an `@`: any such name keeps the
+/// address instead. Honest names with a dot (`J. Smith`) are named by their
+/// address too, which is still who sent the message.
+macro_rules! kept_sender_sql {
+    ($p:literal) => {
+        concat!(
+            "CASE WHEN NULLIF(TRIM(",
+            $p,
+            "from_name), '') IS NULL OR (instr(",
+            $p,
+            "from_addr, '@') > 0 AND (instr(",
+            $p,
+            "from_name, '.') > 0 OR instr(",
+            $p,
+            "from_name, '\u{FF0E}') > 0 OR instr(",
+            $p,
+            "from_name, '\u{FE52}') > 0 OR instr(",
+            $p,
+            "from_name, '\u{3002}') > 0)) THEN COALESCE(",
+            $p,
+            "from_addr, '') ELSE TRIM(",
+            $p,
+            "from_name) END"
+        )
+    };
+}
+
+/// Subject and sender of message row ?1, for a snooze's snapshot (#1386):
+/// the sender as [`kept_sender_sql`] picks it.
+const SNAPSHOT: &str = concat!(
+    "SELECT subject, ",
+    kept_sender_sql!(""),
+    " FROM messages WHERE id = ?1"
+);
 
 /// The snapshot of `message`, or two empty strings if there's none.
 fn snapshot(
@@ -493,7 +533,9 @@ impl Store {
                      local_message_id, subject, sender, destination_folder_id) \
                      SELECT s.account_id, s.message_id_header, ?2, m.id, \
                      COALESCE(NULLIF(s.subject, ''), m.subject, ''), \
-                     COALESCE(NULLIF(s.sender, ''), NULLIF(TRIM(m.from_name), ''), m.from_addr, ''), ",
+                     COALESCE(NULLIF(s.sender, ''), ",
+                    kept_sender_sql!("m."),
+                    ", ''), ",
                     wake_destination_sql!(),
                     " FROM snoozes s LEFT JOIN messages m ON m.id = ?3 WHERE s.id = ?1"
                 ),

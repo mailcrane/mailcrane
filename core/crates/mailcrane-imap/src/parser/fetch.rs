@@ -68,7 +68,9 @@ pub struct FetchData {
     pub header_fields: Option<Vec<u8>>,
     /// `BODY[]`: the whole raw message.
     pub body: Option<Vec<u8>>,
-    /// `MODSEQ` (RFC 7162 §3.1.4.1): the message's mod-sequence.
+    /// `MODSEQ` (RFC 7162 §3.1.4.1): the message's mod-sequence. When header sync
+    /// merges copies, the last copy with FLAGS brings its own (none if it had
+    /// none) and a later copy with only MODSEQ updates it (`fetch::next_modseq`).
     pub modseq: Option<u64>,
 }
 

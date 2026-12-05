@@ -434,6 +434,8 @@ private fun rememberAccountDetails(
 /** No account details: for tests that don't need them. */
 internal object NoAccountDetails : AccountDetailsCore {
     override suspend fun accountDetails(accountId: Long): AccountDetails? = null
+
+    override suspend fun unsentCount(accountId: Long): Int = 0
 }
 
 @Composable

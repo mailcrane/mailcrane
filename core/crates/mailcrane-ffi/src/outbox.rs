@@ -463,6 +463,16 @@ pub(crate) async fn send_outbox_with(
     status(db_path, account)
 }
 
+/// How many of the account's messages removing it would delete unsent
+/// (#1462), for the Remove account dialog: [`outbox::unsent_count`].
+#[uniffi::export]
+pub fn outbox_unsent_count(db_path: String, account_id: i64) -> Result<u32, OutboxFailure> {
+    let store = open(&db_path)?;
+    let count =
+        outbox::unsent_count(&store, AccountId(account_id)).map_err(|_| OutboxFailure::Storage)?;
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
 /// The account's unsent messages (queued, sending, failed), oldest first.
 #[uniffi::export]
 pub fn list_outbox(db_path: String, account_id: i64) -> Result<Vec<OutboxEntry>, OutboxFailure> {
