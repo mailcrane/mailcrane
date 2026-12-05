@@ -57,6 +57,9 @@ $robo = "$t > Task :app:testDebugUnitTest FAILED`n$t Summary`n$t   android-test 
 Check ((@(Get-LogCauses $robo) -join ',') -eq 'Android unit test') "an android-test table row gives its Gradle cause (got $(@(Get-LogCauses $robo) -join ','))"
 $apk = "$t > Task :app:compileDebugKotlin FAILED`n$t Summary`n$t   android-apk FAILED: ``./gradlew assembleDebug checkFreeDependencies`` failed`n"
 Check ((@(Get-LogCauses $apk) -join ',') -eq 'Kotlin compile error') "an android-apk table row gives its Gradle cause (got $(@(Get-LogCauses $apk) -join ','))"
+# #1542: the release build is its own part; an R8 failure has no named cause, so it reads as "other".
+$r8 = "$t > Task :app:minifyReleaseWithR8 FAILED`n$t Summary`n$t   android-release FAILED: ``./gradlew assembleRelease`` failed`n"
+Check ((@(Get-LogCauses $r8) -join ',') -eq 'android build (other)') "an android-release table row is an Android failure (got $(@(Get-LogCauses $r8) -join ','))"
 $marked = "$t Summary`n$t   fmt        FAILED: x`n$t   test       FAILED: ``cargo test`` failed`n$t ::error title=xtask ci%3A test::``cargo test`` failed`n$t XTASK FAILED: test, deny`r`n"
 Check ((@(Get-LogCauses $marked) -join ',') -eq 'Rust test failure,cargo deny / licences') "the XTASK FAILED line wins over the table (got $(@(Get-LogCauses $marked) -join ','))"
 $quoted = "$t   test       FAILED: x`n$t assert!(line.contains(`"XTASK FAILED: deny`"));`n"

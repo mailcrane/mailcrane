@@ -9,8 +9,9 @@
 #   test          the core's tests
 #   android-lint  ktlint, then Android lint
 #   android-test  the app's unit tests
-#   android-apk   the debug and release builds and their checks; uploads the
-#                 debug APK (android-debug-apk, which QA installs)
+#   android-apk   the debug build and its checks; uploads the debug APK
+#                 (android-debug-apk, which QA installs); the release build too,
+#                 in the merge queue, on pushes to main and by hand (#1542)
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
 #   actionlint    actionlint and shellcheck on every workflow file, when a workflow, an
@@ -26,14 +27,15 @@
 # Whether QA passed a PR's head is the qa-gate status, set by qa-gate.yml
 # (#823), not a job here: merge.ps1 and auto-queue check QA's pass themselves.
 #
-# A push to main that came through the merge queue builds only android-apk:
-# the queue already ran everything on that exact commit (#752). Push runs on
-# main are never cancelled, so every merge gets an APK.
+# A push to main that came through the merge queue builds only android-apk
+# (with its release step): the queue already ran everything else on that exact
+# commit (#752). Push runs on main are never cancelled, so every merge gets an APK.
 #
 # The five Linux jobs together are `cargo xtask ci --strict`, split with
-# `--only` so they run side by side (#604): together they run every step, and
-# the check's name says what failed. A job that fails cancels the rest of the
-# run, so ci-ok fails within minutes instead of waiting for the slowest job.
+# `--only` so they run side by side (#604): together they run every step (on a pull
+# request, all but android-release, #1542), and the check's name says what failed.
+# A job that fails cancels the rest of the run, so ci-ok fails within minutes
+# instead of waiting for the slowest job.
 #
 # What `changes` picks, from the files a pull request or merge group changes
 # (renames count as both paths); #729 measured fleet-only PRs running every job:
@@ -85,7 +87,7 @@ concurrency:
   # The event too, so a hand-started run doesn't cancel main's push run.
   group: ci-${{ github.event_name }}-${{ github.ref }}
   # A push to main is never cancelled, so every merge gets its APK (#752);
-  # after a queued merge that run builds only the APK, so it's short.
+  # after a queued merge that run builds only android-apk.
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -724,13 +726,25 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
       # So the app can be installed on a phone without building it. QA
-      # downloads it by this name.
+      # downloads it by this name. Uploaded before the release step, so a release-only failure still
+      # leaves the run's artifact; debug-latest.yml publishes only from a run that passed, so it
+      # keeps the older APK then (#752).
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           retention-days: 7
           if-no-files-found: error
+
+      # The release build (two ABIs, fat LTO, R8: about 5 minutes) and both APKs' core checks, only
+      # in the merge queue, on pushes to main and when started by hand (#1542). Pull requests skip
+      # it, so a release-only failure (an R8 rule, say) shows in the queue; `cargo xtask ci --only
+      # android-release` checks it locally, and `gh workflow run ci.yml --ref <branch>` in CI.
+      # nightly.yml and release.yml build release through a plain `ci`.
+      - if: github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: cargo xtask ci --strict --only android-release
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
 
   windows:

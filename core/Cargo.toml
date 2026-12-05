@@ -19,6 +19,17 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 
+# Dev and test builds (#1542): line tables only for the workspace's crates, so
+# panics and backtraces still give file and line, and no debug info for
+# dependencies. Full debug info slowed every build and grew target directories
+# by about 20 GB a day on the fleet's machine. For a debugger that shows
+# variables, set CARGO_PROFILE_DEV_DEBUG=true for that build (CONTRIBUTING.md).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Release builds of the core (the Android library, through cargo-ndk --release):
 # whole-program LTO in one codegen unit (#769). Measured for arm64 after stripping,
 # as the APK packaging step strips it: 12.47 MB by default, 10.89 MB with this, at
