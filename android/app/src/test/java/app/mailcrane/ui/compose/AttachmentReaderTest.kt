@@ -114,8 +114,10 @@ class AttachmentReaderTest {
             serve("exact") { CountingStream(MAX_ATTACHMENT_BYTES) }
             val over = CountingStream(MAX_ATTACHMENT_BYTES + 1)
             serve("over") { over }
-            val picked = readAttachments(app, listOf(uri("exact"), uri("over")))
+            // Each in a pick of its own: in one pick, the exact one would leave no budget for the other.
+            val picked = readAttachments(app, listOf(uri("exact")))
             assertEquals(listOf("exact.bin"), picked.files.map { it.filename })
+            assertEquals(emptyList<RefusedFile>(), picked.refused)
             assertEquals(
                 MAX_ATTACHMENT_BYTES.toInt(),
                 picked.files
@@ -123,7 +125,9 @@ class AttachmentReaderTest {
                     .bytes.size,
             )
             // Reported as exactly the limit, so the size it really has isn't known.
-            assertEquals(listOf(RefusedFile("over.bin", RefusedReason.TOO_LARGE, null)), picked.refused)
+            val overPick = readAttachments(app, listOf(uri("over")))
+            assertEquals(emptyList<ComposeAttachment>(), overPick.files)
+            assertEquals(listOf(RefusedFile("over.bin", RefusedReason.TOO_LARGE, null)), overPick.refused)
         }
 
     @Test
