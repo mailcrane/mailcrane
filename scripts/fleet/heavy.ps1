@@ -323,11 +323,13 @@ if ($Command[0] -eq '-Release') {
         exit 0
     }
     $code = 0
+    $released = 0
+    $healthy = $false
     foreach ($h in $holders) {
         $why = Get-Staleness $h
         if (-not $why) {
             Write-Host "heavy: $(Format-Holder $h) looks healthy; not touching it."
-            $code = 1
+            $healthy = $true
             continue
         }
         $holderPid = [int]$h.pid
@@ -346,7 +348,10 @@ if ($Command[0] -eq '-Release') {
         }
         Remove-LockIfOurs $holderPid ([long]$h.pidStart)
         Write-Host "heavy: released $(Format-Holder $h): $why."
+        $released++
     }
+    # Healthy holders left beside a released one is still a success.
+    if ($code -eq 0 -and $healthy -and $released -eq 0) { $code = 1 }
     exit $code
 }
 
@@ -412,7 +417,9 @@ $gradlewArg = $Command | Where-Object { $_ -match 'gradlew' } | Select-Object -F
 $isGradle = [bool]$gradlewArg
 $isCargo = $exe -match '(^|[\\/])cargo(\.exe|\.cmd|\.bat)?$'
 # A cargo job takes one of two slots; any other heavy job (Gradle first) takes both, so it runs alone.
-$exclusive = -not $isCargo
+# `cargo xtask ci` runs Gradle too when ANDROID_HOME is set, so it takes both slots as well.
+$isXtaskCi = $isCargo -and ($arguments -contains 'xtask') -and ($arguments -contains 'ci')
+$exclusive = (-not $isCargo) -or $isXtaskCi
 # Available memory each kind of command waits for (#763).
 # A Gradle run takes about 3 GB of available memory, and the seat harness's low-memory guard kills idle
 # waiters at about 2.4 GB available, so Gradle starts only with room above that (the coach's measurements,
@@ -623,7 +630,26 @@ function Get-WaitLine {
     if ($stale) { $line += " (looks stale: $stale; the lead can run heavy.ps1 -Release)" }
     return $line
 }
+# What the lock files say about this run, from the first slot it holds, so -Status and -Release see it
+# even while it waits for its second slot.
+$label = ($Command -join ' ')
+if ($serverBuilds) { $label = "build for $label" }
+if ($label.Length -gt 120) { $label = $label.Substring(0, 120) + '...' }
+$gradlewPath = $null
+if ($isGradle) {
+    $resolved = Resolve-Path -LiteralPath $gradlewArg -ErrorAction SilentlyContinue
+    $gradlewPath = if ($resolved) { $resolved.Path } else { $gradlewArg }
+}
+function Write-Records {
+    $record = [pscustomobject]@{
+        pid = $PID; pidStart = $myStart; parentPid = $myParent; parentStart = $parentStart
+        seat = Get-Seat; dir = Get-WorkDir; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
+    } | ConvertTo-Json -Compress
+    if ($script:have1) { Set-Content -Encoding utf8 -LiteralPath $lockPath -Value $record }
+    if ($script:have2) { Set-Content -Encoding utf8 -LiteralPath $lockPath2 -Value $record }
+}
 function Release-Slots {
+    Remove-LockIfOurs $PID $myStart
     if ($script:have2) { $script:mutex2.ReleaseMutex(); $script:have2 = $false }
     if ($script:have1) { $script:mutex1.ReleaseMutex(); $script:have1 = $false }
     $script:held = $false
@@ -635,35 +661,50 @@ try {
         $needMB = $minFree
         if ($exclusive) {
             # Both slots, one after the other: slot 1 first (holding it keeps new cargo jobs out of it), then 2.
+            # Each is recorded as soon as it's held, so a wait for slot 2 is visible.
             while (-not $have1) {
                 $have1 = Wait-Mutex $mutex1 $mutexPoll
-                if ($have1) { break }
+                if ($have1) { Write-Records; break }
                 if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holders) }
                 $line = Get-WaitLine
                 if ($line -ne $reported) { Write-Host $line; $reported = $line }
             }
             while (-not $have2) {
                 $have2 = Wait-Mutex $mutex2 $mutexPoll
-                if ($have2) { break }
+                if ($have2) { Write-Records; break }
                 if ([DateTime]::UtcNow -ge $deadline) { Release-Slots; Exit-Busy (Format-Holders) }
                 $line = Get-WaitLine
                 if ($line -ne $reported) { Write-Host $line; $reported = $line }
             }
         } else {
-            # A cargo job: slot 1, or slot 2 while memory allows a second job (checked at this moment).
-            $nextLine = [DateTime]::UtcNow
+            # A cargo job: slot 1 when slot 2 is free (it runs alone, 1.5 GB floor); when the other slot is held,
+            # whichever slot it takes is the second job's, and needs room for it (4 GB), checked at that moment.
+            # Memory is read only when a slot could be taken, never in a tight loop.
             $second = [Math]::Max($minSecond, $minFree)
+            $pollMs = [Math]::Max(100, [Math]::Min(2000, [int]($mutexPoll * 1000)))
+            $nextLine = [DateTime]::UtcNow
             while ($true) {
-                if (Wait-Mutex $mutex1 0) { $have1 = $true; break }
-                if ((Get-FreeMB) -ge $second -and (Wait-Mutex $mutex2 0)) { $have2 = $true; $needMB = $second; break }
+                if (Wait-Mutex $mutex1 0) {
+                    # Is another cargo job in slot 2? Taking it for a moment says so.
+                    if (Wait-Mutex $mutex2 0) {
+                        $mutex2.ReleaseMutex()
+                        $have1 = $true; break
+                    }
+                    if ((Get-FreeMB) -ge $second) { $have1 = $true; $needMB = $second; break }
+                    $mutex1.ReleaseMutex()
+                } elseif (Wait-Mutex $mutex2 0) {
+                    if ((Get-FreeMB) -ge $second) { $have2 = $true; $needMB = $second; break }
+                    $mutex2.ReleaseMutex()
+                }
                 if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holders) }
                 if ([DateTime]::UtcNow -ge $nextLine) {
                     $line = Get-WaitLine
                     if ($line -ne $reported) { Write-Host $line; $reported = $line }
                     $nextLine = [DateTime]::UtcNow.AddSeconds($mutexPoll)
                 }
-                Start-Sleep -Milliseconds 500
+                Start-Sleep -Milliseconds $pollMs
             }
+            Write-Records
         }
         $held = $true
         # Checked again while holding the slot: another job may have taken the memory meanwhile.
@@ -673,22 +714,6 @@ try {
             Write-Host 'heavy: memory dropped before starting; letting go and waiting again.'
             Start-Sleep -Milliseconds ([int]($memoryPoll * 1000))
         }
-    }
-    $label = ($Command -join ' ')
-    if ($serverBuilds) { $label = "build for $label" }
-    if ($label.Length -gt 120) { $label = $label.Substring(0, 120) + '...' }
-    $gradlewPath = $null
-    if ($isGradle) {
-        $resolved = Resolve-Path -LiteralPath $gradlewArg -ErrorAction SilentlyContinue
-        $gradlewPath = if ($resolved) { $resolved.Path } else { $gradlewArg }
-    }
-    [pscustomobject]@{
-        pid = $PID; pidStart = $myStart; parentPid = $myParent; parentStart = $parentStart
-        seat = Get-Seat; dir = Get-WorkDir; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
-    } | ConvertTo-Json -Compress | ForEach-Object {
-        $record = $_
-        if ($have1) { Set-Content -Encoding utf8 -LiteralPath $lockPath -Value $record }
-        if ($have2) { Set-Content -Encoding utf8 -LiteralPath $lockPath2 -Value $record }
     }
 
     # Tells the wrapped command it runs inside the mutex (disk-sweep.ps1 -Apply checks it, #721). It

@@ -28,60 +28,112 @@ function Check([bool]$ok, [string]$what) {
 }
 function Set-Free([int] $MB) { "$MB" | Set-Content $freeFile }
 
-# A step that logs its start and end, and a fake cargo (cargo.bat, so heavy.ps1 sees a cargo job) running it.
+# A step that logs its start and end (name, log and length come from T_NAME, T_LOG, T_MS), and fake cargos
+# (named cargo.bat, so heavy.ps1 sees a cargo job) that run it.
 $step = Join-Path $dir 'step.ps1'
 @'
-param($Name, $Log)
-Add-Content -Path $Log -Value ("start $Name " + [DateTime]::UtcNow.Ticks)
-Start-Sleep -Milliseconds 3000
-Add-Content -Path $Log -Value ("end $Name " + [DateTime]::UtcNow.Ticks)
+Add-Content -Path $env:T_LOG -Value ("start $env:T_NAME " + [DateTime]::UtcNow.Ticks)
+Start-Sleep -Milliseconds ([int]$env:T_MS)
+Add-Content -Path $env:T_LOG -Value ("end $env:T_NAME " + [DateTime]::UtcNow.Ticks)
 '@ | Set-Content -Encoding utf8 $step
 $fakeCargo = Join-Path $dir 'cargo.bat'
-"@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$step`" %1 %2" | Set-Content -Encoding ascii $fakeCargo
+"@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$step`"" | Set-Content -Encoding ascii $fakeCargo
 
-# Runs the named jobs, started 1 s apart, and returns when each started and ended (ticks), by name.
-function Invoke-Jobs([string[]] $Names, [string] $Kind) {
-    $log = Join-Path $dir "log-$([guid]::NewGuid().ToString('N')).txt"
-    $procs = foreach ($n in $Names) {
-        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy)
-        if ($Kind -eq 'cargo') { $argList += @($fakeCargo, $n, $log) }
-        else { $argList += @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $step, $n, $log) }
-        Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList $argList
-        Start-Sleep -Seconds 1
+# Starts a heavy.ps1 run of the given kind: cargo (`cargo test`), ci (`cargo xtask ci`) or other.
+function Start-Run([string] $Kind, [string] $Name, [string] $Log, [int] $Ms = 3000) {
+    $env:T_NAME = $Name; $env:T_LOG = $Log; $env:T_MS = "$Ms"
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy)
+    switch ($Kind) {
+        'cargo' { $argList += @($fakeCargo, 'test') }
+        'ci' { $argList += @($fakeCargo, 'xtask', 'ci') }
+        default { $argList += @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $step) }
     }
-    $procs | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+    return (Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList $argList)
+}
+function Wait-LogLine([string] $Log, [string] $Pattern, [int] $Seconds = 60) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $until) {
+        if ((Test-Path $Log) -and (Get-Content $Log | Where-Object { $_ -like $Pattern })) { return $true }
+        Start-Sleep -Milliseconds 300
+    }
+    return $false
+}
+function Read-Times([string] $Log) {
     $times = @{}
-    foreach ($line in @(Get-Content $log -ErrorAction SilentlyContinue)) {
+    foreach ($line in @(Get-Content $Log -ErrorAction SilentlyContinue)) {
         $w = $line -split ' '
         $times["$($w[0]) $($w[1])"] = [long]$w[2]
     }
     return $times
 }
+# Two runs, in either start order, never overlap.
+function Test-Disjoint($t, [string] $X, [string] $Y) {
+    return ($t.Count -ge 4 -and ($t["start $Y"] -ge $t["end $X"] -or $t["start $X"] -ge $t["end $Y"]))
+}
+function Get-NewLog { return (Join-Path $dir "log-$([guid]::NewGuid().ToString('N')).txt") }
 
 # 1. Two cargo jobs run together with 6000 MB available (over the 4 GB second-slot gate).
 Set-Free 6000
-$t = Invoke-Jobs @('a', 'b') 'cargo'
-Check ($t.Count -eq 4 -and $t['start b'] -lt $t['end a']) 'two cargo jobs overlap when 4 GB is available'
+$log = Get-NewLog
+$p = @((Start-Run 'cargo' 'a' $log), (Start-Run 'cargo' 'b' $log))
+$p | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+$t = Read-Times $log
+Check ($t.Count -eq 4 -and $t['start a'] -lt $t['end b'] -and $t['start b'] -lt $t['end a']) 'two cargo jobs overlap when 4 GB is available'
 
-# 2. With 3000 MB (over the 1.5 GB floor, under 4 GB) the second waits for the first.
+# 2. With 3000 MB (over the 1.5 GB floor, under 4 GB) the second waits for the first, in either order.
 Set-Free 3000
-$t = Invoke-Jobs @('a', 'b') 'cargo'
-Check ($t.Count -eq 4 -and $t['start b'] -ge $t['end a']) 'two cargo jobs take turns under 4 GB available'
+$log = Get-NewLog
+$p = @((Start-Run 'cargo' 'a' $log), (Start-Run 'cargo' 'b' $log))
+$p | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+Check (Test-Disjoint (Read-Times $log) 'a' 'b') 'two cargo jobs take turns under 4 GB available'
 
-# 3. Any other job takes both slots: it never overlaps a cargo job, in either order.
+# 3. The 4 GB gate holds for slot 1 too: A (slot 1) and B (slot 2) run on 6000 MB, memory falls to 2000 MB,
+#    A ends, and C must wait for B instead of taking the free slot 1.
 Set-Free 6000
-$log = Join-Path $dir 'mixed.txt'
-$other = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy, 'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $step, 'x', $log)
-Start-Sleep -Seconds 1
-$cargo = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy, $fakeCargo, 'c', $log)
-@($other, $cargo) | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
-$m = @{}
-foreach ($line in @(Get-Content $log)) { $w = $line -split ' '; $m["$($w[0]) $($w[1])"] = [long]$w[2] }
-Check ($m.Count -eq 4 -and $m['start c'] -ge $m['end x']) 'no cargo job starts while an exclusive (non-cargo) job runs, even with 6000 MB available'
+$log = Get-NewLog
+$pa = Start-Run 'cargo' 'a' $log 4000
+$null = Wait-LogLine $log 'start a *'
+$pb = Start-Run 'cargo' 'b' $log 14000
+$null = Wait-LogLine $log 'start b *'
+Set-Free 2000
+$pc = Start-Run 'cargo' 'c' $log 1000
+@($pa, $pb, $pc) | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
+$t = Read-Times $log
+Check ($t.Count -eq 6 -and (Test-Disjoint $t 'b' 'c')) 'a third cargo job does not take the freed slot while another runs and memory is under 4 GB'
 
-# 4. -Status lists both holders, the second slot has its own lock file, and -Cancel stops a job in either slot.
+# 4. Any other job takes both slots: it never overlaps a cargo job, whichever starts first.
+Set-Free 6000
+$log = Get-NewLog
+$p = @((Start-Run 'other' 'x' $log), (Start-Run 'cargo' 'c' $log))
+$p | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+Check (Test-Disjoint (Read-Times $log) 'x' 'c') 'no cargo job overlaps an exclusive (non-cargo) job'
+# Cargo first, in both slots: when the short one ends, the exclusive job takes slot 1 and waits for slot 2,
+# and -Status already names it.
+$log = Get-NewLog
+$pc1 = Start-Run 'cargo' 'c1' $log 4000
+$null = Wait-LogLine $log 'start c1 *'
+$pc = Start-Run 'cargo' 'c' $log 14000
+$null = Wait-LogLine $log 'start c *'
+$px = Start-Run 'other' 'x' $log 1000
+$until = (Get-Date).AddSeconds(30)
+$seen = $false
+while ((Get-Date) -lt $until -and -not $seen) {
+    $st = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Status) -join "`n"
+    $seen = ($st -match 'step\.ps1') -and ([regex]::Matches($st, 'heavy: held by')).Count -eq 2
+    if (-not $seen) { Start-Sleep -Milliseconds 500 }
+}
+Check $seen 'an exclusive job waiting for slot 2 is already named in -Status'
+@($pc1, $pc, $px) | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+Check (Test-Disjoint (Read-Times $log) 'x' 'c') 'an exclusive job waits for a running cargo job (cargo first)'
+
+# 5. `cargo xtask ci` may run Gradle, so it takes both slots like Gradle does.
+$log = Get-NewLog
+$p = @((Start-Run 'cargo' 'c' $log), (Start-Run 'ci' 'ci' $log))
+$p | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+Check (Test-Disjoint (Read-Times $log) 'c' 'ci') 'cargo xtask ci never overlaps another cargo job'
+Remove-Item Env:\T_NAME, Env:\T_LOG, Env:\T_MS -ErrorAction SilentlyContinue
+
+# 6. -Status lists both holders, the second slot has its own lock file, and -Cancel stops a job in either slot.
 Set-Free 6000
 $sleeper = Join-Path $dir 'sleep.ps1'
 'Start-Sleep -Seconds 60' | Set-Content -Encoding utf8 $sleeper
@@ -103,7 +155,7 @@ Start-Sleep -Seconds 2
 Check (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and -not (Test-Path $lock2)) 'both lock files are gone after -Cancel'
 $longs | Stop-Process -Force -ErrorAction SilentlyContinue
 
-# 5. -Release with no holder says so.
+# 7. -Release with no holder says so.
 $env:DEV_SYNC_SEAT = 'lead'
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Release) -join "`n"
 Check ($LASTEXITCODE -eq 0 -and $out -match 'no holder') '-Release with both slots free reports no holder'
