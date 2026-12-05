@@ -419,8 +419,8 @@ class MailNotifier
             /**
              * Deletes the new-mail channel of each account not in [liveAccountIds] (#1439), so a removed
              * account's address leaves the system's notification settings. Live accounts' channels keep
-             * the user's settings, and every other channel, `mail-check` say, is left alone. With no
-             * channel left in it, the "accounts" group goes too; [ensureChannel] makes it again. Never throws.
+             * the user's settings, and every other channel, `mail-check` say, is left alone. With no account
+             * left, the emptied "accounts" group goes too; [ensureChannel] makes it again. Never throws.
              */
             fun pruneChannels(
                 context: Context,
@@ -432,9 +432,13 @@ class MailNotifier
                         val account = accountOfChannel(channel.id) ?: continue
                         if (account !in liveAccountIds) system.deleteNotificationChannel(channel.id)
                     }
-                    val groupEmpty = system.notificationChannels.orEmpty().none { it.group == GROUP_CHANNELS }
-                    val groupShown = system.notificationChannelGroups.orEmpty().any { it.id == GROUP_CHANNELS }
-                    if (groupEmpty && groupShown) system.deleteNotificationChannelGroup(GROUP_CHANNELS)
+                    // Only with no account left: deleting a group deletes its channels, so a channel a new-mail
+                    // post made meanwhile for a live account would go with it (#1594 self-review).
+                    if (liveAccountIds.isEmpty()) {
+                        val groupEmpty = system.notificationChannels.orEmpty().none { it.group == GROUP_CHANNELS }
+                        val groupShown = system.notificationChannelGroups.orEmpty().any { it.id == GROUP_CHANNELS }
+                        if (groupEmpty && groupShown) system.deleteNotificationChannelGroup(GROUP_CHANNELS)
+                    }
                 } catch (_: RuntimeException) {
                     // The system refused: the next start tries again, and nothing to log.
                 }

@@ -468,4 +468,18 @@ class AccountsViewModelTest {
             val shown = vm.state.value.accounts
             assertEquals(listOf(1L), shown?.map { it.id })
         }
+
+    @Test
+    fun aFailedRemovalWithAFailedReReadKeepsTheAccountShown() =
+        runTest {
+            // #1594 self-review: an account whose removal failed is still on the device.
+            val core = FakeAccounts(mutableListOf(acct(1), acct(2)))
+            val vm = accountsVm(core, FakeAppSettings())
+            core.failRemove = true
+            core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
+            vm.remove(2)
+            assertTrue(vm.state.value.removeFailed)
+            val shown = vm.state.value.accounts
+            assertEquals(listOf(1L, 2L), shown?.map { it.id })
+        }
 }

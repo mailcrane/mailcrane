@@ -276,8 +276,10 @@ class AccountsViewModel
                     channels.prune(listed.map { it.id }.toSet())
                     widgets.refresh()
                 }
-                // A failed re-read keeps the accounts shown, less the one just removed (#808 review).
-                val shown = listed ?: _state.value.accounts?.filterNot { it.id == id } ?: return@launch
+                // A failed re-read keeps the accounts shown, less the one just removed (#808 review); one whose
+                // removal failed stays.
+                val kept = _state.value.accounts?.filterNot { removed && it.id == id }
+                val shown = listed ?: kept ?: return@launch
                 reload(preferred = _state.value.currentId?.takeIf { it != id }, listed = shown)
             }
         }
