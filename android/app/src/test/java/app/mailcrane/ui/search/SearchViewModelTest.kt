@@ -395,6 +395,23 @@ class SearchViewModelTest {
         scheduler.runCurrent()
         assertEquals(emptyList<Long>(), ids(vm))
         assertFalse(vm.state.value.serverSearched)
+        // ...and says why the button did nothing (#1339 review), but the search key stays quiet.
+        assertEquals(listOf(app.mailcrane.R.string.search_server_not_asked), notices(vm))
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(1, notices(vm).size)
+    }
+
+    @Test
+    fun aJmapFolderNeverAsksTheServer() {
+        val core = FakeSearch().apply { imap = false }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.onQueryChange("zebrafish")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(0, core.serverAsked)
+        assertFalse(vm.state.value.searchingServer)
         assertEquals(emptyList<Int>(), notices(vm))
     }
 

@@ -46,7 +46,8 @@ class SearchNoResultsTest {
         }
     }
 
-    private val nothingFound = SearchState(query = "zebrafish", results = emptyList(), resultsQuery = "zebrafish")
+    private val nothingFound =
+        SearchState(query = "zebrafish", results = emptyList(), resultsQuery = "zebrafish", canSearchServer = true)
 
     @Test
     fun beforeTheServerIsAskedItSaysOnlyDownloadedMailWasSearchedAndOffersTheServer() {

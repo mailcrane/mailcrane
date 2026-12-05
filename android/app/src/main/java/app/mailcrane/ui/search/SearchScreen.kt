@@ -147,8 +147,11 @@ data class SearchState(
      * that still pass its filters and aren't another copy of a local result (#1339 review).
      */
     val serverIds: List<Long> = emptyList(),
-    /** Search can ask a server: an IMAP account's folder; not the Unified Inbox or a JMAP or local account. */
-    val canSearchServer: Boolean = true,
+    /**
+     * Search can ask a server: an IMAP account's folder; not the Unified Inbox or a JMAP or local account. False
+     * until the view model has checked.
+     */
+    val canSearchServer: Boolean = false,
     /** Search is from the Unified Inbox, which searches every account and asks no server (M4-21). */
     val everyAccount: Boolean = false,
 )
@@ -296,8 +299,9 @@ class SearchViewModel
                 viewModelScope.launch {
                     settings.addRecentSearch(query)
                     searchLocal(query)
-                    // The Unified Inbox is no one folder to ask the server about.
-                    if (everyAccount) return@launch
+                    // The Unified Inbox is no one folder to ask the server about, nor is a JMAP or local account's
+                    // folder (#1339 review).
+                    if (everyAccount || !_state.value.canSearchServer) return@launch
                     _state.update { it.copy(searchingServer = true) }
                     val found =
                         try {
@@ -313,6 +317,11 @@ class SearchViewModel
                         _state.update { it.copy(searchingServer = false) }
                         if (fromButton && current) notices.post(R.string.search_server_failed)
                         return@launch
+                    }
+                    // The folder wasn't asked: nothing in the query the server can search, or its in: or account:
+                    // leaves the folder out. Search the server says so rather than seem to do nothing (#1339 review).
+                    if (!found.asked && fromButton && _state.value.query.trim() == query) {
+                        notices.post(R.string.search_server_not_asked)
                     }
                     // The just-stored matches are found locally too now; a failed read keeps the results shown.
                     val local = findLocal(query)
@@ -414,7 +423,8 @@ class SearchViewModel
             _state.update {
                 when {
                     it.query.trim() != query.trim() -> it
-                    it.serverIds != asked -> it
+                    // A fresh list per answer, so identity tells a newer one even with the same ids.
+                    it.serverIds !== asked && (asked.isNotEmpty() || it.serverIds.isNotEmpty()) -> it
                     else -> it.copy(results = mergeResults(found, matches), failed = false, resultsQuery = query.trim())
                 }
             }

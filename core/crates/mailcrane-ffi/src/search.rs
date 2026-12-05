@@ -12,7 +12,7 @@ use mailcrane_core::search::{
     format_day, label_key, local_search, local_search_all, parse_query, with_filter, Filter,
 };
 use mailcrane_core::sync::{drop_other_copies, server_match_keeps};
-use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store};
+use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store, StoreError};
 
 /// Most results returned at once.
 const MAX_RESULTS: u32 = 500;
@@ -63,7 +63,9 @@ impl SyncEngine {
         // A JMAP or local account has no IMAP search to ask: not asked, not
         // a failure (#1339 review), so the app neither says "no matches on
         // the server" nor shows an error for it.
-        if !server_searchable(&self.open_store()?, account) {
+        let searchable = server_searchable(&self.open_store()?, account)
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+        if !searchable {
             return Ok(ServerSearchResult {
                 asked: false,
                 stored: 0,
@@ -119,13 +121,14 @@ pub struct ServerSearchResult {
 }
 
 /// Whether `account` has a server search to ask: IMAP only, not a JMAP or
-/// local account (#1339 review).
-fn server_searchable(store: &Store, account: AccountId) -> bool {
-    !store.is_local_account(account).unwrap_or(true)
+/// local account (#1339 review). A store error is passed on, never taken
+/// for "nothing to ask".
+fn server_searchable(store: &Store, account: AccountId) -> Result<bool, StoreError> {
+    Ok(!store.is_local_account(account)?
         && !matches!(
-            store.account_protocol(account),
-            Ok(Some(Protocol::Jmap { .. })) | Err(_)
-        )
+            store.account_protocol(account)?,
+            Some(Protocol::Jmap { .. })
+        ))
 }
 
 /// Whether Search the server can ask anything for `folder_id` (#1339
@@ -137,7 +140,7 @@ pub fn can_search_server(db_path: String, folder_id: i64) -> bool {
         return false;
     };
     match store.get_folder(FolderId(folder_id)) {
-        Ok(Some(folder)) => server_searchable(&store, folder.details.account_id),
+        Ok(Some(folder)) => server_searchable(&store, folder.details.account_id).unwrap_or(false),
         _ => false,
     }
 }
