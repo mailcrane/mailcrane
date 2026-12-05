@@ -18,8 +18,32 @@ New-Item -ItemType Directory -Force $lockDir | Out-Null
 $env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path $lockDir 'heavy.lock'
 $env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
 $env:MAILCRANE_HEAVY_REFUSALS_FILE = Join-Path $lockDir 'refusals.csv'
-function Check([bool]$ok, [string]$what) {
-    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed = $true }
+# The machine's own memory and disk never decide a case (#1636).
+$plentyFile = Join-Path $lockDir 'free-mb.txt'
+'65536' | Set-Content $plentyFile
+$env:MAILCRANE_HEAVY_FREE_MB_FILE = $plentyFile
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
+# A failed check prints $detail under its FAIL line (#1636).
+function Check([bool]$ok, [string]$what, [string]$detail) {
+    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; if ($detail) { Write-Host $detail }; $script:failed = $true }
+}
+# heavy.ps1 in the background with its output kept in files; $p.Handle read at once keeps ExitCode.
+$runCount = 0
+function Start-HeavyRun([string[]] $HeavyArgs) {
+    $script:runCount++
+    $out = Join-Path $lockDir "run-$($script:runCount).out"
+    $err = Join-Path $lockDir "run-$($script:runCount).err"
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err `
+        -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy) + $HeavyArgs)
+    $null = $p.Handle
+    $p | Add-Member -NotePropertyMembers @{ OutFile = $out; ErrFile = $err }
+    return $p
+}
+# A background run's exit code and output, indented for a FAIL line.
+function Format-Run($Run) {
+    $code = if ($Run.HasExited) { $Run.ExitCode } else { 'still running' }
+    $lines = @("     exit $code") + @(foreach ($f in $Run.OutFile, $Run.ErrFile) { if (Test-Path $f) { Get-Content $f | ForEach-Object { "       $_" } } })
+    return ($lines -join "`n")
 }
 function Invoke-Heavy {
     $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy @args) -join "`n"
@@ -75,9 +99,7 @@ function Read-CargoLog { if (Test-Path $cargoLog) { @(Get-Content $cargoLog) } e
 function Start-Server([string] $Seat) {
     Remove-Item -Force $cargoLog -ErrorAction SilentlyContinue
     $env:DEV_SYNC_SEAT = $Seat
-    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy, $fakeCargo, 'xtask', 'dev-mail', '--new-mail-every', '5'
-    )
+    $p = Start-HeavyRun @($fakeCargo, 'xtask', 'dev-mail', '--new-mail-every', '5')
     Remove-Item Env:\DEV_SYNC_SEAT
     $until = (Get-Date).AddSeconds(30)
     while (-not (Read-CargoLog | Where-Object { $_ -match '^xtask ' }) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
@@ -88,7 +110,7 @@ try {
     # 1. `cargo xtask dev-mail`: two builds inside the mutex, then the server outside it.
     $server = Start-Server 'test-seat'
     $calls = @(Read-CargoLog)
-    Check ($calls.Count -eq 3) "cargo xtask dev-mail makes three cargo calls: two builds, then the server (saw: $($calls -join ' / '))"
+    Check ($calls.Count -eq 3) "cargo xtask dev-mail makes three cargo calls: two builds, then the server (saw: $($calls -join ' / '))" (Format-Run $server)
     Check ($calls.Count -ge 1 -and $calls[0] -match '^build --manifest-path \S+\\core\\Cargo\.toml --package xtask \| lock=yes heavy=1') "the first build, xtask, runs inside the mutex (saw: $($calls[0]))"
     Check ($calls.Count -ge 2 -and $calls[1] -match '^build --manifest-path \S+\\core\\Cargo\.toml -p mailcrane-testkit --bin dev-mail \| lock=yes heavy=1') "the second build, the dev-mail binary, runs inside the mutex (saw: $($calls[1]))"
     Check ($calls.Count -ge 3 -and $calls[2] -match '^xtask dev-mail --new-mail-every 5 \| lock=no heavy=$') "the server runs with its own arguments, outside the mutex (saw: $($calls[2]))"
@@ -160,15 +182,12 @@ try {
     $r = Invoke-Heavy -Status
     Check ($r.Code -eq 0 -and $r.Out -match 'the slot is free') "-Status with no holder: free, exit 0 (exit $($r.Code))"
     $env:DEV_SYNC_SEAT = 'test-seat'
-    $holder = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
-        'powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60'
-    )
+    $holder = Start-HeavyRun @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
     Remove-Item Env:\DEV_SYNC_SEAT
     $until = (Get-Date).AddSeconds(15)
     while (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
     $r = Invoke-Heavy -Status
-    Check ($r.Code -eq 0 -and $r.Out -match 'held by test-seat \(pid \d+\) running powershell.exe .*, 0 min' -and $r.Out -notmatch 'HEAVY-STUCK') "-Status names a fresh holder and its age, exit 0 (exit $($r.Code)): $($r.Out)"
+    Check ($r.Code -eq 0 -and $r.Out -match 'held by test-seat \(pid \d+\) running powershell.exe .*, 0 min' -and $r.Out -notmatch 'HEAVY-STUCK') "-Status names a fresh holder and its age, exit 0 (exit $($r.Code)): $($r.Out)" (Format-Run $holder)
     $env:DEV_SYNC_SEAT = 'test-seat'
     $null = Invoke-Heavy -Cancel
     Remove-Item Env:\DEV_SYNC_SEAT
@@ -204,7 +223,7 @@ try {
         Where-Object { $_.CommandLine -match [regex]::Escape($lockDir) } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force $lockDir -ErrorAction SilentlyContinue
-    Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE -ErrorAction SilentlyContinue
+    Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB -ErrorAction SilentlyContinue
 }
 
 if ($failed) { exit 1 }

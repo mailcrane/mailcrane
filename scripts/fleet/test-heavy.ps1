@@ -17,34 +17,74 @@ $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-test-$PID"
 $env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path ([IO.Path]::GetTempPath()) "heavy-test-$PID.lock"
 $env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
 $env:MAILCRANE_HEAVY_REFUSALS_FILE = Join-Path ([IO.Path]::GetTempPath()) "heavy-test-refusals-$PID.csv"
-function Check([bool]$ok, [string]$what) {
-    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed = $true }
+# A failed check prints $detail under its FAIL line: what the runs said, so a CI flake has a reason (#1636).
+function Check([bool]$ok, [string]$what, [string]$detail) {
+    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; if ($detail) { Write-Host $detail }; $script:failed = $true }
+}
+# The machine's own memory and disk never decide a case (#1636): every run sees plenty of both, and a
+# case that tests a gate sets its own value and puts these back.
+$tmp = [IO.Path]::GetTempPath()
+$plentyFile = Join-Path $tmp "heavy-test-plenty-$PID.txt"
+'65536' | Set-Content $plentyFile
+$env:MAILCRANE_HEAVY_FREE_MB_FILE = $plentyFile
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
+$env:MAILCRANE_HEAVY_POLL_SECONDS = '1'
+$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS = '1'
+$runDir = Join-Path $tmp "heavy-test-runs-$PID"
+New-Item -ItemType Directory -Force $runDir | Out-Null
+# heavy.ps1 on a command, in the background, with its output kept in files. Reading $p.Handle at once
+# keeps ExitCode readable after the process ends.
+function Start-Heavy([string] $Name, [string[]] $Wrapped) {
+    $out = Join-Path $runDir "$Name.out"
+    $err = Join-Path $runDir "$Name.err"
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err `
+        -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy) + $Wrapped)
+    $null = $p.Handle
+    $p | Add-Member -NotePropertyMembers @{ RunName = $Name; OutFile = $out; ErrFile = $err }
+    return $p
+}
+# Each run's exit code and output, then the named files, indented for a FAIL line.
+function Format-Runs($Runs, [string[]] $Files) {
+    $lines = @(foreach ($r in @($Runs)) {
+        $code = if ($r.HasExited) { $r.ExitCode } else { 'still running' }
+        "     run $($r.RunName): exit $code"
+        foreach ($f in $r.OutFile, $r.ErrFile) { if (Test-Path $f) { Get-Content $f | ForEach-Object { "       $_" } } }
+    })
+    $lines += @(foreach ($f in $Files) {
+        if ($f -and (Test-Path $f)) { "     $(Split-Path -Leaf $f):"; Get-Content $f | ForEach-Object { "       $_" } }
+    })
+    return ($lines -join "`n")
 }
 
 # 1. Two runs started at once run one after the other.
-$log = Join-Path ([IO.Path]::GetTempPath()) "heavy-test-$PID.log"
+$log = Join-Path $tmp "heavy-test-$PID.log"
 Remove-Item -Force $log -ErrorAction SilentlyContinue
 # A step script, so no command text has to survive Start-Process's argument joining.
-$stepFile = Join-Path ([IO.Path]::GetTempPath()) "heavy-test-step-$PID.ps1"
+$stepFile = Join-Path $tmp "heavy-test-step-$PID.ps1"
 @'
 param($Name, $Log)
-Add-Content -Path $Log -Value ("start $Name " + [DateTime]::UtcNow.Ticks)
+# A write retries while another run holds the log (#1636); 10 failed tries end the step with exit 97.
+function Write-StepLog([string] $Line) {
+    for ($try = 1; $try -le 10; $try++) {
+        try { [IO.File]::AppendAllText($Log, "$Line`r`n"); return } catch { Start-Sleep -Milliseconds 50 }
+    }
+    [Console]::Error.WriteLine("step: couldn't write the log ($Line)"); exit 97
+}
+Write-StepLog ("start $Name " + [DateTime]::UtcNow.Ticks)
 Start-Sleep -Milliseconds 1500
-Add-Content -Path $Log -Value ("end $Name " + [DateTime]::UtcNow.Ticks)
+Write-StepLog ("end $Name " + [DateTime]::UtcNow.Ticks)
 '@ | Set-Content -Encoding utf8 $stepFile
 $runs = foreach ($name in 'a', 'b') {
-    Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
-        'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $stepFile, $name, $log
-    )
+    Start-Heavy "turns-$name" @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $stepFile, $name, $log)
 }
 $runs | Wait-Process -Timeout 60
-Remove-Item -Force $stepFile -ErrorAction SilentlyContinue
-$events = Get-Content $log | ForEach-Object { $kind, $name, $ticks = $_ -split ' '; [pscustomobject]@{ Kind = $kind; Name = $name; Ticks = [long]$ticks } } |
+$events = @(Get-Content $log -ErrorAction SilentlyContinue) | ForEach-Object { $kind, $name, $ticks = $_ -split ' '; [pscustomobject]@{ Kind = $kind; Name = $name; Ticks = [long]$ticks } } |
     Sort-Object Ticks
 $order = ($events | ForEach-Object { $_.Kind }) -join ','
-Check ($order -eq 'start,end,start,end') "two runs at once take turns (saw $order)"
-Remove-Item -Force $log -ErrorAction SilentlyContinue
+$detail = Format-Runs $runs @($log, $env:MAILCRANE_HEAVY_REFUSALS_FILE)
+Check ($order -eq 'start,end,start,end') "two runs at once take turns (saw $order)" $detail
+Check (@($runs | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0) 'both runs exit 0' $detail
+Remove-Item -Force $log, $stepFile -ErrorAction SilentlyContinue
 
 # 1b. The wrapped command's own options pass through untouched (-p, -Command).
 $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output passed-through'
@@ -93,10 +133,7 @@ if ($seatBefore) { $env:DEV_SYNC_SEAT = $seatBefore } else { Remove-Item Env:\DE
 $ErrorActionPreference = 'Stop'
 
 # 3. A killed run leaves no stale lock: the next run gets the mutex at once.
-$holder = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
-    'powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60'
-)
+$holder = Start-Heavy 'killed' @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
 Start-Sleep -Seconds 3
 # Kill the wrapper first, as a crash or a closed window would, so it never releases the mutex; then its
 # child.
@@ -106,10 +143,9 @@ $children | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction S
 $started = Get-Date
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
 $waited = ((Get-Date) - $started).TotalSeconds
-Check ($LASTEXITCODE -eq 0 -and $waited -lt 20) "a killed run's lock is taken over at once (waited $([int]$waited) s)"
+Check ($LASTEXITCODE -eq 0 -and $waited -lt 20) "a killed run's lock is taken over at once (waited $([int]$waited) s)" (Format-Runs $holder)
 
 # 4. Gradle waits for free memory, and starts once there is enough; other commands don't wait.
-$tmp = [IO.Path]::GetTempPath()
 $freeFile = Join-Path $tmp "heavy-test-free-$PID.txt"
 $built = Join-Path $tmp "heavy-test-built-$PID.txt"
 $outLog = Join-Path $tmp "heavy-test-out-$PID.txt"
@@ -122,8 +158,7 @@ Set-Content -Path '$built' -Value built
 Remove-Item -Force $built, $outLog -ErrorAction SilentlyContinue
 '3500' | Set-Content $freeFile
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = $freeFile
-$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS = '1'
-$run = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -ArgumentList @(
+$run =Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -ArgumentList @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
     'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug'
 )
@@ -149,14 +184,11 @@ Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 #    1 GB under Gradle's 4 GB (so it waits, #809) and over the 1.5 GB floor the other command needs.
 '3500' | Set-Content $freeFile
 Remove-Item -Force $built -ErrorAction SilentlyContinue
-$run = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
-    'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug'
-)
+$run = Start-Heavy 'gradle-waits' @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug')
 Start-Sleep -Seconds 3
 $started = Get-Date
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
-Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10 -and -not $run.HasExited) 'a run waiting for memory does not hold the mutex'
+Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10 -and -not $run.HasExited) 'a run waiting for memory does not hold the mutex' (Format-Runs $run)
 '8000' | Set-Content $freeFile
 $run | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
 
@@ -173,7 +205,13 @@ Check ($LASTEXITCODE -eq 3 -and $took -lt 15 -and $out -match 'not enough memory
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fakeGradlew assembleDebug) -join "`n"
 Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory') "within 1 GB of the gate it waits, then ends in exit 3, 'busy: memory' (exit $LASTEXITCODE)"
-Remove-Item Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS
+# 6a. A reading of 0 is unknown, not "none free" (#1636): no refusal at once; it waits, then exits 3.
+'0' | Set-Content $freeFile
+$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '2'
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-anyway') -join "`n"
+Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory \(no reading of available memory' -and $out -notmatch 'not enough memory|ran-anyway') "a reading of 0 waits on the normal path instead of refusing at once (exit $LASTEXITCODE)" "     $($out -replace "`n", "`n     ")"
+$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
+$env:MAILCRANE_HEAVY_FREE_MB_FILE = $plentyFile
 Remove-Item -Force $freeFile, $built, $outLog, $fakeGradlew -ErrorAction SilentlyContinue
 
 # 6b. Under 10 GB free on the disk, a heavy job is refused at once (#1067); the sweep itself is not.
@@ -192,16 +230,15 @@ Check ($LASTEXITCODE -eq 3 -and $out -notmatch 'built anyway') "under 10 GB, a c
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '50'
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-fine') -join "`n"
 Check ($LASTEXITCODE -eq 0 -and $out -match 'ran-fine') "with 50 GB of disk a heavy job runs (exit $LASTEXITCODE)"
-Remove-Item Env:\MAILCRANE_HEAVY_FREE_DISK_GB
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 Remove-Item -Recurse -Force $sweepDir -ErrorAction SilentlyContinue
 
 # A long holder for the next tests: heavy.ps1 running a 60 s sleep, as seat 'test-seat'.
+$holders = 0
 function Start-Holder {
     $env:DEV_SYNC_SEAT = 'test-seat'
-    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
-        'powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60'
-    )
+    $script:holders++
+    $p = Start-Heavy "holder-$($script:holders)" @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
     Remove-Item Env:\DEV_SYNC_SEAT
     $until = (Get-Date).AddSeconds(15)
     while (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
@@ -213,6 +250,15 @@ function Test-MutexFree {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0' | Out-Host
     return ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10)
 }
+
+# 6c. A lock record that can't be written doesn't stop the run (#1636): the mutex is the lock, the
+#     record only bookkeeping. The file is held with no sharing for the whole run.
+$lockHeld = [IO.File]::Open($env:MAILCRANE_HEAVY_LOCK_FILE, 'OpenOrCreate', 'ReadWrite', 'None')
+try { $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-unrecorded') -join "`n"; $code = $LASTEXITCODE }
+finally { $lockHeld.Dispose() }
+Remove-Item -Force $env:MAILCRANE_HEAVY_LOCK_FILE -ErrorAction SilentlyContinue
+Check ($code -eq 0 -and $out -match "couldn't record the holder .*; running anyway" -and $out -match 'ran-unrecorded') "a lock record that can't be written is reported, and the run goes on (exit $code)" "     $($out -replace "`n", "`n     ")"
+Check (Test-MutexFree) 'after a run without a record the mutex is free at once'
 
 # 7. Waiting for the mutex gives up after the maximum wait, naming the holder.
 $holder = Start-Holder
@@ -310,7 +356,8 @@ Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).seen" -ErrorAction Silentl
 # Known servers and -Status (#1210) are tested in heavy-server.test.ps1, to keep each file under
 # run-fleet-tests' per-file limit.
 
-Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS -ErrorAction SilentlyContinue
+Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $plentyFile, $runDir -ErrorAction SilentlyContinue
 
 if ($failed) { exit 1 }
 Write-Host 'all heavy.ps1 tests passed'
