@@ -874,6 +874,12 @@ impl Depth {
                         .get(..end.unwrap_or(section.len()))
                         .unwrap_or_default();
                     self.desync |= text.contains('<');
+                    // Its characters are text: in an integration point,
+                    // html5ever opens the pending formatting elements again
+                    // for them, as for any text.
+                    if !text.is_empty() && self.not_yet {
+                        self.maybe_reopen_at_top();
+                    }
                     self.in_text = self.in_text.saturating_add(tags_in(text));
                     self.check(0)?;
                     self.count_text_work(text)?;
@@ -1547,11 +1553,16 @@ impl Depth {
                 Ip::None => top.key == "^annotation-xml" && name == "svg",
             };
             if !html_rules {
+                // With copies reopened on top of the `<mi>`, html5ever's
+                // current node is HTML, so its `<mglyph>` is HTML and what
+                // follows may be in another namespace than the scan's.
+                let desync = top.ip == Ip::Text && self.may_have_reopened();
+                let ns = top.ns;
+                self.desync |= desync;
                 if breakout(name, tag) {
                     self.leave_foreign();
                     return self.html_start(name, tag);
                 }
-                let ns = top.ns;
                 self.push(name, ns, tag)?;
                 if tag.self_closing {
                     self.pop();
@@ -1586,10 +1597,13 @@ impl Depth {
             }
             // Text in a MathML text integration point may have opened the
             // pending formatting elements on top: then html5ever's current
-            // node is HTML, and its in-body rules stop at the `<mi>`, which
-            // is special, and close nothing below (#1336). Keeping all
-            // open errs high, except for raw text: if html5ever did close
-            // an integration point, it's back in SVG or MathML.
+            // node is HTML, and its in-body rules handle the end tag: an SVG
+            // or MathML name matches no HTML element (`html_elem_named`),
+            // so nothing closes (#1336), but a `</b>` or `</span>` may
+            // close the copy or an HTML element below, with all above it.
+            // Keeping all open errs high, except for raw text: if
+            // html5ever did close an integration point, it's back in SVG
+            // or MathML.
             if self.may_have_reopened() {
                 self.desync = true;
                 return;
@@ -1605,6 +1619,10 @@ impl Depth {
                 .last()
                 .copied()
                 .filter(|_| self.segments.last().is_some_and(|s| s.count > 0));
+            // With a copy open, html5ever may reach it and run its in-body
+            // rules (a `</b>` adopts the copy and pops all above it, an
+            // integration point too), which the scan doesn't follow.
+            self.desync |= copy.is_some();
             match self.last_named(&format!("^{name}")) {
                 Some(index)
                     if html.is_none_or(|h| index > h) && copy.is_none_or(|r| r <= index) =>
@@ -3571,7 +3589,7 @@ mod tests {
 
     /// #1336: text in a `<mi>` opens the pending `<b>` on top of it, so
     /// html5ever's current node is HTML, and its in-body rules for
-    /// `</math>` stop at the `<mi>`, which is special: nothing closes.
+    /// `</math>` match no HTML element: nothing closes.
     #[test]
     fn an_end_tag_over_formatting_reopened_in_a_mathml_text_point_closes_nothing() {
         let html =
@@ -3608,6 +3626,17 @@ mod tests {
         }
     }
 
+    /// #1336 self-review: the characters of a CDATA section in an
+    /// integration point open the pending `<b>` again, under the
+    /// `<foreignObject>`, so its end tag doesn't close the copy.
+    #[test]
+    fn cdata_text_in_an_integration_point_reopens_formatting() {
+        let html = "<svg><foreignObject><p><b></p><![CDATA[x]]></foreignObject><p><b></p></br></foreignObject></font><style><div></style>";
+        let real = oracle(html);
+        assert!(real >= 4, "{real}");
+        assert!(estimate(html) >= real, "{} < {real}", estimate(html));
+    }
+
     #[test]
     fn raw_text_after_a_possible_desync_counts() {
         let html = "<svg><foreignObject><select><b><input><![CDATA[><math>]]><xmp><mi>";
@@ -3625,6 +3654,16 @@ mod tests {
             format!("<svg><foreignObject><p><b></p>x</b></foreignObject><style>{divs}</style>"),
             format!("<svg><desc><p><b></p>x</b></desc><textarea>{divs}</textarea>"),
             format!("<math><mi><p><b></p>x</b></mi><style>{divs}</style>"),
+            // A `</b>` reaches the copy and pops the integration point.
+            format!(
+                "<svg><foreignObject><p><b></p>x<math></b></foreignObject><mtext><xmp>{divs}</xmp>"
+            ),
+            format!("<math><mi><p><b></p>x<svg></b></mi><desc><style>{divs}</style>"),
+            format!("<svg><desc><p><b></p>x<math></b></desc><mtext><style>{divs}</style>"),
+            // html5ever's `<mglyph>` is HTML over the copy, so the `<svg>`
+            // is SVG and its `<mi>` no integration point.
+            format!("<math><mi><p><b></p>x<mglyph><svg><mi><style>{divs}</style>"),
+            format!("<math><mi><p><b></p>x<malignmark><svg><mi><xmp>{divs}</xmp>"),
         ] {
             let real = oracle(&html);
             assert!(real >= 300, "{html}: {real}");
