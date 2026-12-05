@@ -2,6 +2,7 @@
 //! returns an account's folders already in display order, with their depth
 //! and unread counts.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -194,15 +195,20 @@ fn list_folders_with(
     let mut rows = Vec::with_capacity(folders.len());
     // Shown without the personal namespace prefix (#325), as the folder
     // list suggests it; nothing is asked of the server here.
-    let namespace = imap_namespace(&store, &folders);
-    let arranged = arrange(&folders, namespace.as_deref());
+    let jmap = is_jmap(&store, AccountId(account_id));
+    let namespace = if jmap {
+        None
+    } else {
+        folder_admin::derive_namespace(&folders)
+    };
+    let arranged = arrange(&folders, namespace.as_deref(), jmap);
     let mut looks = Vec::with_capacity(arranged.len());
     for (folder, place) in arranged {
         let unread = store.count_unread(folder.id).map_err(|_| storage())?;
         looks.push(Look::of(folder, &place));
         rows.push(FolderSummary {
             id: folder.id.0,
-            display_name: shown_name(folder, &place.name),
+            display_name: shown_name(&place),
             role: FolderRole::of(&folder.details),
             can_take_moves: folder.details.virtual_role.is_none(),
             depth: place.depth,
@@ -247,7 +253,7 @@ impl Look {
         let (key, spelled) = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
             ("inbox".to_owned(), "inbox".to_owned())
         } else {
-            let name = shown_name(folder, &place.name);
+            let name = shown_name(place);
             (look_key(&name), spelling_key(&name))
         };
         Self {
@@ -499,13 +505,13 @@ fn with_dashes(name: &str, rounds: usize) -> String {
     out
 }
 
-/// The name `list_folders` shows for `folder` at its place: `name`
-/// cleaned ([`folder_name_line`]), or, when nothing is left of it, the
-/// server's encoded name, which is printable ASCII, so the row isn't blank.
-fn shown_name(folder: &Folder, name: &str) -> String {
-    let shown = folder_name_line(name);
+/// The name `list_folders` shows for a folder at `place`: its name
+/// cleaned ([`folder_name_line`]), or, when nothing is left of it,
+/// [`Place::fallback`], so the row isn't blank.
+fn shown_name(place: &Place) -> String {
+    let shown = folder_name_line(&place.name);
     if shown.trim().is_empty() {
-        folder_name_line(&folder.details.remote_name)
+        folder_name_line(&place.fallback)
     } else {
         shown
     }
@@ -600,10 +606,39 @@ struct Place {
     depth: u32,
     name: String,
     parent: Vec<String>,
+    /// Shown when nothing is left of `name` once cleaned: the server's
+    /// encoded name, printable ASCII for IMAP; for JMAP, the folder's own
+    /// escaped segment, not its whole path (#1434 review).
+    fallback: String,
 }
 
-/// The folder's decoded path split at its delimiter.
-fn segments(folder: &Folder) -> Vec<&str> {
+/// The fallback name of `folder` ([`Place::fallback`]).
+fn fallback_name(folder: &Folder, jmap: bool) -> String {
+    let remote = folder.details.remote_name.as_str();
+    if jmap {
+        if let Some(leaf) = remote.rsplit('/').next().filter(|l| !l.is_empty()) {
+            return leaf.to_owned();
+        }
+    }
+    remote.to_owned()
+}
+
+/// Whether `account` is a JMAP one. An unreadable protocol counts as not,
+/// as [`imap_namespace`] reads it, so the list still shows.
+fn is_jmap(store: &Store, account: AccountId) -> bool {
+    matches!(
+        store.account_protocol(account),
+        Ok(Some(mailcrane_store::Protocol::Jmap { .. }))
+    )
+}
+
+/// The folder's decoded path split at its delimiter. A JMAP folder shows
+/// only its own name, so its path is its mailbox names, read from the
+/// escaped remote name: a name holding `/` stays one segment (#1434).
+fn segments(folder: &Folder, jmap: bool) -> Vec<Cow<'_, str>> {
+    if jmap {
+        return mailcrane_core::sync::jmap_path_names(&folder.details.remote_name);
+    }
     let name = folder.details.display_name.as_str();
     match folder
         .details
@@ -611,15 +646,20 @@ fn segments(folder: &Folder) -> Vec<&str> {
         .as_deref()
         .filter(|d| !d.is_empty())
     {
-        Some(d) => name.split(d).collect(),
-        None => vec![name],
+        Some(d) => name.split(d).map(Cow::Borrowed).collect(),
+        None => vec![Cow::Borrowed(name)],
     }
 }
 
 /// Sorts the folders into display order and works out each one's place.
 /// `namespace` is the account's personal namespace prefix (#325, such as
-/// `INBOX.`): folders under it are labelled without it.
-fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folder, Place)> {
+/// `INBOX.`): folders under it are labelled without it. `jmap`: the
+/// folders are a JMAP account's ([`segments`]).
+fn arrange<'a>(
+    folders: &'a [Folder],
+    namespace: Option<&str>,
+    jmap: bool,
+) -> Vec<(&'a Folder, Place)> {
     let (mut standard, mut other): (Vec<&Folder>, Vec<&Folder>) = folders
         .iter()
         .partition(|f| FolderRole::of(&f.details).is_some());
@@ -628,35 +668,36 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
         let rank = |f: &Folder| FolderRole::of(&f.details).map(FolderRole::rank);
         rank(a)
             .cmp(&rank(b))
-            .then_with(|| by_path(a, b))
+            .then_with(|| by_path(a, b, jmap))
             .then_with(|| a.id.cmp(&b.id))
     });
     // Comparing paths segment by segment puts each child right after its
     // parent and before the parent's next sibling.
-    other.sort_by(|a, b| by_path(a, b).then_with(|| a.id.cmp(&b.id)));
+    other.sort_by(|a, b| by_path(a, b, jmap).then_with(|| a.id.cmp(&b.id)));
 
     // A folder is indented under another only if that one is listed among
     // the other folders; a standard parent (as in `INBOX/Receipts`) is
     // shown at the top, so its children are not indented under it.
-    let shown: HashSet<Vec<&str>> = other.iter().map(|f| segments(f)).collect();
+    let shown: HashSet<Vec<Cow<'_, str>>> = other.iter().map(|f| segments(f, jmap)).collect();
 
     let mut out = Vec::with_capacity(folders.len());
     for f in standard {
-        let name = segments(f)
+        let name = segments(f, jmap)
             .last()
             .filter(|s| !s.is_empty())
-            .map_or_else(|| f.details.display_name.clone(), |s| (*s).to_owned());
+            .map_or_else(|| f.details.display_name.clone(), |s| s.to_string());
         out.push((
             f,
             Place {
                 depth: 0,
                 name,
                 parent: Vec::new(),
+                fallback: fallback_name(f, jmap),
             },
         ));
     }
     for f in other {
-        let path = segments(f);
+        let path = segments(f, jmap);
         let ancestors: Vec<usize> = (1..path.len())
             .filter(|&n| path.get(..n).is_some_and(|p| shown.contains(p)))
             .collect();
@@ -671,15 +712,23 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
             .copied()
             .unwrap_or(0)
             .max(namespace_levels(f, namespace));
-        let delimiter = f.details.delimiter.as_deref().unwrap_or_default();
-        let name = path.get(start..).map(|rest| rest.join(delimiter));
+        // A JMAP folder is labelled by its own name only: its path is
+        // mailbox names joined with `/`, and a name can hold `/` itself, so
+        // a joined label (`Inbox/a/b` under a standard Inbox) would be as
+        // ambiguous as the paths before #1434.
+        let name = if jmap {
+            None
+        } else {
+            let delimiter = f.details.delimiter.as_deref().unwrap_or_default();
+            path.get(start..).map(|rest| rest.join(delimiter))
+        };
         let name = name
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| f.details.display_name.clone());
         let parent = ancestors
             .last()
             .and_then(|&n| path.get(..n))
-            .map(|p| p.iter().map(|s| (*s).to_owned()).collect())
+            .map(|p| p.iter().map(|s| s.to_string()).collect())
             .unwrap_or_default();
         out.push((
             f,
@@ -687,6 +736,7 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
                 depth,
                 name,
                 parent,
+                fallback: fallback_name(f, jmap),
             },
         ));
     }
@@ -696,9 +746,9 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
 /// Orders folders by their path as shown ([`folder_name_line`]), segment
 /// by segment, ignoring case; the exact server name breaks ties so the
 /// order is stable.
-fn by_path(a: &Folder, b: &Folder) -> Ordering {
+fn by_path(a: &Folder, b: &Folder, jmap: bool) -> Ordering {
     let key = |f: &Folder| -> Vec<String> {
-        segments(f)
+        segments(f, jmap)
             .iter()
             .map(|s| folder_name_line(s).to_lowercase())
             .collect()
@@ -712,9 +762,10 @@ fn by_path(a: &Folder, b: &Folder) -> Ordering {
 /// local accounts. JMAP has none (its Inbox is stored as `Inbox`).
 fn imap_namespace(store: &Store, folders: &[Folder]) -> Option<String> {
     let account = folders.first()?.details.account_id;
-    match store.account_protocol(account) {
-        Ok(Some(mailcrane_store::Protocol::Jmap { .. })) => None,
-        _ => folder_admin::derive_namespace(folders),
+    if is_jmap(store, account) {
+        None
+    } else {
+        folder_admin::derive_namespace(folders)
     }
 }
 
@@ -1356,6 +1407,65 @@ mod tests {
         assert_eq!(
             shown_names(&path, account),
             ["INBOX", "Rec&IA4-eipts", "Receipts"]
+        );
+    }
+
+    #[test]
+    fn a_jmap_name_with_a_slash_is_one_folder_at_its_own_place() {
+        // #1434: JMAP stores each mailbox's own name to show and the
+        // escaped path; "a/b" at the top is not a child of "a".
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        let mut child = folder(account, "a/b", None);
+        child.display_name = "b".into();
+        let mut slashed = folder(account, "a%2Fb", None);
+        slashed.display_name = "a/b".into();
+        // Children of the standard Inbox, which isn't indented over them,
+        // show their own names, not "Inbox/..." (#1434 review).
+        let mut receipts = folder(account, "Inbox/Receipts", None);
+        receipts.display_name = "Receipts".into();
+        let mut under_inbox = folder(account, "Inbox/x%2Fy", None);
+        under_inbox.display_name = "x/y".into();
+        store
+            .upsert_folders(&[
+                folder(account, "Inbox", Some(StoreRole::Inbox)),
+                folder(account, "a", None),
+                child,
+                slashed,
+                receipts,
+                under_inbox,
+            ])
+            .expect("folders");
+        drop(store);
+
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                ("Inbox".to_string(), 0),
+                ("a".to_string(), 0),
+                ("b".to_string(), 1),
+                ("a/b".to_string(), 0),
+                ("Receipts".to_string(), 0),
+                ("x/y".to_string(), 0)
+            ]
         );
     }
 
