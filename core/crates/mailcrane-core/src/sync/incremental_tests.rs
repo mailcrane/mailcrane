@@ -2045,3 +2045,147 @@ async fn a_later_answer_over_the_cap_keeps_the_modseq() {
     );
     assert_eq!(stored_modseq(&store, folder), modseq);
 }
+
+fn stored_uidnext(store: &Store, folder: FolderId) -> Option<i64> {
+    store
+        .get_folder(folder)
+        .expect("folder")
+        .expect("exists")
+        .details
+        .uidnext
+}
+
+/// How many `UID SEARCH` commands the server got from `skip` commands on.
+async fn uid_searches_after(imap: &FakeImap, skip: usize) -> usize {
+    imap.received_commands()
+        .await
+        .iter()
+        .skip(skip)
+        .filter(|c| *c == "UID SEARCH")
+        .count()
+}
+
+/// #1506: a SELECT that says 0, an unreadable number or no count at all
+/// doesn't hide new mail: it is found by UID and stored in that same sync,
+/// with the server's `UIDNEXT`. Before the fix `UID SEARCH` was never sent
+/// and the new mail stayed hidden while `UIDNEXT` moved on.
+#[tokio::test]
+async fn new_mail_is_stored_when_select_gives_no_usable_count() {
+    for exists in [None, Some("0"), Some("4294967296")] {
+        let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        imap.mailbox().deliver(INBOX, raw(11)).await;
+        imap.mailbox().deliver(INBOX, raw(12)).await;
+
+        let liar = lying_about_exists(&imap, exists).await;
+        let mut session = connect(&liar).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.new, 2, "{exists:?}");
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{exists:?}"
+        );
+        assert_eq!(
+            stored_uidnext(&store, folder),
+            Some(i64::from(imap.mailbox().uidnext(INBOX).await)),
+            "{exists:?}"
+        );
+    }
+}
+
+/// #1506: a first sync whose SELECT gave no count stores the newest
+/// `initial_count` messages (all 10 here), not an empty folder.
+#[tokio::test]
+async fn a_first_sync_without_a_message_count_stores_the_newest() {
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let liar = lying_about_exists(&imap, None).await;
+    let mut session = connect(&liar).await;
+    let stored = refresh(&store, &mut session, &events, account, folder).await;
+    assert_eq!(stored, 10);
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+}
+
+/// #1506: a truly empty folder (`EXISTS 0`, `UIDNEXT 1`) costs no `UID SEARCH`
+/// at all; one emptied by expunges (`UIDNEXT 11`) costs one window and
+/// stores nothing.
+#[tokio::test]
+async fn an_empty_folder_costs_no_search_and_an_emptied_one_costs_one_window() {
+    let imap = fake(0, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    refresh(&store, &mut session, &events, account, folder).await;
+    refresh(&store, &mut session, &events, account, folder).await;
+    assert_eq!(uid_searches_after(&imap, 0).await, 0, "empty folder");
+
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    for uid in 1..=10 {
+        imap.mailbox().expunge(INBOX, uid).await;
+    }
+    let (store, account, folder) = setup();
+    let mut session = connect(&imap).await;
+    let before = imap.received_commands().await.len();
+    let stored = refresh(&store, &mut session, &events, account, folder).await;
+    assert_eq!(stored, 0);
+    assert_eq!(store_state(&store, folder), []);
+    assert_eq!(uid_searches_after(&imap, before).await, 1, "emptied folder");
+}
+
+/// #1506: a UID scan cut short by `MAX_UID_WINDOWS` leaves the stored
+/// `UIDNEXT` below the server's, so the next re-select still shows
+/// `moved_on`. The newest message is stored; the stored `UIDNEXT` is the
+/// highest stored UID before the sync plus one.
+#[tokio::test]
+async fn a_uid_scan_cut_short_keeps_the_old_uidnext() {
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    let before = stored_uidnext(&store, folder);
+    assert_eq!(before, Some(11));
+    // A long run of expunged UIDs, over 256 windows of 4,096.
+    imap.mailbox().set_uidnext(INBOX, 1_100_000).await;
+    imap.mailbox().deliver(INBOX, raw(11)).await;
+
+    let liar = lying_about_exists(&imap, None).await;
+    let mut session = connect(&liar).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 1);
+    assert!(store.list_uids(folder).expect("uids").contains(&1_100_000));
+    assert_eq!(stored_uidnext(&store, folder), before);
+    // The server's `UIDNEXT` differs from the stored one: `moved_on` is true.
+    assert_ne!(
+        stored_uidnext(&store, folder),
+        Some(i64::from(imap.mailbox().uidnext(INBOX).await))
+    );
+}
+
+/// #1401 item 1: a message whose answer `header_row` rejects (here an
+/// envelope the server sends malformed) is not stored, the others are, and
+/// once the server answers it properly the next refresh stores it: it is
+/// among the newest `initial_count`, so `fill_newest` asks for it again.
+#[tokio::test]
+async fn a_message_with_an_unusable_answer_is_stored_by_the_next_refresh() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(5, quirk, &[]).await;
+        imap.mailbox().corrupt_envelope(INBOX, 3).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        let stored = refresh(&store, &mut session, &events, account, folder).await;
+        assert_eq!(stored, 4, "{quirk:?}");
+        assert_eq!(store.list_uids(folder).expect("uids"), [1, 2, 4, 5]);
+
+        imap.mailbox().repair_envelope(INBOX, 3).await;
+        let stored = refresh(&store, &mut session, &events, account, folder).await;
+        assert_eq!(stored, 1, "{quirk:?}");
+        assert_eq!(store_state(&store, folder), server_state(&imap).await);
+    }
+}

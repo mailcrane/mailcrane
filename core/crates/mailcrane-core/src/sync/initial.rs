@@ -488,7 +488,10 @@ impl<'a> FolderSyncer<'a> {
                 match header_row(folder, data) {
                     Some(row) => rows.push(row),
                     None => {
-                        tracing::warn!(uid = ?data.uid, "skipped a message with missing fields")
+                        tracing::warn!(
+                            uid = ?data.uid,
+                            "skipped a message with missing fields; the next refresh fetches it again if it is among the newest"
+                        )
                     }
                 }
             }

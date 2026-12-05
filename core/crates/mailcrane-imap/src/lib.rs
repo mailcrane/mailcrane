@@ -49,7 +49,8 @@ pub use append::{AppendFlags, SearchKey};
 pub use condstore::{FetchedFlags, FlagUpdate, QresyncParams, QresyncSelect};
 pub use error::ImapError;
 pub use fetch::{
-    parse_internal_date, FetchedHeaders, SelectInfo, PREFETCH_MAX_OCTETS, SEARCH_WINDOW,
+    parse_internal_date, FetchedHeaders, NewestUids, SelectInfo, MAX_UID_WINDOWS,
+    PREFETCH_MAX_OCTETS, SEARCH_WINDOW,
 };
 pub use idle::IdleOutcome;
 pub use parser::{parse_response, Envelope, EnvelopeAddress, FetchData, Limits};

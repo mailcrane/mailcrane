@@ -581,11 +581,12 @@ impl FolderSyncer<'_> {
         // without a UID leaves nothing to owe: the old modseq is kept, so the
         // same changes are asked for again, and VANISHED still applies.
         let unknown = self.owe_untaken(folder, &applied, &answer.changed.skipped, cached.high)?;
-        let new = self.fetch_new(folder, cached.high, &answer.info).await?;
+        let (new, truncated) = self.fetch_new(folder, cached.high, &answer.info).await?;
         self.save_state(
             folder,
             &answer.info,
             Some(if unknown { modseq } else { highest }),
+            truncated.then_some(cached.high),
         )?;
         Ok(SyncReport {
             strategy: Strategy::Qresync,
@@ -636,8 +637,13 @@ impl FolderSyncer<'_> {
         let changed = applied.changed;
         // As qresync: owed first, and the old modseq kept on a UID-less skip.
         let unknown = self.owe_untaken(folder, &applied, &fetched.skipped, cached.high)?;
-        let new = self.fetch_new(folder, cached.high, info).await?;
-        self.save_state(folder, info, Some(if unknown { modseq } else { highest }))?;
+        let (new, truncated) = self.fetch_new(folder, cached.high, info).await?;
+        self.save_state(
+            folder,
+            info,
+            Some(if unknown { modseq } else { highest }),
+            truncated.then_some(cached.high),
+        )?;
         Ok(SyncReport {
             strategy: Strategy::Condstore,
             new,
@@ -681,9 +687,9 @@ impl FolderSyncer<'_> {
         // else can fail (#1052 review). A response without a UID leaves nothing
         // to owe: store none, and compare again next time.
         let unknown = self.owe_untaken(folder, &applied, &fetched.skipped, cached.high)?;
-        let new = self.fetch_new(folder, cached.high, info).await?;
+        let (new, truncated) = self.fetch_new(folder, cached.high, info).await?;
         let highest = if unknown { None } else { info.highestmodseq };
-        self.save_state(folder, info, highest)?;
+        self.save_state(folder, info, highest, truncated.then_some(cached.high))?;
         Ok(SyncReport {
             strategy: Strategy::Compare,
             new,
@@ -753,38 +759,47 @@ impl FolderSyncer<'_> {
     }
 
     /// Fetches headers for messages above `high`, oldest first, so that a
-    /// failure part way leaves no gap below the highest stored UID.
+    /// failure part way leaves no gap below the highest stored UID. Also says
+    /// whether the UID scan for a folder with no message count was cut short
+    /// (#1506): then `UIDNEXT` must not be stored (see `save_state`).
     async fn fetch_new(
         &mut self,
         folder: FolderId,
         high: u32,
         info: &SelectInfo,
-    ) -> Result<usize, SyncError> {
+    ) -> Result<(usize, bool), SyncError> {
         let top = info.uidnext.saturating_sub(1);
         if top <= high {
-            return Ok(0);
+            return Ok((0, false));
         }
-        let mut uids = self
+        let scan = self
             .session
-            .uid_search_newest(info.exists, high.saturating_add(1), top, &[], usize::MAX)
+            .uid_search_newest_scan(info.exists, high.saturating_add(1), top, &[], usize::MAX)
             .await?;
+        let mut uids = scan.uids;
         // Oldest first, so an interrupted fetch leaves no gap below the
         // highest stored UID, which is where the next sync starts.
         uids.reverse();
-        self.fetch_batches(folder, &uids).await
+        Ok((self.fetch_batches(folder, &uids).await?, scan.truncated))
     }
 
     /// Records `UIDNEXT` and `HIGHESTMODSEQ`, after the changes are stored.
+    /// With `scan_cut_after` (the highest UID stored before this sync), the
+    /// new-mail scan was cut short and `UIDNEXT` is stored as that UID plus
+    /// one, below the server's, so the next re-select still shows
+    /// `moved_on` (#1506).
     fn save_state(
         &self,
         folder: FolderId,
         info: &SelectInfo,
         highestmodseq: Option<u64>,
+        scan_cut_after: Option<u32>,
     ) -> Result<(), SyncError> {
         let highestmodseq = highestmodseq.and_then(|m| i64::try_from(m).ok());
+        let uidnext = scan_cut_after.map_or(info.uidnext, |high| high.saturating_add(1));
         if !self
             .store
-            .set_folder_sync_state(folder, i64::from(info.uidnext), highestmodseq)?
+            .set_folder_sync_state(folder, i64::from(uidnext), highestmodseq)?
         {
             return Err(SyncError::UnknownFolder);
         }

@@ -979,6 +979,260 @@ async fn a_lower_exists_mid_scan_still_scans_down_to_the_first_message() {
     }
 }
 
+/// A scripted server for `uid_search_newest`: each answer is the untagged
+/// lines for one window, in order; the session and what it writes come back.
+fn scan_script(answers: &[&str]) -> (Session, Arc<Mutex<Vec<u8>>>) {
+    let mut script = Script::new();
+    for (n, lines) in answers.iter().enumerate() {
+        script = script
+            .text(lines)
+            .text(&format!("A{:04} OK done\r\n", n + 1));
+    }
+    script.session_as(&["IMAP4rev1"], Duration::from_secs(60))
+}
+
+/// #1345: each vanished UID lowers the running count once, however the server
+/// repeats it, so the scan of a 5,000-message folder (here 2,000 messages
+/// are really gone: 5,000 - 3,000) still sends the second window `1:904`.
+/// Before the fix the second answer's `1:3000,1:3000` counted 6,000 and the
+/// scan stopped after the first window.
+#[tokio::test]
+async fn a_vanished_range_repeated_by_the_server_counts_once() {
+    let repeats = [
+        "* VANISHED 1:3000,1:3000\r\n",
+        "* VANISHED 1:3000\r\n* VANISHED 1:3000\r\n",
+        "* VANISHED 1:3000,1500:3000\r\n",
+        "* VANISHED 3000:1,2:5,1:3000\r\n",
+    ];
+    for vanished in repeats {
+        for keys in [Vec::new(), vec![crate::SearchKey::Unseen]] {
+            let first = format!("* SEARCH 5000 4999\r\n{vanished}");
+            let (mut session, written) = scan_script(&[&first, "* SEARCH 3 2\r\n"]);
+            let uids = session
+                .uid_search_newest(5_000, 1, 10_000, &keys, usize::MAX)
+                .await
+                .expect("scanned");
+            assert_eq!(uids, [5000, 4999, 3, 2], "{vanished:?} {keys:?}");
+            let sent = sent(&written);
+            let second = sent.lines().nth(1).unwrap_or_default();
+            assert!(
+                second.starts_with("A0002 UID SEARCH") && second.contains(" 1:904"),
+                "{vanished:?} {keys:?}: {sent:?}"
+            );
+        }
+    }
+}
+
+/// #1345: `EXPUNGE` and `VANISHED` describe different messages, so both
+/// lower the count: 5,000 - 4,000 - 100 = 900 messages left, so the second
+/// window ends at 900, not 904.
+#[tokio::test]
+async fn expunge_and_vanished_in_one_answer_both_lower_the_count() {
+    let first = "* SEARCH 5000 4999\r\n* VANISHED 1:4000\r\n* 1 EXPUNGE\r\n".to_owned()
+        + &"* 1 EXPUNGE\r\n".repeat(99);
+    let (mut session, written) = scan_script(&[&first, "* SEARCH 3 2\r\n"]);
+    let uids = session
+        .uid_search_newest(5_000, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!(uids, [5000, 4999, 3, 2]);
+    assert!(sent(&written).contains("A0002 UID SEARCH 1:900\r\n"));
+}
+
+/// #1345: a range over the whole UID space neither panics, overflows nor
+/// allocates per UID; the count saturates at 0 and the scan ends.
+#[tokio::test]
+async fn a_vanished_range_over_the_whole_uid_space_ends_the_scan() {
+    let first = "* SEARCH 5000 4999\r\n* VANISHED 1:4294967295,4294967295:1\r\n";
+    let (mut session, written) = scan_script(&[first]);
+    let uids = session
+        .uid_search_newest(5_000, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!(uids, [5000, 4999]);
+    assert_eq!(sent(&written).lines().count(), 1, "one window only");
+}
+
+// ---- #1506: a message count of 0 means empty or unknown ----------------
+
+/// #1506: with no message count the range is scanned by UID, newest first,
+/// one `SEARCH_WINDOW` of UIDs at a time, down to `low`.
+#[tokio::test]
+async fn a_scan_without_a_message_count_goes_by_uid_in_windows() {
+    let (mut session, written) = scan_script(&[
+        "* SEARCH 9000 10000\r\n",
+        "* SEARCH 5000\r\n",
+        "* SEARCH 1 3\r\n",
+    ]);
+    let scan = session
+        .uid_search_newest_scan(0, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!(scan.uids, [10_000, 9000, 5000, 3, 1]);
+    assert!(!scan.truncated);
+    assert_eq!(
+        sent(&written),
+        "A0001 UID SEARCH UID 5905:10000\r\n\
+         A0002 UID SEARCH UID 1809:5904\r\n\
+         A0003 UID SEARCH UID 1:1808\r\n"
+    );
+}
+
+/// #1506: the UID scan stops at `want` matches, puts keys after the UID set,
+/// and drops UIDs outside `low..=high`.
+#[tokio::test]
+async fn the_uid_scan_stops_at_want_keeps_the_keys_and_the_range() {
+    let (mut session, written) = scan_script(&["* SEARCH 5 50 99 100 200\r\n"]);
+    let keys = [crate::SearchKey::Unseen];
+    let uids = session
+        .uid_search_newest(0, 10, 100, &keys, 2)
+        .await
+        .expect("scanned");
+    assert_eq!(uids, [100, 99]);
+    assert_eq!(
+        sent(&written),
+        "A0001 UID SEARCH CHARSET UTF-8 UID 10:100 UNSEEN\r\n"
+    );
+}
+
+/// #1506: a range of UIDs that is empty sends nothing; `high` at the top of
+/// the UID space doesn't overflow.
+#[tokio::test]
+async fn the_uid_scan_sends_nothing_for_an_empty_range_and_survives_the_top_uid() {
+    let (mut session, written) = scan_script(&[]);
+    for (low, high) in [(1, 0), (5, 4), (0, 10)] {
+        let uids = session
+            .uid_search_newest(0, low, high, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert!(uids.is_empty());
+    }
+    assert!(sent(&written).is_empty());
+
+    let (mut session, written) = scan_script(&["* SEARCH 4294967295\r\n"]);
+    let uids = session
+        .uid_search_newest(0, u32::MAX - 5, u32::MAX, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!(uids, [u32::MAX]);
+    assert_eq!(
+        sent(&written),
+        "A0001 UID SEARCH UID 4294967290:4294967295\r\n"
+    );
+}
+
+/// #1506: a sparse UID space costs at most `MAX_UID_WINDOWS` round trips; the
+/// scan says it was cut short and returns what it found.
+#[tokio::test]
+async fn the_uid_scan_stops_at_the_window_cap_and_says_so() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS).expect("fits");
+    let mut answers = vec!["* SEARCH 40000000\r\n"];
+    answers.resize(windows, "* SEARCH\r\n");
+    let (mut session, written) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan(0, 1, 50_000_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!(scan.uids, [40_000_000]);
+    assert!(scan.truncated);
+    assert_eq!(sent(&written).lines().count(), windows);
+}
+
+// ---- #1401: header sync and unsolicited or repeated FETCH responses ----
+
+/// The answers of a `UID FETCH` of UID 42 (and 43) as scripted lines.
+async fn headers_for(lines: &[&str]) -> crate::FetchedHeaders {
+    let mut script = Script::new();
+    for line in lines {
+        script = script.text(line);
+    }
+    let (mut session, _) = script.text("A0001 OK done\r\n").session();
+    session.uid_fetch_headers(&[42, 43]).await.expect("fetched")
+}
+
+const FULL_43: &str = "* 13 FETCH (UID 43 FLAGS () INTERNALDATE \"24-Nov-2026 10:46:51 +0000\" \
+     RFC822.SIZE 120 ENVELOPE (\"Wed, 24 Nov 2026 10:46:51 +0000\" \"Hi\" \
+     ((\"A\" NIL \"a\" \"example.org\")) NIL NIL ((NIL NIL \"b\" \"example.net\")) \
+     NIL NIL NIL \"<2@example.org>\"))\r\n";
+const BAD_43: &str = "* 13 FETCH (UID 43 ENVELOPE (\"x\" \"y\"))\r\n";
+
+/// #1401 item 2: an unsolicited `FETCH (FLAGS ...)` without a UID (a server
+/// without QRESYNC, RFC 7162 §3.2.4) answers nothing we asked for.
+#[tokio::test]
+async fn an_unsolicited_flags_only_response_is_not_a_skipped_message() {
+    let got = headers_for(&[
+        "* 3 FETCH (FLAGS (\\Seen))\r\n",
+        "* 4 FETCH (FLAGS (\\Seen) MODSEQ (9))\r\n",
+        FULL_42,
+        FULL_43,
+    ])
+    .await;
+    assert!(got.skipped.is_empty(), "{:?}", got.skipped);
+    let uids: Vec<_> = got.messages.iter().map(|m| m.uid).collect();
+    assert_eq!(uids, [Some(42), Some(43)]);
+}
+
+/// #1401 item 2: a UID-less response that carries header items did answer
+/// us, and we can't tell which message it was.
+#[tokio::test]
+async fn a_uid_less_response_with_an_envelope_is_still_skipped() {
+    let got = headers_for(&[
+        "* 3 FETCH (FLAGS (\\Seen) ENVELOPE (NIL \"Hi\" NIL NIL NIL NIL NIL NIL NIL NIL))\r\n",
+        FULL_42,
+        FULL_43,
+    ])
+    .await;
+    assert_eq!(got.skipped, [None]);
+    assert_eq!(got.messages.len(), 2);
+}
+
+/// #1401 item 3: a good copy of a UID outweighs a malformed one, whichever
+/// comes first; malformed copies alone report the UID once.
+#[tokio::test]
+async fn a_good_copy_of_a_uid_is_never_also_skipped() {
+    // Good, then malformed.
+    let got = headers_for(&[FULL_42, FULL_43, BAD_43]).await;
+    assert!(got.skipped.is_empty(), "{:?}", got.skipped);
+    assert_eq!(got.messages.len(), 2);
+    // Malformed, then good.
+    let got = headers_for(&[BAD_43, FULL_42, FULL_43]).await;
+    assert!(got.skipped.is_empty(), "{:?}", got.skipped);
+    assert_eq!(got.messages.len(), 2);
+    // Malformed, good, malformed.
+    let got = headers_for(&[BAD_43, FULL_42, FULL_43, BAD_43]).await;
+    assert!(got.skipped.is_empty(), "{:?}", got.skipped);
+    // Malformed copies only: reported once.
+    let got = headers_for(&[BAD_43, FULL_42, BAD_43, BAD_43]).await;
+    assert_eq!(got.skipped, [Some(43)]);
+    assert_eq!(got.messages.len(), 1);
+    // A UID we didn't ask for, malformed: ignored.
+    let got = headers_for(&[
+        FULL_42,
+        FULL_43,
+        "* 14 FETCH (UID 99 ENVELOPE (\"x\" \"y\"))\r\n",
+    ])
+    .await;
+    assert!(got.skipped.is_empty(), "{:?}", got.skipped);
+    // A malformed response with no UID stays a skip.
+    let got = headers_for(&[FULL_42, FULL_43, "* 14 FETCH (ENVELOPE (\"x\" \"y\"))\r\n"]).await;
+    assert_eq!(got.skipped, [None]);
+}
+
+/// #1401 item 3, #1285: 99,000 malformed copies of one UID cost set
+/// lookups, not scans, and report it once.
+#[tokio::test]
+async fn many_malformed_copies_of_one_uid_are_reported_once_quickly() {
+    let mut script = Script::new();
+    for _ in 0..99_000 {
+        script = script.text(BAD_43);
+    }
+    let (mut session, _) = script.text("A0001 OK done\r\n").session();
+    let started = Instant::now();
+    let got = session.uid_fetch_headers(&[43]).await.expect("fetched");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(got.skipped, [Some(43)]);
+}
+
 // ---- #1511: over a cap while the server waits for our continuation -----
 
 /// What the session wrote, as text.

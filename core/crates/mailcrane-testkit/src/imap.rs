@@ -2054,7 +2054,13 @@ async fn handle_uid_text(
                 .map(|(_, m)| m)
                 .filter(
                     |m| match args.first().map(|p| p.to_ascii_uppercase()).as_deref() {
-                        Some("UID") => in_uid_set(args.get(1).copied().unwrap_or(""), m.uid, max),
+                        // `UID <set> [keys]`: after a `CHARSET UTF-8` the keys
+                        // after the set must match as well (#1506).
+                        Some("UID") => {
+                            in_uid_set(args.get(1).copied().unwrap_or(""), m.uid, max)
+                                && (!charset
+                                    || search_keys_match(m, args.get(2..).unwrap_or_default()))
+                        }
                         // `HEADER <name> <value> [DELETED]`: a substring match
                         // on that header, case-insensitive, and with `DELETED`
                         // only among messages flagged \Deleted (RFC 9051

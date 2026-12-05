@@ -164,6 +164,15 @@ impl Mailbox {
         inner.folders.get(folder).map_or(1, |f| f.next_uid)
     }
 
+    /// Raises the UID the next delivered message gets, as a server whose
+    /// folder had a long run of expunged UIDs does. Never lowers it.
+    pub async fn set_uidnext(&self, folder: &str, value: u32) {
+        let mut inner = self.inner.lock().await;
+        if let Some(f) = inner.folders.get_mut(folder) {
+            f.next_uid = f.next_uid.max(value);
+        }
+    }
+
     /// The folder's `HIGHESTMODSEQ`, or `None` if it answers `NOMODSEQ` or
     /// does not exist.
     pub async fn highest_modseq(&self, folder: &str) -> Option<u64> {
@@ -190,6 +199,18 @@ impl Mailbox {
             .and_then(|f| f.messages.iter_mut().find(|m| m.uid == uid))
         {
             message.corrupt_envelope = true;
+        }
+    }
+
+    /// Undoes `corrupt_envelope`: the server answers this message properly.
+    pub async fn repair_envelope(&self, folder: &str, uid: u32) {
+        let mut inner = self.inner.lock().await;
+        if let Some(message) = inner
+            .folders
+            .get_mut(folder)
+            .and_then(|f| f.messages.iter_mut().find(|m| m.uid == uid))
+        {
+            message.corrupt_envelope = false;
         }
     }
 
