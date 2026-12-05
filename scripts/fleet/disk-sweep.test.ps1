@@ -152,6 +152,27 @@ try {
     Test-Processes 'an older process under a reused id still refuses' ($devMail + @(
             @{ ProcessId = 400; ParentProcessId = 100; Name = 'cargo.exe'; CreationDate = '2026-12-04T06:30:00'; CommandLine = 'cargo test -p mailcrane-imap' }
         )) 1 'a build may be writing: cargo \(400\)\.'
+
+    # #1673: a live heavy job's target folder is never swept; once its process is gone, it is. The job
+    # records sit beside a private lock file; this test's own process stands in for the live job.
+    $jobLock = Join-Path $fixture 'jobs\heavy.lock'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $jobLock) | Out-Null
+    $liveBuild = Join-Path $fixture 'target-live\debug\build\mailcrane-v'
+    for ($i = 0; $i -lt 10; $i++) { New-Unit (Join-Path $liveBuild ("{0:x16}" -f (600 + $i))) 100 }
+    $meStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+    $record = "$jobLock.job-$PID.json"
+    [pscustomobject]@{ pid = $PID; pidStart = $meStart; seat = 'mailbot.dev1'; dir = 'C:\w'; command = 'cargo clippy'
+        target = (Join-Path $fixture 'target-live'); sinceTicks = [DateTime]::UtcNow.Ticks; endedTicks = $null; exit = $null
+    } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $record
+    $out = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-v -Targets none -CargoOnly -Apply -FreeGB 100 -HeavyLockFile $jobLock
+    Assert-Equal 10 (Get-Count $liveBuild) "a live heavy job's target folder isn't swept"
+    Assert-Equal $true (($out -join "`n") -match 'kept target-live: a live heavy job uses it, mailbot\.dev1') 'the kept folder is named'
+    # The same record with a start time that isn't this process's: a dead job (or a reused id), swept.
+    [pscustomobject]@{ pid = $PID; pidStart = $meStart - 10000000; seat = 'mailbot.dev1'; dir = 'C:\w'; command = 'cargo clippy'
+        target = (Join-Path $fixture 'target-live'); sinceTicks = [DateTime]::UtcNow.Ticks; endedTicks = $null; exit = $null
+    } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $record
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-v -Targets none -CargoOnly -Apply -FreeGB 100 -HeavyLockFile $jobLock | Out-Null
+    Assert-Equal 8 (Get-Count $liveBuild) "a dead job's target folder is swept as usual"
 } finally {
     Remove-Item Env:MAILCRANE_HEAVY -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue

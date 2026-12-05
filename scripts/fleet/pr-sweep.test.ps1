@@ -521,6 +521,72 @@ try {
     $freeOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $fixtureFile -Now '2026-11-28T12:00:00Z' -HeavyLockFile $heavyLock) -join "`n"
     Check ($freeOut -match 'heavy: the slot is free' -and $freeOut -notmatch 'HEAVY-STUCK|heavy slot is stuck') 'a free heavy slot is shown as free, unflagged'
     Check ($textOut -notmatch 'heavy:') 'without -HeavyLockFile a fixture sweep leaves the heavy check out'
+
+    # #1673: STALLED WAIT. A seat whose status says it's waiting, while its newest heavy job's process is
+    # gone, gets the row and fails the sweep; with the job's process alive (this test's), it doesn't.
+    $jobDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-jobs-$PID"
+    New-Item -ItemType Directory -Force $jobDir | Out-Null
+    $jobLock = Join-Path $jobDir 'heavy.lock'
+    $statusFile = Join-Path $jobDir 'statuses.json'
+    '{"mailbot.dev1": "waiting for clippy retry result", "mailbot.qa": "exploratory pass"}' | Set-Content -Encoding utf8 -LiteralPath $statusFile
+    function Write-JobRecord([string] $Seat, [int] $Id, [long] $Start, $Ended = $null) {
+        [pscustomobject]@{ pid = $Id; pidStart = $Start; seat = $Seat; dir = 'C:\w\dev1'; command = 'cargo clippy -p mailcrane-store'
+            target = $null; sinceTicks = $jobNow.AddMinutes(-30).Ticks; endedTicks = $Ended; exit = $null
+        } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath "$jobLock.job-$Id.json"
+    }
+    $jobNow = [DateTime]::UtcNow
+    $sweepArgs = @('-Json', $fixtureFile, '-Now', $jobNow.ToString('o'), '-HeavyLockFile', $jobLock, '-SeatStatusFile', $statusFile)
+    # Dead: a process that has exited (pid 4, System, won't do: its start time can't be read, so it counts
+    # as alive).
+    $gone = Start-Process cmd.exe -ArgumentList '/c', 'exit' -WindowStyle Hidden -PassThru
+    $gone.WaitForExit()
+    $goneId = $gone.Id
+    Write-JobRecord 'mailbot.dev1' $goneId 1
+    $deadOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') @sweepArgs) -join "`n"
+    $deadCode = $LASTEXITCODE
+    Check ($deadCode -eq 1 -and $deadOut -match "STALLED WAIT: mailbot\.dev1 in C:\\w\\dev1: its heavy job \(pid $goneId, cargo clippy -p mailcrane-store\) started 30 min ago and died before it ended, and its status still says 'waiting for clippy retry result'" -and $deadOut -match '1 stalled wait') "a waiting seat whose job's process is gone is STALLED WAIT and fails the sweep (exit $deadCode):`n$deadOut"
+    Remove-Item -Force -LiteralPath "$jobLock.job-$goneId.json"
+    # Alive: this test's own process.
+    Write-JobRecord 'mailbot.dev1' $PID $meStart
+    $liveOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') @sweepArgs) -join "`n"
+    Check ($liveOut -notmatch 'STALLED WAIT|stalled wait') "a waiting seat whose job is still running isn't flagged:`n$liveOut"
+    Remove-Item -Force -LiteralPath "$jobLock.job-$PID.json"
+    # A dead job of a seat whose status doesn't say it's waiting: no row.
+    Write-JobRecord 'mailbot.qa' $goneId 1
+    $busyOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') @sweepArgs) -join "`n"
+    Check ($busyOut -notmatch 'STALLED WAIT') "a seat that isn't waiting isn't flagged for an old job:`n$busyOut"
+    # A status file that can't be read is a check error that fails the sweep, not a crash.
+    'not json {' | Set-Content -Encoding utf8 -LiteralPath $statusFile
+    $badOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') @sweepArgs) -join "`n"
+    $badCode = $LASTEXITCODE
+    Check ($badCode -eq 1 -and $badOut -match 'STALLED WAIT CHECK ERROR: ' -and $badOut -match 'the stalled-wait check failed') "an unreadable status file is reported and fails the sweep (exit $badCode):`n$badOut"
+    Remove-Item -Force -LiteralPath $jobDir -Recurse -ErrorAction SilentlyContinue
+
+    # The rule itself: the newest job per seat and worktree counts; no statuses, only a recent job that
+    # died before it ended.
+    $at = [DateTime]::UtcNow
+    $rec = { param($Seat, $Dir, $Id, $Min, $Ended) [pscustomobject]@{ seat = $Seat; dir = $Dir; pid = $Id; pidStart = 1; command = 'cargo clippy --workspace'
+            sinceTicks = $at.AddMinutes(-$Min).Ticks; endedTicks = $Ended; exit = 0 } }
+    $alive = { param($r) $r.pid -eq 1 }
+    $statuses = @{ 'mailbot.dev1' = 'Waiting on the clippy job' }
+    $older = & $rec 'mailbot.dev1' 'C:\a' 2 60 $null
+    $newer = & $rec 'mailbot.dev1' 'C:\a' 1 10 $null
+    Check ((Get-StalledWaits @($older, $newer) $statuses $at $alive).Count -eq 0) 'only the newest job of a seat and worktree counts'
+    $other = & $rec 'mailbot.dev1' 'C:\b' 3 20 $null
+    Check ((Get-StalledWaits @($older, $newer, $other) $statuses $at $alive).Count -eq 1) "a sub-agent's worktree is judged on its own"
+    $ended = & $rec 'mailbot.dev1' 'C:\a' 5 20 5
+    Check ((Get-StalledWaits @($ended) $statuses $at $alive).Count -eq 1) 'a waiting seat whose job ended is flagged too: the notice was missed'
+    Check ((Get-StalledWaits @($ended) $null $at $alive).Count -eq 0) 'with no statuses, a job that ended is not flagged'
+    Check ((Get-StalledWaits @($ended) @{ 'dev1' = 'waiting for CI on #1700' } $at $alive).Count -eq 0) "a status that waits on something else (CI after a prepush clippy) isn't flagged"
+    Check ((Get-StalledWaits @($ended) @{ 'dev1' = 'waiting on my heavy job' } $at $alive).Count -eq 1) 'a status naming the heavy job counts, the seat given without mailbot.'
+    Check ((Get-StalledWaits @($other) $null $at $alive).Count -eq 1) 'with no statuses, a job that died before it ended is flagged'
+    $oldDeath = & $rec 'mailbot.dev1' 'C:\b' 3 400 $null
+    Check ((Get-StalledWaits @($oldDeath) $null $at $alive).Count -eq 0) 'with no statuses, a death over 6 hours old is not flagged'
+    $killed = & $rec 'mailbot.dev1' 'C:\b' 3 20 5
+    $killed.exit = 'killed'
+    Check ((Get-StalledWaits @($killed) $null $at $alive).Count -eq 1) 'with no statuses, a job killed from outside is flagged'
+    $killed.exit = 'cancelled'
+    Check ((Get-StalledWaits @($killed) $null $at $alive).Count -eq 0) 'with no statuses, a job its seat cancelled is not flagged'
 } finally {
     Remove-Item -Force -LiteralPath $fixtureFile -ErrorAction SilentlyContinue
 }
