@@ -168,7 +168,7 @@ pub struct Session {
     /// The account it is logged in to (see [`server_key`]): ended sessions
     /// are counted per account (#1227).
     server: u64,
-    /// Its `LOGOUT` was answered `OK` (#1129).
+    /// Its `LOGOUT` was answered `BYE` or `OK` (#1129, #1625).
     logged_out: bool,
     /// It authenticated, so the server has a session for it and the
     /// registry knows it (see [`Session::register`]). A connection whose
@@ -335,7 +335,7 @@ fn is_this_runs(id: u64) -> bool {
 }
 
 /// Whether the server has surely ended the session of connection `id` at
-/// `now` (#1129): its `LOGOUT` was answered `OK`, or it dropped at least
+/// `now` (#1129): its `LOGOUT` was answered `BYE` or `OK`, or it dropped at least
 /// [`SERVER_AUTOLOGOUT`] ago. An id this process doesn't know is an earlier
 /// run's: see [`earlier_run_ended`]. An open connection hasn't ended.
 pub fn session_ended(id: u64, now: Instant) -> bool {
@@ -1853,13 +1853,14 @@ mod logout_tests {
     /// Logs out against a server that answers LOGOUT with `parts`, written one
     /// at a time, and then stays silent with the connection open. Returns the
     /// registry state of the session.
-    async fn logout_answered(parts: &'static [&'static str]) -> Option<Known> {
+    async fn logout_answered(parts: &[&str]) -> Option<Known> {
+        let parts: Vec<String> = parts.iter().map(|p| (*p).to_string()).collect();
         let (session, mut server) = pair();
         let id = session.id;
         let peer = tokio::spawn(async move {
             let (tag, rest) = command(&mut server).await;
             assert_eq!(rest, "LOGOUT");
-            for part in parts {
+            for part in &parts {
                 send(&mut server, &part.replace("{tag}", &tag)).await;
                 tokio::task::yield_now().await;
             }
@@ -1880,6 +1881,10 @@ mod logout_tests {
         let two =
             logout_answered(&["* BYE Logging out\r\n", "{tag} OK LOGOUT completed\r\n"]).await;
         assert_eq!(two, Some(Known::LoggedOut));
+        // The fixture's stream, with its tag swapped for this session's.
+        let fixture = include_str!("../../../../tests/fixtures/imap/logout-bye.imap")
+            .replace("a7 ", "{tag} ");
+        assert_eq!(logout_answered(&[&fixture]).await, Some(Known::LoggedOut));
     }
 
     /// #1625: once the BYE is read the session counts as ended, even when the

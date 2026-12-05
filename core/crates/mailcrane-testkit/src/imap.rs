@@ -924,14 +924,24 @@ async fn handle_imap_command(
             shared.selected.lock().await.push(unquoted.clone());
             let params = parts.get(3..).unwrap_or_default().join(" ");
             let qresync = qresync_params(&params);
-            if shared.noselect.iter().any(|n| n == folder) {
-                format!("{tag} NO [NONEXISTENT] Unknown Mailbox: {folder} (Failure)\r\n")
+            let refused = if shared.noselect.iter().any(|n| n == folder) {
+                Some(format!(
+                    "{tag} NO [NONEXISTENT] Unknown Mailbox: {folder} (Failure)\r\n"
+                ))
             } else if folder != "INBOX" && !mailbox.folder_names().await.iter().any(|n| n == folder)
             {
-                format!("{tag} NO [NONEXISTENT] no such folder\r\n")
+                Some(format!("{tag} NO [NONEXISTENT] no such folder\r\n"))
             } else if !params.is_empty() && (qresync.is_none() || !state.qresync) {
                 // RFC 7162 §3.2.5: QRESYNC parameters need ENABLE first.
-                format!("{tag} BAD unexpected SELECT parameters\r\n")
+                Some(format!("{tag} BAD unexpected SELECT parameters\r\n"))
+            } else {
+                None
+            };
+            if let Some(reply) = refused {
+                // RFC 9051 §6.3.2: a failed SELECT leaves no folder selected,
+                // so the next one has nothing to report `[CLOSED]` for.
+                state.selected = None;
+                reply
             } else {
                 // RFC 7162 §3.2.11: with QRESYNC enabled, closing the folder
                 // selected before is reported as `* OK [CLOSED]` ahead of the
@@ -1063,7 +1073,9 @@ async fn handle_imap_command(
                     .await
                     .map_err(|error| error.to_string())?;
                 stream.flush().await.map_err(|error| error.to_string())?;
-                // Close the connection before the tagged reply (#1625).
+                // Close the connection before the tagged reply (#1625). Like
+                // the other drop faults it ends the connection task with
+                // `Err`, which the accept loop discards.
                 return Err("closed after BYE".into());
             }
             format!("* BYE Logging out\r\n{tag} OK LOGOUT completed\r\n")
@@ -1356,21 +1368,22 @@ fn select_exists_fault(shared: &Shared, faults: &[Fault], reply: String) -> Stri
 /// The lines of [`Fault::BeforeClosedOnce`] the first time a SELECT closes
 /// another folder, and nothing after that.
 fn before_closed_fault(shared: &Shared, faults: &[Fault]) -> String {
-    let Some(Fault::BeforeClosedOnce(lines)) = faults
-        .iter()
-        .find(|f| matches!(f, Fault::BeforeClosedOnce(_)))
-    else {
+    let Ok(mut fired) = shared.fired.lock() else {
         return String::new();
     };
-    // A key no command text can match (the other once-faults record theirs).
-    let key = "\0before-closed".to_string();
-    match shared.fired.lock() {
-        Ok(mut fired) if !fired.contains(&key) => {
-            fired.push(key);
-            lines.clone()
+    // Several of them fire in the order given, one per closing SELECT.
+    for fault in faults {
+        if let Fault::BeforeClosedOnce(lines) = fault {
+            // A key no command text can match (the other once-faults record
+            // theirs).
+            let key = format!("\0before-closed\0{lines}");
+            if !fired.contains(&key) {
+                fired.push(key);
+                return lines.clone();
+            }
         }
-        _ => String::new(),
     }
+    String::new()
 }
 
 async fn select_response(

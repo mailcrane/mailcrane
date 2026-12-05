@@ -199,16 +199,18 @@ mod condstore {
     const A_PENDING: &str =
         "* VANISHED 42\r\n* 7 FETCH (UID 9 FLAGS (\\Seen) MODSEQ (90))\r\n* 3 EXISTS\r\n";
 
-    async fn two_folders(fault: &str) -> FakeImap {
-        FakeImap::builder()
+    /// Folders A (12 messages) and B (10). Each of `pending` is sent before
+    /// `OK [CLOSED]` once, on the closing SELECTs in turn.
+    async fn two_folders(pending: &[&str]) -> FakeImap {
+        let mut builder = FakeImap::builder()
             .user(USER, PASSWORD)
             .folder("INBOX", raws(3))
             .folder("A", raws(12))
-            .folder("B", raws(10))
-            .fault(Fault::BeforeClosedOnce(fault.to_string()))
-            .start()
-            .await
-            .expect("fake imap starts")
+            .folder("B", raws(10));
+        for lines in pending {
+            builder = builder.fault(Fault::BeforeClosedOnce((*lines).to_string()));
+        }
+        builder.start().await.expect("fake imap starts")
     }
 
     /// #1624: A's VANISHED and FETCH sent before `OK [CLOSED]` never reach B,
@@ -216,7 +218,7 @@ mod condstore {
     /// still applied.
     #[tokio::test]
     async fn select_qresync_ignores_the_old_folders_answers() {
-        let imap = two_folders(A_PENDING).await;
+        let imap = two_folders(&[A_PENDING]).await;
         let mailbox = imap.mailbox();
         let modseq = mailbox.highest_modseq("B").await.expect("modseq");
         let mut session = connect(&imap).await;
@@ -253,10 +255,11 @@ mod condstore {
     }
 
     /// #1624: `in_folder` from A to B and back reads each folder's own count,
-    /// never the one owed for the folder it left.
+    /// never the one owed for the folder it left: A's 3 on the way to B, and
+    /// B's 1 on the way back to A.
     #[tokio::test]
     async fn in_folder_round_trip_reads_each_folders_own_count() {
-        let imap = two_folders("* 3 EXISTS\r\n").await;
+        let imap = two_folders(&["* 3 EXISTS\r\n", "* 1 EXISTS\r\n"]).await;
         let mut session = connect(&imap).await;
         assert!(session.enable_qresync().await.expect("enable"));
         session.select("A").await.expect("select A");

@@ -180,11 +180,18 @@ pub(crate) fn after_closed(untagged: &[Untagged]) -> &[Untagged] {
 pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError> {
     let untagged = after_closed(untagged);
     // RFC 9051 §7.4.1: each EXISTS gives the folder's size now, so the last
-    // one counts, not the first (#1624).
-    let count = untagged.iter().rev().find_map(|u| match u {
-        Untagged::Exists(n) => Some(*n),
-        _ => None,
-    });
+    // one counts, not the first (#1624). An unreadable last one (parsed as
+    // `Other`) leaves the count unknown rather than falling back to an
+    // older, smaller one (#1496).
+    let count = untagged
+        .iter()
+        .rev()
+        .find_map(|u| match u {
+            Untagged::Exists(n) => Some(Some(*n)),
+            Untagged::Other { name } if name == "EXISTS" => Some(None),
+            _ => None,
+        })
+        .flatten();
     let exists = count.unwrap_or(0);
     let uidvalidity = code_number(untagged, "UIDVALIDITY").ok_or(ImapError::Protocol)?;
     let uidnext = code_number(untagged, "UIDNEXT").ok_or(ImapError::Protocol)?;
@@ -1229,6 +1236,12 @@ mod tests {
     fn select_info_takes_the_last_exists() {
         let raw = b"* 3 EXISTS\r\n* 4 EXISTS\r\n* OK [UIDVALIDITY 7] x\r\n* OK [UIDNEXT 9] x\r\n";
         assert_eq!(select_info(&untagged_of(raw)).expect("info").exists, 4);
+        // A last EXISTS too large to read leaves the count unknown, never
+        // the smaller one before it (#1496).
+        let raw = b"* 5 EXISTS\r\n* 4294967296 EXISTS\r\n* OK [UIDVALIDITY 7] x\r\n\
+                    * OK [UIDNEXT 9] x\r\n";
+        let info = select_info(&untagged_of(raw)).expect("info");
+        assert_eq!((info.exists, info.exists_known), (0, false));
     }
 
     /// #1624 tricky inputs: two `[CLOSED]` (the last one counts), any case,
