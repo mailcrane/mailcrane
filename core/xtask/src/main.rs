@@ -114,7 +114,7 @@ Commands:
             PROPTEST_RNG_SEED pinned unless it is set (#1311); NEXTEST_PROFILE picks the
             profile in core/.config/nextest.toml, local by default (#1541);
             MAILCRANE_TEST_PARTITION=m/n runs part m of n (#1617)
-  deny     cargo deny check bans licenses sources, then a check that
+  deny      cargo deny check bans licenses sources, then a check that
             android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
   advisories
             cargo deny check advisories: RustSec advisories against the locked

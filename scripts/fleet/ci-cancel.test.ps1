@@ -43,6 +43,11 @@ foreach ($job in $builds) {
     Check ($sibling -match '(?s)::error title=Failed: .*?gh run cancel "\$RUN" --repo "\$REPO" \|\|\s*echo "::warning::') "cancel-on-$job says it before cancelling (the cancel stops it), and a fork's refusal is a warning"
     Check ($sibling -match 'if \[ "\$left" = 0 \]; then') "cancel-on-$job skips the cancel when no other build is running"
 }
+# And the other way round: a build job with a cancel-on-<job> sibling is one ci-ok needs. ci-ok's step judges
+# only its needs, so a build left out of them could fail and still merge (#1616 self-review).
+foreach ($m in [regex]::Matches($yaml, '(?m)^  cancel-on-([a-z0-9-]+):')) {
+    Check ($m.Groups[1].Value -in $builds) "ci-ok needs $($m.Groups[1].Value), which has a cancel-on job"
+}
 # No permissions map repeats a key: GitHub rejects the whole workflow then, and CI doesn't run at all
 # (#1108 self-review).
 foreach ($block in [regex]::Matches($yaml, '(?m)^(\s+)permissions:\s*\n((?:\1  (?:#[^\n]*|[a-z-]+: [a-z]+)\s*\n)+)')) {

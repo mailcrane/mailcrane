@@ -1377,7 +1377,8 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           jobs=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' | jq -s .)
-          first=$(jq -r '[.[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"] | first // empty' <<< "$jobs")
+          # Not ready-gate (#1616): it fails when a build job does, so it's never the cause.
+          first=$(jq -r '[.[] | select(.name != "ready-gate") | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"] | first // empty' <<< "$jobs")
           # The failed job keeps "failure" (its sibling cancels only after it
           # ended); it's left out of this list in any case.
           failed_job="${first%% > *}"
@@ -1514,7 +1515,7 @@ jobs:
               marker='<!-- auto-ready:self-review-form -->'
               if ! gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[].body' | grep -F -e "$marker" > /dev/null; then
                 gh pr comment "$PR" --repo "$REPO" --body "$marker
-          CI is green, but this draft stays a draft: its body needs a line of its own in exactly this form, filled in once your \`/code-review\` of the whole diff has run and its fixes are pushed:
+          Every check but Windows passed, but this draft stays a draft: its body needs a line of its own in exactly this form, filled in once your \`/code-review\` of the whole diff has run and its fixes are pushed:
 
           \`\`\`
           Self-review: done (<n> findings, <m> fixed)
@@ -1539,5 +1540,6 @@ jobs:
           gh pr ready "$PR" --repo "$REPO"
           echo "Marked #$PR ready: every check but windows passed on $TESTED; ci-ok still gates the merge."
 
-      # A failed auto-ready leaves ci-ok green (above), so it says so here, where
-      # the run's annotations show it, rather than leave a green draft unseen.
+      # A failed auto-ready leaves ci-ok as it is (ci-ok doesn't need it), so it
+      # says so here, where the run's annotations show it, rather than leave a
+      # green draft unseen.
