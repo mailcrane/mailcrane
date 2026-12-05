@@ -230,7 +230,7 @@ pub struct FolderSyncer<'a> {
     pub(super) store: &'a Store,
     pub(super) session: &'a mut Session,
     pub(super) listener: &'a dyn EventListener,
-    account: AccountId,
+    pub(super) account: AccountId,
     pub(super) config: SyncConfig,
 }
 
