@@ -84,7 +84,7 @@ fn normalised_type(mime_type: &str) -> String {
         .next()
         .unwrap_or_default()
         .trim()
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 /// The extension a file called `name` gets on disk, lower case. It follows
@@ -102,7 +102,7 @@ fn extension_on_disk(name: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     match trimmed.rsplit_once('.') {
-        Some((_, ext)) => ext.to_ascii_lowercase(),
+        Some((_, ext)) => ext.to_lowercase(),
         None => String::new(),
     }
 }
@@ -283,6 +283,25 @@ mod tests {
         ] {
             assert!(asks_before_opening("a.pdf", "a.pdf", ty), "{ty:?}");
         }
+    }
+
+    #[test]
+    fn a_kelvin_sign_in_a_type_or_extension_doesnt_hide_it() {
+        // Android lower-cases the intent's type with Unicode rules (Locale.ROOT), where U+212A KELVIN SIGN
+        // becomes `k`: the check has to see what the other app is given (#1547 review).
+        assert!(asks_before_opening(
+            "",
+            "",
+            "application/vnd.android.pac\u{212A}age-archive"
+        ));
+        assert!(asks_before_opening(
+            "",
+            "",
+            "APPLICATION/VND.ANDROID.PAC\u{212A}AGE-ARCHIVE; x=1"
+        ));
+        // The extension: `.apK` with the Kelvin sign is `apk` once lower-cased.
+        assert!(asks_before_opening("", "update.ap\u{212A}", "text/plain"));
+        assert!(asks_before_opening("update.ap\u{212A}", "", "text/plain"));
     }
 
     #[test]

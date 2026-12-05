@@ -54,11 +54,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** One-off things the message screen does after an action. */
 sealed interface MessageEffect {
@@ -321,6 +323,9 @@ class MessageViewModel
 
         /** A tap's save and check are running: another tap meanwhile is ignored (#1264). */
         private val openingAttachment = AtomicBoolean(false)
+
+        /** Counts the times the screen was left for good, so a save under way then can tell (#1547 review). */
+        private val openGeneration = AtomicInteger()
 
         private var remoteAllowed = false
         private var markedRead = false
@@ -785,6 +790,8 @@ class MessageViewModel
                     .toString()
             val folder = decryptedDir ?: return
             decryptedDir = null
+            // A rotation also closes: a dialog waiting for a file in this folder must not outlive it (#1547 review).
+            _pendingOpen.update { p -> if (p != null && p.file.startsWith(folder)) null else p }
             delete(folder)
         }
 
@@ -800,9 +807,16 @@ class MessageViewModel
             dir: java.io.File,
         ) {
             if (_pendingOpen.value != null || !openingAttachment.compareAndSet(false, true)) return
+            val generation = openGeneration.get()
             viewModelScope.launch {
                 try {
                     val file = attachmentFile(attachment.partId, dir)
+                    // The screen was left for good while the (uncancellable) save ran: nothing opens on a later
+                    // visit without a new tap, and the copy goes (#1547 review).
+                    if (generation != openGeneration.get() || !isActive) {
+                        file?.let { f -> Thread { f.delete() }.start() }
+                        return@launch
+                    }
                     when {
                         file == null -> effects.post(MessageEffect.AttachmentCantOpen)
                         core.attachmentAsksFirst(attachment.name, file.name, attachment.mimeType) ->
@@ -810,7 +824,8 @@ class MessageViewModel
                         else -> effects.post(MessageEffect.OpenAttachment(file, attachment.mimeType))
                     }
                 } finally {
-                    openingAttachment.set(false)
+                    // Not if the screen was left meanwhile: that reset it, and a new tap may be running.
+                    if (generation == openGeneration.get()) openingAttachment.set(false)
                 }
             }
         }
@@ -945,7 +960,14 @@ class MessageViewModel
         fun onHidden(leftForGood: Boolean = true) {
             linkTap?.cancel()
             linkTap = null
-            if (leftForGood) effects.drop { it.onlyOnce }
+            if (leftForGood) {
+                effects.drop { it.onlyOnce }
+                // The dialog and a save under way go with the screen, as they did when they were its own
+                // state; a rotation keeps both (#1547 review).
+                openGeneration.incrementAndGet()
+                openingAttachment.set(false)
+                cancelOpen()
+            }
             // Left with "Delete for good?" up: the question goes with the screen (#1088 review).
             _confirmForGood.value = null
         }

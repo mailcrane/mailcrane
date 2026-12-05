@@ -308,7 +308,7 @@ fun MessageScreen(
             text = {
                 Column {
                     Text(stringResource(R.string.attachment_risky_text, pending.file.name))
-                    if (pending.senderName.isNotBlank() && pending.senderName != pending.file.name) {
+                    if (sentAsDiffers(pending.senderName, pending.file.name)) {
                         Text(
                             stringResource(R.string.attachment_risky_sent_as, pending.senderName),
                             modifier = Modifier.padding(top = 8.dp),

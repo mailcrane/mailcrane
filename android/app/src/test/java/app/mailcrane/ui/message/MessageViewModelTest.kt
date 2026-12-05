@@ -1670,6 +1670,55 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun leavingForGoodDropsTheDialogButARotationKeepsIt() =
+        withCache { cache ->
+            val vm = messageViewModel(core = FakeMessageCore().apply { asksFirst = { _, _, _ -> true } })
+            vm.openAttachment(attachment(), cache)
+            val pending = requireNotNull(vm.pendingOpen.value)
+            vm.onHidden(leftForGood = false)
+            assertEquals("a rotation keeps it", pending, vm.pendingOpen.value)
+            vm.onHidden()
+            assertNull("back from compose, no dialog", vm.pendingOpen.value)
+            assertEquals(emptyList<java.io.File>(), openedFiles(vm))
+        }
+
+    @Test
+    fun aSaveThatEndsAfterTheScreenWasLeftOpensNothingAndDoesntLockTheNextTap() =
+        withCache { cache ->
+            for (asks in listOf(true, false)) {
+                val core = FakeMessageCore().apply { asksFirst = { _, _, _ -> asks } }
+                val vm = messageViewModel(core = core)
+                core.duringSave = {
+                    core.duringSave = {}
+                    vm.onHidden()
+                }
+                vm.openAttachment(attachment(), cache)
+                assertNull(vm.pendingOpen.value)
+                assertEquals(emptyList<java.io.File>(), openedFiles(vm))
+                // Not locked: the next tap works.
+                vm.openAttachment(attachment(), cache)
+                assertTrue(vm.pendingOpen.value != null || openedFiles(vm).isNotEmpty())
+            }
+        }
+
+    @Test
+    fun aDialogForADecryptedFileGoesWhenTheFolderIsClosed() =
+        withCache { cache ->
+            // The screen closes the decrypted folder on a rotation too (#1547 review): no dialog for a deleted file.
+            val vm = messageViewModel(core = FakeMessageCore().apply { asksFirst = { _, _, _ -> true } })
+            vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            val file = requireNotNull(vm.pendingOpen.value).file
+            vm.closeDecryptedAttachments { it.deleteRecursively() }
+            assertNull(vm.pendingOpen.value)
+            assertFalse(file.exists())
+            // An ordinary attachment's dialog stays through a close.
+            vm.openAttachment(attachment(), cache)
+            val plain = requireNotNull(vm.pendingOpen.value)
+            vm.closeDecryptedAttachments { it.deleteRecursively() }
+            assertEquals(plain, vm.pendingOpen.value)
+        }
+
+    @Test
     fun anAttachmentThatCantBeSavedSaysSo() =
         withCache { cache ->
             val core = FakeMessageCore()

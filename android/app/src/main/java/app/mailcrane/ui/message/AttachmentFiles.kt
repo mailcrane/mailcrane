@@ -65,9 +65,23 @@ fun clearOldAttachments(
  * (`Text/HTML; charset=utf-8` is `text/html`), or `application/octet-stream` when nothing is left.
  */
 internal fun intentMimeType(mimeType: String): String {
+    // A real type is ASCII. A non-ASCII one is never passed on: the core checks its own lower-casing, and
+    // Android's differs for some letters (U+212A KELVIN SIGN becomes `k`), which would skip the check (#1547).
+    if (mimeType.any { it.code > 127 }) return "application/octet-stream"
     val normalised = Intent.normalizeMimeType(mimeType.trim())
     return normalised?.trim().orEmpty().ifBlank { "application/octet-stream" }
 }
+
+private val NUMBER_SUFFIX = Regex(" \\(\\d+\\)(?=\\.[^.]*$|$)")
+
+/**
+ * Whether the dialog says "Sent as …": the sender's name differs from the saved one, not counting the ` (2)` the
+ * core adds to a name already taken, which isn't a disguise (#1264 review).
+ */
+internal fun sentAsDiffers(
+    senderName: String,
+    savedName: String,
+): Boolean = senderName.isNotBlank() && senderName != savedName.replace(NUMBER_SUFFIX, "")
 
 /** Opens [file] in another app through the file provider. Returns false if no app can open it. */
 fun openAttachment(

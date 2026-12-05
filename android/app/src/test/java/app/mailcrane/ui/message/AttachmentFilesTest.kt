@@ -20,6 +20,16 @@ class AttachmentFilesTest {
     }
 
     @Test
+    fun sentAsShowsOnlyForARealRename() {
+        assertFalse(sentAsDiffers("update.apk", "update.apk"))
+        assertFalse(sentAsDiffers("update.apk", "update (2).apk"))
+        assertFalse(sentAsDiffers("update", "update (12)"))
+        assertTrue(sentAsDiffers("update.apk.", "update.apk"))
+        assertTrue(sentAsDiffers(".html", "html"))
+        assertFalse(sentAsDiffers("", "html"))
+    }
+
+    @Test
     fun startUpDeletesOnlyTheDecryptedFoldersLeftFromBefore() {
         // #526: a message open when the app stopped left its folder; this run's are kept.
         val cache =
@@ -73,6 +83,13 @@ class IntentMimeTypeTest {
         assertEquals("text/html", intentMimeType("Text/HTML; charset=utf-8"))
         assertEquals("image/png", intentMimeType("  image/PNG "))
         assertEquals("application/pdf", intentMimeType("application/pdf"))
+    }
+
+    @Test
+    fun aNonAsciiTypeIsNeverPassedOn() {
+        // U+212A KELVIN SIGN is `k` to Android's lower-casing: the other app would get the package installer's
+        // type without the core having checked it (#1547 review).
+        assertEquals("application/octet-stream", intentMimeType("application/vnd.android.pacKage-archive"))
     }
 
     @Test
