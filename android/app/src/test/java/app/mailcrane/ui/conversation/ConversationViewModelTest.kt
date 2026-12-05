@@ -2,6 +2,7 @@ package app.mailcrane.ui.conversation
 
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
@@ -101,6 +102,11 @@ internal class FakeThreadCore : MailboxCore {
         undoAsked += messageId
         return true
     }
+
+    /** What [countDeletedForGood] says: 1 for a message in Trash, whose Delete is for good (#1383). */
+    var deletedForGood = 0
+
+    override suspend fun countDeletedForGood(selection: BulkSelection): Int = deletedForGood
 
     override suspend fun listFolders(accountId: Long): List<FolderSummary> {
         foldersAsked += accountId
@@ -378,4 +384,94 @@ class ConversationViewModelTest {
         settings.open()
         assertEquals(SwipeAction.DELETE to SwipeAction.ARCHIVE, vm.swipes.value)
     }
+
+    /** #1383: the newest message and every unread one open expanded; the rest are collapsed. */
+    @Test
+    fun theNewestAndTheUnreadOpenExpanded() =
+        runTest {
+            val core =
+                FakeThreadCore().apply {
+                    thread = listOf(threadMessage(1), threadMessage(2).copy(isSeen = false), threadMessage(3))
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals(setOf(2L, 3L), vm.expanded.value)
+        }
+
+    /**
+     * #1383: a later read expands only messages new to it that are unread or the newest. One collapsed by the user
+     * stays collapsed, and none is dropped, so a message an Undo brings back shows as it was.
+     */
+    @Test
+    fun aReloadExpandsOnlyNewUnreadOrNewestMessagesAndDropsNone() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals(setOf(2L), vm.expanded.value)
+            vm.toggle(1)
+            vm.toggle(2)
+            assertEquals(setOf(1L), vm.expanded.value)
+
+            // Message 2 leaves (deleted), then a reply and an unread message arrive, then 2 comes back (Undo).
+            core.thread = listOf(threadMessage(1))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            core.thread =
+                listOf(threadMessage(1), threadMessage(4).copy(isSeen = false), threadMessage(5), threadMessage(6))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals("the unread one and the newest", setOf(1L, 4L, 6L), vm.expanded.value)
+
+            core.thread = listOf(threadMessage(1), threadMessage(2)) + core.thread.drop(1)
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals("2 comes back collapsed, as it was", setOf(1L, 4L, 6L), vm.expanded.value)
+        }
+
+    @Test
+    fun aRevealedFoldStaysRevealed() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.revealFold(2)
+            vm.revealFold(2)
+            assertEquals(setOf(2L), vm.revealedFolds.value)
+        }
+
+    /** #1383 (rule 72): a Delete of a message in Trash is for good, so it asks first, swiped or from its card. */
+    @Test
+    fun aDeleteOfAMessageInTrashAsksFirstAndRunsOnlyOnConfirm() =
+        runTest {
+            val core = FakeThreadCore().apply { deletedForGood = 1 }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.swipe(threadMessage(2), SwipeAction.DELETE)
+            assertEquals(2L, vm.confirmForGood.value?.id)
+            assertTrue("nothing deleted before the answer", core.swiped.isEmpty())
+            vm.cancelDeleteForGood()
+            assertNull(vm.confirmForGood.value)
+            assertTrue("a No deletes nothing", core.swiped.isEmpty())
+
+            vm.deleteInline(threadMessage(2))
+            vm.confirmDeleteForGood()
+            assertEquals(listOf(Triple(2L, MessageAction.Delete, false)), core.swiped)
+            assertNull("no Undo for a delete for good", vm.undo.value.offer)
+            assertEquals(0, vm.undo.value.inFlight)
+        }
+
+    @Test
+    fun inlineArchiveAndDeleteOfferTheConversationsUndo() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.archiveInline(threadMessage(1))
+            assertEquals(UndoOffer(1, SwipeAction.ARCHIVE, 0), vm.undo.value.offer)
+            vm.deleteInline(threadMessage(2))
+            assertEquals(UndoOffer(2, SwipeAction.DELETE, 0), vm.undo.value.offer)
+            assertEquals(
+                listOf(Triple(1L, MessageAction.Archive, true), Triple(2L, MessageAction.Delete, true)),
+                core.swiped,
+            )
+            vm.moveInline(threadMessage(2))
+            assertEquals(
+                listOf(ARCHIVE, PROJECTS),
+                vm.moveTargets.value!!
+                    .second
+                    .map { it.id },
+            )
+        }
 }
