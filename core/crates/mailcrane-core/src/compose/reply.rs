@@ -126,7 +126,13 @@ fn prepare(
         // Never the ciphertext parts: the decrypted text, or nothing.
         parsed.text_plain = match &content {
             Some(c) if c.kind == ContentKind::Entity => {
-                parse_message(&c.bytes).ok().and_then(|p| p.text_plain)
+                let inner = parse_message(&c.bytes).unwrap_or_default();
+                // Protected headers (RFC 9788 §2): the outer Subject is a
+                // placeholder.
+                if inner.subject.is_some() {
+                    parsed.subject = inner.subject;
+                }
+                inner.text_plain
             }
             Some(c) => Some(String::from_utf8_lossy(&c.bytes).into_owned()),
             None => None,

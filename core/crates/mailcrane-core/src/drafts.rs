@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 
 use mailcrane_imap::{AppendFlags, ChangeError, ImapError, Session, SystemFlag};
-use mailcrane_mime::protected::{protection, Protection};
+use mailcrane_mime::protected::{protection, InlineKind, Protection};
 use mailcrane_mime::{
     build_message, new_message_id, parse_address_list, parse_message, Address, OutgoingMessage,
     TransferEncoding,
@@ -118,9 +118,14 @@ fn fields_of(raw: &[u8]) -> DraftFields {
     }
 }
 
-/// Whether `raw` is a PGP/MIME encrypted message (RFC 3156 §4).
+/// Whether `raw` is an encrypted message: PGP/MIME (RFC 3156 §4) or an
+/// inline `-----BEGIN PGP MESSAGE-----` body (RFC 4880 §6.2).
 pub(crate) fn is_encrypted(raw: &[u8]) -> bool {
-    matches!(protection(raw), Ok(Protection::Encrypted(_)))
+    match protection(raw) {
+        Ok(Protection::Encrypted(_)) => true,
+        Ok(Protection::Inline(i)) => i.kind == InlineKind::Encrypted,
+        _ => false,
+    }
 }
 
 /// What an encrypted message decrypts to with the user's own keys, or
@@ -141,19 +146,38 @@ pub(crate) fn decrypted(store: &Store, kw: &dyn KeyWrap, raw: &[u8]) -> Option<C
 /// The compose fields of a message from the server's Drafts folder. An
 /// encrypted one (#527, a draft encrypted to self) is decrypted with `kw`:
 /// its outer headers and its inner text and files, with encryption on, so
-/// it's sent encrypted too. `None` when it's encrypted and can't be
-/// decrypted: an empty draft in its place could replace the real one.
+/// it's sent encrypted too. Headers the encrypted entity carries itself
+/// (protected headers, RFC 9788 §2, whose outer Subject is a placeholder
+/// such as `...`) win over the outer ones. `None` when it's encrypted and
+/// can't be decrypted: an empty draft in its place could replace the real
+/// one.
 fn fields_from_server(store: &Store, kw: Option<&dyn KeyWrap>, raw: &[u8]) -> Option<DraftFields> {
     if !is_encrypted(raw) {
         return Some(fields_of(raw));
     }
-    let content = decrypted(store, kw?, raw).filter(|c| c.kind == ContentKind::Entity)?;
+    let content = decrypted(store, kw?, raw)?;
     let mut fields = fields_of(raw);
-    fields.body = parse_message(&content.bytes)
-        .ok()
-        .and_then(|p| p.text_plain)
-        .unwrap_or_default();
-    fields.attachments = attachments_in(&content.bytes);
+    match content.kind {
+        ContentKind::Entity => {
+            let inner = parse_message(&content.bytes).unwrap_or_default();
+            if let Some(subject) = inner.subject {
+                fields.subject = subject;
+            }
+            if !inner.to.is_empty() {
+                fields.to = inner.to.iter().map(format_entry).collect();
+            }
+            if !inner.cc.is_empty() {
+                fields.cc = inner.cc.iter().map(format_entry).collect();
+            }
+            fields.body = inner.text_plain.unwrap_or_default();
+            fields.attachments = attachments_in(&content.bytes);
+        }
+        // Inline PGP: the block is the whole text.
+        ContentKind::Text => {
+            fields.body = String::from_utf8_lossy(&content.bytes).into_owned();
+            fields.attachments = Vec::new();
+        }
+    }
     fields.security.encrypt = true;
     Some(fields)
 }
@@ -195,12 +219,21 @@ fn open_draft_with(
         .and_then(|r| parse_message(r).ok())
         .and_then(|p| p.message_id)
         .or(header.details.message_id_header.clone());
-    if let Some(existing) = known_id
+    let existing = known_id
         .as_deref()
         .map(|id| store.find_draft(id))
         .transpose()?
-        .flatten()
-    {
+        .flatten();
+    // Another device's encrypted copy of a draft this device has too: the
+    // upload left it on the server, as it couldn't decrypt it there (see
+    // `upload_one`). It opens as a conflict copy, so its edits aren't hidden
+    // behind the local draft that shares its Message-ID.
+    let foreign_copy = existing.as_ref().is_some_and(|d| {
+        d.server_folder_id == Some(header.details.folder_id)
+            && d.server_uid.is_some_and(|uid| uid != header.details.uid)
+            && raw.as_deref().is_some_and(is_encrypted)
+    });
+    if let Some(existing) = existing.filter(|_| !foreign_copy) {
         return Ok(existing.id);
     }
     let folder = store
@@ -210,8 +243,8 @@ fn open_draft_with(
     let fields = fields_from_server(store, kw, &raw).ok_or(DraftError::Locked)?;
     let account = folder.details.account_id;
     let message_id = match known_id {
-        Some(id) => id,
-        None => fresh_message_id(store, account)?,
+        Some(id) if !foreign_copy => id,
+        _ => fresh_message_id(store, account)?,
     };
     Ok(store.import_draft(
         account,
@@ -221,7 +254,7 @@ fn open_draft_with(
             folder: folder.id,
             uid: header.details.uid,
         },
-        false,
+        foreign_copy,
         now,
     )?)
 }
@@ -315,6 +348,9 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
             ProtectError::Pgp(crate::pgp::PgpError::Store(e)) => store_error(e),
             // The key store couldn't be read: it may next time.
             ProtectError::Pgp(_) => ChangeError::Refused { transient: true },
+            // Tried again with the backoff, so a key imported later uploads
+            // it without an edit.
+            ProtectError::NoOwnKey => ChangeError::Refused { transient: true },
             // No own key, too large or unbuildable: it waits for a change.
             _ => ChangeError::Refused { transient: false },
         });
@@ -451,8 +487,8 @@ async fn upload_one(
         let raw = session.uid_fetch_body(*uid).await?.unwrap_or_default();
         // An encrypted copy can't be read here (a background sync has no
         // screen lock): it stays on the server, where the user opens it from
-        // the Drafts folder (`open_draft_protected`), rather than come in as
-        // an empty draft.
+        // the Drafts folder as a conflict copy (`open_draft_protected`),
+        // rather than come in as an empty draft.
         let Some(fields) = fields_from_server(store, None, &raw) else {
             continue;
         };

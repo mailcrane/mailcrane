@@ -185,6 +185,12 @@ impl World {
 
     /// `message` encrypted to alice's key only, as another client would make it.
     fn encrypted_to_alice(&self, message: &OutgoingMessage) -> Vec<u8> {
+        let parts = build_parts(message).expect("parts");
+        pgp_encrypted_message(&parts, &self.encrypt_for_alice(&parts.entity))
+    }
+
+    /// `entity` encrypted to alice's own key, armored.
+    fn encrypt_for_alice(&self, entity: &[u8]) -> String {
         let alice = self
             .store
             .pgp_keys()
@@ -192,10 +198,7 @@ impl World {
             .into_iter()
             .find(|k| k.wrapped.is_some())
             .expect("alice's key");
-        let parts = build_parts(message).expect("parts");
-        let armored = mailcrane_pgp::encrypt(&parts.entity, &[&alice.public_key], None, NOW)
-            .expect("encrypts");
-        pgp_encrypted_message(&parts, &armored)
+        mailcrane_pgp::encrypt(entity, &[&alice.public_key], None, NOW).expect("encrypts")
     }
 }
 
@@ -277,7 +280,8 @@ async fn a_draft_not_to_be_encrypted_is_uploaded_as_it_is() {
 }
 
 /// Without an own key there's nothing to encrypt it to: it stays on this device, never in the
-/// clear on the server.
+/// clear on the server, and is tried again with the backoff, so a key imported later uploads it
+/// without an edit (review round 0).
 #[tokio::test]
 async fn without_an_own_key_an_encrypted_draft_stays_on_the_device() {
     let w = world(false).await;
@@ -288,6 +292,10 @@ async fn without_an_own_key_an_encrypted_draft_stays_on_the_device() {
     let draft = w.store.get_draft(id).expect("read").expect("kept");
     assert!(draft.dirty, "still to upload");
     assert!(draft.fields.body.contains(CANARY));
+    assert_eq!(
+        draft.attempts, 1,
+        "a transient refusal, not the longest wait"
+    );
 }
 
 /// An encrypted copy in the Drafts folder opens decrypted, with encryption still on; without the
@@ -376,6 +384,83 @@ async fn an_encrypted_copy_changed_elsewhere_stays_on_the_server() {
     assert!(copies.contains(&theirs));
     let drafts = w.store.list_drafts(w.account).expect("drafts");
     assert_eq!(drafts.len(), 1, "no empty draft imported");
+
+    // Opened from the Drafts folder, their copy comes in as a conflict copy with its own text,
+    // not as our draft that shares its Message-ID.
+    let ours = w.store.get_draft(id).expect("read").expect("draft");
+    let their_uid = 2;
+    assert_ne!(ours.server_uid, Some(their_uid));
+    let message = w.stored(w.folder(Some(FolderRole::Drafts)), their_uid, &theirs);
+    let opened = open_draft_protected(&w.store, &w.kw, message, NOW + 2).expect("opens");
+    assert_ne!(opened, id);
+    let copy = w.store.get_draft(opened).expect("read").expect("draft");
+    assert!(copy.is_conflict);
+    assert!(copy.fields.body.contains(CANARY));
+    assert_ne!(copy.message_id_header, ours.message_id_header);
+    let ours_after = w.store.get_draft(id).expect("read").expect("draft");
+    assert!(ours_after.fields.body.contains("second"), "ours unchanged");
+}
+
+/// An encrypted draft another client saved with protected headers (RFC 9788 §2: the outer
+/// Subject is a placeholder) opens with the subject inside, and a reply to it uses that subject.
+#[tokio::test]
+async fn an_encrypted_draft_with_protected_headers_opens_with_its_real_subject() {
+    let w = world(true).await;
+    let parts = build_parts(&OutgoingMessage {
+        from: Address {
+            name: None,
+            email: USER.into(),
+        },
+        to: vec![Address {
+            name: None,
+            email: "bob@example.net".into(),
+        }],
+        subject: "...".into(),
+        body_text: "placeholder".into(),
+        message_id: Some("protected@example.org".into()),
+        is_draft: true,
+        ..OutgoingMessage::default()
+    })
+    .expect("parts");
+    let inner = format!(
+        "Subject: The real plan\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{CANARY}\r\n"
+    );
+    let raw = pgp_encrypted_message(&parts, &w.encrypt_for_alice(inner.as_bytes()));
+    let message = w.stored(w.folder(Some(FolderRole::Drafts)), 8, &raw);
+
+    let id = open_draft_protected(&w.store, &w.kw, message, NOW).expect("opens");
+    let draft = w.store.get_draft(id).expect("read").expect("draft");
+    assert_eq!(draft.fields.subject, "The real plan");
+    assert!(draft.fields.body.contains(CANARY));
+
+    let reply =
+        prepare_reply_protected(&w.store, &w.kw, message, ReplyKind::Reply, "x").expect("ready");
+    assert_eq!(reply.subject, "Re: The real plan");
+}
+
+/// A reply to an inline-PGP encrypted message (a text/plain body holding a PGP MESSAGE block)
+/// quotes its decrypted text, never the armored block, and is encrypted by default.
+#[test]
+fn a_reply_to_an_inline_encrypted_message_quotes_it_decrypted_and_encrypts() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let w = rt.block_on(world(true));
+    let armored = w
+        .encrypt_for_alice(format!("{CANARY}\n").as_bytes())
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    let raw = format!(
+        "From: Bob <bob@example.net>\r\nTo: {USER}\r\nSubject: Inline\r\n\
+         Message-ID: <inline@example.net>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+         {armored}"
+    );
+    let message = w.stored(w.folder(Some(FolderRole::Inbox)), 3, raw.as_bytes());
+
+    let reply =
+        prepare_reply_protected(&w.store, &w.kw, message, ReplyKind::Reply, "x").expect("ready");
+    assert!(reply.body_text.contains(CANARY));
+    assert!(!reply.body_text.contains("BEGIN PGP MESSAGE"));
+    assert!(reply.security.encrypt);
+    assert_eq!(reply.subject, "Re: Inline");
 }
 
 /// A reply to an encrypted message quotes its decrypted text, in memory, and is encrypted by
