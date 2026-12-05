@@ -98,7 +98,11 @@ fun ComposeScreen(
     val scope = rememberCoroutineScope()
     val pickFiles =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            scope.launch { viewModel.addAttachments(readAttachments(context, uris)) }
+            // Only what fits beside the files already attached is read in (#1315).
+            val attached =
+                viewModel.state.value.attachments
+                    .sumOf { it.bytes.size.toLong() }
+            scope.launch { viewModel.addAttachments(readAttachments(context, uris, MAX_ATTACHMENT_BYTES - attached)) }
         }
     ComposeContent(
         state = state,
@@ -132,6 +136,7 @@ fun ComposeScreen(
                         onPlainTextOnly = viewModel::setPlainTextOnly,
                     ),
                 onRemoveAttachment = viewModel::removeAttachment,
+                onDismissAttachNotice = viewModel::dismissAttachNotice,
             ),
         modifier = modifier,
     )
@@ -162,6 +167,8 @@ data class ComposeActions(
     val onAttach: () -> Unit = {},
     val rich: RichTextActions = RichTextActions(),
     val onRemoveAttachment: (Int) -> Unit = {},
+    /** Closes the notice about picked files that weren't attached (#1315). */
+    val onDismissAttachNotice: () -> Unit = {},
     val onAllowContacts: () -> Unit = {},
     val onDeclineContacts: () -> Unit = {},
 )
@@ -193,44 +200,47 @@ fun ComposeContent(
     Scaffold(
         modifier = modifier,
         topBar = {
-            MailcraneTopBar(
-                title = {
-                    // One line, never broken mid-word under the actions (#340). At large text "New message" doesn't
-                    // fit beside them, so it shrinks just enough to show whole (#1084, #1106 QA), never below 16 sp
-                    // (still larger than the normal-size title at 2.0); only past that is it shortened.
-                    Text(
-                        stringResource(composeTitle(state)),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        autoSize =
-                            TextAutoSize.StepBased(
-                                minFontSize = 16.sp,
-                                maxFontSize = MaterialTheme.typography.titleLarge.fontSize,
-                            ),
-                        modifier = Modifier.semantics { heading() },
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = actions.onClose, enabled = !state.sending) {
-                        Icon(
-                            painterResource(R.drawable.ic_mc_close),
-                            contentDescription = stringResource(R.string.compose_close),
+            Column {
+                MailcraneTopBar(
+                    title = {
+                        // One line, never broken mid-word under the actions (#340). At large text "New message" doesn't
+                        // fit beside them, so it shrinks just enough to show whole (#1084, #1106 QA), never below 16 sp
+                        // (still larger than the normal-size title at 2.0); only past that is it shortened.
+                        Text(
+                            stringResource(composeTitle(state)),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            autoSize =
+                                TextAutoSize.StepBased(
+                                    minFontSize = 16.sp,
+                                    maxFontSize = MaterialTheme.typography.titleLarge.fontSize,
+                                ),
+                            modifier = Modifier.semantics { heading() },
                         )
-                    }
-                },
-                // Attach and Send stay in the bar; scheduling and discarding are in "More options", so
-                // a phone-width bar leaves the title room for one line (#340).
-                actions = {
-                    IconButton(onClick = actions.onAttach, enabled = !state.sending && !state.loadingContent) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_mc_attach),
-                            contentDescription = stringResource(R.string.compose_attach),
-                        )
-                    }
-                    SendButton(state, actions.onSend)
-                    ComposeMoreMenu(state, actions)
-                },
-            )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = actions.onClose, enabled = !state.sending) {
+                            Icon(
+                                painterResource(R.drawable.ic_mc_close),
+                                contentDescription = stringResource(R.string.compose_close),
+                            )
+                        }
+                    },
+                    // Attach and Send stay in the bar; scheduling and discarding are in "More options", so
+                    // a phone-width bar leaves the title room for one line (#340).
+                    actions = {
+                        IconButton(onClick = actions.onAttach, enabled = !state.sending && !state.loadingContent) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mc_attach),
+                                contentDescription = stringResource(R.string.compose_attach),
+                            )
+                        }
+                        SendButton(state, actions.onSend)
+                        ComposeMoreMenu(state, actions)
+                    },
+                )
+                if (state.sending) SendingBar()
+            }
         },
     ) { padding ->
         Column(
@@ -272,7 +282,7 @@ fun ComposeContent(
                 currentState = actions.currentState,
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ComposeAttachments(state, actions.onRemoveAttachment)
+            ComposeAttachments(state, actions.onRemoveAttachment, actions.onDismissAttachNotice)
             if (state.loadingContent) {
                 val loading = stringResource(R.string.compose_loading_content)
                 LinearProgressIndicator(
@@ -309,6 +319,29 @@ fun ComposeContent(
             dismissButton = {
                 TextButton(onClick = actions.onKeepEditing) { Text(stringResource(R.string.compose_discard_keep)) }
             },
+        )
+    }
+}
+
+/**
+ * "Sending…" in words with a progress bar, under the top bar while a message is sent or queued (#1314): building and
+ * storing one with a large attachment can take a while, and a spinner in the Send button alone didn't say what was
+ * going on. One live region, so TalkBack reads "Sending…" once.
+ */
+@Composable
+private fun SendingBar() {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .testTag("compose-sending")
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+    ) {
+        LinearProgressIndicator(Modifier.fillMaxWidth().testTag("compose-sending-bar"))
+        Text(
+            text = stringResource(R.string.compose_sending),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
         )
     }
 }

@@ -18,4 +18,22 @@
     <string name="compose_title_reply_all">Reply all</string>
     <string name="compose_title_forward">Forward</string>
     <string name="compose_title_draft">Draft</string>
+    <!-- Compose: heading of the notice naming picked files that weren't attached; the reason for each follows (#1315). -->
+    <plurals name="compose_attach_refused">
+        <item quantity="one">%d file wasn’t attached</item>
+        <item quantity="other">%d files weren’t attached</item>
+    </plurals>
+    <!-- One refused file: its name, its size, and the most a message's attachments may add up to, both sizes formatted like the attachment chips (#1315). -->
+    <string name="compose_attach_refused_size">%1$s (%2$s): attachments can add up to %3$s at most</string>
+    <!-- One refused file whose size its app didn't give, or gave wrong: its name and the limit (#1315). -->
+    <string name="compose_attach_refused_large">%1$s: larger than %2$s, the most attachments can add up to</string>
+    <!-- One refused file its app didn't give the contents of (#1315). -->
+    <string name="compose_attach_refused_unreadable">%1$s: couldn’t be read. Try saving it to your phone first, then attach it from there</string>
+    <!-- Content description of the close button on the notice about files that weren't attached (#1315). -->
+    <string name="compose_attach_refused_dismiss">Dismiss notice</string>
+    <!-- Mailbox strip while the background sender uploads this account's mail; opens the Outbox on tap (#1314). -->
+    <plurals name="outbox_sending_strip">
+        <item quantity="one">Sending %d message…</item>
+        <item quantity="other">Sending %d messages…</item>
+    </plurals>
 </resources>
