@@ -34,8 +34,14 @@ interface NotificationShade {
     /** The new-mail notifications shown now that carry their message id. */
     fun shownMail(): List<ShownMail>
 
-    /** Takes away the notifications of [messageIds], and any account summary left empty. Never throws. */
-    fun withdraw(messageIds: Collection<Long>)
+    /**
+     * Takes away the notifications of [messageIds], and the summary of an account they leave empty,
+     * except for the accounts in [keepSummariesOf]. Never throws.
+     */
+    fun withdraw(
+        messageIds: Collection<Long>,
+        keepSummariesOf: Set<Long> = emptySet(),
+    )
 }
 
 /**
@@ -89,34 +95,35 @@ class NewMailChecker internal constructor(
      */
     suspend fun checkStored() {
         serial.withLock {
+            var taken = emptyList<NewMailNotification>()
             try {
-                show(core.takeNewMail())
+                taken = core.takeNewMail()
+                show(taken)
             } catch (_: SyncFailure) {
                 // The database failed; the next change tries again.
             }
-            reconcile()
+            reconcile(justPosted = taken.map { it.accountId }.toSet())
         }
     }
 
     /**
      * Withdraws each shown notification whose message is no longer unread, visible and in its
-     * account's inbox, and any summary left empty (#1454). Asks the core nothing when nothing is shown,
-     * and withdraws nothing when the store can't be read.
+     * account's inbox, and the summary of an account left with none (#1454). Asks the core nothing
+     * when nothing is shown, and withdraws nothing when the store can't be read. The summaries of
+     * [justPosted] accounts stay: the system may not list their new children yet, and cancelling a
+     * summary would take those with it.
      */
-    private suspend fun reconcile() {
+    private suspend fun reconcile(justPosted: Set<Long>) {
         val shown = shade.shownMail().map { it.messageId }.distinct()
-        if (shown.isEmpty()) {
-            // A tap or a swipe may have taken the last child of a group; its summary goes too.
-            shade.withdraw(emptyList())
-            return
-        }
+        if (shown.isEmpty()) return
         val stillNew =
             try {
                 core.stillNew(shown).toSet()
             } catch (_: SyncFailure) {
                 return
             }
-        shade.withdraw(shown.filterNot { it in stillNew })
+        val gone = shown.filterNot { it in stillNew }
+        if (gone.isNotEmpty()) shade.withdraw(gone, keepSummariesOf = justPosted)
     }
 
     /**

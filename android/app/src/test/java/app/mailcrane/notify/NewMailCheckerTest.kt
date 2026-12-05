@@ -79,11 +79,16 @@ private class FakeNotifications : NotificationsCore {
 private class FakeShade : NotificationShade {
     var shown = listOf<ShownMail>()
     val withdrawn = mutableListOf<List<Long>>()
+    val keptSummaries = mutableListOf<Set<Long>>()
 
     override fun shownMail(): List<ShownMail> = shown
 
-    override fun withdraw(messageIds: Collection<Long>) {
+    override fun withdraw(
+        messageIds: Collection<Long>,
+        keepSummariesOf: Set<Long>,
+    ) {
         withdrawn += messageIds.toList()
+        keptSummaries += keepSummariesOf
         shown = shown.filterNot { it.messageId in messageIds }
     }
 }
@@ -152,8 +157,29 @@ class NewMailCheckerTest {
             core.pending = emptyList()
             checker.checkStored()
             assertEquals(emptyList<List<Long>>(), core.stillNewCalls)
-            // Only the empty-summary sweep, with no message to withdraw.
-            assertEquals(listOf(emptyList<Long>()), shade.withdrawn)
+            assertEquals(emptyList<List<Long>>(), shade.withdrawn)
+        }
+
+    @Test
+    fun theSummaryOfAnAccountJustPostedToStays() =
+        runTest {
+            // Mail 7 of account 1 is posted in the same check that withdraws account 1's message 5:
+            // cancelling the summary then would take 7 with it.
+            shade.shown = shown(5)
+            core.stillNewKeeps = setOf(7L)
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L)), posts)
+            assertEquals(listOf(listOf(5L)), shade.withdrawn)
+            assertEquals(listOf(setOf(1L)), shade.keptSummaries)
+        }
+
+    @Test
+    fun withNothingPostedNoSummaryIsKept() =
+        runTest {
+            core.pending = emptyList()
+            shade.shown = shown(5)
+            checker.checkStored()
+            assertEquals(listOf(emptySet<Long>()), shade.keptSummaries)
         }
 
     @Test

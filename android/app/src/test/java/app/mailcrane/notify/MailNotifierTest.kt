@@ -184,14 +184,21 @@ class MailNotifierTest {
     }
 
     @Test
-    fun withdrawingNothingClearsAnEmptySummaryOnly() {
+    fun theSummaryOfAnAccountJustPostedToStays() {
+        // A summary cancel takes its children along, ones the system doesn't list yet among them.
         notifier.post(listOf(mail(7)), hideContent = false)
-        notifier.post(listOf(mail(9, account = 2)), hideContent = false)
+        notifier.withdraw(listOf(7L), keepSummariesOf = setOf(1L))
+        assertEquals(emptyList<ShownMail>(), notifier.shownMail())
+        assertEquals(1, manager.activeNotifications.count { isSummary(it.notification) })
+    }
+
+    @Test
+    fun withdrawingNothingLeavesEverySummary() {
+        notifier.post(listOf(mail(7)), hideContent = false)
         // Message 7 swiped away; its summary stayed.
         manager.cancel(MailNotifier.notificationId(7))
         notifier.withdraw(emptyList())
-        assertEquals(listOf(ShownMail(9, 2)), notifier.shownMail())
-        assertEquals(2, manager.activeNotifications.size)
+        assertEquals(1, manager.activeNotifications.size)
     }
 
     @Test

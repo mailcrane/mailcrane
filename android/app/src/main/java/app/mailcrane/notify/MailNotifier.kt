@@ -106,31 +106,41 @@ class MailNotifier
             }
 
         /**
-         * Removes the notifications of [messageIds], then every account summary left with no message
-         * notification under it (#1454): that also clears one whose last child went by a tap or a
-         * swipe. A notification id another message now shows is left alone. Needs no permission and
-         * never throws.
+         * Removes the notifications of [messageIds], then the summary of each account that lost one
+         * here and has no message notification left (#1454). Cancelling a summary takes its children
+         * with it, so only those summaries go, never one of [keepSummariesOf] (accounts just posted
+         * to, whose new children the system may not list yet). A notification id another message now
+         * shows is left alone. Needs no permission and never throws.
          */
-        override fun withdraw(messageIds: Collection<Long>) {
+        override fun withdraw(
+            messageIds: Collection<Long>,
+            keepSummariesOf: Set<Long>,
+        ) {
+            if (messageIds.isEmpty()) return
             try {
-                // One snapshot, read before cancelling: the system applies a cancel a little later.
-                val active = activeMail()
+                val before = activeMail()
                 val cancelled = mutableSetOf<Int>()
+                val emptied = mutableSetOf<String>()
                 for (messageId in messageIds.toSet()) {
                     val id = notificationId(messageId)
-                    val shown = active.firstOrNull { !isSummary(it) && it.id == id }?.notification?.extras
+                    val shown = before.firstOrNull { !isSummary(it) && it.id == id }?.notification
                     // Two message ids can share a notification id: never take away another message's.
-                    val other = shown?.takeIf { it.containsKey(EXTRA_MESSAGE_ID) }?.getLong(EXTRA_MESSAGE_ID)
+                    val other = shown?.extras?.takeIf { it.containsKey(EXTRA_MESSAGE_ID) }?.getLong(EXTRA_MESSAGE_ID)
                     if (other != null && other != messageId) continue
                     manager.cancel(id)
                     cancelled += id
+                    shown?.group?.let { emptied += it }
                 }
+                emptied -= keepSummariesOf.map(::groupKey).toSet()
+                if (emptied.isEmpty()) return
+                // Read again: a child posted since the first read keeps its summary.
+                val after = activeMail()
                 val groupsLeft =
-                    active
+                    after
                         .filter { !isSummary(it) && it.id !in cancelled }
                         .mapNotNull { it.notification.group }
                         .toSet()
-                for (summary in active.filter { isSummary(it) && it.notification.group !in groupsLeft }) {
+                for (summary in after.filter { isSummary(it) && it.notification.group in emptied - groupsLeft }) {
                     manager.cancel(summary.tag, summary.id)
                 }
             } catch (_: RuntimeException) {
