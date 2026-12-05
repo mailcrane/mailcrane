@@ -736,11 +736,18 @@ struct Depth {
     /// [`raw_text_end`] and [`script_end`] follow the tokenizer, and a
     /// property test checks them against html5ever.
     in_text: usize,
+    /// Whether a CDATA section the scan read as text had a tag in it:
+    /// html5ever may have read it as markup (an HTML copy of a pending
+    /// formatting element on top makes it a bogus comment), and then be in
+    /// another namespace from there on (#1336).
+    cdata_tags: bool,
     /// How many of `open` are SVG or MathML elements. While any is, the scan
     /// may read HTML rules where html5ever is still in foreign content (an
-    /// inert top, an `encoding` with a character reference, an element the
-    /// scan keeps open that html5ever closed), and there a `<style>` isn't
-    /// raw text at all.
+    /// inert top, an element the scan keeps open that html5ever closed),
+    /// and there a `<style>` isn't
+    /// raw text at all. The cheap test in front of
+    /// [`Depth::raw_text_may_be_markup`], which clears the raw text under an
+    /// integration point the model certainly shares with html5ever (#1336).
     foreign_open: usize,
     /// Ranges of `open`, sorted and disjoint, that html5ever may have
     /// removed while the model keeps them (the adoption agency). Still
@@ -791,6 +798,7 @@ impl Depth {
             fostered: Vec::new(),
             fostered_below: 0,
             in_text: 0,
+            cdata_tags: false,
             foreign_open: 0,
             inert: Vec::new(),
             open: Vec::new(),
@@ -861,7 +869,9 @@ impl Depth {
                     let text = section
                         .get(..end.unwrap_or(section.len()))
                         .unwrap_or_default();
-                    self.in_text = self.in_text.saturating_add(tags_in(text));
+                    let tags = tags_in(text);
+                    self.cdata_tags |= tags > 0;
+                    self.in_text = self.in_text.saturating_add(tags);
                     self.check(0)?;
                     self.count_text_work(text)?;
                     self.hedge_markup(text)?;
@@ -933,8 +943,9 @@ impl Depth {
             // `i<n` in a shallow newsletter adds nothing (#1296): the scan ends
             // the text where html5ever does, or at the end of the input with
             // it. With an SVG or MathML element open, html5ever may not read
-            // it as text at all, so its tags count for good.
-            if self.foreign_open > 0 {
+            // it as text at all, so its tags count for good, unless it
+            // certainly does (#1336).
+            if self.foreign_open > 0 && self.raw_text_may_be_markup() {
                 let text = content
                     .get(..close.unwrap_or(content.len()))
                     .unwrap_or_default();
@@ -1212,6 +1223,40 @@ impl Depth {
             self.escapes_done = self.escapes_done.saturating_add(tag.value_cost);
         }
         ControlFlow::Continue(())
+    }
+
+    /// Whether html5ever may read the text after the raw-text element just
+    /// opened as markup, with an SVG or MathML element open (#1336). It
+    /// certainly reads it as raw text when the element is HTML and the
+    /// nearest SVG or MathML element under it is an HTML or MathML text
+    /// integration point: a start tag there, or above it under HTML
+    /// elements, goes by the HTML rules (the adjusted current node check),
+    /// and those open the element in a raw-text state. That holds only while
+    /// the model's stack is html5ever's: no inert range and no removed copy
+    /// anywhere, since the adoption agency may have closed the integration
+    /// point or moved what's above it, even from a formatting element far
+    /// below it (a misnested `<a>` whose furthest block is the
+    /// `annotation-xml` takes the `<math>` under it off the stack), and no
+    /// CDATA section with a tag in it read before (see
+    /// [`Depth::cdata_tags`]).
+    fn raw_text_may_be_markup(&self) -> bool {
+        if self.cdata_tags {
+            return true;
+        }
+        let Some((top, below)) = self.open.split_last() else {
+            return true;
+        };
+        if top.ns != Ns::Html {
+            return true;
+        }
+        let Some(k) = below.iter().rposition(|e| e.ns != Ns::Html) else {
+            return true;
+        };
+        let sure = below
+            .get(k)
+            .is_some_and(|e| matches!(e.ip, Ip::Html | Ip::AnnotationHtml | Ip::Text));
+        let moved = !self.inert.is_empty() || !self.removed_copies.is_empty();
+        !sure || moved
     }
 
     fn top_inert(&self) -> bool {
@@ -1514,12 +1559,16 @@ impl Depth {
     }
 
     /// Pops SVG and MathML elements down to an HTML element or an
-    /// integration point.
+    /// integration point, as a breakout tag does. html5ever's loop doesn't
+    /// stop at an `annotation-xml`, but it does at the HTML copies of
+    /// pending formatting elements reopened on top of one (#1336: the scan
+    /// popped the `annotation-xml` and the `math` under the copy).
     fn leave_foreign(&mut self) {
         while self
             .open
             .last()
             .is_some_and(|e| e.ns != Ns::Html && !matches!(e.ip, Ip::Text | Ip::Html))
+            && !self.may_have_reopened()
         {
             self.pop();
         }
@@ -1530,6 +1579,14 @@ impl Depth {
             if matches!(name, "br" | "p") {
                 self.leave_foreign();
                 return self.html_end(name);
+            }
+            // Text in a MathML text integration point may have opened the
+            // pending formatting elements on top: then html5ever's current
+            // node is HTML, and its in-body rules stop at the `<mi>`, which
+            // is special, and close nothing below (#1336). Keeping all
+            // open errs high.
+            if self.may_have_reopened() {
+                return;
             }
             // Close the innermost SVG or MathML element of that name, if
             // only SVG and MathML elements are above it.
@@ -1975,16 +2032,28 @@ impl Depth {
                 // Not in the stack, unless html5ever opened it again. Then
                 // it's gone from the list if nothing special has opened
                 // since, so the adoption agency just popped it.
-                let special = self
-                    .last(SPECIAL)
-                    .and_then(|s| self.open.get(s))
-                    .map(|e| e.seq);
-                if special.is_none_or(|s| s < popped) {
+                let last_special = self.last(SPECIAL);
+                let special = last_special.and_then(|s| self.open.get(s)).map(|e| e.seq);
+                // Opened again under `open[r]`, with nothing special above
+                // the copy: no furthest block either (#1336: a `<math>`
+                // the model kept open over the copy made the HTML after
+                // it MathML, and a breakout then popped it all).
+                // The copy is at the first place reopened since the pop: a
+                // later place holds only copies of what was popped after it.
+                let after_pop = self.open.partition_point(|e| e.seq < popped);
+                let copy_at = self
+                    .reopened
+                    .iter()
+                    .copied()
+                    .find(|&r| after_pop <= r)
+                    .filter(|&r| !self.not_yet && last_special.is_none_or(|s| s < r));
+                if special.is_none_or(|s| s < popped) || copy_at.is_some() {
                     // If html5ever opened it again, it popped everything
                     // opened after it too. The model can't tell where that
-                    // was among what opened since the pop, so all of that
-                    // stays counted but inert. `open` is in `seq` order.
-                    let from = self.open.partition_point(|e| e.seq < popped);
+                    // was among what opened since the pop, unless it knows
+                    // where the copy went, so all of that stays counted but
+                    // inert. `open` is in `seq` order.
+                    let from = copy_at.unwrap_or(after_pop);
                     self.popped_inert(from);
                     if let Some(segment) = self.segments.last_mut() {
                         segment.take_pending(name);
@@ -2017,7 +2086,11 @@ impl Depth {
                 if let Some(elem) = self.open.get_mut(index) {
                     elem.entry = None;
                 }
-                self.make_inert(index, index.saturating_add(1));
+                // Between it and the furthest block, html5ever takes what
+                // isn't a formatting element off the stack, and the others
+                // may go or be replaced (#1336: a later `</span>` found
+                // such a `<span>` live and closed what opened since).
+                self.make_inert(index, top);
                 self.popped_inert(top.saturating_add(1));
                 return false;
             }
@@ -2485,28 +2558,44 @@ fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
         if name.eq_ignore_ascii_case(b"encoding") && !encoding_seen {
             encoding_seen = true;
             // html5ever compares the value after decoding character
-            // references, which this scan doesn't do: a value with one may
-            // name `text/html`, and counting it as such errs high.
-            tag.html_encoding = value.eq_ignore_ascii_case(b"text/html")
-                || value.eq_ignore_ascii_case(b"application/xhtml+xml")
-                || value.contains(&b'&');
+            // references. Guessing HTML for any value with one let the scan
+            // follow the HTML rules where html5ever was in MathML, which
+            // can close what MathML keeps open (#1336).
+            let decoded = decode_ascii(value);
+            tag.html_encoding = decoded.eq_ignore_ascii_case(b"text/html")
+                || decoded.eq_ignore_ascii_case(b"application/xhtml+xml");
         }
         if name.eq_ignore_ascii_case(b"type") && !type_seen {
             type_seen = true;
-            tag.hidden = is_hidden(value);
+            tag.hidden = decode_ascii(value).eq_ignore_ascii_case(b"hidden");
         }
     }
 }
 
-/// Whether an attribute value reads `hidden`, ignoring ASCII case, once
-/// html5ever decodes its character references. No named reference stands
-/// for an ASCII letter, so only numeric ones need decoding.
-fn is_hidden(value: &[u8]) -> bool {
+/// An attribute value as html5ever decodes its character references, as
+/// far as comparing it with an ASCII word goes: what isn't ASCII becomes a
+/// 0. Numeric references are decoded, and of the named ones only `&sol;`
+/// and `&plus;`, since no other stands for an ASCII letter, `/` or `+`
+/// (`&fjlig;` stands for `fj`, which no word compared here holds). A `&`
+/// that starts no reference stays, and spells none of those words either.
+fn decode_ascii(value: &[u8]) -> Vec<u8> {
     let mut letters = Vec::new();
     let mut i = 0;
     while let Some(&b) = value.get(i) {
         i = i.saturating_add(1);
-        if b != b'&' || value.get(i) != Some(&b'#') {
+        if b != b'&' {
+            letters.push(b);
+            continue;
+        }
+        let named = [(&b"sol;"[..], b'/'), (b"plus;", b'+')]
+            .into_iter()
+            .find(|(name, _)| value.get(i..).is_some_and(|rest| rest.starts_with(name)));
+        if let Some((name, letter)) = named {
+            letters.push(letter);
+            i = i.saturating_add(name.len());
+            continue;
+        }
+        if value.get(i) != Some(&b'#') {
             letters.push(b);
             continue;
         }
@@ -2530,7 +2619,7 @@ fn is_hidden(value: &[u8]) -> bool {
             letters.push(b);
             continue;
         }
-        // Anything not ASCII can't spell `hidden`.
+        // A 0 (U+FFFD to html5ever) and anything not ASCII spell no word.
         letters.push(u8::try_from(code).ok().filter(u8::is_ascii).unwrap_or(0));
         i = if value.get(end) == Some(&b';') {
             end.saturating_add(1)
@@ -2538,7 +2627,7 @@ fn is_hidden(value: &[u8]) -> bool {
             end
         };
     }
-    letters.eq_ignore_ascii_case(b"hidden")
+    letters
 }
 
 /// Whether `open[j]` is in one of the sorted, disjoint `ranges`.
@@ -2573,7 +2662,12 @@ fn comment_end(tail: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
+    use html5ever::tendril::{StrTendril, TendrilSink};
+    use html5ever::{local_name, ns, Attribute, LocalName, QualName};
     use proptest::prelude::*;
+    use std::borrow::Cow;
+    use std::cell::{Ref, RefCell};
 
     /// #1530: the work is the estimated depth before each tag, summed by
     /// hand here.
@@ -2632,8 +2726,8 @@ mod tests {
     /// charged for its tags too, end tags included, at the depth there.
     #[test]
     fn skipped_foreign_text_is_charged_its_tags() {
-        // `<style>` under an `annotation-xml` whose encoding html5ever
-        // doesn't decode: raw text to the scan, markup to html5ever.
+        // `<style>` under an `annotation-xml` whose encoding isn't HTML:
+        // markup to html5ever, and to the scan since #1336.
         let style = format!(
             "{}<math><annotation-xml encoding=\"&amp;\"><style>{}",
             "<div>".repeat(1000),
@@ -2648,12 +2742,14 @@ mod tests {
         );
         assert!(!too_deep(&cdata, 1024));
         assert!(too_deep_or_costly(&cdata, 1024, 30_000_000));
-        // Hand-computed: depth 2 at `<style>` (math, annotation-xml) is
-        // charged 2; its text `<b></b>` adds one level to `in_text`, so with
-        // the `<style>` the depth is 4, times its two tags.
+        // Hand-computed (#1336: the scan decodes the `encoding` now, and
+        // `&` isn't HTML, so the `<style>` is a MathML element as it is to
+        // html5ever): 0 at `<math>`, 1 at `<annotation-xml>`, 2 at
+        // `<style>`, 3 at `<b>`, which breaks out to the top, and 1 at
+        // `</b>`.
         assert_eq!(
             work("<math><annotation-xml encoding=\"&amp;\"><style><b></b>"),
-            1 + 2 + 4 * 2
+            1 + 2 + 3 + 1
         );
         assert_eq!(markup_in("a<b>c</d> < </ <1 </e"), 3);
     }
@@ -2891,13 +2987,30 @@ mod tests {
     /// the escape work even in an element ammonia drops with its content.
     #[test]
     fn text_html5ever_may_read_as_markup_is_charged() {
-        let open = "<math><annotation-xml encoding=\"text/html\"><style>";
+        // An encoding that isn't HTML: the style is a MathML element
+        // (#1336: with `text/html` it's an integration point, where the
+        // style's text is raw text for sure).
+        let open = "<math><annotation-xml encoding=\"&amp;\"><style>";
         assert_eq!(most_attrs(&format!("{open}<p a b c d e>x</style>")), 5);
         assert_eq!(most_attrs("<svg><![CDATA[<p a b c d>]]></svg>"), 4);
-        assert_eq!(escape_work(&format!("{open}&&&&</style>")), 16);
-        // Without SVG or MathML open, the style's text is gone.
+        // The `&amp;` in the encoding costs its own escape work.
+        let attribute = escape_work(&format!("{open}</style>"));
+        assert_eq!(escape_work(&format!("{open}&&&&</style>")), attribute + 16);
+        // Without SVG or MathML open, or under an integration point, the
+        // style's text is gone.
         assert_eq!(most_attrs("<style><p a b c d e>x</style>"), 0);
         assert_eq!(escape_work("<style>&&&&</style>"), 0);
+        let sure = "<math><annotation-xml encoding=\"text/html\"><style>";
+        // Only the `encoding` counts there.
+        let bare = format!("{sure}</style>");
+        assert_eq!(
+            most_attrs(&format!("{sure}<p a b c d e>x</style>")),
+            most_attrs(&bare)
+        );
+        assert_eq!(
+            escape_work(&format!("{sure}&&&&</style>")),
+            escape_work(&bare)
+        );
     }
 
     /// #1534 self-review: the text fostered in front of one table doesn't
@@ -3321,6 +3434,43 @@ mod tests {
         }
     }
 
+    /// #1336: the `encoding` is decoded as html5ever decodes it, so the scan
+    /// knows whether an `annotation-xml` is an integration point.
+    #[test]
+    fn encodings_are_decoded_like_html5ever() {
+        for (value, decoded) in [
+            ("text&#47;html", &b"text/html"[..]),
+            ("text&#x2F;html", b"text/html"),
+            ("text&#47html", b"text/html"),
+            ("text&sol;html", b"text/html"),
+            ("application&sol;xhtml&plus;xml", b"application/xhtml+xml"),
+            ("text&solhtml", b"text&solhtml"),
+            ("&amp;", b"&amp;"),
+            ("&#0;&#233;&#x10FFFF;&#99999999999;", b"\0\0\0\0"),
+            ("&#;&#x;", b"&#;&#x;"),
+        ] {
+            assert_eq!(decode_ascii(value.as_bytes()), decoded, "{value}");
+        }
+        let html = |encoding: &str| {
+            format!(
+                "<math><annotation-xml encoding=\"{encoding}\"><style>{}</style>",
+                "<div>".repeat(50)
+            )
+        };
+        for encoding in [
+            "text&#47;html",
+            "text&sol;html",
+            "application&sol;xhtml&plus;xml",
+        ] {
+            assert_eq!(oracle(&html(encoding)), 3, "{encoding}");
+            assert!(estimate(&html(encoding)) <= 4, "{encoding}");
+        }
+        for encoding in ["&amp;", "text&solhtml", "text&amp;html"] {
+            assert!(oracle(&html(encoding)) >= 50, "{encoding}");
+            assert!(estimate(&html(encoding)) >= 50, "{encoding}");
+        }
+    }
+
     /// An encoding written with a character reference still names
     /// `text/html` to html5ever, so the `<div>` doesn't break out.
     #[test]
@@ -3352,24 +3502,170 @@ mod tests {
         assert!(estimate(&repeat(&case, 100)) >= 900);
     }
 
+    /// The raw-text elements html5ever opens by the HTML rules, and the
+    /// HTML integration points the tests put them under (#1336).
+    const RAW_IN_BODY: &[&str] = &[
+        "style", "script", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript",
+    ];
+    const INTEGRATION_POINTS: &[&str] = &[
+        "<svg><foreignObject>",
+        "<svg><desc>",
+        "<svg><title>",
+        "<math><mi>",
+        "<math><annotation-xml encoding=\"text/html\">",
+    ];
+
     /// #1296: tags in raw text add nothing, whether it ends or runs to the
-    /// end of the input, unless an SVG or MathML element is open.
+    /// end of the input. #1336: that holds under an HTML integration point
+    /// too, where html5ever reads the text as raw text all the same. (This
+    /// test used to want 53 or more under `<svg><desc>`: the over-count.)
     #[test]
     fn tags_in_raw_text_dont_count() {
-        for name in ["style", "script", "textarea", "title", "xmp", "noscript"] {
+        for name in RAW_IN_BODY {
             let block = format!("<{name}>{}</{name}>", repeat("<div>", 50));
             assert_eq!(estimate(&repeat(&block, 30)), 1, "{name}");
             let open = format!("<div><{name}>{}", repeat("<div>", 50));
             assert_eq!(estimate(&open), 2, "{name}");
-            let foreign = format!("<svg><desc><{name}>{}</{name}>", repeat("<div>", 50));
-            assert!(estimate(&foreign) >= 53, "{name}: {}", estimate(&foreign));
+            for point in INTEGRATION_POINTS {
+                let closed = format!("{point}<{name}>{}</{name}>", repeat("<div>", 50));
+                assert!(estimate(&closed) <= 4, "{closed}: {}", estimate(&closed));
+                let open = format!("{point}<{name}>{}", repeat("<div>", 50));
+                assert!(estimate(&open) <= 4, "{open}: {}", estimate(&open));
+            }
+        }
+    }
+
+    /// #1336: a breakout tag stops at the `<b>` reopened on top of the
+    /// `annotation-xml` (the model keeps the copy out of `open`), but not at
+    /// the `annotation-xml` itself: html5ever's loop doesn't check its
+    /// `encoding`, for a breakout start tag or a `</br>` alike.
+    #[test]
+    fn a_breakout_stops_at_a_copy_reopened_on_an_annotation_xml() {
+        let html = "<math><annotation-xml encoding=\"text/html\"><h1><b></h1><math><dd><div>";
+        assert_eq!(oracle(html), 5);
+        assert!(estimate(html) >= 5);
+        let html = "<math><annotation-xml encoding=\"text/html\"></br></annotation-xml><template><li><textarea>";
+        assert_eq!(oracle(html), 3);
+        assert!(estimate(html) >= 3);
+    }
+
+    /// #1336: text in a `<mi>` opens the pending `<b>` on top of it, so
+    /// html5ever's current node is HTML, and its in-body rules for
+    /// `</math>` stop at the `<mi>`, which is special: nothing closes.
+    #[test]
+    fn an_end_tag_over_formatting_reopened_in_a_mathml_text_point_closes_nothing() {
+        let html =
+            "<math><mi><annotation-xml encoding=\"text/html\"><b></annotation-xml>x</math><a><i>";
+        assert_eq!(oracle(html), 5);
+        assert!(estimate(html) >= 5);
+    }
+
+    /// #1336: the `<b>` reopened on top after the `<input>` is HTML, so
+    /// html5ever reads `<![CDATA[>` as a bogus comment and opens the
+    /// `<math>`: the `<xmp>` is MathML there, and its tags count.
+    #[test]
+    fn raw_text_after_a_cdata_section_with_tags_counts() {
+        let html = "<svg><foreignObject><select><b><input><![CDATA[><math>]]><xmp><mi>";
+        assert_eq!(oracle(html), 6);
+        assert!(estimate(html) >= 6);
+    }
+
+    /// #1336: the `<math>` opened over the pending `<b>`'s copy goes with
+    /// it at `</b>`, so the `<form>` and `<template>` after it are HTML, and
+    /// the `<div>` doesn't break out over them.
+    #[test]
+    fn an_end_tag_for_a_reopened_copy_closes_the_math_over_it() {
+        let html = "<dd><b id=2><dd><math></b><form><template><div><li><b id=1>";
+        assert_eq!(oracle(html), 6);
+        assert!(estimate(html) >= 6);
+        // The `<a>`'s copy is at the bottom, under the divs; the copy
+        // reopened under the `<foreignObject>` is the `<nobr>`'s, so the
+        // second `<a>` takes the divs as its furthest block, and nothing
+        // above them closes.
+        let divs = "<div>".repeat(8);
+        let html = format!(
+            "<select><annotation-xml encoding=\"&amp;\"><a><select>x<p><nobr>{divs}<foreignObject><a><script>"
+        );
+        assert_eq!(oracle(&html), 13);
+        assert!(estimate(&html) >= 13);
+    }
+
+    /// `<plaintext>` never closes: everything after it is text, in HTML and
+    /// under an HTML integration point alike (#1336).
+    #[test]
+    fn tags_after_plaintext_dont_count() {
+        let tail = repeat("<div>", 50);
+        assert_eq!(estimate(&format!("<div><plaintext>{tail}")), 2);
+        assert_eq!(
+            estimate(&format!("<div><plaintext>{tail}</plaintext>{tail}")),
+            2
+        );
+        let foreign = format!("<svg><desc><plaintext>{tail}");
+        assert!(estimate(&foreign) <= 4, "{}", estimate(&foreign));
+    }
+
+    /// #1336: the newsletter shape of #1296 wrapped in an unclosed
+    /// `<svg><foreignObject>` keeps its HTML.
+    #[test]
+    fn big_stylesheets_under_an_open_foreign_object_stay_shallow() {
+        let style = format!("<style>{}</style>", repeat("a<b{x:y}", 5_000));
+        let html = format!(
+            "<svg><foreignObject>{}",
+            repeat(&format!("{style}<p>text</p>"), 3)
+        );
+        assert!(!too_deep(&html, 1024), "{}", estimate(&html));
+        let html = format!(
+            "<svg><foreignObject><div><span>{}",
+            repeat(&format!("{style}<p>text</p>"), 3)
+        );
+        assert!(!too_deep(&html, 1024), "{}", estimate(&html));
+    }
+
+    /// #1336: where html5ever may not read the text as raw text, its tags
+    /// still count: `style` straight in SVG is an SVG element, a nested
+    /// `<svg>` with no integration point is the nearest foreign element, and
+    /// an `<mglyph>` keeps a MathML text integration point in MathML.
+    #[test]
+    fn raw_text_without_a_sure_integration_point_counts() {
+        let divs = repeat("<div>", 2_000);
+        for case in [
+            "<svg><style>",
+            "<svg><foreignObject><svg><style>",
+            "<svg><foreignObject><svg><g><style>",
+            "<math><mi><mglyph><style>",
+            "<math><annotation-xml encoding=\"&amp;\"><style>",
+            "<math><annotation-xml encoding=\"text&amp;html\"><style>",
+            "<math><annotation-xml><style>",
+        ] {
+            let html = format!("{case}{divs}</style>");
+            assert!(too_deep(&html, 1024), "{case}: {}", estimate(&html));
+        }
+    }
+
+    /// #1336: misnested formatting elements make html5ever's stack differ
+    /// from the model's, so raw text after them still counts: above the
+    /// integration point, or from below it (the second `<a>`'s furthest
+    /// block is the `annotation-xml`, and html5ever takes the `<math>` off
+    /// the stack).
+    #[test]
+    fn raw_text_after_an_adoption_in_a_foreign_object_counts() {
+        let divs = repeat("<div>", 200);
+        for case in [
+            "<svg><foreignObject><b><div></b><style>",
+            "<svg><foreignObject><i><span><div></i><style>",
+            "<svg><foreignObject><a><div><a><style>",
+            "<a><math><annotation-xml encoding=\"text/html\"><a><style>",
+        ] {
+            let html = format!("{case}{divs}</style>");
+            assert!(estimate(&html) >= 200, "{case}: {}", estimate(&html));
         }
     }
 
     /// #1296 self-review: an `encoding` with a character reference that
     /// doesn't decode to `text/html` leaves html5ever in MathML, where
-    /// `<style>` isn't raw text and the `<div>`s break out and nest. The scan
-    /// reads it as raw text, so the tags in it must still count.
+    /// `<style>` isn't raw text and the `<div>`s break out and nest, so the
+    /// tags in it must still count (#1336: the scan decodes the `encoding`
+    /// and follows MathML there too).
     #[test]
     fn raw_text_the_scan_may_misread_in_foreign_content_counts() {
         let html = format!(
@@ -3447,6 +3743,13 @@ mod tests {
         "</noscript>",
         "<iframe>",
         "</iframe>",
+        "<noembed>",
+        "</noembed>",
+        "<noframes>",
+        "</noframes>",
+        "</noframes\t",
+        "</noframes/",
+        "<plaintext>",
         "</",
         "<annotation-xml encoding=\"&amp;\">",
         "<div>",
@@ -3533,6 +3836,11 @@ mod tests {
         "</mrow>",
         "<annotation-xml encoding=\"text/html\">",
         "<annotation-xml encoding=\"text&#47;html\">",
+        "<annotation-xml encoding=\"text&sol;html\">",
+        "<annotation-xml encoding=\"application&sol;xhtml&plus;xml\">",
+        "<annotation-xml encoding=\"text&#x2f html\">",
+        "<annotation-xml encoding=\"text&#47html\">",
+        "<annotation-xml encoding=\"text&solhtml\">",
         "<annotation-xml>",
         "</annotation-xml>",
         "<ruby>",
@@ -3555,48 +3863,209 @@ mod tests {
         "]]>",
     ];
 
-    /// How deep ammonia's tree for `html` nests: the depth of its serialised
-    /// output, every element allowed.
-    fn oracle(html: &str) -> usize {
-        let tags: Vec<String> = TOKENS
-            .iter()
-            .filter_map(|t| t.strip_prefix('<'))
-            .filter(|t| !t.starts_with(['/', '!']))
-            .map(|t| {
-                t.trim_end_matches(['>', '/'])
-                    .split([' ', '>'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            })
-            .filter(|t| !t.is_empty() && !RAW.contains(&t.to_ascii_lowercase().as_str()))
-            .collect();
-        let out = ammonia::Builder::empty()
-            .add_tags(tags.iter().map(String::as_str))
-            .clean_content_tags(RAW.iter().copied().collect())
-            .add_tag_attributes("annotation-xml", ["encoding"].iter())
-            .clean(html)
-            .to_string();
-        let void = |name: &str| {
-            matches!(
-                name,
-                "br" | "col" | "hr" | "img" | "input" | "area" | "embed" | "wbr"
-            )
-        };
-        let (mut depth, mut peak) = (0usize, 0usize);
-        let mut rest = out.as_str();
-        while let Some(lt) = rest.find('<') {
-            rest = rest.get(lt.saturating_add(1)..).unwrap_or_default();
-            let end = rest.find(['>', ' ']).unwrap_or(rest.len());
-            let name = rest.get(..end).unwrap_or_default();
-            if let Some(_closing) = name.strip_prefix('/') {
-                depth = depth.saturating_sub(1);
-            } else if !void(&name.to_ascii_lowercase()) {
-                depth = depth.saturating_add(1);
-                peak = peak.max(depth);
+    /// A tree html5ever builds, kept as parent links: enough to measure how
+    /// deep its elements nest, in any namespace (#1336).
+    #[derive(Default)]
+    struct DepthSink {
+        /// Each node's parent, if it has one. Node 0 is the document.
+        parents: RefCell<Vec<Option<usize>>>,
+        /// Each node's name: a placeholder for nodes that aren't elements.
+        names: RefCell<Vec<QualName>>,
+        elements: RefCell<Vec<bool>>,
+        /// The `annotation-xml` elements html5ever flagged as HTML
+        /// integration points.
+        annotation_html: RefCell<Vec<usize>>,
+        /// Each template element and its contents node.
+        templates: RefCell<Vec<(usize, usize)>>,
+    }
+
+    impl DepthSink {
+        /// A sink holding only the document, as node 0.
+        fn with_document() -> Self {
+            let sink = Self::default();
+            sink.other();
+            sink
+        }
+
+        fn node(&self, name: QualName, element: bool) -> usize {
+            let mut parents = self.parents.borrow_mut();
+            parents.push(None);
+            self.names.borrow_mut().push(name);
+            self.elements.borrow_mut().push(element);
+            parents.len() - 1
+        }
+
+        fn other(&self) -> usize {
+            self.node(QualName::new(None, ns!(), LocalName::from("")), false)
+        }
+
+        fn set_parent(&self, child: &NodeOrText<usize>, parent: Option<usize>) {
+            if let NodeOrText::AppendNode(child) = child {
+                self.parents.borrow_mut()[*child] = parent;
             }
         }
-        peak
+    }
+
+    impl TreeSink for DepthSink {
+        type Handle = usize;
+        type Output = usize;
+        type ElemName<'a> = Ref<'a, QualName>;
+
+        /// The deepest element under the fragment's `html` root.
+        fn finish(self) -> usize {
+            let parents = self.parents.into_inner();
+            let elements = self.elements.into_inner();
+            let mut peak = 0;
+            for start in 0..parents.len() {
+                if !elements[start] {
+                    continue;
+                }
+                let (mut depth, mut at) = (0, Some(start));
+                while let Some(node) = at {
+                    if node == 0 {
+                        // Attached: the element on the document is `html`.
+                        peak = peak.max(depth - 1);
+                        break;
+                    }
+                    depth += usize::from(elements[node]);
+                    at = parents[node];
+                }
+            }
+            peak
+        }
+
+        fn parse_error(&self, _: Cow<'static, str>) {}
+
+        fn get_document(&self) -> usize {
+            0
+        }
+
+        fn elem_name<'a>(&'a self, target: &'a usize) -> Ref<'a, QualName> {
+            Ref::map(self.names.borrow(), |names| &names[*target])
+        }
+
+        fn create_element(&self, name: QualName, _: Vec<Attribute>, flags: ElementFlags) -> usize {
+            // html5ever never puts anything in an HTML void element, and the
+            // scan counts levels that can hold something: a void element is
+            // a leaf, like text.
+            // WHATWG HTML's void elements, and the obsolete ones html5ever
+            // also pops at once.
+            let void = name.ns == ns!(html)
+                && matches!(
+                    &*name.local,
+                    "area"
+                        | "base"
+                        | "basefont"
+                        | "bgsound"
+                        | "br"
+                        | "col"
+                        | "embed"
+                        | "frame"
+                        | "hr"
+                        | "img"
+                        | "input"
+                        | "keygen"
+                        | "link"
+                        | "meta"
+                        | "param"
+                        | "source"
+                        | "track"
+                        | "wbr"
+                );
+            let node = self.node(name, !void);
+            if flags.mathml_annotation_xml_integration_point {
+                self.annotation_html.borrow_mut().push(node);
+            }
+            if flags.template {
+                let contents = self.other();
+                self.parents.borrow_mut()[contents] = Some(node);
+                self.templates.borrow_mut().push((node, contents));
+            }
+            node
+        }
+
+        fn create_comment(&self, _: StrTendril) -> usize {
+            self.other()
+        }
+
+        fn create_pi(&self, _: StrTendril, _: StrTendril) -> usize {
+            self.other()
+        }
+
+        fn append(&self, parent: &usize, child: NodeOrText<usize>) {
+            self.set_parent(&child, Some(*parent));
+        }
+
+        fn append_based_on_parent_node(
+            &self,
+            element: &usize,
+            prev_element: &usize,
+            child: NodeOrText<usize>,
+        ) {
+            let parent = self.parents.borrow()[*element];
+            self.set_parent(&child, Some(parent.unwrap_or(*prev_element)));
+        }
+
+        fn append_doctype_to_document(&self, _: StrTendril, _: StrTendril, _: StrTendril) {}
+
+        fn get_template_contents(&self, target: &usize) -> usize {
+            let templates = self.templates.borrow();
+            let found = templates.iter().find(|&&(t, _)| t == *target);
+            found.map_or(*target, |&(_, contents)| contents)
+        }
+
+        fn same_node(&self, x: &usize, y: &usize) -> bool {
+            x == y
+        }
+
+        fn set_quirks_mode(&self, _: QuirksMode) {}
+
+        fn append_before_sibling(&self, sibling: &usize, new_node: NodeOrText<usize>) {
+            let parent = self.parents.borrow()[*sibling];
+            self.set_parent(&new_node, parent);
+        }
+
+        fn add_attrs_if_missing(&self, _: &usize, _: Vec<Attribute>) {}
+
+        fn remove_from_parent(&self, target: &usize) {
+            self.parents.borrow_mut()[*target] = None;
+        }
+
+        fn reparent_children(&self, node: &usize, new_parent: &usize) {
+            for parent in self.parents.borrow_mut().iter_mut() {
+                if *parent == Some(*node) {
+                    *parent = Some(*new_parent);
+                }
+            }
+        }
+
+        fn is_mathml_annotation_xml_integration_point(&self, handle: &usize) -> bool {
+            self.annotation_html.borrow().contains(handle)
+        }
+    }
+
+    /// How deep html5ever's tree for `html` nests, parsed as ammonia parses
+    /// it: a fragment in a `<div>`, with no scripting. Every element counts,
+    /// SVG and MathML ones too, and raw text is a text node (#1336).
+    fn oracle(html: &str) -> usize {
+        html5ever::parse_fragment(
+            DepthSink::with_document(),
+            html5ever::ParseOpts::default(),
+            QualName::new(None, ns!(html), local_name!("div")),
+            vec![],
+            false,
+        )
+        .one(html)
+    }
+
+    /// #1336: the oracle sees nesting inside SVG and MathML, which
+    /// ammonia's serialised output hid (it matched `title` as raw text in
+    /// any namespace).
+    #[test]
+    fn the_oracle_sees_foreign_content_nesting() {
+        assert!(oracle("<svg><title><div><div><div>") >= 5);
+        assert_eq!(oracle(""), 0);
+        assert_eq!(oracle("<div><style><div><div></style>"), 2);
     }
 
     proptest! {
@@ -3608,6 +4077,18 @@ mod tests {
             tokens in prop::collection::vec(prop::sample::select(TOKENS), 0..120)
         ) {
             let html = tokens.concat();
+            let real = oracle(&html);
+            prop_assert!(estimate(&html) >= real, "{html}: estimate {} < {real}", estimate(&html));
+        }
+
+        /// #1336: under an HTML integration point the scan stops counting
+        /// the tags in raw text; it must still bound the real depth there.
+        #[test]
+        fn foreign_wrapped_raw_text_bounds_the_real_depth(
+            point in prop::sample::select(INTEGRATION_POINTS),
+            tokens in prop::collection::vec(prop::sample::select(TOKENS), 0..120)
+        ) {
+            let html = format!("{point}{}", tokens.concat());
             let real = oracle(&html);
             prop_assert!(estimate(&html) >= real, "{html}: estimate {} < {real}", estimate(&html));
         }
