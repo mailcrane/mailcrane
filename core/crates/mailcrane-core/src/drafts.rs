@@ -80,10 +80,16 @@ pub fn save_draft(
 ) -> Result<DraftId, DraftError> {
     match id {
         Some(id) if store.draft_account(id)?.is_some_and(|a| a != account) => {
-            // Made first, so a failed delete leaves two drafts, never none.
+            // Made first, so the draft is never lost. If the old one can't
+            // be deleted, the new one goes again: all or nothing (AGENTS.md
+            // §3), and the next save tries the move anew rather than make
+            // another copy.
             let message_id = fresh_message_id(store, account)?;
             let moved = store.create_draft(account, fields, &message_id, now)?;
-            delete_draft(store, id, now)?;
+            if let Err(e) = delete_draft(store, id, now) {
+                let _ = store.delete_draft(moved);
+                return Err(e);
+            }
             Ok(moved)
         }
         Some(id) => {

@@ -414,7 +414,11 @@ class ComposeViewModel
         private fun endSaves() {
             saveJob?.cancel()
             saveGeneration++
+            movedOff.clear()
         }
+
+        /** The accounts this message's From was changed from: a draft moved off one leaves its delete to push (#1254). */
+        private val movedOff = mutableSetOf<Long>()
 
         /** Deletes [id] after any save still running, which may still write to it (#1352). */
         private suspend fun deleteAfterSaves(id: Long) = saveLock.withLock { deleteQuietly(id) }
@@ -458,8 +462,9 @@ class ComposeViewModel
                     val id = core.saveDraft(draftId, draft)
                     when {
                         generation == saveGeneration -> _state.update { it.copy(draftId = id) }
-                        // Sent, discarded or reset meanwhile: a draft made just now belongs to no message.
-                        draftId == null -> deleteQuietly(id)
+                        // Sent, discarded or reset meanwhile: a draft made just now (new, or moved to another
+                        // account, #1254) belongs to no message.
+                        id != draftId -> deleteQuietly(id)
                     }
                 }
                 true
@@ -614,6 +619,7 @@ class ComposeViewModel
             _state.update { it.copy(fromAccountId = accountId, error = null) }
             if (before == accountId) return
             // Saved like any edit (#1254): the draft moves to the new account.
+            before?.let { movedOff += it }
             scheduleSave()
             lookUpSignature(accountId)
         }
@@ -990,8 +996,12 @@ class ComposeViewModel
                     }
                     // On the server soon, not at some later sync (#1471); autosaves wait for this, so each
                     // pause in typing doesn't upload a version.
+                    // The accounts it moved off too, so their copies go as soon (#1254).
                     val closed = _state.value
-                    if (closed.result == ComposeResult.SavedDraft) closed.fromAccountId?.let(core::uploadDraftsSoon)
+                    if (closed.result == ComposeResult.SavedDraft) {
+                        (listOfNotNull(closed.fromAccountId) + movedOff).distinct().forEach(core::uploadDraftsSoon)
+                        movedOff.clear()
+                    }
                 } else {
                     // The draftId a save still running stores, read after it (#1352).
                     saveLock.withLock {

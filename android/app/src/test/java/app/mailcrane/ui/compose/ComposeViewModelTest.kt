@@ -124,7 +124,10 @@ class ComposeViewModelTest {
             draftId: Long?,
             draft: ComposeDraft,
         ): Long {
-            val id = draftId ?: nextDraftId++
+            // Saved with another account, it moves as the core's does (#1254): a new draft, the old one gone.
+            val moving = draftId != null && drafts[draftId]?.let { it.accountId != draft.accountId } == true
+            val id = if (draftId == null || moving) nextDraftId++ else draftId
+            if (moving) drafts.remove(draftId)
             drafts[id] = draft
             return id
         }
@@ -720,6 +723,57 @@ class ComposeViewModelTest {
         scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
         scheduler.runCurrent()
         assertEquals(2L, core.drafts.getValue(vm.state.value.draftId!!).accountId)
+        assertEquals(1, core.drafts.size)
+
+        // Both accounts' changes go on close: the new copy, and the old one's delete (#1254 review).
+        vm.requestClose()
+        scheduler.runCurrent()
+        assertEquals(listOf(2L, 1L), core.uploadsSoon)
+    }
+
+    @Test
+    fun sendDuringAMovingAutosaveDeletesTheMovedDraft() {
+        // #1254 review: a save moving the draft to another account when Send ends the message makes a new draft
+        // there. It goes, as a new one does (#1352), or the sent message stays in that account's Drafts.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake =
+            FakeCore(
+                listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bea@example.org", "Bea")),
+            )
+        var gate: CompletableDeferred<Unit>? = null
+        val core =
+            object : ComposeCore by fake {
+                override suspend fun saveDraft(
+                    draftId: Long?,
+                    draft: ComposeDraft,
+                ): Long {
+                    val id =
+                        withContext(NonCancellable) {
+                            gate?.await()
+                            fake.saveDraft(draftId, draft)
+                        }
+                    currentCoroutineContext().ensureActive()
+                    return id
+                }
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings(), clock = TestUndoClock(1_000)).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(listOf(100L), fake.drafts.keys.toList())
+
+        val blocked = CompletableDeferred<Unit>()
+        gate = blocked
+        vm.onFromChange(2)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        vm.send()
+        blocked.complete(Unit)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.result is ComposeResult.Sent)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
     }
 
     @Test

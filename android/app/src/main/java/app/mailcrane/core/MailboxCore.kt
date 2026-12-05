@@ -604,12 +604,12 @@ class UniffiMailboxCore(
     private val background = CoroutineScope(SupervisorJob() + io)
     private val replays = ConcurrentHashMap<Long, Job>()
 
+    override fun pushLocalChangesSoon(accountId: Long) = replaySoon(accountId)
+
     /**
      * Sends the account's queued actions to the server now, then again with back-off while some are
      * left (offline, or the server busy). One loop per account; a newer action restarts it.
      */
-    override fun pushLocalChangesSoon(accountId: Long) = replaySoon(accountId)
-
     private fun replaySoon(
         accountId: Long,
         firstDelayMs: Long = 0,

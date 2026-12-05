@@ -52,7 +52,6 @@ import app.mailcrane.core.AccountDetails
 import app.mailcrane.core.AccountDetailsCore
 import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.AccountSummary
-import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.SignInKind
@@ -70,6 +69,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -258,11 +258,17 @@ internal fun PageViewModels(
 @Composable
 private fun unsentWarning(accountId: Long): String? {
     val page = accountPageViewModel(accountId)
-    LaunchedEffect(page) { page.countUnsent() }
+    // Until this opening's count is in, the warning says they may be lost: Remove works at once, and the page's
+    // count may be missing or old.
+    var counted by remember { mutableStateOf(false) }
+    LaunchedEffect(page) {
+        page.countUnsent()
+        counted = true
+    }
     val read by page.state.collectAsStateWithLifecycle()
     val unsent = read.unsent
     return when {
-        read.unsentUnknown -> stringResource(R.string.accounts_remove_unsent_unknown)
+        !counted || read.unsentUnknown -> stringResource(R.string.accounts_remove_unsent_unknown)
         unsent != null && unsent > 0 -> pluralStringResource(R.plurals.accounts_remove_unsent, unsent, unsent)
         else -> null
     }
@@ -563,7 +569,10 @@ class AccountPageViewModel
             val unsent =
                 try {
                     core.unsentCount(accountId)
-                } catch (_: OutboxFailure) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Not only OutboxFailure: any failure says it's unknown rather than end the page.
                     null
                 }
             _state.update { it.copy(unsent = unsent, unsentUnknown = unsent == null) }

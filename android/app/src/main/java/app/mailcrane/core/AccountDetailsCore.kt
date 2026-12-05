@@ -29,8 +29,5 @@ class UniffiAccountDetailsCore(
         withContext(io) { accountDetails(dbPath, accountId) }
 
     override suspend fun unsentCount(accountId: Long): Int =
-        withContext(io) { listOutbox(dbPath, accountId).count { it.state in UNSENT } }
+        withContext(io) { outboxUnsentCount(dbPath, accountId).toInt() }
 }
-
-/** The Outbox states whose message is lost with its account (#1462). */
-private val UNSENT = setOf(OutboxEntryState.QUEUED, OutboxEntryState.SENDING, OutboxEntryState.FAILED)
