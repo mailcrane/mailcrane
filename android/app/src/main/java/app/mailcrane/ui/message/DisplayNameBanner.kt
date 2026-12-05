@@ -20,6 +20,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.DisplayNameWarning
+import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrIsolate
 
 /**
  * Warns above the body when the From name shows an address or domain from another organisation
@@ -55,7 +57,12 @@ internal fun DisplayNameBanner(warning: DisplayNameWarning?) {
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = stringResource(R.string.message_display_name_warning, warning.claimed, warning.actual),
+                    text =
+                        stringResource(
+                            R.string.message_display_name_warning,
+                            isolate(warning.claimed),
+                            ltrIsolate(warning.actual),
+                        ),
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }

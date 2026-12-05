@@ -51,6 +51,7 @@ import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.text.isolate
 
 /** Indent per folder level, as in the drawer. */
 private val LEVEL_INDENT = 16.dp
@@ -163,7 +164,7 @@ fun ManageFoldersContent(
         is FolderDialog.Create ->
             NameDialog(
                 title =
-                    dialog.parent?.let { stringResource(R.string.folders_new_in, folderName(it)) }
+                    dialog.parent?.let { stringResource(R.string.folders_new_in, isolate(folderName(it))) }
                         ?: stringResource(R.string.folders_new),
                 initial = "",
                 confirm = stringResource(R.string.folders_create),
@@ -173,7 +174,7 @@ fun ManageFoldersContent(
             )
         is FolderDialog.Rename ->
             NameDialog(
-                title = stringResource(R.string.folders_rename_title, folderName(dialog.folder)),
+                title = stringResource(R.string.folders_rename_title, isolate(folderName(dialog.folder))),
                 initial = dialog.folder.displayName,
                 confirm = stringResource(R.string.folders_rename),
                 state = state,
@@ -213,7 +214,7 @@ private fun FolderRow(
                     IconButton(onClick = { menu = true }, modifier = Modifier.testTag("folder-menu-${folder.id}")) {
                         Icon(
                             painterResource(R.drawable.ic_mc_more),
-                            contentDescription = stringResource(R.string.folders_actions_for, name),
+                            contentDescription = stringResource(R.string.folders_actions_for, isolate(name)),
                         )
                     }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -304,7 +305,7 @@ private fun MoveDialog(
     var chosen by rememberSaveable { mutableStateOf<Long?>(-1L) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.folders_move_title, folderName(dialog.folder))) },
+        title = { Text(stringResource(R.string.folders_move_title, isolate(folderName(dialog.folder)))) },
         text = {
             Column(
                 Modifier
@@ -364,7 +365,7 @@ private fun DeleteDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.folders_delete_title, folderName(folder))) },
+        title = { Text(stringResource(R.string.folders_delete_title, isolate(folderName(folder)))) },
         text = {
             Column {
                 Text(stringResource(R.string.folders_delete_explain))

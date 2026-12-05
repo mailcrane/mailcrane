@@ -25,6 +25,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.UnsubscribeInfo
+import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrIsolate
 
 /**
  * An unsubscribe email that can be sent straight away from account [from] (#1057): the dialog's Send calls
@@ -108,12 +110,12 @@ internal fun UnsubscribeDialog(
     if (method == UnsubscribeMethod.EMAIL && email != null && to != null) {
         AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text(stringResource(R.string.unsubscribe_confirm_title, sender)) },
+            title = { Text(stringResource(R.string.unsubscribe_confirm_title, isolate(sender))) },
             text = {
                 // What will be sent, as the sender's header has it: the user sees it before one tap sends it from
                 // their account (#1089 review).
-                val intro = stringResource(R.string.unsubscribe_send_text, to, email.from)
-                val subject = stringResource(R.string.unsubscribe_send_subject, email.subject)
+                val intro = stringResource(R.string.unsubscribe_send_text, ltrIsolate(to), ltrIsolate(email.from))
+                val subject = stringResource(R.string.unsubscribe_send_subject, isolate(email.subject))
                 val body = if (email.body.isBlank()) "" else "\n" + email.body
                 Text(
                     "$intro\n\n$subject$body",
@@ -142,14 +144,15 @@ internal fun UnsubscribeDialog(
             UnsubscribeMethod.ONE_CLICK ->
                 stringResource(
                     R.string.unsubscribe_how_one_click,
-                    unsubscribeHost(info.webUrl),
+                    isolate(unsubscribeHost(info.webUrl)),
                 )
-            UnsubscribeMethod.EMAIL -> stringResource(R.string.unsubscribe_how_email, info.mailto?.address.orEmpty())
-            UnsubscribeMethod.WEB -> stringResource(R.string.unsubscribe_how_web, unsubscribeHost(info.webUrl))
+            UnsubscribeMethod.EMAIL ->
+                stringResource(R.string.unsubscribe_how_email, ltrIsolate(info.mailto?.address.orEmpty()))
+            UnsubscribeMethod.WEB -> stringResource(R.string.unsubscribe_how_web, isolate(unsubscribeHost(info.webUrl)))
         }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.unsubscribe_confirm_title, sender)) },
+        title = { Text(stringResource(R.string.unsubscribe_confirm_title, isolate(sender))) },
         text = { Text(explanation) },
         confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(R.string.unsubscribe_button)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.unsubscribe_cancel)) } },

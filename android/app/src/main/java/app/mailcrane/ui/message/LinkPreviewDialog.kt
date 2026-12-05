@@ -20,6 +20,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.LinkWarning
+import app.mailcrane.ui.text.isolate
 
 /**
  * Shows where a link goes before it opens (M5-07). Everything shown, the host and each warning,
@@ -78,9 +79,10 @@ private fun warningText(
         LinkWarning.UnsupportedScheme -> stringResource(R.string.link_warning_unsupported)
         LinkWarning.MixedScript -> stringResource(R.string.link_warning_mixed_script)
         LinkWarning.LookalikeHost -> stringResource(R.string.link_warning_lookalike)
-        is LinkWarning.TextHostMismatch -> stringResource(R.string.link_warning_mismatch, warning.textHost, host)
+        is LinkWarning.TextHostMismatch ->
+            stringResource(R.string.link_warning_mismatch, isolate(warning.textHost), isolate(host))
         LinkWarning.IpAddress -> stringResource(R.string.link_warning_ip)
-        LinkWarning.UserInfo -> stringResource(R.string.link_warning_userinfo, host)
+        LinkWarning.UserInfo -> stringResource(R.string.link_warning_userinfo, isolate(host))
         LinkWarning.Http -> stringResource(R.string.link_warning_http)
         LinkWarning.TooLong -> stringResource(R.string.link_warning_too_long)
     }

@@ -36,7 +36,7 @@ class UnsubscribeDialogTest {
         var confirmed = 0
         compose.setContent { MailcraneTheme { UnsubscribeAction(info, busy = false, onConfirm = { confirmed++ }) } }
         compose.onNodeWithText("Unsubscribe").performClick()
-        compose.onNodeWithText("Unsubscribe from news@example.net?").assertIsDisplayed()
+        compose.onNodeWithText("Unsubscribe from \u2068news@example.net\u2069?").assertIsDisplayed()
         compose.onNodeWithText("lists.example.net", substring = true).assertIsDisplayed()
         assertEquals(0, confirmed)
         compose.onNodeWithText("Cancel").performClick()
@@ -58,7 +58,9 @@ class UnsubscribeDialogTest {
                 UnsubscribeDialog(info.copy(oneClick = false), UnsubscribeMethod.EMAIL, onConfirm = {}, onDismiss = {})
             }
         }
-        compose.onNodeWithText("prepare an email to unsub@example.net", substring = true).assertIsDisplayed()
+        compose
+            .onNodeWithText("prepare an email to \u2066unsub@example.net\u2069", substring = true)
+            .assertIsDisplayed()
     }
 
     @Test

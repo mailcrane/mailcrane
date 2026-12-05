@@ -443,7 +443,7 @@ class SignInAgainTest {
                 )
             }
         }
-        compose.onNodeWithText("For ann@example.org on imap.example.org").assertExists()
+        compose.onNodeWithText("For \u2068ann@example.org\u2069 on \u2068imap.example.org\u2069").assertExists()
         compose.onNodeWithText("The server didn’t accept it.").assertExists()
         compose.onNodeWithText("Save").assertIsNotEnabled()
         compose.onNodeWithTag("update-password-field").performTextInput("new-s3cret")

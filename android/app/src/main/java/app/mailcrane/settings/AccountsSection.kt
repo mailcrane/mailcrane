@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.ui.components.AccountDot
+import app.mailcrane.ui.text.ownDirection
 
 /** Up to this many accounts show as rows on the top level; more collapse into one "Accounts (N)" row (#774). */
 const val ACCOUNT_ROWS_MAX = 4
@@ -57,8 +58,9 @@ internal fun AccountRows(
     accounts.forEach { account ->
         ListItem(
             leadingContent = { AccountDot(account.color.toInt()) },
-            headlineContent = { Text(accountName(account)) },
-            supportingContent = if (showsAddressApart(account)) ({ Text(account.email) }) else null,
+            headlineContent = { Text(accountName(account), style = ownDirection()) },
+            supportingContent =
+                if (showsAddressApart(account)) ({ Text(account.email, style = ownDirection()) }) else null,
             modifier =
                 Modifier
                     .clickable(onClickLabel = openLabel) { onOpen(account.id) }

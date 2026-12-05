@@ -332,7 +332,10 @@ class MessageHeaderLargeTextTest {
             toggle.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
         )
         // Expanded is today's header: "From Name <address>".
-        compose.onNodeWithText("From Test Sender <sender@example.org>", useUnmergedTree = true).assertExists()
+        // The name and address each in their own isolate (#1449).
+        compose
+            .onNodeWithText("From \u2068Test Sender\u2069 \u2066<sender@example.org>\u2069", useUnmergedTree = true)
+            .assertExists()
         compose.assertAccessible("message at 320 dp and 2.0, expanded header")
 
         restore.emulateSavedInstanceStateRestore()

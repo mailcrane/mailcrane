@@ -41,6 +41,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
+import app.mailcrane.ui.text.isolate
 
 /**
  * A To, Cc or Bcc field. Finished addresses show as chips; invalid ones use the error colour and an
@@ -133,11 +134,11 @@ private fun RecipientChipView(
     val invalid = !chip.isValid
     val description =
         if (invalid) {
-            stringResource(R.string.compose_recipient_invalid, chip.label)
+            stringResource(R.string.compose_recipient_invalid, isolate(chip.label))
         } else {
             chip.email.takeIf { chip.name.isNotBlank() }?.let { "${chip.name}, $it" } ?: chip.label
         }
-    val removeLabel = stringResource(R.string.compose_remove_recipient, chip.label)
+    val removeLabel = stringResource(R.string.compose_remove_recipient, isolate(chip.label))
     InputChip(
         selected = false,
         onClick = {},

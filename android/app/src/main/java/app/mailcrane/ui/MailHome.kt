@@ -49,6 +49,7 @@ import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.folders.MailboxScreen
 import app.mailcrane.ui.message.UnsubscribeResultsViewModel
+import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import java.io.Serializable
@@ -124,7 +125,7 @@ fun MailHome(
                 } else {
                     resources.getString(
                         R.string.compose_sent_partly,
-                        result.rejected.joinToString(", "),
+                        result.rejected.joinToString(", ") { ltrIsolate(it) },
                     )
                 }
         }

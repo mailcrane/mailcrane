@@ -18,6 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.contacts.RecipientSuggestion
+import app.mailcrane.ui.text.ownDirection
 
 /** Suggested recipients under the field being typed in (M2-08); tapping one adds it as a chip. */
 @Composable
@@ -32,8 +33,8 @@ internal fun RecipientSuggestions(
         Column {
             suggestions.forEach { s ->
                 ListItem(
-                    headlineContent = { Text(s.name.ifBlank { s.email }) },
-                    supportingContent = if (s.name.isBlank()) null else ({ Text(s.email) }),
+                    headlineContent = { Text(s.name.ifBlank { s.email }, style = ownDirection()) },
+                    supportingContent = if (s.name.isBlank()) null else ({ Text(s.email, style = ownDirection()) }),
                     modifier = Modifier.clickable { onPick(s) },
                 )
             }
