@@ -29,7 +29,7 @@ internal fun accountLabel(account: AccountSummary): String = nameAndAddress(acco
 /** An identity is listed by its address; `*@domain` is a pattern, never an address to pick. */
 private fun IdentitySummary.pickable(): Boolean = !isWildcard && !email.startsWith("*")
 
-private fun same(
+internal fun same(
     a: ComposeIdentity?,
     b: ComposeIdentity?,
 ): Boolean = a?.identityId == b?.identityId && a?.email.equals(b?.email, ignoreCase = true)

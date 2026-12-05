@@ -25,6 +25,10 @@
     <string name="compose_error_sender_not_identity">This From address isn’t one of this account’s identities, so it can’t send. Choose another From address.</string>
     <!-- Outbox row: not sent because the account can't send from the message's From address (#1661). -->
     <string name="outbox_failed_sender">Not sent: this account can’t send from the message’s From address. Edit it to choose another From address.</string>
+    <!-- Compose: signing was asked for, but the From address is an alias of the account with no OpenPGP key of its own, so it can't be signed as that address (#1661, #1677). -->
+    <string name="compose_error_no_key_for_alias">This From address has no key of its own, so the message can’t be signed as it. Send it unsigned, or send from your main address.</string>
+    <!-- Outbox row: not sent because it was to be signed as an alias address that has no OpenPGP key of its own (#1661, #1677). -->
+    <string name="outbox_failed_no_key_for_alias">Not sent: this From address has no key of its own to sign with. Edit it to send unsigned, or from your main address.</string>
     <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
     <string name="compose_title_reply">Reply</string>
     <string name="compose_title_reply_all">Reply all</string>

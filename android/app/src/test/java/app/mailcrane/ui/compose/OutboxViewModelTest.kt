@@ -397,6 +397,10 @@ class OutboxViewModelTest {
             app.mailcrane.R.string.outbox_failed_sender,
             outboxStatus(entry(1, OutboxEntryState.FAILED, "invalid_sender")),
         )
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_no_key_for_alias,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "no_key_for_alias")),
+        )
         // Retry is offered except where it can only fail again.
         assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "auth")))
         assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "missing_credentials")))

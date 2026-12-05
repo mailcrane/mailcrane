@@ -491,6 +491,7 @@ internal fun outboxStatus(entry: OutboxEntry): Int =
                 "recipients_rejected" -> R.string.outbox_failed_recipients
                 "too_large" -> R.string.outbox_failed_too_large
                 "invalid_sender" -> R.string.outbox_failed_sender
+                "no_key_for_alias" -> R.string.outbox_failed_no_key_for_alias
                 else -> R.string.outbox_failed
             }
     }

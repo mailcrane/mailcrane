@@ -563,6 +563,7 @@ internal fun errorText(error: ComposeError): Int =
         ComposeError.ACCOUNT_NOT_FOUND -> R.string.compose_error_account_not_found
         ComposeError.INVALID_SENDER -> R.string.compose_error_invalid_sender
         ComposeError.SENDER_NOT_IDENTITY -> R.string.compose_error_sender_not_identity
+        ComposeError.NO_KEY_FOR_ALIAS -> R.string.compose_error_no_key_for_alias
         ComposeError.MISSING_CREDENTIALS -> R.string.compose_error_missing_credentials
         ComposeError.NO_SERVER -> R.string.compose_error_no_server
         ComposeError.SIGN_IN_AGAIN -> R.string.compose_error_sign_in_again

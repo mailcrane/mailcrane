@@ -82,6 +82,9 @@ enum class ComposeError {
 
     /** The From address is no identity of the account, so the core won't send from it (#1661). */
     SENDER_NOT_IDENTITY,
+
+    /** Signing was asked for From, an identity alias with no OpenPGP key of its own (#1661, #1677). */
+    NO_KEY_FOR_ALIAS,
     MISSING_CREDENTIALS,
 
     /** The account is kept on this device only and has no mail server to send through (#1493). */
@@ -350,7 +353,10 @@ class ComposeViewModel
             }
             if (draft != null) {
                 if (_state.value.openedDraft != draft) openDraft(draft)
-            } else if (prefill == null) {
+            } else if (prefill != null) {
+                // Starts as the default identity too, like any new message, but with no signature (#1680 review).
+                if (_state.value.identity == null) pickDefaultIdentity(accountId)
+            } else {
                 if (reply != null && _state.value.prefilledFor != reply) prefill(reply)
                 if (reply == null && !_state.value.signatureAdded) {
                     // A new message starts as the account's default identity, with its signature (#1661).
@@ -782,6 +788,20 @@ class ComposeViewModel
             }
         }
 
+        /**
+         * Chooses [accountId]'s default identity without touching the signature (#1661), for a prefilled message.
+         * Dropped if From or the identity changed meanwhile (any newer lookup).
+         */
+        private fun pickDefaultIdentity(accountId: Long) {
+            val generation = signatureGeneration
+            viewModelScope.launch {
+                identitiesOf(accountId)
+                val chosen = defaultIdentityOf(accountId) ?: return@launch
+                if (generation != signatureGeneration || _state.value.fromAccountId != accountId) return@launch
+                _state.update { if (it.identity == null) it.withIdentity(accountId, chosen) else it }
+            }
+        }
+
         /** Fills the screen with the core's reply draft: recipients as chips, subject, quoted body. */
         private fun prefill(reply: ReplyRequest) {
             _state.update { it.copy(prefilledFor = reply, signatureAdded = true) }
@@ -854,7 +874,7 @@ class ComposeViewModel
          */
         fun onFromChoice(choice: FromChoice) {
             val s = _state.value
-            if (choice.accountId == s.fromAccountId && choice.identity == s.identity) {
+            if (choice.accountId == s.fromAccountId && same(choice.identity, s.identity)) {
                 _state.update { it.copy(error = null) }
                 return
             }
@@ -1523,7 +1543,7 @@ internal fun SendFailure.toComposeError(): ComposeError =
         // come back; the security controls bring their own messages.
         is SendFailure.MissingKeys, is SendFailure.NoOwnKey, is SendFailure.KeyUnavailable ->
             ComposeError.UNEXPECTED
-        is SendFailure.NoKeyForAlias -> ComposeError.UNEXPECTED
+        is SendFailure.NoKeyForAlias -> ComposeError.NO_KEY_FOR_ALIAS
     }
 
 /** Most recipient suggestions shown at once. */

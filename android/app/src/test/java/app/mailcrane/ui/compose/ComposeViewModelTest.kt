@@ -2304,6 +2304,38 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aPrefilledMessageStartsAsTheDefaultIdentityWithoutASignature() {
+        // #1680 review: an unsubscribe mail (a prefill) is a new message too, so it starts as the default identity.
+        val vm =
+            ComposeViewModel(identityCore(), FakeAppSettings()).apply {
+                start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe"))
+            }
+        val s = vm.state.value
+        assertEquals(annId, s.identity)
+        assertEquals("", s.body)
+    }
+
+    @Test
+    fun theChosenIdentityInAnotherCaseIsStillTheSameLine() {
+        // #1680 review: the picker matches an identity ignoring the address's case, and so does choosing it.
+        val vm = started(identityCore())
+        val line = vm.state.value.fromChoices.first { it.identity == annId }
+        vm.onFromChoice(line.copy(identity = annId.copy(email = "ANN@example.org")))
+        assertEquals(annId, vm.state.value.identity)
+    }
+
+    @Test
+    fun signingAsAKeylessAliasSaysSoInPlainWords() {
+        // #1661, #1677: the core won't sign as an alias without a key of its own; the user is told what to do.
+        val core = identityCore().apply { outcome = { throw SendFailure.NoKeyForAlias() } }
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeError.NO_KEY_FOR_ALIAS, vm.state.value.error)
+        assertEquals(R.string.compose_error_no_key_for_alias, errorText(ComposeError.NO_KEY_FOR_ALIAS))
+    }
+
+    @Test
     fun anInvalidSenderWithoutAnIdentityKeepsTheAccountText() {
         val core = FakeCore().apply { outcome = { throw SendFailure.InvalidSender() } }
         val vm = started(core)
