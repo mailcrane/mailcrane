@@ -21,11 +21,12 @@ sealed interface ConversationItem {
         override val key: Any get() = message.id
     }
 
-    /** [count] collapsed messages in a row, from [firstId] on, shown as one "N earlier messages" row. */
+    /** Collapsed messages in a row, [ids] in order, shown as one "N earlier messages" row. */
     data class Fold(
-        val firstId: Long,
-        val count: Int,
+        val ids: List<Long>,
     ) : ConversationItem {
+        val firstId: Long get() = ids.first()
+        val count: Int get() = ids.size
         override val key: Any get() = "fold-$firstId"
     }
 }
@@ -46,7 +47,8 @@ internal const val FOLD_MIN = 4
 /**
  * What a conversation shows (#1383), in order. A message in [expanded] shows in full. The first message always
  * has a row of its own. After it, [FOLD_MIN] or more collapsed messages in a row fold into one [ConversationItem.Fold],
- * unless that fold's first id is in [revealedFolds]; shorter runs show as collapsed rows.
+ * unless one of them is in [revealedFolds] (a fold the user opened, or a message they collapsed); shorter runs show
+ * as collapsed rows.
  */
 fun conversationItems(
     messages: List<MessageSummary>,
@@ -57,8 +59,8 @@ fun conversationItems(
     val run = ArrayList<MessageSummary>()
 
     fun endRun() {
-        if (run.size >= FOLD_MIN && run[0].id !in revealedFolds) {
-            items += ConversationItem.Fold(run[0].id, run.size)
+        if (run.size >= FOLD_MIN && run.none { it.id in revealedFolds }) {
+            items += ConversationItem.Fold(run.map { it.id })
         } else {
             run.forEach { items += ConversationItem.Collapsed(it) }
         }
