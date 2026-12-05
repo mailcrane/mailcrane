@@ -382,6 +382,13 @@ async fn mx_never_asks_a_public_or_hosting_suffix() {
             "mx.a.go.dyndns.org",
             &["dyndns.org", "go.dyndns.org", "a.go.dyndns.org"],
         ),
+        // #1651: a private suffix only the Public Suffix List names.
+        ("mx.x.github.io", &["github.io", "x.github.io"]),
+        (
+            "mx.Home.Synology.ME.",
+            &["synology.me", "home.synology.me"],
+        ),
+        ("github.io", &["github.io"]),
         ("info.zz", &["info.zz"]),
         ("herokuapp.com", &["herokuapp.com"]),
         ("duckdns.org", &["duckdns.org"]),
@@ -416,6 +423,22 @@ async fn mx_never_asks_a_public_or_hosting_suffix() {
         }
         let seen = http.seen();
         assert_eq!(seen, [OWN_URLS, OWN_URLS].concat(), "{exchange}");
+    }
+}
+
+/// #1651: a tenant of a private suffix (`alice.github.io`) or a wildcard's
+/// exception (`www.ck`) is a registrable domain: its own autoconfig is
+/// asked as for any other.
+#[tokio::test]
+async fn a_tenant_of_a_private_suffix_asks_its_own_autoconfig() {
+    for domain in ["alice.github.io", "foo.synology.me", "www.ck"] {
+        let url = format!("https://autoconfig.{domain}/mail/config-v1.1.xml");
+        let http = FakeHttp::default().page(&url, BASIC);
+        let found = discover_with(&format!("ana@{domain}"), &http, &FakeDns::default())
+            .await
+            .unwrap_or_else(|e| panic!("{domain}: {e:?}"));
+        assert_eq!(found[0].source, Source::Autoconfig, "{domain}");
+        assert_eq!(http.seen().first().map(String::as_str), Some(url.as_str()));
     }
 }
 
@@ -462,6 +485,12 @@ async fn a_suffix_as_the_address_domain_asks_no_autoconfig_host() {
         // Below a nested hosting suffix, where a tenant may start deeper.
         "a.run.app",
         "compute-1.amazonaws.com",
+        // #1651: suffixes only the Public Suffix List names.
+        "github.io",
+        "GitHub.IO",
+        "synology.me",
+        "pythonanywhere.com",
+        "foo.ck",
     ] {
         let lower = domain.to_ascii_lowercase();
         let url = format!("https://autoconfig.{lower}/mail/config-v1.1.xml");

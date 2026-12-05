@@ -9,12 +9,11 @@
 //!   `autoconfig.info.pl` or `autoconfig.herokuapp.com` can't name the
 //!   servers the user's password goes to (#1181). The common dynamic-DNS
 //!   and free-subdomain suffixes (`duckdns.org`, `ddns.net`, `myshopify.com`,
-//!   `uk.net`) are listed too (#1257). Known gap: a private suffix of the
-//!   Public Suffix List that we don't list (`pythonanywhere.com`,
-//!   `github.io`) counts as one registrant, so `autoconfig.<that suffix>`
-//!   can still be fetched. The list is bundled since #1263 but this gate
-//!   doesn't read it yet (#1651); a shared domain the list doesn't name
-//!   either (FreeDNS's `mooo.com`) stays open even then;
+//!   `uk.net`) are listed too (#1257), and every suffix of the bundled
+//!   Public Suffix List, private ones included (`github.io`,
+//!   `pythonanywhere.com`, #1651), counts as a suffix too. Known gap: a
+//!   shared domain the list doesn't name (FreeDNS's `mooo.com`) still
+//!   counts as one registrant;
 //! - the **ISPDB domain**, looked up in the bundled ISPDB only
 //!   ([`ispdb_domain`]), a best guess that still finds providers under
 //!   country TLDs we don't list (`mxs.mail.ru` → `mail.ru`). The ISPDB is
@@ -34,10 +33,17 @@ use super::{
 /// generic second label under a two-letter TLD
 /// ([`auth::is_multi_part_suffix`], `info.pl`, `com.de`), or a name below a
 /// nested hosting suffix ([`org::under_nested_hosting`], `a.run.app`), where
-/// a tenant may start at any depth. Suffixes we don't list (`waw.pl`,
-/// `pythonanywhere.com`, `github.io`) aren't caught: the bundled Public
-/// Suffix List (`auth::is_public_suffix`, #1263) isn't read here yet (#1651).
+/// a tenant may start at any depth, or any suffix of the bundled Public
+/// Suffix List ([`auth::is_public_suffix`], #1651), private ones included
+/// (`github.io`, `pythonanywhere.com`, `waw.pl`). A single label, an empty
+/// name or one the list can't read counts as a suffix too, so it fails
+/// closed.
 pub(crate) fn is_suffix(d: &str) -> bool {
+    is_hand_listed_suffix(d) || auth::is_public_suffix(d)
+}
+
+/// [`is_suffix`] without the Public Suffix List: only our own lists.
+pub(crate) fn is_hand_listed_suffix(d: &str) -> bool {
     let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
     org::is_listed_suffix(&d) || auth::is_multi_part_suffix(&d) || org::under_nested_hosting(&d)
 }
@@ -47,9 +53,10 @@ pub(crate) fn is_suffix(d: &str) -> bool {
 /// known ([`org::known_registrable_domain`], the rule JMAP credentials use),
 /// it isn't at or under a shared hosting suffix we list, and it isn't a
 /// suffix itself. `None` otherwise (an unknown TLD, `mx.example.info.pl`,
-/// `x.y.run.app`, an IP address), and then nothing is fetched. A private
-/// suffix we don't list under a listed TLD (`pythonanywhere.com`) still
-/// passes; the common dynamic-DNS ones (`duckdns.org`) don't (#1257).
+/// `x.y.run.app`, an IP address), and then nothing is fetched. Nor is
+/// anything under a private suffix of the Public Suffix List
+/// (`mx.x.github.io`), whose registrable domain we see as the suffix itself
+/// (#1651).
 pub fn network_domain(exchange: &str) -> Option<String> {
     org::known_registrable_domain(exchange).filter(|d| valid_host(d) && !is_suffix(d))
 }
@@ -138,12 +145,48 @@ mod tests {
             "info.pl",
             "herokuapp.com",
             "co.uk",
+            // #1651: a private suffix of the Public Suffix List.
+            "github.io",
+            "GitHub.IO.",
             "localhost",
             "bad_label.example",
             "192.0.2.1",
             "x.compute-1.amazonaws.com",
         ] {
             assert_eq!(i(none), None, "{none}");
+        }
+    }
+
+    /// #1651: a suffix that only the Public Suffix List names, private
+    /// (`github.io`), wildcard (`*.ck`) or in Unicode, is a suffix too; a
+    /// name below it, or a wildcard's exception (`!www.ck`), isn't.
+    #[test]
+    fn suffixes_of_the_public_suffix_list() {
+        for yes in [
+            "github.io",
+            "GitHub.IO.",
+            "synology.me",
+            "pythonanywhere.com",
+            "foo.ck",
+            "個人.香港",
+            "xn--gmqw5a.xn--j6w193g",
+            "co.uk",
+            "herokuapp.com",
+            "a.run.app",
+        ] {
+            assert!(is_suffix(yes), "{yes}");
+        }
+        for no in [
+            "alice.github.io",
+            "Alice.GitHub.IO.",
+            "foo.synology.me",
+            "www.ck",
+            "example.個人.香港",
+            "example.xn--gmqw5a.xn--j6w193g",
+            "example.org",
+            "example.co.uk",
+        ] {
+            assert!(!is_suffix(no), "{no}");
         }
     }
 

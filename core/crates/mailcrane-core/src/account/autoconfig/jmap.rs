@@ -509,7 +509,14 @@ mod tests {
     #[tokio::test]
     async fn a_suffix_domain_gets_no_well_known_probe() {
         // #1181, #1257: a stranger can claim a host there.
-        for domain in ["herokuapp.com", "co.uk", "duckdns.org"] {
+        for domain in [
+            "herokuapp.com",
+            "co.uk",
+            "duckdns.org",
+            // #1651: only the Public Suffix List names these.
+            "github.io",
+            "synology.me",
+        ] {
             let http = FakeProbe::default();
             let dns = FakeDns::default();
             assert_eq!(lookup_jmap(domain, &http, &dns, far()).await.ok(), None);
@@ -526,6 +533,9 @@ mod tests {
         assert!(!same_site("example.org", "badexample.org"));
         // Two tenants of a hosting suffix are two owners.
         assert!(!same_site("a.herokuapp.com", "b.herokuapp.com"));
+        // And of a private suffix only the Public Suffix List names (#1651).
+        assert!(!same_site("a.github.io", "b.github.io"));
+        assert!(same_site("alice.github.io", "jmap.alice.github.io"));
         assert!(!same_site("example.org", "192.0.2.1"));
         assert!(!same_site("example.org", ""));
     }

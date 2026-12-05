@@ -13,9 +13,9 @@
 //! place and changes nothing locally.
 
 use crate::account::autoconfig::dns::{parse_srv, RecordType};
-use crate::account::autoconfig::mx::is_suffix;
+use crate::account::autoconfig::mx::{is_hand_listed_suffix, is_suffix};
 use crate::account::autoconfig::DnsResolver;
-use mailcrane_mime::org;
+use mailcrane_mime::{auth, org};
 pub use mailcrane_sieve::script::Extensions;
 use mailcrane_sieve::script::{self, Field, Flag, Moving, ScriptRule, Test};
 pub use mailcrane_sieve::{Secret, SieveError};
@@ -312,23 +312,27 @@ fn needs_check(state: Option<&ServerRules>, script_hash: Option<&str>, now: i64)
 ///
 /// 1. the IMAP host itself;
 /// 2. the address's domain or a host under it, unless that domain is itself
-///    a public suffix as far as we can tell ([`is_suffix`]: `co.uk`,
-///    `herokuapp.com`), which then covers only itself;
+///    a public suffix ([`is_suffix`]: `co.uk`, `herokuapp.com`, and since
+///    #1651 every suffix of the Public Suffix List, such as `github.io`),
+///    which then covers only itself;
 /// 3. a host at or under the IMAP host's parent that has the same
 ///    registrable domain as the IMAP host, when the public suffix above it
-///    is positively known ([`org::known_registrable_domain`], the rule JMAP
-///    credentials use): `sieve.example.co.uk` for `imap.example.co.uk`, but
-///    never `evil.co.uk`, nor another tenant of a hosting suffix
+///    is positively known ([`site`]: [`org::known_registrable_domain`], the
+///    rule JMAP credentials use, or below a suffix only the Public Suffix
+///    List names, #1651): `sieve.example.co.uk` for `imap.example.co.uk`
+///    and `sieve.alice.github.io` for `mail.alice.github.io`, but never
+///    `evil.co.uk`, nor another tenant of a hosting suffix
 ///    (`mallory.herokuapp.com` for `tenant.herokuapp.com`), nor of a
-///    private suffix our lists miss (`mallory.pythonanywhere.com` for
-///    `mail.alice.pythonanywhere.com`).
+///    private suffix (`mallory.pythonanywhere.com` for
+///    `mail.alice.pythonanywhere.com`, `evil.github.io` for
+///    `alice.github.io`).
 ///
 /// All three names are compared lowercase with one trailing dot removed.
 /// An IMAP host that is a suffix, an IP address, or under a suffix we don't
 /// list (`imap.example.fr`, `mail.tenant.herokuapp.com`, `a.run.app`)
 /// trusts only itself. That fails closed on purpose: the fallback to the
 /// IMAP host on port 4190 in [`endpoints`] still finds a server that lives
-/// there. The bundled Public Suffix List (#1263) isn't read here yet (#1651).
+/// there.
 fn trusted_target(target: &str, login: &SieveLogin) -> bool {
     let norm = |name: &str| {
         let n = name.to_ascii_lowercase();
@@ -352,7 +356,7 @@ fn trusted_target(target: &str, login: &SieveLogin) -> bool {
     if !domain.is_empty() && (t == domain || (!is_suffix(&domain) && under(&domain))) {
         return true;
     }
-    let Some(r) = org::known_registrable_domain(&imap).filter(|r| !is_suffix(r)) else {
+    let Some(r) = site(&imap) else {
         return false;
     };
     // Our lists miss private suffixes under a listed TLD
@@ -366,8 +370,25 @@ fn trusted_target(target: &str, login: &SieveLogin) -> bool {
         imap.split_once('.')
             .map_or(r.as_str(), |(_, parent)| parent)
     };
-    (t == anchor || under(anchor))
-        && org::known_registrable_domain(&t).as_deref() == Some(r.as_str())
+    (t == anchor || under(anchor)) && site(&t).as_deref() == Some(r.as_str())
+}
+
+/// The registrable domain of a lowercase `host` for [`trusted_target`]'s
+/// third rule: [`org::known_registrable_domain`], unless that is a suffix.
+/// One of our own lists (`herokuapp.com`) gives `None`. One only the
+/// Public Suffix List names (`github.io`, `pythonanywhere.com`) gives the
+/// list's registrable domain under it instead (`alice.github.io` for
+/// `mail.alice.github.io`, #1651), or `None` when there is none.
+fn site(host: &str) -> Option<String> {
+    let r = org::known_registrable_domain(host)?;
+    if !is_suffix(&r) {
+        return Some(r);
+    }
+    if is_hand_listed_suffix(&r) {
+        return None;
+    }
+    let o = auth::org_domain(host);
+    (o.ends_with(&format!(".{r}")) && !is_suffix(&o)).then_some(o)
 }
 
 /// Where to look for the server, in order: a trusted `_sieve._tcp` SRV
