@@ -529,7 +529,11 @@ class ComposeViewModel
             draft.identity?.let { identitiesOf(draft.accountId) }
             _state.update {
                 val saved = bcc.chips.map(::bccKey).toSet()
-                val identityBcc = it.identityBccOf(draft.accountId, draft.identity).map(::bccKey).filter { k -> k in saved }
+                val identityBcc =
+                    it.identityBccOf(draft.accountId, draft.identity).map(::bccKey).filter { k ->
+                        k in
+                            saved
+                    }
                 // Back to a saved draft: carry on writing at its end (#419).
                 it.withOutsideBody(draft.bodyText, cursorAtEnd = true).copy(
                     draftId = id,

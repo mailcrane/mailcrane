@@ -2300,7 +2300,11 @@ class ComposeViewModelTest {
         var s = vm.state.value
         assertEquals(adminId, s.identity)
         assertEquals("\n\n-- \nAdmin desk", s.body)
-        assertEquals("the user's own Bcc stays", listOf("me@example.net", "log@example.org"), s.bcc.chips.map { it.text })
+        assertEquals(
+            "the user's own Bcc stays",
+            listOf("me@example.net", "log@example.org"),
+            s.bcc.chips.map { it.text },
+        )
         assertTrue("the Bcc is shown", s.showCcBcc)
 
         vm.onFromChoice(s.fromChoices[0])
@@ -2323,7 +2327,8 @@ class ComposeViewModelTest {
     fun aReplyToTheAdminAddressStartsAsAdminWithItsBcc() {
         val core =
             identityCore(account = 2).apply {
-                accounts = listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
+                accounts =
+                    listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
                 replyIdentity = adminId
             }
         val vm = ComposeViewModel(core, FakeAppSettings())
@@ -2364,7 +2369,11 @@ class ComposeViewModelTest {
         // Still offered after a switch away, so the reply can go back to the address it was written to.
         vm.onFromChoice(s.fromChoices[2])
         assertEquals(adminId, vm.state.value.identity)
-        assertEquals("sales@example.org", vm.state.value.fromChoices[0].label)
+        assertEquals(
+            "sales@example.org",
+            vm.state.value.fromChoices[0]
+                .label,
+        )
         vm.onFromChoice(vm.state.value.fromChoices[0])
         assertEquals(sales, vm.state.value.identity)
     }
@@ -2374,9 +2383,19 @@ class ComposeViewModelTest {
         val vm = started(identityCore())
         vm.onRecipientInput(RecipientField.BCC, "log@example.org,")
         vm.onFromChoice(vm.state.value.fromChoices[1])
-        assertEquals("not added twice", listOf("log@example.org"), vm.state.value.bcc.chips.map { it.text })
+        assertEquals(
+            "not added twice",
+            listOf("log@example.org"),
+            vm.state.value.bcc.chips
+                .map { it.text },
+        )
         vm.onFromChoice(vm.state.value.fromChoices[0])
-        assertEquals("the user's own", listOf("log@example.org"), vm.state.value.bcc.chips.map { it.text })
+        assertEquals(
+            "the user's own",
+            listOf("log@example.org"),
+            vm.state.value.bcc.chips
+                .map { it.text },
+        )
     }
 
     @Test
@@ -2396,7 +2415,10 @@ class ComposeViewModelTest {
         assertEquals("\n\n-- \nAdmin desk", s.body)
         // Its identity's Bcc is still known as the identity's: a switch takes it out.
         reopened.onFromChoice(s.fromChoices[0])
-        assertTrue(reopened.state.value.bcc.chips.isEmpty())
+        assertTrue(
+            reopened.state.value.bcc.chips
+                .isEmpty(),
+        )
         reopened.onFromChoice(reopened.state.value.fromChoices[1])
         reopened.send()
         assertEquals(adminId, core.sent?.identity)
@@ -2406,12 +2428,20 @@ class ComposeViewModelTest {
     fun changingAccountDropsTheOldIdentityAndItsBcc() {
         val core =
             identityCore().apply {
-                accounts = listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
+                accounts =
+                    listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
             }
         val vm = started(core)
         vm.onFromChoice(vm.state.value.fromChoices[1])
-        assertEquals(listOf("log@example.org"), vm.state.value.bcc.chips.map { it.text })
-        vm.onFromChoice(vm.state.value.fromChoices.single { it.accountId == 2L })
+        assertEquals(
+            listOf("log@example.org"),
+            vm.state.value.bcc.chips
+                .map { it.text },
+        )
+        vm.onFromChoice(
+            vm.state.value.fromChoices
+                .single { it.accountId == 2L },
+        )
         val s = vm.state.value
         assertEquals(2L, s.fromAccountId)
         assertNull(s.identity)

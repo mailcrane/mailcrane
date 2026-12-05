@@ -50,7 +50,12 @@ internal fun fromChoicesOf(
         val stored = identities[account.id].orEmpty()
         val listed =
             stored.filter { it.pickable() }.map {
-                FromChoice(account.id, ComposeIdentity(it.identityId, it.email), nameAndAddress(it.name, it.email), group)
+                FromChoice(
+                    account.id,
+                    ComposeIdentity(it.identityId, it.email),
+                    nameAndAddress(it.name, it.email),
+                    group,
+                )
             }
         // The address a reply or draft matched under a wildcard: offered too, so it can be picked again after a switch.
         val matched =

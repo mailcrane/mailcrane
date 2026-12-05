@@ -487,7 +487,8 @@ private fun FromPicker(
         )
         ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             choices.forEachIndexed { i, choice ->
-                val heads = grouped && choice.identity != null && choices.getOrNull(i - 1)?.accountId != choice.accountId
+                val heads =
+                    grouped && choice.identity != null && choices.getOrNull(i - 1)?.accountId != choice.accountId
                 if (heads) {
                     Text(
                         choice.group,
