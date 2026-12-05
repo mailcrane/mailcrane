@@ -154,7 +154,7 @@ impl FolderSyncer<'_> {
                 break;
             }
         }
-        kept.sort_by(|a, b| (b.details.date, b.id.0).cmp(&(a.details.date, a.id.0)));
+        kept.sort_by_key(|h| std::cmp::Reverse((h.details.date, h.id.0)));
         Ok(kept.into_iter().map(|h| h.id).collect())
     }
 }

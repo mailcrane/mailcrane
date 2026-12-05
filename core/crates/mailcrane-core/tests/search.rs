@@ -366,7 +366,7 @@ async fn server_matches_are_capped_newest_first_and_stay_in_the_folder() {
             (date.details.date, id)
         })
         .collect();
-    want.sort_by(|a, b| (b.0, b.1 .0).cmp(&(a.0, a.1 .0)));
+    want.sort_by_key(|&(date, id)| std::cmp::Reverse((date, id.0)));
     let want: Vec<MessageId> = want.into_iter().map(|(_, id)| id).collect();
     assert_eq!(found.matches, want, "the newest 200, newest first");
     let headers = store

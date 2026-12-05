@@ -170,7 +170,7 @@ impl Store {
                 out.push(from_row(r)?);
             }
         }
-        out.sort_by(|a, b| (b.details.date, b.id.0).cmp(&(a.details.date, a.id.0)));
+        out.sort_by_key(|h| std::cmp::Reverse((h.details.date, h.id.0)));
         out.dedup_by_key(|h| h.id);
         Ok(out)
     }
