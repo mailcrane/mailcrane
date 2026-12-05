@@ -1992,10 +1992,12 @@ async fn handle_uid_text(
                     line.extend_from_slice(format!(" MODSEQ ({})", message.modseq).as_bytes());
                 }
                 if items.contains("INTERNALDATE") {
-                    // Now, like a message that just arrived, so code that
-                    // cares how recent mail is (notifications) can be tested.
+                    // When it was delivered (this run), so code that cares
+                    // how recent mail is (notifications) can be tested, and
+                    // the same in the folder it is copied or moved to.
                     line.extend_from_slice(
-                        format!(" INTERNALDATE \"{}\"", internal_date_now()).as_bytes(),
+                        format!(" INTERNALDATE \"{}\"", internal_date(message.internal_date))
+                            .as_bytes(),
                     );
                 }
                 if items.contains("RFC822.SIZE") {
@@ -2250,11 +2252,8 @@ fn partial_range(items: &str) -> Option<(usize, usize)> {
     Some((start.parse().ok()?, length.parse().ok()?))
 }
 
-fn internal_date_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+/// `secs` since 1970 as an IMAP `date-time` (RFC 3501 §9), in UTC.
+fn internal_date(secs: u64) -> String {
     let days = i64::try_from(secs / 86_400).unwrap_or(0);
     let rem = secs % 86_400;
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
