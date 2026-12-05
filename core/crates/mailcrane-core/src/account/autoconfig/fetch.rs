@@ -5,6 +5,8 @@
 //! [`MAX_XML_BYTES`](super::xml::MAX_XML_BYTES) of body and
 //! [`REQUEST_TIMEOUT`](super::REQUEST_TIMEOUT) per request. Nothing
 //! identifying is sent: no cookies, no `User-Agent`, no `Referer`.
+//! [`HttpFetcher::probe`] makes one such request and follows nothing, for
+//! JMAP discovery (#1652).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::net::TcpStream;
 
 use super::xml::MAX_XML_BYTES;
-use super::{FetchError, HttpFetcher, REQUEST_TIMEOUT};
+use super::{FetchError, HttpFetcher, Probe, REQUEST_TIMEOUT};
 
 /// Fetches over HTTPS with the platform verifier. Tests may add one extra
 /// trusted root; on Android the system's roots are the only ones.
@@ -52,13 +54,16 @@ pub(crate) fn tls_config(extra_roots: &[Vec<u8>]) -> Result<Arc<rustls::ClientCo
     Ok(Arc::new(config))
 }
 
-struct Reply {
-    status: u16,
-    location: Option<String>,
-    body: Vec<u8>,
-}
+/// What autoconfig files are asked for.
+const ACCEPT_XML: &str = "application/xml, text/xml";
+/// What a JMAP probe asks for (RFC 8620 §2).
+const ACCEPT_JSON: &str = "application/json";
 
-async fn get_once(url: &url::Url, extra_roots: &[Vec<u8>]) -> Result<Reply, FetchError> {
+async fn get_once(
+    url: &url::Url,
+    extra_roots: &[Vec<u8>],
+    accept: &'static str,
+) -> Result<Probe, FetchError> {
     if url.scheme() != "https" {
         return Err(FetchError::NotHttps);
     }
@@ -91,7 +96,7 @@ async fn get_once(url: &url::Url, extra_roots: &[Vec<u8>]) -> Result<Reply, Fetc
     };
     let request = Request::get(target)
         .header(hyper::header::HOST, host_header)
-        .header(hyper::header::ACCEPT, "application/xml, text/xml")
+        .header(hyper::header::ACCEPT, accept)
         .body(Empty::<Bytes>::new())
         .map_err(|_| FetchError::Network)?;
     let response = sender
@@ -123,7 +128,7 @@ async fn get_once(url: &url::Url, extra_roots: &[Vec<u8>]) -> Result<Reply, Fetc
         Vec::new()
     };
     driver.abort();
-    Ok(Reply {
+    Ok(Probe {
         status,
         location,
         body,
@@ -133,7 +138,7 @@ async fn get_once(url: &url::Url, extra_roots: &[Vec<u8>]) -> Result<Reply, Fetc
 async fn get_following(url: &url::Url, extra_roots: &[Vec<u8>]) -> Result<Vec<u8>, FetchError> {
     let mut current = url.clone();
     for _ in 0..=3 {
-        let reply = get_once(&current, extra_roots).await?;
+        let reply = get_once(&current, extra_roots, ACCEPT_XML).await?;
         match reply.status {
             200..=299 => return Ok(reply.body),
             301 | 302 | 303 | 307 | 308 => {
@@ -159,6 +164,16 @@ impl HttpFetcher for HttpsFetcher {
         let roots = self.extra_roots.clone();
         async move {
             tokio::time::timeout(REQUEST_TIMEOUT, get_following(&url, &roots))
+                .await
+                .map_err(|_| FetchError::Timeout)?
+        }
+    }
+
+    fn probe(&self, url: &url::Url) -> impl Future<Output = Result<Probe, FetchError>> + Send {
+        let url = url.clone();
+        let roots = self.extra_roots.clone();
+        async move {
+            tokio::time::timeout(REQUEST_TIMEOUT, get_once(&url, &roots, ACCEPT_JSON))
                 .await
                 .map_err(|_| FetchError::Timeout)?
         }
@@ -234,6 +249,47 @@ mod tests {
             .expect("server");
         assert_eq!(
             trusting(&server).get(&url(&server.url("/x"))).await,
+            Err(FetchError::NotHttps)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_probe_follows_nothing_and_sends_no_credentials() {
+        let server = FakeHttps::builder()
+            .status(307)
+            .location("/jmap/session")
+            .start()
+            .await
+            .expect("server");
+        let reply = trusting(&server)
+            .probe(&url(&server.url("/.well-known/jmap")))
+            .await
+            .expect("reply");
+        assert_eq!(reply.status, 307);
+        assert_eq!(reply.location.as_deref(), Some("/jmap/session"));
+        let requests = server.requests().await;
+        assert_eq!(requests.len(), 1, "the redirect isn't followed");
+        assert_eq!(requests[0].target, "/.well-known/jmap");
+        assert_eq!(requests[0].header("accept"), Some("application/json"));
+        for h in ["authorization", "cookie", "user-agent", "referer"] {
+            assert_eq!(requests[0].header(h), None, "{h}");
+        }
+
+        let locked = FakeHttps::builder()
+            .status(401)
+            .start()
+            .await
+            .expect("server");
+        let reply = trusting(&locked)
+            .probe(&url(&locked.url("/.well-known/jmap")))
+            .await
+            .expect("a 401 is an answer, not an error");
+        assert_eq!(reply.status, 401);
+        assert!(reply.body.is_empty());
+        assert_eq!(
+            trusting(&locked)
+                .probe(&url("http://localhost/.well-known/jmap"))
+                .await,
             Err(FetchError::NotHttps)
         );
     }

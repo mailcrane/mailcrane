@@ -14,9 +14,11 @@ import androidx.compose.ui.unit.Density
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.ConnectionSecurity
+import app.mailcrane.core.DiscoveredJmapSettings
 import app.mailcrane.core.DiscoveredSettings
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
+import app.mailcrane.core.JmapSettingsSource
 import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
@@ -167,6 +169,36 @@ class ScreenshotTest {
                             smtp = ServerConfig("smtp.gmail.com", 465u, ConnectionSecurity.TLS),
                             username = "ana@example.org",
                             handledByGoogle = true,
+                        ),
+                ),
+                ManualSetupActions(),
+            )
+        }
+
+    /** JMAP found next to IMAP (#1652): JMAP first and chosen, IMAP selectable beneath. */
+    @Test
+    fun setupJmapFound() =
+        capture("setup_jmap_found") {
+            ConfirmStepContent(
+                ManualSetupUiState(
+                    email = "ana@example.org",
+                    step = SetupStep.CONFIRM,
+                    jmap = true,
+                    jmapServer = "https://example.org/jmap/session",
+                    foundJmap =
+                        DiscoveredJmapSettings(
+                            sessionUrl = "https://example.org/jmap/session",
+                            host = "example.org",
+                            source = JmapSettingsSource.WELL_KNOWN,
+                        ),
+                    found =
+                        DiscoveredSettings(
+                            source = SettingsSource.AUTOCONFIG,
+                            sourceDomain = "example.org",
+                            providerName = "Example Mail",
+                            imap = ServerConfig("imap.example.org", 993u, ConnectionSecurity.TLS),
+                            smtp = ServerConfig("smtp.example.org", 465u, ConnectionSecurity.TLS),
+                            username = "ana@example.org",
                         ),
                 ),
                 ManualSetupActions(),
