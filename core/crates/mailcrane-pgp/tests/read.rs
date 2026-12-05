@@ -10,8 +10,9 @@
 )]
 
 use mailcrane_pgp::{
-    decrypt, parse_keys, unlock, verify_cleartext, verify_detached_signature, MessageError,
-    SecretKeyMaterial, SignatureStatus, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES, MAX_VERIFIERS,
+    decrypt, names_key, parse_keys, recipients, unlock, verify_cleartext,
+    verify_detached_signature, MessageError, RecipientId, Recipients, SecretKeyMaterial,
+    SignatureStatus, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES, MAX_VERIFIERS,
 };
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -492,4 +493,101 @@ fn a_verifier_key_that_doesnt_parse_is_skipped() {
         matches!(got[..], [SignatureStatus::Valid { .. }]),
         "{got:?}"
     );
+}
+
+fn heidi_secret() -> SecretKeyMaterial {
+    let mut keys = parse_keys(&message("heidi.sec.asc")).unwrap();
+    unlock(keys.remove(0), None).unwrap()
+}
+
+#[test]
+fn a_password_only_message_is_refused_before_any_key_is_tried() {
+    // #1429: one SKESK and no PKESK (make-passphrase.sh). No secret key can
+    // open it, with or without keys given.
+    let only = message("symmetric-only.asc");
+    let alice = alice_secret();
+    for keys in [&[][..], &[&alice][..]] {
+        assert_eq!(
+            decrypt(&only, keys, &[]).unwrap_err(),
+            MessageError::PassphraseOnly
+        );
+    }
+    assert_eq!(recipients(&only).unwrap_err(), MessageError::PassphraseOnly);
+}
+
+#[test]
+fn a_password_and_a_key_still_opens_with_the_key() {
+    // #1429: a SKESK beside alice's PKESK isn't password-only.
+    let both = message("symmetric-and-alice.asc");
+    let out = decrypt(&both, &[&alice_secret()], &[]).unwrap();
+    assert!(out
+        .plaintext()
+        .windows(b"password only".len())
+        .any(|w| w == b"password only"));
+    assert_eq!(decrypt(&both, &[], &[]).unwrap_err(), MessageError::NoKey);
+    let found = recipients(&both).unwrap();
+    assert_eq!(
+        found.ids,
+        vec![RecipientId::KeyId("34431318B89C8E5A".into())]
+    );
+}
+
+#[test]
+fn recipients_are_the_key_ids_gnupg_wrote() {
+    // #1433: make-recipients.sh's `gpg --list-packets` output.
+    let cases: [(&str, &[&str], bool); 4] = [
+        ("to-alice-subkey.asc", &["34431318B89C8E5A"], false),
+        ("to-alice-anonymous.asc", &[], true),
+        (
+            "to-alice-and-heidi.asc",
+            &["34431318B89C8E5A", "8D0E1A129E543D9C"],
+            false,
+        ),
+        ("to-ivan-expired-subkey.asc", &["D14CCE83900CD33A"], false),
+    ];
+    for (name, ids, anonymous) in cases {
+        let found = recipients(&message(name)).unwrap();
+        let want: Vec<_> = ids
+            .iter()
+            .map(|id| RecipientId::KeyId((*id).to_owned()))
+            .collect();
+        assert_eq!(found.ids, want, "{name}");
+        assert_eq!(found.anonymous, anonymous, "{name}");
+    }
+}
+
+#[test]
+fn a_key_is_named_only_by_its_own_decryption_key() {
+    // #1433: alice's encryption subkey is named; heidi's isn't, and alice's
+    // primary key id (a signing key) never matches.
+    let alice = alice_secret();
+    let heidi = heidi_secret();
+    let to_alice = recipients(&message("to-alice-subkey.asc")).unwrap();
+    assert!(names_key(&to_alice, alice.info()));
+    assert!(!names_key(&to_alice, heidi.info()));
+    let both = recipients(&message("to-alice-and-heidi.asc")).unwrap();
+    assert!(names_key(&both, alice.info()) && names_key(&both, heidi.info()));
+    let primary = Recipients {
+        ids: vec![RecipientId::KeyId("0392472B7828E123".into())],
+        anonymous: false,
+    };
+    assert!(!names_key(&primary, alice.info()));
+    // Lower case still matches; a key id given as a fingerprint never does.
+    let lower = Recipients {
+        ids: vec![RecipientId::KeyId("34431318b89c8e5a".into())],
+        anonymous: false,
+    };
+    assert!(names_key(&lower, alice.info()));
+    let as_fingerprint = Recipients {
+        ids: vec![RecipientId::Fingerprint("34431318B89C8E5A".into())],
+        anonymous: false,
+    };
+    assert!(!names_key(&as_fingerprint, alice.info()));
+}
+
+#[test]
+fn the_recipients_of_an_unencrypted_message_are_an_error() {
+    // A signature alone is an OpenPGP message, but not an encrypted one.
+    assert!(recipients(&message("entity-alice.sig.asc")).is_err());
+    assert!(recipients(b"not OpenPGP at all").is_err());
 }

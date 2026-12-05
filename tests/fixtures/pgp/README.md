@@ -7,6 +7,16 @@ They are shared by the `mailcrane-pgp` and `mailcrane-mime` tests and the
 
 - `*.asc`, `fingerprints.txt`: the keys, from `make-fixtures.sh`.
 - `messages/`: bare OpenPGP messages and signatures, from `messages/make-messages.sh`.
+  Two later scripts add to it without rewriting the rest:
+  - `make-passphrase.sh` (#1429): `symmetric-only.asc`, encrypted only with a
+    password, and `symmetric-and-alice.asc`, to a password and to alice.
+  - `make-recipients.sh` (#1433): the keys `heidi.sec.asc`,
+    `ivan-expired-subkey.sec.asc` (its encryption subkey expired in 2020) and
+    `judy-revoked-subkey.pub.asc` (its encryption subkey revoked), and messages
+    to alice's subkey (`to-alice-subkey.asc`), to an anonymous recipient
+    (`to-alice-anonymous.asc`), to alice and heidi (`to-alice-and-heidi.asc`)
+    and to ivan's subkey while it was valid (`to-ivan-expired-subkey.asc`).
+    The key ids GnuPG wrote, the tests' oracle, are in its header.
 - `*.eml`: whole messages in RFC 3156 PGP/MIME or with inline armor, from
   `make-mime.sh` (GnuPG 2.4, see `gpg-version.txt`), and the layered ones
   from `make-mime-layers.sh`, which reuses `make-mime.sh`'s output. Each `X.inner.eml` (or

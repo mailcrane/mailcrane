@@ -18,7 +18,7 @@ mod send;
 
 pub use open::{
     open_protected, open_stored, Binding, CannotDecrypt, Content, ContentKind, Coverage,
-    CryptoStatus, Encryption, Opened, PublicKey, Secrets, Signature, MAX_LAYERS,
+    CryptoStatus, Encryption, Opened, PublicKey, Recipients, Secrets, Signature, MAX_LAYERS,
 };
 pub use send::{
     encrypt_to_self, encryption_keys, protect, BccCopy, EncryptionKeys, ProtectError, Protected,
@@ -297,6 +297,7 @@ pub fn list(store: &Store) -> Result<Vec<StoredKey>, PgpError> {
                 revoked: false,
                 can_encrypt: false,
                 can_sign: false,
+                decryption_ids: Vec::new(),
             });
             StoredKey {
                 info,

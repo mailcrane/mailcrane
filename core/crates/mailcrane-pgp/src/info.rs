@@ -39,6 +39,22 @@ pub struct KeyInfo {
     pub can_encrypt: bool,
     /// Whether the primary key or a bound, unrevoked subkey may sign.
     pub can_sign: bool,
+    /// The keys a message encrypted to this key can name (#1433): the primary
+    /// key if its flags allow encryption, and every subkey with a verified
+    /// binding whose flags allow encryption. Expired and revoked subkeys are
+    /// listed too: they no longer encrypt, but they still decrypt mail sent
+    /// to them before.
+    pub decryption_ids: Vec<KeyRef>,
+}
+
+/// One key (primary or subkey), by its 64-bit key id and its fingerprint,
+/// both upper-case hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRef {
+    /// The 64-bit key id.
+    pub key_id: String,
+    /// The fingerprint (40 characters for v4, 64 for v6).
+    pub fingerprint: String,
 }
 
 impl fmt::Debug for KeyInfo {
@@ -54,6 +70,7 @@ impl fmt::Debug for KeyInfo {
             .field("revoked", &self.revoked)
             .field("can_encrypt", &self.can_encrypt)
             .field("can_sign", &self.can_sign)
+            .field("decryption_ids", &self.decryption_ids)
             .finish()
     }
 }
@@ -137,10 +154,37 @@ impl KeyInfo {
             self_signed && allows(primary_flags.as_ref(), Use::Sign) && algorithm.can_sign();
         let mut can_encrypt =
             self_signed && allows(primary_flags.as_ref(), Use::Encrypt) && algorithm.can_encrypt();
+        let mut decryption_ids = Vec::new();
+        if can_encrypt {
+            decryption_ids.push(KeyRef {
+                key_id: hex_upper(primary.legacy_key_id().as_ref()),
+                fingerprint: format!("{:X}", primary.fingerprint()),
+            });
+        }
 
         for sub in &key.public_subkeys {
             if !self_signed {
                 break;
+            }
+            // For decryption the newest verified binding (0x18) counts, even
+            // when a revocation or an expiry came after it.
+            let bound = sub
+                .signatures
+                .iter()
+                .filter(|sig| {
+                    sig.typ() == Some(SignatureType::SubkeyBinding)
+                        && sig.verify_subkey_binding(primary, &sub.key).is_ok()
+                })
+                .max_by_key(|sig| created(sig));
+            if let Some(bound) = bound {
+                if allows(key_flags(bound).as_ref(), Use::Encrypt)
+                    && sub.key.algorithm().can_encrypt()
+                {
+                    decryption_ids.push(KeyRef {
+                        key_id: hex_upper(sub.key.legacy_key_id().as_ref()),
+                        fingerprint: format!("{:X}", sub.key.fingerprint()),
+                    });
+                }
             }
             let latest = sub
                 .signatures
@@ -185,6 +229,7 @@ impl KeyInfo {
             revoked,
             can_encrypt,
             can_sign,
+            decryption_ids,
         })
     }
 }

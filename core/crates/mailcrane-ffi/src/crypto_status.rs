@@ -67,7 +67,7 @@ fn open_without_secrets(
         })
         .collect();
     let has_secret = rows.iter().any(|row| row.wrapped.is_some());
-    let mut secrets = || pgp::Secrets {
+    let mut secrets = |_: &pgp::Recipients| pgp::Secrets {
         keys: Vec::new(),
         missing: has_secret.then_some(pgp::CannotDecrypt::Unsupported),
     };
@@ -118,6 +118,8 @@ pub enum CannotDecryptReason {
     Unsupported,
     /// One of the user's keys is damaged, and none of the others decrypts it.
     KeyDamaged,
+    /// It's encrypted only with a password, which this version can't open.
+    PassphraseOnly,
 }
 
 /// What the message's signature says.
@@ -188,6 +190,7 @@ impl From<pgp::CannotDecrypt> for CannotDecryptReason {
             C::OverLimit => Self::OverLimit,
             C::Unsupported => Self::Unsupported,
             C::KeyDamaged => Self::KeyDamaged,
+            C::PassphraseOnly => Self::PassphraseOnly,
         }
     }
 }
