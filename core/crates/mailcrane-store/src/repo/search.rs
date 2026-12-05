@@ -63,9 +63,9 @@ impl Store {
             bind(
                 &mut sql,
                 " AND f.account_id IN (SELECT id FROM accounts WHERE \
-                 lower(email) LIKE '%' || lower(?) || '%' OR \
-                 lower(display_name) LIKE '%' || lower(?) || '%')",
-                Value::Text(name.clone()),
+                 lower(email) LIKE '%' || lower(?) || '%' ESCAPE '\\' OR \
+                 lower(display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\')",
+                Value::Text(like_literal(name)),
             );
         }
         if let Some(folder) = filter.folder {
@@ -74,8 +74,8 @@ impl Store {
         if let Some(name) = &filter.folder_name {
             bind(
                 &mut sql,
-                " AND (lower(f.display_name) LIKE '%' || lower(?) || '%'",
-                Value::Text(name.clone()),
+                " AND (lower(f.display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\'",
+                Value::Text(like_literal(name)),
             );
             if let Some(role) = filter.folder_role {
                 bind(
@@ -219,3 +219,19 @@ impl Store {
 
 /// Ids bound per statement, well under SQLite's variable limit.
 const ID_CHUNK: usize = 500;
+
+/// `text` for a LIKE with `ESCAPE '\'`, matched as written (#1667): `\`, `%`
+/// and `_` each get a `\` in front, so `in:` and `account:` are a plain
+/// substring test, like server search's scope check (`FolderSyncer::in_scope`).
+/// Case still folds differently (#1683): SQLite's `lower` and LIKE fold ASCII only,
+/// `in_scope` folds all of Unicode.
+fn like_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}

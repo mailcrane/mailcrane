@@ -1,0 +1,13 @@
+From: Ann Example <ann@example.org>
+To: Ben <ben@example.org>
+Subject: Re: Questions
+Date: Tue, 01 Dec 2026 10:00:00 +0000
+Message-ID: <quote-plain-inline@example.org>
+In-Reply-To: <ben-1@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+> question
+answer
+> question 2
+answer 2

@@ -346,6 +346,40 @@ fn structure_names_leave_out_pgp_protocol_parts() {
     assert_eq!(plain_names(encrypted), ["third.pdf"]);
 }
 
+/// #1681: the paperclip (`has_attachment`) comes from a part's disposition
+/// at its RFC 9051 §9 place. A language, location or extension list, or an
+/// attached message's envelope, that starts with `ATTACHMENT` is not it.
+/// In the fixture, UIDs under 100 have no paperclip and the others have one:
+/// - 1 to 2: disposition NIL, the language list looks like one;
+/// - 3 to 4: a body-extension after a NIL or INLINE disposition;
+/// - 5 to 6: an attached message whose envelope starts with the atom;
+/// - 7: no extension data at all;
+/// - 8: MESSAGE/GLOBAL as IMAP4rev1 sends it (a basic type), with an
+///   extension where rev2's disposition would be;
+/// - 101 to 103: a disposition on a basic, a TEXT and a MESSAGE/RFC822 part;
+/// - 104: in lower case; 105 to 106: MESSAGE/GLOBAL in rev1 and rev2 shape;
+/// - 107: a one-part message.
+#[test]
+fn paperclip_is_read_from_the_disposition_at_its_place() {
+    let raw = include_str!("../../../../../tests/fixtures/imap/fetch-bodystructure-paperclip.imap");
+    // Every line is checked before failing, so a failure lists them all.
+    let mut wrong = Vec::new();
+    for line in raw.split_inclusive("\r\n") {
+        let Untagged::Fetch(d) = fetch(line) else {
+            panic!("expected FETCH: {line}");
+        };
+        let want = d.uid.is_some_and(|uid| uid > 100);
+        if d.has_attachment != Some(want) {
+            wrong.push(format!(
+                "UID {:?}: got {:?}, want {want}",
+                d.uid, d.has_attachment
+            ));
+        }
+    }
+    assert_eq!(raw.lines().count(), 15, "every case was read");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn malformed_envelope_or_structure_is_flagged_with_its_uid() {
     for bad in [

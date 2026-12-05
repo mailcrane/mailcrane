@@ -13,9 +13,8 @@
 //! place and changes nothing locally.
 
 use crate::account::autoconfig::dns::{parse_srv, RecordType};
-use crate::account::autoconfig::mx::is_suffix;
+use crate::account::autoconfig::mx::{held_by, site};
 use crate::account::autoconfig::DnsResolver;
-use mailcrane_mime::org;
 pub use mailcrane_sieve::script::Extensions;
 use mailcrane_sieve::script::{self, Field, Flag, Moving, ScriptRule, Test};
 pub use mailcrane_sieve::{Secret, SieveError};
@@ -311,24 +310,30 @@ fn needs_check(state: Option<&ServerRules>, script_hash: Option<&str>, now: i64)
 /// count (#1415):
 ///
 /// 1. the IMAP host itself;
-/// 2. the address's domain or a host under it, unless that domain is itself
-///    a public suffix as far as we can tell ([`is_suffix`]: `co.uk`,
-///    `herokuapp.com`), which then covers only itself;
+/// 2. the address's domain or a host under it that the domain's owner
+///    holds ([`held_by`]): a domain that is itself a public suffix (`co.uk`,
+///    `herokuapp.com`, and since #1651 every suffix of the Public Suffix
+///    List, such as `github.io`) covers only itself, and no suffix may lie
+///    between them (`app.os.fedoraproject.org`, #1682 review);
 /// 3. a host at or under the IMAP host's parent that has the same
 ///    registrable domain as the IMAP host, when the public suffix above it
-///    is positively known ([`org::known_registrable_domain`], the rule JMAP
-///    credentials use): `sieve.example.co.uk` for `imap.example.co.uk`, but
-///    never `evil.co.uk`, nor another tenant of a hosting suffix
+///    is positively known ([`site`]:
+///    [`mailcrane_mime::org::known_registrable_domain`], the rule JMAP
+///    credentials use, or the Public Suffix List's when it knows a deeper
+///    suffix, #1651): `sieve.example.co.uk` for `imap.example.co.uk` and
+///    `sieve.alice.pythonanywhere.com` for `mail.alice.pythonanywhere.com`,
+///    but never `evil.co.uk`, nor another tenant of a hosting suffix
 ///    (`mallory.herokuapp.com` for `tenant.herokuapp.com`), nor of a
-///    private suffix our lists miss (`mallory.pythonanywhere.com` for
-///    `mail.alice.pythonanywhere.com`).
+///    private suffix (`mallory.pythonanywhere.com` for
+///    `mail.alice.pythonanywhere.com` or `alice.pythonanywhere.com`,
+///    `mallory.dyn.cosidns.de` for `alice.dyn.cosidns.de`).
 ///
 /// All three names are compared lowercase with one trailing dot removed.
 /// An IMAP host that is a suffix, an IP address, or under a suffix we don't
 /// list (`imap.example.fr`, `mail.tenant.herokuapp.com`, `a.run.app`)
 /// trusts only itself. That fails closed on purpose: the fallback to the
 /// IMAP host on port 4190 in [`endpoints`] still finds a server that lives
-/// there. The bundled Public Suffix List (#1263) isn't read here yet (#1651).
+/// there.
 fn trusted_target(target: &str, login: &SieveLogin) -> bool {
     let norm = |name: &str| {
         let n = name.to_ascii_lowercase();
@@ -349,25 +354,26 @@ fn trusted_target(target: &str, login: &SieveLogin) -> bool {
         return true;
     }
     let under = |d: &str| t.strip_suffix(d).is_some_and(|rest| rest.ends_with('.'));
-    if !domain.is_empty() && (t == domain || (!is_suffix(&domain) && under(&domain))) {
+    // Under the address domain only with no suffix in between: a tenant of
+    // `app.os.fedoraproject.org` isn't `fedoraproject.org`'s (#1682 review).
+    if !domain.is_empty() && held_by(&domain, &t) {
         return true;
     }
-    let Some(r) = org::known_registrable_domain(&imap).filter(|r| !is_suffix(r)) else {
+    let Some(r) = site(&imap) else {
         return false;
     };
-    // Our lists miss private suffixes under a listed TLD
-    // (`pythonanywhere.com`, `waw.pl`), so the registrable domain alone could
-    // reach other tenants: `mallory.pythonanywhere.com` for
-    // `mail.alice.pythonanywhere.com` (#1553 review). The target must also be
-    // at or under the IMAP host's parent, which was all the old rule trusted.
+    // Defence in depth: `site` reads the Public Suffix List, but a shared
+    // domain the list doesn't name would still span tenants (#1553 review:
+    // `mallory.pythonanywhere.com` for `mail.alice.pythonanywhere.com`, before
+    // #1651). So the target must also be at or under the IMAP host's parent,
+    // which was all the old rule trusted.
     let anchor = if imap == r {
         r.as_str()
     } else {
         imap.split_once('.')
             .map_or(r.as_str(), |(_, parent)| parent)
     };
-    (t == anchor || under(anchor))
-        && org::known_registrable_domain(&t).as_deref() == Some(r.as_str())
+    (t == anchor || under(anchor)) && site(&t).as_deref() == Some(r.as_str())
 }
 
 /// Where to look for the server, in order: a trusted `_sieve._tcp` SRV

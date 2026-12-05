@@ -1755,6 +1755,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "idna",
  "mailcrane-testkit",
  "proptest",
  "rustls",

@@ -81,6 +81,13 @@ pub enum MessageError {
     /// part-way (the integrity check, MDC or AEAD, didn't hold).
     #[error("the encrypted data is damaged or was changed")]
     Integrity,
+    /// Encrypted data in a message read as not encrypted (at its top, or
+    /// under a compressed or signed layer), or inside an encryption already
+    /// opened (#1656 review). Its ciphertext is never returned as plaintext.
+    /// Nothing writes encrypted data under a signature or inside another
+    /// encryption.
+    #[error("the message holds encrypted data inside")]
+    EncryptedInside,
     /// Something this version doesn't support (such as BZip2 compression).
     #[error("not supported: {what}")]
     Unsupported {
@@ -127,6 +134,13 @@ pub enum SignatureStatus {
         /// The claimed signer's primary key fingerprint.
         fingerprint: String,
     },
+    /// The key is known, but the signature can't be checked: its hash or
+    /// public-key algorithm isn't one this build verifies. Nothing is known
+    /// about it, so it never outranks a signature that verifies (#1669).
+    Unverifiable {
+        /// The claimed signer's primary key fingerprint.
+        fingerprint: String,
+    },
     /// None of the given keys made it.
     UnknownKey {
         /// The issuer it names, upper-case hex: a fingerprint when the
@@ -141,6 +155,7 @@ pub struct Decrypted {
     plaintext: Zeroizing<Vec<u8>>,
     decrypted_with: String,
     signatures: Vec<SignatureStatus>,
+    signed: bool,
 }
 
 impl Decrypted {
@@ -156,9 +171,17 @@ impl Decrypted {
     }
 
     /// The signatures inside the encryption (signed, then encrypted), each
-    /// checked. Empty when it wasn't signed inside.
+    /// checked. Empty when it wasn't signed inside, or when no signature
+    /// could be evaluated (see [`Decrypted::is_signed`]).
     pub fn signatures(&self) -> &[SignatureStatus] {
         &self.signatures
+    }
+
+    /// Whether it was signed inside at all, even when none of its signatures
+    /// could be evaluated (one with a hash algorithm rPGP can't compute is
+    /// left out of [`Decrypted::signatures`]).
+    pub fn is_signed(&self) -> bool {
+        self.signed
     }
 }
 
@@ -168,6 +191,47 @@ impl fmt::Debug for Decrypted {
             .field("plaintext_len", &self.plaintext.len())
             .field("decrypted_with", &self.decrypted_with)
             .field("signatures", &self.signatures)
+            .field("signed", &self.signed)
+            .finish()
+    }
+}
+
+/// An OpenPGP message that wasn't encrypted (`gpg --store` or `gpg --sign`):
+/// its literal data, zeroed when this is dropped, and its checked signatures.
+/// `Debug` never prints the text.
+pub struct Unencrypted {
+    plaintext: Zeroizing<Vec<u8>>,
+    signatures: Vec<SignatureStatus>,
+    signed: bool,
+}
+
+impl Unencrypted {
+    /// The literal data (RFC 9580 §5.9).
+    pub fn plaintext(&self) -> &[u8] {
+        &self.plaintext
+    }
+
+    /// Each signature over it, one-pass (RFC 9580 §10.3) or placed before the
+    /// literal, checked. Empty when it wasn't signed, or when no signature
+    /// could be evaluated (see [`Unencrypted::is_signed`]).
+    pub fn signatures(&self) -> &[SignatureStatus] {
+        &self.signatures
+    }
+
+    /// Whether the message was signed at all, even when none of its
+    /// signatures could be evaluated (one with a hash algorithm rPGP can't
+    /// compute is left out of [`Unencrypted::signatures`]).
+    pub fn is_signed(&self) -> bool {
+        self.signed
+    }
+}
+
+impl fmt::Debug for Unencrypted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unencrypted")
+            .field("plaintext_len", &self.plaintext.len())
+            .field("signatures", &self.signatures)
+            .field("signed", &self.signed)
             .finish()
     }
 }
@@ -291,7 +355,8 @@ fn passphrase_only(esk: &[Esk]) -> bool {
 /// Only integrity-protected encryption is read (SEIPD v1 with MDC, or v2):
 /// the old malleable kind is refused as [`MessageError::Integrity`]. A
 /// message sealed only with a password is [`MessageError::PassphraseOnly`],
-/// whatever keys are given.
+/// whatever keys are given. Encrypted data again inside the plaintext, under
+/// any compressed or signed layer, is [`MessageError::EncryptedInside`].
 pub fn decrypt(
     message: &[u8],
     secret_keys: &[&SecretKeyMaterial],
@@ -309,14 +374,35 @@ pub fn decrypt(
             Err(pgp::errors::Error::MissingKey) => continue,
             Err(e) => return Err(decrypt_error(e)),
         };
-        let (plaintext, signatures) = read_plaintext(msg, &verifiers)?;
+        let read = read_plaintext_signed(msg, &verifiers)?;
         return Ok(Decrypted {
-            plaintext,
+            plaintext: read.plaintext,
             decrypted_with: material.info().fingerprint.clone(),
-            signatures,
+            signatures: read.signatures,
+            signed: read.signed,
         });
     }
     Err(MessageError::NoKey)
+}
+
+/// Reads a message (armored or binary) that isn't encrypted: a stored or
+/// signed one, compressed or not (#1428). Its signatures are checked against
+/// `verifiers` (binary transferable public keys) as [`decrypt`] checks the
+/// ones inside an encryption, under the same size and compression limits.
+///
+/// Encrypted data, at the top or under any compressed or signed layer, is
+/// refused as [`MessageError::EncryptedInside`], and no plaintext comes back:
+/// [`decrypt`] is the way to read an encrypted message. Anything else this
+/// build can't read (such as BZip2 compression) is
+/// [`MessageError::Unsupported`].
+pub fn read_unencrypted(message: &[u8], verifiers: &[&[u8]]) -> Result<Unencrypted, MessageError> {
+    check_size(message)?;
+    let verifiers = parse_verifiers(verifiers)?;
+    let msg = parse_message(message)?;
+    if encrypted_inside(&msg) {
+        return Err(MessageError::EncryptedInside);
+    }
+    read_plaintext_signed(msg, &verifiers)
 }
 
 /// Checks a detached signature (armored or binary; RFC 3156 §5 puts one in
@@ -345,8 +431,8 @@ pub fn verify_detached_signature(
         .iter()
         .map(|sig| {
             judge(&sig.signature, &verifiers, |signer| match signer {
-                Signer::Primary(k) => sig.verify(k, data).is_ok(),
-                Signer::Subkey(k) => sig.verify(k, data).is_ok(),
+                Signer::Primary(k) => sig.verify(k, data).into(),
+                Signer::Subkey(k) => sig.verify(k, data).into(),
             })
         })
         .collect())
@@ -369,8 +455,8 @@ pub fn verify_cleartext(
         .map(|sig| {
             let text = msg.signed_text();
             judge(sig, &verifiers, |signer| match signer {
-                Signer::Primary(k) => sig.verify(k, text.as_bytes()).is_ok(),
-                Signer::Subkey(k) => sig.verify(k, text.as_bytes()).is_ok(),
+                Signer::Primary(k) => sig.verify(k, text.as_bytes()).into(),
+                Signer::Subkey(k) => sig.verify(k, text.as_bytes()).into(),
             })
         })
         .collect();
@@ -433,11 +519,14 @@ fn parse_message(input: &[u8]) -> Result<Message<'_>, MessageError> {
 }
 
 /// Opens compressed layers, reads the literal data through the limit, then
-/// checks the signatures (which needs the whole message read).
-fn read_plaintext(
+/// checks the signatures (which needs the whole message read). It also tells
+/// whether the message was signed at all: rPGP leaves out a one-pass signature
+/// whose hash it can't compute, so an empty list alone doesn't mean unsigned
+/// (#1656 review).
+fn read_plaintext_signed(
     mut msg: Message<'_>,
     verifiers: &[SignedPublicKey],
-) -> Result<(Zeroizing<Vec<u8>>, Vec<SignatureStatus>), MessageError> {
+) -> Result<Unencrypted, MessageError> {
     let mut layers = 0;
     while msg.is_compressed() || is_signed_compressed(&msg) {
         if layers == MAX_COMPRESSION_LAYERS {
@@ -446,11 +535,11 @@ fn read_plaintext(
         layers += 1;
         msg = msg.decompress().map_err(decompress_error)?;
     }
-    if msg.is_encrypted() {
-        // Encrypted again inside: nothing writes that, so don't open it.
-        return Err(MessageError::Unsupported {
-            what: "a message encrypted twice",
-        });
+    if encrypted_inside(&msg) {
+        // Encrypted again inside, or under a one-pass signature (rPGP wraps that as `Signed`
+        // and would read the ciphertext as the literal, #1656 review): nothing writes that, so
+        // don't open it.
+        return Err(MessageError::EncryptedInside);
     }
     let plaintext = read_zeroized(&mut msg)?;
     if plaintext.len() > MAX_PLAINTEXT_BYTES {
@@ -458,18 +547,46 @@ fn read_plaintext(
             max: MAX_PLAINTEXT_BYTES,
         });
     }
+    let signed = matches!(msg, Message::Signed { .. });
     let signatures = match &msg {
-        Message::Signed { reader, .. } => (0..reader.num_signatures())
-            .filter_map(|i| reader.signature(i).map(|sig| (i, sig)))
-            .map(|(i, sig)| {
-                judge(sig, verifiers, |signer| {
-                    msg.verify_nested_explicit(i, signer.as_dyn()).is_ok()
+        Message::Signed { reader, .. } => {
+            // rPGP 0.21 keeps no hash for a one-pass signature whose hash it can't compute
+            // and leaves its signature out, so from there on the hashes and signatures no
+            // longer line up: a signature that doesn't verify then proves nothing, as it may
+            // have been checked against another one's hash (#1669). One that verifies still
+            // does. Before the first missing hash, nothing was left out. So an uncheckable
+            // one-pass packet placed first makes every failure after it uncheckable: a forged
+            // signature there can't outrank a valid one added beside it. Pairing each
+            // signature with its own hash is #1663.
+            let total = reader.num_signatures();
+            let left_out = reader.signatures().map_or(0, <[_]>::len) < total;
+            let lined_up = if left_out {
+                (0..total)
+                    .find(|&i| reader.hash(i).is_none())
+                    .unwrap_or(total)
+            } else {
+                total
+            };
+            (0..total)
+                .filter_map(|i| reader.signature(i).map(|sig| (i, sig)))
+                .map(|(i, sig)| {
+                    judge(sig, verifiers, |signer| {
+                        match msg.verify_nested_explicit(i, signer.as_dyn()) {
+                            Ok(_) => Check::Matches,
+                            Err(_) if i >= lined_up => Check::Uncheckable,
+                            Err(e) => Err(e).into(),
+                        }
+                    })
                 })
-            })
-            .collect(),
+                .collect()
+        }
         _ => Vec::new(),
     };
-    Ok((plaintext, signatures))
+    Ok(Unencrypted {
+        plaintext,
+        signatures,
+        signed,
+    })
 }
 
 /// Reads up to one byte more than [`MAX_PLAINTEXT_BYTES`] in chunks. When the
@@ -501,11 +618,26 @@ fn read_zeroized(msg: &mut Message<'_>) -> Result<Zeroizing<Vec<u8>>, MessageErr
     Ok(plaintext)
 }
 
-/// A signed message whose signed data is compressed: rPGP opens that through
-/// `decompress` on the signed message.
+/// Whether `msg` is encrypted, or signed over encrypted data, at any depth of
+/// signed layers: `is_encrypted` only looks at the outermost one.
+fn encrypted_inside(msg: &Message<'_>) -> bool {
+    match msg {
+        Message::Encrypted { .. } => true,
+        Message::Signed { reader, .. } => encrypted_inside(reader.get_ref()),
+        _ => false,
+    }
+}
+
+/// A signed message whose signed data is compressed, under any depth of
+/// signed layers: rPGP's `decompress` on the signed message goes down through
+/// them to it (#1656 review: stopping at the first left a compressed packet,
+/// encrypted data and all, to be read as the literal).
 fn is_signed_compressed(msg: &Message<'_>) -> bool {
     match msg {
-        Message::Signed { reader, .. } => reader.get_ref().is_compressed(),
+        Message::Signed { reader, .. } => {
+            let inner = reader.get_ref();
+            inner.is_compressed() || is_signed_compressed(inner)
+        }
         _ => false,
     }
 }
@@ -591,12 +723,35 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// What checking a signature against its key found.
+enum Check {
+    /// It verifies.
+    Matches,
+    /// It was checked and doesn't match.
+    Mismatch,
+    /// It can't be checked here (a hash or public-key algorithm rPGP doesn't
+    /// verify): that says nothing about it (#1669).
+    Uncheckable,
+}
+
+impl From<pgp::errors::Result<()>> for Check {
+    fn from(checked: pgp::errors::Result<()>) -> Self {
+        match checked {
+            Ok(()) => Self::Matches,
+            Err(
+                pgp::errors::Error::Unsupported { .. } | pgp::errors::Error::Unimplemented { .. },
+            ) => Self::Uncheckable,
+            Err(_) => Self::Mismatch,
+        }
+    }
+}
+
 /// Finds the key a signature names among `verifiers` and checks it with
 /// `verifies`. A subkey counts only as [`signing_subkey`] allows.
 fn judge(
     sig: &Signature,
     verifiers: &[SignedPublicKey],
-    verifies: impl Fn(Signer<'_>) -> bool,
+    verifies: impl Fn(Signer<'_>) -> Check,
 ) -> SignatureStatus {
     let fingerprints: Vec<Vec<u8>> = sig
         .issuer_fingerprint()
@@ -637,8 +792,12 @@ fn judge(
         let fingerprint = hex_upper(primary.fingerprint().as_bytes());
         // Verified first: a signature that only names a key proves nothing
         // about it, so a forged one is Bad, never attributed (#898 review).
-        if !verifies(signer) {
-            return SignatureStatus::Bad { fingerprint };
+        // One that can't be checked at all says nothing either way: not Bad,
+        // which would outrank a signature that verifies (#1669).
+        match verifies(signer) {
+            Check::Matches => {}
+            Check::Uncheckable => return SignatureStatus::Unverifiable { fingerprint },
+            Check::Mismatch => return SignatureStatus::Bad { fingerprint },
         }
         // It verifies, but over a hash collisions can forge: not valid.
         if weak_hash(sig) {

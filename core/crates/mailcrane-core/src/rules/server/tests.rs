@@ -409,6 +409,32 @@ fn srv_targets_never_cross_a_public_suffix() {
             "sieve.alice.pythonanywhere.com",
             true,
         ),
+        // A deeper private suffix under the address domain: its tenants
+        // aren't the domain's (#1682 review).
+        (
+            "imap.example.org",
+            "fedoraproject.org",
+            "evil.app.os.fedoraproject.org",
+            false,
+        ),
+        (
+            "imap.example.org",
+            "fedoraproject.org",
+            "app.os.fedoraproject.org",
+            false,
+        ),
+        (
+            "imap.example.org",
+            "cosidns.de",
+            "mallory.dyn.cosidns.de",
+            false,
+        ),
+        (
+            "imap.example.org",
+            "fedoraproject.org",
+            "sieve.os.fedoraproject.org",
+            true,
+        ),
         ("mail.example.waw.pl", "example.net", "evil.waw.pl", false),
         ("mail.example.waw.pl", "example.net", "waw.pl", false),
         // Never wider than the parent: a sibling of the parent isn't trusted.
@@ -530,6 +556,82 @@ fn srv_targets_never_cross_a_public_suffix() {
         ),
         ("imap.example.org", "co.uk", "evil.co.uk", false),
         ("imap.example.org", "info.pl", "evil.info.pl", false),
+        // #1651: a private suffix only the Public Suffix List names.
+        ("imap.example.org", "github.io", "evil.github.io", false),
+        ("imap.example.org", "GitHub.IO.", "evil.github.io", false),
+        ("imap.example.org", "github.io", "github.io", true),
+        (
+            "imap.example.org",
+            "alice.github.io",
+            "evil.github.io",
+            false,
+        ),
+        (
+            "imap.example.org",
+            "alice.github.io",
+            "mail.alice.github.io",
+            true,
+        ),
+        // `.io` is a TLD our lists don't know, so an IMAP host under it
+        // trusts only itself.
+        (
+            "mail.alice.github.io",
+            "example.net",
+            "sieve.alice.github.io",
+            false,
+        ),
+        (
+            "mail.alice.github.io",
+            "example.net",
+            "evil.github.io",
+            false,
+        ),
+        // An IMAP host that is a tenant itself: its parent is the suffix,
+        // which spans every tenant, so only its own site counts.
+        (
+            "alice.pythonanywhere.com",
+            "example.net",
+            "sieve.alice.pythonanywhere.com",
+            true,
+        ),
+        (
+            "alice.pythonanywhere.com",
+            "example.net",
+            "evil.pythonanywhere.com",
+            false,
+        ),
+        (
+            "alice.pythonanywhere.com",
+            "example.net",
+            "pythonanywhere.com",
+            false,
+        ),
+        // A private suffix deeper than the registrable domain our lists see
+        // (`dyn.cosidns.de` under `cosidns.de`).
+        (
+            "alice.dyn.cosidns.de",
+            "example.net",
+            "mallory.dyn.cosidns.de",
+            false,
+        ),
+        (
+            "mail.alice.dyn.cosidns.de",
+            "example.net",
+            "sieve.alice.dyn.cosidns.de",
+            true,
+        ),
+        (
+            "mail.alice.dyn.cosidns.de",
+            "example.net",
+            "mallory.dyn.cosidns.de",
+            false,
+        ),
+        (
+            "imap.x.cosidns.de",
+            "example.net",
+            "sieve.x.cosidns.de",
+            true,
+        ),
         ("imap.example.org", "", "example.org", true),
         ("imap.example.org", "", "evil.example.net", false),
         // An IP address trusts only itself.
