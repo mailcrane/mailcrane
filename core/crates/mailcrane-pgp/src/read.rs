@@ -545,7 +545,9 @@ fn read_plaintext_signed(
             let total = reader.num_signatures();
             let left_out = reader.signatures().map_or(0, <[_]>::len) < total;
             let lined_up = if left_out {
-                (0..total).find(|&i| reader.hash(i).is_none()).unwrap_or(total)
+                (0..total)
+                    .find(|&i| reader.hash(i).is_none())
+                    .unwrap_or(total)
             } else {
                 total
             };
