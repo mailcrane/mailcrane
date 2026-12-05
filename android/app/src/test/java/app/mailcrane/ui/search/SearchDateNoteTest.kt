@@ -116,10 +116,12 @@ class SearchDateNoteTest {
                 .assertIsDisplayed()
                 .fetchSemanticsNode()
                 .boundsInRoot.top
+        // The results stay listed below the note; on the test's small screen the
+        // row can sit under the fold, so it has to exist, not be on screen.
         val rowTop =
             compose
                 .onNodeWithText("Lunch on Friday")
-                .assertIsDisplayed()
+                .assertExists()
                 .fetchSemanticsNode()
                 .boundsInRoot.top
         assertTrue("note at $noteTop, row at $rowTop", noteTop < rowTop)
