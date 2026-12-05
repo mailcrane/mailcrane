@@ -173,8 +173,13 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             let piece = match part.kind() {
                 PartKind::Html => part.html_utf8().map(|h| h.into_owned()),
                 // Escaped: a text part never becomes markup, even when it
-                // holds some (a list footer, a second note: #1610).
-                PartKind::Text => part.text().map(|t| mail_parser::text_to_html(&t)),
+                // holds some (a list footer, a second note: #1610). No
+                // html/body wrapper: it follows another part's markup.
+                PartKind::Text => part.text().map(|t| {
+                    let mut out = String::with_capacity(t.len());
+                    richtext::escape(&t, &mut out);
+                    out
+                }),
                 _ => None,
             };
             if let Some(p) = piece.filter(|p| !p.is_empty()) {
@@ -291,8 +296,6 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
     })
 }
 
-/// Is this part a calendar object: `text/calendar`, `application/ics`, or
-/// a file named `*.ics`?
 /// One file of a message: an attached or inline part.
 struct FilePart<'m> {
     part: mail_parser::MessagePart<'m>,
@@ -311,21 +314,25 @@ struct FilePart<'m> {
 fn file_parts<'m>(root: &mail_parser::MessageRef<'m>) -> Vec<FilePart<'m>> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<FilePart<'m>> = Vec::new();
+    // Body lists first: a part in a body list is inline even when it is in
+    // `attachments` too (an image in a `mixed` under `alternative`).
+    for part in root.text_body().chain(root.html_body()) {
+        if !part.is_text() && seen.insert(part.id()) {
+            out.push(FilePart { part, inline: true });
+        }
+    }
     for part in root.attachments() {
         if seen.insert(part.id()) {
             let inline = part.is_inline();
             out.push(FilePart { part, inline });
         }
     }
-    for part in root.text_body().chain(root.html_body()) {
-        if !part.is_text() && seen.insert(part.id()) {
-            out.push(FilePart { part, inline: true });
-        }
-    }
     out.sort_by_key(|f| f.part.id());
     out
 }
 
+/// Is this part a calendar object: `text/calendar`, `application/ics`, or
+/// a file named `*.ics`?
 fn is_calendar_part(part: &mail_parser::MessagePart<'_>) -> bool {
     let mime = mime_type_of(part);
     mime == "text/calendar"

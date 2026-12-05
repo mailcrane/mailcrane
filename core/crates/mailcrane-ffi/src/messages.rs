@@ -927,7 +927,8 @@ fn get_message_with(
     detail.attachments = listed
         .into_iter()
         .filter(|l| match (&l.shown_as, shown_html) {
-            (Some(url), Some(html)) => !html.contains(url.as_str()),
+            // The whole attribute value, so `cid:img1` isn't shown by `cid:img10`.
+            (Some(url), Some(html)) => !html.contains(&format!("\"{url}\"")),
             _ => true,
         })
         .map(|l| l.info)
@@ -943,10 +944,11 @@ struct Listed {
 }
 
 /// Where the body would show this part: the rewritten `cid:` URL of an inline image with a
-/// Content-ID; `None` for any other part.
+/// Content-ID that `get_inline_part` serves; `None` for any other part, which stays
+/// listed so it can be saved.
 fn shown_cid(inline: bool, content_id: Option<&str>, mime_type: &str) -> Option<String> {
     let id = content_id.filter(|id| !id.is_empty())?;
-    (inline && mime_type.starts_with("image/")).then(|| cid_url(id))
+    (inline && INLINE_IMAGE_TYPES.contains(&mime_type)).then(|| cid_url(id))
 }
 
 /// What an OpenPGP message's body is built from (#526).
@@ -2086,6 +2088,51 @@ b@example.net"
             .expect("read")
             .expect("part");
         assert_eq!(part.bytes, b"PNGBYTES");
+    }
+
+    /// #1609 review: an image the HTML doesn't show stays listed, even when
+    /// another one's Content-ID starts with its own (`img1` and `img10`),
+    /// and so does a shown image the reader can't serve (HEIC).
+    #[test]
+    fn only_images_the_body_shows_leave_the_list() {
+        let (_dir, path, folder) = setup();
+        let raw = [
+            "From: a@example.org",
+            "To: b@example.org",
+            "Subject: s",
+            "MIME-Version: 1.0",
+            "Content-Type: multipart/mixed; boundary=\"b\"",
+            "",
+            "--b",
+            "Content-Type: text/html",
+            "",
+            "<p><img src=\"cid:img10@example.org\"><img src=\"cid:h@example.org\"></p>",
+            "--b",
+            "Content-Type: image/png",
+            "Content-ID: <img1@example.org>",
+            "Content-Disposition: inline; filename=one.png",
+            "",
+            "AAAA",
+            "--b",
+            "Content-Type: image/png",
+            "Content-ID: <img10@example.org>",
+            "Content-Disposition: inline; filename=ten.png",
+            "",
+            "BBBB",
+            "--b",
+            "Content-Type: image/heic",
+            "Content-ID: <h@example.org>",
+            "Content-Disposition: inline; filename=photo.heic",
+            "",
+            "CCCC",
+            "--b--",
+            "",
+        ]
+        .join("\r\n");
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let m = get_message(path, id, false).expect("message");
+        let names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["one.png", "photo.heic"]);
     }
 
     /// A message with one attachment whose `filename*` is `encoded`.

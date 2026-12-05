@@ -743,6 +743,25 @@ fn cid_image_in_mixed_without_related() -> R {
     Ok(())
 }
 
+/// #1609 review: an image in a `mixed` under `alternative` is in a body
+/// list and in `attachments`; it is inline either way.
+#[test]
+fn image_in_mixed_under_alternative_is_inline() -> R {
+    let bytes = b"MIME-Version: 1.0\r\n\
+        Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+        --a\r\nContent-Type: text/plain\r\n\r\nLogo\r\n\
+        --a\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+        --m\r\nContent-Type: text/html\r\n\r\n<p><img src=\"cid:a@example.org\"></p>\r\n\
+        --m\r\nContent-Type: image/png\r\nContent-ID: <a@example.org>\r\n\r\nPNG\r\n\
+        --m\r\nContent-Type: text/html\r\n\r\n<p>End</p>\r\n\
+        --m--\r\n--a--\r\n";
+    let m = parse_message(bytes)?;
+    assert_eq!(m.attachments.len(), 1);
+    assert_eq!(m.attachments[0].disposition, Disposition::Inline);
+    assert!(mailcrane_mime::attachments_of(bytes)?.is_empty());
+    Ok(())
+}
+
 /// A plain-only message stays plain: the `text/plain` part mail-parser
 /// also puts in the HTML list (it stands in for the missing HTML) never
 /// becomes HTML.
