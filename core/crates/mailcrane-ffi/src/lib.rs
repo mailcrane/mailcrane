@@ -34,6 +34,7 @@ pub mod outbox;
 pub mod rules;
 pub mod search;
 pub mod secrets;
+mod sender;
 pub mod settings;
 pub mod snooze;
 pub mod store_check;

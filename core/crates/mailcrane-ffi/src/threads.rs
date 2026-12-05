@@ -36,6 +36,26 @@ pub struct ThreadSummary {
 /// Most rows returned at once.
 const MAX_THREADS: u32 = 500;
 
+/// Most senders a conversation row names.
+const MAX_PARTICIPANTS: usize = 4;
+
+/// The labels for a conversation's (name, address) senders, newest first:
+/// each one's name, or its address when the name is blank or a look-alike
+/// of another organisation (#1466), without repeats, at most 4.
+fn participant_labels(pairs: &[(Option<String>, Option<String>)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (name, addr) in pairs {
+        if out.len() >= MAX_PARTICIPANTS {
+            break;
+        }
+        let label = crate::sender::sender_label(name.as_deref(), addr.as_deref());
+        if !label.is_empty() && !out.contains(&label) {
+            out.push(label);
+        }
+    }
+    out
+}
+
 /// The conversations with messages in `folder_id`, newest first, at most
 /// `limit` (capped at 500) after skipping `offset`. Messages not yet put in
 /// a conversation are threaded first. Reads only the database.
@@ -58,11 +78,7 @@ pub fn list_threads(
         .map(|t| ThreadSummary {
             thread_id: t.thread_id.0,
             subject: crate::messages::display_line(&t.subject),
-            participants: t
-                .participants
-                .iter()
-                .map(|p| crate::messages::display_line(p))
-                .collect(),
+            participants: participant_labels(&t.participants),
             message_count: t.message_count,
             unread_count: t.unread_count,
             last_date: t.last_date,
@@ -274,5 +290,108 @@ mod tests {
             "the archived reply is in the conversation"
         );
         assert!(messages.iter().any(|m| m.folder_id == archive.0));
+    }
+
+    /// #1466: a sender whose name claims another organisation's address is
+    /// named by the real address, once however often it wrote.
+    #[test]
+    fn a_look_alike_participant_shows_the_real_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let folder = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: None,
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        let from = |m: NewMessageHeader, name: &str, addr: &str| NewMessageHeader {
+            from_name: Some(name.into()),
+            from_addr: Some(addr.into()),
+            ..m
+        };
+        for (uid, id, refs, name, addr) in [
+            (1, "a@x", "[]", "Ana", "ana@example.org"),
+            (
+                2,
+                "b@x",
+                "[\"a@x\"]",
+                "security@yourbank.example",
+                "x@attacker.example",
+            ),
+            (
+                3,
+                "c@x",
+                "[\"a@x\",\"b@x\"]",
+                "security@yourbank.example",
+                "x@attacker.example",
+            ),
+            // A soft hyphen in the domain hides nothing (#1466 review).
+            (
+                4,
+                "d@x",
+                "[\"a@x\",\"b@x\",\"c@x\"]",
+                "security@your\u{AD}bank.example",
+                "y@attacker.example",
+            ),
+        ] {
+            let m = from(header(folder, uid, id, refs, "Plan"), name, addr);
+            store.upsert_message_header(&m).expect("m");
+        }
+        drop(store);
+        let threads = list_threads(path, folder.0, 0, 50).expect("threads");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(
+            threads[0].participants,
+            ["y@attacker.example", "x@attacker.example", "Ana"]
+        );
+    }
+
+    #[test]
+    fn participant_labels_keep_four_distinct() {
+        let pair = |n: &str, a: &str| (Some(n.to_owned()), Some(a.to_owned()));
+        let pairs = [
+            pair("Ana", "ana@example.org"),
+            pair("Ana", "ana@example.net"),
+            pair("", "bo@example.org"),
+            (None, None),
+            pair("Cy", "cy@example.org"),
+            pair("Di", "di@example.org"),
+            pair("Ed", "ed@example.org"),
+        ];
+        assert_eq!(
+            participant_labels(&pairs),
+            ["Ana", "bo@example.org", "Cy", "Di"]
+        );
+        // #1466 review: eight newest replies from one name at plus
+        // addresses still leave room for the older people.
+        let mut pairs: Vec<_> = (1..=8)
+            .map(|i| pair("Support", &format!("support+{i}@example.org")))
+            .collect();
+        pairs.push(pair("Bob", "bob@example.org"));
+        pairs.push(pair("Cy", "cy@example.org"));
+        assert_eq!(participant_labels(&pairs), ["Support", "Bob", "Cy"]);
     }
 }

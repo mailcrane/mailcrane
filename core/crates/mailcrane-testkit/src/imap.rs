@@ -1500,13 +1500,15 @@ fn literal_size(line: &[u8]) -> Option<usize> {
 }
 
 /// Whether the message has header `name` containing `value`, both compared
-/// ignoring case.
+/// ignoring case. Lines end in CRLF or a bare LF ([`header_lines`], #1469).
 fn header_contains(raw: &[u8], name: &str, value: &str) -> bool {
-    let text = String::from_utf8_lossy(raw);
     let value = value.to_ascii_lowercase();
-    text.split("\r\n")
-        .take_while(|line| !line.is_empty())
-        .filter_map(|line| line.split_once(':'))
+    header_lines(raw)
+        .map(String::from_utf8_lossy)
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(n, v)| (n.to_owned(), v.to_owned()))
+        })
         .any(|(n, v)| {
             n.trim().eq_ignore_ascii_case(name) && v.to_ascii_lowercase().contains(&value)
         })
@@ -1582,33 +1584,11 @@ fn header_value_bytes(raw: &[u8], name: &str) -> Option<Vec<u8>> {
 
 /// The first `name` header of `raw`, unfolded (RFC 5322 §2.2.3) and
 /// trimmed, with CR, LF and NUL removed; `None` when absent or empty. Lines
-/// end in CRLF, as `header_fields` and `body_structure` expect too.
+/// end in CRLF or a bare LF, as [`header_lines`] reads them: on a bare-LF
+/// message, splitting on CRLF only made the whole block one line, so the
+/// first header's value ran into every other header (#1469).
 fn header_value(raw: &[u8], name: &str) -> Option<String> {
-    let text = String::from_utf8_lossy(raw);
-    let mut found: Option<String> = None;
-    for line in text.split("\r\n") {
-        if line.is_empty() {
-            break;
-        }
-        if line.starts_with([' ', '\t']) {
-            if let Some(value) = found.as_mut() {
-                value.push(' ');
-                value.push_str(line.trim());
-            }
-            continue;
-        }
-        if found.is_some() {
-            break;
-        }
-        if let Some((n, v)) = line.split_once(':') {
-            if n.trim().eq_ignore_ascii_case(name) {
-                found = Some(v.trim().to_string());
-            }
-        }
-    }
-    found
-        .map(|v| v.replace(['\r', '\n', '\0'], "").trim().to_string())
-        .filter(|v| !v.is_empty())
+    header_value_bytes(raw, name).map(|v| String::from_utf8_lossy(&v).trim().to_string())
 }
 
 /// RFC 9051 §4.5 nstring: `NIL`, a quoted string, or for 8-bit bytes a
@@ -2550,5 +2530,88 @@ mod fetch_bytes_tests {
             "{}",
             String::from_utf8_lossy(&response)
         );
+    }
+}
+
+#[cfg(test)]
+mod bare_lf_tests {
+    //! #1469: header lines may end in a bare LF; the fake reads them as a
+    //! real server does (RFC 9051 §7.5.2), not as one long line.
+    use super::{body_structure, handle_uid_command, header_value, split_command};
+    use crate::Mailbox;
+
+    /// The issue's message, with a fake From in the body that must never be
+    /// read as the sender.
+    const LF: &str = "From: Alice Example <alice@example.net>\n\
+        To: test@example.org\n\
+        Subject: LF test\n\
+        Message-ID: <lf1@example.net>\n\
+        Content-Type: text/plain; charset=UTF-8\n\
+        \n\
+        From: evil@example.com\n\
+        plain hello\n";
+
+    fn envelope(raw: &str) -> String {
+        String::from_utf8_lossy(&super::envelope(raw.as_bytes(), "INBOX", 1)).into_owned()
+    }
+
+    #[test]
+    fn a_bare_lf_message_has_the_envelope_of_its_crlf_twin() {
+        let crlf = LF.replace('\n', "\r\n");
+        let mixed = LF.replacen('\n', "\r\n", 1);
+        let env = envelope(LF);
+        let alice = "((\"Alice Example\" NIL \"alice\" \"example.net\"))";
+        assert!(
+            env.contains(&format!(
+                "\"LF test\" {alice} {alice} {alice} \
+                ((NIL NIL \"test\" \"example.org\"))"
+            )),
+            "{env}"
+        );
+        assert!(env.contains("\"<lf1@example.net>\""), "{env}");
+        assert!(!env.contains("evil"), "{env}");
+        assert_eq!(env, envelope(&crlf));
+        assert_eq!(env, envelope(&mixed));
+    }
+
+    #[test]
+    fn bare_lf_headers_unfold_and_end_at_the_blank_line() {
+        let raw = b"Subject: a\n b\nFrom: A\rB <a@example.net>\n\nSubject: body\n";
+        assert_eq!(header_value(raw, "Subject").as_deref(), Some("a b"));
+        assert_eq!(
+            header_value(raw, "From").as_deref(),
+            Some("AB <a@example.net>")
+        );
+        // Headers only, no blank line, no body: read to the end.
+        assert_eq!(
+            header_value(b"To: x@example.org\nSubject: s", "Subject").as_deref(),
+            Some("s")
+        );
+        assert_eq!(header_value(b"", "From"), None);
+        assert_eq!(header_value(b"\n\nFrom: x@example.org\n", "From"), None);
+    }
+
+    #[test]
+    fn a_bare_lf_message_reports_its_charset() {
+        let raw = LF.replace("UTF-8", "ISO-8859-1");
+        assert!(body_structure(LF.as_bytes()).contains("(\"CHARSET\" \"UTF-8\")"));
+        assert!(body_structure(raw.as_bytes()).contains("(\"CHARSET\" \"ISO-8859-1\")"));
+    }
+
+    #[tokio::test]
+    async fn search_header_finds_a_bare_lf_message() {
+        let mailbox = Mailbox::new(&[("INBOX", vec![LF.as_bytes().to_vec()])]);
+        let search = |command: &'static str| {
+            let mailbox = &mailbox;
+            async move {
+                let parts = split_command(command);
+                let out = handle_uid_command(&parts, mailbox, &[], "INBOX", 0).await;
+                String::from_utf8_lossy(&out).into_owned()
+            }
+        };
+        let found = search("a1 UID SEARCH HEADER Message-ID <lf1@example.net>").await;
+        assert!(found.starts_with("* SEARCH 1\r\n"), "{found}");
+        let body = search("a2 UID SEARCH HEADER From evil@example.com").await;
+        assert!(body.starts_with("* SEARCH\r\n"), "{body}");
     }
 }

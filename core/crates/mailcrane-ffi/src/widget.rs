@@ -48,16 +48,15 @@ pub fn widget_snapshot(db_path: String, limit: u32) -> Result<WidgetSnapshot, Sy
         .into_iter()
         .map(|(h, account)| {
             let d = h.details;
-            let from = d
-                .from_name
-                .filter(|n| !n.trim().is_empty())
-                .or(d.from_addr)
-                .unwrap_or_default();
             WidgetMessage {
                 id: h.id.0,
                 account_id: account.0,
                 account_color: marker_color(&colors, account.0),
-                from_name: crate::messages::display_line(&from),
+                // A look-alike name shows as the real address (#1466).
+                from_name: crate::sender::sender_label(
+                    d.from_name.as_deref(),
+                    d.from_addr.as_deref(),
+                ),
                 subject: crate::messages::display_line(&d.subject),
                 date: d.date,
                 is_seen: d.flags.seen,
@@ -181,6 +180,23 @@ mod tests {
             10,
             "capped"
         );
+    }
+
+    /// #1466: a name that claims another organisation's address shows as
+    /// the real address; an ordinary name stays.
+    #[test]
+    fn a_look_alike_name_shows_the_real_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let a = account(&store, "a@example.org");
+        let ia = inbox(&store, a);
+        message(&store, ia, 1, 2, false, Some("security@yourbank.example"));
+        message(&store, ia, 2, 1, false, Some("Ana Example"));
+        drop(store);
+        let snap = widget_snapshot(path, 5).expect("snapshot");
+        assert_eq!(snap.messages[0].from_name, "x@example.net");
+        assert_eq!(snap.messages[1].from_name, "Ana Example");
     }
 
     /// The widget's budget: `cargo test -p mailcrane-ffi --release widget -- --ignored`. Ignored by default,

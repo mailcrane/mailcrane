@@ -206,7 +206,10 @@ impl From<MessageHeader> for MessageSummary {
         Self {
             priority: m.priority.into(),
             id: m.id.0,
-            from_name: display_line(d.from_name.as_deref().unwrap_or_default()),
+            from_name: crate::sender::shown_sender_name(
+                d.from_name.as_deref().unwrap_or_default(),
+                d.from_addr.as_deref().unwrap_or_default(),
+            ),
             from_addr: display_line(d.from_addr.as_deref().unwrap_or_default()),
             subject: display_line(&d.subject),
             snippet: one_line(&d.snippet),
@@ -1297,7 +1300,10 @@ mod tests {
         drop(store);
         let rows = list_messages(path.clone(), folder.0, 0, 10).expect("list");
         let row = rows.first().expect("one row");
-        assert_eq!(row.from_name, "moc.elpmaxe@oec");
+        // Shown as "ceo@example.com", a look-alike of another organisation
+        // than example.net, so the row drops the name for the address
+        // (#1466).
+        assert_eq!(row.from_name, "");
         assert_eq!(row.from_addr, "x@example.net");
 
         // The header of the open message, To and Cc included.

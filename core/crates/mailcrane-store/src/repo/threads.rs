@@ -7,6 +7,18 @@ use super::narrow;
 use crate::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId};
 use rusqlite::params;
 
+/// Most (name, address) pairs a conversation row carries. Far more than the
+/// 4 labels shown, because the store can't tell which pairs make the same
+/// label (one name at many addresses, `support+1@…`, `support+2@…`, or a
+/// look-alike name that gives way to its address): the apps pick the labels
+/// (#1466).
+pub const MAX_PARTICIPANT_PAIRS: usize = 64;
+
+/// Most pairs one address contributes to a conversation row (#1466 review):
+/// enough for a few people behind one notification or list address, and
+/// fewer than the 4 labels shown, so one address can't take them all.
+pub const PAIRS_PER_ADDRESS: usize = 3;
+
 /// A message still to be put in a thread, with what threading needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnthreadedMessage {
@@ -27,8 +39,12 @@ pub struct ThreadSummary {
     pub thread_id: ThreadId,
     /// The subject of the newest message in the folder.
     pub subject: String,
-    /// Senders in the folder, newest first, without repeats (at most 4).
-    pub participants: Vec<String>,
+    /// Senders in the folder as (display name, address), newest first, one
+    /// per distinct pair (at most [`PAIRS_PER_ADDRESS`] per address and
+    /// [`MAX_PARTICIPANT_PAIRS`] in all). The apps pick
+    /// the label to show and keep 4 (`mailcrane-ffi`'s `threads.rs`), so a
+    /// look-alike name can give way to the address (#1466).
+    pub participants: Vec<(Option<String>, Option<String>)>,
     /// Messages of the thread in this folder.
     pub message_count: u32,
     pub unread_count: u32,
@@ -258,7 +274,11 @@ impl Store {
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for (thread, count, unread, last, attach, flagged) in rows {
-            let mut participants: Vec<String> = Vec::new();
+            let mut participants: Vec<(Option<String>, Option<String>)> = Vec::new();
+            let mut seen: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            let mut per_address: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             let mut subject = String::new();
             let mut newest = None;
             let mut keywords_json = Vec::new();
@@ -272,13 +292,26 @@ impl Store {
                 }
                 let name: Option<String> = r.get(2)?;
                 let addr: Option<String> = r.get(3)?;
-                let who = name
-                    .filter(|n| !n.trim().is_empty())
-                    .or(addr)
-                    .unwrap_or_default();
-                if !who.is_empty() && !participants.contains(&who) && participants.len() < 4 {
-                    participants.push(who);
+                if participants.len() >= MAX_PARTICIPANT_PAIRS {
+                    continue;
                 }
+                // One pair per distinct (address, name): people who share an
+                // address (`"Ana" <notifications@…>`, `"Bob" <…>`) each
+                // stay, and at most PAIRS_PER_ADDRESS per address, so one
+                // sender writing under many names can't crowd the others out.
+                let key_name = name.as_deref().map_or("", str::trim).to_lowercase();
+                let key_addr = addr.as_deref().map_or("", str::trim).to_ascii_lowercase();
+                if key_name.is_empty() && key_addr.is_empty() {
+                    continue;
+                }
+                let at_address = per_address.get(&key_addr).copied().unwrap_or(0);
+                if (!key_addr.is_empty() && at_address >= PAIRS_PER_ADDRESS)
+                    || !seen.insert((key_addr.clone(), key_name))
+                {
+                    continue;
+                }
+                per_address.insert(key_addr, at_address.saturating_add(1));
+                participants.push((name, addr));
             }
             let Some(newest) = newest else { continue };
             out.push(ThreadSummary {
