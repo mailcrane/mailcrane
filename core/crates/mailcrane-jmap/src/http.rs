@@ -265,8 +265,12 @@ async fn send_inner(
 ///    names under any suffix we don't know, nor two tenants of a shared
 ///    hosting suffix (`alice.herokuapp.com` and `mallory.herokuapp.com`,
 ///    #1191, or `alice.pythonanywhere.com` and `evil.pythonanywhere.com`,
-///    #1678), nor a tenant's parent (`api.alice.pages.dev` doesn't cover
-///    `alice.pages.dev`).
+///    #1678), nor a tenant's parent under a hand-listed hosting suffix
+///    (`api.alice.pages.dev` doesn't cover `alice.pages.dev`: the hand list
+///    knows only `pages.dev`, and a tenant may nest deeper, #1191). Under a
+///    suffix only the list names, the tenant's parent is its registrable
+///    domain by the list, so `api.alice.pythonanywhere.com` and
+///    `alice.pythonanywhere.com` are one site: both belong to that tenant.
 ///
 /// and, in both cases, `to` has the same effective port as `entered`
 /// ([`url::Url::port_or_known_default`], so `https://example.com/` and
@@ -616,10 +620,16 @@ mod tests {
                 true,
             ),
             ("pythonanywhere.com", "x.pythonanywhere.com", false),
-            // A tenant's own siblings stay one site, its parent doesn't.
+            // A tenant's own names stay one site, its registrable domain by
+            // the list included; the suffix above it doesn't.
             (
                 "api.alice.pythonanywhere.com",
                 "jmap.alice.pythonanywhere.com",
+                true,
+            ),
+            (
+                "api.alice.pythonanywhere.com",
+                "alice.pythonanywhere.com",
                 true,
             ),
             ("api.alice.pythonanywhere.com", "pythonanywhere.com", false),
