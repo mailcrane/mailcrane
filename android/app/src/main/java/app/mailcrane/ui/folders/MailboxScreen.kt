@@ -424,6 +424,7 @@ fun MailboxScreen(
                             title = thread.second,
                             onBack = { openThread = null },
                             onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
+                            onReply = onReply,
                             onShownMessages = { threadOrder = it },
                             closing = { openThread == null || openMessage == null },
                         )
@@ -535,6 +536,7 @@ fun MailboxScreen(
                                 title = thread.second,
                                 onBack = { openThread = null },
                                 onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
+                                onReply = onReply,
                                 onShownMessages = { threadOrder = it },
                                 closing = { openThread == null || openMessage == null },
                             )
