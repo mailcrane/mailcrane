@@ -48,17 +48,6 @@ function Invoke-Gh([string[]] $Arguments) {
 
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')
 
-# The issues a PR body closes, in order, each once. Only this repository's issues, and read as the gate
-# reads them (issue-refs.ps1): outside HTML comments and code blocks, the keyword and issue on one line.
-function Get-ClosedIssues([string] $Body) {
-    $pattern = "(?im)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]*:?[ \t]+$(Get-IssueRefPattern $Repo)"
-    $seen = @()
-    foreach ($m in [regex]::Matches((Remove-BodyNoise $Body), $pattern)) {
-        $n = [int]$m.Groups[1].Value
-        if ($seen -notcontains $n) { $seen += $n }
-    }
-    return , $seen
-}
 
 # $Body with checklist items $Items ticked, counted 1-based over the body's `- [ ]` lines as a reader sees
 # them: lines inside HTML comments or code blocks don't count (the whole body, not only a follow-up list).
@@ -149,7 +138,7 @@ foreach ($commit in @($Sha -split '[\s,]+' | Where-Object { $_ })) {
         if (-not $pr -or -not $pr.merged_at -or $done -contains $pr.number) { continue }
         $done += $pr.number
         Update-PartOf $pr
-        $issues = Get-ClosedIssues "$($pr.body)"
+        $issues = Get-ClosedIssues "$($pr.body)" $Repo
         if ($issues.Count -eq 0) { Write-Output "close-merged: #$($pr.number) closes no issue."; continue }
         foreach ($n in $issues) {
             [string[]] $closeArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $closeIssue, "$n", '-Repo', $Repo)
