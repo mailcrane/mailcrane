@@ -2473,7 +2473,10 @@ b@example.net"
         let cases = [
             // An RLO would show the stored text reversed: a fake
             // "verified verify@example.com".
-            ("\u{202E}moc.elpmaxe@yfirev deifirev", "moc.elpmaxe@yfirev deifirev"),
+            (
+                "\u{202E}moc.elpmaxe@yfirev deifirev",
+                "moc.elpmaxe@yfirev deifirev",
+            ),
             ("שלום world", "שלום world"),
             // An unbalanced LRI, with no PDI to close it.
             ("Hi \u{2066}there", "Hi there"),
