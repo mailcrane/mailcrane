@@ -188,6 +188,23 @@ class AttachmentReaderTest {
         }
 
     @Test
+    fun onlyWhatFitsBesideTheFilesAlreadyAttachedIsReadIn() =
+        runTest {
+            // #1315 review: a pick of several large files never holds more than the limit in memory.
+            val small = CountingStream(23)
+            serve("small") { small }
+            serve("unnamed") { CountingStream(5) }
+            serve("exact") { CountingStream(MAX_ATTACHMENT_BYTES) }
+            val picked = readAttachments(app, listOf(uri("small"), uri("unnamed")), budget = 25)
+            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+            // No size reported: counted, not kept, to say how large it is.
+            assertEquals(listOf(RefusedFile("attachment", RefusedReason.TOO_LARGE, 5)), picked.refused)
+            val full = readAttachments(app, listOf(uri("exact"), uri("small")))
+            assertEquals(listOf("exact.bin"), full.files.map { it.filename })
+            assertEquals(listOf(RefusedFile("small.bin", RefusedReason.TOO_LARGE, 23)), full.refused)
+        }
+
+    @Test
     fun aCancelledPickIsEmpty() =
         runTest {
             assertEquals(PickedFiles(emptyList(), emptyList()), readAttachments(app, emptyList()))

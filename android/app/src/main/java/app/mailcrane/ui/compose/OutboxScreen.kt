@@ -34,6 +34,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -363,6 +364,8 @@ private fun OutboxRow(
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
             style = MaterialTheme.typography.bodySmall,
+            // While the bar below says it, so TalkBack reads "Sending…" once.
+            modifier = if (beingSent) Modifier.clearAndSetSemantics {} else Modifier,
         )
         if (beingSent) {
             LinearProgressIndicator(
@@ -373,7 +376,8 @@ private fun OutboxRow(
                     .semantics { contentDescription = status },
             )
         }
-        if (entry.state != OutboxEntryState.SENDING && entry.state != OutboxEntryState.HELD_BY_SERVER) {
+        // A due row the running attempt is about to take is as good as sending: no Edit or Delete under it (#1314).
+        if (!beingSent && entry.state != OutboxEntryState.SENDING && entry.state != OutboxEntryState.HELD_BY_SERVER) {
             Row {
                 if (entry.state == OutboxEntryState.FAILED || entry.state == OutboxEntryState.NOT_SAVED) {
                     TextButton(onClick = { onRetry(entry.id) }) { Text(stringResource(R.string.outbox_retry)) }

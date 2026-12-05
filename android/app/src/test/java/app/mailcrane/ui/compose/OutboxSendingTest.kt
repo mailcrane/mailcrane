@@ -8,7 +8,9 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -101,7 +103,12 @@ class OutboxSendingTest {
         compose.setContent {
             MailcraneTheme {
                 OutboxContent(
-                    entries = listOf(row(1, OutboxEntryState.SENDING), row(5, OutboxEntryState.FAILED)),
+                    entries =
+                        listOf(
+                            row(1, OutboxEntryState.SENDING),
+                            row(2, OutboxEntryState.QUEUED),
+                            row(5, OutboxEntryState.FAILED),
+                        ),
                     onRetry = {},
                     onSendNow = {},
                     onEdit = {},
@@ -112,10 +119,16 @@ class OutboxSendingTest {
             }
         }
         compose.onNodeWithTag("outbox-sending-1", useUnmergedTree = true).assertIsDisplayed()
+        // Due, so the running attempt is about to take it: shown as sending, with no Edit or Delete under it.
+        compose.onNodeWithTag("outbox-sending-2", useUnmergedTree = true).assertIsDisplayed()
         assertEquals(
             0,
             compose.onAllNodesWithTag("outbox-sending-5", useUnmergedTree = true).fetchSemanticsNodes().size,
         )
+        assertEquals(1, compose.onAllNodesWithText("Delete").fetchSemanticsNodes().size)
+        // The bar says "Sending…" for TalkBack, once per row.
+        assertEquals(2, compose.onAllNodesWithContentDescription("Sending…").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithText("Sending…").fetchSemanticsNodes().size)
     }
 
     @Test

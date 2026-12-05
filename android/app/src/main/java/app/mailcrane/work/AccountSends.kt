@@ -32,7 +32,11 @@ internal class AccountSends(
 
     private val running = MutableStateFlow<Set<Long>>(emptySet())
 
-    /** The accounts with a send attempt running now, its check of interrupted sends included (#1314). */
+    /**
+     * The accounts with a send attempt running now (#1314), once their check of interrupted sends has succeeded:
+     * until then a row left "sending" may be stale, not going out, and the screens would count it as sent. A failed
+     * check means the server couldn't be reached, so that attempt's sends are unlikely to get further either.
+     */
     val active: StateFlow<Set<Long>> = running.asStateFlow()
 
     /** Start-up read [listed], every account with mail queued or sending: checks each one now. */
@@ -48,8 +52,8 @@ internal class AccountSends(
     /**
      * Sends [accountId]'s outbox with [send], after checking its interrupted sends with [recover] if that
      * hasn't succeeded yet in this process. A failed check is tried again next time; queued mail is sent
-     * meanwhile, since a message left "sending" isn't picked up until it is checked. The account is in [active]
-     * from the start until the end, sent, failed or thrown, and its outbox is marked changed at both (#1314).
+     * meanwhile, since a message left "sending" isn't picked up until it is checked. Once checked, the account is
+     * in [active] until the end, sent, failed or thrown, and its outbox is marked changed at both (#1314).
      */
     suspend fun <T> send(
         accountId: Long,
@@ -57,10 +61,10 @@ internal class AccountSends(
         send: suspend (Long) -> T,
     ): T =
         lock(accountId).withLock {
-            running.update { it + accountId }
             try {
-                changed(accountId)
                 if (needsRecovery(accountId)) tryRecover(accountId, recover)
+                if (!needsRecovery(accountId)) running.update { it + accountId }
+                changed(accountId)
                 send(accountId)
             } finally {
                 // Out of [active] first, so the re-read the change starts sees the attempt ended.

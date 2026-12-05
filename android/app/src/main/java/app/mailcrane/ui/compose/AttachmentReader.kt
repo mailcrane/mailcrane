@@ -49,21 +49,27 @@ data class PickedFiles(
 
 /**
  * Reads picked files (M2-04): name and type from the provider, contents into memory. A file that can't be read,
- * or is over [MAX_ATTACHMENT_BYTES], is refused with its reason, never silently left out (#1315). Any app can
- * provide a document and report any size, or none, or stream without end, so the read stops after
- * [MAX_ATTACHMENT_BYTES] + 1 bytes whatever the reported size says.
+ * or doesn't fit in what is left of [budget] (the limit less the files already attached), is refused with its reason,
+ * never silently left out (#1315). Only what fits is kept in memory, so a pick of several large files never holds
+ * more than the limit. Any app can provide a document and report any size, or none, or stream without end, so the
+ * read stops after [MAX_ATTACHMENT_BYTES] + 1 bytes whatever the reported size says.
  */
 suspend fun readAttachments(
     context: Context,
     uris: List<Uri>,
+    budget: Long = MAX_ATTACHMENT_BYTES,
 ): PickedFiles =
     withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val files = mutableListOf<ComposeAttachment>()
         val refused = mutableListOf<RefusedFile>()
+        var left = budget.coerceIn(0, MAX_ATTACHMENT_BYTES)
         for (uri in uris) {
-            when (val read = readOne(resolver, uri)) {
-                is ReadOutcome.Read -> files += read.file
+            when (val read = readOne(resolver, uri, left)) {
+                is ReadOutcome.Read -> {
+                    files += read.file
+                    left -= read.file.bytes.size
+                }
                 is ReadOutcome.Refused -> refused += read.file
             }
         }
@@ -80,10 +86,11 @@ private sealed interface ReadOutcome {
     ) : ReadOutcome
 }
 
-/** The file at [uri] read in, or why not. */
+/** The file at [uri] read in if it holds at most [left] bytes, or why not. */
 private fun readOne(
     resolver: ContentResolver,
     uri: Uri,
+    left: Long,
 ): ReadOutcome {
     var name = FALLBACK_NAME
     var size: Long? = null
@@ -98,11 +105,18 @@ private fun readOne(
                 }
             }
         val reported = size
-        if (reported != null && reported > MAX_ATTACHMENT_BYTES) return refuse(RefusedReason.TOO_LARGE, reported)
+        if (reported != null && reported > left) return refuse(RefusedReason.TOO_LARGE, reported)
         val input = resolver.openInputStream(uri) ?: return refuse(RefusedReason.UNREADABLE, null)
-        // More than the limit although the provider reported less, or nothing: its real size is unknown.
-        val bytes = input.use { readAtMost(it, MAX_ATTACHMENT_BYTES) } ?: return refuse(RefusedReason.TOO_LARGE, null)
-        ReadOutcome.Read(ComposeAttachment(name, resolver.getType(uri) ?: "application/octet-stream", bytes))
+        input.use {
+            val bytes = readAtMost(it, left, expected = reported)
+            if (bytes == null) {
+                // More than fits, although the provider reported less, or nothing: count the rest, up to the limit
+                // and without keeping it, to say how large it is; past the limit its size is unknown.
+                val seen = left + 1 + countAtMost(it, MAX_ATTACHMENT_BYTES - left - 1)
+                return refuse(RefusedReason.TOO_LARGE, seen.takeIf { n -> n <= MAX_ATTACHMENT_BYTES })
+            }
+            ReadOutcome.Read(ComposeAttachment(name, resolver.getType(uri) ?: "application/octet-stream", bytes))
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
@@ -117,8 +131,11 @@ private fun readOne(
 internal fun readAtMost(
     input: InputStream,
     limit: Long,
+    expected: Long? = null,
 ): ByteArray? {
-    val out = ByteArrayOutputStream()
+    // Sized from the reported size when there is one, so a large file isn't copied as the buffer grows.
+    val initial = expected?.let { minOf(it, limit) }?.coerceAtLeast(READ_CHUNK.toLong())?.toInt() ?: READ_CHUNK
+    val out = ByteArrayOutputStream(initial)
     val buffer = ByteArray(READ_CHUNK)
     var total = 0L
     while (true) {
@@ -130,6 +147,24 @@ internal fun readAtMost(
         if (total > limit) return null
         out.write(buffer, 0, n)
     }
+}
+
+/**
+ * How many more bytes [input] holds, reading and dropping them, up to [limit] + 1: a result over [limit] means
+ * there are more.
+ */
+internal fun countAtMost(
+    input: InputStream,
+    limit: Long,
+): Long {
+    val buffer = ByteArray(READ_CHUNK)
+    var total = 0L
+    while (total <= limit) {
+        val n = input.read(buffer, 0, minOf(buffer.size.toLong(), limit + 1 - total).toInt())
+        if (n < 0) break
+        total += n
+    }
+    return total
 }
 
 /** The name of a picked file whose provider gives none. */

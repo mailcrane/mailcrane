@@ -149,4 +149,16 @@ class AccountSendsTest {
             assertEquals(listOf(setOf(7L), setOf(7L)), seen)
             assertEquals(emptySet<Long>(), sends.active.value)
         }
+
+    @Test
+    fun anAccountWhoseCheckFailedIsNotShownAsSending() =
+        runTest {
+            // #1314 review: a row left "sending" may be stale until the check succeeds, so nothing is counted.
+            val sends = AccountSends(changed = {})
+            val seen = mutableListOf<Set<Long>>()
+            val offline: suspend (Long) -> Unit = { throw SyncFailure.Failed(SyncErrorKind.NETWORK) }
+            sends.send(4, offline) { seen += sends.active.value }
+            sends.send(4, ::recover) { seen += sends.active.value }
+            assertEquals(listOf(emptySet(), setOf(4L)), seen)
+        }
 }

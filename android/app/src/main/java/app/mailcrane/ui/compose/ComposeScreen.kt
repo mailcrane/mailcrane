@@ -98,7 +98,11 @@ fun ComposeScreen(
     val scope = rememberCoroutineScope()
     val pickFiles =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            scope.launch { viewModel.addAttachments(readAttachments(context, uris)) }
+            // Only what fits beside the files already attached is read in (#1315).
+            val attached =
+                viewModel.state.value.attachments
+                    .sumOf { it.bytes.size.toLong() }
+            scope.launch { viewModel.addAttachments(readAttachments(context, uris, MAX_ATTACHMENT_BYTES - attached)) }
         }
     ComposeContent(
         state = state,
