@@ -168,7 +168,7 @@ pub struct Session {
     /// The account it is logged in to (see [`server_key`]): ended sessions
     /// are counted per account (#1227).
     server: u64,
-    /// Its `LOGOUT` was answered `OK` (#1129).
+    /// Its `LOGOUT` was answered `BYE` or `OK` (#1129, #1625).
     logged_out: bool,
     /// It authenticated, so the server has a session for it and the
     /// registry knows it (see [`Session::register`]). A connection whose
@@ -198,7 +198,8 @@ enum Known {
     /// Dropped without a clean `LOGOUT` at this instant: the server may hold
     /// the session until its autologout.
     Dropped(Instant),
-    /// `LOGOUT` answered `OK`: the server ended the session.
+    /// `LOGOUT` answered `BYE` or `OK` (RFC 9051 §6.1.3): the server ended
+    /// the session.
     LoggedOut,
 }
 
@@ -334,7 +335,7 @@ fn is_this_runs(id: u64) -> bool {
 }
 
 /// Whether the server has surely ended the session of connection `id` at
-/// `now` (#1129): its `LOGOUT` was answered `OK`, or it dropped at least
+/// `now` (#1129): its `LOGOUT` was answered `BYE` or `OK`, or it dropped at least
 /// [`SERVER_AUTOLOGOUT`] ago. An id this process doesn't know is an earlier
 /// run's: see [`earlier_run_ended`]. An open connection hasn't ended.
 pub fn session_ended(id: u64, now: Instant) -> bool {
@@ -369,7 +370,7 @@ fn next_session_id() -> u64 {
 }
 
 impl Drop for Session {
-    /// The connection is gone. Unless its `LOGOUT` was answered `OK`, the
+    /// The connection is gone. Unless its `LOGOUT` was answered `BYE` or `OK`, the
     /// server may keep the session until its autologout (#1129). One that
     /// never authenticated had no session to keep (#1247).
     fn drop(&mut self) {
@@ -950,8 +951,18 @@ impl Session {
     /// Logs out and closes the connection, ignoring errors (RFC 9051 §6.1.3).
     pub async fn logout(mut self) {
         let _ = within(Duration::from_secs(5), async {
-            // Only an `OK` proves the server ended the session (#1129).
-            if matches!(self.run("LOGOUT", &[]).await, Ok(done) if expect_ok(&done).is_ok()) {
+            // Only the server's `BYE` or `OK` proves it ended the session
+            // (#1129). RFC 9051 §6.1.3: it MUST send an untagged `BYE` before
+            // the tagged `OK`. The exchange stops at that `BYE` as soon as it
+            // is read (`push_untagged`, the only source of `ServerBye` in a
+            // command's answer), so it counts whatever follows: the `OK`, the
+            // connection closing, or nothing until the limit here (#1625).
+            // A `BYE` during any other command stays an error.
+            let ended = match self.run("LOGOUT", &[]).await {
+                Ok(done) => expect_ok(&done).is_ok(),
+                Err(e) => matches!(e, ImapError::ServerBye),
+            };
+            if ended {
                 self.logged_out = true;
                 if self.registered {
                     note(self.id, self.server, Known::LoggedOut);
@@ -1745,6 +1756,194 @@ mod registry_tests {
         assert_eq!(known(server), [Known::Open]);
         session.logout().await;
         assert_eq!(known(server), [Known::LoggedOut]);
+    }
+
+    /// Logs in as `user` on a fake server with `fault`, logs out, and returns
+    /// what the registry then holds for that account.
+    async fn after_logout(user: &str, fault: Fault) -> Vec<Known> {
+        let imap = FakeImap::builder()
+            .user(user, PASSWORD)
+            .fault(fault)
+            .start()
+            .await
+            .expect("fake imap starts");
+        let port = imap.addr().port();
+        let mut config = ImapConfig::new("localhost", port, ImapSecurity::ImplicitTls)
+            .with_extra_root_cert(imap.root_cert_der().to_vec());
+        config.command_timeout = Duration::from_secs(60);
+        config.connect_timeout = Duration::from_secs(60);
+        let session = Session::connect(&config, user, &Secret::new(PASSWORD))
+            .await
+            .expect("logged in");
+        session.logout().await;
+        known(server_key("localhost", port, user))
+    }
+
+    /// #1625: RFC 9051 §6.1.3's `* BYE`, then the connection closes before
+    /// the tagged `OK`: the server still ended the session.
+    #[tokio::test]
+    async fn a_logout_bye_then_close_is_logged_out() {
+        let known = after_logout("bye-close@example.org", Fault::CloseAfterLogoutBye).await;
+        assert_eq!(known, [Known::LoggedOut]);
+    }
+
+    /// #1625: no answer to LOGOUT at all (no BYE, no OK) proves nothing.
+    #[tokio::test]
+    async fn a_logout_with_no_answer_is_dropped() {
+        let known = after_logout(
+            "silent@example.org",
+            Fault::DropAfterCommandOnce("LOGOUT".into()),
+        )
+        .await;
+        assert!(matches!(known.as_slice(), [Known::Dropped(_)]), "{known:?}");
+    }
+
+    /// #1625: a LOGOUT answered only `NO` (no BYE) proves nothing either.
+    #[tokio::test]
+    async fn a_logout_answered_no_is_dropped() {
+        let known = after_logout(
+            "refused-logout@example.org",
+            Fault::RefuseCommand {
+                folder: None,
+                text: "LOGOUT".into(),
+            },
+        )
+        .await;
+        assert!(matches!(known.as_slice(), [Known::Dropped(_)]), "{known:?}");
+    }
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::{Known, Session, KNOWN};
+    use crate::ImapError;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn pair() -> (Session, BufReader<DuplexStream>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let session = Session::from_io(Box::new(client), &["IMAP4rev2"], MINUTE);
+        (session, BufReader::new(server))
+    }
+
+    /// Reads one command line and returns its tag and the rest.
+    async fn command(server: &mut BufReader<DuplexStream>) -> (String, String) {
+        let mut line = String::new();
+        server.read_line(&mut line).await.expect("read");
+        let (tag, rest) = line.split_once(' ').expect("tagged");
+        (tag.to_string(), rest.trim_end().to_string())
+    }
+
+    async fn send(server: &mut BufReader<DuplexStream>, text: &str) {
+        let stream = server.get_mut();
+        stream.write_all(text.as_bytes()).await.expect("write");
+        stream.flush().await.expect("flush");
+    }
+
+    /// What the registry holds for connection `id`.
+    fn state(id: u64) -> Option<Known> {
+        KNOWN
+            .lock()
+            .ok()
+            .and_then(|all| all.all.iter().find(|(i, _, _)| *i == id).map(|e| e.2))
+    }
+
+    /// Logs out against a server that answers LOGOUT with `parts`, written one
+    /// at a time, and then stays silent with the connection open. Returns the
+    /// registry state of the session.
+    async fn logout_answered(parts: &[&str]) -> Option<Known> {
+        let parts: Vec<String> = parts.iter().map(|p| (*p).to_string()).collect();
+        let (session, mut server) = pair();
+        let id = session.id;
+        let peer = tokio::spawn(async move {
+            let (tag, rest) = command(&mut server).await;
+            assert_eq!(rest, "LOGOUT");
+            for part in &parts {
+                send(&mut server, &part.replace("{tag}", &tag)).await;
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(10 * MINUTE).await;
+            drop(server);
+        });
+        session.logout().await;
+        peer.abort();
+        state(id)
+    }
+
+    /// #1625, RFC 9051 §6.1.3: `* BYE` then the tagged `OK`, in one read or
+    /// two, is a clean logout.
+    #[tokio::test(start_paused = true)]
+    async fn bye_then_ok_is_logged_out_in_one_read_or_two() {
+        let one = logout_answered(&["* BYE Logging out\r\n{tag} OK LOGOUT completed\r\n"]).await;
+        assert_eq!(one, Some(Known::LoggedOut));
+        let two =
+            logout_answered(&["* BYE Logging out\r\n", "{tag} OK LOGOUT completed\r\n"]).await;
+        assert_eq!(two, Some(Known::LoggedOut));
+        // The fixture's stream, with its tag swapped for this session's.
+        let fixture = include_str!("../../../../tests/fixtures/imap/logout-bye.imap")
+            .replace("a7 ", "{tag} ");
+        assert_eq!(logout_answered(&[&fixture]).await, Some(Known::LoggedOut));
+    }
+
+    /// #1625: once the BYE is read the session counts as ended, even when the
+    /// tagged reply never comes and `logout`'s 5 s limit fires.
+    #[tokio::test(start_paused = true)]
+    async fn bye_then_silence_is_logged_out() {
+        assert_eq!(
+            logout_answered(&["* BYE Logging out\r\n"]).await,
+            Some(Known::LoggedOut)
+        );
+    }
+
+    /// #1625: other untagged answers first, and a BYE with a response code
+    /// and a `{n}` in its text, are still a clean logout. A tagged OK without a BYE
+    /// (older servers) still counts; no answer at all does not.
+    #[tokio::test(start_paused = true)]
+    async fn logout_answers_that_count_and_that_do_not() {
+        assert_eq!(
+            logout_answered(&["* 3 EXPUNGE\r\n* OK still here\r\n* BYE bye\r\n{tag} OK done\r\n"])
+                .await,
+            Some(Known::LoggedOut)
+        );
+        assert_eq!(
+            // `{9}` ends resp-text, so it is text, not a literal (parser tests).
+            logout_answered(&["* BYE [ALERT] bye {9}\r\n{tag} OK done\r\n"]).await,
+            Some(Known::LoggedOut)
+        );
+        assert_eq!(
+            logout_answered(&["{tag} OK LOGOUT completed\r\n"]).await,
+            Some(Known::LoggedOut)
+        );
+        assert!(matches!(
+            logout_answered(&[]).await,
+            Some(Known::Dropped(_))
+        ));
+        assert!(matches!(
+            logout_answered(&["{tag} BAD no\r\n"]).await,
+            Some(Known::Dropped(_))
+        ));
+    }
+
+    /// #1625: a BYE during any other command is still an error.
+    #[tokio::test(start_paused = true)]
+    async fn bye_during_noop_is_an_error() {
+        let (mut session, mut server) = pair();
+        let peer = tokio::spawn(async move {
+            let (tag, rest) = command(&mut server).await;
+            assert_eq!(rest, "NOOP");
+            send(
+                &mut server,
+                &format!("* BYE going away\r\n{tag} OK NOOP\r\n"),
+            )
+            .await;
+            tokio::time::sleep(10 * MINUTE).await;
+            drop(server);
+        });
+        let result = session.noop().await;
+        peer.abort();
+        assert!(matches!(result, Err(ImapError::ServerBye)), "{result:?}");
     }
 }
 

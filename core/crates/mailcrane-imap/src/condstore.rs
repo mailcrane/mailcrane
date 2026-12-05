@@ -178,13 +178,21 @@ impl Session {
         let info = select_info(&done.untagged)?;
         // A SELECT like any other: the folder is now selected (#612).
         self.selected = Some((raw_name.to_owned(), info));
+        // RFC 7162 §3.2.11: what comes before `OK [CLOSED]` belongs to the
+        // folder selected before, so only what follows it is this folder's
+        // VANISHED and FETCH (#1624).
+        let mut untagged = done.untagged;
+        let old = untagged
+            .len()
+            .saturating_sub(crate::fetch::after_closed(&untagged).len());
+        let untagged = untagged.split_off(old);
         let mut vanished = Vec::new();
-        for u in &done.untagged {
+        for u in &untagged {
             if let Untagged::Vanished { uids, .. } = u {
                 vanished.extend_from_slice(uids);
             }
         }
-        let changed = collect_flags(done.untagged, |_| true);
+        let changed = collect_flags(untagged, |_| true);
         Ok(QresyncSelect {
             info,
             vanished,
