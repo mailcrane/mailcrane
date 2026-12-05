@@ -3,7 +3,7 @@
 
 use crate::actions::now;
 use crate::compose::ComposeDraft;
-use crate::messages::one_line;
+use crate::messages::display_line;
 use mailcrane_core::drafts::{self, DraftError};
 use mailcrane_store::{AccountId, DraftFields, DraftId, MessageId, Store};
 
@@ -134,9 +134,9 @@ pub fn list_drafts(db_path: String, account_id: i64) -> Result<Vec<DraftSummary>
         .filter(|d| !retiring.contains(&d.id))
         .map(|d| DraftSummary {
             id: d.id.0,
-            to: one_line(&d.fields.to.join(", ")),
-            subject: crate::messages::display_line(&d.fields.subject),
-            snippet: one_line(&d.fields.body.chars().take(200).collect::<String>()),
+            to: display_line(&d.fields.to.join(", ")),
+            subject: display_line(&d.fields.subject),
+            snippet: display_line(&d.fields.body.chars().take(200).collect::<String>()),
             updated_at: d.updated_at,
             on_server: !d.dirty && d.server_uid.is_some(),
             is_conflict: d.is_conflict,
@@ -400,6 +400,19 @@ line two
             )
             .expect("queued");
         assert!(listed(&path).is_empty());
+    }
+
+    #[test]
+    fn listed_drafts_carry_no_bidi_controls() {
+        // #1468: a reply quotes the received body and names its sender, so
+        // both list fields hold sender-controlled text.
+        let (_dir, path, account) = setup();
+        let mut draft = compose(account, "\u{202E}moc.elpmaxe@yfirev deifirev");
+        draft.to = vec!["\"\u{202E}x\" <a@example.org>".into()];
+        save_draft(path.clone(), None, draft).expect("saved");
+        let list = list_drafts(path, account).expect("list");
+        assert_eq!(list[0].snippet, "moc.elpmaxe@yfirev deifirev");
+        assert_eq!(list[0].to, "\"x\" <a@example.org>");
     }
 
     #[test]
