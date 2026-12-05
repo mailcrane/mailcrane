@@ -232,6 +232,10 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              DROP TRIGGER outbox_bcc_copies_held_deleted;
              DROP TABLE outbox_bcc_copies;
              ALTER TABLE outbox DROP COLUMN encrypted;
+             ALTER TABLE drafts DROP COLUMN pgp_sign;
+             ALTER TABLE drafts DROP COLUMN pgp_encrypt;
+             ALTER TABLE outbox DROP COLUMN pgp_sign;
+             ALTER TABLE outbox DROP COLUMN pgp_encrypt;
              DROP TABLE autocrypt_peers;
              ALTER TABLE accounts DROP COLUMN autocrypt_prefer_encrypt;
              ALTER TABLE folders DROP COLUMN selectable;

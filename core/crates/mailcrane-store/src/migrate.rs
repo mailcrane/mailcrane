@@ -379,6 +379,11 @@ mod tests {
             )
             .replace(", encrypted INTEGER NOT NULL DEFAULT 0", "")
             .replace(
+                ", pgp_sign INTEGER NOT NULL DEFAULT 0 CHECK (pgp_sign IN (0, 1)), pgp_encrypt INTEGER NOT NULL DEFAULT 0
+    CHECK (pgp_encrypt IN (0, 1))",
+                "",
+            )
+            .replace(
                 ", autocrypt_prefer_encrypt INTEGER NOT NULL DEFAULT 0
     CHECK (autocrypt_prefer_encrypt IN (0, 1))",
                 "",

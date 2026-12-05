@@ -230,35 +230,34 @@ pub fn prepare(
     let Some(message) = store.get_outbox(id).map_err(|_| SendError::Storage)? else {
         return Ok(None);
     };
+    // An encrypted message's Bcc copies still to send (#527), read before
+    // the claim: a failed read leaves it queued, not stuck in `sending`.
+    let bcc = if message.encrypted {
+        store
+            .outbox_bcc_copies(id)
+            .map_err(|_| SendError::Storage)?
+            .into_iter()
+            .filter(|c| !c.sent)
+            .map(|c| (c.position, c.address, c.raw))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !store.claim_outbox(id).map_err(|_| SendError::Storage)? {
         return Ok(None);
     }
     match send_settings(store, secrets, message.account_id, options) {
-        Ok(transport) => {
-            // An encrypted message's Bcc copies still to send (#527).
-            let bcc = if message.encrypted {
-                store
-                    .outbox_bcc_copies(id)
-                    .map_err(|_| SendError::Storage)?
-                    .into_iter()
-                    .filter(|c| !c.sent)
-                    .map(|c| (c.position, c.address, c.raw))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            Ok(Some(
-                prepared(
-                    transport,
-                    mailcrane_smtp::Envelope {
-                        from: message.envelope_from,
-                        to: message.envelope_to,
-                    },
-                    message.raw,
-                )
-                .with_bcc(bcc),
-            ))
-        }
+        Ok(transport) => Ok(Some(
+            prepared(
+                transport,
+                mailcrane_smtp::Envelope {
+                    from: message.envelope_from,
+                    to: message.envelope_to,
+                },
+                message.raw,
+            )
+            .with_bcc(bcc),
+        )),
         // Signed out (#766): [`record`] keeps it queued with the reason; not a
         // failure, and not an attempt.
         Err(SendError::SignInAgain) => Err(SendError::SignInAgain),
@@ -273,7 +272,8 @@ pub fn prepare(
 }
 
 /// [`record`] for a [`SendAttempt`]: first marks the Bcc copies the server
-/// accepted (#527), so a retry sends only the rest.
+/// accepted (#527), so a retry sends only the rest. The sender marks each
+/// one as it goes ([`mark_copy_sent`]); this catches any it couldn't.
 pub fn record_attempt(
     store: &Store,
     id: OutboxId,
@@ -284,6 +284,21 @@ pub fn record_attempt(
         store.outbox_bcc_sent(id, &attempt.bcc_sent)?;
     }
     record(store, id, attempt.result, now)
+}
+
+/// Marks Bcc copy `position` of message `id` sent the moment the server
+/// takes it (#527), so an attempt cut short never sends it twice. A failed
+/// write is left to [`record_attempt`], which marks it again.
+pub fn mark_copy_sent(store: &Store, id: OutboxId, position: u32) {
+    if store.outbox_bcc_sent(id, &[position]).is_err() {
+        tracing::warn!("couldn't mark a Bcc copy sent yet");
+    }
+}
+
+/// Whether any of message `id`'s Bcc copies already went out (#527): past
+/// taking back, as sending it again would reach those recipients twice.
+pub fn partly_sent(store: &Store, id: OutboxId) -> Result<bool, StoreError> {
+    Ok(store.outbox_bcc_copies(id)?.iter().any(|c| c.sent))
 }
 
 /// Records how sending message `id` went and decides what happens next.
@@ -385,7 +400,8 @@ pub async fn send_one(
         }
         Err(error) => return Ok(Some(SendOutcome::Failed { error })),
     };
-    let attempt = send_prepared_attempt(prepared).await;
+    let attempt =
+        send_prepared_attempt(prepared, |position| mark_copy_sent(store, id, position)).await;
     record_attempt(store, id, attempt, now).map(Some)
 }
 

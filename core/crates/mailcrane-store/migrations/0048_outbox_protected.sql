@@ -8,6 +8,18 @@ ALTER TABLE outbox ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0
     CHECK (encrypted IN (0, 1));
 ALTER TABLE outbox_deleted ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;
 
+-- The OpenPGP choices made in compose (#527 review), so Undo, Edit and a
+-- saved draft bring them back: a message taken back to change goes out
+-- encrypted again, never in the clear.
+ALTER TABLE drafts ADD COLUMN pgp_sign INTEGER NOT NULL DEFAULT 0 CHECK (pgp_sign IN (0, 1));
+ALTER TABLE drafts ADD COLUMN pgp_encrypt INTEGER NOT NULL DEFAULT 0
+    CHECK (pgp_encrypt IN (0, 1));
+ALTER TABLE outbox ADD COLUMN pgp_sign INTEGER NOT NULL DEFAULT 0 CHECK (pgp_sign IN (0, 1));
+ALTER TABLE outbox ADD COLUMN pgp_encrypt INTEGER NOT NULL DEFAULT 0
+    CHECK (pgp_encrypt IN (0, 1));
+ALTER TABLE outbox_deleted ADD COLUMN pgp_sign INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox_deleted ADD COLUMN pgp_encrypt INTEGER NOT NULL DEFAULT 0;
+
 -- One copy per Bcc recipient of an encrypted message, encrypted to that
 -- recipient and the sender only, so no recipient learns who else got it.
 -- Copies go out before the main message, each marked `sent` once accepted:

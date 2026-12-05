@@ -528,6 +528,7 @@ fn protect_error(e: crate::pgp::ProtectError) -> SendError {
     match e {
         P::MissingKeys { addresses } => SendError::MissingKeys { addresses },
         P::NoOwnKey => SendError::NoOwnKey,
+        P::Pgp(crate::pgp::PgpError::Store(_)) => SendError::Storage,
         // No error text in logs: a key error can name a fingerprint.
         P::Pgp(_) => SendError::KeyUnavailable,
         P::Build(e) => build_error(e),
@@ -691,23 +692,46 @@ pub fn prepare_send(
 
 /// Sends a prepared message.
 pub async fn send_prepared(prepared: PreparedSend) -> Result<SendReport, SendError> {
-    send_prepared_attempt(prepared).await.result
+    send_prepared_attempt(prepared, |_| {}).await.result
 }
 
 /// [`send_prepared`], saying which Bcc copies went (#527): each copy first,
-/// to its one address, then the main message. The first failure stops it.
-pub async fn send_prepared_attempt(prepared: PreparedSend) -> SendAttempt {
+/// to its one address, then the main message. `copy_sent` is called with a
+/// copy's position as soon as the server accepts it, so a stop part-way
+/// (the app killed, the connection lost) never sends it again.
+///
+/// A copy whose one address the server refuses is listed in the report's
+/// `rejected`, as a refused To or Cc address is, and the rest still go. Any
+/// other failure stops it there.
+pub async fn send_prepared_attempt(
+    prepared: PreparedSend,
+    mut copy_sent: impl FnMut(u32),
+) -> SendAttempt {
     let mut bcc_sent = Vec::new();
     let mut rejected = Vec::new();
-    for (position, address, message) in prepared.bcc {
+    let mut filed_in_sent = false;
+    let last_copy = prepared.bcc.len().checked_sub(1);
+    let only_copies = prepared.envelope.to.is_empty();
+    for (index, (position, address, message)) in prepared.bcc.into_iter().enumerate() {
         let envelope = Envelope {
             from: prepared.envelope.from.clone(),
             to: vec![address],
         };
-        // Never filed in Sent: the main message is the Sent copy.
-        match send_one_message(&prepared.transport, &envelope, message, false).await {
+        // The main message is the Sent copy. With no main message (every
+        // recipient a Bcc), a JMAP server files the last copy instead, which
+        // the sender can read too; an IMAP account keeps the main one itself.
+        let file_in_sent = only_copies && Some(index) == last_copy;
+        match send_one_message(&prepared.transport, &envelope, message, file_in_sent).await {
             Ok(report) => {
                 rejected.extend(report.rejected);
+                filed_in_sent |= report.filed_in_sent;
+                copy_sent(position);
+                bcc_sent.push(position);
+            }
+            Err(SendError::RecipientsRejected { rejected: refused }) => {
+                // Refused for good: done with, like a refused To address.
+                rejected.extend(refused);
+                copy_sent(position);
                 bcc_sent.push(position);
             }
             Err(error) => {
@@ -718,12 +742,11 @@ pub async fn send_prepared_attempt(prepared: PreparedSend) -> SendAttempt {
             }
         }
     }
-    let result = if prepared.envelope.to.is_empty() {
-        // Every recipient was a Bcc with a copy of their own: nothing more
-        // to send, and nothing filed in Sent by the server.
+    let copies_accepted = bcc_sent.len() > rejected.len();
+    let main = if only_copies {
         Ok(SendReport {
             rejected: Vec::new(),
-            filed_in_sent: false,
+            filed_in_sent,
         })
     } else {
         send_one_message(
@@ -734,14 +757,36 @@ pub async fn send_prepared_attempt(prepared: PreparedSend) -> SendAttempt {
         )
         .await
     };
-    SendAttempt {
-        result: result.map(|mut report| {
+    let result = match main {
+        Ok(mut report) => {
             rejected.append(&mut report.rejected);
-            report.rejected = rejected;
-            report
-        }),
-        bcc_sent,
-    }
+            if only_copies && !copies_accepted {
+                // Nobody got it.
+                Err(SendError::RecipientsRejected { rejected })
+            } else {
+                report.rejected = rejected;
+                Ok(report)
+            }
+        }
+        // Every To and Cc refused, but a Bcc copy went: it was sent.
+        Err(SendError::RecipientsRejected {
+            rejected: mut refused,
+        }) if copies_accepted => {
+            rejected.append(&mut refused);
+            Ok(SendReport {
+                rejected,
+                filed_in_sent: false,
+            })
+        }
+        Err(SendError::RecipientsRejected {
+            rejected: mut refused,
+        }) => {
+            rejected.append(&mut refused);
+            Err(SendError::RecipientsRejected { rejected })
+        }
+        Err(error) => Err(error),
+    };
+    SendAttempt { result, bcc_sent }
 }
 
 /// Sends one message over the account's transport. `file_in_sent`: a JMAP

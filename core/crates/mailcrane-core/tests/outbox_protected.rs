@@ -14,7 +14,7 @@ use mailcrane_core::secret_at_rest::WrapPolicy;
 use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
 use mailcrane_pgp::SecretKeyMaterial;
 use mailcrane_store::{AccountId, NewAccount, OutboxId, OutboxState, Security, Store};
-use mailcrane_testkit::{FakeSmtp, MemoryKeyWrap, MemorySecretStore};
+use mailcrane_testkit::{FakeSmtp, Fault, MemoryKeyWrap, MemorySecretStore, Quirk};
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const NOW: i64 = 1_800_000_000;
@@ -48,7 +48,11 @@ struct World {
 
 /// alice's account with her own key, and the public keys of bob, carol and erin. dave has none.
 async fn world() -> World {
-    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    world_on(FakeSmtp::builder().start().await.expect("fake smtp")).await
+}
+
+/// [`world`] on a fake SMTP server set up by the test.
+async fn world_on(smtp: FakeSmtp) -> World {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("m.db")).unwrap();
     let account = store
@@ -313,6 +317,16 @@ async fn undo_and_edit_decrypt_the_message_and_need_the_key() {
         saved.fields.body
     );
     assert_eq!(saved.fields.bcc, ["carol@example.org"]);
+    // Sent again, it is encrypted again (self-review on #1537).
+    assert_eq!(
+        saved.fields.security,
+        mailcrane_store::DraftSecurity {
+            sign: true,
+            encrypt: true
+        }
+    );
+    let again = mailcrane_core::drafts::compose_of_fields(w.account, saved.fields.clone());
+    assert!(again.security.sign && again.security.encrypt);
     assert!(w.store.get_outbox(id).unwrap().is_none());
     assert!(
         w.store.outbox_bcc_copies(id).unwrap().is_empty(),
@@ -324,6 +338,7 @@ async fn undo_and_edit_decrypt_the_message_and_need_the_key() {
     let edited = edit_protected(&w.store, &w.kw, id, NOW).unwrap();
     let saved = w.store.get_draft(edited).unwrap().unwrap();
     assert!(saved.fields.body.contains(CANARY));
+    assert!(saved.fields.security.encrypt, "Edit keeps it too");
 }
 
 #[tokio::test]
@@ -386,4 +401,150 @@ async fn delete_keeps_the_copies_for_undo_and_the_purge_drops_them() {
     delete(&w.store, id, NOW).unwrap();
     purge_deleted(&w.store, NOW + DELETE_HOLD_SECS + 1).unwrap();
     assert!(w.store.outbox_bcc_copies(id).unwrap().is_empty(), "purged");
+}
+
+/// Self-review on #1537: a Bcc address the server refuses is listed as refused, as a To address
+/// would be, and everyone else still gets the message.
+#[tokio::test]
+async fn a_refused_bcc_address_doesnt_stop_the_others() {
+    let smtp = FakeSmtp::builder()
+        .fault(Fault::RejectRecipient("erin@example.org".into()))
+        .start()
+        .await
+        .expect("fake smtp");
+    let w = world_on(smtp).await;
+    let id = w
+        .enqueue(
+            &w.draft(
+                &["bob@example.org"],
+                &["carol@example.org", "erin@example.org"],
+                BOTH,
+            ),
+            0,
+        )
+        .unwrap();
+    let report = w.send_due(NOW).await;
+    assert_eq!((report.sent, report.failed), (1, 0));
+    let mut to: Vec<_> = w
+        .smtp
+        .sent()
+        .await
+        .iter()
+        .map(|m| m.envelope_to.join(","))
+        .collect();
+    to.sort();
+    assert_eq!(to, ["bob@example.org", "carol@example.org"]);
+    let row = w.store.get_outbox(id).unwrap().unwrap();
+    assert_eq!(row.state, OutboxState::Sent);
+    assert_eq!(row.rejected, ["erin@example.org"]);
+}
+
+/// Every recipient a Bcc, and the server refuses them all: nobody got it, so it failed.
+#[tokio::test]
+async fn only_refused_bcc_copies_fail_the_send() {
+    let smtp = FakeSmtp::builder()
+        .fault(Fault::RejectRecipient("carol@example.org".into()))
+        .start()
+        .await
+        .expect("fake smtp");
+    let w = world_on(smtp).await;
+    w.enqueue(&w.draft(&[], &["carol@example.org"], BOTH), 0)
+        .unwrap();
+    let report = w.send_due(NOW).await;
+    assert_eq!((report.sent, report.failed), (0, 1));
+}
+
+/// Self-review on #1537: each copy is marked sent the moment the server takes it, before the
+/// attempt is recorded, so an app killed part-way never sends it again.
+#[tokio::test]
+async fn each_bcc_copy_is_marked_sent_as_the_server_takes_it() {
+    let w = world().await;
+    let id = w
+        .enqueue(
+            &w.draft(
+                &["bob@example.org"],
+                &["carol@example.org", "erin@example.org"],
+                BOTH,
+            ),
+            0,
+        )
+        .unwrap();
+    let prepared = prepare(&w.store, &w.secrets, id, &w.options())
+        .unwrap()
+        .unwrap();
+    let mut marked = Vec::new();
+    let attempt = mailcrane_core::compose::send_prepared_attempt(prepared, |position| {
+        mark_copy_sent(&w.store, id, position);
+        marked.push(position);
+    })
+    .await;
+    marked.sort();
+    assert_eq!(marked, [0, 1]);
+    // Not recorded yet (as if the app stopped here), and both are already marked.
+    assert!(w
+        .store
+        .outbox_bcc_copies(id)
+        .unwrap()
+        .iter()
+        .all(|c| c.sent));
+    assert!(attempt.result.is_ok());
+}
+
+/// Self-review on #1537: once a Bcc copy went out, Undo and Edit are too late, as sending it
+/// again would reach that recipient twice.
+#[tokio::test]
+async fn a_partly_sent_message_cant_be_taken_back() {
+    let w = world().await;
+    let id = w
+        .enqueue(
+            &w.draft(&["bob@example.org"], &["carol@example.org"], BOTH),
+            NOW + 60,
+        )
+        .unwrap();
+    w.store.outbox_bcc_sent(id, &[0]).unwrap();
+    assert!(partly_sent(&w.store, id).unwrap());
+    assert_eq!(undo_send_protected(&w.store, &w.kw, id, NOW).unwrap(), None);
+    assert!(matches!(
+        edit_protected(&w.store, &w.kw, id, NOW),
+        Err(OutboxError::NotFound)
+    ));
+    assert_eq!(
+        w.store.get_outbox(id).unwrap().unwrap().state,
+        OutboxState::Queued,
+        "still queued, to send the rest"
+    );
+}
+
+/// Self-review on #1537: a scheduled encrypted message with Bcc copies isn't handed to a server
+/// that could hold it, which would get only the main message: this device sends it all.
+#[tokio::test]
+async fn a_scheduled_message_with_bcc_copies_is_sent_by_this_device() {
+    let smtp = FakeSmtp::builder()
+        .quirk(Quirk::FutureRelease)
+        .start()
+        .await
+        .expect("fake smtp");
+    let w = world_on(smtp).await;
+    let at = NOW + 3_600;
+    let id = schedule_protected(
+        &w.store,
+        &w.kw,
+        &w.draft(&["bob@example.org"], &["carol@example.org"], BOTH),
+        at,
+        NOW,
+    )
+    .unwrap();
+    w.send_due(NOW).await;
+    assert!(w.smtp.sent().await.is_empty(), "nothing handed over early");
+    assert_eq!(
+        w.store.get_outbox(id).unwrap().unwrap().schedule_mode,
+        mailcrane_store::ScheduleMode::Device
+    );
+    let report = w.send_due(at).await;
+    assert_eq!(report.sent, 1);
+    assert_eq!(
+        w.smtp.sent().await.len(),
+        2,
+        "carol's copy and the main message"
+    );
 }

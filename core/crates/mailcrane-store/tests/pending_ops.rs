@@ -1493,6 +1493,10 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              DROP TRIGGER outbox_bcc_copies_held_deleted;
              DROP TABLE outbox_bcc_copies;
              ALTER TABLE outbox DROP COLUMN encrypted;
+             ALTER TABLE drafts DROP COLUMN pgp_sign;
+             ALTER TABLE drafts DROP COLUMN pgp_encrypt;
+             ALTER TABLE outbox DROP COLUMN pgp_sign;
+             ALTER TABLE outbox DROP COLUMN pgp_encrypt;
              DROP TABLE autocrypt_peers;
              ALTER TABLE accounts DROP COLUMN autocrypt_prefer_encrypt;
              DROP TRIGGER outbox_deleted_invite_reply_purged;

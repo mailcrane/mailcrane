@@ -105,6 +105,8 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         rich_json: None,
         forward_of: None,
         attachments: attachments_in(raw),
+        // A server copy doesn't say yet (#527 part B, drafts encrypted to self).
+        security: Default::default(),
     }
 }
 

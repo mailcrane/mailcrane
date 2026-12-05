@@ -259,7 +259,7 @@ const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, schedule_mode, priority, rich_json, draft_message_id, draft_server_folder_id, \
-    draft_server_uid, encrypted";
+    draft_server_uid, encrypted, pgp_sign, pgp_encrypt";
 
 /// Every column of `outbox`, which `outbox_deleted` holds too (#1364): a
 /// deleted message moves there and back with nothing lost. A column added
@@ -268,7 +268,7 @@ const MOVED_COLS: &str = "id, account_id, raw, envelope_from, envelope_to, messa
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, copy_next_attempt_at, schedule_mode, priority, rich_json, draft_message_id, \
-    draft_server_folder_id, draft_server_uid, encrypted";
+    draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, pgp_encrypt";
 
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
@@ -293,6 +293,10 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
             forward_of: None,
             // Inside `raw`, the built message.
             attachments: Vec::new(),
+            security: crate::DraftSecurity {
+                sign: r.get(30)?,
+                encrypt: r.get(31)?,
+            },
         },
         state: OutboxState::parse(&r.get::<_, String>(13)?)?,
         attempts: narrow(r.get(14)?, "attempts")?,
@@ -387,9 +391,10 @@ fn insert_row(
         "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, message_id_header, \
              to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, \
              next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json, \
-             draft_message_id, draft_server_folder_id, draft_server_uid, encrypted) \
+             draft_message_id, draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, \
+             pgp_encrypt) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             m.account_id.0,
             m.raw,
@@ -412,7 +417,9 @@ fn insert_row(
             m.draft_message_id,
             m.draft_server_copy.map(|c| c.folder.0),
             m.draft_server_copy.map(|c| c.uid),
-            encrypted
+            encrypted,
+            f.security.sign,
+            f.security.encrypt
         ],
     )?;
     Ok(OutboxId(conn.last_insert_rowid()))
@@ -769,10 +776,14 @@ impl Store {
         // between, and the message would go out (#1151 review). Dropped
         // without a commit on every early return, which rolls back.
         let tx = self.write_tx()?;
+        // A message some of whose Bcc copies went out (#527) is past taking
+        // back: sent again, those recipients would get it twice.
         let taken = if only_if_queued {
-            "DELETE FROM outbox WHERE id = ?1 AND state = 'queued'"
+            "DELETE FROM outbox WHERE id = ?1 AND state = 'queued' \
+             AND NOT EXISTS (SELECT 1 FROM outbox_bcc_copies WHERE outbox_id = ?1 AND sent = 1)"
         } else {
-            "DELETE FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed')"
+            "DELETE FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed') \
+             AND NOT EXISTS (SELECT 1 FROM outbox_bcc_copies WHERE outbox_id = ?1 AND sent = 1)"
         };
         if tx.execute(taken, params![id.0]).map_err(StoreError::from)? == 0 {
             return Ok(None);

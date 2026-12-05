@@ -27,7 +27,7 @@ mod trusted_images;
 pub use autocrypt::{AutocryptPeer, AutocryptSeen, PeerUpdate, MAX_AUTOCRYPT_KEY_BYTES};
 pub use contacts::Correspondent;
 pub use drafts::{
-    Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, ServerCopy,
+    Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, DraftSecurity, ServerCopy,
     MAX_DRAFT_ATTACHMENT_BYTES,
 };
 pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
