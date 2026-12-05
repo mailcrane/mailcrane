@@ -885,10 +885,7 @@ fn a_changed_byte_in_a_signed_block_is_never_valid() {
     changed[at] ^= 1;
     let opened = open_without_secrets(&inline(&armored(&changed)));
     assert!(
-        matches!(
-            opened.status.signature,
-            Signature::Bad { .. } | Signature::Unreadable
-        ),
+        matches!(opened.status.signature, Signature::Bad { .. }),
         "{:?}",
         opened.status
     );
@@ -919,6 +916,51 @@ fn an_unencrypted_block_that_cant_be_read_is_shown_as_it_came() {
     let shown = &opened.content.unwrap().bytes;
     assert!(shown.starts_with(b"-----BEGIN PGP MESSAGE-----"));
     assert!(!shown.windows(10).any(|w| w == b"cut short "));
+}
+
+#[test]
+fn an_encryption_inside_a_compressed_block_is_refused_not_shown_as_plain() {
+    // #1656 review: a compressed packet (algorithm 0, RFC 9580 §5.6) around alice's encrypted
+    // message isn't encrypted at its top level, but it isn't plain either.
+    use std::io::Read as _;
+    let mut encrypted = Vec::new();
+    ::pgp::armor::Dearmor::new(std::io::Cursor::new(message("encrypted-alice.asc")))
+        .read_to_end(&mut encrypted)
+        .unwrap();
+    let mut body = vec![0u8]; // uncompressed
+    body.extend_from_slice(&encrypted);
+    let len = u32::try_from(body.len()).unwrap();
+    let mut wrapped = vec![0xC8, 0xFF]; // tag 8, new format, five-octet length
+    wrapped.extend_from_slice(&len.to_be_bytes());
+    wrapped.extend_from_slice(&body);
+    let opened = open_without_secrets(&inline(&armored(&wrapped)));
+    assert_eq!(
+        opened.status.encryption,
+        Encryption::CannotDecrypt(CannotDecrypt::Unsupported)
+    );
+    assert!(opened.content.is_none());
+}
+
+#[test]
+fn a_signed_block_with_no_signature_left_is_unreadable_not_unsigned() {
+    // #1656 review: rPGP drops a one-pass signature whose hash it can't compute, so the list of
+    // signatures can be empty for a signed block. Its one-pass packet names hash 110 (private).
+    let mut binary = built(b"signed with a hash nobody knows", true);
+    // The one-pass signature packet (tag 4, new format): version 3, type, hash, ...
+    let ops = binary
+        .windows(3)
+        .position(|w| w[0] == 0xC4 && w[1] == 13 && w[2] == 3)
+        .unwrap();
+    binary[ops + 4] = 110;
+    let opened = open_without_secrets(&inline(&armored(&binary)));
+    assert_eq!(opened.status.encryption, Encryption::None);
+    assert_eq!(opened.status.signature, Signature::Unreadable);
+    // Read, not refused: its text is shown.
+    check(
+        "unknown hash",
+        &opened,
+        &Shows::Text(b"signed with a hash nobody knows".to_vec()),
+    );
 }
 
 #[test]

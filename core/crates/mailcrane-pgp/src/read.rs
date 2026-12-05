@@ -178,6 +178,7 @@ impl fmt::Debug for Decrypted {
 pub struct Unencrypted {
     plaintext: Zeroizing<Vec<u8>>,
     signatures: Vec<SignatureStatus>,
+    signed: bool,
 }
 
 impl Unencrypted {
@@ -186,10 +187,18 @@ impl Unencrypted {
         &self.plaintext
     }
 
-    /// Each one-pass signature over it (RFC 9580 §10.3), checked. Empty when
-    /// it wasn't signed.
+    /// Each signature over it, one-pass (RFC 9580 §10.3) or placed before the
+    /// literal, checked. Empty when it wasn't signed, or when no signature
+    /// could be evaluated (see [`Unencrypted::is_signed`]).
     pub fn signatures(&self) -> &[SignatureStatus] {
         &self.signatures
+    }
+
+    /// Whether the message was signed at all, even when none of its
+    /// signatures could be evaluated (one with a hash algorithm rPGP can't
+    /// compute is left out of [`Unencrypted::signatures`]).
+    pub fn is_signed(&self) -> bool {
+        self.signed
     }
 }
 
@@ -198,6 +207,7 @@ impl fmt::Debug for Unencrypted {
         f.debug_struct("Unencrypted")
             .field("plaintext_len", &self.plaintext.len())
             .field("signatures", &self.signatures)
+            .field("signed", &self.signed)
             .finish()
     }
 }
@@ -365,11 +375,7 @@ pub fn read_unencrypted(message: &[u8], verifiers: &[&[u8]]) -> Result<Unencrypt
             what: "an encrypted message read without decrypting it",
         });
     }
-    let (plaintext, signatures) = read_plaintext(msg, &verifiers)?;
-    Ok(Unencrypted {
-        plaintext,
-        signatures,
-    })
+    read_plaintext_signed(msg, &verifiers)
 }
 
 /// Checks a detached signature (armored or binary; RFC 3156 §5 puts one in
@@ -488,9 +494,19 @@ fn parse_message(input: &[u8]) -> Result<Message<'_>, MessageError> {
 /// Opens compressed layers, reads the literal data through the limit, then
 /// checks the signatures (which needs the whole message read).
 fn read_plaintext(
-    mut msg: Message<'_>,
+    msg: Message<'_>,
     verifiers: &[SignedPublicKey],
 ) -> Result<(Zeroizing<Vec<u8>>, Vec<SignatureStatus>), MessageError> {
+    read_plaintext_signed(msg, verifiers).map(|read| (read.plaintext, read.signatures))
+}
+
+/// As [`read_plaintext`], also telling whether the message was signed at all: rPGP leaves out
+/// a signature whose hash it can't compute, so an empty list alone doesn't mean unsigned
+/// (#1656 review).
+fn read_plaintext_signed(
+    mut msg: Message<'_>,
+    verifiers: &[SignedPublicKey],
+) -> Result<Unencrypted, MessageError> {
     let mut layers = 0;
     while msg.is_compressed() || is_signed_compressed(&msg) {
         if layers == MAX_COMPRESSION_LAYERS {
@@ -511,6 +527,7 @@ fn read_plaintext(
             max: MAX_PLAINTEXT_BYTES,
         });
     }
+    let signed = matches!(msg, Message::Signed { .. });
     let signatures = match &msg {
         Message::Signed { reader, .. } => (0..reader.num_signatures())
             .filter_map(|i| reader.signature(i).map(|sig| (i, sig)))
@@ -522,7 +539,11 @@ fn read_plaintext(
             .collect(),
         _ => Vec::new(),
     };
-    Ok((plaintext, signatures))
+    Ok(Unencrypted {
+        plaintext,
+        signatures,
+        signed,
+    })
 }
 
 /// Reads up to one byte more than [`MAX_PLAINTEXT_BYTES`] in chunks. When the

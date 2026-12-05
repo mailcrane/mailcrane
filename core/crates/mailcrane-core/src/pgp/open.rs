@@ -383,7 +383,10 @@ impl Walk<'_, '_> {
                         // A PGP MESSAGE block that isn't encrypted (#1428): `gpg --store` has no
                         // signature, `gpg --sign` a one-pass one (RFC 9580 §10.3). Its text is
                         // shown, and a signature is judged like any other; no signature leaves an
-                        // outer layer's as it is. Only a block that can't be read is shown as it
+                        // outer layer's as it is, but a signature that couldn't be evaluated is
+                        // unreadable, not absent. Encrypted packets found inside (a compressed
+                        // layer around an encryption) are refused, as any other encrypted block
+                        // that can't be opened. Only a block that can't be read is shown as it
                         // came, with a signature that can't be checked.
                         Err(MessageError::NotEncrypted) => {
                             match mailcrane_pgp::read_unencrypted(&armored, &self.verifiers.bytes) {
@@ -391,8 +394,14 @@ impl Walk<'_, '_> {
                                     if !read.signatures().is_empty() {
                                         let found = self.verifiers.judge(read.signatures());
                                         self.sign(found);
+                                    } else if read.is_signed() {
+                                        self.sign(Signature::Unreadable);
                                     }
                                     text(Zeroizing::new(read.plaintext().to_vec()))
+                                }
+                                Err(e @ MessageError::Unsupported { .. }) => {
+                                    self.refuse(e);
+                                    None
                                 }
                                 Err(_) => {
                                     self.sign(Signature::Unreadable);

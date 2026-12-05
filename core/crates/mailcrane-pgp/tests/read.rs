@@ -627,6 +627,7 @@ fn a_stored_block_reads_as_its_text_with_no_signature() {
     let read = read_unencrypted(&message("stored.asc"), &[]).unwrap();
     assert_eq!(read.plaintext(), message("stored.txt").as_slice());
     assert!(read.signatures().is_empty());
+    assert!(!read.is_signed());
     // With keys to check against, there's still nothing to check.
     let read = read_unencrypted(&message("stored.asc"), &[&alice_public()]).unwrap();
     assert!(read.signatures().is_empty());
@@ -638,6 +639,7 @@ fn a_signed_block_reads_as_its_text_with_its_signature_checked() {
     let read = read_unencrypted(&block, &[&alice_public()]).unwrap();
     // The literal `gpg --decrypt` prints (make-inline-unencrypted.sh).
     assert_eq!(read.plaintext(), b"Signed, not encrypted, by Alice.\n");
+    assert!(read.is_signed());
     assert_eq!(
         read.signatures(),
         [SignatureStatus::Valid {
@@ -735,20 +737,26 @@ fn a_changed_byte_in_signed_literal_data_is_never_valid() {
 }
 
 #[test]
-fn a_signature_before_its_literal_never_panics_or_shows_valid_over_other_text() {
+fn a_signature_before_its_literal_is_read_and_never_valid_over_other_text() {
     // The old form (RFC 9580 §10.3): a signature packet, then the literal, no one-pass packet.
-    let mut old_style = dearmor(&message("entity-alice.sig.asc"));
-    old_style.extend(built(&entity(), false, false));
-    if let Ok(read) = read_unencrypted(&old_style, &[&alice_public()]) {
-        let valid = read
+    let old_style = |data: &[u8]| {
+        let mut bytes = dearmor(&message("entity-alice.sig.asc"));
+        bytes.extend(built(data, false, false));
+        read_unencrypted(&bytes, &[&alice_public()]).expect("the old form reads")
+    };
+    let read = old_style(&entity());
+    assert_eq!(read.plaintext(), entity().as_slice());
+    assert!(read.is_signed(), "{read:?}");
+    // The same signature over other text.
+    let read = old_style(b"Not what alice signed.");
+    assert!(read.is_signed(), "{read:?}");
+    assert!(
+        !read
             .signatures()
             .iter()
-            .any(|s| matches!(s, SignatureStatus::Valid { .. }));
-        assert!(
-            !valid || read.plaintext() == entity().as_slice(),
-            "{read:?}"
-        );
-    }
+            .any(|s| matches!(s, SignatureStatus::Valid { .. })),
+        "{read:?}"
+    );
 }
 
 #[test]
