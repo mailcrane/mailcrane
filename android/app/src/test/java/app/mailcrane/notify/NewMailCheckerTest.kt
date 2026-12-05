@@ -3,6 +3,8 @@ package app.mailcrane.notify
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.NewMailNotification
 import app.mailcrane.core.NotificationsCore
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.settings.FakeAppSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -37,9 +39,23 @@ private class FakeNotifications : NotificationsCore {
     var syncGate: CompletableDeferred<Unit>? = null
     var syncs = 0
 
+    /** When true, [takeNewMail] fails as a broken database would. */
+    var takeFails = false
+
+    /** What [stillNew] keeps; null means it fails as a broken database would. */
+    var stillNewKeeps: Set<Long>? = emptySet()
+    val stillNewCalls = mutableListOf<List<Long>>()
+
     override suspend fun takeNewMail(): List<NewMailNotification> {
         gate?.await()
+        if (takeFails) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
         return pending
+    }
+
+    override suspend fun stillNew(messageIds: List<Long>): List<Long> {
+        stillNewCalls += messageIds
+        val keeps = stillNewKeeps ?: throw SyncFailure.Failed(SyncErrorKind.STORAGE)
+        return messageIds.filter { it in keeps }
     }
 
     override suspend fun backgroundSync(deadlineSeconds: Int) {
@@ -59,11 +75,26 @@ private class FakeNotifications : NotificationsCore {
     ) = Unit
 }
 
+/** The system's shade, in memory: what is shown, and what was withdrawn (#1454). */
+private class FakeShade : NotificationShade {
+    var shown = listOf<ShownMail>()
+    val withdrawn = mutableListOf<List<Long>>()
+
+    override fun shownMail(): List<ShownMail> = shown
+
+    override fun withdraw(messageIds: Collection<Long>) {
+        withdrawn += messageIds.toList()
+        shown = shown.filterNot { it.messageId in messageIds }
+    }
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class NewMailCheckerTest {
     private val core = FakeNotifications()
     private val settings = FakeAppSettings()
+    private val shade = FakeShade()
     private val posts = mutableListOf<List<Long>>()
+    private val hides = mutableListOf<Boolean>()
     private var foreground = false
 
     /** When set, the notifier posts only these message ids, like a permission revoked partway. */
@@ -77,16 +108,88 @@ class NewMailCheckerTest {
             events = emptyFlow(),
             core = core,
             settings = settings,
-            post = { mail, _ ->
+            post = { mail, hide ->
                 val handled = postable?.let { only -> mail.filter { it.messageId in only } } ?: mail
                 posts += handled.map { it.messageId }
+                hides += hide
                 handled
             },
             inForeground = {
                 foregroundGate?.await()
                 foreground
             },
+            shade = shade,
         )
+
+    private fun shown(vararg ids: Long) = ids.map { ShownMail(it, 1) }
+
+    @Test
+    fun notificationsWhoseMessageIsNoLongerNewAreWithdrawn() =
+        runTest {
+            core.pending = emptyList()
+            shade.shown = shown(7, 8, 9)
+            core.stillNewKeeps = setOf(8L)
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L, 8L, 9L)), core.stillNewCalls)
+            assertEquals(listOf(listOf(7L, 9L)), shade.withdrawn)
+            assertEquals(shown(8), shade.shown)
+        }
+
+    @Test
+    fun anUnreadableStoreWithdrawsNothing() =
+        runTest {
+            core.pending = emptyList()
+            shade.shown = shown(7, 8)
+            core.stillNewKeeps = null
+            checker.checkStored()
+            assertEquals(emptyList<List<Long>>(), shade.withdrawn)
+            assertEquals(shown(7, 8), shade.shown)
+        }
+
+    @Test
+    fun anEmptyShadeAsksTheCoreNothing() =
+        runTest {
+            core.pending = emptyList()
+            checker.checkStored()
+            assertEquals(emptyList<List<Long>>(), core.stillNewCalls)
+            // Only the empty-summary sweep, with no message to withdraw.
+            assertEquals(listOf(emptyList<Long>()), shade.withdrawn)
+        }
+
+    @Test
+    fun aFailedTakeStillReconciles() =
+        runTest {
+            core.takeFails = true
+            shade.shown = shown(7)
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L)), shade.withdrawn)
+        }
+
+    @Test
+    fun theShadeIsReconciledWithTheAppOnScreenToo() =
+        runTest {
+            // Read in the app: nothing is posted, and the old notification goes.
+            foreground = true
+            core.pending = emptyList()
+            shade.shown = shown(7)
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L)), shade.withdrawn)
+        }
+
+    @Test
+    fun theAppLockHidesNewMailContent() =
+        runTest {
+            settings.setAppLockEnabled(true)
+            checker.checkStored()
+            assertEquals(listOf(true), hides)
+        }
+
+    @Test
+    fun byDefaultNewMailShowsItsContent() =
+        runTest {
+            checker.checkStored()
+            assertEquals(listOf(false), hides)
+        }
 
     @Test
     fun aTakeCancelledMidCallIsNotAcknowledgedAndTheNextCheckPostsIt() =

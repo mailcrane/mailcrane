@@ -16,13 +16,27 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/** A new-mail notification shown now: the message it is about, and its account (#1454). */
+data class ShownMail(
+    val messageId: Long,
+    val accountId: Long,
+)
+
+/** The new-mail notifications in the system's shade, as [NewMailChecker] reconciles them (#1454). */
+interface NotificationShade {
+    /** The new-mail notifications shown now that carry their message id. */
+    fun shownMail(): List<ShownMail>
+
+    /** Takes away the notifications of [messageIds], and any account summary left empty. Never throws. */
+    fun withdraw(messageIds: Collection<Long>)
+}
 
 /**
  * Turns new mail into notifications (M4-05). Live updates (in the app, or always-on in the
@@ -32,6 +46,10 @@ import javax.inject.Singleton
  * New mail is only shown when the app isn't on screen and notifications are on. Either way [show]
  * then acknowledges it to the core, so it's never notified later; mail whose caller is cancelled or
  * killed before that comes back on the next take (#1350).
+ *
+ * After each check, the notifications shown are checked against the store, and the ones whose
+ * message is no longer new (read, archived, moved, deleted or snoozed, here or on another device)
+ * are withdrawn (#1454).
  */
 @Singleton
 class NewMailChecker internal constructor(
@@ -40,6 +58,7 @@ class NewMailChecker internal constructor(
     private val settings: AppSettings,
     private val post: (List<NewMailNotification>, Boolean) -> List<NewMailNotification>,
     private val inForeground: suspend () -> Boolean,
+    private val shade: NotificationShade,
 ) {
     @Inject
     constructor(
@@ -47,7 +66,7 @@ class NewMailChecker internal constructor(
         core: NotificationsCore,
         notifier: MailNotifier,
         settings: AppSettings,
-    ) : this(mailbox.events, core, settings, notifier::post, ::processInForeground)
+    ) : this(mailbox.events, core, settings, notifier::post, ::processInForeground, notifier)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val serial = Mutex()
@@ -65,14 +84,39 @@ class NewMailChecker internal constructor(
 
     /**
      * Takes what the core has stored as new and shows it, one take at a time: two takes before either
-     * ack would both get the same mail and post it twice (#1350).
+     * ack would both get the same mail and post it twice (#1350). Then, under the same lock and even
+     * when the take failed, withdraws the notifications that are no longer new ([reconcile]).
      */
     suspend fun checkStored() {
-        try {
-            serial.withLock { show(core.takeNewMail()) }
-        } catch (_: SyncFailure) {
-            // The database failed; the next change tries again.
+        serial.withLock {
+            try {
+                show(core.takeNewMail())
+            } catch (_: SyncFailure) {
+                // The database failed; the next change tries again.
+            }
+            reconcile()
         }
+    }
+
+    /**
+     * Withdraws each shown notification whose message is no longer unread, visible and in its
+     * account's inbox, and any summary left empty (#1454). Asks the core nothing when nothing is shown,
+     * and withdraws nothing when the store can't be read.
+     */
+    private suspend fun reconcile() {
+        val shown = shade.shownMail().map { it.messageId }.distinct()
+        if (shown.isEmpty()) {
+            // A tap or a swipe may have taken the last child of a group; its summary goes too.
+            shade.withdraw(emptyList())
+            return
+        }
+        val stillNew =
+            try {
+                core.stillNew(shown).toSet()
+            } catch (_: SyncFailure) {
+                return
+            }
+        shade.withdraw(shown.filterNot { it in stillNew })
     }
 
     /**
@@ -97,10 +141,10 @@ class NewMailChecker internal constructor(
      */
     suspend fun show(mail: List<NewMailNotification>) {
         if (mail.isEmpty()) return
+        val gate = settings.notificationGate()
         val handled =
-            if (settings.notificationsEnabled.first() && !inForeground()) {
-                val hide = settings.hideContentOutsideApp.first() || settings.appLockEnabled.first()
-                post(mail, hide)
+            if (gate.enabled && !inForeground()) {
+                post(mail, gate.hideContent)
             } else {
                 mail
             }

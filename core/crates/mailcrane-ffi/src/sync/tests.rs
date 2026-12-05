@@ -1842,3 +1842,95 @@ mod following {
         assert_eq!(got.failure, Some(SyncErrorKind::MessageGone));
     }
 }
+
+/// #1454: the shown notifications that still deserve one, read from the
+/// local database only; ids past the cap are kept, never withdrawn on a guess.
+#[test]
+fn still_notifiable_keeps_unread_inbox_mail_and_everything_past_the_cap() {
+    let path =
+        std::env::temp_dir().join(format!("mailcrane-ffi-still-new-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = Store::open(&path).expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Me".into(),
+            email: "me@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 587,
+            smtp_security: Security::Starttls,
+            username: "me@example.org".into(),
+        })
+        .expect("account");
+    let inbox = store
+        .upsert_folder(&NewFolder {
+            account_id: account,
+            remote_name: "INBOX".into(),
+            display_name: "Inbox".into(),
+            delimiter: Some("/".into()),
+            role: Some(mailcrane_store::FolderRole::Inbox),
+            uidvalidity: Some(1),
+            uidnext: Some(3),
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("folder");
+    let message = |uid: u32, seen: bool| {
+        store
+            .upsert_message_header(&mailcrane_store::NewMessageHeader {
+                folder_id: inbox,
+                uid,
+                message_id_header: Some(format!("<{uid}@example.net>")),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: "x".into(),
+                from_name: None,
+                from_addr: Some("ann@example.net".into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: 1_790_000_000,
+                internal_date: 1_790_000_000,
+                size: 10,
+                flags: mailcrane_store::Flags {
+                    seen,
+                    ..mailcrane_store::Flags::default()
+                },
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+            })
+            .expect("message")
+    };
+    let unread = message(1, false);
+    let read = message(2, true);
+    drop(store);
+    let engine = SyncEngine::new(
+        path.to_string_lossy().into_owned(),
+        Arc::new(Collect::default()),
+    );
+
+    assert_eq!(
+        engine.still_notifiable(vec![read.0, 9_999, unread.0]),
+        Ok(vec![unread.0])
+    );
+    assert_eq!(engine.still_notifiable(vec![]), Ok(vec![]));
+
+    // A hand-built list longer than the cap: the read message sits past it,
+    // so it comes back as still notifiable; the unread one inside it does too.
+    let below_cap = i64::try_from(MAX_STILL_NEW).expect("cap") - 1;
+    let mut ids: Vec<i64> = (0..below_cap).map(|i| 100_000 + i).collect();
+    ids.push(unread.0);
+    ids.push(read.0);
+    ids.push(9_999);
+    assert_eq!(ids.len(), MAX_STILL_NEW + 2);
+    assert_eq!(
+        engine.still_notifiable(ids),
+        Ok(vec![unread.0, read.0, 9_999])
+    );
+    let _ = std::fs::remove_file(&path);
+}

@@ -164,6 +164,11 @@ const SERVER_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 /// How many stored copies [`SyncEngine::fetch_body_following`] tries.
 const MAX_FOLLOW_TRIES: usize = 5;
 
+/// How many shown notifications [`SyncEngine::still_notifiable`] looks at
+/// (#1454): Android shows about 50 per app, so this is never reached in
+/// practice. Ids past it are kept, never withdrawn on a guess.
+const MAX_STILL_NEW: usize = 500;
+
 /// What [`SyncEngine::fetch_body_following`] opened (#986).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FollowedBody {
@@ -972,6 +977,29 @@ impl SyncEngine {
                 .map(|m| (mailcrane_store::AccountId(m.account_id), m.key.as_str())),
         )
         .map_err(|_| failed(events::SyncErrorKind::Storage))
+    }
+
+    /// Of the messages `message_ids` the app shows a new-mail notification
+    /// for, the ones that still deserve it (#1454), in the order given:
+    /// unread, visible, not snoozed and in their account's inbox. The app
+    /// withdraws the others. Unknown ids are left out. Only the first
+    /// [`MAX_STILL_NEW`] are looked at; the rest are returned as they are,
+    /// so nothing is withdrawn on a guess. Reads only the local database.
+    pub fn still_notifiable(&self, message_ids: Vec<i64>) -> Result<Vec<i64>, SyncFailure> {
+        let split = message_ids.len().min(MAX_STILL_NEW);
+        let (looked, past) = message_ids.split_at(split);
+        let ids: Vec<mailcrane_store::MessageId> = looked
+            .iter()
+            .map(|id| mailcrane_store::MessageId(*id))
+            .collect();
+        let store = self.open_store()?;
+        let kept = mailcrane_core::notify::still_notifiable(&store, &ids)
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+        Ok(kept
+            .into_iter()
+            .map(|id| id.0)
+            .chain(past.iter().copied())
+            .collect())
     }
 
     /// Syncs every account's inbox, stopping before `deadline_seconds` have

@@ -36,7 +36,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 else -> return
             }
         if (messageId <= 0) return
-        notifier.cancel(messageId)
+        notifier.withdraw(listOf(messageId))
         val pending = goAsync()
         scope.launch {
             try {

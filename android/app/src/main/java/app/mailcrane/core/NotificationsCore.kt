@@ -22,6 +22,13 @@ interface NotificationsCore {
      */
     suspend fun ackNewMail(mail: List<NewMailNotification>)
 
+    /**
+     * Which of [messageIds] still deserve their notification: unread, visible, not snoozed and in
+     * their account's inbox (#1454). Unknown ids are left out; past the first 500, ids are kept
+     * unchecked. @throws SyncFailure
+     */
+    suspend fun stillNew(messageIds: List<Long>): List<Long>
+
     /** A notification button: archive or mark read, like the same action in the app. */
     suspend fun applyAction(
         messageId: Long,

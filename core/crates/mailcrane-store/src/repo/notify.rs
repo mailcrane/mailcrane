@@ -215,4 +215,31 @@ impl Store {
         tx.commit()?;
         Ok(acked)
     }
+
+    /// Of the messages `ids`, the ones that still look like new mail
+    /// (#1454), with their account and folder, in the order given: unread,
+    /// not flagged `\Deleted`, not hidden by a queued move or delete (#519),
+    /// not a draft, and not snoozed (the same snooze test as
+    /// [`Store::take_new_mail`]). Unknown ids are left out. Which folder
+    /// counts as the inbox is the caller's rule. Read-only.
+    pub fn unread_in_folders(
+        &self,
+        ids: &[MessageId],
+    ) -> Result<Vec<(MessageId, AccountId, FolderId)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.account_id, m.folder_id FROM messages m \
+             JOIN folders f ON f.id = m.folder_id \
+             WHERE m.id = ?1 AND m.seen = 0 AND m.deleted = 0 AND m.hidden = 0 \
+             AND m.draft = 0 \
+             AND NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.local_message_id = m.id)",
+        )?;
+        let mut out = Vec::new();
+        for id in ids {
+            let mut rows = stmt.query(params![id.0])?;
+            if let Some(row) = rows.next()? {
+                out.push((*id, AccountId(row.get(0)?), FolderId(row.get(1)?)));
+            }
+        }
+        Ok(out)
+    }
 }

@@ -659,3 +659,82 @@ fn a_pending_row_is_pruned_after_ninety_days() -> R {
     assert!(ff.rows()?.is_empty());
     Ok(())
 }
+
+/// #1454: which shown notifications still look like new mail. The folder is
+/// returned, not judged: the core decides which one is the inbox.
+#[test]
+fn unread_in_folders_keeps_only_unread_visible_unsnoozed_rows() -> R {
+    let f = fixture()?;
+    let row = |uid: u32| {
+        f.store.upsert_message_header(&mail(
+            f.inbox,
+            uid,
+            Some(&format!("<{uid}@example.net>")),
+            "bob@example.net",
+            NOW - 60,
+        ))
+    };
+    let flag = |id: MessageId, flags: Flags| f.store.set_flags(id, flags);
+    let unread = row(1)?;
+    let read = row(2)?;
+    flag(
+        read,
+        Flags {
+            seen: true,
+            ..Flags::default()
+        },
+    )?;
+    let deleted = row(3)?;
+    flag(
+        deleted,
+        Flags {
+            deleted: true,
+            ..Flags::default()
+        },
+    )?;
+    let hidden = row(4)?;
+    f.store.set_message_hidden(hidden, true)?;
+    let draft = row(5)?;
+    flag(
+        draft,
+        Flags {
+            draft: true,
+            ..Flags::default()
+        },
+    )?;
+    // Snoozed: the snooze hides the row; it's shown again here so that only
+    // the snooze itself can leave it out.
+    let snoozed = row(6)?;
+    f.store.snooze_message(&NewSnooze {
+        account_id: f.account,
+        message_id_header: "<6@example.net>".into(),
+        original_folder_id: Some(f.inbox),
+        hide_message: Some(snoozed),
+        snapshot_from: Some(snoozed),
+        wake_at: NOW + 3600,
+    })?;
+    f.store.set_message_hidden(snoozed, false)?;
+    let archive = f.store.upsert_folder(&NewFolder {
+        remote_name: "Archive".into(),
+        display_name: "Archive".into(),
+        role: Some(FolderRole::Archive),
+        ..inbox(f.account, Some(1))
+    })?;
+    let archived = f.store.upsert_message_header(&mail(
+        archive,
+        7,
+        Some("<7@example.net>"),
+        "bob@example.net",
+        NOW - 60,
+    ))?;
+    let unknown = MessageId(9_999);
+    let got = f.store.unread_in_folders(&[
+        archived, unknown, read, deleted, hidden, draft, snoozed, unread,
+    ])?;
+    assert_eq!(
+        got,
+        vec![(archived, f.account, archive), (unread, f.account, f.inbox)]
+    );
+    assert!(f.store.unread_in_folders(&[])?.is_empty());
+    Ok(())
+}
