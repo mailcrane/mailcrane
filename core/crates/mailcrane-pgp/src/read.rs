@@ -172,6 +172,36 @@ impl fmt::Debug for Decrypted {
     }
 }
 
+/// An OpenPGP message that wasn't encrypted (`gpg --store` or `gpg --sign`):
+/// its literal data, zeroed when this is dropped, and its checked signatures.
+/// `Debug` never prints the text.
+pub struct Unencrypted {
+    plaintext: Zeroizing<Vec<u8>>,
+    signatures: Vec<SignatureStatus>,
+}
+
+impl Unencrypted {
+    /// The literal data (RFC 9580 §5.9).
+    pub fn plaintext(&self) -> &[u8] {
+        &self.plaintext
+    }
+
+    /// Each one-pass signature over it (RFC 9580 §10.3), checked. Empty when
+    /// it wasn't signed.
+    pub fn signatures(&self) -> &[SignatureStatus] {
+        &self.signatures
+    }
+}
+
+impl fmt::Debug for Unencrypted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unencrypted")
+            .field("plaintext_len", &self.plaintext.len())
+            .field("signatures", &self.signatures)
+            .finish()
+    }
+}
+
 /// A cleartext-signed text (inline PGP, RFC 9580 §7), with its signatures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleartextVerified {
@@ -317,6 +347,29 @@ pub fn decrypt(
         });
     }
     Err(MessageError::NoKey)
+}
+
+/// Reads a message (armored or binary) that isn't encrypted: a stored or
+/// signed one, compressed or not (#1428). Its signatures are checked against
+/// `verifiers` (binary transferable public keys) as [`decrypt`] checks the
+/// ones inside an encryption, under the same size and compression limits.
+///
+/// An encrypted message is refused as [`MessageError::Unsupported`], and no
+/// plaintext comes back: [`decrypt`] is the way to read one.
+pub fn read_unencrypted(message: &[u8], verifiers: &[&[u8]]) -> Result<Unencrypted, MessageError> {
+    check_size(message)?;
+    let verifiers = parse_verifiers(verifiers)?;
+    let msg = parse_message(message)?;
+    if msg.is_encrypted() {
+        return Err(MessageError::Unsupported {
+            what: "an encrypted message read without decrypting it",
+        });
+    }
+    let (plaintext, signatures) = read_plaintext(msg, &verifiers)?;
+    Ok(Unencrypted {
+        plaintext,
+        signatures,
+    })
 }
 
 /// Checks a detached signature (armored or binary; RFC 3156 §5 puts one in

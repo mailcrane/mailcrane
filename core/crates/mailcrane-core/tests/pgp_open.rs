@@ -277,11 +277,16 @@ fn every_fixture_gets_its_status() {
                 "combined-around-unknown-signed.inner.eml",
             ))),
         ),
-        // Signed only: not read here, shown as it came, never "cannot decrypt".
+        // Signed only, or stored only (#1428): read without decrypting, its text shown.
         (
             "inline-signed-only.eml",
-            status(Encryption::None, Signature::Unreadable, Whole),
-            Shows::Any(ContentKind::Text),
+            status(Encryption::None, valid_on_file(), Whole),
+            Shows::Text(SIGNED_ONLY_TEXT.to_vec()),
+        ),
+        (
+            "inline-stored-only.eml",
+            status(Encryption::None, Signature::None, Whole),
+            Shows::Text(message("stored.txt")),
         ),
     ];
     for (name, want, shows) in &protected_rows {
@@ -798,4 +803,135 @@ fn the_closure_is_told_who_a_layer_is_for() {
             anonymous: false,
         }]
     );
+}
+
+// #1428: a PGP MESSAGE block that isn't encrypted.
+
+/// The literal in `inline-signed-only.eml`'s block, as `gpg --decrypt` prints it
+/// (`make-inline-unencrypted.sh`).
+const SIGNED_ONLY_TEXT: &[u8] = b"Signed, not encrypted, by Alice.\n";
+
+/// Opens `raw` with alice's public key on file and a secrets closure that must not be called.
+fn open_without_secrets(raw: &[u8]) -> Opened {
+    let alice = public("alice.pub.asc");
+    let keys = [PublicKey {
+        key: &alice,
+        on_file: true,
+    }];
+    let mut secrets = |_: &Recipients| -> Secrets { panic!("nothing to decrypt") };
+    open_protected(raw, FROM, &keys, &mut secrets).unwrap()
+}
+
+/// `data` as a binary OpenPGP message rPGP writes, signed by alice (one-pass) when `sign` is true.
+fn built(data: &[u8], sign: bool) -> Vec<u8> {
+    use ::pgp::composed::{Deserializable, MessageBuilder, SignedSecretKey};
+    use ::pgp::crypto::hash::HashAlgorithm;
+    use ::pgp::types::Password;
+    let (key, _) =
+        SignedSecretKey::from_armor_single(std::io::Cursor::new(fixture("alice.sec.asc"))).unwrap();
+    let mut builder = MessageBuilder::from_bytes("", data.to_vec());
+    if sign {
+        builder.sign(&key.primary_key, Password::empty(), HashAlgorithm::Sha256);
+    }
+    builder.to_vec(rand::rngs::OsRng).unwrap()
+}
+
+/// `binary` armored as a `PGP MESSAGE` block (RFC 9580 §6.2), base64 in 64-character lines.
+fn armored(binary: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(binary);
+    let mut out = b"-----BEGIN PGP MESSAGE-----\r\n\r\n".to_vec();
+    for line in b64.as_bytes().chunks(64) {
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"-----END PGP MESSAGE-----\r\n");
+    out
+}
+
+#[test]
+fn an_unencrypted_block_is_read_without_asking_for_keys() {
+    let stored = open_without_secrets(&fixture("inline-stored-only.eml"));
+    assert_eq!(
+        stored.status,
+        status(Encryption::None, Signature::None, Coverage::Whole)
+    );
+    check(
+        "inline-stored-only.eml",
+        &stored,
+        &Shows::Text(message("stored.txt")),
+    );
+    let signed = open_without_secrets(&fixture("inline-signed-only.eml"));
+    assert_eq!(
+        signed.status,
+        status(Encryption::None, valid_on_file(), Coverage::Whole)
+    );
+    check(
+        "inline-signed-only.eml",
+        &signed,
+        &Shows::Text(SIGNED_ONLY_TEXT.to_vec()),
+    );
+}
+
+#[test]
+fn a_changed_byte_in_a_signed_block_is_never_valid() {
+    let text = b"Signed by alice, every byte of it.";
+    let binary = built(text, true);
+    let opened = open_without_secrets(&inline(&armored(&binary)));
+    assert_eq!(opened.status.signature, valid_on_file());
+    check("signed", &opened, &Shows::Text(text.to_vec()));
+    let at = binary.windows(text.len()).position(|w| w == text).unwrap();
+    let mut changed = binary.clone();
+    changed[at] ^= 1;
+    let opened = open_without_secrets(&inline(&armored(&changed)));
+    assert!(
+        matches!(
+            opened.status.signature,
+            Signature::Bad { .. } | Signature::Unreadable
+        ),
+        "{:?}",
+        opened.status
+    );
+    assert_eq!(opened.status.encryption, Encryption::None);
+}
+
+#[test]
+fn an_unencrypted_block_that_isnt_utf8_is_shown_as_it_is() {
+    let bytes = [0xff, 0xfe, 0x00, b'a', 0xc3];
+    let opened = open_without_secrets(&inline(&armored(&built(&bytes, false))));
+    assert_eq!(
+        opened.status,
+        status(Encryption::None, Signature::None, Coverage::Whole)
+    );
+    check("not UTF-8", &opened, &Shows::Text(bytes.to_vec()));
+}
+
+#[test]
+fn an_unencrypted_block_that_cant_be_read_is_shown_as_it_came() {
+    // A stored block cut short: armor that parses, packets that don't read.
+    let binary = built(b"cut short before the end", false);
+    let cut = armored(binary.get(..binary.len() - 8).unwrap());
+    let opened = open_without_secrets(&inline(&cut));
+    assert_eq!(opened.status.encryption, Encryption::None);
+    assert_eq!(opened.status.signature, Signature::Unreadable);
+    // The armor, as the block was found: no text read out of it.
+    check("cut", &opened, &Shows::Any(ContentKind::Text));
+    let shown = &opened.content.unwrap().bytes;
+    assert!(shown.starts_with(b"-----BEGIN PGP MESSAGE-----"));
+    assert!(!shown.windows(10).any(|w| w == b"cut short "));
+}
+
+#[test]
+fn an_unencrypted_block_inside_other_text_is_not_opened() {
+    // As `inline-encrypted-partial.eml`: a PGP MESSAGE block with text around it is left alone,
+    // so it can't be partial coverage.
+    let mut raw = inline(b"Look at this:\r\n\r\n");
+    raw.extend_from_slice(&armored(&built(b"stored", false)));
+    let alice = public("alice.pub.asc");
+    let keys = [PublicKey {
+        key: &alice,
+        on_file: true,
+    }];
+    let mut secrets = |_: &Recipients| -> Secrets { panic!("nothing to decrypt") };
+    assert!(open_protected(&raw, FROM, &keys, &mut secrets).is_none());
 }

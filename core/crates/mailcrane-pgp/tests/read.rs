@@ -10,7 +10,7 @@
 )]
 
 use mailcrane_pgp::{
-    decrypt, names_key, parse_keys, recipients, unlock, verify_cleartext,
+    decrypt, names_key, parse_keys, read_unencrypted, recipients, unlock, verify_cleartext,
     verify_detached_signature, MessageError, RecipientId, Recipients, SecretKeyMaterial,
     SignatureStatus, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES, MAX_VERIFIERS,
 };
@@ -590,4 +590,171 @@ fn the_recipients_of_an_unencrypted_message_are_an_error() {
     // A signature alone is an OpenPGP message, but not an encrypted one.
     assert!(recipients(&message("entity-alice.sig.asc")).is_err());
     assert!(recipients(b"not OpenPGP at all").is_err());
+}
+
+// #1428: a PGP MESSAGE block that isn't encrypted is read without decrypting.
+
+/// The armored block in an inline fixture's body.
+fn inline_block(name: &str) -> Vec<u8> {
+    let eml = fixture(name);
+    let at = eml
+        .windows(b"-----BEGIN PGP MESSAGE-----".len())
+        .position(|w| w == b"-----BEGIN PGP MESSAGE-----")
+        .unwrap();
+    eml[at..].to_vec()
+}
+
+/// A binary message holding `data` as its literal, as rPGP writes it: signed by alice (one-pass,
+/// RFC 9580 §10.3) when `sign` is true, and compressed with zlib when `zlib` is true.
+fn built(data: &[u8], sign: bool, zlib: bool) -> Vec<u8> {
+    use pgp::composed::{Deserializable, MessageBuilder, SignedSecretKey};
+    use pgp::crypto::hash::HashAlgorithm;
+    use pgp::types::{CompressionAlgorithm, Password};
+    let (key, _) =
+        SignedSecretKey::from_armor_single(std::io::Cursor::new(fixture("alice.sec.asc"))).unwrap();
+    let mut builder = MessageBuilder::from_bytes("", data.to_vec());
+    if sign {
+        builder.sign(&key.primary_key, Password::empty(), HashAlgorithm::Sha256);
+    }
+    if zlib {
+        builder.compression(CompressionAlgorithm::ZLIB);
+    }
+    builder.to_vec(rand::rngs::OsRng).unwrap()
+}
+
+#[test]
+fn a_stored_block_reads_as_its_text_with_no_signature() {
+    let read = read_unencrypted(&message("stored.asc"), &[]).unwrap();
+    assert_eq!(read.plaintext(), message("stored.txt").as_slice());
+    assert!(read.signatures().is_empty());
+    // With keys to check against, there's still nothing to check.
+    let read = read_unencrypted(&message("stored.asc"), &[&alice_public()]).unwrap();
+    assert!(read.signatures().is_empty());
+}
+
+#[test]
+fn a_signed_block_reads_as_its_text_with_its_signature_checked() {
+    let block = inline_block("inline-signed-only.eml");
+    let read = read_unencrypted(&block, &[&alice_public()]).unwrap();
+    // The literal `gpg --decrypt` prints (make-inline-unencrypted.sh).
+    assert_eq!(read.plaintext(), b"Signed, not encrypted, by Alice.\n");
+    assert_eq!(
+        read.signatures(),
+        [SignatureStatus::Valid {
+            fingerprint: gpg_fingerprint("alice"),
+        }]
+    );
+    let read = read_unencrypted(&block, &[]).unwrap();
+    assert!(
+        matches!(read.signatures(), [SignatureStatus::UnknownKey { .. }]),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn an_encrypted_message_is_never_read_as_unencrypted() {
+    for name in [
+        "encrypted-alice.asc",
+        "symmetric-only.asc",
+        "encrypted-alice-ocb.asc",
+    ] {
+        assert!(
+            matches!(
+                read_unencrypted(&message(name), &[&alice_public()]),
+                Err(MessageError::Unsupported { .. })
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn unencrypted_input_has_the_same_limits_as_decryption() {
+    // Over the plaintext limit, compressed small: an error, not the text.
+    let bomb = built(&vec![0u8; MAX_PLAINTEXT_BYTES + 1], false, true);
+    assert!(bomb.len() < 1_000_000);
+    assert_eq!(
+        read_unencrypted(&bomb, &[]).unwrap_err(),
+        MessageError::PlaintextTooLarge {
+            max: MAX_PLAINTEXT_BYTES
+        }
+    );
+    let too_big = vec![b'a'; MAX_MESSAGE_BYTES + 1];
+    assert!(matches!(
+        read_unencrypted(&too_big, &[]),
+        Err(MessageError::TooLarge { .. })
+    ));
+    let many = vec![alice_public(); MAX_VERIFIERS + 1];
+    let many: Vec<&[u8]> = many.iter().map(Vec::as_slice).collect();
+    assert!(matches!(
+        read_unencrypted(&message("stored.asc"), &many),
+        Err(MessageError::TooManyKeys { .. })
+    ));
+    assert_eq!(
+        read_unencrypted(b"not OpenPGP at all", &[]).unwrap_err(),
+        MessageError::Malformed
+    );
+}
+
+#[test]
+fn literal_data_that_isnt_utf8_comes_back_as_it_is() {
+    let bytes = [0xff, 0xfe, 0x00, b'a', 0xc3];
+    for (sign, zlib) in [(false, false), (true, false), (true, true)] {
+        let read = read_unencrypted(&built(&bytes, sign, zlib), &[&alice_public()]).unwrap();
+        assert_eq!(read.plaintext(), bytes, "sign {sign}, zlib {zlib}");
+        assert_eq!(read.signatures().len(), usize::from(sign));
+    }
+}
+
+#[test]
+fn a_changed_byte_in_signed_literal_data_is_never_valid() {
+    let text = b"Signed by alice, every byte of it.";
+    let message = built(text, true, false);
+    let read = read_unencrypted(&message, &[&alice_public()]).unwrap();
+    assert!(matches!(read.signatures(), [SignatureStatus::Valid { .. }]));
+    let at = message.windows(text.len()).position(|w| w == text).unwrap();
+    let mut changed = message.clone();
+    changed[at] ^= 1;
+    let read = read_unencrypted(&changed, &[&alice_public()]).unwrap();
+    assert!(
+        matches!(read.signatures(), [SignatureStatus::Bad { .. }]),
+        "{read:?}"
+    );
+    // Any one changed byte: never valid over other text than was signed.
+    for at in 0..message.len() {
+        let mut changed = message.clone();
+        changed[at] ^= 0x41;
+        if let Ok(read) = read_unencrypted(&changed, &[&alice_public()]) {
+            let valid = read
+                .signatures()
+                .iter()
+                .any(|s| matches!(s, SignatureStatus::Valid { .. }));
+            assert!(!valid || read.plaintext() == text, "byte {at}");
+        }
+    }
+}
+
+#[test]
+fn a_signature_before_its_literal_never_panics_or_shows_valid_over_other_text() {
+    // The old form (RFC 9580 §10.3): a signature packet, then the literal, no one-pass packet.
+    let mut old_style = dearmor(&message("entity-alice.sig.asc"));
+    old_style.extend(built(&entity(), false, false));
+    if let Ok(read) = read_unencrypted(&old_style, &[&alice_public()]) {
+        let valid = read
+            .signatures()
+            .iter()
+            .any(|s| matches!(s, SignatureStatus::Valid { .. }));
+        assert!(
+            !valid || read.plaintext() == entity().as_slice(),
+            "{read:?}"
+        );
+    }
+}
+
+#[test]
+fn debug_never_prints_unencrypted_text() {
+    let read = read_unencrypted(&message("stored.asc"), &[]).unwrap();
+    let shown = format!("{read:?}");
+    assert!(!shown.contains("stored"), "{shown}");
+    assert!(shown.contains("plaintext_len"), "{shown}");
 }

@@ -17,6 +17,10 @@ They are shared by the `mailcrane-pgp` and `mailcrane-mime` tests and the
     (`to-alice-anonymous.asc`), to alice and heidi (`to-alice-and-heidi.asc`)
     and to ivan's subkey while it was valid (`to-ivan-expired-subkey.asc`).
     The key ids GnuPG wrote, the tests' oracle, are in its header.
+  - `make-inline-unencrypted.sh` (#1428): `stored.asc`, a `gpg --store` block
+    that's neither encrypted nor signed, with the text it holds in
+    `stored.txt` (the oracle), and `../inline-stored-only.eml`, that block as
+    a whole text/plain body.
 - `*.eml`: whole messages in RFC 3156 PGP/MIME or with inline armor, from
   `make-mime.sh` (GnuPG 2.4, see `gpg-version.txt`), and the layered ones
   from `make-mime-layers.sh`, which reuses `make-mime.sh`'s output. Each `X.inner.eml` (or
@@ -67,7 +71,8 @@ it too fails if a new `.eml` has no row.
 | `inline-quoted-then-signed.eml` | Inline signed, partial | valid; the quoted encrypted block before it is passed over, not opened |
 | `inline-cut-off-then-signed.eml` | Inline signed, partial | valid; a cut-off BEGIN before the block isn't joined to its END |
 | `inline-bom-encrypted.eml` | Inline encrypted, whole | a byte-order mark before the block is blank; decrypts to `inline-encrypted.inner.txt` |
-| `inline-signed-only.eml` | Inline encrypted, whole | a `PGP MESSAGE` block that's only signed: not decrypted, shown as it came, signature unreadable |
+| `inline-signed-only.eml` | Inline encrypted, whole | a `PGP MESSAGE` block that's only signed (one-pass, `gpg --sign --armor`): not encrypted; valid by alice; its text shown |
+| `inline-stored-only.eml` | Inline encrypted, whole | not encrypted, no signature (`gpg --store --armor`): its text shown, no status |
 | `encrypted-in-signed-encrypted.eml` | Encrypted | signed by alice around `encrypted.eml`'s old ciphertext: decrypts to `encrypted.inner.eml`, no signature |
 | `partial-signed-in-encrypted.eml` | Encrypted | decrypts to a `multipart/mixed` of alice's signed part and an HTML part: shown whole, no signature |
 | `combined-around-unknown-signed.eml` | Encrypted | signed by alice (§6.2) around a `multipart/signed` by an unknown key: valid by alice |

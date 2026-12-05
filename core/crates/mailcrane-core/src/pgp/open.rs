@@ -380,11 +380,25 @@ impl Walk<'_, '_> {
                 match i.kind {
                     InlineKind::Encrypted => match self.decrypt(&armored) {
                         Ok(bytes) => text(bytes),
-                        // A PGP MESSAGE block that's only signed (`gpg --sign --armor`): not
-                        // read here, so shown as it is, with a signature that can't be checked.
+                        // A PGP MESSAGE block that isn't encrypted (#1428): `gpg --store` has no
+                        // signature, `gpg --sign` a one-pass one (RFC 9580 §10.3). Its text is
+                        // shown, and a signature is judged like any other; no signature leaves an
+                        // outer layer's as it is. Only a block that can't be read is shown as it
+                        // came, with a signature that can't be checked.
                         Err(MessageError::NotEncrypted) => {
-                            self.sign(Signature::Unreadable);
-                            text(armored)
+                            match mailcrane_pgp::read_unencrypted(&armored, &self.verifiers.bytes) {
+                                Ok(read) => {
+                                    if !read.signatures().is_empty() {
+                                        let found = self.verifiers.judge(read.signatures());
+                                        self.sign(found);
+                                    }
+                                    text(Zeroizing::new(read.plaintext().to_vec()))
+                                }
+                                Err(_) => {
+                                    self.sign(Signature::Unreadable);
+                                    text(armored)
+                                }
+                            }
                         }
                         Err(e) => {
                             self.refuse(e);

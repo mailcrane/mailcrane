@@ -148,9 +148,13 @@ fn table() -> Vec<(&'static str, Want)> {
         ("encrypted-in-signed-encrypted.eml", Want::Encrypted),
         ("partial-signed-in-encrypted.eml", Want::Encrypted),
         ("combined-around-unknown-signed.eml", Want::Encrypted),
-        // Only signed, but a PGP MESSAGE block all the same.
+        // Only signed, or only stored, but a PGP MESSAGE block all the same.
         (
             "inline-signed-only.eml",
+            Want::Inline(InlineKind::Encrypted, Whole),
+        ),
+        (
+            "inline-stored-only.eml",
             Want::Inline(InlineKind::Encrypted, Whole),
         ),
     ]
