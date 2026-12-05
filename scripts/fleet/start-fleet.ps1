@@ -324,10 +324,10 @@ claude $argText $(ConvertTo-Quoted $Prompt)
 
 # Why an unattended restart must not happen now, or $null when it may (#984).
 # heavy.ps1's lock names the seat as DEV_SYNC_SEAT has it ('dev1'); 'mailbot.dev1' is accepted too.
-function Get-UnattendedRefusal([string] $Seat, [bool] $Running, [string] $HeavyHolder, $LastRestart, [datetime] $Now, [bool] $WorktreeExists = $true) {
+function Get-UnattendedRefusal([string] $Seat, [bool] $Running, [string[]] $HeavyHolder, $LastRestart, [datetime] $Now, [bool] $WorktreeExists = $true) {
     if ($Seat -eq 'lead') { return "the lead doesn't restart itself: the maintainer restarts the lead's window by hand" }
     if ($Running) { return "mailbot.$Seat is running (a claude process with '-n mailbot.$Seat'): -Unattended is for a seat that crashed or vanished; a running seat restarts with -Restart -Confirm while the maintainer is present" }
-    if ($HeavyHolder -and $HeavyHolder -in @($Seat, "mailbot.$Seat")) { return "mailbot.$Seat holds the heavy-job mutex: its job may still be running" }
+    if (@($HeavyHolder | Where-Object { $_ -in @($Seat, "mailbot.$Seat") }).Count -gt 0) { return "mailbot.$Seat holds the heavy-job mutex: its job may still be running" }
     if (-not $WorktreeExists) { return "mailbot.$Seat's worktree is gone: a new folder could stop at a prompt, so restart it with the maintainer present" }
     if ($LastRestart -and ($Now - $LastRestart).TotalMinutes -lt $unattendedMinutes) {
         return "mailbot.$Seat was restarted unattended at $($LastRestart.ToString('HH:mm')) UTC, and it's at most once an hour: put it in the report and alert the maintainer instead"

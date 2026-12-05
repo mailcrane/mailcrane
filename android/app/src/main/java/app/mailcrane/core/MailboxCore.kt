@@ -228,6 +228,12 @@ interface MailboxCore {
      * which retries itself (#1387).
      */
     suspend fun replayActionsNow(accountId: Long): UInt = 0u
+
+    /**
+     * Sends [accountId]'s local changes (queued actions and saved drafts) to the server soon, retrying with
+     * back-off while some are left, as after an action. Returns at once. For a draft saved on close (#1471).
+     */
+    fun pushLocalChangesSoon(accountId: Long) {}
 }
 
 /** The folder id the apps use for the Unified Inbox, every account's inbox together (M4-01). */
@@ -374,6 +380,11 @@ class UniffiMailboxCore(
     }
 
     override suspend fun ackNewMail(mail: List<NewMailNotification>) = withContext(io) { engine.ackNewMail(mail) }
+
+    override suspend fun noLongerNew(shown: List<ShownNotification>): List<ShownNotification> =
+        withContext(io) {
+            engine.noLongerNew(shown)
+        }
 
     override suspend fun applyAction(
         messageId: Long,
@@ -598,6 +609,8 @@ class UniffiMailboxCore(
     private val background = CoroutineScope(SupervisorJob() + io)
     private val replays = ConcurrentHashMap<Long, Job>()
 
+    override fun pushLocalChangesSoon(accountId: Long) = replaySoon(accountId)
+
     /**
      * Sends the account's queued actions to the server now, then again with back-off while some are
      * left (offline, or the server busy). One loop per account; a newer action restarts it.
@@ -670,6 +683,12 @@ class UniffiMailboxCore(
         partId: String,
         destDir: String,
     ): String = withContext(io) { saveAttachment(dbPath, messageId, partId, destDir) }
+
+    override fun attachmentAsksFirst(
+        name: String,
+        savedName: String,
+        mimeType: String,
+    ): Boolean = app.mailcrane.core.attachmentAsksFirst(name, savedName, mimeType)
 
     override fun inlinePart(
         messageId: Long,

@@ -134,9 +134,7 @@ import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.io.File
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
@@ -262,6 +260,12 @@ fun MessageScreen(
                     ),
                 )
             is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
+            is MessageEffect.OpenAttachment ->
+                if (!openAttachment(context, effect.file, effect.mimeType)) {
+                    snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+                }
+            MessageEffect.AttachmentCantOpen ->
+                snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
             is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
             is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
             is MessageEffect.Unsubscribed ->
@@ -274,25 +278,10 @@ fun MessageScreen(
     }
     // Attachments (M2-04): open in another app (asking first for risky types) or save a copy.
     val scope = rememberCoroutineScope()
-    var confirmOpen by remember { mutableStateOf<Pair<AttachmentInfo, File>?>(null) }
     var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
-    val openSaved: (File, String) -> Unit = { file, mimeType ->
-        if (!openAttachment(context, file, mimeType)) {
-            scope.launch { snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open)) }
-        }
-    }
-    // The file is written first and the check runs on its own name: the core's safe_filename can
-    // turn a harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258).
-    val openChecked: (AttachmentInfo) -> Unit = { a ->
-        scope.launch {
-            val file = viewModel.attachmentFile(a.partId, attachmentCacheDir(context))
-            when {
-                file == null -> snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
-                asksBeforeOpening(a.name, file.name, a.mimeType) -> confirmOpen = a to file
-                else -> openSaved(file, a.mimeType)
-            }
-        }
-    }
+    // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
+    // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
+    val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
     val createDocument =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
             val a = saving
@@ -307,26 +296,33 @@ fun MessageScreen(
                 }
             }
         }
-    confirmOpen?.let { (a, file) ->
-        // Not opened: the copy written for the check goes.
-        val cancel = {
-            confirmOpen = null
-            scope.launch(Dispatchers.IO) { file.delete() }
-            Unit
-        }
+    // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
+    val pendingOpen by viewModel.pendingOpen.collectAsStateWithLifecycle()
+    pendingOpen?.let { pending ->
         AlertDialog(
-            onDismissRequest = cancel,
+            // Not opened: the view model deletes the copy written for the check.
+            onDismissRequest = { viewModel.cancelOpen() },
             title = { Text(stringResource(R.string.attachment_risky_title)) },
-            // The saved name, which is what the other app sees, not the sender's disguise (#1258).
-            text = { Text(stringResource(R.string.attachment_risky_text, file.name)) },
+            // The saved name, which is what the other app sees, not the sender's disguise (#1258); the sender's
+            // own name too when it differs, so the disguise shows (#1264).
+            text = {
+                Column {
+                    Text(stringResource(R.string.attachment_risky_text, pending.file.name))
+                    if (sentAsDiffers(pending.senderName, pending.file.name)) {
+                        Text(
+                            stringResource(R.string.attachment_risky_sent_as, pending.senderName),
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                }
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    confirmOpen = null
-                    openSaved(file, a.mimeType)
-                }) { Text(stringResource(R.string.attachment_open_anyway)) }
+                TextButton(onClick = { viewModel.confirmOpen() }) {
+                    Text(stringResource(R.string.attachment_open_anyway))
+                }
             },
             dismissButton = {
-                TextButton(onClick = cancel) { Text(stringResource(R.string.unsubscribe_cancel)) }
+                TextButton(onClick = { viewModel.cancelOpen() }) { Text(stringResource(R.string.unsubscribe_cancel)) }
             },
         )
     }

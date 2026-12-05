@@ -80,6 +80,17 @@ pub fn is_invisible(c: char) -> bool {
     )
 }
 
+/// Whether [`safe_filename`] drops `c` from a name: control characters, bidi
+/// controls, anything invisible ([`is_invisible`]) and `< > : " | ? *`. Public
+/// so a check on a name (the "open this file?" question, #1264) uses these
+/// rules and keeps no second copy of them.
+pub fn is_dropped_from_name(c: char) -> bool {
+    c.is_control()
+        || is_bidi_control(c)
+        || is_invisible(c)
+        || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+}
+
 /// Most bytes in a file name (common file systems allow 255).
 pub const MAX_NAME_BYTES: usize = 255;
 
@@ -96,11 +107,7 @@ pub fn safe_filename(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut cleaned = String::with_capacity(last.len());
     for c in last.chars() {
-        if c.is_control()
-            || is_bidi_control(c)
-            || is_invisible(c)
-            || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
-        {
+        if is_dropped_from_name(c) {
             continue;
         }
         // One space for any run of blanks (#755 review).

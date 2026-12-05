@@ -5,7 +5,7 @@
 
 use mailcrane_mime::richtext::{Block, RichDoc, Span};
 use mailcrane_mime::OutgoingAttachment;
-use mailcrane_store::{AccountId, DraftAttachment, DraftFields};
+use mailcrane_store::{AccountId, DraftAttachment, DraftFields, DraftSecurity};
 use serde_json::{json, Value};
 
 use crate::compose::ComposeDraft;
@@ -43,12 +43,27 @@ pub(crate) fn text_fields_of_compose(draft: &ComposeDraft) -> DraftFields {
         rich_json: draft.rich.as_ref().map(rich_to_json),
         forward_of: None,
         attachments: Vec::new(),
+        security: security_of_compose(draft.security),
+    }
+}
+
+/// The OpenPGP choices kept with a draft (#527). `allow_unencrypted` isn't kept: it's the
+/// user's answer for one send, asked again on the next.
+pub(crate) fn security_of_compose(s: crate::compose::ComposeSecurity) -> DraftSecurity {
+    DraftSecurity {
+        sign: s.sign,
+        encrypt: s.encrypt,
     }
 }
 
 /// The compose draft for stored `fields` of `account`.
 pub fn compose_of_fields(account: AccountId, fields: DraftFields) -> ComposeDraft {
     ComposeDraft {
+        security: crate::compose::ComposeSecurity {
+            sign: fields.security.sign,
+            encrypt: fields.security.encrypt,
+            allow_unencrypted: false,
+        },
         account_id: account,
         priority: crate::mime_priority(fields.priority),
         rich: fields.rich_json.as_deref().and_then(rich_from_json),

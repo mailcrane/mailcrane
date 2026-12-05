@@ -53,6 +53,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0045_snooze_snapshot.sql"),
     include_str!("../migrations/0046_outbox_deleted.sql"),
     include_str!("../migrations/0047_autocrypt_peers.sql"),
+    include_str!("../migrations/0048_outbox_protected.sql"),
     include_str!("../migrations/0049_undelete_op.sql"),
 ];
 
@@ -369,9 +370,20 @@ mod tests {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
-        // (#1350), 0045's (#1386), 0047's (#528).
+        // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
+            .replace(
+                ", encrypted INTEGER NOT NULL DEFAULT 0
+    CHECK (encrypted IN (0, 1))",
+                "",
+            )
+            .replace(", encrypted INTEGER NOT NULL DEFAULT 0", "")
+            .replace(
+                ", pgp_sign INTEGER NOT NULL DEFAULT 0 CHECK (pgp_sign IN (0, 1)), pgp_encrypt INTEGER NOT NULL DEFAULT 0
+    CHECK (pgp_encrypt IN (0, 1))",
+                "",
+            )
             .replace(
                 ", autocrypt_prefer_encrypt INTEGER NOT NULL DEFAULT 0
     CHECK (autocrypt_prefer_encrypt IN (0, 1))",

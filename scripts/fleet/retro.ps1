@@ -85,14 +85,14 @@ function Get-LogCauses([string] $Log) {
     $causes = New-Object System.Collections.Generic.List[string]
     $compile = $Log -match 'error\[E\d{4}\]'
     # The failed steps: from xtask's `XTASK FAILED: a, b` line (#1206), else from its summary table. CI runs
-    # Android as `--only android-lint|android-test|android-apk`, so the table says `android-test FAILED`,
+    # Android as `--only android-lint|android-test|android-apk|android-release`, so the table says `android-test FAILED`,
     # which the old `android\s+FAILED` never matched: those failures showed as "cause not found" (#1206).
     $steps = @()
     $line = [regex]::Match($Log, '(?m)^\S*\s*XTASK FAILED: *([\w, -]+?)\s*$')
     if ($line.Success) {
         $steps = @($line.Groups[1].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     } else {
-        $steps = @([regex]::Matches($Log, '(?m)^\S*\s+(design|fmt|lint|test|deny|advisories|android(?:-lint|-test|-apk)?)\s+FAILED') | ForEach-Object { $_.Groups[1].Value })
+        $steps = @([regex]::Matches($Log, '(?m)^\S*\s+(design|fmt|lint|test|deny|advisories|android(?:-lint|-test|-apk|-release)?)\s+FAILED') | ForEach-Object { $_.Groups[1].Value })
     }
     foreach ($step in $steps) {
         switch -regex ($step) {

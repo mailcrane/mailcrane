@@ -640,6 +640,32 @@ mod tests {
         );
     }
 
+    /// #1189: a download or upload template on another port of the entered
+    /// host gets no credentials; the entered port does.
+    #[test]
+    fn templates_stay_on_the_entered_port() {
+        let entered = "https://mail.example.org/.well-known/jmap";
+        let api = "https://mail.example.org/jmap/";
+        let bad = "https://mail.example.org:9999/{blobId}";
+        let s = session(entered, api, bad, bad);
+        assert_eq!(download_url(&s, "b"), Err(JmapError::InvalidUrl));
+        assert_eq!(credential_url(&s, bad), Err(JmapError::InvalidUrl));
+        let explicit = "https://blobs.mail.example.org:443/{blobId}";
+        let s = session(entered, api, explicit, explicit);
+        assert_eq!(
+            download_url(&s, "b").expect("the default port").as_str(),
+            "https://blobs.mail.example.org/b"
+        );
+        // Fastmail's quirk holds on 443 only.
+        let fastmail = session(
+            "https://fastmail.com/.well-known/jmap",
+            "https://api.fastmail.com/jmap/api/",
+            "https://www.fastmailusercontent.com:8443/jmap/download/{blobId}",
+            "",
+        );
+        assert_eq!(download_url(&fastmail, "b"), Err(JmapError::InvalidUrl));
+    }
+
     /// #1172: Fastmail's downloads on www.fastmailusercontent.com pass
     /// through the named quirk; the same host for another server doesn't.
     #[test]

@@ -102,6 +102,17 @@ interface MessageCore {
     ): String = throw AttachmentFailure.NotFound()
 
     /**
+     * Whether opening the attachment in another app asks first (#1264): the core decides, from the
+     * sender's [name], the [savedName] the file was written under and the declared [mimeType]. An
+     * interface call so JVM tests can fake it (they can't load the native library).
+     */
+    fun attachmentAsksFirst(
+        name: String,
+        savedName: String,
+        mimeType: String,
+    ): Boolean = true
+
+    /**
      * The inline image with Content-ID [contentId] from this message's stored body, or null.
      * Blocking: called on the web view's background thread.
      */

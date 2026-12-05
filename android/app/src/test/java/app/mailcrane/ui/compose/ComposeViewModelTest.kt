@@ -1,5 +1,6 @@
 package app.mailcrane.ui.compose
 
+import app.mailcrane.R
 import app.mailcrane.contacts.DeviceContacts
 import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.AccountSummary
@@ -113,11 +114,23 @@ class ComposeViewModelTest {
         val deleted = mutableListOf<Long>()
         var nextDraftId = 100L
 
+        /** The accounts whose drafts were sent to the server at once (#1471), in order. */
+        val uploadsSoon = mutableListOf<Long>()
+
+        override fun uploadDraftsSoon(accountId: Long) {
+            uploadsSoon += accountId
+        }
+
         override suspend fun saveDraft(
             draftId: Long?,
             draft: ComposeDraft,
         ): Long {
-            val id = draftId ?: nextDraftId++
+            // A draft that's gone can't be saved again, as in the core.
+            if (draftId != null && draftId !in drafts) throw DraftFailure.NotFound()
+            // Saved with another account, it moves as the core's does (#1254): a new draft, the old one gone.
+            val moving = draftId != null && drafts[draftId]?.let { it.accountId != draft.accountId } == true
+            val id = if (draftId == null || moving) nextDraftId++ else draftId
+            if (moving) drafts.remove(draftId)
             drafts[id] = draft
             return id
         }
@@ -670,6 +683,232 @@ class ComposeViewModelTest {
         scheduler.runCurrent()
         assertEquals("the same draft is updated", id, vm.state.value.draftId)
         assertEquals(1, core.drafts.size)
+    }
+
+    @Test
+    fun anAddedOrRemovedAttachmentIsAutosaved() {
+        // #1414: a file picked after the text was saved is kept by autosave, not only on close.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        val vm = started(core)
+        vm.onBodyChange("See the file")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val photo = ComposeAttachment("photo.jpg", "image/jpeg", byteArrayOf(1, 2, 3))
+        vm.addAttachments(listOf(photo))
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val added = core.drafts.values.single()
+        assertEquals(listOf(photo), added.attachments)
+
+        vm.removeAttachment(0)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val removed = core.drafts.values.single()
+        assertEquals(emptyList<ComposeAttachment>(), removed.attachments)
+    }
+
+    @Test
+    fun aNewSenderIsAutosaved() {
+        // #1254: picking another account in From is saved like any edit, so the draft moves to it.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core =
+            FakeCore(
+                listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bea@example.org", "Bea")),
+            )
+        val vm = started(core)
+        vm.onBodyChange("Hello")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        vm.onFromChange(2)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(2L, core.drafts.getValue(vm.state.value.draftId!!).accountId)
+        assertEquals(1, core.drafts.size)
+
+        // Both accounts' changes go on close: the new copy, and the old one's delete (#1254 review).
+        vm.requestClose()
+        scheduler.runCurrent()
+        assertEquals(listOf(2L, 1L), core.uploadsSoon)
+    }
+
+    @Test
+    fun aDraftGoneMeanwhileIsSavedAsANewOne() {
+        // #1554 self-review: a draftId whose draft is gone (moved by a save that ran past a failed Send, then
+        // deleted) mustn't fail every later save: what's on screen is kept as a new draft.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        val vm = started(core)
+        vm.onBodyChange("First")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val gone = vm.state.value.draftId!!
+        core.drafts.remove(gone)
+        vm.onBodyChange("Still here")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val kept = vm.state.value.draftId!!
+        assertTrue(kept != gone)
+        assertEquals("Still here", core.drafts.getValue(kept).bodyText)
+    }
+
+    @Test
+    fun discardingAMovedDraftPushesBothAccountsAfterTheDelete() {
+        // #1554 self-review: the draft may still be on the account it was moving off, so both are pushed, and
+        // only once the delete is queued.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake =
+            FakeCore(
+                listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bea@example.org", "Bea")),
+            )
+        val deletedAtPush = mutableListOf<Int>()
+        val core =
+            object : ComposeCore by fake {
+                override fun uploadDraftsSoon(accountId: Long) {
+                    deletedAtPush += fake.deleted.size
+                    fake.uploadDraftsSoon(accountId)
+                }
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        vm.onBodyChange("Hello")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val id = vm.state.value.draftId!!
+        vm.onFromChange(2)
+        vm.requestDiscard()
+        vm.confirmDiscard()
+        scheduler.runCurrent()
+        assertEquals(listOf(id), fake.deleted)
+        assertEquals(listOf(2L, 1L), fake.uploadsSoon)
+        assertEquals(listOf(1, 1), deletedAtPush)
+    }
+
+    @Test
+    fun sendingASavedDraftPushesItsDelete() {
+        // #1554 self-review: the sent draft's server copy goes soon, as a discarded one's does.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net,")
+        vm.onBodyChange("Noon?")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val id = vm.state.value.draftId!!
+        vm.send()
+        scheduler.runCurrent()
+        assertEquals(listOf(id), core.deleted)
+        assertEquals(listOf(1L), core.uploadsSoon)
+    }
+
+    @Test
+    fun sendDuringAMovingAutosaveDeletesTheMovedDraft() {
+        // #1254 review: a save moving the draft to another account when Send ends the message makes a new draft
+        // there. It goes, as a new one does (#1352), or the sent message stays in that account's Drafts.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake =
+            FakeCore(
+                listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bea@example.org", "Bea")),
+            )
+        var gate: CompletableDeferred<Unit>? = null
+        val core =
+            object : ComposeCore by fake {
+                override suspend fun saveDraft(
+                    draftId: Long?,
+                    draft: ComposeDraft,
+                ): Long {
+                    val id =
+                        withContext(NonCancellable) {
+                            gate?.await()
+                            fake.saveDraft(draftId, draft)
+                        }
+                    currentCoroutineContext().ensureActive()
+                    return id
+                }
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings(), clock = TestUndoClock(1_000)).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(listOf(100L), fake.drafts.keys.toList())
+
+        val blocked = CompletableDeferred<Unit>()
+        gate = blocked
+        vm.onFromChange(2)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        vm.send()
+        blocked.complete(Unit)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.result is ComposeResult.Sent)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
+    }
+
+    @Test
+    fun closingWithADraftSendsItToTheServerSoon() {
+        // #1471: a draft saved on a fast close is uploaded at once, not at some later sync.
+        val core = FakeCore()
+        val vm = started(core)
+        vm.onBodyChange("Quick")
+        assertTrue("not while typing", core.uploadsSoon.isEmpty())
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(listOf(1L), core.uploadsSoon)
+    }
+
+    @Test
+    fun aDraftWithOnlyAnAttachmentIsKeptOnClose() {
+        // #1554 review: a file and nothing typed is still something to keep, not an empty message.
+        val core = FakeCore()
+        val vm = started(core)
+        val photo = ComposeAttachment("photo.jpg", "image/jpeg", byteArrayOf(1, 2, 3))
+        vm.addAttachments(listOf(photo))
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        val kept = core.drafts.values.single()
+        assertEquals(listOf(photo), kept.attachments)
+    }
+
+    @Test
+    fun closingAnEmptiedDraftPushesItsDelete() {
+        // #1554 review: the server copy of a draft emptied and closed goes soon, as a saved one's would.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        val vm = started(core)
+        vm.onBodyChange("Gone soon")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(1, core.drafts.size)
+        vm.onBodyChange("")
+        vm.requestClose()
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertTrue(core.drafts.isEmpty())
+        assertEquals(listOf(1L), core.uploadsSoon)
+    }
+
+    @Test
+    fun aDraftThatCouldntBeSavedIsNotUploaded() {
+        val core =
+            object : ComposeCore by FakeCore() {
+                override suspend fun saveDraft(
+                    draftId: Long?,
+                    draft: ComposeDraft,
+                ): Long = throw DraftFailure.Storage()
+
+                override fun uploadDraftsSoon(accountId: Long): Unit = throw AssertionError("nothing saved to upload")
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        vm.onBodyChange("Lost?")
+        vm.requestClose()
+        assertTrue(vm.state.value.confirmingDiscard)
     }
 
     /**
@@ -1694,5 +1933,21 @@ class ComposeViewModelTest {
         text.onBodyChange("Just text")
         text.send()
         assertNull("no formatting: plain text", unformatted.sent?.rich)
+    }
+
+    @Test
+    fun theTitleFollowsTheRequestTheScreenWasStartedWith() {
+        // #1392: set before the quote loads, so a forward is "Forward" from the first frame, and a second start
+        // for another request changes it with the request.
+        val vm = ComposeViewModel(FakeCore(), FakeAppSettings())
+        vm.start(1)
+        assertEquals(R.string.compose_title, composeTitle(vm.state.value))
+        vm.start(1, ReplyRequest(42, ReplyKind.FORWARD, "Forwarded message:"))
+        assertEquals(R.string.compose_title_forward, composeTitle(vm.state.value))
+        vm.start(1, ReplyRequest(43, ReplyKind.REPLY_ALL, "On …"))
+        assertEquals(R.string.compose_title_reply_all, composeTitle(vm.state.value))
+        val draft = ComposeViewModel(FakeCore(), FakeAppSettings())
+        draft.start(1, draft = DraftRequest(draftId = 50))
+        assertEquals(R.string.compose_title_draft, composeTitle(draft.state.value))
     }
 }

@@ -11,6 +11,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -414,13 +415,42 @@ class SettingsStructureTest {
                     onBack = { back++ },
                     onRemove = { removed += it },
                     sections = {},
+                    removeWarning = { null },
                 )
             }
         }
         compose.onNodeWithText("Remove account").performClick()
         assertTrue(removed.isEmpty())
+        compose.onNodeWithTag("account-remove-unsent").assertDoesNotExist()
         compose.onNodeWithText("Remove").performClick()
         assertEquals(listOf(accountB.id), removed)
         assertEquals(1, back)
+    }
+
+    @Test
+    fun theRemoveDialogWarnsOfUnsentOutboxMessages() {
+        // #1462: what is still waiting in the Outbox is deleted with the account, and the dialog says so.
+        val asked = mutableListOf<Long>()
+        compose.setContent {
+            MailcraneTheme {
+                AccountSettingsPage(
+                    account = accountB,
+                    onBack = {},
+                    onRemove = {},
+                    sections = {},
+                    removeWarning = { id ->
+                        asked += id
+                        "2 messages in its Outbox haven't been sent yet."
+                    },
+                )
+            }
+        }
+        assertTrue("only once the dialog opens", asked.isEmpty())
+        compose.onNodeWithText("Remove account").performClick()
+        compose
+            .onNodeWithTag("account-remove-unsent")
+            .assertIsDisplayed()
+            .assertTextEquals("2 messages in its Outbox haven't been sent yet.")
+        assertEquals(accountB.id, asked.last())
     }
 }

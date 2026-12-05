@@ -1,0 +1,39 @@
+# cargo-nextest's profiles (#1541). `cargo xtask ci`'s test step runs
+# `cargo nextest run` when nextest is installed, with NEXTEST_PROFILE picking
+# the profile: `ci` in ci.yml, `local` otherwise. Every profile inherits from
+# `default`.
+
+[profile.default]
+# Report every failure, not only the first.
+fail-fast = false
+# Four test processes at a time, so a run stays within the fleet machine's
+# memory gate (docs/fleet.md rule 11), also for a plain `cargo nextest run`.
+test-threads = 4
+
+# Local runs through xtask: the default's settings, named so xtask can pick it.
+[profile.local]
+
+# CI: one test process per CPU (a runner has nothing else to run). A test is
+# named as slow after 60 s and stopped after 6 minutes, so a hung test fails
+# the job by name instead of running into its timeout: the windows job fits
+# fmt, clippy, the build and every test into 30 minutes (about 15 used), and
+# the slowest test (a colour-flags property test) takes 3 to 4 minutes there.
+# nextest retries nothing by default: a flaky test should fail, and be fixed.
+[profile.ci]
+test-threads = "num-cpus"
+slow-timeout = { period = "60s", terminate-after = 6 }
+failure-output = "immediate-final"
+
+# The colour-flags model test takes 3 to 4 minutes on Windows: it gets 10, so
+# a slow runner doesn't fail it while every other test keeps the 6-minute stop.
+[[profile.ci.overrides]]
+filter = 'test(=colour_flags_hold_their_invariants)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+# nightly.yml's proptest job: ci's settings, but a property test that fails
+# with a new seed may shrink for a long time, and stopping it would lose the
+# case it found, so the step's own 45 minutes are the only limit there.
+[profile.nightly]
+test-threads = "num-cpus"
+failure-output = "immediate-final"
+slow-timeout = { period = "60s" }

@@ -71,10 +71,11 @@ const CI_STEPS: [Step; 7] = [
     },
 ];
 
-/// The `android` step in three parts, for CI's parallel jobs (#604):
-/// `--only android-lint,android-test,android-apk` checks what `android`
-/// checks. A plain `ci` runs `android` instead, in one Gradle run.
-const ANDROID_PARTS: [Step; 3] = [
+/// The `android` step in four parts, for CI's parallel jobs (#604):
+/// `--only android-lint,android-test,android-apk,android-release` checks what
+/// `android` checks. A plain `ci` runs `android` instead, in one Gradle run.
+/// CI runs `android-release` only in the merge queue, on main and when started by hand (#1542).
+const ANDROID_PARTS: [Step; 4] = [
     Step {
         name: "android-lint",
         run: android_lint,
@@ -86,6 +87,10 @@ const ANDROID_PARTS: [Step; 3] = [
     Step {
         name: "android-apk",
         run: android_apk,
+    },
+    Step {
+        name: "android-release",
+        run: android_release,
     },
 ];
 
@@ -104,8 +109,10 @@ Commands:
   lint      release guard (#289), translated strings keep their placeholders (#69),
             cargo clippy --workspace --all-targets -- -D warnings,
             and clippy on mailcrane-ffi with --features debug-fixtures
-  test      cargo test --workspace --no-fail-fast, then the fixture loader tests
-            (#289), with PROPTEST_RNG_SEED pinned unless it is set (#1311)
+  test      cargo nextest run --workspace --no-fail-fast and the doctests (plain cargo test
+            when cargo-nextest isn't installed), then the fixture loader tests (#289), with
+            PROPTEST_RNG_SEED pinned unless it is set (#1311); NEXTEST_PROFILE picks the
+            profile in core/.config/nextest.toml, local by default (#1541)
   deny      cargo deny check bans licenses sources, then a check that
             android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
   advisories
@@ -115,9 +122,11 @@ Commands:
             tests), assembleDebug and checkFreeDependencies
             through Gradle; then assembleRelease and assembleDebug, and a check that
             each APK packages its own core (the debug one has the fixture loader)
-  android-lint, android-test, android-apk
-            the android step in three parts, for CI's parallel jobs (#604): ktlintCheck
-            then lintDebug; verifyRoborazziDebug; and the APK builds and checks. Only with
+  android-lint, android-test, android-apk, android-release
+            the android step in four parts, for CI's parallel jobs (#604): ktlintCheck
+            then lintDebug; verifyRoborazziDebug; assembleDebug, checkFreeDependencies and
+            the debug APK's core check; and the release build with both APKs' core checks
+            (CI runs it only in the merge queue, on main and by hand, #1542). Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
   fuzz <target> [--seconds N]
@@ -580,10 +589,86 @@ fn pinned_seed(current: Option<&OsStr>) -> Option<&'static str> {
     }
 }
 
+/// nextest's own variable for the profile in `core/.config/nextest.toml` (#1541). CI sets it
+/// to `ci`; the test step sets [`NEXTEST_LOCAL_PROFILE`] when it's unset.
+const NEXTEST_PROFILE_VAR: &str = "NEXTEST_PROFILE";
+
+/// The profile a local run gets: four test processes at a time, so it stays within the fleet
+/// machine's memory gate.
+const NEXTEST_LOCAL_PROFILE: &str = "local";
+
+/// The profiles CI runs (`ci` in ci.yml and release.yml, `nightly` in nightly.yml's proptest
+/// job): a runner has nothing else to run, so they use every CPU.
+const NEXTEST_CI_PROFILES: [&str; 2] = ["ci", "nightly"];
+
+/// The cargo arguments that run tests: `nextest run` when cargo-nextest is installed (a
+/// process per test, binaries side by side, #1541), else `test` (one binary at a time).
+fn test_args<'a>(nextest: bool, rest: &[&'a str]) -> Vec<&'a str> {
+    let runner: &[&'a str] = if nextest {
+        &["nextest", "run"]
+    } else {
+        &["test"]
+    };
+    runner.iter().chain(rest).copied().collect()
+}
+
+/// How the test step runs the tests (#1541).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestRunner<'a> {
+    /// cargo-nextest with this profile; `set` when the step sets [`NEXTEST_PROFILE_VAR`]
+    /// itself because it was unset.
+    Nextest { profile: &'a str, set: bool },
+    /// Plain `cargo test`: nextest isn't installed and no profile was asked for.
+    CargoTest,
+}
+
+/// The runner from whether cargo-nextest is installed and the [`NEXTEST_PROFILE_VAR`] value.
+/// A profile set without nextest is an error: CI sets it, and falling back there would drop
+/// the ci profile's hang guard without anyone noticing.
+fn test_runner(nextest: bool, profile: Option<&str>) -> Result<TestRunner<'_>, String> {
+    let profile = profile.map(str::trim).filter(|p| !p.is_empty());
+    match (nextest, profile) {
+        (true, Some(profile)) => Ok(TestRunner::Nextest {
+            profile,
+            set: false,
+        }),
+        (true, None) => Ok(TestRunner::Nextest {
+            profile: NEXTEST_LOCAL_PROFILE,
+            set: true,
+        }),
+        (false, Some(asked)) => Err(format!(
+            "{NEXTEST_PROFILE_VAR}={asked} is set but cargo-nextest isn't installed"
+        )),
+        (false, None) => Ok(TestRunner::CargoTest),
+    }
+}
+
+/// The doctests' cargo arguments: nextest doesn't run doctests, so they run through
+/// `cargo test --doc`. Outside CI's profiles they get the same four threads as the
+/// nextest processes of `default` and `local` (`core/.config/nextest.toml`).
+fn doc_test_args(profile: &str) -> Vec<&'static str> {
+    let mut args = vec!["test", "--doc", "--workspace", "--no-fail-fast"];
+    if !NEXTEST_CI_PROFILES.contains(&profile) {
+        args.extend(["--", "--test-threads=4"]);
+    }
+    args
+}
+
+/// The step's failure message from each cargo command and whether it passed, or `None`
+/// when all passed: every failed command is named, not only the first.
+fn failed_commands(results: &[(&[&str], bool)]) -> Option<String> {
+    let failed: Vec<String> = results
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(args, _)| format!("`cargo {}`", args.join(" ")))
+        .collect();
+    (!failed.is_empty()).then(|| format!("{} failed", failed.join(" and ")))
+}
+
 fn test(ctx: &Ctx) -> Result<Outcome, Error> {
     let current = env::var_os(PROPTEST_SEED_VAR);
     let seed = pinned_seed(current.as_deref());
-    let env: Vec<(&str, &str)> = seed.map(|s| (PROPTEST_SEED_VAR, s)).into_iter().collect();
+    let mut env: Vec<(&str, &str)> = seed.map(|s| (PROPTEST_SEED_VAR, s)).into_iter().collect();
     match seed {
         Some(s) if current.as_ref().is_some_and(|v| !v.is_empty()) => {
             say(format_args!(
@@ -595,44 +680,58 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         )),
         None => say(format_args!("proptest seed from {PROPTEST_SEED_VAR}")),
     }
+    let profile = env::var(NEXTEST_PROFILE_VAR).ok();
+    let runner = match test_runner(
+        has_tool_args(&cargo(), &["nextest", "--version"]),
+        profile.as_deref(),
+    ) {
+        Ok(runner) => runner,
+        Err(why) => return Ok(Outcome::Failed(why)),
+    };
+    let nextest = matches!(runner, TestRunner::Nextest { .. });
+    match runner {
+        TestRunner::Nextest { profile, set } => {
+            if set {
+                env.push((NEXTEST_PROFILE_VAR, profile));
+            }
+            say(format_args!("cargo-nextest, profile {profile} (#1541)"));
+        }
+        TestRunner::CargoTest => say(
+            "cargo-nextest isn't installed, so cargo test runs the test binaries one at a time; \
+             `cargo install cargo-nextest --locked` runs them side by side (#1541)",
+        ),
+    }
     let run = |dir: &Path, program: &str, args: &[&str]| run_env(dir, program, args, &env);
     // Every failing test binary, not only the first: the nightly run files
     // them all (#1311).
-    if !run(
-        &ctx.core,
-        &cargo(),
-        &["test", "--workspace", "--no-fail-fast"],
-    )? {
-        return Ok(Outcome::Failed("`cargo test --workspace` failed".into()));
-    }
+    let workspace = test_args(nextest, &["--workspace", "--no-fail-fast"]);
+    // nextest doesn't run doctests; without it, cargo test above already did.
+    let doc = match runner {
+        TestRunner::Nextest { profile, .. } => Some(doc_test_args(profile)),
+        TestRunner::CargoTest => None,
+    };
     // The fixture loader's tests (#289), in the core and through the FFI.
-    let core = [
-        "test",
-        "-p",
-        "mailcrane-core",
-        "--features",
-        "fixtures",
-        "--lib",
-        "fixtures",
-    ];
-    if !run(&ctx.core, &cargo(), &core)? {
-        return Ok(Outcome::Failed(
-            "`cargo test -p mailcrane-core --features fixtures` failed".into(),
-        ));
+    let fixtures = [
+        ("mailcrane-core", "fixtures"),
+        ("mailcrane-ffi", DEBUG_FIXTURES),
+    ]
+    .map(|(krate, feature)| {
+        test_args(
+            nextest,
+            &["-p", krate, "--features", feature, "--lib", "fixtures"],
+        )
+    });
+    // Each command runs even when one before it failed, as the doctests did
+    // when one cargo test ran them all, and the step names every one that
+    // failed, so one run shows every broken test.
+    let mut results: Vec<(&[&str], bool)> = Vec::new();
+    for args in std::iter::once(&workspace)
+        .chain(doc.as_ref())
+        .chain(&fixtures)
+    {
+        results.push((args.as_slice(), run(&ctx.core, &cargo(), args)?));
     }
-    let ffi = [
-        "test",
-        "-p",
-        "mailcrane-ffi",
-        "--features",
-        DEBUG_FIXTURES,
-        "--lib",
-        "fixtures",
-    ];
-    Ok(outcome(
-        run(&ctx.core, &cargo(), &ffi)?,
-        "cargo test -p mailcrane-ffi --features debug-fixtures",
-    ))
+    Ok(failed_commands(&results).map_or(Outcome::Passed, Outcome::Failed))
 }
 
 // ---------------------------------------------------------- release guard
@@ -876,8 +975,9 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
     Ok(gradle_run(&dir, &wrapper, &["verifyRoborazziDebug"])?.unwrap_or(Outcome::Passed))
 }
 
-/// `android`'s builds (#604): the debug APK and the free-dependencies check,
-/// then [`apk_checks`].
+/// `android`'s debug build (#604): the debug APK, the free-dependencies
+/// check, and that the debug APK packages the debug core. The release build
+/// is [`android_release`], which pull request CI skips (#1542).
 fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
     let (dir, wrapper) = match gradle_wrapper(ctx) {
         Ok(found) => found,
@@ -886,13 +986,30 @@ fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
     if let Some(failed) = gradle_run(&dir, &wrapper, &["assembleDebug", "checkFreeDependencies"])? {
         return Ok(failed);
     }
+    let apk = dir.join("app/build/outputs/apk/debug/app-debug.apk");
+    Ok(match check_apk_core(&apk, true) {
+        Ok(()) => Outcome::Passed,
+        Err(e) => Outcome::Failed(e),
+    })
+}
+
+/// `android`'s release build (#1542): [`apk_checks`], which builds release
+/// and then debug again and checks each APK's core. CI runs it in the merge
+/// queue, on main and when started by hand, not on pull requests: the
+/// release build (two ABIs, fat LTO, R8) took about 5 minutes of each run.
+fn android_release(ctx: &Ctx) -> Result<Outcome, Error> {
+    let (dir, wrapper) = match gradle_wrapper(ctx) {
+        Ok(found) => found,
+        Err(skipped) => return Ok(skipped),
+    };
     apk_checks(&dir, &wrapper)
 }
 
 /// Each APK must package its own core: a debug APK built after a release
 /// build once shipped the release core and crashed at launch (#71 review).
-/// Release, then debug again, in that order, so the debug APK CI uploads is
-/// the one checked.
+/// Release, then debug again, in that order: a debug build that follows a
+/// release build must still package the debug core, and only that order
+/// checks it, so keep the second debug build.
 fn apk_checks(dir: &Path, wrapper: &str) -> Result<Outcome, Error> {
     for task in ["assembleRelease", "assembleDebug"] {
         if let Some(failed) = gradle_run(dir, wrapper, &[task])? {
@@ -1174,6 +1291,100 @@ mod tests {
         )
     }
 
+    /// #1541: with cargo-nextest the same arguments go to `nextest run`; without it, to
+    /// `test`, so a machine without nextest still runs every test.
+    #[test]
+    fn the_test_step_runs_nextest_when_installed_and_cargo_test_otherwise() {
+        let rest = ["-p", "mailcrane-core", "--lib", "fixtures"];
+        assert_eq!(
+            test_args(true, &rest),
+            [
+                "nextest",
+                "run",
+                "-p",
+                "mailcrane-core",
+                "--lib",
+                "fixtures"
+            ]
+        );
+        assert_eq!(
+            test_args(false, &rest),
+            ["test", "-p", "mailcrane-core", "--lib", "fixtures"]
+        );
+    }
+
+    /// #1541: a set profile is kept, an unset one becomes `local` (set by the step), and a
+    /// profile without nextest fails instead of quietly running cargo test.
+    #[test]
+    fn the_test_step_picks_its_runner_from_nextest_and_the_profile() {
+        assert_eq!(
+            test_runner(true, Some("ci")),
+            Ok(TestRunner::Nextest {
+                profile: "ci",
+                set: false
+            })
+        );
+        for unset in [None, Some(""), Some(" ")] {
+            assert_eq!(
+                test_runner(true, unset),
+                Ok(TestRunner::Nextest {
+                    profile: NEXTEST_LOCAL_PROFILE,
+                    set: true
+                })
+            );
+            assert_eq!(test_runner(false, unset), Ok(TestRunner::CargoTest));
+        }
+        let missing = test_runner(false, Some("ci")).unwrap_err();
+        assert!(missing.contains("NEXTEST_PROFILE=ci"), "{missing}");
+    }
+
+    /// #1541: outside CI's profiles the doctests get four threads, like nextest's
+    /// processes there; CI's profiles use every CPU.
+    #[test]
+    fn local_doctests_run_four_at_a_time() {
+        assert_eq!(
+            doc_test_args(NEXTEST_LOCAL_PROFILE),
+            [
+                "test",
+                "--doc",
+                "--workspace",
+                "--no-fail-fast",
+                "--",
+                "--test-threads=4"
+            ]
+        );
+        assert_eq!(
+            doc_test_args("default"),
+            doc_test_args(NEXTEST_LOCAL_PROFILE)
+        );
+        for ci in NEXTEST_CI_PROFILES {
+            assert_eq!(
+                doc_test_args(ci),
+                ["test", "--doc", "--workspace", "--no-fail-fast"]
+            );
+        }
+    }
+
+    /// #1541: the doctests run after failed tests, and the step names every command that
+    /// failed.
+    #[test]
+    fn the_test_step_names_every_failed_command() {
+        let tests: &[&str] = &["nextest", "run"];
+        let doc: &[&str] = &["test", "--doc"];
+        assert_eq!(failed_commands(&[(tests, true), (doc, true)]), None);
+        assert_eq!(
+            failed_commands(&[(tests, false), (doc, true)]).as_deref(),
+            Some("`cargo nextest run` failed")
+        );
+        assert_eq!(
+            failed_commands(&[(tests, true), (doc, false)]).as_deref(),
+            Some("`cargo test --doc` failed")
+        );
+        assert_eq!(
+            failed_commands(&[(tests, false), (doc, false)]).as_deref(),
+            Some("`cargo nextest run` and `cargo test --doc` failed")
+        );
+    }
     /// #1311: the test step pins the proptest seed, unless the caller set
     /// one (the nightly run does), and the pinned one is a seed proptest
     /// reads.
@@ -1372,6 +1583,16 @@ mod tests {
         assert_eq!(names(&o), ["android-lint", "android-apk"]);
         let o = parse(&["--only", "design,fmt,lint,deny"]).unwrap();
         assert_eq!(names(&o), ["design", "fmt", "lint", "deny"]);
+    }
+
+    /// #1542: the release build is a part of its own, after the debug build,
+    /// so CI can run it only in the merge queue, on main and by hand.
+    #[test]
+    fn android_release_is_its_own_part_after_the_debug_build() {
+        let o = parse(&["--only", "android-release,android-apk"]).unwrap();
+        assert_eq!(names(&o), ["android-apk", "android-release"]);
+        let o = parse(&["--only", "android-release"]).unwrap();
+        assert_eq!(names(&o), ["android-release"]);
     }
 
     /// #1016: advisories run on their own, and `deny` no longer includes them.

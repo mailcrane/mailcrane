@@ -8,7 +8,11 @@ import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.WokenMessage
+import app.mailcrane.settings.FakeAppSettings
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,6 +65,73 @@ class SnoozeNotifierTest {
         assertEquals(listOf(5L, 6L), SnoozeNotifier.notify(context, listOf(woken(5), woken(6))))
         assertEquals(0, manager.activeNotifications.size)
     }
+
+    /** Every text the notice carries, wherever a shade or lock screen could show it. */
+    private fun texts(): List<String> =
+        manager.activeNotifications.flatMap { sbn ->
+            val extras = sbn.notification.extras
+            listOf(
+                extras.getCharSequence(NotificationCompat.EXTRA_TITLE),
+                extras.getCharSequence(NotificationCompat.EXTRA_TEXT),
+                extras.getCharSequence(NotificationCompat.EXTRA_BIG_TEXT),
+                extras.getCharSequence(NotificationCompat.EXTRA_SUB_TEXT),
+                sbn.notification.tickerText,
+            ).mapNotNull { it?.toString() }
+        }
+
+    @Test
+    fun switchOffPostsNothingAndHandlesEveryNotice() {
+        // #1421: the app's own switch, with the system allowing notifications.
+        assertEquals(listOf(5L, 6L), SnoozeNotifier.notify(context, listOf(woken(5), woken(6)), enabled = false))
+        assertEquals(0, manager.activeNotifications.size)
+    }
+
+    @Test
+    fun hideContentKeepsTheTitleAndDropsSenderAndSubject() {
+        assertEquals(listOf(1L), SnoozeNotifier.notify(context, listOf(woken(1)), hideContent = true))
+        val shown = texts()
+        assertEquals(context.getString(R.string.snooze_woken_title), shown.first())
+        assertTrue(context.getString(R.string.notify_new_message) in shown)
+        assertFalse(shown.toString(), shown.any { "Ana" in it || "Lunch" in it })
+    }
+
+    @Test
+    fun hideContentWithBlankSenderStillHidesTheSubject() {
+        SnoozeNotifier.notify(context, listOf(WokenMessage(1, null, "Lunch", "", 1)), hideContent = true)
+        val shown = texts()
+        assertFalse(shown.toString(), shown.any { "Lunch" in it })
+        assertTrue(context.getString(R.string.notify_new_message) in shown)
+    }
+
+    @Test
+    fun defaultsAreUnchanged() {
+        SnoozeNotifier.notify(context, listOf(woken(1)))
+        val text =
+            manager.activeNotifications.single().notification.extras.getCharSequence(
+                NotificationCompat.EXTRA_TEXT,
+            )
+        assertEquals("Ana: Lunch", text?.toString())
+    }
+
+    @Test
+    fun theSettingsAreReadOnEveryWake() =
+        runTest {
+            // The function both SnoozeWaker and SnoozeWorker post with (#1421).
+            val settings = FakeAppSettings()
+            val notify = gatedSnoozeNotices(context, settings)
+            assertEquals(listOf(1L), notify(listOf(woken(1))))
+            assertTrue(texts().any { "Ana: Lunch" in it })
+
+            manager.cancelAll()
+            settings.setAppLockEnabled(true)
+            assertEquals(listOf(2L), notify(listOf(woken(2))))
+            assertFalse(texts().toString(), texts().any { "Ana" in it || "Lunch" in it })
+
+            manager.cancelAll()
+            settings.setNotificationsEnabled(false)
+            assertEquals(listOf(3L), notify(listOf(woken(3))))
+            assertEquals(0, manager.activeNotifications.size)
+        }
 
     @Test
     fun aLargeNoticeIdIsNeverNegative() {

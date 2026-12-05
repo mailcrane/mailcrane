@@ -233,6 +233,50 @@ fn inline_part_by_content_id() -> R {
     Ok(())
 }
 
+/// #1372 and #1377: every attachment, and every `cid:` image, from one
+/// parse each, the same as the per-part calls.
+#[test]
+fn attachments_and_cid_images_in_one_pass() -> R {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/attachments-and-cid-images.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = std::fs::read(&path)?;
+
+    let attached = mailcrane_mime::attachments_of(&bytes)?;
+    let names: Vec<_> = attached
+        .iter()
+        .map(|a| (a.filename.as_deref(), a.mime_type.as_str()))
+        .collect();
+    // The inline images are left out; two parts may share a name, and a
+    // part with no name stays `None`.
+    assert_eq!(
+        names,
+        [
+            (Some("report.pdf"), "application/pdf"),
+            (None, "application/zip"),
+            (Some("report.pdf"), "text/plain"),
+        ]
+    );
+    assert_eq!(attached[0].bytes, b"%PDF-");
+    assert_eq!(attached[1].bytes, b"PK\x03\x04");
+
+    let images = mailcrane_mime::inline_parts(&bytes)?;
+    let ids: Vec<_> = images.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["logo@example.org", "dot@example.org"]);
+    // The first of the two parts with the same id wins, as in `inline_part`.
+    for (id, part) in &images {
+        assert_eq!(
+            mailcrane_mime::inline_part(&bytes, id)?.as_ref(),
+            Some(part)
+        );
+    }
+    assert_eq!(images[0].1.bytes, b"\x89PNG\r\n\x1a\n");
+    assert_eq!(images[1].1.mime_type, "image/gif");
+    assert_eq!(images[1].1.bytes, b"GIF89a");
+    Ok(())
+}
+
 #[test]
 fn inline_part_enforces_the_size_limit() {
     let huge = vec![b'a'; mailcrane_mime::limits::MAX_INPUT_BYTES + 1];

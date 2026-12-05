@@ -385,6 +385,7 @@ async fn a_refused_upload_fails_that_send_not_the_account() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: s.account,
         to: vec!["bob@example.net".into()],
@@ -459,6 +460,7 @@ async fn sending_submits_and_files_the_message_in_sent() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: s.account,
         to: vec!["Bob Example <bob@example.net>".into()],
@@ -531,6 +533,7 @@ async fn a_sender_without_an_identity_is_refused_clearly() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: other,
         to: vec!["bob@example.net".into()],
@@ -690,6 +693,7 @@ async fn sender(mailboxes: &[(&str, &str)], faults: &[mailcrane_testkit::Fault])
 impl Sender {
     fn draft(&self, subject: &str) -> mailcrane_core::compose::ComposeDraft {
         mailcrane_core::compose::ComposeDraft {
+            security: Default::default(),
             priority: Default::default(),
             account_id: self.account,
             to: vec!["bob@example.net".into()],
@@ -2116,4 +2120,52 @@ async fn a_deleted_message_is_not_submitted_over_jmap_while_held() {
         .expect("send pass");
     assert_eq!(report.sent, 1);
     assert_eq!(s.server.submissions().len(), 1, "submitted once");
+}
+
+/// Self-review on #1537: an encrypted message whose every recipient is a Bcc has no main message
+/// to send, so its last Bcc copy, which the sender can read too, is filed in Sent.
+#[tokio::test]
+async fn an_encrypted_message_to_bcc_only_still_has_a_sent_copy() {
+    use mailcrane_core::compose::ComposeSecurity;
+    use mailcrane_core::pgp;
+    use mailcrane_core::secret_at_rest::WrapPolicy;
+    let s = sender(&[], &[]).await;
+    let kw = mailcrane_testkit::MemoryKeyWrap::new();
+    let alice = std::fs::read(format!(
+        "{}/../../../tests/fixtures/pgp/alice.sec.asc",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("alice's key");
+    pgp::import(&s.store, &kw, &alice, None, None, WrapPolicy::Plain, 0).expect("import");
+    let bob = mailcrane_pgp::generate("Bob <bob@example.net>")
+        .expect("bob's key")
+        .public_key_bytes()
+        .expect("public");
+    pgp::import(&s.store, &kw, &bob, None, None, WrapPolicy::Plain, 0).expect("import");
+    let draft = mailcrane_core::compose::ComposeDraft {
+        to: vec![],
+        bcc: vec!["bob@example.net".into()],
+        security: ComposeSecurity {
+            sign: false,
+            encrypt: true,
+            allow_unencrypted: false,
+        },
+        ..s.draft("Bcc only")
+    };
+    let id =
+        mailcrane_core::outbox::enqueue_protected(&s.store, &kw, &draft, None, 0, 1_800_000_000)
+            .expect("queued");
+    let outcome = s.send_queued(id, 1_800_000_000).await;
+    assert!(
+        matches!(outcome, mailcrane_core::outbox::SendOutcome::Sent { .. }),
+        "{outcome:?}"
+    );
+    let submissions = s.server.submissions();
+    assert_eq!(submissions.len(), 1, "bob's copy only");
+    assert_eq!(submissions[0].rcpt_to, ["bob@example.net"]);
+    assert_eq!(
+        s.server.email_mailboxes(&submissions[0].email_id),
+        Some(vec!["mb-sent".to_string()])
+    );
+    assert_eq!(s.outbox(id).sent_copy, mailcrane_store::SentCopy::Saved);
 }

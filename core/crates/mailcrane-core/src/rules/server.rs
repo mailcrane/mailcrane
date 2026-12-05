@@ -13,7 +13,9 @@
 //! place and changes nothing locally.
 
 use crate::account::autoconfig::dns::{parse_srv, RecordType};
+use crate::account::autoconfig::mx::is_suffix;
 use crate::account::autoconfig::DnsResolver;
+use mailcrane_mime::org;
 pub use mailcrane_sieve::script::Extensions;
 use mailcrane_sieve::script::{self, Field, Flag, Moving, ScriptRule, Test};
 pub use mailcrane_sieve::{Secret, SieveError};
@@ -303,22 +305,69 @@ fn needs_check(state: Option<&ServerRules>, script_hash: Option<&str>, now: i64)
     }
 }
 
-/// Whether an SRV target may receive the account's password: the IMAP host
-/// itself, or a host in the address's domain or the IMAP host's parent
-/// domain. DNS answers aren't authenticated, so a target anywhere else is
-/// ignored (ADR 0004).
+/// Whether an SRV target may receive the account's password. DNS answers
+/// aren't authenticated (ADR 0004), and anyone can register a name under
+/// `co.uk` or `herokuapp.com` and get a certificate for it, so only these
+/// count (#1415):
+///
+/// 1. the IMAP host itself;
+/// 2. the address's domain or a host under it, unless that domain is itself
+///    a public suffix as far as we can tell ([`is_suffix`]: `co.uk`,
+///    `herokuapp.com`), which then covers only itself;
+/// 3. a host at or under the IMAP host's parent that has the same
+///    registrable domain as the IMAP host, when the public suffix above it
+///    is positively known ([`org::known_registrable_domain`], the rule JMAP
+///    credentials use): `sieve.example.co.uk` for `imap.example.co.uk`, but
+///    never `evil.co.uk`, nor another tenant of a hosting suffix
+///    (`mallory.herokuapp.com` for `tenant.herokuapp.com`), nor of a
+///    private suffix our lists miss (`mallory.pythonanywhere.com` for
+///    `mail.alice.pythonanywhere.com`).
+///
+/// All three names are compared lowercase with one trailing dot removed.
+/// An IMAP host that is a suffix, an IP address, or under a suffix we don't
+/// list (`imap.example.fr`, `mail.tenant.herokuapp.com`, `a.run.app`)
+/// trusts only itself. That fails closed on purpose: the fallback to the
+/// IMAP host on port 4190 in [`endpoints`] still finds a server that lives
+/// there. The lists' gaps close only with the Public Suffix List (#1263).
 fn trusted_target(target: &str, login: &SieveLogin) -> bool {
-    let t = target.trim_end_matches('.').to_ascii_lowercase();
-    let within = |domain: &str| {
-        let d = domain.trim_end_matches('.').to_ascii_lowercase();
-        !d.is_empty() && (t == d || t.ends_with(&format!(".{d}")))
+    let norm = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        match n.strip_suffix('.') {
+            Some(s) => s.to_owned(),
+            None => n,
+        }
     };
-    let imap = login.imap_host.to_ascii_lowercase();
-    let parent = imap
-        .split_once('.')
-        .map(|(_, p)| p)
-        .filter(|p| p.contains('.'));
-    t == imap || within(&login.email_domain) || parent.is_some_and(within)
+    let t = norm(target);
+    let imap = norm(&login.imap_host);
+    let domain = norm(&login.email_domain);
+    // A name with an empty label (`.example.com`, `a..example.com`) is no
+    // host at all.
+    if t.split('.').any(str::is_empty) {
+        return false;
+    }
+    if t == imap {
+        return true;
+    }
+    let under = |d: &str| t.strip_suffix(d).is_some_and(|rest| rest.ends_with('.'));
+    if !domain.is_empty() && (t == domain || (!is_suffix(&domain) && under(&domain))) {
+        return true;
+    }
+    let Some(r) = org::known_registrable_domain(&imap).filter(|r| !is_suffix(r)) else {
+        return false;
+    };
+    // Our lists miss private suffixes under a listed TLD
+    // (`pythonanywhere.com`, `waw.pl`), so the registrable domain alone could
+    // reach other tenants: `mallory.pythonanywhere.com` for
+    // `mail.alice.pythonanywhere.com` (#1553 review). The target must also be
+    // at or under the IMAP host's parent, which was all the old rule trusted.
+    let anchor = if imap == r {
+        r.as_str()
+    } else {
+        imap.split_once('.')
+            .map_or(r.as_str(), |(_, parent)| parent)
+    };
+    (t == anchor || under(anchor))
+        && org::known_registrable_domain(&t).as_deref() == Some(r.as_str())
 }
 
 /// Where to look for the server, in order: a trusted `_sieve._tcp` SRV
@@ -341,9 +390,12 @@ pub async fn endpoints<R: DnsResolver>(dns: &R, login: &SieveLogin) -> Vec<(Stri
         }
     }
     let default = (login.imap_host.clone(), DEFAULT_PORT);
+    // Compared without a trailing dot on either side, so the same server
+    // isn't tried, and sent the password, twice (#1553 review).
+    let bare = |h: &str| h.trim_end_matches('.').to_ascii_lowercase();
     if !out
         .iter()
-        .any(|(h, p)| h.eq_ignore_ascii_case(&default.0) && *p == default.1)
+        .any(|(h, p)| bare(h) == bare(&default.0) && *p == default.1)
     {
         out.push(default);
     }

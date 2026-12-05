@@ -76,3 +76,11 @@ pub(crate) fn save_attachment_with(
 pub fn sanitize_filename(name: String) -> String {
     attachments::sanitize_filename(&name)
 }
+
+/// Whether opening the attachment in another app asks the user first
+/// (#1264): `name` is the sender's, `saved_name` the one the file was saved
+/// under, `mime_type` the declared type (any case, parameters allowed).
+#[uniffi::export]
+pub fn attachment_asks_first(name: String, saved_name: String, mime_type: String) -> bool {
+    attachments::asks_before_opening(&name, &saved_name, &mime_type)
+}

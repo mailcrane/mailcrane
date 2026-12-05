@@ -235,7 +235,7 @@ fn waking_copy(
 /// [`Store::queue_op`]'s work inside an open transaction, the op due at
 /// `due` (#640).
 #[allow(clippy::too_many_arguments)]
-fn queue_in_tx(
+pub(crate) fn queue_in_tx(
     tx: &Transaction<'_>,
     account: AccountId,
     kind: OpKind,
