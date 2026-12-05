@@ -438,6 +438,22 @@ fn sanitize_misnested_a_under_eight_divs_falls_back() -> R {
     Ok(())
 }
 
+/// #1645: a `<nobr>` copy opened again under a `<button>` and closed takes
+/// the `<svg>` above it off the stack; one level past the limit, it falls
+/// back.
+#[test]
+fn sanitize_deep_adopted_nobr_copy_falls_back() -> R {
+    let html = read_fixture("deep-adopted-nobr-copy.html")?;
+    let out = run(&html, false);
+    assert!(
+        out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("deep text"));
+    Ok(())
+}
+
 /// #1354: options after a paragraph left in a `<font>` stay siblings, so a
 /// long list keeps its HTML.
 #[test]

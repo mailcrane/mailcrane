@@ -28,7 +28,10 @@
 //! link's adoption agency leaves above 8 special elements (the old `<a>`
 //! stays open and on the list in its place, with dead forms and inert
 //! specials counted among the 8, and Noah's Ark ignored, so identical
-//! `<a>`s pile up), copies the link took with it (still counted), and a form
+//! `<a>`s pile up), a copy opened again under special elements that a closer
+//! adopts (what sits above the last special stays counted but inert, and the
+//! copy stays pending, #1645), copies the link took with it (still
+//! counted), and a form
 //! closed over copies opened again (counted until a closer pops below it).
 //! Snippets mixing these, such as
 //! `<a><select></a><a><form><input></form><span><form>` repeated, can grow
@@ -226,6 +229,11 @@ enum Mode {
 /// The key of an element no tag names: the scan splits tag names at
 /// spaces, so none holds one.
 const UNNAMED: &str = " unnamed";
+
+/// The most special elements a closer looks at to count the live ones above
+/// a copy of a formatting element (#1645): a bound, so a run of dead forms
+/// can't make each closer slow.
+const SPECIALS_LOOKED_AT: usize = 32;
 
 /// Classes of open elements, each with a stack of where they are.
 const SPECIAL: usize = 0;
@@ -686,6 +694,23 @@ impl Segment {
             }
         }
     }
+}
+
+/// What [`Depth::adopt`] did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Adoption {
+    /// What the model follows, or nothing.
+    Done,
+    /// It stopped after 8 rounds, leaving a clone of `name` on the stack and
+    /// the list: the model leaves an open `name` open, named and on the list
+    /// in the clone's place, and a copy opened again pending. Also what a
+    /// copy's adoption gives when the model can't tell whether it stopped
+    /// (#1645 review): the copy stays pending.
+    Cloned,
+    /// A copy opened again under special elements went off the stack and
+    /// the list, with what sat above the last special (counted but inert,
+    /// #1645).
+    CopyClosed,
 }
 
 /// html5ever's stack of open elements and list of active formatting
@@ -1982,9 +2007,11 @@ impl Depth {
             .last()
             .and_then(|s| s.pending.get("a"))
             .and_then(|h| h.peek().copied());
-        let cloned = self.adopt("a");
+        let adoption = self.adopt("a");
         match (open, pending) {
-            (Some(_), _) if cloned => {}
+            // The clone took the list entry: removing "that element" finds
+            // nothing (#1645).
+            _ if adoption == Adoption::Cloned => {}
             (Some((index, seq)), p) if p.is_none_or(|(opened, ..)| opened < seq) => {
                 if let Some(elem) = self.open.get_mut(index).filter(|e| e.seq == seq) {
                     elem.entry = None;
@@ -1992,33 +2019,34 @@ impl Depth {
                 }
             }
             (_, Some(latest)) => {
+                let mut taken = adoption == Adoption::CopyClosed;
                 if let Some(segment) = self.segments.last_mut() {
                     if let Some(heap) = segment.pending.get("a") {
-                        if heap.peek() == Some(&latest) {
+                        if !taken && heap.peek() == Some(&latest) {
                             segment.take_pending("a");
                             self.pending = self.pending.saturating_sub(1);
-                            // Its copy may hold elements still open: it
-                            // counts until they close. The lowest copy
-                            // errs high.
-                            if let Some(at) = self
-                                .reopened
-                                .first()
-                                .copied()
-                                .filter(|&c| c < self.open.len())
-                            {
-                                let mut n = 1usize;
-                                while let Some(&(_, m)) =
-                                    self.removed_copies.last().filter(|&&(a, _)| a >= at)
-                                {
-                                    self.removed_copies.pop();
-                                    n = n.saturating_add(m);
-                                }
-                                self.removed_copies.push((at, n));
-                                self.desync = true;
-                                self.removed = self.removed.saturating_add(1);
-                            }
+                            taken = true;
                         }
                     }
+                }
+                // Its copy may hold elements still open: it counts until
+                // they close. The lowest copy errs high (and so does
+                // counting it after the adoption closed it, #1645).
+                if let Some(at) = self
+                    .reopened
+                    .first()
+                    .copied()
+                    .filter(|&c| taken && c < self.open.len())
+                {
+                    let mut n = 1usize;
+                    while let Some(&(_, m)) = self.removed_copies.last().filter(|&&(a, _)| a >= at)
+                    {
+                        self.removed_copies.pop();
+                        n = n.saturating_add(m);
+                    }
+                    self.removed_copies.push((at, n));
+                    self.desync = true;
+                    self.removed = self.removed.saturating_add(1);
                 }
             }
             _ => {}
@@ -2049,13 +2077,80 @@ impl Depth {
         self.not_yet = true;
     }
 
+    /// How many special elements html5ever's stack holds in `open[from..]`,
+    /// up to 8, or `None` when the model can't tell: a dead form, an
+    /// unnamed or an inert one there may or may not be on it (#1645 review).
+    /// It looks at most [`SPECIALS_LOOKED_AT`] of them, so a run of dead
+    /// ones costs a closer no more than that; past it, it can't tell either.
+    fn live_specials_from(&self, from: usize) -> Option<usize> {
+        let Some(stack) = self.class.get(SPECIAL) else {
+            return Some(0);
+        };
+        let mut live = 0;
+        let mut unsure = false;
+        for &j in stack.iter().rev().take(SPECIALS_LOOKED_AT) {
+            if live >= 8 {
+                return Some(live);
+            }
+            if j < from {
+                return (!unsure).then_some(live);
+            }
+            let alive = self
+                .open
+                .get(j)
+                .is_some_and(|e| !e.dead && e.key != UNNAMED);
+            if alive && !self.is_inert(j) {
+                live += 1;
+            } else {
+                unsure = true;
+            }
+        }
+        // Every special looked at, or 8 live ones found.
+        let all = stack.len() <= SPECIALS_LOOKED_AT;
+        (live >= 8 || (all && !unsure)).then_some(live)
+    }
+
+    /// An adoption stopped after 8 rounds: each round took what isn't
+    /// special between the formatting element and that round's furthest
+    /// block off html5ever's stack (#1645 self-review: a later `</span>`
+    /// found such a `<span>` live and closed a `<sub>` html5ever kept). So
+    /// what isn't special in `open[from..]`, up to the 8th special
+    /// element, stays counted but inert. The specials stay live.
+    fn inert_up_to_eighth_special(&mut self, from: usize) {
+        let mut specials = [0usize; 8];
+        let mut found = 0;
+        if let Some(stack) = self.class.get(SPECIAL) {
+            let first = stack.partition_point(|&j| j < from);
+            for (slot, &j) in specials.iter_mut().zip(stack.iter().skip(first)) {
+                *slot = j;
+                found += 1;
+            }
+        }
+        let mut lo = from;
+        for &j in specials.iter().take(found) {
+            self.make_inert(lo, j);
+            lo = j.saturating_add(1);
+        }
+    }
+
+    /// Where the copy of a pending element popped at `popped` is: just
+    /// under `open[r]`, the first place reopened since the pop (a later
+    /// place holds only copies of what was popped after it), if the
+    /// reconstruct point opened the copies.
+    fn reopened_copy(&self, popped: u64) -> Option<usize> {
+        let after_pop = self.open.partition_point(|e| e.seq < popped);
+        self.reopened
+            .iter()
+            .copied()
+            .find(|&r| after_pop <= r)
+            .filter(|_| !self.not_yet)
+    }
+
     /// The adoption agency for `</name>` (and `<a>`, `<nobr>`), as far as the
-    /// estimate follows it. True when it stopped after 8 rounds, leaving a
-    /// clone of the open `name` on the stack and the list: the model leaves
-    /// that `name` open, named and on the list in the clone's place.
-    fn adopt(&mut self, name: &str) -> bool {
+    /// estimate follows it: see [`Adoption`].
+    fn adopt(&mut self, name: &str) -> Adoption {
         let Some(start) = self.segments.last().map(|s| s.start) else {
-            return false;
+            return Adoption::Done;
         };
         let open = self.last_named(name).filter(|&i| i >= start);
         let open_seq = open.and_then(|i| self.open.get(i)).map(|e| e.seq);
@@ -2078,12 +2173,8 @@ impl Depth {
                 // The copy is at the first place reopened since the pop: a
                 // later place holds only copies of what was popped after it.
                 let after_pop = self.open.partition_point(|e| e.seq < popped);
-                let copy_at = self
-                    .reopened
-                    .iter()
-                    .copied()
-                    .find(|&r| after_pop <= r)
-                    .filter(|&r| !self.not_yet && last_special.is_none_or(|s| s < r));
+                let copy = self.reopened_copy(popped);
+                let copy_at = copy.filter(|&r| last_special.is_none_or(|s| s < r));
                 if special.is_none_or(|s| s < popped) || copy_at.is_some() {
                     // If html5ever opened it again, it popped everything
                     // opened after it too. The model can't tell where that
@@ -2096,16 +2187,59 @@ impl Depth {
                         segment.take_pending(name);
                         self.pending = self.pending.saturating_sub(1);
                     }
+                } else if let Some((r, top)) = copy.zip(last_special) {
+                    // The copy is open under special elements (#1645). Out
+                    // of scope (a table above it), html5ever leaves it all.
+                    // Else, as for an open `name` below, each round moves
+                    // its clone above the next special element. Past the
+                    // last, the clone goes off the stack and the list with
+                    // all above that element (a `<svg>` the scan kept
+                    // current). After 8 rounds the clone stays on the list,
+                    // so it stays pending.
+                    //
+                    // When the model can't tell which (an inert scope
+                    // boundary or last special, which html5ever may have
+                    // popped, or specials it may not hold), it takes both
+                    // sides that err high (#1645 review): what is above the
+                    // last special stays counted but inert, so an `<svg>`
+                    // there is no longer current, and the copy stays
+                    // pending, so it opens again at the next reconstruct
+                    // point. That reads as `Cloned` to the caller.
+                    let scope = self.last(SCOPE).filter(|&s| s >= r);
+                    if scope.is_some_and(|s| !self.is_inert(s)) {
+                        return Adoption::Done;
+                    }
+                    let unsure = scope.is_some() || self.is_inert(top);
+                    match self.live_specials_from(r) {
+                        Some(n) if n >= 8 && !unsure => {
+                            self.inert_up_to_eighth_special(r);
+                            return Adoption::Cloned;
+                        }
+                        Some(_) if !unsure => {
+                            self.make_inert(r, top);
+                            self.popped_inert(top.saturating_add(1));
+                            if let Some(segment) = self.segments.last_mut() {
+                                segment.take_pending(name);
+                                self.pending = self.pending.saturating_sub(1);
+                            }
+                            return Adoption::CopyClosed;
+                        }
+                        _ => {
+                            self.make_inert(r, top);
+                            self.popped_inert(top.saturating_add(1));
+                            return Adoption::Cloned;
+                        }
+                    }
                 }
-                return false;
+                return Adoption::Done;
             }
         }
         let Some(index) = open else {
             self.close_generic(name);
-            return false;
+            return Adoption::Done;
         };
         if !self.in_scope(index, SCOPE) {
-            return false;
+            return Adoption::Done;
         }
         // A special element above it is a furthest block: html5ever moves
         // things around without making the stack deeper. Leave it all open.
@@ -2129,16 +2263,17 @@ impl Depth {
                 // such a `<span>` live and closed what opened since).
                 self.make_inert(index, top);
                 self.popped_inert(top.saturating_add(1));
-                return false;
+                return Adoption::Done;
             }
-            return true;
+            self.inert_up_to_eighth_special(index.saturating_add(1));
+            return Adoption::Cloned;
         }
         // Off the list, so not pending.
         if let Some(elem) = self.open.get_mut(index) {
             elem.entry = None;
         }
         self.pop_to(index);
-        false
+        Adoption::Done
     }
 
     fn table_start(&mut self, name: &str, tag: &Tag) -> Flow {
@@ -4177,6 +4312,88 @@ mod tests {
         .one(html)
     }
 
+    /// #1645 review: a run of dead forms between the copy and the specials
+    /// above it. html5ever's stack still holds more than 8 specials there,
+    /// so the adoption stops with a clone that opens again later; past the
+    /// bound of specials the model looks at, it can't tell, so the copy
+    /// stays pending (and what is above the last special inert).
+    #[test]
+    fn dead_forms_past_the_bound_keep_the_copy_pending() {
+        let divs = "<div>".repeat(8);
+        let tail = "<div><span><p><script>".repeat(8);
+        for (forms, want) in [(20, 55), (32, 79), (40, 95)] {
+            let html = format!(
+                "<button><nobr><button>{divs}{}<div></nobr>{tail}",
+                "<form><b></form>".repeat(forms)
+            );
+            let real = oracle(&html);
+            assert_eq!(real, want, "{forms} forms");
+            assert!(
+                estimate(&html) >= real,
+                "{forms} forms: estimate {} < {real}",
+                estimate(&html)
+            );
+        }
+    }
+
+    /// #1645 self-review: an adoption 8 specials stop. html5ever took the
+    /// `<span>` between the `<b>` and the first `<div>` off its stack,
+    /// so the `</span>` after it is ignored and each `<sub>` stays open.
+    #[test]
+    fn an_adoption_stopped_after_8_rounds_leaves_what_it_took_inert() {
+        let divs = "<div>".repeat(9);
+        let closes = "</div>".repeat(9);
+        for (unit, repeats, want) in [
+            (
+                format!("<p><b></p><span>{divs}</b>{closes}<sub></span>"),
+                5,
+                18,
+            ),
+            (
+                format!("<p><b></p><span>{divs}</b>{closes}<sub></span>"),
+                30,
+                68,
+            ),
+            (format!("<b><span>{divs}</b>{closes}<sub></span>"), 30, 68),
+        ] {
+            let html = format!("{}{}", unit.repeat(repeats), "<div>".repeat(8));
+            let real = oracle(&html);
+            assert_eq!(real, want, "{unit} x{repeats}");
+            assert!(
+                estimate(&html) >= real,
+                "{unit} x{repeats}: estimate {} < {real}",
+                estimate(&html)
+            );
+        }
+    }
+
+    /// #1645 review: an inert special (one an earlier adoption may have
+    /// popped) above the copy, as the scope boundary or the last special.
+    /// The model can't tell where html5ever's last special is, so it keeps
+    /// the copy pending and what is above inert.
+    #[test]
+    fn an_inert_special_above_the_copy_never_counts_short() {
+        let divs = "<div>".repeat(8);
+        let svg = "<svg></script <annotation-xml encoding=\"&amp;\">";
+        let after = format!("</nobr><template></i><td><p>{divs}");
+        for (before, want) in [
+            ("<b><div><p></b>", 13),
+            ("<b><table><td></b>", 15),
+            ("<b><div><table><td><p></b>", 16),
+            ("<a><div></a><b><td><p></b>", 13),
+            ("<b><div><b><div></b>", 14),
+        ] {
+            let html = format!("<button><nobr><button>{before}{svg}{after}");
+            let real = oracle(&html);
+            assert_eq!(real, want, "{before}");
+            assert!(
+                estimate(&html) >= real,
+                "{before}: estimate {} < {real}",
+                estimate(&html)
+            );
+        }
+    }
+
     /// #1336: the oracle sees nesting inside SVG and MathML, which
     /// ammonia's serialised output hid (it matched `title` as raw text in
     /// any namespace).
@@ -4185,6 +4402,71 @@ mod tests {
         assert!(oracle("<svg><title><div><div><div>") >= 5);
         assert_eq!(oracle(""), 0);
         assert_eq!(oracle("<div><style><div><div></style>"), 2);
+    }
+
+    /// #1645: a misnested `<a>` whose copy, reopened under a run of more
+    /// than 8 special elements, stops the adoption agency after 8 rounds.
+    /// html5ever's clone stays on the list, so after the table both it and
+    /// the new `<a>` open again; the scan dropped the clone.
+    #[test]
+    fn a_clone_left_by_the_eighth_round_stays_pending() {
+        let divs = "<div>".repeat(8);
+        let html = format!("<table><a id=1><table>x<div>{divs}<a></table>{divs}<span><p><script>");
+        let real = oracle(&html);
+        assert_eq!(real, 13);
+        assert!(
+            estimate(&html) >= real,
+            "estimate {} < {real}",
+            estimate(&html)
+        );
+    }
+
+    /// #1645: `</nobr>` adopts the copy reopened under a `<button>`: the
+    /// first round moves the button out, the second finds no furthest block
+    /// and pops the copy's clone with the `<svg>` above it. The `<template>`
+    /// after is HTML, under the button, and its cell holds the divs; the
+    /// scan kept the `<svg>` open, so the `<p>` broke out of it all.
+    #[test]
+    fn an_adopted_copy_under_a_special_element_pops_what_is_above_it() {
+        let divs = "<div>".repeat(8);
+        let html = format!(
+            "<button><nobr><button><svg></script <annotation-xml encoding=\"&amp;\"></nobr><template></i><td><p>{divs}"
+        );
+        let real = oracle(&html);
+        assert_eq!(real, 11);
+        assert!(
+            estimate(&html) >= real,
+            "estimate {} < {real}",
+            estimate(&html)
+        );
+    }
+
+    /// #1645 self-review: an adopted copy out of scope behind a table, a
+    /// second closer after the copy went off the list, and a `<nobr>` start
+    /// tag after a copy opened again (the scan doesn't adopt it there,
+    /// #1685): each bounds the real depth.
+    #[test]
+    fn adopted_copies_under_special_elements_bound_the_depth() {
+        let divs = "<div>".repeat(8);
+        for case in [
+            "<p><b></p>x<table><div></b></table><table><td>",
+            "<p><b></p>x<table><div></b><svg><td>",
+            "<button><nobr><button></nobr><svg></nobr><template><td><p>",
+            "<button><nobr><button><svg></nobr><math></nobr><template><td><p>",
+            "<button><nobr><button><math><annotation-xml encoding=\"text/html\"><nobr><template><td><p>",
+            "<button><nobr><button><svg><foreignObject><nobr><template><td><p>",
+            "<a><button><a><div><svg></a><template><td><p>",
+        ] {
+            for n in [1, 30] {
+                let html = format!("{}{divs}", repeat(case, n));
+                let real = oracle(&html);
+                assert!(
+                    estimate(&html) >= real,
+                    "{case} x{n}: {} < {real}",
+                    estimate(&html)
+                );
+            }
+        }
     }
 
     proptest! {
