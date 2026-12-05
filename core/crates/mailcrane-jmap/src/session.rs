@@ -233,6 +233,33 @@ mod tests {
                 "{bad}"
             );
         }
+        // #1189: another port on the entered host is another origin.
+        for bad in [
+            "https://example.org:9999/jmap/api/",
+            "https://api.example.org:8443/jmap/",
+        ] {
+            assert_eq!(
+                parse_session(body(bad).as_bytes(), &entered, &entered),
+                Err(JmapError::InvalidUrl),
+                "{bad}"
+            );
+        }
+        assert!(parse_session(
+            body("https://example.org:443/jmap/api/").as_bytes(),
+            &entered,
+            &entered
+        )
+        .is_ok());
+        let on_port = url::Url::parse("https://example.org:8443/.well-known/jmap").expect("url");
+        assert!(parse_session(body("/jmap/api/").as_bytes(), &on_port, &on_port).is_ok());
+        assert_eq!(
+            parse_session(
+                body("https://example.org/jmap/api/").as_bytes(),
+                &on_port,
+                &on_port
+            ),
+            Err(JmapError::InvalidUrl)
+        );
         // Under a suffix we don't know, a sibling isn't trusted.
         let unknown = url::Url::parse("https://jmap.a.biz.pl/.well-known/jmap").expect("url");
         assert_eq!(

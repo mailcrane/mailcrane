@@ -300,7 +300,7 @@ impl FakeJmapBuilder {
     /// `/.well-known/jmap` answers with a redirect to
     /// `https://<host>:<port>/jmap/session`, which may be another host
     /// (#1177: `127.0.0.1` is another organisation than `localhost`, and the
-    /// same fake serves both).
+    /// same fake serves both). A `host:port` keeps its own port (#1189).
     pub fn redirect_session_to_host(mut self, host: &str) -> Self {
         self.redirect_to = Some(host.to_owned());
         self
@@ -646,8 +646,14 @@ impl Drop for FakeJmap {
 }
 
 /// The absolute URL `redirect_session_to_host` sends `/.well-known/jmap` to.
+/// A `host` that already names a port (`localhost:4443`) keeps it, so a
+/// test can send the redirect to another port of the same host (#1189).
 fn redirect_target(config: &Config) -> Option<String> {
     let host = config.redirect_to.as_deref()?;
+    // `[::1]` holds colons but no port.
+    if host.contains(':') && !host.ends_with(']') {
+        return Some(format!("https://{host}/jmap/session"));
+    }
     Some(format!("https://{host}:{}/jmap/session", config.port))
 }
 

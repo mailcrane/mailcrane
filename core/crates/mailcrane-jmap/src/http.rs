@@ -262,10 +262,23 @@ async fn send_inner(
 ///    nor a tenant's parent (`api.alice.pages.dev` doesn't cover
 ///    `alice.pages.dev`).
 ///
+/// and, in both cases, `to` has the same effective port as `entered`
+/// ([`url::Url::port_or_known_default`], so `https://example.com/` and
+/// `https://example.com:443/` match): another port on the same host may be
+/// another tenant's or another service's (#1189). A self-hosted server that
+/// redirects to another port fails closed with `InvalidUrl`; the user can
+/// enter the session URL with its port instead.
+///
 /// Anything else, and anything that doesn't parse, gets no credentials. An
 /// IP address matches only itself. A provider's known separate blob host
 /// goes through a named [`ServerQuirk`] ([`sends_blob_credentials`]).
 pub(crate) fn sends_credentials(entered: &url::Url, to: &url::Url) -> bool {
+    // RFC 3986 §3.2.3: an omitted port means the scheme's default. A scheme
+    // with no known default has no port to compare, so it fails closed.
+    match (entered.port_or_known_default(), to.port_or_known_default()) {
+        (Some(e), Some(t)) if e == t => {}
+        _ => return false,
+    }
     match (entered.host(), to.host()) {
         (Some(url::Host::Domain(e)), Some(url::Host::Domain(t))) => {
             // `url` lowercases domains; a final dot names the same host.
@@ -509,6 +522,11 @@ mod tests {
         assert!(!sends_credentials(&api, &u("https://example.com.pl/")));
         assert!(sends_credentials(
             &api,
+            &u("https://up.api.example.com.pl/")
+        ));
+        // #1189: another port is another origin.
+        assert!(!sends_credentials(
+            &api,
             &u("https://up.api.example.com.pl:8443/")
         ));
         // Siblings under a known suffix share credentials.
@@ -521,9 +539,13 @@ mod tests {
             &u("https://example.co.uk/")
         ));
         // IP hosts are whole: 10.0.0.1 and 192.168.0.1 don't share "0.1".
-        assert!(sends_credentials(
+        assert!(!sends_credentials(
             &u("https://10.0.0.1/"),
             &u("https://10.0.0.1:8/")
+        ));
+        assert!(sends_credentials(
+            &u("https://10.0.0.1/"),
+            &u("https://10.0.0.1:443/")
         ));
         assert!(!sends_credentials(
             &u("https://10.0.0.1/"),
@@ -563,7 +585,7 @@ mod tests {
 
     /// #1191: a tenant on a shared hosting suffix never gets another
     /// tenant's credentials, nor the bare suffix's, nor its parent's. It
-    /// keeps its own subdomains and ports.
+    /// keeps its own subdomains, on its own port only (#1189).
     #[test]
     fn credentials_never_cross_tenants_on_a_hosting_suffix() {
         let yes = |e: &str, t: &str| sends_credentials(&u(e), &u(t));
@@ -585,7 +607,9 @@ mod tests {
                 !nested,
                 "{s}"
             );
-            assert!(yes(&alice, &format!("https://alice.{s}:8443/jmap")), "{s}");
+            // #1189: not its other ports, which may be another service's.
+            assert!(!yes(&alice, &format!("https://alice.{s}:8443/jmap")), "{s}");
+            assert!(yes(&alice, &format!("https://alice.{s}:443/jmap")), "{s}");
         }
         assert!(!yes(
             "https://x.s3.amazonaws.com/",
@@ -699,7 +723,116 @@ mod tests {
         ));
     }
 
+    /// #1189: credentials go only to the entered URL's effective port. The
+    /// oracle is the origin rule (same host rule, same port, RFC 3986
+    /// §3.2.3: an omitted port is the scheme's default, 443 for `https`).
+    #[test]
+    fn credentials_stay_on_the_entered_port() {
+        let yes = |e: &str, t: &str| sends_credentials(&u(e), &u(t));
+        let table: &[(&str, &str, bool)] = &[
+            ("https://example.com/", "https://example.com:9999/s", false),
+            ("https://example.com/", "https://example.com:443/s", true),
+            ("https://example.com:443/", "https://example.com/x", true),
+            (
+                "https://mail.example.org:8443/",
+                "https://mail.example.org:8443/jmap/api",
+                true,
+            ),
+            (
+                "https://mail.example.org:8443/",
+                "https://mail.example.org/jmap/api",
+                false,
+            ),
+            (
+                "https://mail.example.org:8443/",
+                "https://api.mail.example.org:8443/",
+                true,
+            ),
+            (
+                "https://api.fastmail.com/",
+                "https://www.fastmail.com/",
+                true,
+            ),
+            (
+                "https://api.fastmail.com/",
+                "https://www.fastmail.com:8443/",
+                false,
+            ),
+            ("https://10.0.0.1/", "https://10.0.0.1:8/", false),
+            ("https://10.0.0.1/", "https://10.0.0.1:443/", true),
+            ("https://[::1]:8443/", "https://[::1]:8443/x", true),
+            ("https://[::1]:8443/", "https://[::1]/", false),
+            (
+                "https://example.com/",
+                "https://user@example.com:9999/",
+                false,
+            ),
+            ("https://example.com:0/", "https://example.com:0/", true),
+            ("https://example.com:0/", "https://example.com/", false),
+            (
+                "https://example.com:65535/",
+                "https://example.com:65535/",
+                true,
+            ),
+            (
+                "https://example.com:65535/",
+                "https://example.com:65534/",
+                false,
+            ),
+            // No known default port: nothing to compare, so no credentials.
+            ("foo://example.com/", "foo://example.com/", false),
+            ("https://example.com/", "foo://example.com/", false),
+            // `http:` defaults to 80, not 443 (callers refuse `http:` anyway).
+            ("https://example.com/", "http://example.com/", false),
+        ];
+        for &(e, t, want) in table {
+            assert_eq!(yes(e, t), want, "{e} -> {t}");
+        }
+    }
+
+    /// #1189: Fastmail's quirk holds on 443 only.
+    #[test]
+    fn the_fastmail_quirk_needs_the_default_port() {
+        let fastmail = u("https://fastmail.com/.well-known/jmap");
+        assert!(sends_blob_credentials(
+            &fastmail,
+            &u("https://www.fastmailusercontent.com/jmap/download/A/b/m")
+        ));
+        assert!(!sends_blob_credentials(
+            &fastmail,
+            &u("https://www.fastmailusercontent.com:8443/jmap/download/A/b/m")
+        ));
+        assert!(ServerQuirk::detect(&u("https://fastmail.com:8443/")).is_empty());
+        assert_eq!(
+            ServerQuirk::detect(&u("https://api.fastmail.com:443/")),
+            vec![ServerQuirk::FastmailUserContent]
+        );
+    }
+
     proptest::proptest! {
+        /// #1189: on one host, another port never gets the credentials, and
+        /// the same port gets them whenever the host rule allows.
+        #[test]
+        fn another_port_never_gets_credentials(
+            p1 in 1u16..=65535,
+            p2 in 1u16..=65535,
+            host in proptest::sample::select(&[
+                "example.com",
+                "jmap.example.co.uk",
+                "alice.herokuapp.com",
+                "a.xx.yy",
+                "10.0.0.1",
+                "[::1]",
+            ][..]),
+        ) {
+            let e = u(&format!("https://{host}:{p1}/"));
+            let t = u(&format!("https://{host}:{p2}/jmap"));
+            proptest::prop_assert_eq!(sends_credentials(&e, &t), p1 == p2);
+            let sub = u(&format!("https://api.example.com:{p2}/"));
+            let entered = u(&format!("https://jmap.example.com:{p1}/"));
+            proptest::prop_assert_eq!(sends_credentials(&entered, &sub), p1 == p2);
+        }
+
         /// #1191: for every hosting suffix S and labels a != b: b.S never
         /// gets a.S's credentials, and x.a.S always does.
         #[test]

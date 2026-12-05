@@ -336,6 +336,33 @@ mod tests {
         }
     }
 
+    /// #1189: an upload template on another port of the entered host is
+    /// refused with `InvalidUrl` before any connection is tried.
+    #[tokio::test]
+    async fn an_upload_on_another_port_gets_no_credentials() {
+        let session = Session {
+            entered_url: url::Url::parse("https://mail.example.org/.well-known/jmap").expect("url"),
+            api_url: url::Url::parse("https://mail.example.org/jmap/").expect("url"),
+            download_url: String::new(),
+            upload_url: "https://mail.example.org:9999/upload/{accountId}/".into(),
+            username: String::new(),
+            mail_account_id: "A1".into(),
+            state: String::new(),
+            max_objects_in_get: None,
+        };
+        let auth = Auth::Bearer("t".into());
+        let err = upload(
+            &session,
+            &auth,
+            &ClientConfig::default(),
+            b"x".to_vec(),
+            "message/rfc822",
+        )
+        .await
+        .expect_err("another port");
+        assert_eq!(err, JmapError::InvalidUrl);
+    }
+
     #[test]
     fn calls_chain_import_and_submission() {
         let [import, submit] = send_calls("A1", "B1", &outgoing()).expect("calls");
