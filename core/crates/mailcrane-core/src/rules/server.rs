@@ -362,11 +362,11 @@ fn trusted_target(target: &str, login: &SieveLogin) -> bool {
     let Some(r) = site(&imap) else {
         return false;
     };
-    // Our lists miss private suffixes under a listed TLD
-    // (`pythonanywhere.com`, `waw.pl`), so the registrable domain alone could
-    // reach other tenants: `mallory.pythonanywhere.com` for
-    // `mail.alice.pythonanywhere.com` (#1553 review). The target must also be
-    // at or under the IMAP host's parent, which was all the old rule trusted.
+    // Defence in depth: `site` reads the Public Suffix List, but a shared
+    // domain the list doesn't name would still span tenants (#1553 review:
+    // `mallory.pythonanywhere.com` for `mail.alice.pythonanywhere.com`, before
+    // #1651). So the target must also be at or under the IMAP host's parent,
+    // which was all the old rule trusted.
     let anchor = if imap == r {
         r.as_str()
     } else {

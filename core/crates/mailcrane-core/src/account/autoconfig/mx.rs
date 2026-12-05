@@ -215,9 +215,8 @@ mod tests {
         }
     }
 
-    /// #1651: a suffix that only the Public Suffix List names, private
-    /// (`github.io`), wildcard (`*.ck`) or in Unicode, is a suffix too; a
-    /// name below it, or a wildcard's exception (`!www.ck`), isn't.
+    /// #1682 review: a name under a domain is the domain's only with no
+    /// suffix of either list between them.
     #[test]
     fn held_by_stops_at_every_suffix_between() {
         assert!(held_by("example.org", "example.org"));
@@ -265,6 +264,9 @@ mod tests {
         }
     }
 
+    /// #1651: a suffix that only the Public Suffix List names, private
+    /// (`github.io`), wildcard (`*.ck`) or in Unicode, is a suffix too; a
+    /// name below it, or a wildcard's exception (`!www.ck`), isn't.
     #[test]
     fn suffixes_of_the_public_suffix_list() {
         for yes in [
