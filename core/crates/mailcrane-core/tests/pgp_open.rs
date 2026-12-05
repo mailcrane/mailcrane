@@ -966,6 +966,70 @@ fn a_signed_block_with_no_signature_left_is_unreadable_not_unsigned() {
         &opened,
         &Shows::Text(b"signed with a hash nobody knows".to_vec()),
     );
+    // The same block encrypted to alice: decrypted, and still unreadable, not unsigned.
+    let opened = open_two_signed(&encrypted_to_alice(&binary), false);
+    assert_eq!(opened.status.encryption, Encryption::Decrypted);
+    assert_eq!(opened.status.signature, Signature::Unreadable);
+    check(
+        "unknown hash, encrypted",
+        &opened,
+        &Shows::Text(b"signed with a hash nobody knows".to_vec()),
+    );
+}
+
+#[test]
+fn an_encryption_under_a_one_pass_signature_is_refused_not_shown_as_plain() {
+    // #1656 review: a one-pass signature, then alice's encrypted message where the literal
+    // should be, then the signature. rPGP reads that as signed, with the ciphertext as its data.
+    use ::pgp::packet::{Packet, PacketParser};
+    use ::pgp::ser::Serialize;
+    let text = b"Never shown as the ciphertext.";
+    let signed = built(text, true);
+    let mut binary = Vec::new();
+    let mut replaced = 0;
+    for packet in PacketParser::new(std::io::BufReader::new(signed.as_slice())) {
+        let packet = packet.unwrap();
+        if matches!(packet, Packet::LiteralData(_)) {
+            replaced += 1;
+            let mut literal = Vec::new();
+            packet.to_writer(&mut literal).unwrap();
+            binary.extend_from_slice(&encrypted_to_alice(&literal));
+        } else {
+            packet.to_writer(&mut binary).unwrap();
+        }
+    }
+    assert_eq!(replaced, 1);
+    let opened = open_without_secrets(&inline(&armored(&binary)));
+    assert_eq!(
+        opened.status.encryption,
+        Encryption::CannotDecrypt(CannotDecrypt::Unsupported)
+    );
+    assert!(opened.content.is_none());
+    // Inside an encryption, too.
+    let opened = open_two_signed(&encrypted_to_alice(&binary), false);
+    assert_eq!(
+        opened.status.encryption,
+        Encryption::CannotDecrypt(CannotDecrypt::Unsupported)
+    );
+    assert!(opened.content.is_none());
+}
+
+#[test]
+fn an_unencrypted_block_this_build_cant_decompress_is_shown_as_it_came() {
+    // #1656 review: BZip2 (RFC 9580 §9.4, algorithm 3) is off in this build. A stored block
+    // compressed with it isn't encrypted, so it's shown as it came, not as one that won't decrypt.
+    let mut body = vec![3u8]; // BZip2
+    body.extend_from_slice(b"BZh91AY&SY not read any further");
+    let len = u32::try_from(body.len()).unwrap();
+    let mut compressed = vec![0xC8, 0xFF]; // tag 8, new format, five-octet length
+    compressed.extend_from_slice(&len.to_be_bytes());
+    compressed.extend_from_slice(&body);
+    let opened = open_without_secrets(&inline(&armored(&compressed)));
+    assert_eq!(opened.status.encryption, Encryption::None);
+    assert_eq!(opened.status.signature, Signature::Unreadable);
+    check("bzip2", &opened, &Shows::Any(ContentKind::Text));
+    let shown = &opened.content.unwrap().bytes;
+    assert!(shown.starts_with(b"-----BEGIN PGP MESSAGE-----"));
 }
 
 /// `text` signed (one-pass) by alice and heidi, in that order or the other. With `forge`, alice's

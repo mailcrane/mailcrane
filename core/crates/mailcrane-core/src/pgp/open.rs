@@ -400,7 +400,10 @@ impl Walk<'_, '_> {
                                     }
                                     text(Zeroizing::new(read.plaintext().to_vec()))
                                 }
-                                Err(e @ MessageError::Unsupported { .. }) => {
+                                // Encrypted data inside: refused, never shown. Anything else
+                                // (bzip2 compression, which this build lacks, too) is shown
+                                // as it came.
+                                Err(e @ MessageError::EncryptedInside) => {
                                     self.refuse(e);
                                     None
                                 }
@@ -522,6 +525,10 @@ impl Walk<'_, '_> {
         if !decrypted.signatures().is_empty() {
             let found = self.verifiers.judge(decrypted.signatures());
             self.sign(found);
+        } else if decrypted.is_signed() {
+            // Signed, but no signature could be evaluated: unreadable, not unsigned, as for an
+            // unencrypted block (#1656 review).
+            self.sign(Signature::Unreadable);
         }
         Ok(Zeroizing::new(decrypted.plaintext().to_vec()))
     }
@@ -558,7 +565,9 @@ impl Walk<'_, '_> {
             | MessageError::PlaintextTooLarge { .. }
             | MessageError::TooDeep
             | MessageError::TooManyKeys { .. } => CannotDecrypt::OverLimit,
-            MessageError::Unsupported { .. } => CannotDecrypt::Unsupported,
+            MessageError::Unsupported { .. } | MessageError::EncryptedInside => {
+                CannotDecrypt::Unsupported
+            }
             MessageError::Malformed | MessageError::NotEncrypted => CannotDecrypt::Malformed,
         };
         self.status.encryption = Encryption::CannotDecrypt(reason);
