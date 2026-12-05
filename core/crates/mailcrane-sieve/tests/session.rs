@@ -172,6 +172,29 @@ async fn garbage_greetings_are_errors_not_panics() {
     }
 }
 
+/// #1513: a greeting of tiny strings, just under the 4 MiB response limit
+/// in 60 KiB lines, is about 1M tokens; it is refused as too large once
+/// the token cap is passed, before login and with the default limits.
+#[tokio::test]
+async fn a_greeting_of_a_million_tiny_strings_is_too_large() {
+    let line = format!("{}\"a\"\r\n", "\"a\" ".repeat(15_000));
+    let lines = (4 * 1024 * 1024 - 64) / line.len();
+    let mut greeting = line.repeat(lines).into_bytes();
+    greeting.extend_from_slice(b"OK\r\n");
+    assert!(greeting.len() < 4 * 1024 * 1024);
+    let server = FakeSieve::builder()
+        .fault(SieveFault::Greeting(greeting))
+        .start()
+        .await
+        .expect("server");
+    let mut config = config(&server);
+    config.command_timeout = std::time::Duration::from_secs(60);
+    let err = Session::connect(&config, "alice@example.org", &Secret::new("password"))
+        .await
+        .err();
+    assert_eq!(err, Some(SieveError::ResponseTooLarge));
+}
+
 #[tokio::test]
 async fn script_names_with_line_breaks_are_never_sent() {
     let server = FakeSieve::builder().start().await.expect("server");
