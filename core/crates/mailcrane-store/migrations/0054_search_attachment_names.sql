@@ -9,7 +9,8 @@
 
 -- A message's attachments by message: the copy below, the store's name rule and its
 -- header-names check all look them up per message, and until now each was a full scan.
-CREATE INDEX attachments_by_message ON attachments(message_id);
+-- IF NOT EXISTS: an upgrade test that winds user_version back keeps its indexes.
+CREATE INDEX IF NOT EXISTS attachments_by_message ON attachments(message_id);
 
 -- The triggers go first: a table can't be renamed while a trigger names one that is gone.
 DROP TRIGGER messages_fts_insert;
