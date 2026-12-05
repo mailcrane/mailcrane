@@ -1,7 +1,10 @@
 //! A fake OAuth 2.0 token endpoint (RFC 6749 §3.2) over TLS on loopback,
 //! for the authorization_code (with PKCE, RFC 7636) and refresh_token
 //! grants. Tests stand in for the browser step with [`FakeTokenEndpoint::authorize`].
+//! It also answers RFC 7009 token revocation at `/revoke`
+//! ([`FakeTokenEndpoint::revoke_url`], #1508).
 
+use crate::fault::Hold;
 use crate::loopback::Loopback;
 use crate::tls;
 use http_body_util::{BodyExt, Full};
@@ -32,6 +35,12 @@ struct State {
     refuse: Option<String>,
     /// Answer every request with 503 and an HTML page (an outage).
     outage: bool,
+    /// Every revocation request (RFC 7009 §2.1): `(token, token_type_hint)`.
+    revoked: Vec<(String, String)>,
+    /// Pause the next refresh_token grant, or the next revocation, before
+    /// it is answered.
+    hold_refresh: Option<Hold>,
+    hold_revoke: Option<Hold>,
 }
 
 impl State {
@@ -76,13 +85,22 @@ impl FakeTokenEndpoint {
                     let service = service_fn(move |req: Request<hyper::body::Incoming>| {
                         let state = state.clone();
                         async move {
+                            let revoking = req.uri().path() == "/revoke";
                             let body = req
                                 .into_body()
                                 .collect()
                                 .await
                                 .map(|b| b.to_bytes().to_vec())
                                 .unwrap_or_default();
-                            let (status, reply) = answer(&state, &body);
+                            let hold = held(&state, revoking, &body);
+                            if let Some(hold) = hold {
+                                hold.hold().await;
+                            }
+                            let (status, reply) = if revoking {
+                                revoke(&state, &body)
+                            } else {
+                                answer(&state, &body)
+                            };
                             let mut response = Response::new(Full::new(Bytes::from(reply)));
                             *response.status_mut() = status;
                             Ok::<_, Infallible>(response)
@@ -105,6 +123,45 @@ impl FakeTokenEndpoint {
     /// The token endpoint URL.
     pub fn token_url(&self) -> String {
         format!("https://localhost:{}/token", self.addr.port())
+    }
+
+    /// The revocation endpoint URL (RFC 7009 §2).
+    pub fn revoke_url(&self) -> String {
+        format!("https://localhost:{}/revoke", self.addr.port())
+    }
+
+    /// The tokens revoked so far, in order.
+    pub fn revoked(&self) -> Vec<String> {
+        lock(&self.state)
+            .revoked
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
+    /// The `token_type_hint` of each revocation so far, in order.
+    pub fn revoke_hints(&self) -> Vec<String> {
+        lock(&self.state)
+            .revoked
+            .iter()
+            .map(|(_, h)| h.clone())
+            .collect()
+    }
+
+    /// Pauses the next refresh_token grant after it arrives and before it
+    /// is answered, until the test releases the returned hold.
+    pub fn hold_next_refresh(&self) -> Hold {
+        let hold = Hold::new();
+        lock(&self.state).hold_refresh = Some(hold.clone());
+        hold
+    }
+
+    /// Pauses the next revocation after it arrives and before it is
+    /// answered (a provider that doesn't answer).
+    pub fn hold_next_revoke(&self) -> Hold {
+        let hold = Hold::new();
+        lock(&self.state).hold_revoke = Some(hold.clone());
+        hold
     }
 
     pub fn root_cert_der(&self) -> &[u8] {
@@ -154,6 +211,40 @@ impl FakeTokenEndpoint {
     pub fn grants(&self) -> Vec<String> {
         lock(&self.state).grants.clone()
     }
+}
+
+/// The hold this request must wait on, if the test set one: taken (only
+/// once) before the request is answered.
+fn held(state: &Mutex<State>, revoking: bool, body: &[u8]) -> Option<Hold> {
+    let mut s = lock(state);
+    if revoking {
+        return s.hold_revoke.take();
+    }
+    let refreshing = url::form_urlencoded::parse(body)
+        .any(|(k, v)| k == "grant_type" && v == "refresh_token");
+    if refreshing {
+        s.hold_refresh.take()
+    } else {
+        None
+    }
+}
+
+/// RFC 7009 §2.2: 200 whether or not the token was valid; the token stops
+/// working as a refresh token.
+fn revoke(state: &Mutex<State>, body: &[u8]) -> (StatusCode, Vec<u8>) {
+    let form: HashMap<String, String> = url::form_urlencoded::parse(body).into_owned().collect();
+    let field = |k: &str| form.get(k).cloned().unwrap_or_default();
+    let mut s = lock(state);
+    if s.outage {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"<html><body>Service unavailable</body></html>".to_vec(),
+        );
+    }
+    let token = field("token");
+    s.refresh_tokens.retain(|t| t != &token);
+    s.revoked.push((token, field("token_type_hint")));
+    (StatusCode::OK, Vec::new())
 }
 
 fn answer(state: &Mutex<State>, body: &[u8]) -> (StatusCode, Vec<u8>) {

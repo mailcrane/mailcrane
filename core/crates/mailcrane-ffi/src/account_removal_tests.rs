@@ -1,0 +1,682 @@
+//! Removing an account while one of its secrets is being written (#1508,
+//! #1416), and revoking its refresh token at the provider (RFC 7009, #1508).
+//! Fake servers only: the token endpoint, IMAP, SMTP and JMAP from the
+//! testkit, and the testkit's in-memory secret store.
+
+use super::*;
+use mailcrane_core::oauth::{token_cache, OAuthProvider, Tokens};
+use mailcrane_core::secrets::{SecretError, SecretKey};
+use mailcrane_store::{AccountId, NewAccount, Security};
+use mailcrane_testkit::{FakeTokenEndpoint, MemorySecretStore};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Only a hang guard (#409): never a limit a slow machine could hit.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+const REDIRECT: &str = "app.mailcrane:/oauth2redirect";
+
+fn now() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    i64::try_from(secs).expect("now")
+}
+
+/// The fake's provider, with its revocation endpoint when `revoking`.
+fn provider(server: &FakeTokenEndpoint, revoking: bool) -> OAuthProvider {
+    OAuthProvider {
+        id: "google".into(),
+        authorization_endpoint: url::Url::parse("https://auth.example.org/authorize").expect("url"),
+        token_endpoint: url::Url::parse(&server.token_url()).expect("url"),
+        client_id: "client-1".into(),
+        scopes: vec!["mail".into()],
+        redirect_uri: REDIRECT.into(),
+        extra_auth_params: vec![],
+        revocation_endpoint: revoking
+            .then(|| url::Url::parse(&server.revoke_url()).expect("url")),
+    }
+}
+
+/// Removal revoking at the fake: accounts stored as `google` get its
+/// provider.
+fn revocation(server: &FakeTokenEndpoint, revoking: bool) -> Revocation {
+    let p = provider(server, revoking);
+    Revocation {
+        provider: Box::new(move |id| (id == "google").then(|| p.clone())),
+        extra_roots: vec![server.root_cert_der().to_vec()],
+        timeout: HANG_GUARD,
+    }
+}
+
+fn new_account(email: &str, imap_port: u16, smtp_port: u16) -> NewAccount {
+    NewAccount {
+        display_name: "Ann".into(),
+        email: email.into(),
+        imap_host: "localhost".into(),
+        imap_port,
+        imap_security: Security::Tls,
+        smtp_host: "localhost".into(),
+        smtp_port,
+        smtp_security: Security::Tls,
+        username: email.into(),
+    }
+}
+
+/// A database in `dir` with one account, signing in with OAuth (`google`)
+/// when `oauth`. Returns the database path and the account id.
+fn account(dir: &tempfile::TempDir, oauth: bool) -> (String, i64) {
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let id = store
+        .insert_account(&new_account("ann@example.org", 993, 465))
+        .expect("account");
+    if oauth {
+        assert!(store.set_oauth_provider(id, Some("google")).expect("oauth"));
+    }
+    (path, id.0)
+}
+
+/// Signs in at the fake (the browser step played by the test).
+async fn sign_in(server: &FakeTokenEndpoint) -> Tokens {
+    let (request, pending) =
+        mailcrane_core::oauth::begin(&provider(server, false), None).expect("begin");
+    let challenge = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned())
+        .expect("challenge");
+    let code = server.authorize(&challenge, REDIRECT, "client-1");
+    let redirect = format!("{REDIRECT}?code={code}&state={}", request.state);
+    mailcrane_core::oauth::complete(
+        &pending,
+        &redirect,
+        &[server.root_cert_der().to_vec()],
+        HANG_GUARD,
+    )
+    .await
+    .expect("tokens")
+}
+
+/// A finished sign-in through the FFI (`oauth_begin`, `complete_with`),
+/// waiting for an account: its id and access token.
+async fn finished_sign_in(server: &FakeTokenEndpoint) -> (String, String) {
+    let config = crate::oauth::OAuthProviderConfig {
+        id: "google".into(),
+        authorization_endpoint: "https://auth.example.org/authorize".into(),
+        token_endpoint: server.token_url(),
+        client_id: "client-1".into(),
+        scopes: vec!["mail".into()],
+        redirect_uri: REDIRECT.into(),
+        extra_auth_params: vec![],
+    };
+    let start = crate::oauth::oauth_begin(config, None).expect("begin");
+    let url = url::Url::parse(&start.url).expect("url");
+    let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    let code = server.authorize(&q["code_challenge"], REDIRECT, "client-1");
+    let redirect = format!("{REDIRECT}?code={code}&state={}", q["state"]);
+    let id = crate::oauth::complete_with(redirect, vec![server.root_cert_der().to_vec()])
+        .await
+        .expect("signed in");
+    let token = crate::oauth::finished_access_token(&id).expect("token");
+    (id, token)
+}
+
+/// An OAuth account signed in at the fake: its refresh token stored, its
+/// access token cached. Returns the database path, the id and the refresh
+/// token.
+async fn signed_in_account(
+    server: &FakeTokenEndpoint,
+    dir: &tempfile::TempDir,
+    secrets: &MemorySecretStore,
+) -> (String, i64, String) {
+    let (path, id) = account(dir, true);
+    let tokens = sign_in(server).await;
+    let refresh = tokens.refresh_token.clone().expect("refresh token");
+    token_cache()
+        .save(secrets, &Store::scope_of(&path), id, &tokens, now())
+        .expect("save");
+    (path, id, refresh)
+}
+
+/// Waits (without blocking the runtime the fake servers run on) until the
+/// revoking thread is done.
+async fn finished(handle: std::thread::JoinHandle<()>) {
+    let deadline = Instant::now() + HANG_GUARD;
+    while !handle.is_finished() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    handle.join().expect("revoking thread");
+}
+
+/// Everything removal must leave behind: no row, no secret, no cached token.
+fn assert_gone(path: &str, secrets: &MemorySecretStore, id: i64) {
+    let store = Store::open(path).expect("store");
+    assert!(store.get_account(AccountId(id)).expect("read").is_none());
+    assert!(secrets.keys().is_empty(), "no secret left: {:?}", secrets.keys());
+    assert_eq!(token_cache().cached(store.cache_scope(), id, now()), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_revokes_the_refresh_token_once_with_its_hint() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, refresh) = signed_in_account(&server, &dir, &secrets).await;
+
+    let handle = remove_account_revoking(&path, &secrets, id, &revocation(&server, true))
+        .expect("removed")
+        .expect("revoking");
+    // Removal doesn't wait: poll the fake's record, with a deadline.
+    let deadline = Instant::now() + HANG_GUARD;
+    while server.revoked().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    finished(handle).await;
+    assert_eq!(server.revoked(), [refresh], "exactly once");
+    assert_eq!(server.revoke_hints(), ["refresh_token"]);
+    assert_gone(&path, &secrets, id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_without_an_endpoint_or_no_refresh_token_sends_nothing() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    // No revocation endpoint (Microsoft, say).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, _) = signed_in_account(&server, &dir, &secrets).await;
+    let handle = remove_account_revoking(&path, &secrets, id, &revocation(&server, false))
+        .expect("removed");
+    assert!(handle.is_none());
+    assert_gone(&path, &secrets, id);
+
+    // An OAuth account already signed out: no refresh token to revoke.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    let handle =
+        remove_account_revoking(&path, &secrets, id, &revocation(&server, true)).expect("removed");
+    assert!(handle.is_none());
+    assert_gone(&path, &secrets, id);
+
+    // A password account.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, false);
+    secrets
+        .put(
+            &SecretKey::account_password(id),
+            &Secret::from_string("pw".into()),
+        )
+        .expect("put");
+    let handle =
+        remove_account_revoking(&path, &secrets, id, &revocation(&server, true)).expect("removed");
+    assert!(handle.is_none());
+    assert_gone(&path, &secrets, id);
+
+    // A provider id this build doesn't know (an older build's): skipped.
+    // The store only takes `google`, so here no id is known.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, _) = signed_in_account(&server, &dir, &secrets).await;
+    let unknown = Revocation {
+        provider: Box::new(|_| None),
+        ..revocation(&server, true)
+    };
+    let handle = remove_account_revoking(&path, &secrets, id, &unknown).expect("removed");
+    assert!(handle.is_none());
+    assert_gone(&path, &secrets, id);
+
+    assert!(server.revoked().is_empty(), "nothing sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_or_down_provider_never_holds_up_removal() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    // The revocation is held: removal returns at once all the same.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, refresh) = signed_in_account(&server, &dir, &secrets).await;
+    let hold = server.hold_next_revoke();
+    let started = Instant::now();
+    let handle = remove_account_revoking(&path, &secrets, id, &revocation(&server, true))
+        .expect("removed")
+        .expect("revoking");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "removal waited {:?}",
+        started.elapsed()
+    );
+    assert_gone(&path, &secrets, id);
+    tokio::time::timeout(HANG_GUARD, hold.reached())
+        .await
+        .expect("the revocation arrived");
+    assert!(!handle.is_finished(), "still held");
+    hold.release();
+    finished(handle).await;
+    assert_eq!(server.revoked(), [refresh]);
+
+    // The provider is down: removal succeeds, the revocation only fails.
+    server.outage(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    secrets
+        .put(
+            &SecretKey::oauth_refresh_token(id),
+            &Secret::from_string("refresh-down".into()),
+        )
+        .expect("put");
+    let handle = remove_account_revoking(&path, &secrets, id, &revocation(&server, true))
+        .expect("removed")
+        .expect("revoking");
+    assert_gone(&path, &secrets, id);
+    finished(handle).await;
+    assert_eq!(server.revoked().len(), 1, "the outage recorded nothing");
+}
+
+/// Every event at every level, with its fields, from the current thread.
+#[derive(Default)]
+struct Captured(Mutex<String>);
+
+struct Everything(Arc<Captured>);
+
+impl tracing::Subscriber for Everything {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut text = String::new();
+        span.record(&mut Fields(&mut text));
+        if let Ok(mut all) = self.0 .0.lock() {
+            all.push_str(&text);
+        }
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        let mut text = String::new();
+        values.record(&mut Fields(&mut text));
+        if let Ok(mut all) = self.0 .0.lock() {
+            all.push_str(&text);
+        }
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = String::new();
+        event.record(&mut Fields(&mut text));
+        if let Ok(mut all) = self.0 .0.lock() {
+            all.push_str(&text);
+            all.push('\n');
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_log_never_holds_the_refresh_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id, refresh) = signed_in_account(&server, &dir, &secrets).await;
+    let captured = Arc::new(Captured::default());
+    // The subscriber is this thread's only, so everything runs here: the
+    // removal starts no revoking thread, and the test does its work.
+    let how = revocation(&server, false);
+    let p = provider(&server, true);
+    let roots = vec![server.root_cert_der().to_vec()];
+    let token = Secret::from_string(refresh.clone());
+    let subscriber = Everything(captured.clone());
+    let removed = tokio::task::block_in_place(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let removed = remove_account_revoking(&path, &secrets, id, &how);
+            // Once revoked, once refused (the provider down).
+            revoke_now(id, &p, &token, &roots, HANG_GUARD);
+            server.outage(true);
+            revoke_now(id, &p, &token, &roots, HANG_GUARD);
+            removed
+        })
+    });
+    assert!(matches!(removed, Ok(None)));
+    assert_eq!(server.revoked(), std::slice::from_ref(&refresh));
+    let log = captured.0.lock().expect("lock").clone();
+    assert!(log.contains("refresh token revoked"), "{log}");
+    assert!(log.contains("refresh token not revoked"), "{log}");
+    assert!(!log.contains(&refresh), "the log holds the refresh token");
+    assert!(!log.contains("refresh-"), "{log}");
+}
+
+/// #1508: a refresh held at the provider while the account is removed, then answered.
+async fn a_refresh_racing_removal_keeps_nothing(rotate: bool) {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    if rotate {
+        server.rotate_refresh_tokens();
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    let scope = Store::scope_of(&path);
+    // Signed in long ago: the access token has expired, so the next one needs a refresh.
+    token_cache()
+        .save(&secrets, &scope, id, &sign_in(&server).await, 0)
+        .expect("save");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server, false);
+    let roots = [server.root_cert_der().to_vec()];
+    let refreshing = token_cache().access_token(&secrets, &scope, id, &p, now(), &roots, HANG_GUARD);
+    let removing = async {
+        hold.reached().await;
+        remove_account_with(&path, &secrets, id).expect("removed");
+        hold.release();
+    };
+    let (result, ()) = tokio::join!(refreshing, removing);
+    assert!(result.is_err(), "no token for a removed account");
+    assert_gone(&path, &secrets, id);
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
+}
+
+#[tokio::test]
+async fn a_refresh_that_finishes_after_removal_keeps_no_rotated_token() {
+    a_refresh_racing_removal_keeps_nothing(true).await;
+}
+
+#[tokio::test]
+async fn a_refresh_that_finishes_after_removal_caches_nothing() {
+    a_refresh_racing_removal_keeps_nothing(false).await;
+}
+
+#[tokio::test]
+async fn a_sign_in_attached_after_removal_stores_nothing() {
+    // #1508: `oauth_attach` for an account removed meanwhile.
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let (sign_in_id, _) = finished_sign_in(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    remove_account_with(&path, &secrets, id).expect("removed");
+    assert_eq!(
+        crate::oauth::attach_with(&secrets, &Store::scope_of(&path), &sign_in_id, id),
+        Err(crate::oauth::OAuthFailure::ReauthRequired)
+    );
+    assert_gone(&path, &secrets, id);
+}
+
+/// The testkit's secret store, running `after_put` and `after_delete`
+/// right after each write: a removal (or an update) finishing just then
+/// (#1416).
+struct Hooked<P, D> {
+    inner: MemorySecretStore,
+    after_put: P,
+    after_delete: D,
+}
+
+impl<P, D> SecretStore for Hooked<P, D>
+where
+    P: Fn(&MemorySecretStore, &SecretKey) + Send + Sync,
+    D: Fn(&MemorySecretStore, &SecretKey) + Send + Sync,
+{
+    fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
+        self.inner.put(key, value)?;
+        (self.after_put)(&self.inner, key);
+        Ok(())
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(key)?;
+        (self.after_delete)(&self.inner, key);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_password_put_after_removals_first_pass_is_deleted_by_its_second() {
+    // #1416, the race from the other side: removal deletes the secrets, a password update that saw the row
+    // still there puts its password, then the row goes.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, id) = account(&dir, false);
+    let fired = AtomicBool::new(false);
+    let last_of_first_pass = SecretKey::oauth_refresh_token(id);
+    let secrets = Hooked {
+        inner: MemorySecretStore::new(),
+        after_put: |_: &MemorySecretStore, _: &SecretKey| {},
+        after_delete: |inner: &MemorySecretStore, key: &SecretKey| {
+            if key == &last_of_first_pass && !fired.swap(true, Ordering::SeqCst) {
+                inner
+                    .put(
+                        &SecretKey::account_password(id),
+                        &Secret::from_string("new-password".into()),
+                    )
+                    .expect("put");
+            }
+        },
+    };
+    secrets
+        .put(
+            &SecretKey::account_password(id),
+            &Secret::from_string("old-password".into()),
+        )
+        .expect("put");
+    remove_account_with(&path, &secrets, id).expect("removed");
+    assert!(fired.load(Ordering::SeqCst), "the update ran mid-removal");
+    assert_gone(&path, &secrets.inner, id);
+}
+
+/// A password account on the fake IMAP (implicit TLS) and SMTP servers, with
+/// `old` stored.
+fn password_account_on(
+    dir: &tempfile::TempDir,
+    imap: &mailcrane_testkit::FakeImap,
+    smtp: &mailcrane_testkit::FakeSmtp,
+    secrets: &dyn SecretStore,
+) -> (String, i64) {
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    let id = Store::open(&path)
+        .expect("store")
+        .insert_account(&new_account(
+            "alice@example.org",
+            imap.addr().port(),
+            smtp.addr().port(),
+        ))
+        .expect("account");
+    secrets
+        .put(
+            &SecretKey::account_password(id.0),
+            &Secret::from_string("old".into()),
+        )
+        .expect("put");
+    (path, id.0)
+}
+
+#[tokio::test]
+async fn an_imap_password_update_racing_removal_keeps_nothing() {
+    // #1416 end to end: the account is removed while the server checks the new password.
+    use mailcrane_testkit::{Fault, FakeImap, FakeSmtp, Hold};
+    let hold = Hold::new();
+    let imap = FakeImap::builder()
+        .user("alice@example.org", "s3cret-value")
+        .fault(Fault::HoldOnce {
+            text: "AUTHENTICATE".into(),
+            hold: hold.clone(),
+        })
+        .start()
+        .await
+        .expect("fake imap");
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = password_account_on(&dir, &imap, &smtp, &secrets);
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+    };
+    let updating = update_password_with(&path, &secrets, id, "s3cret-value".into(), &options);
+    let removing = async {
+        tokio::time::timeout(HANG_GUARD, hold.reached())
+            .await
+            .expect("login held");
+        remove_account_with(&path, &secrets, id).expect("removed");
+        hold.release();
+    };
+    let (result, ()) = tokio::join!(updating, removing);
+    assert_eq!(result, Err(AddAccountError::SaveFailed));
+    assert_gone(&path, &secrets, id);
+}
+
+#[tokio::test]
+async fn a_jmap_password_update_racing_removal_keeps_nothing() {
+    // #1416 end to end, JMAP: the account is removed while the session request (the login) is held.
+    use mailcrane_testkit::{Fault, FakeJmap, Hold};
+    let hold = Hold::new();
+    let server = FakeJmap::builder()
+        .user("ana@example.org", "app-password")
+        .fault(Fault::HoldOnce {
+            text: "/.well-known/jmap".into(),
+            hold: hold.clone(),
+        })
+        .start()
+        .await
+        .expect("fake jmap");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    let session_url =
+        mailcrane_jmap::session::session_url(&server.base_url()).expect("session url");
+    let id = Store::open(&path)
+        .expect("store")
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Ana".into(),
+                email: "ana@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "ana@example.org".into(),
+            },
+            session_url.as_str(),
+        )
+        .expect("account")
+        .0;
+    secrets
+        .put(
+            &SecretKey::account_password(id),
+            &Secret::from_string("old".into()),
+        )
+        .expect("put");
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    let updating = update_password_with(&path, &secrets, id, "app-password".into(), &options);
+    let removing = async {
+        tokio::time::timeout(HANG_GUARD, hold.reached())
+            .await
+            .expect("login held");
+        remove_account_with(&path, &secrets, id).expect("removed");
+        hold.release();
+    };
+    let (result, ()) = tokio::join!(updating, removing);
+    assert_eq!(result, Err(AddAccountError::SaveFailed));
+    assert_gone(&path, &secrets, id);
+}
+
+#[tokio::test]
+async fn signing_in_again_while_the_account_is_removed_keeps_nothing() {
+    // #1416: the account goes between the #740 re-check and the attach (the removal finishing while the
+    // refresh token is written, so no tombstone was there to see).
+    use mailcrane_testkit::{FakeImap, FakeSmtp};
+    let tokens = FakeTokenEndpoint::start().await.expect("token endpoint");
+    let (sign_in_id, token) = finished_sign_in(&tokens).await;
+    let imap = FakeImap::builder()
+        .user("ann@example.org", "unused")
+        .xoauth2_token(token)
+        .start()
+        .await
+        .expect("fake imap");
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    let id = {
+        let store = Store::open(&path).expect("store");
+        let id = store
+            .insert_account(&new_account(
+                "ann@example.org",
+                imap.addr().port(),
+                smtp.addr().port(),
+            ))
+            .expect("account");
+        assert!(store.set_oauth_provider(id, Some("google")).expect("oauth"));
+        id
+    };
+    let remover = path.clone();
+    let secrets = Hooked {
+        inner: MemorySecretStore::new(),
+        after_put: move |_: &MemorySecretStore, _: &SecretKey| {
+            Store::open(&remover)
+                .expect("store")
+                .delete_account(id)
+                .expect("removed");
+        },
+        after_delete: |_: &MemorySecretStore, _: &SecretKey| {},
+    };
+    let options = core::SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+    };
+    assert_eq!(
+        sign_in_again_with(&path, &secrets, &sign_in_id, id.0, &options).await,
+        Err(AddAccountError::SaveFailed)
+    );
+    assert_gone(&path, &secrets.inner, id.0);
+}
+
+#[tokio::test]
+async fn a_send_time_refresh_after_the_row_is_gone_keeps_nothing() {
+    // #1416: `refresh_oauth` (before a send) reopens the store after the refresh and drops what it brought for
+    // a removed account.
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = MemorySecretStore::new();
+    let (path, id) = account(&dir, true);
+    let tokens = sign_in(&server).await;
+    secrets
+        .put(
+            &SecretKey::oauth_refresh_token(id),
+            &Secret::from_string(tokens.refresh_token.clone().expect("refresh")),
+        )
+        .expect("put");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server, false);
+    let roots = [server.root_cert_der().to_vec()];
+    let refreshing = crate::secrets::refresh_oauth_for(&path, &secrets, AccountId(id), &p, &roots);
+    let removing = async {
+        hold.reached().await;
+        // The row goes some other way than `remove_account_with`: no tombstone.
+        secrets
+            .delete(&SecretKey::oauth_refresh_token(id))
+            .expect("delete");
+        Store::open(&path)
+            .expect("store")
+            .delete_account(AccountId(id))
+            .expect("removed");
+        hold.release();
+    };
+    tokio::join!(refreshing, removing);
+    assert_gone(&path, &secrets, id);
+}

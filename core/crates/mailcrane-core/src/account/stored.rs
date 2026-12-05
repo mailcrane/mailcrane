@@ -221,12 +221,26 @@ fn keep_new_password(
     password: &crate::secrets::Secret,
 ) -> Result<(), crate::account::setup::AddAccountError> {
     use crate::account::setup::AddAccountError;
+    let still_there = || matches!(store.get_account(account), Ok(Some(_)));
+    // Removed during the check (as #740 guards signing in again, #1416):
+    // keep nothing, or the password outlives the account (IDs are never
+    // reused). A read error counts as removed.
+    if !still_there() {
+        return Err(AddAccountError::SaveFailed);
+    }
+    let key = crate::secrets::SecretKey::account_password(account.0);
     secrets
-        .put(
-            &crate::secrets::SecretKey::account_password(account.0),
-            password,
-        )
+        .put(&key, password)
         .map_err(|_| AddAccountError::SaveFailed)?;
+    // Removed while the password was written (the removal deletes the
+    // secrets before the row, so it may have missed this one): delete it
+    // again. The removal's second pass covers the other order (#1416).
+    if !still_there() {
+        if secrets.delete(&key).is_err() {
+            tracing::warn!(account = account.0, "couldn't delete a removed account's password");
+        }
+        return Err(AddAccountError::SaveFailed);
+    }
     store
         .clear_sign_in_needed(account)
         .map_err(|_| AddAccountError::SaveFailed)?;

@@ -108,21 +108,38 @@ pub(crate) async fn refresh_oauth(
     secrets: &dyn mailcrane_core::secrets::SecretStore,
     account: mailcrane_store::AccountId,
 ) {
-    use mailcrane_core::account::credentials::{oauth_provider_of, refresh_token};
+    use mailcrane_core::account::credentials::oauth_provider_of;
     let provider = match mailcrane_store::Store::open(db_path) {
         Ok(store) => oauth_provider_of(&store, account).ok().flatten(),
         Err(_) => None,
     };
     if let Some(provider) = provider {
-        let _ = refresh_token(
-            secrets,
-            &mailcrane_store::Store::scope_of(db_path),
-            account,
-            &provider,
-            &[],
-            std::time::Duration::from_secs(20),
-        )
-        .await;
+        refresh_oauth_for(db_path, secrets, account, &provider, &[]).await;
+    }
+}
+
+/// [`refresh_oauth`] once the provider is known. If the account was removed
+/// while the refresh was out, nothing it brought is kept (#1416).
+pub(crate) async fn refresh_oauth_for(
+    db_path: &str,
+    secrets: &dyn mailcrane_core::secrets::SecretStore,
+    account: mailcrane_store::AccountId,
+    provider: &mailcrane_core::oauth::OAuthProvider,
+    extra_roots: &[Vec<u8>],
+) {
+    use mailcrane_core::account::credentials::{forget_if_removed, refresh_token};
+    let _ = refresh_token(
+        secrets,
+        &mailcrane_store::Store::scope_of(db_path),
+        account,
+        provider,
+        extra_roots,
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    // The store is opened again after the await, so the future stays `Send`.
+    if let Ok(store) = mailcrane_store::Store::open(db_path) {
+        forget_if_removed(&store, secrets, account);
     }
 }
 

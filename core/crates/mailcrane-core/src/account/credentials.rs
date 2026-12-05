@@ -163,15 +163,50 @@ pub async fn refresh_if_needed(
     let Some(provider) = oauth_provider_of(store, account)? else {
         return Ok(());
     };
-    refresh_token(
+    refresh_with_provider(store, secrets, account, &provider, extra_roots, timeout).await
+}
+
+/// [`refresh_if_needed`] once the provider is known.
+async fn refresh_with_provider(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    provider: &OAuthProvider,
+    extra_roots: &[Vec<u8>],
+    timeout: Duration,
+) -> Result<(), CredentialError> {
+    let result = refresh_token(
         secrets,
         store.cache_scope(),
         account,
-        &provider,
+        provider,
         extra_roots,
         timeout,
     )
-    .await
+    .await;
+    if forget_if_removed(store, secrets, account) {
+        return Err(CredentialError::ReauthRequired);
+    }
+    result
+}
+
+/// After a refresh: if the account was removed while it was out (#1416),
+/// deletes the refresh token it may have written and forgets its access
+/// token, and says so. `TokenCache::save` already keeps nothing for an
+/// account removed in this process (#1508); this also covers a row deleted
+/// some other way. A read error changes nothing.
+pub fn forget_if_removed(store: &Store, secrets: &dyn SecretStore, account: AccountId) -> bool {
+    if !matches!(store.oauth_provider(account), Ok(None)) {
+        return false;
+    }
+    if secrets
+        .delete(&SecretKey::oauth_refresh_token(account.0))
+        .is_err()
+    {
+        tracing::warn!(account = account.0, "couldn't delete a removed account's token");
+    }
+    token_cache().forget(store.cache_scope(), account.0);
+    true
 }
 
 /// [`refresh_if_needed`] once the provider is known, without the store, so
@@ -230,5 +265,124 @@ mod tests {
         let shown = format!("{credential:?}");
         assert_eq!(shown, "Credential::Password(…)");
         assert!(!shown.contains("hunter2"));
+    }
+
+    /// #1416: a refresh that finishes after the account's row is gone (with a rotated refresh token in its answer)
+    /// leaves no refresh token and no cached access token, even with no tombstone (a row deleted some other way).
+    #[tokio::test]
+    async fn a_refresh_that_finishes_after_the_row_is_gone_keeps_nothing() {
+        use crate::secrets::{Secret, SecretError};
+        use mailcrane_store::{NewAccount, Security};
+        use mailcrane_testkit::FakeTokenEndpoint;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        const T: Duration = Duration::from_secs(60);
+        /// This crate's own trait: the testkit's store implements the testkit's copy of it.
+        #[derive(Default)]
+        struct MemorySecretStore(Mutex<HashMap<String, Vec<u8>>>);
+        impl MemorySecretStore {
+            fn keys(&self) -> Vec<String> {
+                self.0.lock().expect("lock").keys().cloned().collect()
+            }
+        }
+        impl SecretStore for MemorySecretStore {
+            fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .insert(key.as_str().to_owned(), value.expose().to_vec());
+                Ok(())
+            }
+            fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .get(key.as_str())
+                    .map(|v| Secret::new(v.clone())))
+            }
+            fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+                self.0.lock().expect("lock").remove(key.as_str());
+                Ok(())
+            }
+        }
+        let server = FakeTokenEndpoint::start().await.expect("server");
+        server.rotate_refresh_tokens();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "Ann".into(),
+                email: "ann@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "ann@example.org".into(),
+            })
+            .expect("account");
+        assert!(store
+            .set_oauth_provider(account, Some("google"))
+            .expect("oauth"));
+        let provider = OAuthProvider {
+            id: "test".into(),
+            authorization_endpoint: url::Url::parse("https://auth.example.org/authorize")
+                .expect("url"),
+            token_endpoint: url::Url::parse(&server.token_url()).expect("url"),
+            client_id: "client-1".into(),
+            scopes: vec!["mail".into()],
+            redirect_uri: "app.mailcrane:/oauth2redirect".into(),
+            extra_auth_params: vec![],
+            revocation_endpoint: None,
+        };
+        let roots = [server.root_cert_der().to_vec()];
+        // Signed in: a refresh token, no access token cached yet.
+        let (request, pending) = crate::oauth::begin(&provider, None).expect("begin");
+        let challenge = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .map(|(_, v)| v.into_owned())
+            .expect("challenge");
+        let code = server.authorize(&challenge, "app.mailcrane:/oauth2redirect", "client-1");
+        let redirect = format!(
+            "app.mailcrane:/oauth2redirect?code={code}&state={}",
+            request.state
+        );
+        let tokens = crate::oauth::complete(&pending, &redirect, &roots, T)
+            .await
+            .expect("tokens");
+        let secrets = MemorySecretStore::default();
+        secrets
+            .put(
+                &SecretKey::oauth_refresh_token(account.0),
+                &Secret::from_string(tokens.refresh_token.clone().expect("refresh")),
+            )
+            .expect("put");
+
+        let hold = server.hold_next_refresh();
+        let refreshing = refresh_with_provider(&store, &secrets, account, &provider, &roots, T);
+        let removing = async {
+            hold.reached().await;
+            // The row goes (and the stored secret with it) while the refresh is out.
+            secrets
+                .delete(&SecretKey::oauth_refresh_token(account.0))
+                .expect("delete");
+            Store::open(&path)
+                .expect("store")
+                .delete_account(account)
+                .expect("removed");
+            hold.release();
+        };
+        let (result, ()) = tokio::join!(refreshing, removing);
+        assert_eq!(result, Err(CredentialError::ReauthRequired));
+        assert!(secrets.keys().is_empty(), "no refresh token survives");
+        assert_eq!(
+            token_cache().cached(store.cache_scope(), account.0, now()),
+            None
+        );
     }
 }

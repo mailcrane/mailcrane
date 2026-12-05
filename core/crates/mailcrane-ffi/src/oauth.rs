@@ -104,6 +104,9 @@ impl TryFrom<OAuthProviderConfig> for OAuthProvider {
                 .into_iter()
                 .map(|p| (p.name, p.value))
                 .collect(),
+            // Removal revokes only through a provider Mailcrane knows
+            // (`providers::by_id`, #1508), never through one an app passes.
+            revocation_endpoint: None,
         })
     }
 }

@@ -187,6 +187,35 @@ pub async fn refresh(
     token_request(provider, body, extra_roots, timeout).await
 }
 
+/// Revokes a refresh token at the provider's RFC 7009 endpoint (#1508):
+/// `token` with `token_type_hint=refresh_token` (RFC 7009 §2.1). Success is
+/// a 200 (RFC 7009 §2.2, which answers 200 for a token already invalid too);
+/// anything else is `Refused`, and the caller only logs it. A provider with
+/// no endpoint is `InvalidProvider`: nothing is sent.
+pub async fn revoke(
+    provider: &OAuthProvider,
+    refresh_token: &str,
+    extra_roots: &[Vec<u8>],
+    timeout: Duration,
+) -> Result<(), OAuthError> {
+    provider.check()?;
+    let endpoint = provider
+        .revocation_endpoint
+        .as_ref()
+        .ok_or(OAuthError::InvalidProvider)?;
+    let body = form(&[
+        ("token", refresh_token),
+        ("token_type_hint", "refresh_token"),
+    ]);
+    // Only the status is read: RFC 7009 §2.2 gives the body no meaning.
+    let reply = post_form(endpoint, body, extra_roots, timeout).await?;
+    if reply.status == 200 {
+        Ok(())
+    } else {
+        Err(OAuthError::Refused)
+    }
+}
+
 async fn token_request(
     provider: &OAuthProvider,
     body: String,
@@ -289,6 +318,7 @@ mod tests {
             scopes: vec!["mail".into(), "offline".into()],
             redirect_uri: "app.mailcrane:/oauth2redirect".into(),
             extra_auth_params: vec![("prompt".into(), "consent".into())],
+            revocation_endpoint: None,
         }
     }
 
@@ -324,6 +354,28 @@ mod tests {
         let mut p = provider("https://auth.example.org/token");
         p.token_endpoint = url::Url::parse("http://auth.example.org/token").expect("url");
         assert!(matches!(begin(&p, None), Err(OAuthError::InvalidProvider)));
+    }
+
+    /// #1508: a revocation endpoint must be https too (RFC 7009 §2.1
+    /// carries the refresh token).
+    #[tokio::test]
+    async fn a_plain_http_revocation_endpoint_is_refused() {
+        let mut p = provider("https://auth.example.org/token");
+        p.revocation_endpoint = Some(url::Url::parse("https://auth.example.org/revoke").expect("url"));
+        assert_eq!(p.check(), Ok(()));
+        p.revocation_endpoint = Some(url::Url::parse("http://auth.example.org/revoke").expect("url"));
+        assert_eq!(p.check(), Err(OAuthError::InvalidProvider));
+        assert_eq!(
+            revoke(&p, "refresh-1", &[], Duration::from_secs(1)).await,
+            Err(OAuthError::InvalidProvider),
+            "nothing is sent"
+        );
+        p.revocation_endpoint = None;
+        assert_eq!(
+            revoke(&p, "refresh-1", &[], Duration::from_secs(1)).await,
+            Err(OAuthError::InvalidProvider),
+            "no endpoint: nothing is sent"
+        );
     }
 
     #[tokio::test]

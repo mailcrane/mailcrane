@@ -21,6 +21,7 @@ fn provider(server: &FakeTokenEndpoint) -> OAuthProvider {
         scopes: vec!["mail".into()],
         redirect_uri: REDIRECT.into(),
         extra_auth_params: vec![],
+        revocation_endpoint: url::Url::parse(&server.revoke_url()).ok(),
     }
 }
 
@@ -161,4 +162,96 @@ async fn the_same_account_id_in_two_databases_never_shares_a_token() {
     cache.forget("file:b.db", 1);
     assert_eq!(cache.cached("file:b.db", 1, 60), None);
     assert_eq!(cache.cached("file:a.db", 1, 60), Some(first));
+}
+
+/// #1508: a refresh still out when its account is removed must not put a token back. The provider rotates the
+/// refresh token, so the answer carries a new one that only the late save would store.
+#[tokio::test]
+async fn a_refresh_that_finishes_after_removal_keeps_nothing_with_rotation() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    a_refresh_racing_removal_keeps_nothing(&server).await;
+}
+
+/// #1508: the same without rotation: the answer has no refresh token, and the access token isn't cached.
+#[tokio::test]
+async fn a_refresh_that_finishes_after_removal_keeps_nothing_without_rotation() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    a_refresh_racing_removal_keeps_nothing(&server).await;
+}
+
+async fn a_refresh_racing_removal_keeps_nothing(server: &FakeTokenEndpoint) {
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 9, &sign_in(server).await, 0)
+        .expect("save");
+    let hold = server.hold_next_refresh();
+    let p = provider(server);
+    // Expired: the next access token needs a refresh, which the provider holds.
+    let refreshing = cache.access_token(&secrets, DB, 9, &p, 10_000, &roots, T);
+    let removing = async {
+        hold.reached().await;
+        // What removing the account does (mailcrane-ffi's remove_account_with): the tombstone first, then the
+        // secrets.
+        cache.remove_account(DB, 9);
+        secrets
+            .delete(&SecretKey::oauth_refresh_token(9))
+            .expect("delete");
+        hold.release();
+    };
+    let (result, ()) = tokio::join!(refreshing, removing);
+    assert_eq!(result, Err(OAuthError::ReauthRequired));
+    assert!(secrets.keys().is_empty(), "no refresh token survives");
+    assert_eq!(cache.cached(DB, 9, 10_000), None, "no access token cached");
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
+}
+
+/// #1508: a removal is per database (#434), and one that failed is taken back.
+#[tokio::test]
+async fn a_removal_blocks_only_its_own_account_until_it_fails() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    cache.remove_account("file:b.db", 1);
+    let kept = cache
+        .save(&secrets, "file:a.db", 1, &sign_in(&server).await, 0)
+        .expect("a's account 1 is another account");
+    assert_eq!(cache.cached("file:a.db", 1, 60), Some(kept));
+    assert_eq!(
+        cache.save(&secrets, "file:b.db", 1, &sign_in(&server).await, 0),
+        Err(OAuthError::ReauthRequired)
+    );
+    assert_eq!(cache.cached("file:b.db", 1, 60), None);
+    // The removal failed, so the account is still there and keeps its tokens again.
+    cache.removal_failed("file:b.db", 1);
+    let again = cache
+        .save(&secrets, "file:b.db", 1, &sign_in(&server).await, 0)
+        .expect("kept again");
+    assert_eq!(cache.cached("file:b.db", 1, 60), Some(again));
+}
+
+/// #1508, RFC 7009 §2.1: the refresh token is posted with its type hint, and stops working.
+#[tokio::test]
+async fn revoking_sends_the_refresh_token_with_its_hint() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    let refresh = tokens.refresh_token.clone().expect("refresh token");
+    mailcrane_core::oauth::revoke(&provider(&server), &refresh, &roots, T)
+        .await
+        .expect("revoked");
+    assert_eq!(server.revoked(), std::slice::from_ref(&refresh));
+    assert_eq!(server.revoke_hints(), ["refresh_token"]);
+    assert_eq!(
+        mailcrane_core::oauth::refresh(&provider(&server), &refresh, &roots, T).await,
+        Err(OAuthError::ReauthRequired)
+    );
+    // A provider in an outage: an error, nothing more (the caller only logs it).
+    server.outage(true);
+    assert_eq!(
+        mailcrane_core::oauth::revoke(&provider(&server), &refresh, &roots, T).await,
+        Err(OAuthError::Refused)
+    );
 }

@@ -1325,7 +1325,12 @@ async fn jmap_response(
             String::new(),
             Some("/jmap/session"),
         ),
-        "/.well-known/jmap" | "/jmap/session" => reply(StatusCode::OK, session(&config), None),
+        "/.well-known/jmap" | "/jmap/session" => {
+            // `Fault::HoldOnce` with the path: a login held before it's
+            // answered (#1416).
+            hold_if_asked(&config, path.as_bytes()).await;
+            reply(StatusCode::OK, session(&config), None)
+        }
         p if p.starts_with("/download/A1/") => {
             let blob = p.trim_start_matches("/download/A1/").split('/').next();
             let state = lock(&config.state);

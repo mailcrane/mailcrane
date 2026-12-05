@@ -41,8 +41,15 @@ pub fn provider() -> Option<OAuthProvider> {
         // Always ask, so Google issues a refresh token again when someone
         // signs in a second time (after removing the account, for example).
         extra_auth_params: vec![("prompt".to_owned(), "consent".to_owned())],
+        // RFC 7009 revocation, which Google documents for installed apps
+        // ("Revoking a token"): revoking a refresh token revokes the grant.
+        revocation_endpoint: Some(url::Url::parse(REVOCATION_ENDPOINT).ok()?),
     })
 }
+
+/// Google's token revocation endpoint (RFC 7009 §2), used once when a
+/// Google account is removed (#1508).
+pub const REVOCATION_ENDPOINT: &str = "https://oauth2.googleapis.com/revoke";
 
 /// The servers and login for a Google account: Gmail's IMAP and SMTP with
 /// implicit TLS, and the full address as the user name.
