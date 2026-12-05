@@ -7,6 +7,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
@@ -108,6 +109,7 @@ class SearchDateNoteTest {
     }
 
     @Test
+    @Config(qualifiers = "w411dp-h891dp")
     fun anUnreadableDateWithResultsShowsAboveThem() {
         show(searched("lunch after:abc", listOf("abc"), listOf(lunch)))
         val noteTop =
@@ -116,12 +118,12 @@ class SearchDateNoteTest {
                 .assertIsDisplayed()
                 .fetchSemanticsNode()
                 .boundsInRoot.top
-        // The results stay listed below the note; on the test's small screen the
-        // row can sit under the fold, so it has to exist, not be on screen.
+        // The results stay listed below the note. A row is one node that reads
+        // as a whole (its own text is cleared), so it's found by what it says.
         val rowTop =
             compose
-                .onNodeWithText("Lunch on Friday")
-                .assertExists()
+                .onNodeWithContentDescription("Lunch on Friday", substring = true)
+                .assertIsDisplayed()
                 .fetchSemanticsNode()
                 .boundsInRoot.top
         assertTrue("note at $noteTop, row at $rowTop", noteTop < rowTop)
