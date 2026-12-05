@@ -3,9 +3,12 @@ package app.mailcrane.ui.account
 import app.mailcrane.core.AddAccountException
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.DiscoverException
+import app.mailcrane.core.DiscoveredJmapSettings
 import app.mailcrane.core.DiscoveredSettings
 import app.mailcrane.core.Field
 import app.mailcrane.core.FieldProblem
+import app.mailcrane.core.JmapAccountSetup
+import app.mailcrane.core.JmapSettingsSource
 import app.mailcrane.core.MailServer
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.ManualAccountConfig
@@ -20,6 +23,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -29,9 +33,12 @@ class AutoSetupViewModelTest {
     private class FakeCore(
         private val discovered: () -> List<DiscoveredSettings>,
         private val added: () -> Long = { 7 },
+        private val jmap: () -> DiscoveredJmapSettings? = { null },
     ) : MailcraneCore {
         val looked = mutableListOf<String>()
+        val lookedJmap = mutableListOf<String>()
         var lastConfig: ManualAccountConfig? = null
+        var lastJmap: JmapAccountSetup? = null
         var lastPassword: String? = null
 
         override fun hello() = ""
@@ -44,6 +51,20 @@ class AutoSetupViewModelTest {
         override suspend fun discoverSettings(email: String): List<DiscoveredSettings> {
             looked += email
             return discovered()
+        }
+
+        override suspend fun discoverJmap(email: String): DiscoveredJmapSettings? {
+            lookedJmap += email
+            return jmap()
+        }
+
+        override suspend fun addAccountJmap(
+            setup: JmapAccountSetup,
+            password: String,
+        ): Long {
+            lastJmap = setup
+            lastPassword = password
+            return added()
         }
 
         override suspend fun addAccountManual(
@@ -64,6 +85,13 @@ class AutoSetupViewModelTest {
             imap = ServerConfig("imap.example.org", 993u, ConnectionSecurity.TLS),
             smtp = ServerConfig("smtp.example.org", 587u, ConnectionSecurity.START_TLS),
             username = "ana@example.org",
+        )
+
+    private val foundJmap =
+        DiscoveredJmapSettings(
+            sessionUrl = "https://example.org/jmap/session",
+            host = "example.org",
+            source = JmapSettingsSource.WELL_KNOWN,
         )
 
     @Before
@@ -193,5 +221,76 @@ class AutoSetupViewModelTest {
         vm.submit()
         assertEquals(SetupStep.CONFIRM, vm.state.value.step)
         assertEquals(SetupError(SetupFailure.AUTH_FAILED, MailServer.IMAP), vm.state.value.error)
+    }
+
+    @Test
+    fun jmapAndImapFoundOffersJmapFirstAndImapStaysSelectable() {
+        // #1652: JMAP chosen, its session URL in the JMAP server field; IMAP filled in beneath.
+        val core = FakeCore({ listOf(found) }, jmap = { foundJmap })
+        val vm = ManualSetupViewModel(core)
+        vm.typeCredentials()
+        vm.discover()
+        val s = vm.state.value
+        assertEquals(listOf("ana@example.org"), core.lookedJmap)
+        assertEquals(SetupStep.CONFIRM, s.step)
+        assertEquals(foundJmap, s.foundJmap)
+        assertEquals(found, s.found)
+        assertTrue(s.jmap)
+        assertEquals("https://example.org/jmap/session", s.jmapServer)
+        assertEquals("imap.example.org", s.imapHost)
+
+        vm.submit()
+        assertEquals("https://example.org/jmap/session", core.lastJmap?.server)
+        assertEquals("ana@example.org", core.lastJmap?.username)
+        assertEquals("app-password", core.lastPassword)
+        assertNull(core.lastConfig)
+
+        // Picking IMAP instead logs in there.
+        val imap = FakeCore({ listOf(found) }, jmap = { foundJmap })
+        val other = ManualSetupViewModel(imap)
+        other.typeCredentials()
+        other.discover()
+        other.onJmapChange(false)
+        other.submit()
+        assertEquals("imap.example.org", imap.lastConfig?.imap?.host)
+        assertNull(imap.lastJmap)
+    }
+
+    @Test
+    fun jmapAloneShowsOnlyJmap() {
+        val core = FakeCore({ throw DiscoverException.NotFound() }, jmap = { foundJmap })
+        val vm = ManualSetupViewModel(core)
+        vm.typeCredentials()
+        vm.discover()
+        val s = vm.state.value
+        assertEquals(SetupStep.CONFIRM, s.step)
+        assertNull(s.found)
+        assertNull(s.discoveryNote)
+        assertTrue(s.jmap)
+        assertEquals("ana@example.org", s.username)
+        vm.submit()
+        assertEquals("https://example.org/jmap/session", core.lastJmap?.server)
+    }
+
+    @Test
+    fun noJmapBehavesAsBefore() {
+        // A failed JMAP lookup is no JMAP: IMAP setup goes on as before.
+        val core = FakeCore({ listOf(found) }, jmap = { throw IllegalStateException("boom") })
+        val vm = ManualSetupViewModel(core)
+        vm.typeCredentials()
+        vm.discover()
+        val s = vm.state.value
+        assertEquals(SetupStep.CONFIRM, s.step)
+        assertNull(s.foundJmap)
+        assertFalse(s.jmap)
+        vm.submit()
+        assertEquals("imap.example.org", core.lastConfig?.imap?.host)
+
+        val none = ManualSetupViewModel(FakeCore({ throw DiscoverException.NotFound() }))
+        none.typeCredentials()
+        none.discover()
+        assertEquals(SetupStep.MANUAL, none.state.value.step)
+        assertEquals(DiscoveryNote.NOT_FOUND, none.state.value.discoveryNote)
+        assertFalse(none.state.value.jmap)
     }
 }

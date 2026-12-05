@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.AddAccountException
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.DiscoverException
+import app.mailcrane.core.DiscoveredJmapSettings
 import app.mailcrane.core.DiscoveredSettings
 import app.mailcrane.core.Field
 import app.mailcrane.core.FieldProblem
@@ -21,6 +22,8 @@ import app.mailcrane.oauth.OAuthSignIn
 import app.mailcrane.oauth.PendingOAuth
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -102,6 +105,8 @@ data class ManualSetupUiState(
     val step: SetupStep = SetupStep.EMAIL,
     val discovering: Boolean = false,
     val found: DiscoveredSettings? = null,
+    /** A JMAP server found for the address's domain (#1652): offered first on the confirm step. */
+    val foundJmap: DiscoveredJmapSettings? = null,
     /** This build offers Sign in with Google at all: release builds only (#405). */
     val googleSignIn: Boolean = false,
     /** A gmail.com or googlemail.com address: Sign in with Google is the way in (M3-02). */
@@ -179,8 +184,9 @@ class ManualSetupViewModel
             edit(Field.SMTP_PORT) { copy(smtpSecurity = value, smtpPort = port(MailServer.SMTP, value)) }
 
         /**
-         * Looks up the settings for the typed address. Found settings fill the form and show for
-         * confirmation; otherwise the full form opens with a note.
+         * Looks up the settings for the typed address: IMAP and SMTP, and a JMAP server (#1652), both at once.
+         * Found settings fill the form and show for confirmation, JMAP first and chosen when there is one;
+         * otherwise the full form opens with a note.
          */
         fun discover() {
             val current = _state.value
@@ -200,18 +206,22 @@ class ManualSetupViewModel
             }
             _state.update { it.copy(discovering = true, error = null, fieldErrors = emptyMap(), discoveryNote = null) }
             viewModelScope.launch {
-                val result =
-                    try {
-                        Result.success(core.discoverSettings(email))
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Result.failure(e)
+                val (result, jmap) =
+                    coroutineScope {
+                        val jmap = async { lookUpJmap(email) }
+                        val result =
+                            try {
+                                Result.success(core.discoverSettings(email))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                        result to jmap.await()
                     }
                 val first = result.getOrNull()?.firstOrNull()
                 _state.update { state ->
                     when {
-                        first != null -> state.withFound(first)
                         result.exceptionOrNull() is DiscoverException.InvalidEmail ->
                             state.copy(
                                 discovering = false,
@@ -220,6 +230,7 @@ class ManualSetupViewModel
                                         Field.EMAIL to FieldProblem.MALFORMED_EMAIL,
                                     ),
                             )
+                        first != null || jmap != null -> state.withFound(first, jmap, email)
                         else ->
                             state.copy(
                                 discovering = false,
@@ -236,6 +247,16 @@ class ManualSetupViewModel
                 }
             }
         }
+
+        /** The JMAP lookup: any failure means no JMAP, and IMAP setup goes on as before. */
+        private suspend fun lookUpJmap(email: String): DiscoveredJmapSettings? =
+            try {
+                core.discoverJmap(email)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
 
         /** Shows the full form, with anything found already filled in. */
         fun editSettings() = _state.update { it.copy(step = SetupStep.MANUAL, discoveryNote = null) }
@@ -386,19 +407,38 @@ class ManualSetupViewModel
             }
         }
 
-        private fun ManualSetupUiState.withFound(found: DiscoveredSettings) =
-            copy(
-                discovering = false,
-                step = SetupStep.CONFIRM,
-                found = found,
-                imapHost = found.imap.host,
-                imapPort = found.imap.port.toString(),
-                imapSecurity = found.imap.security,
-                smtpHost = found.smtp.host,
-                smtpPort = found.smtp.port.toString(),
-                smtpSecurity = found.smtp.security,
-                username = found.username,
-            )
+        /**
+         * The confirm step for what was found: JMAP chosen when there is one (#1652), with its session URL in
+         * the JMAP server field; IMAP and SMTP filled in beneath, when found, for the user to pick instead.
+         */
+        private fun ManualSetupUiState.withFound(
+            found: DiscoveredSettings?,
+            jmap: DiscoveredJmapSettings?,
+            email: String,
+        ): ManualSetupUiState {
+            val base =
+                copy(
+                    discovering = false,
+                    step = SetupStep.CONFIRM,
+                    found = found,
+                    foundJmap = jmap,
+                    jmap = jmap != null,
+                    jmapServer = jmap?.sessionUrl ?: jmapServer,
+                    username = found?.username ?: username.ifBlank { email },
+                )
+            return if (found == null) {
+                base
+            } else {
+                base.copy(
+                    imapHost = found.imap.host,
+                    imapPort = found.imap.port.toString(),
+                    imapSecurity = found.imap.security,
+                    smtpHost = found.smtp.host,
+                    smtpPort = found.smtp.port.toString(),
+                    smtpSecurity = found.smtp.security,
+                )
+            }
+        }
 
         private fun ManualSetupUiState.withFailure(e: Throwable): ManualSetupUiState =
             when (e) {

@@ -21,12 +21,18 @@
 //! locally); each request has [`REQUEST_TIMEOUT`] and the whole lookup
 //! [`TOTAL_BUDGET`].
 //!
+//! JMAP is looked for separately ([`discover_jmap`], #1652): the domain's
+//! `/.well-known/jmap` and `_jmap._tcp` SRV ([`jmap`]), under the same
+//! rules and the same budget, so an app runs both lookups together and
+//! offers JMAP first.
+//!
 //! [`check_account`]: crate::account::setup::check_account
 
 pub mod dns;
 pub mod fetch;
 pub mod ispdb;
 mod ispdb_index;
+pub mod jmap;
 pub mod mx;
 pub mod srv;
 pub mod wellknown;
@@ -43,6 +49,7 @@ use tokio::time::Instant;
 use crate::account::setup::ServerConfig;
 pub use dns::RecordType;
 pub use fetch::HttpsFetcher;
+pub use jmap::{DiscoveredJmap, JmapSource};
 
 /// Longest one HTTP request may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -119,9 +126,28 @@ pub enum FetchError {
     Timeout,
 }
 
+/// One answer to an unauthenticated probe, no redirect followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub status: u16,
+    /// The `Location` header, as sent.
+    pub location: Option<String>,
+    /// The body of a 2xx answer; empty otherwise.
+    pub body: Vec<u8>,
+}
+
 /// Fetches a URL. Discovery only ever passes `https:` URLs.
 pub trait HttpFetcher: Sync {
     fn get(&self, url: &url::Url) -> impl Future<Output = Result<Vec<u8>, FetchError>> + Send;
+
+    /// One GET of `url` that returns the status and `Location` instead of
+    /// following redirects or failing on 4xx, for JMAP discovery
+    /// ([`jmap`]), which judges each hop itself. No credentials are sent.
+    /// The default answers nothing, for fetchers that only read files.
+    fn probe(&self, url: &url::Url) -> impl Future<Output = Result<Probe, FetchError>> + Send {
+        let _ = url;
+        std::future::ready(Err(FetchError::NotFound))
+    }
 }
 
 /// Asks the platform's resolver for records and returns the raw DNS
@@ -272,4 +298,27 @@ pub async fn discover_with<F: HttpFetcher, R: DnsResolver>(
         (true, true) => Err(DiscoveryError::Timeout),
         (true, false) => Err(DiscoveryError::NotFound),
     }
+}
+
+/// Looks for a JMAP server for `email`'s domain with the real HTTPS
+/// fetcher and the given resolver (#1652).
+pub async fn discover_jmap<R: DnsResolver>(
+    email: &str,
+    dns: &R,
+) -> Result<DiscoveredJmap, DiscoveryError> {
+    discover_jmap_with(email, &HttpsFetcher::default(), dns).await
+}
+
+/// A JMAP server for `email`'s domain ([`jmap::lookup_jmap`]), within
+/// [`TOTAL_BUDGET`]. Only the domain is used; the address is never sent.
+pub async fn discover_jmap_with<F: HttpFetcher, R: DnsResolver>(
+    email: &str,
+    http: &F,
+    dns: &R,
+) -> Result<DiscoveredJmap, DiscoveryError> {
+    let email = Email::parse(email).ok_or(DiscoveryError::InvalidEmail)?;
+    tokio::time::timeout(TOTAL_BUDGET, jmap::lookup_jmap(&email.domain, http, dns))
+        .await
+        .map_err(|_| DiscoveryError::Timeout)?
+        .ok_or(DiscoveryError::NotFound)
 }
