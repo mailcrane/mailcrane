@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.content.res.Resources
 import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
 import app.mailcrane.settings.ThemeMode
 
 /**
@@ -66,16 +67,19 @@ class LaunchThemeMirror(
                 lastMirrored = { if (prefs.contains(KEY_LAST)) prefs.getInt(KEY_LAST, 0) else null },
                 storeMirrored = { prefs.edit().putInt(KEY_LAST, it).apply() },
                 applyNightMode = { night ->
-                    val manager =
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            app.getSystemService(UiModeManager::class.java)
-                        } else {
-                            null
-                        }
-                    manager?.setApplicationNightMode(night)
-                    manager != null
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setNightMode(app, night) else false
                 },
             )
+        }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private fun setNightMode(
+            context: Context,
+            night: Int,
+        ): Boolean {
+            val manager = context.getSystemService(UiModeManager::class.java) ?: return false
+            manager.setApplicationNightMode(night)
+            return true
         }
     }
 }
