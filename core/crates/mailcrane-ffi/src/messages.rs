@@ -2262,7 +2262,7 @@ b@example.net"
         );
         let m = get_message(path.clone(), id, false).expect("message");
         assert!(
-            matches!(&m.body, MessageBody::Plain { text } if text.contains("Here you go\nSent from my iPhone")),
+            matches!(&m.body, MessageBody::Plain { text, .. } if text.contains("Here you go\nSent from my iPhone")),
             "{:?}",
             m.body
         );
