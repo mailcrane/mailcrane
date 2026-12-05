@@ -111,6 +111,7 @@ impl Fixture {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: Vec::new(),
         })?)
     }
 

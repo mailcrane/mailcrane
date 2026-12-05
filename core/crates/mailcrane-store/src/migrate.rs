@@ -59,6 +59,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0051_snippet_repairs.sql"),
     include_str!("../migrations/0052_moved_bodies.sql"),
     include_str!("../migrations/0053_draft_retired_by_op.sql"),
+    include_str!("../migrations/0054_search_attachment_names.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -638,12 +639,16 @@ mod tests {
         // trigger or these rows fails here too (#904 review). Only what a
         // later migration changes on purpose is left out of the compare:
         // pending_ops (0031 adds its keyword column, with its own oracle) and
-        // drafts (0053 adds retired_by_op, #1476).
+        // drafts (0053 adds retired_by_op, #1476), and the search index with
+        // its triggers (0054 adds attachment_names, with its own oracle).
         run(&mut conn, MIGRATIONS)?;
         assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let after_schema = schema(&conn)?;
         for (kind, name, sql) in &before_schema {
             if kind == "table" && (name == "pending_ops" || name == "drafts") {
+                continue;
+            }
+            if name.starts_with("messages_fts") {
                 continue;
             }
             let after = after_schema
@@ -1247,6 +1252,192 @@ mod tests {
         conn.execute("DELETE FROM messages WHERE id = 1", [])?;
         let left: i64 = conn.query_row("SELECT count(*) FROM snippet_repairs", [], |r| r.get(0))?;
         assert_eq!(left, 3, "a deleted message takes its queue row");
+        Ok(())
+    }
+
+    /// Every row of the search index, all five columns, by rowid.
+    type FtsRow = (i64, String, String, String, String, String);
+
+    fn fts_rows(conn: &Connection) -> Result<Vec<FtsRow>, rusqlite::Error> {
+        conn.prepare(
+            "SELECT rowid, subject, from_text, to_text, body_text, attachment_names \
+             FROM messages_fts ORDER BY rowid",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect()
+    }
+
+    #[test]
+    fn the_search_rebuild_keeps_every_row_and_adds_the_attachment_names() -> R {
+        // #1438: the oracle is the literal rows written here. Each row keeps
+        // its rowid and four columns; a downloaded message gets the names of
+        // its non-inline attachments, skipping missing and blank names, cut to
+        // 65,536 characters; a message with no attachment rows gets none.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v54")?)?;
+        let long = format!("{}.pdf", "é".repeat(70_000));
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO folders (id, account_id, remote_name, display_name, role) \
+             VALUES (1, 1, 'INBOX', 'Inbox', 'inbox'); \
+             INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size, \
+             from_addr, from_name, to_json, body_state) VALUES \
+             (10, 1, 1, 'Hello there', 1, 1, 1, 'bob@example.com', 'Bob', \
+              '[{\"email\":\"ann@example.org\"}]', 'fetched'), \
+             (11, 1, 2, 'Long', 1, 1, 1, 'carol@example.net', NULL, '[]', 'fetched'), \
+             (12, 1, 3, 'No body', 1, 1, 1, 'dan@example.net', 'Dan', '[]', 'none'); \
+             UPDATE messages_fts SET body_text = 'the quarterly numbers' WHERE rowid = 10; \
+             INSERT INTO attachments (message_id, part_id, filename, mime_type, size, is_inline) \
+             VALUES (10, '2', 'zebrafile-quarterly.pdf', 'application/pdf', 1, 0), \
+                    (10, '3', 'image001.png', 'image/png', 1, 1), \
+                    (10, '4', NULL, 'application/octet-stream', 1, 0), \
+                    (10, '5', '', 'application/octet-stream', 1, 0), \
+                    (10, '6', '   ', 'application/octet-stream', 1, 0), \
+                    (10, '7', 'Résumé.pdf', 'application/pdf', 1, 0);",
+        )?;
+        conn.execute(
+            "INSERT INTO attachments (message_id, part_id, filename, mime_type, size, is_inline) \
+             VALUES (11, '2', ?1, 'application/pdf', 1, 0)",
+            [&long],
+        )?;
+        let before_rows = fts_rows_four(&conn)?;
+        assert_eq!(
+            before_rows,
+            [
+                (
+                    10,
+                    "Hello there".to_owned(),
+                    "Bob bob@example.com".to_owned(),
+                    "[{\"email\":\"ann@example.org\"}] []".to_owned(),
+                    "the quarterly numbers".to_owned()
+                ),
+                (
+                    11,
+                    "Long".to_owned(),
+                    " carol@example.net".to_owned(),
+                    "[] []".to_owned(),
+                    String::new()
+                ),
+                (
+                    12,
+                    "No body".to_owned(),
+                    "Dan dan@example.net".to_owned(),
+                    "[] []".to_owned(),
+                    String::new()
+                ),
+            ]
+        );
+
+        run(&mut conn, MIGRATIONS)?;
+        let columns: Vec<String> = conn
+            .prepare("SELECT * FROM messages_fts LIMIT 0")?
+            .column_names()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            columns,
+            ["subject", "from_text", "to_text", "body_text", "attachment_names"]
+        );
+        let after = fts_rows(&conn)?;
+        let four: Vec<_> = after
+            .iter()
+            .map(|(id, s, f, t, b, _)| (*id, s.clone(), f.clone(), t.clone(), b.clone()))
+            .collect();
+        assert_eq!(four, before_rows, "rowids and the four columns are kept");
+        let names: Vec<(i64, &str)> = after.iter().map(|r| (r.0, r.5.as_str())).collect();
+        let cut: String = long.chars().take(65_536).collect();
+        assert_eq!(
+            names,
+            [
+                (10, "zebrafile-quarterly.pdf Résumé.pdf"),
+                (11, cut.as_str()),
+                (12, "")
+            ]
+        );
+        assert_eq!(cut.chars().count(), 65_536);
+
+        // The column filters keep their meaning, and a name word matches.
+        let hits = |q: &str| -> Result<Vec<i64>, rusqlite::Error> {
+            conn.prepare("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1 ORDER BY rowid")?
+                .query_map([q], |r| r.get(0))?
+                .collect()
+        };
+        assert_eq!(hits("subject : hello")?, [10]);
+        assert_eq!(hits("zebrafile")?, [10]);
+        assert_eq!(hits("resume")?, [10]);
+        assert!(hits("image001")?.is_empty(), "inline parts aren't indexed");
+
+        // The triggers: a new row starts with no names, a subject change keeps
+        // them, and a delete takes the row.
+        conn.execute(
+            "INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size) \
+             VALUES (13, 1, 4, 'New', 1, 1, 1)",
+            [],
+        )?;
+        conn.execute("UPDATE messages SET subject = 'Changed' WHERE id = 10", [])?;
+        conn.execute("DELETE FROM messages WHERE id = 12", [])?;
+        let names: Vec<(i64, String, String)> = fts_rows(&conn)?
+            .into_iter()
+            .filter(|r| r.0 != 11)
+            .map(|r| (r.0, r.1, r.5))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (
+                    10,
+                    "Changed".to_owned(),
+                    "zebrafile-quarterly.pdf Résumé.pdf".to_owned()
+                ),
+                (13, "New".to_owned(), String::new()),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A search index row before 0054: rowid, subject, from, to and body.
+    type FtsRowFour = (i64, String, String, String, String);
+
+    /// The four columns of the search index before 0054, by rowid.
+    fn fts_rows_four(conn: &Connection) -> Result<Vec<FtsRowFour>, rusqlite::Error> {
+        conn.prepare(
+            "SELECT rowid, subject, from_text, to_text, body_text FROM messages_fts ORDER BY rowid",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect()
+    }
+
+    #[test]
+    fn the_search_rebuild_on_20k_messages_prints_its_time() -> R {
+        // #1438: how long 0054 holds the write lock on a big mailbox. The
+        // guide is under 5 s on CI; the time is printed, not asserted, so a
+        // slow runner doesn't fail the build.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v54")?)?;
+        conn.execute_batch("BEGIN")?;
+        fill(&conn, 20_000)?;
+        conn.execute_batch(
+            "UPDATE messages_fts SET body_text = 'some body text of a downloaded message'; \
+             INSERT INTO attachments (message_id, part_id, filename, mime_type, size, is_inline) \
+             SELECT id, '2', 'report-' || id || '.pdf', 'application/pdf', 1, 0 FROM messages \
+             WHERE id % 2 = 0; \
+             COMMIT;",
+        )?;
+        let started = std::time::Instant::now();
+        run(&mut conn, MIGRATIONS)?;
+        println!("0054 on 20k messages: {:?}", started.elapsed());
+        let named: i64 = conn.query_row(
+            "SELECT count(*) FROM messages_fts WHERE attachment_names <> ''",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(named, 10_000);
         Ok(())
     }
 }

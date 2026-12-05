@@ -261,6 +261,11 @@ pub struct NewMessageHeader {
     pub has_attachments: bool,
     /// Short preview text.
     pub snippet: String,
+    /// The attachment file names the server reported with the header (IMAP
+    /// `BODYSTRUCTURE`, JMAP `attachments`; #1441), for search. Written to
+    /// the search index only while the message has no downloaded body: the
+    /// body's own attachment list wins over what the server said.
+    pub attachment_names: Vec<String>,
 }
 
 /// The flags the server now reports for a stored message, keyed by

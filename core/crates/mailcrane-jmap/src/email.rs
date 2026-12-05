@@ -41,6 +41,10 @@ pub struct JmapEmail {
     pub cc: Vec<JmapAddress>,
     pub subject: String,
     pub has_attachment: bool,
+    /// The file names in `attachments` (RFC 8621 §4.1.4) whose disposition
+    /// isn't `inline`, for search before the body is downloaded (#1441).
+    /// At most [`MAX_ATTACHMENT_NAMES`], each at most 1,024 characters.
+    pub attachment_names: Vec<String>,
     pub preview: String,
     /// The `X-Priority`, `Importance` and `Priority` header values as text
     /// (`header:…:asText`, RFC 8621 §4.1.2.3), for the sender's priority (#264).
@@ -99,12 +103,43 @@ const LIST_PROPERTIES: &[&str] = &[
     "cc",
     "subject",
     "hasAttachment",
+    // The file names, for search before the body is downloaded (#1441).
+    "attachments",
     "preview",
     // The sender's priority (#264), parsed by the core from these.
     "header:X-Priority:asText",
     "header:Importance:asText",
     "header:Priority:asText",
 ];
+
+/// Most attachment names kept per email (#1441).
+pub const MAX_ATTACHMENT_NAMES: usize = 100;
+
+/// The `EmailBodyPart` properties asked for with `attachments`: only what
+/// [`attachment_names`] reads (RFC 8621 §4.1.4; `bodyProperties`, §4.2).
+const ATTACHMENT_PROPERTIES: &[&str] = &["name", "disposition", "type"];
+
+/// The names of an email's `attachments` (RFC 8621 §4.1.4) that have one and
+/// whose disposition isn't `inline`, in the server's order: the parts the
+/// full parse files as named attachments (#1441).
+fn attachment_names(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| {
+                    !p.get("disposition")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| d.eq_ignore_ascii_case("inline"))
+                })
+                .filter_map(|p| p.get("name").and_then(Value::as_str))
+                .map(|n| clean(n, 1024))
+                .filter(|n| !n.trim().is_empty())
+                .take(MAX_ATTACHMENT_NAMES)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 fn clean(text: &str, max: usize) -> String {
     text.chars()
@@ -233,6 +268,7 @@ pub fn parse_emails(args: &Value) -> Result<Vec<JmapEmail>, JmapError> {
                     .get("hasAttachment")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                attachment_names: attachment_names(e.get("attachments")),
                 preview: clean(text("preview").unwrap_or_default(), 256),
                 priority_headers: [
                     text("header:X-Priority:asText").map(|v| clean(v, 64)),
@@ -372,6 +408,7 @@ pub async fn get_emails(
             "accountId": session.mail_account_id,
             "ids": ids,
             "properties": LIST_PROPERTIES,
+            "bodyProperties": ATTACHMENT_PROPERTIES,
         }),
         id: "g0".into(),
     }];
@@ -530,7 +567,45 @@ mod tests {
         assert_eq!(e.from[0].name.as_deref(), Some("Ana"));
         assert_eq!(e.to[0].name, None);
         assert_eq!(e.subject, "Hi  there", "no line breaks");
+        assert!(e.attachment_names.is_empty(), "no attachments property");
         assert_eq!(parse_emails(&json!({})), Err(JmapError::Malformed));
+    }
+
+    /// #1441: the names of the non-inline `attachments` that have one, in
+    /// the server's order, cleaned and capped like the other list text.
+    #[test]
+    fn attachment_names_parse() {
+        let long = "a".repeat(2000);
+        let args = json!({"list": [{"id": "M1", "attachments": [
+            {"name": "report.pdf", "disposition": "attachment", "type": "application/pdf"},
+            {"name": "logo.png", "disposition": "inline", "type": "image/png"},
+            {"name": "LOGO2.PNG", "disposition": "INLINE", "type": "image/png"},
+            {"name": null, "disposition": "attachment", "type": "text/plain"},
+            {"name": "   ", "type": "text/plain"},
+            {"name": "no-disposition.txt", "disposition": null, "type": "text/plain"},
+            {"name": "two\r\nlines.txt", "type": "text/plain"},
+            {"name": long, "type": "text/plain"},
+            {"type": "text/plain"}
+        ]}, {"id": "M2", "attachments": null}, {"id": "M3", "attachments": [
+            {"name": 5}
+        ]}]});
+        let list = parse_emails(&args).expect("parse");
+        assert_eq!(
+            list[0].attachment_names[..3],
+            ["report.pdf", "no-disposition.txt", "two  lines.txt"]
+        );
+        assert_eq!(list[0].attachment_names[3], "a".repeat(1024));
+        assert_eq!(list[0].attachment_names.len(), 4);
+        assert!(list[1].attachment_names.is_empty());
+        assert!(list[2].attachment_names.is_empty());
+
+        let many: Vec<Value> = (0..150)
+            .map(|i| json!({"name": format!("f{i}.txt"), "disposition": "attachment"}))
+            .collect();
+        let list = parse_emails(&json!({"list": [{"id": "M1", "attachments": many}]}))
+            .expect("parse");
+        assert_eq!(list[0].attachment_names.len(), MAX_ATTACHMENT_NAMES);
+        assert_eq!(list[0].attachment_names[99], "f99.txt");
     }
 
     fn session(entered: &str, api: &str, download: &str, upload: &str) -> Session {

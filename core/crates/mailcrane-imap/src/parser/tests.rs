@@ -162,6 +162,93 @@ fn fetch_headers_are_read() {
     assert_eq!(env.from.len(), 1);
     assert_eq!(env.to.first().and_then(|a| a.name.clone()), None);
     assert_eq!(env.message_id.as_deref(), Some(&b"<1@example.org>"[..]));
+    let names = d.attachment_names.expect("names");
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].filename, [("filename".to_string(), b"a.pdf".to_vec())]);
+    assert!(names[0].name.is_empty());
+}
+
+fn names_of(structure: &str) -> Vec<RawAttachmentName> {
+    let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {structure})\r\n");
+    let Untagged::Fetch(d) = fetch(&line) else {
+        panic!("expected FETCH: {structure}");
+    };
+    d.attachment_names.expect("names")
+}
+
+fn piece(k: &str, v: &str) -> (String, Vec<u8>) {
+    (k.to_owned(), v.as_bytes().to_vec())
+}
+
+/// #1441: the parameters that carry each attachment's file name, as sent,
+/// from parts the full parse files as attachments.
+#[test]
+fn structure_attachment_names_are_collected() {
+    let s = "((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\" \"NAME\" \"body.txt\") NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL)\
+        ((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 1 1)\
+         (\"IMAGE\" \"PNG\" (\"NAME\" \"logo.png\") \"<logo@x>\" NIL \"BASE64\" 4 NIL (\"INLINE\" (\"FILENAME\" \"logo.png\")) NIL) \"RELATED\")\
+        (\"APPLICATION\" \"PDF\" (\"NAME\" \"type.pdf\") NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME*0*\" \"UTF-8''R%C3%A9\" \"Filename*1*\" \"sum%C3%A9.pdf\" \"SIZE\" \"4\")) NIL)\
+        (\"APPLICATION\" \"OCTET-STREAM\" (\"name\" \"=?UTF-8?Q?a?=\") NIL NIL \"BASE64\" 4)\
+        (\"IMAGE\" \"JPEG\" (\"NAME\" \"cid.jpg\") \"<c@x>\" NIL \"BASE64\" 4)\
+        (\"TEXT\" \"CSV\" (\"NAME\" \"no-disposition.csv\") NIL NIL \"7BIT\" 1 1)\
+        (\"APPLICATION\" \"ZIP\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" NIL) NIL)\
+        (\"APPLICATION\" \"X-ODD\" (\"NAMES\" \"not-a-name\") NIL NIL \"BASE64\" 4 NIL (\"X-UNKNOWN\" (\"FILENAME\" \"odd.bin\")) NIL)\
+        (\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"inner.pdf\")) NIL) 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"fwd.eml\")) NIL) \
+        \"MIXED\")";
+    let names = names_of(s);
+    assert_eq!(
+        names,
+        [
+            RawAttachmentName {
+                filename: vec![
+                    piece("filename*0*", "UTF-8''R%C3%A9"),
+                    piece("filename*1*", "sum%C3%A9.pdf"),
+                ],
+                name: vec![piece("name", "type.pdf")],
+            },
+            RawAttachmentName {
+                filename: Vec::new(),
+                name: vec![piece("name", "=?UTF-8?Q?a?=")],
+            },
+            RawAttachmentName {
+                filename: vec![piece("filename", "odd.bin")],
+                name: Vec::new(),
+            },
+            RawAttachmentName {
+                filename: vec![piece("filename", "fwd.eml")],
+                name: Vec::new(),
+            },
+        ],
+        "not text or an inline part, not one with a body id and no \
+         disposition, not inside an attached message"
+    );
+    assert!(names_of("(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)").is_empty());
+}
+
+/// #1441: at most 100 names, and a name longer than 1,024 bytes as sent is
+/// left out, not cut, so a cut encoded word never reaches the decoder.
+#[test]
+fn structure_attachment_names_are_capped() {
+    let part = |i: usize| {
+        format!("(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"f{i}.pdf\")) NIL)")
+    };
+    let many: String = (0..150).map(part).collect();
+    let names = names_of(&format!("({many} \"MIXED\")"));
+    assert_eq!(names.len(), MAX_ATTACHMENT_NAMES);
+    assert_eq!(names[99].filename, [piece("filename", "f99.pdf")]);
+
+    let fits = "a".repeat(MAX_ATTACHMENT_NAME_BYTES - 4);
+    let over = "b".repeat(MAX_ATTACHMENT_NAME_BYTES - 3);
+    let s = format!(
+        "((\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"{fits}.pdf\")) NIL)\
+         (\"APPLICATION\" \"PDF\" (\"NAME\" \"short.pdf\") NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME*0\" \"{over}\" \"FILENAME*1\" \".pdf\")) NIL)\
+         (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"{over}x.pdf\")) NIL) \"MIXED\")"
+    );
+    let names = names_of(&s);
+    assert_eq!(names.len(), 2, "the third has nothing left");
+    assert_eq!(names[0].filename[0].1.len(), MAX_ATTACHMENT_NAME_BYTES);
+    assert!(names[1].filename.is_empty());
+    assert_eq!(names[1].name, [piece("name", "short.pdf")]);
 }
 
 #[test]

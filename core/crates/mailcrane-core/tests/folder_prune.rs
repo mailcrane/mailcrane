@@ -111,6 +111,7 @@ async fn folders_gone_from_the_server_are_removed_and_standard_ones_rematched() 
             in_reply_to: None,
             references_json: "[]".into(),
             thread_id: None,
+            attachment_names: Vec::new(),
         })
         .expect("message");
     let rule = store

@@ -299,6 +299,7 @@ fn header_for(folder: FolderId, uid: u32, path: &str, raw: &[u8], date: i64) -> 
         // Both are set from the body by `save_body`.
         has_attachments: false,
         snippet: String::new(),
+        attachment_names: Vec::new(),
     }
 }
 

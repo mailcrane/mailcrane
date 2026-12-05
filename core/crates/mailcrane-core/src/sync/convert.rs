@@ -227,6 +227,11 @@ pub(crate) fn header_row(folder: FolderId, data: &FetchData) -> Option<NewMessag
         keywords_json: json_strings(&keywords),
         has_attachments: data.has_attachment.unwrap_or(false),
         snippet: String::new(),
+        attachment_names: data
+            .attachment_names
+            .as_deref()
+            .map(super::attachment_names::decode_names)
+            .unwrap_or_default(),
     })
 }
 
@@ -288,6 +293,7 @@ pub(crate) fn jmap_header_row(folder: FolderId, e: &mailcrane_jmap::JmapEmail) -
         keywords_json: json_strings(&keywords),
         has_attachments: e.has_attachment,
         snippet: jmap_snippet(&e.preview),
+        attachment_names: e.attachment_names.clone(),
     }
 }
 

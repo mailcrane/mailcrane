@@ -64,6 +64,9 @@ pub struct FetchData {
     pub envelope: Option<Envelope>,
     /// Whether `BODYSTRUCTURE` has a part marked as an attachment.
     pub has_attachment: Option<bool>,
+    /// The file names `BODYSTRUCTURE` gives, as sent (#1441). `Some` with
+    /// `BODYSTRUCTURE`, even when it has none.
+    pub attachment_names: Option<Vec<RawAttachmentName>>,
     /// `BODY[HEADER.FIELDS (...)]`: the raw header lines.
     pub header_fields: Option<Vec<u8>>,
     /// `BODY[]`: the whole raw message.
@@ -72,6 +75,83 @@ pub struct FetchData {
     /// merges copies, the last copy with FLAGS brings its own (none if it had
     /// none) and a later copy with only MODSEQ updates it (`fetch::next_modseq`).
     pub modseq: Option<u64>,
+}
+
+/// Most file names kept from one message's `BODYSTRUCTURE` (#1441).
+pub const MAX_ATTACHMENT_NAMES: usize = 100;
+/// Most bytes, as sent, of one file name's parameters (#1441). A longer
+/// name is left out rather than cut, as a cut encoded name can't be decoded.
+pub const MAX_ATTACHMENT_NAME_BYTES: usize = 1024;
+
+/// One part's file name as `BODYSTRUCTURE` gives it (#1441): the parameters
+/// that can carry it, as sent, so they can be decoded like the full parse
+/// decodes the part's header (RFC 2231 pieces, RFC 2047 encoded words).
+/// Keys are lower-cased.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RawAttachmentName {
+    /// The disposition's `filename` parameters: `filename`, `filename*`,
+    /// `filename*0`, `filename*1*`, … (RFC 2183 §2.3, RFC 2231).
+    pub filename: Vec<(String, Vec<u8>)>,
+    /// The body parameters' `name` ones, the same way (RFC 2045 §5.1).
+    pub name: Vec<(String, Vec<u8>)>,
+}
+
+/// The parameters of `list` (`body-fld-param`, RFC 9051 §9) named `key` or
+/// `key*…`, keys lower-cased, in the order sent. A NIL value is skipped.
+fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
+    let Some(Value::List(pairs)) = list else {
+        return Vec::new();
+    };
+    pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter_map(|kv| match kv {
+            [Value::Text(k), Value::Text(v)] => {
+                let k = String::from_utf8_lossy(k).to_ascii_lowercase();
+                let ours = k == key || k.strip_prefix(key).is_some_and(|r| r.starts_with('*'));
+                ours.then(|| (k, v.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// What [`structure`] finds.
+#[derive(Default)]
+struct Found {
+    attached: bool,
+    names: Vec<RawAttachmentName>,
+}
+
+impl Found {
+    /// Keeps a single part's file name if the part is an attachment: its
+    /// disposition isn't `INLINE`, or it has none and is neither text nor
+    /// marked with a body id (the parts a reader shows in place).
+    fn keep_name(&mut self, items: &[Value], disposition: Option<&[Value]>) {
+        if self.names.len() >= MAX_ATTACHMENT_NAMES {
+            return;
+        }
+        match disposition {
+            Some(d) if d.first().is_some_and(|k| k.text_is("INLINE")) => return,
+            Some(_) => {}
+            None if items.first().is_some_and(|t| t.text_is("TEXT"))
+                || matches!(items.get(3), Some(Value::Text(_))) =>
+            {
+                return
+            }
+            None => {}
+        }
+        let filename = named_params(disposition.and_then(|d| d.get(1)), "filename");
+        let name = named_params(items.get(2), "name");
+        let size = |p: &[(String, Vec<u8>)]| p.iter().map(|(_, v)| v.len()).sum::<usize>();
+        let fits = |p: &[(String, Vec<u8>)]| size(p) <= MAX_ATTACHMENT_NAME_BYTES;
+        let filename = if fits(&filename) { filename } else { Vec::new() };
+        let name = if fits(&name) { name } else { Vec::new() };
+        if !filename.is_empty() || !name.is_empty() {
+            self.names.push(RawAttachmentName { filename, name });
+        }
+    }
 }
 
 /// A generic parenthesised value.
@@ -132,9 +212,9 @@ fn envelope(value: &Value) -> Result<Envelope, ()> {
     })
 }
 
-/// Checks the shape of a `BODYSTRUCTURE` and reports whether any part is
-/// marked `ATTACHMENT`.
-fn structure(value: &Value, depth: usize) -> Result<bool, ()> {
+/// Checks the shape of a `BODYSTRUCTURE`, notes in `found` whether any part
+/// is marked `ATTACHMENT`, and collects the attachments' file names.
+fn structure(value: &Value, depth: usize, found: &mut Found) -> Result<(), ()> {
     if depth > MAX_DEPTH {
         return Err(());
     }
@@ -147,12 +227,11 @@ fn structure(value: &Value, depth: usize) -> Result<bool, ()> {
             .iter()
             .take_while(|i| matches!(i, Value::List(_)))
             .count();
-        let mut attached = false;
         for item in items.iter().take(bodies) {
-            attached |= structure(item, depth + 1)?;
+            structure(item, depth + 1, found)?;
         }
         match items.get(bodies) {
-            Some(Value::Text(_)) => Ok(attached),
+            Some(Value::Text(_)) => Ok(()),
             _ => Err(()),
         }
     } else {
@@ -164,10 +243,25 @@ fn structure(value: &Value, depth: usize) -> Result<bool, ()> {
         if !matches!(items.get(1), Some(Value::Text(_))) {
             return Err(());
         }
-        Ok(items.iter().skip(7).any(|item| match item {
+        found.attached |= items.iter().skip(7).any(|item| match item {
             Value::List(d) => d.first().is_some_and(|k| k.text_is("ATTACHMENT")),
             _ => false,
-        }))
+        });
+        // The disposition (`body-fld-dsp`, RFC 9051 §9): after the
+        // type-specific fields and the MD5, a type and a parameter list.
+        // A `message/rfc822` part's envelope and body are longer lists.
+        let disposition = items.iter().skip(7).find_map(|item| match item {
+            Value::List(d)
+                if d.len() == 2
+                    && matches!(d[0], Value::Text(_))
+                    && matches!(d[1], Value::List(_) | Value::Nil) =>
+            {
+                Some(d.as_slice())
+            }
+            _ => None,
+        });
+        found.keep_name(items, disposition);
+        Ok(())
     }
 }
 
@@ -313,7 +407,10 @@ impl Cursor<'_> {
                 }
                 "BODYSTRUCTURE" | "BODY" => {
                     let value = self.value(0, &mut nodes)?;
-                    data.has_attachment = Some(structure(&value, 0).map_err(|()| self.err())?);
+                    let mut found = Found::default();
+                    structure(&value, 0, &mut found).map_err(|()| self.err())?;
+                    data.has_attachment = Some(found.attached);
+                    data.attachment_names = Some(found.names);
                 }
                 "BODY[]" => data.body = self.nstring_value()?,
                 // RFC 7162 §3.1.4.1 and §7: `MODSEQ (<number>)`.

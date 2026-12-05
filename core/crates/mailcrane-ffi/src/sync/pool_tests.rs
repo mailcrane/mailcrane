@@ -375,6 +375,7 @@ fn an_open_saves_its_body_while_a_sync_holds_the_lock_and_writes() {
                             keywords_json: "[]".into(),
                             has_attachments: false,
                             snippet: String::new(),
+                            attachment_names: Vec::new(),
                         }
                     })
                     .collect();

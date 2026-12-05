@@ -728,6 +728,7 @@ fn stored_header(store: &Store, folder: FolderId, uid: u32) -> MessageId {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: Vec::new(),
         })
         .expect("header")
 }

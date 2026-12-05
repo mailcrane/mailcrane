@@ -312,6 +312,7 @@ async fn a_move_into_a_folder_gone_from_the_server_is_undone_and_reported() {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: Vec::new(),
         })
         .expect("message");
     store

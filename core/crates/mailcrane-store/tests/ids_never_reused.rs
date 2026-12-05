@@ -117,6 +117,7 @@ fn removing_the_newest_message_through_the_store_never_hands_its_id_to_new_mail(
         keywords_json: "[]".into(),
         has_attachments: false,
         snippet: String::new(),
+        attachment_names: Vec::new(),
     };
     store.upsert_message_header(&header(1))?;
     let newest = store.upsert_message_header(&header(2))?;

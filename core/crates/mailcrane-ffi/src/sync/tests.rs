@@ -672,6 +672,7 @@ fn a_local_only_account_never_connects() {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: Vec::new(),
         })
         .expect("message");
     drop(store);
@@ -1904,6 +1905,7 @@ fn no_longer_new_returns_only_mail_known_read_and_nothing_past_the_cap() {
                 keywords_json: "[]".into(),
                 has_attachments: false,
                 snippet: String::new(),
+                attachment_names: Vec::new(),
             })
             .expect("message")
     };

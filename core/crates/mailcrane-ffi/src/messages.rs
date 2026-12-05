@@ -1259,6 +1259,7 @@ mod tests {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: "Hello".into(),
+            attachment_names: Vec::new(),
         }
     }
 

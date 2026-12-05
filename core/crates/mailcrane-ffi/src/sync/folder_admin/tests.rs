@@ -243,6 +243,7 @@ fn deleting_a_folder_undoes_the_moves_queued_into_it() {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: Vec::new(),
         })
         .expect("message");
     store

@@ -93,6 +93,7 @@ fn stored(store: &Store, folder: FolderId, raw: &[u8]) -> MessageId {
             keywords_json: "[]".into(),
             has_attachments: true,
             snippet: String::new(),
+            attachment_names: Vec::new(),
         })
         .expect("header");
     store.store_body(id, raw, 1_000).expect("body");

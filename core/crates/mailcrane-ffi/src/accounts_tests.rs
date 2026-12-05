@@ -106,6 +106,7 @@ fn message(store: &Store, folder: FolderId, uid: u32, date: i64, seen: bool) {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: Vec::new(),
         })
         .expect("message");
 }
