@@ -368,16 +368,21 @@ pub struct AttachmentInfo {
 pub enum MessageBody {
     /// Plain text. Show it as text, never as HTML.
     Plain {
-        /// The text.
+        /// The text: the new text only when [`MessageBody::Plain::quoted`] is set.
         text: String,
+        /// The quoted tail of a reply, folded until the reader asks for it
+        /// (#1376). `None` when there's none, or nothing but a quote.
+        #[uniffi(default = None)]
+        quoted: Option<String>,
     },
     /// A complete HTML document: the sanitised message HTML with a strict
     /// Content-Security-Policy. Show it only in a web view with JavaScript
     /// off and network loads blocked unless remote content was allowed.
     Html {
-        /// The document.
+        /// The document: the new text only when [`MessageBody::Html::quoted_html`] is set.
         html: String,
         /// Remote images that were removed because remote content is off.
+        /// This and the other counts and lists cover both documents.
         remote_blocked: u32,
         /// Tracking pixels removed (in both modes).
         trackers_removed: u32,
@@ -388,6 +393,12 @@ pub enum MessageBody {
         /// preview (M5-07). At most 500.
         #[uniffi(default = [])]
         links: Vec<LinkText>,
+        /// The quoted tail of a reply as a second complete document, with the
+        /// same Content-Security-Policy and remote setting, folded until the
+        /// reader asks for it (#1376). Sanitised on its own. `None` when
+        /// there's none, nothing but a quote, or the HTML is shown as text.
+        #[uniffi(default = None)]
+        quoted_html: Option<String>,
     },
     /// The body has not been downloaded yet; call `SyncEngine::fetch_body`.
     NotDownloaded,
@@ -914,6 +925,7 @@ fn get_message_with(
             // Better to show the source as text than nothing.
             ProtectedBody::Unprotected => MessageBody::Plain {
                 text: plain_text(&String::from_utf8_lossy(&raw)),
+                quoted: None,
             },
             body => protected_body(body, protected.entity, allow_remote),
         },
@@ -1018,11 +1030,15 @@ fn protected_body(
         (ProtectedBody::Entity(_), Some(inner)) => {
             render_body(inner.html_or_plain_html(), inner.text_plain, allow_remote)
         }
-        (ProtectedBody::Entity(bytes) | ProtectedBody::Text(bytes), _) => MessageBody::Plain {
-            text: plain_text(&String::from_utf8_lossy(bytes)),
-        },
+        (ProtectedBody::Entity(bytes) | ProtectedBody::Text(bytes), _) => {
+            // Folded as an unencrypted reply is (#1376).
+            let (text, quoted) =
+                mailcrane_mime::split_plain_quote(&plain_text(&String::from_utf8_lossy(bytes)));
+            MessageBody::Plain { text, quoted }
+        }
         (ProtectedBody::Unprotected, _) => MessageBody::Plain {
             text: String::new(),
+            quoted: None,
         },
     }
 }
@@ -1030,6 +1046,10 @@ fn protected_body(
 /// The body to show from a parsed message's text: HTML, sanitised into a document, else plain.
 /// Callers pass [`mailcrane_mime::ParsedMessage::html_or_plain_html`], so a plain part that
 /// holds an HTML document goes through the same sanitiser as a `text/html` one (#1246).
+///
+/// A reply's trailing quote is split off to be folded (#1376). Each HTML part goes through the
+/// sanitiser on its own, and the counts and lists cover both, so a tracker or remote image in
+/// the quote still shows in the chip and the banner.
 fn render_body(
     text_html: Option<mailcrane_mime::UnsanitisedHtml>,
     text_plain: Option<String>,
@@ -1041,25 +1061,52 @@ fn render_body(
                 allow_remote_content: allow_remote,
                 cid_url,
             };
-            let clean = sanitize_html(&html, &opts);
+            let (new_text, quote) = mailcrane_mime::split_html_quote(&html);
+            let clean = sanitize_html(&new_text, &opts);
+            let quoted = quote.map(|q| sanitize_html(&q, &opts));
+            let mut remote_blocked = clean.remote_resources_blocked;
+            let mut trackers_removed = clean.trackers_removed;
+            let mut trackers: Vec<TrackerInfo> =
+                clean.trackers.into_iter().map(TrackerInfo::from).collect();
+            let mut links = clean.links;
+            let quoted_html = quoted.map(|q| {
+                remote_blocked = remote_blocked.saturating_add(q.remote_resources_blocked);
+                trackers_removed = trackers_removed.saturating_add(q.trackers_removed);
+                for hit in q.trackers.into_iter().map(TrackerInfo::from) {
+                    // One per domain across both parts, a known service's name kept.
+                    match trackers.iter_mut().find(|t| t.domain == hit.domain) {
+                        Some(seen) => {
+                            if seen.service.is_none() {
+                                seen.service = hit.service;
+                            }
+                        }
+                        None => trackers.push(hit),
+                    }
+                }
+                links.extend(q.links);
+                html_document(&q.html, allow_remote)
+            });
+            links.truncate(mailcrane_mime::MAX_LINKS);
             MessageBody::Html {
                 html: html_document(&clean.html, allow_remote),
-                remote_blocked: clean.remote_resources_blocked,
-                trackers_removed: clean.trackers_removed,
-                trackers: clean.trackers.into_iter().map(TrackerInfo::from).collect(),
-                links: clean
-                    .links
+                remote_blocked,
+                trackers_removed,
+                trackers,
+                links: links
                     .into_iter()
                     .map(|l| LinkText {
                         href: l.href,
                         text: one_line(&l.text),
                     })
                     .collect(),
+                quoted_html,
             }
         }
-        None => MessageBody::Plain {
-            text: plain_text(text_plain.as_deref().unwrap_or_default()),
-        },
+        None => {
+            let text = plain_text(text_plain.as_deref().unwrap_or_default());
+            let (text, quoted) = mailcrane_mime::split_plain_quote(&text);
+            MessageBody::Plain { text, quoted }
+        }
     }
 }
 
@@ -1493,12 +1540,158 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_reply_folds_its_trailing_quote() {
+        // #1376: the attribution and quote are split off, the new text kept.
+        let (_dir, path, folder) = setup();
+        let id = with_body(
+            &path,
+            folder,
+            1,
+            &fixture("mime", "quote-plain-trailing.eml"),
+        );
+        let m = get_message(path, id, false).expect("message");
+        let MessageBody::Plain { text, quoted } = &m.body else {
+            panic!("expected plain text, got {:?}", m.body);
+        };
+        assert_eq!(text, "Thanks!");
+        assert_eq!(
+            quoted.as_deref().map(|q| q.replace("\r\n", "\n")).as_deref(),
+            Some(
+                "On Tue, 1 Dec 2026, Ben <ben@example.org> wrote:\n> line 1\n>> older line\n>line 3"
+            )
+        );
+    }
+
+    #[test]
+    fn plain_replies_with_no_trailing_quote_show_whole() {
+        let (_dir, path, folder) = setup();
+        for (uid, name) in [
+            (1, "quote-plain-inline.eml"),
+            (2, "quote-plain-only.eml"),
+            (3, "quote-plain-then-signature.eml"),
+        ] {
+            let id = with_body(&path, folder, uid, &fixture("mime", name));
+            let m = get_message(path.clone(), id, false).expect("message");
+            let MessageBody::Plain { text, quoted } = &m.body else {
+                panic!("{name}: expected plain text, got {:?}", m.body);
+            };
+            assert_eq!(*quoted, None, "{name}");
+            assert!(
+                text.contains("> line 1") || text.contains("> question"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_html_reply_folds_its_quote_and_counts_both_parts() {
+        // #1376: a tracker in the new text and one in the quote, a remote image
+        // and a link in the quote: the counts and lists cover both documents.
+        let (_dir, path, folder) = setup();
+        let id = with_body(&path, folder, 1, &fixture("mime", "quote-html-gmail.eml"));
+        let m = get_message(path.clone(), id, false).expect("message");
+        let MessageBody::Html {
+            html,
+            remote_blocked,
+            trackers_removed,
+            trackers,
+            links,
+            quoted_html,
+        } = &m.body
+        else {
+            panic!("expected HTML, got {:?}", m.body);
+        };
+        let quoted = quoted_html.as_deref().expect("the quote is folded");
+        assert!(
+            html.contains("Thanks!") && !html.contains("line 1"),
+            "{html}"
+        );
+        assert!(
+            quoted.contains("line 1") && !quoted.contains("Thanks!"),
+            "{quoted}"
+        );
+        // Both are complete documents with the same policy.
+        for doc in [html.as_str(), quoted] {
+            assert!(doc.starts_with("<!DOCTYPE html>"), "{doc}");
+            assert!(
+                doc.contains("content=\"default-src 'none'; img-src"),
+                "{doc}"
+            );
+            assert!(!doc.contains("data: https:"), "{doc}");
+        }
+        assert_eq!(*trackers_removed, 2);
+        assert_eq!(
+            trackers
+                .iter()
+                .map(|t| t.domain.as_str())
+                .collect::<Vec<_>>(),
+            ["track.example.com", "track.example.net"]
+        );
+        assert_eq!(*remote_blocked, 1);
+        assert_eq!(
+            links.iter().map(|l| l.href.as_str()).collect::<Vec<_>>(),
+            ["https://example.com/new", "https://example.net/old"]
+        );
+        // With remote content allowed, the quote's image loads too.
+        let m = get_message(path, id, true).expect("message");
+        let MessageBody::Html {
+            remote_blocked,
+            quoted_html,
+            ..
+        } = &m.body
+        else {
+            panic!("expected HTML, got {:?}", m.body);
+        };
+        assert_eq!(*remote_blocked, 0);
+        assert!(quoted_html
+            .as_deref()
+            .is_some_and(|q| q.contains("img.example.net/photo.png")));
+    }
+
+    #[test]
+    fn html_that_is_not_folded_has_no_quote() {
+        let (_dir, path, folder) = setup();
+        let id = with_body(&path, folder, 1, &fixture("mime", "html-only.eml"));
+        let m = get_message(path, id, false).expect("message");
+        let MessageBody::Html { quoted_html, .. } = &m.body else {
+            panic!("expected HTML, got {:?}", m.body);
+        };
+        assert_eq!(*quoted_html, None);
+    }
+
+    #[test]
+    fn html_too_deep_to_sanitise_is_shown_whole_with_no_quote() {
+        // #1376 path table: past the sanitiser's nesting limit the reply is
+        // shown as text whole, its quote included, never split.
+        let (_dir, path, folder) = setup();
+        let raw = format!(
+            "Subject: t
+Content-Type: text/html
+
+<p>Thanks!</p><blockquote>{}deep{}</blockquote>
+",
+            "<div>".repeat(1100),
+            "</div>".repeat(1100)
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let m = get_message(path, id, false).expect("message");
+        let MessageBody::Html {
+            html, quoted_html, ..
+        } = &m.body
+        else {
+            panic!("expected HTML, got {:?}", m.body);
+        };
+        assert_eq!(*quoted_html, None);
+        assert!(html.contains("Thanks!") && html.contains("deep"));
+    }
+
+    #[test]
     fn plain_text_message() {
         let (_dir, path, folder) = setup();
         let id = with_body(&path, folder, 1, &fixture("mime", "plain-ascii.eml"));
         let m = get_message(path, id, false).expect("message");
         match &m.body {
-            MessageBody::Plain { text } => assert!(text.starts_with("Hello Bob,")),
+            MessageBody::Plain { text, .. } => assert!(text.starts_with("Hello Bob,")),
             other => panic!("expected plain text, got {other:?}"),
         }
         assert_eq!(m.to.len(), 1);
@@ -2397,7 +2590,8 @@ b@example.net"
         assert_eq!(
             m.body,
             MessageBody::Plain {
-                text: String::new()
+                text: String::new(),
+                quoted: None,
             }
         );
     }
@@ -2623,7 +2817,7 @@ b@example.net"
                 }),
                 "{name}"
             );
-            let MessageBody::Plain { text } = &m.body else {
+            let MessageBody::Plain { text, .. } = &m.body else {
                 panic!("{name}: {:?}", m.body);
             };
             assert!(text.contains(canary), "{name}");
@@ -2786,7 +2980,7 @@ b@example.net"
                 Some(CryptoCoverage::Partial),
                 "{name}"
             );
-            let MessageBody::Plain { text } = &m.body else {
+            let MessageBody::Plain { text, .. } = &m.body else {
                 panic!("{name}: {:?}", m.body);
             };
             assert!(text.contains(signed), "{name}: {text}");
@@ -2908,7 +3102,7 @@ b@example.net"
         let (_dir, path, folder) = setup();
         let text = "<bodyshop@example.org> wrote:\r\n> See you";
         let body = body_of(&path, folder, 1, &labelled("text/plain", text));
-        let MessageBody::Plain { text } = &body else {
+        let MessageBody::Plain { text, .. } = &body else {
             panic!("expected plain text, got {body:?}");
         };
         assert!(text.starts_with("<bodyshop@example.org> wrote:"), "{text}");

@@ -33,4 +33,8 @@
     <string name="message_delete_forever_text">It\'s in Trash, so it will be deleted for good. This can\'t be undone.</string>
     <!-- The "Open this file?" dialog names the sender's own name for the file when it differs from the saved one (#1264). -->
     <string name="attachment_risky_sent_as">Sent as “%1$s”.</string>
+    <!-- Button under a reply's new text that shows the quoted earlier messages folded below it (#1376). -->
+    <string name="message_show_quoted">Show quoted text</string>
+    <!-- The same button once the quoted text is shown: folds it again (#1376). -->
+    <string name="message_hide_quoted">Hide quoted text</string>
 </resources>

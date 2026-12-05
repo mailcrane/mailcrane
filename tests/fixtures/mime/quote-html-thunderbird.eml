@@ -1,0 +1,15 @@
+From: Ann Example <ann@example.org>
+To: Ben <ben@example.org>
+Subject: Re: Lunch
+Date: Tue, 01 Dec 2026 10:00:00 +0000
+Message-ID: <quote-html-thunderbird@example.org>
+In-Reply-To: <ben-1@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><head></head><body>
+<p>Thanks!</p>
+<div class="moz-cite-prefix">On 01/12/2026 09:00, Ben wrote:<br></div>
+<blockquote type="cite" cite="mid:ben-1@example.org">line 1</blockquote>
+<br>
+</body></html>
