@@ -189,6 +189,63 @@ fn filters_narrow_results() {
     assert_eq!(only_inbox.len(), 2);
 }
 
+/// A folder of the fixture's account, named `name` on the server and here.
+fn named_folder(f: &Fixture, name: &str) -> FolderId {
+    f.store
+        .upsert_folder(&mailcrane_store::NewFolder {
+            account_id: f.account,
+            remote_name: name.into(),
+            display_name: name.into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: Some(1),
+            uidnext: Some(1),
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("folder")
+}
+
+/// #1667: `in:` and `account:` are plain substring matches, as server
+/// search's scope check (`FolderSyncer::in_scope`) is: `%`, `_` and `\` in
+/// what was typed are letters, not LIKE wildcards or an escape.
+#[test]
+fn in_and_account_take_what_was_typed_literally() {
+    let f = fixture();
+    let percent = named_folder(&f, "Sale 50%");
+    let underscore = named_folder(&f, "a_b");
+    let other = named_folder(&f, "axb");
+    let backslash = named_folder(&f, r"C:\Mail");
+    add(&f, percent, 1, "Percent", "x@example.org", 4);
+    add(&f, underscore, 1, "Underscore", "x@example.org", 3);
+    add(&f, other, 1, "Other", "x@example.org", 2);
+    add(&f, backslash, 1, "Backslash", "x@example.org", 1);
+
+    let all = ["Percent", "Underscore", "Other", "Backslash"];
+    // The account is "Me" <me@example.org>: neither has a % or "m" then "_".
+    let cases: [(&str, &[&str]); 8] = [
+        ("in:%", &["Percent"]),
+        ("in:a_b", &["Underscore"]),
+        (r"in:c:\mail", &["Backslash"]),
+        (r"in:\", &["Backslash"]),
+        (r"in:\_", &[]),
+        ("account:%", &[]),
+        ("account:m_", &[]),
+        ("account:me@", &all),
+    ];
+    // Every case is checked before failing, so a failure lists them all.
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(query, want)| {
+            let got = subjects(&f, query);
+            (got != *want).then(|| format!("{query}: got {got:?}, want {want:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `cargo test -p mailcrane-core --release -- --ignored fifty_thousand`
 #[test]
 #[ignore = "timing test; run in release mode"]
