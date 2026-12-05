@@ -46,3 +46,7 @@ runs:
     - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       with:
         cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+        # Drops stale files from Gradle User Home before it's saved (#1540). This is the action's
+        # default, written here so it isn't lost by accident; it shrinks each entry, but the entries
+        # each push to main saves pile up all the same, and cache-warm.yml's prune job deletes those.
+        cache-cleanup: on-success
