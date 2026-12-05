@@ -41,7 +41,11 @@ if ($args[0] -eq 'api' -and $args[1] -eq '-X' -and $args[2] -eq 'PATCH') {
     $id = [int](($args[3] -split '/')[-1])
     $ref = ($args | Where-Object { $_ -like 'body=@*' } | Select-Object -First 1).Substring(6)
     $body = [IO.File]::ReadAllText($ref)
-    Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'calls.txt') -Value "PATCH $id $body"
+    # Retried, then exit 97: a lost call line fails the run rather than reading as "no call" (#1634).
+    for ($try = 1; $try -le 10; $try++) {
+        try { [IO.File]::AppendAllText($env:FAKE_CALLS, "PATCH $id $body`r`n"); break } catch { Start-Sleep -Milliseconds 50 }
+    }
+    if ($try -gt 10) { [Console]::Error.WriteLine("fake: couldn't write the calls file (PATCH $id)"); exit 97 }
     $lines = Get-Content -LiteralPath $file | ForEach-Object {
         $c = $_ | ConvertFrom-Json
         if ($c.id -eq $id) { $c.body = $body }
@@ -53,13 +57,17 @@ if ($args[0] -eq 'api' -and $args[1] -eq '-X' -and $args[2] -eq 'PATCH') {
 exit 1
 '@
 
+$caseCount = 0
 function Invoke-Prefix([string[]] $Arguments) {
     $env:REVIEW_PREFIX_GH = $fake
     $env:FAKE_DIR = $dir
-    Remove-Item -Force (Join-Path $dir 'calls.txt') -ErrorAction SilentlyContinue
+    # A fresh calls file per case, so a case never reads the calls of an earlier one (#1634).
+    $script:caseCount++
+    $env:FAKE_CALLS = Join-Path $dir "calls-$($script:caseCount).txt"
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
-    $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') -Raw } else { '' }
-    [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
+    $code = $LASTEXITCODE
+    $calls = if (Test-Path $env:FAKE_CALLS) { Get-Content $env:FAKE_CALLS -Raw } else { '' }
+    [pscustomobject]@{ Code = $code; Out = ($out -join "`n"); Calls = $calls }
 }
 
 # 1. Neither -Since nor -ReviewId: refused, so nothing older can be touched by accident.

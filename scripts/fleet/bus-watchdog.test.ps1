@@ -32,7 +32,12 @@ exit 1
 '@
 $start = Join-Path $dir 'start.ps1'
 Set-Content -LiteralPath $start -Encoding utf8 -Value @'
-Add-Content (Join-Path $env:FAKE_DIR 'starts.txt') 'start'
+# Retried 10 times, 50 ms apart (#1634). If it still fails, the fake exits 97, and bus-watchdog.log
+# records "exited 97", which tells a lost line from a start that never happened.
+for ($try = 1; $try -le 10; $try++) {
+    try { [IO.File]::AppendAllText((Join-Path $env:FAKE_DIR 'starts.txt'), "start`r`n"); break } catch { Start-Sleep -Milliseconds 50 }
+}
+if ($try -gt 10) { [Console]::Error.WriteLine("fake: couldn't write starts.txt"); exit 97 }
 'synapse: bus started in the background'
 exit 0
 '@
