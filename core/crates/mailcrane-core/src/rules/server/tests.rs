@@ -388,6 +388,42 @@ fn srv_targets_never_cross_a_public_suffix() {
             "SIEVE.example.co.uk.",
             true,
         ),
+        // A private suffix our lists miss, under a listed TLD: the
+        // registrable domain they give (`pythonanywhere.com`) spans tenants,
+        // so only the IMAP host's parent counts (#1553 review).
+        (
+            "mail.alice.pythonanywhere.com",
+            "example.net",
+            "mallory.pythonanywhere.com",
+            false,
+        ),
+        (
+            "mail.alice.pythonanywhere.com",
+            "example.net",
+            "pythonanywhere.com",
+            false,
+        ),
+        (
+            "mail.alice.pythonanywhere.com",
+            "example.net",
+            "sieve.alice.pythonanywhere.com",
+            true,
+        ),
+        ("mail.example.waw.pl", "example.net", "evil.waw.pl", false),
+        ("mail.example.waw.pl", "example.net", "waw.pl", false),
+        // Never wider than the parent: a sibling of the parent isn't trusted.
+        (
+            "imap.mail.example.com",
+            "example.net",
+            "sieve.example.com",
+            false,
+        ),
+        (
+            "imap.mail.example.com",
+            "example.net",
+            "sieve.mail.example.com",
+            true,
+        ),
         (
             "Imap.Example.Co.Uk.",
             "example.net",
@@ -569,6 +605,27 @@ async fn endpoints_skip_a_target_across_a_public_suffix() {
             ("sieve.example.co.uk".to_string(), 2000),
             ("example.co.uk".to_string(), 4190)
         ]
+    );
+}
+
+/// #1553 review: an IMAP host written with a trailing dot, named by the SRV
+/// answer on port 4190, is one server, tried (and sent the password) once.
+#[tokio::test]
+async fn endpoints_list_a_dotted_imap_host_once() {
+    let l = sieve_login("imap.example.co.uk.", "example.co.uk");
+    let name = "_sieve._tcp.example.co.uk";
+    let same = OneSrv(
+        name,
+        build::response(
+            name,
+            RecordType::Srv,
+            0,
+            &[build::srv(0, 0, 4190, "IMAP.example.co.uk.")],
+        ),
+    );
+    assert_eq!(
+        endpoints(&same, &l).await,
+        [("imap.example.co.uk".to_string(), 4190)]
     );
 }
 

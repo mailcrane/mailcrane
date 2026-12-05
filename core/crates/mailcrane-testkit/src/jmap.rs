@@ -649,12 +649,36 @@ impl Drop for FakeJmap {
 /// A `host` that already names a port (`localhost:4443`) keeps it, so a
 /// test can send the redirect to another port of the same host (#1189).
 fn redirect_target(config: &Config) -> Option<String> {
-    let host = config.redirect_to.as_deref()?;
-    // `[::1]` holds colons but no port.
-    if host.contains(':') && !host.ends_with(']') {
-        return Some(format!("https://{host}/jmap/session"));
+    Some(session_url(config.redirect_to.as_deref()?, config.port))
+}
+
+/// `https://<host>[:port]/jmap/session`. A port is a colon after the name, or
+/// after the `]` of a bracketed IPv6 address; a bare IPv6 address (`::1`)
+/// gets brackets and `port` (#1553 review).
+fn session_url(host: &str, port: u16) -> String {
+    if !host.starts_with('[') && host.matches(':').count() > 1 {
+        return format!("https://[{host}]:{port}/jmap/session");
     }
-    Some(format!("https://{host}:{}/jmap/session", config.port))
+    let after_name = host.rsplit_once(']').map_or(host, |(_, rest)| rest);
+    if after_name.contains(':') {
+        format!("https://{host}/jmap/session")
+    } else {
+        format!("https://{host}:{port}/jmap/session")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn session_urls_find_the_port() {
+    for (host, want) in [
+        ("localhost", "https://localhost:7/jmap/session"),
+        ("localhost:9", "https://localhost:9/jmap/session"),
+        ("[::1]", "https://[::1]:7/jmap/session"),
+        ("[::1]:9", "https://[::1]:9/jmap/session"),
+        ("::1", "https://[::1]:7/jmap/session"),
+    ] {
+        assert_eq!(session_url(host, 7), want, "{host}");
+    }
 }
 
 fn reply(status: StatusCode, body: String, location: Option<&str>) -> Response<Full<Bytes>> {
