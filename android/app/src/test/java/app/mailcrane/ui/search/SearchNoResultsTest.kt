@@ -27,6 +27,7 @@ class SearchNoResultsTest {
     private fun show(
         state: SearchState,
         onSubmit: () -> Unit = {},
+        onSearchServer: () -> Unit = {},
     ) {
         compose.setContent {
             MailcraneTheme {
@@ -35,6 +36,7 @@ class SearchNoResultsTest {
                     recent = emptyList(),
                     onQueryChange = {},
                     onSubmit = onSubmit,
+                    onSearchServer = onSearchServer,
                     onRecent = {},
                     onClearRecent = {},
                     onOpenMessage = {},
@@ -49,12 +51,17 @@ class SearchNoResultsTest {
     @Test
     fun beforeTheServerIsAskedItSaysOnlyDownloadedMailWasSearchedAndOffersTheServer() {
         var submitted = 0
-        show(nothingFound, onSubmit = { submitted++ })
+        var serverSearches = 0
+        show(nothingFound, onSubmit = { submitted++ }, onSearchServer = { serverSearches++ })
         compose.onNodeWithText(string(R.string.search_no_results_on_phone)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_only_downloaded)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.no_results_body)).assertDoesNotExist()
         compose.onNodeWithText(string(R.string.search_the_server)).performClick()
-        compose.runOnIdle { assertEquals(1, submitted) }
+        // Search the server, not the search key: only it says when the server couldn't be searched (#1339 review).
+        compose.runOnIdle {
+            assertEquals(1, serverSearches)
+            assertEquals(0, submitted)
+        }
     }
 
     @Test
@@ -67,11 +74,21 @@ class SearchNoResultsTest {
 
     @Test
     fun fromTheUnifiedInboxItSaysToOpenOneAccountsFolderWithNoServerButton() {
-        show(nothingFound.copy(canSearchServer = false))
+        show(nothingFound.copy(canSearchServer = false, everyAccount = true))
         compose.onNodeWithText(string(R.string.search_no_results_on_phone)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_only_downloaded_every_account)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
         compose.onNodeWithText(string(R.string.no_results_body)).assertDoesNotExist()
+    }
+
+    @Test
+    fun aJmapFolderOffersNoServerButtonThatCouldNeverWork() {
+        // #1339 review: only an IMAP account has a server search to ask.
+        show(nothingFound.copy(canSearchServer = false))
+        compose.onNodeWithText(string(R.string.search_no_results_on_phone)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_only_downloaded)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_only_downloaded_every_account)).assertDoesNotExist()
     }
 
     @Test

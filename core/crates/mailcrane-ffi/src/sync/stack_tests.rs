@@ -121,6 +121,11 @@ fn pooled_and_sync_calls_run_from_a_small_stack_thread() {
     // Searching the server: pooled, under the account's writer lock. Both
     // matches are stored already, so it stores none and returns both (#1339).
     let found = on_small_stack(|| engine.search_server(inbox, "Lunch".into()).expect("search"));
+    assert!(found.asked);
+    assert!(crate::search::can_search_server(
+        path.to_string_lossy().into_owned(),
+        inbox
+    ));
     assert_eq!(found.stored, 0);
     let mut matched: Vec<i64> = found.matches.iter().map(|m| m.id).collect();
     matched.sort_unstable();
@@ -133,6 +138,7 @@ fn pooled_and_sync_calls_run_from_a_small_stack_thread() {
         account.0,
         "Lunch".into(),
         found.matches.iter().map(|m| m.id).collect(),
+        Vec::new(),
     )
     .expect("again");
     assert_eq!(again, found.matches);
@@ -142,6 +148,7 @@ fn pooled_and_sync_calls_run_from_a_small_stack_thread() {
         account.0,
         "Lunch is:flagged".into(),
         found.matches.iter().map(|m| m.id).collect(),
+        Vec::new(),
     )
     .expect("flagged");
     assert!(flagged.is_empty());

@@ -107,7 +107,7 @@ private class FakeFolders(
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ) = ServerSearchResult(0u, emptyList())
+    ) = ServerSearchResult(false, 0u, emptyList())
 
     override suspend fun undoAction(messageId: Long) = false
 

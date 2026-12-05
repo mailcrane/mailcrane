@@ -141,7 +141,7 @@ private class FakeInbox : MailboxCore {
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ) = ServerSearchResult(0u, emptyList())
+    ) = ServerSearchResult(false, 0u, emptyList())
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

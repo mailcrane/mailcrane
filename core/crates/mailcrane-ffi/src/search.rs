@@ -11,8 +11,8 @@ use mailcrane_core::events;
 use mailcrane_core::search::{
     format_day, label_key, local_search, local_search_all, parse_query, with_filter, Filter,
 };
-use mailcrane_core::sync::server_match_keeps;
-use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Store};
+use mailcrane_core::sync::{drop_other_copies, server_match_keeps};
+use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store};
 
 /// Most results returned at once.
 const MAX_RESULTS: u32 = 500;
@@ -60,6 +60,16 @@ impl SyncEngine {
     ) -> Result<ServerSearchResult, SyncFailure> {
         let parsed = parse_query(&query);
         let account = self.folder_account(FolderId(folder_id))?;
+        // A JMAP or local account has no IMAP search to ask: not asked, not
+        // a failure (#1339 review), so the app neither says "no matches on
+        // the server" nor shows an error for it.
+        if !server_searchable(&self.open_store()?, account) {
+            return Ok(ServerSearchResult {
+                asked: false,
+                stored: 0,
+                matches: Vec::new(),
+            });
+        }
         // On the reused connection (#294). It stores up to 200 headers, so
         // it holds the writer lock like a sync does. Lock order: WriteLock,
         // then the pooled connection.
@@ -86,6 +96,7 @@ impl SyncEngine {
             .headers_by_ids(account, &found.matches)
             .map_err(|_| failed(events::SyncErrorKind::Storage))?;
         Ok(ServerSearchResult {
+            asked: found.asked,
             stored: u32::try_from(found.stored).unwrap_or(u32::MAX),
             matches: matches.into_iter().map(MessageSummary::from).collect(),
         })
@@ -95,38 +106,76 @@ impl SyncEngine {
 /// What `SyncEngine::search_server` found (#1339).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ServerSearchResult {
+    /// Whether the folder was asked at all: false for a query with nothing
+    /// the server can search (`has:attachment` alone), one whose `in:` or
+    /// `account:` leaves the folder out, a folder that can't be selected, or
+    /// a JMAP or local account. Say "no matches on the server" only when
+    /// true (#1339 review).
+    pub asked: bool,
     /// How many headers it stored that weren't stored before.
     pub stored: u32,
     /// The folder's messages the server matched, newest first.
     pub matches: Vec<MessageSummary>,
 }
 
+/// Whether `account` has a server search to ask: IMAP only, not a JMAP or
+/// local account (#1339 review).
+fn server_searchable(store: &Store, account: AccountId) -> bool {
+    !store.is_local_account(account).unwrap_or(true)
+        && !matches!(
+            store.account_protocol(account),
+            Ok(Some(Protocol::Jmap { .. })) | Err(_)
+        )
+}
+
+/// Whether Search the server can ask anything for `folder_id` (#1339
+/// review): its account is an IMAP account. False for a JMAP or local
+/// account, or a folder that doesn't exist. Reads only the database.
+#[uniffi::export]
+pub fn can_search_server(db_path: String, folder_id: i64) -> bool {
+    let Ok(store) = Store::open(&db_path) else {
+        return false;
+    };
+    match store.get_folder(FolderId(folder_id)) {
+        Ok(Some(folder)) => server_searchable(&store, folder.details.account_id),
+        _ => false,
+    }
+}
+
 /// The rows of `message_ids` (the server's matches for `query` from
 /// `SyncEngine::search_server`) as they are stored now in `account_id`,
 /// newest first (#1339): a match a sync removed since is left out, and so is
 /// one `query`'s filters no longer keep (read with `is:unread`, say); the
-/// others show their current flags. At most 500. Reads only the database.
+/// others show their current flags. A match that is another copy of a
+/// message in `shown_ids` (the local results) is left out too, as the local
+/// search keeps one copy of each message (#1339 review). At most 500 of
+/// each. Reads only the database.
 #[uniffi::export]
 pub fn search_matches_now(
     db_path: String,
     account_id: i64,
     query: String,
     message_ids: Vec<i64>,
+    shown_ids: Vec<i64>,
 ) -> Result<Vec<MessageSummary>, SyncFailure> {
     let query = parse_query(&query);
     let storage = |_| failed(events::SyncErrorKind::Storage);
     let store = Store::open(&db_path).map_err(storage)?;
-    let ids: Vec<MessageId> = message_ids
-        .into_iter()
-        .take(usize::try_from(MAX_RESULTS).unwrap_or(usize::MAX))
-        .map(MessageId)
-        .collect();
-    let found = store
-        .headers_by_ids(AccountId(account_id), &ids)
-        .map_err(storage)?;
-    Ok(found
+    let cap = usize::try_from(MAX_RESULTS).unwrap_or(usize::MAX);
+    let ids =
+        |raw: Vec<i64>| -> Vec<MessageId> { raw.into_iter().take(cap).map(MessageId).collect() };
+    let account = AccountId(account_id);
+    let found: Vec<_> = store
+        .headers_by_ids(account, &ids(message_ids))
+        .map_err(storage)?
         .into_iter()
         .filter(|h| server_match_keeps(&query, h))
+        .collect();
+    let shown = store
+        .headers_by_ids(account, &ids(shown_ids))
+        .map_err(storage)?;
+    Ok(drop_other_copies(found, &shown)
+        .into_iter()
         .map(MessageSummary::from)
         .collect())
 }

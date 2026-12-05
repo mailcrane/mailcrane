@@ -79,7 +79,7 @@ private class UndoRecordingCore : MailboxCore {
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ) = ServerSearchResult(0u, emptyList())
+    ) = ServerSearchResult(false, 0u, emptyList())
 
     override suspend fun searchAllAccounts(
         query: String,

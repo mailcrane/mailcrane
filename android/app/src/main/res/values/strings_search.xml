@@ -15,8 +15,8 @@
     <string name="search_only_downloaded_every_account">Only messages downloaded to this phone are searched by their text. Open one account\'s folder to search its server.</string>
     <!-- The button that asks the account's mail server for matches (#1339). -->
     <string name="search_the_server">Search the server</string>
-    <!-- Search found nothing on this phone, and the server answered with no matches either (#1339). -->
-    <string name="search_no_matches_anywhere">No matches on this phone or on the server</string>
-    <!-- A notice when Search the server got no answer: offline, refused, or an account whose server can't be asked (#1339). -->
+    <!-- Search found nothing on this phone, and the folder's server was asked and answered with no matches either (#1339). -->
+    <string name="search_no_matches_anywhere">No matches on this phone or in this folder on the server</string>
+    <!-- A notice when Search the server got no answer: offline or refused (#1339). -->
     <string name="search_server_failed">The server couldn\'t be searched. Only this phone was searched.</string>
 </resources>

@@ -187,7 +187,7 @@ private class FakeMailbox(
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ) = ServerSearchResult(0u, emptyList())
+    ) = ServerSearchResult(false, 0u, emptyList())
 
     /** The messages Undo was asked for. */
     val undoAsked = mutableListOf<Long>()

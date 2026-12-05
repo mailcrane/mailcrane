@@ -101,23 +101,29 @@ interface MailboxCore {
 
     /**
      * Asks the server for matches in the folder: stores the ones never downloaded and returns how many it stored,
-     * with every match the server found that is stored now, newest first (#1339). Throws [SyncFailure] offline and
-     * for a JMAP account.
+     * with every match the server found that is stored now, newest first (#1339). Its `asked` is false when the
+     * folder wasn't asked: nothing in the query the server can search, a folder the query leaves out, or a JMAP or
+     * local account. Throws [SyncFailure] offline or when the server refuses.
      */
     suspend fun searchServer(
         folderId: Long,
         query: String,
     ): ServerSearchResult
 
+    /** Whether Search the server can ask anything for [folderId]: an IMAP account's folder (#1339 review). */
+    suspend fun canSearchServer(folderId: Long): Boolean = false
+
     /**
      * The rows of [messageIds] (server matches for [query] from [searchServer]) as stored now in account [accountId],
-     * newest first (#1339): ones a sync removed, or that [query]'s filters no longer keep, are left out. Null when
-     * unknown, so the matches shown stay. @throws SyncFailure
+     * newest first (#1339): ones a sync removed, or that [query]'s filters no longer keep, are left out, and so are
+     * other copies of messages in [shownIds] (the local results; #1339 review). Null when unknown, so the matches
+     * shown stay. @throws SyncFailure
      */
     suspend fun searchMatchesNow(
         accountId: Long,
         query: String,
         messageIds: List<Long>,
+        shownIds: List<Long>,
     ): List<MessageSummary>? = null
 
     /** Searches the stored mail of every account (M4-21); each row names its account. */
@@ -589,11 +595,15 @@ class UniffiMailboxCore(
         query: String,
     ): ServerSearchResult = withContext(io) { engine.searchServer(folderId, query) }
 
+    override suspend fun canSearchServer(folderId: Long): Boolean =
+        withContext(io) { canSearchServer(dbPath, folderId) }
+
     override suspend fun searchMatchesNow(
         accountId: Long,
         query: String,
         messageIds: List<Long>,
-    ): List<MessageSummary> = withContext(io) { searchMatchesNow(dbPath, accountId, query, messageIds) }
+        shownIds: List<Long>,
+    ): List<MessageSummary> = withContext(io) { searchMatchesNow(dbPath, accountId, query, messageIds, shownIds) }
 
     override suspend fun searchAllAccounts(
         query: String,
