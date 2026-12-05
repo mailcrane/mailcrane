@@ -659,16 +659,16 @@ struct Partition {
     of: u32,
 }
 
-/// The partition [`TEST_PARTITION_VAR`] asks for, or `None` for every test. Anything but
-/// `m/n` with 1 <= m <= n is an error, and so is a partition without nextest: plain cargo
-/// test can't split, and running every test in each part would hide nothing but waste the
-/// split.
 /// Whether this run also runs the doctests and the fixture loader tests: every run but a
 /// partitioned one's earlier parts, so they run exactly once, in the last part (#1617).
 fn runs_extras(partition: Option<Partition>) -> bool {
     partition.is_none_or(|p| p.part == p.of)
 }
 
+/// The partition [`TEST_PARTITION_VAR`] asks for, or `None` for every test. Anything but
+/// `m/n` with 1 <= m <= n is an error, and so is a partition without nextest: plain cargo
+/// test can't split, and running every test in each part would hide nothing but waste the
+/// split.
 fn test_partition(value: Option<&str>, nextest: bool) -> Result<Option<Partition>, String> {
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
