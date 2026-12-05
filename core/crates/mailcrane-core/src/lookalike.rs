@@ -53,6 +53,13 @@ const LATIN_LOOKALIKES: &[(char, char)] = &[
     ('\u{0406}', 'I'), // І
     ('\u{0408}', 'J'), // Ј
     ('\u{04AE}', 'Y'), // Ү
+    ('\u{0423}', 'Y'), // У
+    // A capital that looks lower case.
+    ('\u{04BA}', 'h'), // Һ
+    ('\u{04C0}', 'I'), // Ӏ
+    ('\u{051A}', 'Q'), // Ԛ
+    ('\u{051C}', 'W'), // Ԝ
+    ('\u{0474}', 'V'), // Ѵ
     // Greek, upper case.
     ('\u{0391}', 'A'), // Α
     ('\u{0392}', 'B'), // Β
@@ -68,11 +75,20 @@ const LATIN_LOOKALIKES: &[(char, char)] = &[
     ('\u{03A4}', 'T'), // Τ
     ('\u{03A5}', 'Y'), // Υ
     ('\u{03A7}', 'X'), // Χ
+    ('\u{03F9}', 'C'), // Ϲ
+    ('\u{037F}', 'J'), // Ϳ
 ];
+
+/// The code points [`LATIN_LOOKALIKES`] lies within: Greek and Coptic,
+/// Cyrillic and Cyrillic Supplement.
+const LOOKALIKE_RANGE: std::ops::RangeInclusive<char> = '\u{0370}'..='\u{052F}';
 
 /// The Latin letter `c` reads as, when it's a listed look-alike.
 #[must_use]
 pub fn latin_for(c: char) -> Option<char> {
+    if !LOOKALIKE_RANGE.contains(&c) {
+        return None;
+    }
     LATIN_LOOKALIKES
         .iter()
         .find(|&&(from, _)| from == c)
@@ -147,6 +163,14 @@ mod tests {
             ('І', 'I'),
             ('Ј', 'J'),
             ('Ү', 'Y'),
+            ('У', 'Y'),
+            // A capital that looks lower case.
+            ('Һ', 'h'),
+            // confusables.txt maps Ӏ to l, as it maps Latin I.
+            ('Ӏ', 'I'),
+            ('Ԛ', 'Q'),
+            ('Ԝ', 'W'),
+            ('Ѵ', 'V'),
             ('Α', 'A'),
             ('Β', 'B'),
             ('Ε', 'E'),
@@ -161,11 +185,27 @@ mod tests {
             ('Τ', 'T'),
             ('Υ', 'Y'),
             ('Χ', 'X'),
+            ('Ϲ', 'C'),
+            ('Ϳ', 'J'),
         ];
         assert_eq!(LATIN_LOOKALIKES, expected);
         for &(from, to) in expected {
             assert!(!from.is_ascii() && to.is_ascii_alphabetic(), "{from}");
-            assert_eq!(from.is_lowercase(), to.is_ascii_lowercase(), "{from}");
+            if from != 'Һ' {
+                assert_eq!(from.is_lowercase(), to.is_ascii_lowercase(), "{from}");
+            }
+            assert!(LOOKALIKE_RANGE.contains(&from), "{from}");
+        }
+        // Every lower-case letter's capital is listed too, so a name is
+        // mapped whatever its case; but for Ԁ, which looks like no Latin
+        // letter (confusables.txt doesn't list it).
+        for &(from, to) in expected.iter().filter(|(f, _)| f.is_lowercase()) {
+            let upper: Vec<char> = from.to_uppercase().collect();
+            if let [upper] = upper[..] {
+                if upper != from && upper != 'Ԁ' {
+                    assert!(latin_for(upper).is_some(), "{from} -> {upper} ({to})");
+                }
+            }
         }
     }
 

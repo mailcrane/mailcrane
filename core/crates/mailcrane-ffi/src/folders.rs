@@ -222,30 +222,39 @@ struct Look {
     /// The row's name as compared ([`look_key`]); `inbox` for every
     /// standard Inbox.
     key: String,
+    /// The row's name as compared, but with look-alike letters left as they
+    /// are ([`spelling_key`]); `inbox` for every standard Inbox.
+    spelled: String,
+    /// Whether cleaning changed the name shown ([`folder_name_line`]).
+    cleaned: bool,
     /// The row's raw name in modified UTF-7, when cleaning changed the name
-    /// shown ([`folder_name_line`]) or it holds a letter that looks like a
-    /// Latin one ([`has_latin_lookalike`], #1446); `None` when neither, or
-    /// when nothing was left and the row already shows the server name.
+    /// shown or it holds a letter that looks like a Latin one
+    /// ([`has_latin_lookalike`], #1446); `None` when neither, or when
+    /// nothing was left and the row already shows the server name.
     encoded: Option<String>,
 }
 
 impl Look {
     fn of(folder: &Folder, place: &Place) -> Self {
         let shown = folder_name_line(&place.name);
+        let shows = !shown.trim().is_empty();
         // Any character cleaning removes or turns into a space, CR, LF and
         // NUL included (#1399 review).
+        let cleaned = shows && place.name.chars().any(cleaned_away);
         // A look-alike letter counts as a change too (#1446): `QAаf9`, with
         // a Cyrillic а, would read as a plain `QAaf9`.
-        let changed = !shown.trim().is_empty()
-            && (place.name.chars().any(cleaned_away) || has_latin_lookalike(&place.name));
-        let key = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
-            "inbox".to_owned()
+        let changed = cleaned || (shows && has_latin_lookalike(&place.name));
+        let (key, spelled) = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
+            ("inbox".to_owned(), "inbox".to_owned())
         } else {
-            look_key(&shown_name(folder, &place.name))
+            let name = shown_name(folder, &place.name);
+            (look_key(&name), spelling_key(&name))
         };
         Self {
             parent: place.parent.clone(),
             key,
+            spelled,
+            cleaned,
             encoded: changed.then(|| one_line(&mailcrane_imap::mutf7::encode(&place.name))),
         }
     }
@@ -260,10 +269,17 @@ impl Look {
 /// go through this same function, so a translation's own case or blanks
 /// don't matter.
 fn look_key(shown: &str) -> String {
-    let unjoined: String = latin_skeleton(shown)
-        .chars()
-        .filter(|&c| c != ZWJ)
-        .collect();
+    if shown.is_ascii() {
+        // Nothing to map; the common case, and every encoded name.
+        return spelling_key(shown);
+    }
+    spelling_key(&latin_skeleton(shown))
+}
+
+/// [`look_key`] with look-alike letters left as they are: `qaаf9` (Cyrillic
+/// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't.
+fn spelling_key(shown: &str) -> String {
+    let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
     unjoined
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -273,8 +289,6 @@ fn look_key(shown: &str) -> String {
 
 /// Whether [`folder_name_line`] removes `c` or shows it as a space. A
 /// joiner it keeps counts too: the row reads differently from its raw name.
-/// A row with a look-alike letter counts as changed as well, though nothing
-/// is cleaned away ([`Look::of`], #1446).
 fn cleaned_away(c: char) -> bool {
     mailcrane_mime::is_bidi_control(c)
         || mailcrane_mime::is_invisible(c)
@@ -283,20 +297,25 @@ fn cleaned_away(c: char) -> bool {
 }
 
 /// Folders that look the same once cleaned are told apart (#1399): a row
-/// whose name cleaning changed, or that holds a letter looking like a Latin
-/// one (#1446, `QA&BDA-f9` with a Cyrillic а), and that matches a sibling's
-/// name ignoring case and reading look-alikes as Latin ([`look_key`]), shows
-/// its raw name in modified UTF-7 instead (RFC 3501 §5.1.3, printable ASCII:
-/// `Rec&IA4-eipts`). Any other row keeps its name, so a server can't make
-/// the real folder show an encoded one, and the
-/// outcome doesn't depend on the order or the row ids. Siblings share the
-/// nearest listed ancestor, or are both at the top level.
+/// whose name cleaning changed, and that matches a sibling's name ignoring
+/// case and reading look-alike letters as Latin ([`look_key`]), shows its
+/// raw name in modified UTF-7 instead (RFC 3501 §5.1.3, printable ASCII:
+/// `Rec&IA4-eipts`). So does a row cleaning didn't change but that holds a
+/// look-alike letter (#1446, `QA&BDA-f9` with a Cyrillic а), when it matches
+/// a sibling spelled differently ([`spelling_key`]): `Почта` next to
+/// `ПОЧТА` is only a case variant, as `Work` next to `WORK` is. Any other
+/// row keeps its name, so a server can't make the real folder show an
+/// encoded one, and the outcome doesn't depend on the order or the row ids.
+/// Siblings share the nearest listed ancestor, or are both at the top level.
 ///
 /// The apps show standard folders by a translated name (#1408), so at the
 /// top level, where standard folders are shown, a changed row that matches
 /// any of `role_names` (every shipped language's, [`ROLE_NAMES`]) is
 /// encoded too, whether or not the account has that standard folder:
 /// `Tr&IAs-ash` must not read "Trash" next to a Trash named `Deleted Items`.
+/// A row changed only by look-alike letters counts when it's spelled
+/// differently from that role name: `Trаsh` does, a translation's own
+/// `Корзина` doesn't.
 ///
 /// Then an encoded name that matches an unchanged sibling, or at the top
 /// level a role name, is encoded again (`Rec&IA4-eipts` to `Rec&-IA4-eipts`)
@@ -320,14 +339,37 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
         .map(|n| look_key(&folder_name_line(n)))
         .filter(|k| !k.is_empty())
         .collect();
+    let role_spellings: HashSet<String> = role_names
+        .iter()
+        .map(|n| spelling_key(&folder_name_line(n)))
+        .collect();
     let is_role = |parent: &[String], key: &str| parent.is_empty() && roles.contains(key);
     let mut seen: HashMap<(&[String], &str), usize> = HashMap::new();
+    // How each key is spelled in each sibling group: the first spelling,
+    // and whether any other differs.
+    let mut spellings: HashMap<(&[String], &str), (&str, bool)> = HashMap::new();
     for look in looks {
-        let n = seen
-            .entry((look.parent.as_slice(), look.key.as_str()))
-            .or_default();
+        let group = (look.parent.as_slice(), look.key.as_str());
+        let n = seen.entry(group).or_default();
         *n = n.saturating_add(1);
+        let spelled = spellings
+            .entry(group)
+            .or_insert((look.spelled.as_str(), false));
+        spelled.1 |= spelled.0 != look.spelled;
     }
+    // Whether `look` reads like a sibling or, at the top level, a role
+    // name: by key alone for a cleaned row, and only when spelled
+    // differently for a row with nothing but look-alike letters.
+    let matches = |look: &Look| {
+        let parent = look.parent.as_slice();
+        let key = look.key.as_str();
+        if look.cleaned {
+            seen.get(&(parent, key)).copied().unwrap_or(0) > 1 || is_role(parent, key)
+        } else {
+            spellings.get(&(parent, key)).is_some_and(|s| s.1)
+                || (is_role(parent, key) && !role_spellings.contains(&look.spelled))
+        }
+    };
     let plain: HashSet<(&[String], &str)> = looks
         .iter()
         .filter(|l| l.encoded.is_none())
@@ -348,9 +390,7 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
             continue;
         };
         let parent = look.parent.as_slice();
-        if seen.get(&(parent, look.key.as_str())).copied().unwrap_or(0) > 1
-            || is_role(parent, &look.key)
-        {
+        if matches(look) {
             row.display_name = walk.final_name(parent, encoded, &taken);
             finals.push((parent, look_key(&row.display_name)));
         } else {
@@ -1081,6 +1121,8 @@ mod tests {
             // Case is folded too: `qaaf9` next to `QA` Cyrillic а `f9`.
             ("qaaf9", None),
             ("QA\u{0430}f9", None),
+            // A capital with no small Latin look-alike: Cyrillic Ԛ, U+051A.
+            ("\u{051A}Aaf9", None),
         ]);
         let mut names = shown_names(&path, account);
         names.sort();
@@ -1089,6 +1131,7 @@ mod tests {
             [
                 "&A58DwQ-en",
                 "&BCIEFQ-S&BCI-",
+                "&BRo-Aaf9",
                 "Open",
                 "QA&BDA-f9",
                 "TEST",
@@ -1119,6 +1162,36 @@ mod tests {
         let mut names = shown_names(&path, account);
         names.sort();
         assert_eq!(names, ["Work", "Αρχείο", "Почта", "Работа"]);
+        // Case variants are spelled the same, as `Work` and `WORK` are.
+        let (_dir, path, account, _) = setup(&[
+            ("\u{041F}\u{043E}\u{0447}\u{0442}\u{0430}", None),
+            ("\u{041F}\u{041E}\u{0427}\u{0422}\u{0410}", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["ПОЧТА", "Почта"]);
+    }
+
+    #[test]
+    fn a_look_alike_of_a_role_name_is_encoded_but_not_the_role_name_itself() {
+        // `Tr&BDA-sh` (Cyrillic а) reads as "Trash"; a folder spelled as a
+        // translation's own `Корзина` is the #1408 case, not this one.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+            ("Tr\u{0430}sh", "Tr&BDA-sh", None),
+            (
+                "\u{041A}\u{043E}\u{0440}\u{0437}\u{0438}\u{043D}\u{0430}",
+                "&BBoEPgRABDcEOAQ9BDA-",
+                None,
+            ),
+        ]);
+        let mut names: Vec<String> = list_folders_with(path, account.0, &["Trash", "Корзина"])
+            .expect("list")
+            .into_iter()
+            .map(|r| r.display_name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["INBOX", "Tr&BDA-sh", "Корзина"]);
     }
 
     #[test]
@@ -1758,6 +1831,8 @@ mod tests {
             looks.push(Look {
                 parent: Vec::new(),
                 key: base.to_owned(),
+                spelled: base.to_owned(),
+                cleaned: true,
                 encoded: Some(shown),
             });
         }
@@ -1767,6 +1842,8 @@ mod tests {
             looks.push(Look {
                 parent: Vec::new(),
                 key: look_key(&name),
+                spelled: look_key(&name),
+                cleaned: false,
                 encoded: None,
             });
         }
