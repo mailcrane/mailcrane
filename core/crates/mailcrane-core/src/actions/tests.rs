@@ -2182,3 +2182,308 @@ async fn an_unprovable_copy_is_asked_about_again_only_after_a_session_ends() {
     assert!(kept_here(&s).contains("$label2"), "still kept");
     session.logout().await;
 }
+
+/// Runs `action` on UID 1 against a server without `MOVE` and leaves it
+/// half done at `step`: 1, copied only (a move); 2, the source flagged
+/// `\Deleted` and not expunged. The fake carries out the command it drops
+/// at, so the connection drops at the `UID STORE` (login takes three, then
+/// `SELECT`, and a move's `UID COPY`), and the step and the flag are then
+/// set to what a drop just before or just after that STORE leaves.
+async fn half_done(
+    imap: &FakeImap,
+    s: &Setup,
+    events: &Events,
+    action: Action,
+    step: u8,
+) -> MessageId {
+    let id = s.message(1);
+    let drop_at = if matches!(action, Action::Delete) {
+        5
+    } else {
+        6
+    };
+    act(s, 1, action, events);
+    let flaky = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .quirk(Quirk::NoMove)
+        .fault(Fault::DropAfterCommands(drop_at))
+        .start()
+        .await
+        .expect("starts");
+    let mut session = connect(&flaky).await;
+    let first = replay(&s.store, &mut session, events, s.account, NOW)
+        .await
+        .expect("replay");
+    assert_eq!(first.remaining, 1);
+    assert!(deleted(&server_flags(imap, "INBOX", 1).await));
+    let op = s.store.pending_ops(s.account).expect("ops")[0].id;
+    if step >= 2 {
+        s.store.set_op_step(op, 2).expect("step");
+    } else {
+        imap.mailbox().remove_flag("INBOX", 1, "\\Deleted").await;
+    }
+    assert_eq!(s.store.pending_ops(s.account).expect("ops")[0].step, step);
+    id
+}
+
+/// Moves UID 1 to Work without `MOVE` up to its `\Deleted` (step 2), then
+/// Work is deleted on the server and the folder list refreshed (#1435).
+async fn flagged_move_into_a_deleted_folder(
+    imap: &FakeImap,
+    s: &Setup,
+    events: &Events,
+) -> MessageId {
+    flagged_move_at_step_into_a_deleted_folder(imap, s, events, 2).await
+}
+
+/// [`flagged_move_into_a_deleted_folder`] with the op left at `step`: at 1,
+/// the server set `\Deleted` but the connection dropped before its OK, so
+/// the replay never saved step 2 (#1567 review).
+async fn flagged_move_at_step_into_a_deleted_folder(
+    imap: &FakeImap,
+    s: &Setup,
+    events: &Events,
+    step: u8,
+) -> MessageId {
+    let work = s.folder("Work");
+    let id = half_done(imap, s, events, Action::Move { to: work }, step).await;
+    if step < 2 {
+        imap.mailbox().add_flag("INBOX", 1, "\\Deleted").await;
+    }
+    assert!(deleted(&server_flags(imap, "INBOX", 1).await));
+    assert_eq!(server_uids(imap, "Work").await.len(), 1, "copied");
+
+    imap.mailbox().delete_folder("Work").await;
+    let mut session = connect(imap).await;
+    crate::account::stored::refresh_folders(&s.store, &mut session, s.account, events)
+        .await
+        .expect("refresh");
+    session.logout().await;
+    id
+}
+
+#[tokio::test]
+async fn a_flagged_move_into_a_deleted_folder_is_undeleted_on_the_server() {
+    // #1435: the only copy left is the flagged original; the next expunge
+    // would destroy it. At step 1 too: the STORE's OK was lost (#1567 review).
+    for step in [2, 1] {
+        flagged_move_into_a_deleted_folder_is_undeleted_at(step).await;
+    }
+}
+
+async fn flagged_move_into_a_deleted_folder_is_undeleted_at(step: u8) {
+    let imap = fake(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let id = flagged_move_at_step_into_a_deleted_folder(&imap, &s, &events, step).await;
+    assert!(events
+        .all()
+        .contains(&CoreEvent::MessagesChanged { folder_id: s.inbox }));
+    // The copy went with Work and the source is undeleted: the message is
+    // only where it was, so not "unfinished" (#1567 review).
+    assert!(events.all().contains(&CoreEvent::ActionFailed {
+        account_id: s.account,
+        action: ActionKind::Move,
+        message_ids: vec![id],
+        reason: SyncErrorKind::NotFound,
+    }));
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].kind, mailcrane_store::OpKind::Undelete);
+    assert_eq!(s.visible_uids(s.inbox), [1, 2, 3]);
+    let reported = folder_reset_reasons(&events).len();
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed), (1, 0));
+    assert!(!deleted(&server_flags(&imap, "INBOX", 1).await));
+    assert_eq!(
+        server_uids(&imap, "INBOX").await,
+        [1, 2, 3],
+        "nothing expunged"
+    );
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert_eq!(s.visible_uids(s.inbox), [1, 2, 3]);
+    assert_eq!(
+        folder_reset_reasons(&events).len(),
+        reported,
+        "the undelete is never reported"
+    );
+}
+
+#[tokio::test]
+async fn an_undelete_of_a_message_expunged_meanwhile_completes() {
+    // #1435: another client expunged the original first; the STORE names a
+    // UID that is gone, which is no error (RFC 9051 §6.4.6).
+    let imap = fake(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    flagged_move_into_a_deleted_folder(&imap, &s, &events).await;
+    imap.mailbox().expunge("INBOX", 1).await;
+    let reported = folder_reset_reasons(&events).len();
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed, report.remaining), (1, 0, 0));
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert_eq!(folder_reset_reasons(&events).len(), reported);
+}
+
+#[tokio::test]
+async fn a_delete_queued_after_the_undelete_still_deletes() {
+    // #1435: ops keep their order, so the user's later delete wins.
+    let imap = fake(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    flagged_move_into_a_deleted_folder(&imap, &s, &events).await;
+    act(&s, 1, Action::Delete, &events);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 2);
+
+    let report = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!((report.done, report.failed), (2, 0));
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+    assert_eq!(server_uids(&imap, "Trash").await.len(), 1);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
+
+/// Server message counts per folder, to check nothing was expunged (#1436).
+async fn counts(imap: &FakeImap, folders: &[&str]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for f in folders {
+        out.push(imap.mailbox().messages(f).await.len());
+    }
+    out
+}
+
+fn deleted(flags: &[String]) -> bool {
+    flags.iter().any(|f| f == "\\Deleted")
+}
+
+#[tokio::test]
+async fn a_flagged_move_with_two_matches_is_left_flagged_and_reported() {
+    // #1436: step 2, two flagged copies with the same Message-ID and size
+    // after the renumber. Neither is expunged; the copy in Archive is the
+    // one the user sees.
+    let imap = fake(&[Quirk::NoMove], &[]).await;
+    imap.mailbox()
+        .replace_folder("INBOX", [1, 1, 2].into_iter().map(with_id).collect())
+        .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let id = half_done(&imap, &s, &events, Action::Archive, 2).await;
+    imap.mailbox().add_flag("INBOX", 2, "\\Deleted").await;
+    let before = counts(&imap, &["INBOX", "Archive"]).await;
+    imap.mailbox().set_uidvalidity(2);
+
+    sync_one(&imap, &s, &events, s.inbox).await;
+    sync_one(&imap, &s, &events, s.folder("Archive")).await;
+
+    assert_eq!(counts(&imap, &["INBOX", "Archive"]).await, before);
+    assert_eq!(before, [3, 1]);
+    assert!(deleted(&server_flags(&imap, "INBOX", 1).await));
+    assert!(deleted(&server_flags(&imap, "INBOX", 2).await));
+    assert_eq!(s.visible_uids(s.inbox), [3], "flagged copies are hidden");
+    assert_eq!(s.visible_uids(s.folder("Archive")).len(), 1);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(events.all().contains(&CoreEvent::ActionFailed {
+        account_id: s.account,
+        action: ActionKind::Move,
+        message_ids: vec![id],
+        reason: SyncErrorKind::FolderResetUnfinished,
+    }));
+}
+
+#[tokio::test]
+#[ignore = "#1564: the fake makes up an ENVELOPE Message-ID its HEADER search cannot find, so the op completes silently"]
+async fn a_flagged_move_without_a_message_id_is_left_flagged_and_reported() {
+    // #1436: step 2, nothing to find the message again by.
+    let imap = fake(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let id = half_done(&imap, &s, &events, Action::Archive, 2).await;
+    let before = counts(&imap, &["INBOX", "Archive"]).await;
+    imap.mailbox().set_uidvalidity(2);
+
+    sync_one(&imap, &s, &events, s.inbox).await;
+    sync_one(&imap, &s, &events, s.folder("Archive")).await;
+
+    assert_eq!(counts(&imap, &["INBOX", "Archive"]).await, before);
+    assert_eq!(before, [3, 1]);
+    assert!(deleted(&server_flags(&imap, "INBOX", 1).await));
+    assert_eq!(s.visible_uids(s.inbox), [2, 3]);
+    assert_eq!(s.visible_uids(s.folder("Archive")).len(), 1);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(events.all().contains(&CoreEvent::ActionFailed {
+        account_id: s.account,
+        action: ActionKind::Move,
+        message_ids: vec![id],
+        reason: SyncErrorKind::FolderResetUnfinished,
+    }));
+}
+
+#[tokio::test]
+#[ignore = "#1564: the fake makes up an ENVELOPE Message-ID its HEADER search cannot find, so the op completes silently"]
+async fn a_copied_move_without_a_message_id_shows_in_both_folders() {
+    // #1436: step 1, the source was never flagged. Pinned on purpose: the
+    // message is listed in both folders, and the report says the move
+    // didn't finish.
+    let imap = fake(&[Quirk::NoMove], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let id = half_done(&imap, &s, &events, Action::Archive, 1).await;
+    let before = counts(&imap, &["INBOX", "Archive"]).await;
+    imap.mailbox().set_uidvalidity(2);
+
+    sync_one(&imap, &s, &events, s.inbox).await;
+    sync_one(&imap, &s, &events, s.folder("Archive")).await;
+
+    assert_eq!(counts(&imap, &["INBOX", "Archive"]).await, before);
+    assert_eq!(before, [3, 1]);
+    assert!(!deleted(&server_flags(&imap, "INBOX", 1).await));
+    assert_eq!(s.visible_uids(s.inbox), [1, 2, 3]);
+    assert_eq!(s.visible_uids(s.folder("Archive")).len(), 1);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(events.all().contains(&CoreEvent::ActionFailed {
+        account_id: s.account,
+        action: ActionKind::Move,
+        message_ids: vec![id],
+        reason: SyncErrorKind::FolderResetUnfinished,
+    }));
+}
+
+#[tokio::test]
+async fn a_flagged_delete_with_two_matches_stays_flagged_and_is_reported() {
+    // #1436: no Trash, so Delete removes for good; step 2, two flagged
+    // copies after the renumber. Both stay flagged, nothing is expunged.
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", [1, 1, 2].into_iter().map(with_id).collect())
+        .quirk(Quirk::NoMove)
+        .start()
+        .await
+        .expect("fake imap starts");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let id = half_done(&imap, &s, &events, Action::Delete, 2).await;
+    let ops = s.store.pending_ops(s.account).expect("ops");
+    assert_eq!(ops[0].kind, mailcrane_store::OpKind::Expunge);
+    imap.mailbox().add_flag("INBOX", 2, "\\Deleted").await;
+    imap.mailbox().set_uidvalidity(2);
+
+    sync_one(&imap, &s, &events, s.inbox).await;
+
+    assert_eq!(
+        server_uids(&imap, "INBOX").await,
+        [1, 2, 3],
+        "nothing expunged"
+    );
+    assert!(deleted(&server_flags(&imap, "INBOX", 1).await));
+    assert!(deleted(&server_flags(&imap, "INBOX", 2).await));
+    assert_eq!(s.visible_uids(s.inbox), [3]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(events.all().contains(&CoreEvent::ActionFailed {
+        account_id: s.account,
+        action: ActionKind::Delete,
+        message_ids: vec![id],
+        reason: SyncErrorKind::FolderResetUnfinished,
+    }));
+}
