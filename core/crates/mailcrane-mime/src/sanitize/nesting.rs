@@ -3495,10 +3495,14 @@ mod tests {
                 "<div>".repeat(50)
             )
         };
+        // #1644 review: the value is compared ignoring ASCII case.
         for encoding in [
             "text&#47;html",
             "text&sol;html",
             "application&sol;xhtml&plus;xml",
+            "Text/HTML",
+            "TEXT&#47;Html",
+            "Application/XHTML+XML",
         ] {
             assert_eq!(oracle(&html(encoding)), 3, "{encoding}");
             assert!(estimate(&html(encoding)) <= 4, "{encoding}");
@@ -3941,10 +3945,13 @@ mod tests {
         "</math>",
         "<mi>",
         "</mi>",
+        "<mo>",
+        "</mo>",
         "<mtext>",
         "<mrow>",
         "</mrow>",
         "<annotation-xml encoding=\"text/html\">",
+        "<annotation-xml encoding=\"Text/HTML\">",
         "<annotation-xml encoding=\"text&#47;html\">",
         "<annotation-xml encoding=\"text&sol;html\">",
         "<annotation-xml encoding=\"application&sol;xhtml&plus;xml\">",
