@@ -221,8 +221,10 @@ impl Store {
 const ID_CHUNK: usize = 500;
 
 /// `text` for a LIKE with `ESCAPE '\'`, matched as written (#1667): `\`, `%`
-/// and `_` each get a `\` in front, so `in:` and `account:` make the plain
-/// substring test server search's scope check makes (`FolderSyncer::in_scope`).
+/// and `_` each get a `\` in front, so `in:` and `account:` are a plain
+/// substring test, like server search's scope check (`FolderSyncer::in_scope`).
+/// Case still folds differently (#1683): SQLite's `lower` and LIKE fold ASCII only,
+/// `in_scope` folds all of Unicode.
 fn like_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
