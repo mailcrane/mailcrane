@@ -744,8 +744,15 @@ fn nested_layers_unwrap_each_key_once() {
     let alice = public("alice.pub.asc");
     let heidi = public(HEIDI_SEC);
     let entity = b"Content-Type: text/plain; charset=utf-8\r\n\r\nThe innermost secret.\r\n";
-    for (inner_to, unwraps) in [(&heidi, 2), (&alice, 1)] {
-        let inner = mailcrane_pgp::encrypt(entity, &[inner_to.as_slice()], None, NOW).unwrap();
+    // An inner layer a key loaded for the outer one opens unwraps nothing more, even when it
+    // names other keys too.
+    let cases: [(Vec<&[u8]>, usize); 3] = [
+        (vec![heidi.as_slice()], 2),
+        (vec![alice.as_slice()], 1),
+        (vec![heidi.as_slice(), alice.as_slice()], 1),
+    ];
+    for (inner_to, unwraps) in cases {
+        let inner = mailcrane_pgp::encrypt(entity, &inner_to, None, NOW).unwrap();
         let inner = pgp_mime(inner.as_bytes());
         let outer = mailcrane_pgp::encrypt(&inner, &[alice.as_slice()], None, NOW).unwrap();
         let (_dir, store, kw) = store_with(&["alice.sec.asc", HEIDI_SEC]);

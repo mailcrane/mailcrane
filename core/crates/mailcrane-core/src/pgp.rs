@@ -17,8 +17,9 @@ mod open;
 mod send;
 
 pub use open::{
-    open_protected, open_stored, Binding, CannotDecrypt, Content, ContentKind, Coverage,
-    CryptoStatus, Encryption, Opened, PublicKey, Recipients, Secrets, Signature, MAX_LAYERS,
+    may_be_for, open_protected, open_stored, Binding, CannotDecrypt, Content, ContentKind,
+    Coverage, CryptoStatus, Encryption, Opened, PublicKey, Recipients, Secrets, Signature,
+    MAX_LAYERS,
 };
 pub use send::{
     encrypt_to_self, encryption_keys, protect, BccCopy, EncryptionKeys, ProtectError, Protected,

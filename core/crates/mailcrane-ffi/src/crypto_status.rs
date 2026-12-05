@@ -66,10 +66,14 @@ fn open_without_secrets(
             on_file: true,
         })
         .collect();
-    let has_secret = rows.iter().any(|row| row.wrapped.is_some());
-    let mut secrets = |_: &pgp::Recipients| pgp::Secrets {
+    // Only a layer that may be for one of the user's secret keys waits for the key wrap; one for
+    // others is `NoSecretKey`, as it is once the key wrap is installed.
+    let mut secrets = |recipients: &pgp::Recipients| pgp::Secrets {
         keys: Vec::new(),
-        missing: has_secret.then_some(pgp::CannotDecrypt::Unsupported),
+        missing: rows
+            .iter()
+            .any(|row| row.wrapped.is_some() && pgp::may_be_for(recipients, &row.public_key))
+            .then_some(pgp::CannotDecrypt::Unsupported),
     };
     Ok(pgp::open_protected(raw, from, &keys, &mut secrets))
 }
