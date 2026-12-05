@@ -250,16 +250,22 @@ async fn send_inner(
 /// comment 7275312484), whichever redirect or session field named `to`:
 ///
 /// 1. `to` is the entered host or a subdomain of it, unless the entered
-///    host is itself a listed public suffix ([`crate::org::is_listed_suffix`]:
-///    `co.uk`, `herokuapp.com`) or sits below a nested hosting suffix
-///    ([`crate::org::under_nested_hosting`]: `x.a.run.app`), which matches
-///    only itself (#1191); or
-/// 2. both share a registrable domain whose public suffix we positively know
-///    ([`crate::org::known_registrable_domain`]): `jmap.example.com` and
-///    `api.example.com`, but never `a.biz.pl` and `b.biz.pl`, nor two names
-///    under any suffix we don't know, nor two tenants of a shared hosting
-///    suffix (`alice.herokuapp.com` and `mallory.herokuapp.com`, #1191),
-///    nor a tenant's parent (`api.alice.pages.dev` doesn't cover
+///    host is itself a public suffix, listed by us
+///    ([`crate::org::is_listed_suffix`]: `co.uk`, `herokuapp.com`) or in the
+///    bundled Public Suffix List (`pythonanywhere.com`, #1678), or sits
+///    below a nested hosting suffix ([`crate::org::under_nested_hosting`]:
+///    `x.a.run.app`), which matches only itself (#1191); and `to` isn't
+///    under a deeper suffix of the list (`alice.app.os.fedoraproject.org`
+///    for an entered `fedoraproject.org`): its registrable domain by the
+///    list is the entered host or above it; or
+/// 2. both have the same site ([`site`]), a registrable domain whose public
+///    suffix we positively know ([`crate::org::known_registrable_domain`]),
+///    or the list's own when it names a deeper suffix: `jmap.example.com`
+///    and `api.example.com`, but never `a.biz.pl` and `b.biz.pl`, nor two
+///    names under any suffix we don't know, nor two tenants of a shared
+///    hosting suffix (`alice.herokuapp.com` and `mallory.herokuapp.com`,
+///    #1191, or `alice.pythonanywhere.com` and `evil.pythonanywhere.com`,
+///    #1678), nor a tenant's parent (`api.alice.pages.dev` doesn't cover
 ///    `alice.pages.dev`).
 ///
 /// and, in both cases, `to` has the same effective port as `entered`
@@ -287,20 +293,57 @@ pub(crate) fn sends_credentials(entered: &url::Url, to: &url::Url) -> bool {
             if e.is_empty() || t.is_empty() {
                 return false;
             }
-            // An entered public suffix (`co.uk`, `herokuapp.com`) covers
-            // only itself, never every name below it; nor does a host below
-            // a nested hosting suffix, where a tenant may start deeper
-            // (`s3.us-east-1.amazonaws.com`, #1191).
-            let exact_only = crate::org::is_listed_suffix(e) || crate::org::under_nested_hosting(e);
-            let under = t == e
-                || (!exact_only && t.strip_suffix(e).is_some_and(|rest| rest.ends_with('.')));
-            under
-                || crate::org::known_registrable_domain(e)
-                    .is_some_and(|parent| crate::org::known_registrable_domain(t) == Some(parent))
+            if t == e {
+                return true;
+            }
+            // An entered public suffix (`co.uk`, `herokuapp.com`, or one
+            // only the Public Suffix List names, `pythonanywhere.com`,
+            // #1678) covers only itself, never every name below it; nor does
+            // a host below a nested hosting suffix, where a tenant may start
+            // deeper (`s3.us-east-1.amazonaws.com`, #1191).
+            let exact_only = crate::org::is_listed_suffix(e)
+                || crate::org::under_nested_hosting(e)
+                || psl_site_labels(e).is_none();
+            // Below the entered host, but not below a deeper suffix the list
+            // names (#1682 review): `to`'s registrable domain by the list
+            // has no more labels than the entered host.
+            let under = !exact_only
+                && t.strip_suffix(e).is_some_and(|rest| rest.ends_with('.'))
+                && psl_site_labels(t).is_some_and(|k| k <= e.split('.').count());
+            under || site(e).is_some_and(|s| site(t) == Some(s))
         }
         (Some(e), Some(t)) => e == t,
         _ => false,
     }
+}
+
+/// How many labels `host`'s registrable domain has by the bundled Public
+/// Suffix List (#1678): its public suffix and one label more. `None` when
+/// `host` is a public suffix itself (`pythonanywhere.com`, `foo.ck`) or
+/// the list can't read it, so it fails closed. A single-label name
+/// (`localhost`, an intranet `mail`) is a suffix by the list's default
+/// rule, so it covers only itself. The first call parses the bundled list
+/// once per process (a `OnceLock` in psl.rs), on whichever thread asks.
+fn psl_site_labels(host: &str) -> Option<usize> {
+    let n = host.split('.').count();
+    let k = crate::psl::public_suffix_len(host)?;
+    (k < n).then_some(k.saturating_add(1))
+}
+
+/// The one owner of `host` for sharing credentials between siblings: its
+/// registrable domain under a suffix we positively know
+/// ([`crate::org::known_registrable_domain`]), or the Public Suffix List's
+/// when the list names a deeper suffix below it (`alice.pythonanywhere.com`
+/// for `jmap.alice.pythonanywhere.com`, `alice.dyn.cosidns.de`). `None`
+/// when we don't know the suffix, or `host` is a suffix of the list itself.
+/// Kept in step by hand with the autoconfig and Sieve gates in
+/// `mailcrane-core` (#1651), which this crate can't depend on.
+fn site(host: &str) -> Option<String> {
+    let hand = crate::org::known_registrable_domain(host)?;
+    let listed = psl_site_labels(host)?;
+    let labels: Vec<&str> = host.split('.').collect();
+    let take = listed.max(hand.split('.').count());
+    Some(labels.get(labels.len().checked_sub(take)?..)?.join("."))
 }
 
 /// A known provider behaviour the client has to work around, named so code
@@ -555,6 +598,89 @@ mod tests {
             &u("https://localhost/"),
             &u("https://127.0.0.1/")
         ));
+    }
+
+    /// #1678: every suffix of the Public Suffix List is a suffix, a private
+    /// one our hand lists don't name included: an entered suffix covers
+    /// only itself, two tenants under one never share credentials, and a
+    /// host under the entered one doesn't skip the list (#1682 review).
+    #[test]
+    fn credentials_never_cross_a_public_suffix() {
+        // (entered, to, credentials sent)
+        let cases = [
+            // The issue's cases.
+            ("alice.pythonanywhere.com", "evil.pythonanywhere.com", false),
+            (
+                "alice.pythonanywhere.com",
+                "jmap.alice.pythonanywhere.com",
+                true,
+            ),
+            ("pythonanywhere.com", "x.pythonanywhere.com", false),
+            // A tenant's own siblings stay one site, its parent doesn't.
+            (
+                "api.alice.pythonanywhere.com",
+                "jmap.alice.pythonanywhere.com",
+                true,
+            ),
+            ("api.alice.pythonanywhere.com", "pythonanywhere.com", false),
+            // Case and a final dot change nothing.
+            (
+                "Alice.PythonAnywhere.com.",
+                "EVIL.pythonanywhere.com",
+                false,
+            ),
+            // A suffix deeper than the registrable domain the hand lists
+            // give (`dyn.cosidns.de` under `cosidns.de`): its tenants are
+            // apart, and a name above it doesn't cover them.
+            ("alice.dyn.cosidns.de", "mallory.dyn.cosidns.de", false),
+            ("cosidns.de", "alice.dyn.cosidns.de", false),
+            ("www.cosidns.de", "dyn.cosidns.de", false),
+            ("alice.dyn.cosidns.de", "jmap.alice.dyn.cosidns.de", true),
+            // #1682 review: `app.os.fedoraproject.org` is a private suffix
+            // two labels below `fedoraproject.org`; a host under the entered
+            // one is still checked against it.
+            ("fedoraproject.org", "x.app.os.fedoraproject.org", false),
+            ("fedoraproject.org", "alice.app.os.fedoraproject.org", false),
+            (
+                "os.fedoraproject.org",
+                "alice.app.os.fedoraproject.org",
+                false,
+            ),
+            ("fedoraproject.org", "app.os.fedoraproject.org", false),
+            ("os.fedoraproject.org", "app.os.fedoraproject.org", false),
+            ("fedoraproject.org", "mail.os.fedoraproject.org", true),
+            (
+                "alice.app.os.fedoraproject.org",
+                "mallory.app.os.fedoraproject.org",
+                false,
+            ),
+            (
+                "alice.app.os.fedoraproject.org",
+                "jmap.alice.app.os.fedoraproject.org",
+                true,
+            ),
+            // An internationalised suffix (`個人.香港`, as `url` gives it).
+            ("alice.個人.香港", "evil.個人.香港", false),
+            ("alice.個人.香港", "jmap.alice.個人.香港", true),
+            // Wildcard and exception rules: every `*.ck` name is a suffix,
+            // `www.ck` isn't.
+            ("foo.ck", "x.foo.ck", false),
+            ("www.ck", "jmap.www.ck", true),
+            // A single-label name is a suffix by the list's default rule:
+            // it covers only itself.
+            ("mail", "jmap.mail", false),
+            ("localhost", "jmap.localhost", false),
+            ("localhost", "localhost", true),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(e, t, want)| {
+                sends_credentials(&u(&format!("https://{e}/")), &u(&format!("https://{t}/")))
+                    != *want
+            })
+            .map(|(e, t, want)| format!("{e} -> {t}: want {want}"))
+            .collect();
+        assert!(wrong.is_empty(), "mismatching rows:\n{}", wrong.join("\n"));
     }
 
     /// #1172: Fastmail's blob host is allowed for templates only, and only

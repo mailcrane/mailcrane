@@ -17,6 +17,9 @@ pub mod mailbox;
 // dependency on it (#1169, #1172).
 #[path = "../../mailcrane-mime/src/org.rs"]
 mod org;
+// The bundled Public Suffix List, shared the same way (#1678).
+#[path = "../../mailcrane-mime/src/psl.rs"]
+mod psl;
 pub mod push;
 pub mod request;
 pub mod session;

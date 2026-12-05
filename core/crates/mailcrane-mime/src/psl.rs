@@ -10,9 +10,11 @@
 //! <https://publicsuffix.org/list/>: an exception rule wins, then the
 //! longest matching rule, and `*` when nothing matches.
 //!
-//! Only `auth::org_domain` and `auth::is_public_suffix` read it.
-//! `org::known_registrable_domain`, which gates where credentials go, keeps
-//! its own hand lists (#1263 spec).
+//! `auth::org_domain` and `auth::is_public_suffix` read it, and so does
+//! `mailcrane-jmap`'s credentials gate (`http::sends_credentials`, #1678),
+//! which includes this file by `#[path]` as it does `org.rs`.
+//! `org::known_registrable_domain` keeps its own hand lists (#1263 spec);
+//! that gate reads both.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
