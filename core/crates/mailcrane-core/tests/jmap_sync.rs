@@ -2670,7 +2670,10 @@ async fn a_mailbox_renamed_elsewhere_keeps_its_folder() {
     assert_eq!(subjects(&s.store, work), ["Subject w1"]);
     assert_eq!(changed_folders(&events), [work]);
     assert_eq!(
-        s.store.jmap_state(s.account, "Mailbox").expect("state").as_deref(),
+        s.store
+            .jmap_state(s.account, "Mailbox")
+            .expect("state")
+            .as_deref(),
         Some("mb-state-2")
     );
 }
@@ -2695,7 +2698,9 @@ async fn a_mailbox_moved_or_its_parent_renamed_keeps_its_folder() {
         folder_of(&s, "mb-work"),
         folder_of(&s, "mb-kid"),
     );
-    assert!(s.server.rename_mailbox("mb-work", "Work", Some("mb-parent")));
+    assert!(s
+        .server
+        .rename_mailbox("mb-work", "Work", Some("mb-parent")));
     j.refresh_mailboxes().await.expect("moved");
     assert!(s.server.rename_mailbox("mb-parent", "Top", None));
     j.refresh_mailboxes().await.expect("parent renamed");
@@ -2790,10 +2795,17 @@ async fn mailboxes_that_swap_or_chain_names_keep_their_folders() {
 async fn a_renamed_inbox_is_still_the_inbox() {
     let s = setup_mailboxes(&[], vec![]).await;
     let mut j = syncer(&s).await;
-    let inbox = j.refresh_mailboxes().await.expect("refresh").expect("inbox");
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("refresh")
+        .expect("inbox");
     assert!(s.server.rename_mailbox("mb-inbox", "Posteingang", None));
     assert_eq!(j.refresh_mailboxes().await.expect("again"), Some(inbox));
-    assert_eq!(paths(&s), [("Posteingang".to_string(), "Posteingang".to_string())]);
+    assert_eq!(
+        paths(&s),
+        [("Posteingang".to_string(), "Posteingang".to_string())]
+    );
 }
 
 /// #1431: a rename that can't be saved (a folder with no mailbox already
@@ -2829,7 +2841,10 @@ async fn a_refresh_that_fails_part_way_changes_nothing() {
     assert_eq!(paths(&s), folders);
     assert_eq!(s.store.jmap_mailboxes(s.account).expect("rows"), mapped);
     assert_eq!(
-        s.store.jmap_state(s.account, "Mailbox").expect("state").as_deref(),
+        s.store
+            .jmap_state(s.account, "Mailbox")
+            .expect("state")
+            .as_deref(),
         Some("mb-state-1"),
         "not advanced"
     );
@@ -2856,8 +2871,12 @@ async fn a_stale_second_folder_of_a_mailbox_is_removed() {
     };
     let stale = s.store.upsert_folder(&folder("Work")).expect("stale");
     let current = s.store.upsert_folder(&folder("Projects")).expect("current");
-    s.store.set_jmap_mailbox(stale, "mb-work").expect("map stale");
-    s.store.set_jmap_mailbox(current, "mb-work").expect("map current");
+    s.store
+        .set_jmap_mailbox(stale, "mb-work")
+        .expect("map stale");
+    s.store
+        .set_jmap_mailbox(current, "mb-work")
+        .expect("map current");
     let events = Events::default();
     let mut j = syncer_with(&s, &events).await;
     j.refresh_mailboxes().await.expect("refresh");
@@ -2904,7 +2923,11 @@ async fn a_name_with_a_slash_is_its_own_folder() {
             ("a/b".to_string(), "b".to_string()),
         ]
     );
-    for (mailbox, subject) in [("m1", "Subject e1"), ("m2", "Subject e2"), ("m3", "Subject e3")] {
+    for (mailbox, subject) in [
+        ("m1", "Subject e1"),
+        ("m2", "Subject e2"),
+        ("m3", "Subject e3"),
+    ] {
         let folder = folder_of(&s, mailbox);
         j.sync_folder(folder).await.expect("sync");
         assert_eq!(subjects(&s.store, folder), [subject], "{mailbox}");
@@ -2918,13 +2941,21 @@ async fn a_name_with_a_slash_is_its_own_folder() {
 async fn renaming_a_parent_leaves_a_slashed_name_alone() {
     use mailcrane_core::folder_admin::{plan_create, plan_rename};
     let s = setup_mailboxes(
-        &[("m1", "a", None), ("m2", "b", Some("m1")), ("m3", "a/b", None)],
+        &[
+            ("m1", "a", None),
+            ("m2", "b", Some("m1")),
+            ("m3", "a/b", None),
+        ],
         vec![],
     )
     .await;
     let mut j = syncer(&s).await;
     j.refresh_mailboxes().await.expect("refresh");
-    let (a, child, slashed) = (folder_of(&s, "m1"), folder_of(&s, "m2"), folder_of(&s, "m3"));
+    let (a, child, slashed) = (
+        folder_of(&s, "m1"),
+        folder_of(&s, "m2"),
+        folder_of(&s, "m3"),
+    );
     let folders = s.store.list_folders(s.account).expect("folders");
     let plan = plan_create(&folders, s.account, Some(a), "Work", None).expect("plan create");
     assert_eq!(plan.remote_name, "a/Work");
@@ -2957,7 +2988,11 @@ async fn renaming_a_parent_leaves_a_slashed_name_alone() {
 #[tokio::test]
 async fn an_upgraded_slashed_folder_is_renamed_in_place() {
     let s = setup_mailboxes(
-        &[("m1", "a", None), ("m2", "b", Some("m1")), ("m3", "a/b", None)],
+        &[
+            ("m1", "a", None),
+            ("m2", "b", Some("m1")),
+            ("m3", "a/b", None),
+        ],
         vec![email("e3", "m3", "2026-11-22T08:00:00Z", true)],
     )
     .await;
@@ -2983,18 +3018,33 @@ async fn an_upgraded_slashed_folder_is_renamed_in_place() {
     let mut j = syncer(&s).await;
     j.sync_folder(old).await.expect("sync old");
     assert_eq!(subjects(&s.store, old), ["Subject e3"]);
-    let synced = s.store.get_folder(old).expect("get").expect("folder").details;
+    let synced = s
+        .store
+        .get_folder(old)
+        .expect("get")
+        .expect("folder")
+        .details;
 
     j.refresh_mailboxes().await.expect("refresh");
     assert_eq!(folder_of(&s, "m3"), old, "renamed in place");
-    let now = s.store.get_folder(old).expect("get").expect("folder").details;
+    let now = s
+        .store
+        .get_folder(old)
+        .expect("get")
+        .expect("folder")
+        .details;
     assert_eq!(now.remote_name, "a%2Fb");
     assert_eq!(now.uidvalidity, synced.uidvalidity);
     assert_eq!(subjects(&s.store, old), ["Subject e3"]);
     let child = folder_of(&s, "m2");
     assert_ne!(child, old);
     assert_eq!(
-        s.store.get_folder(child).expect("get").expect("folder").details.remote_name,
+        s.store
+            .get_folder(child)
+            .expect("get")
+            .expect("folder")
+            .details
+            .remote_name,
         "a/b"
     );
 }

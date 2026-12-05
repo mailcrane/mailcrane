@@ -166,7 +166,13 @@ impl<'a> JmapSyncer<'a> {
         let rows: Vec<_> = plan
             .rows
             .iter()
-            .map(|(id, remote, _)| (*id, remote.clone(), unescape_segment(leaf(remote)).into_owned()))
+            .map(|(id, remote, _)| {
+                (
+                    *id,
+                    remote.clone(),
+                    unescape_segment(leaf(remote)).into_owned(),
+                )
+            })
             .collect();
         self.store.rename_folders(&rows)?;
         Ok(())
@@ -1471,18 +1477,17 @@ fn unescape_segment(segment: &str) -> Cow<'_, str> {
     }
     let mut out = String::with_capacity(segment.len());
     let mut rest = segment;
-    while let Some(at) = rest.find('%') {
-        out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        if tail.starts_with("%25") {
+    while let Some((before, tail)) = rest.split_once('%') {
+        out.push_str(before);
+        if let Some(after) = tail.strip_prefix("25") {
             out.push('%');
-            rest = &tail[3..];
-        } else if tail.starts_with("%2F") {
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("2F") {
             out.push('/');
-            rest = &tail[3..];
+            rest = after;
         } else {
             out.push('%');
-            rest = &tail[1..];
+            rest = tail;
         }
     }
     out.push_str(rest);
