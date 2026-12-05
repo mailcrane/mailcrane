@@ -41,10 +41,22 @@ use std::ops::ControlFlow;
 type Flow = ControlFlow<()>;
 
 /// Whether html5ever would nest `html` deeper than `max`, by the estimate.
+#[cfg(test)]
 pub(super) fn too_deep(html: &str, max: usize) -> bool {
+    too_deep_or_costly(html, max, usize::MAX)
+}
+
+/// Whether html5ever would nest `html` deeper than `max_depth`, by the
+/// estimate, or the sanitiser would do more than `max_work` steps on it
+/// (#1530). The work is the estimated open depth summed over every start
+/// and end tag the scan reads as markup: what walks over the stack at each
+/// tag (ammonia's tree builder, the link pass) costs about that much. Tags
+/// in raw text, scripts, styles and comments aren't read as tags, so they
+/// add nothing. One addition per tag, so the scan stays linear.
+pub(super) fn too_deep_or_costly(html: &str, max_depth: usize, max_work: usize) -> bool {
     // The estimate counts elements; a text leaf under the deepest one adds
     // a level.
-    let mut depth = Depth::new(max.saturating_sub(1));
+    let mut depth = Depth::new(max_depth.saturating_sub(1), max_work);
     // The peak too: an end tag that makes html5ever insert an element
     // records its depth without stopping the scan.
     depth.scan(html).is_break() || depth.peak > depth.max
@@ -53,9 +65,17 @@ pub(super) fn too_deep(html: &str, max: usize) -> bool {
 /// The deepest the estimate gets on `html`.
 #[cfg(test)]
 pub(super) fn estimate(html: &str) -> usize {
-    let mut depth = Depth::new(usize::MAX);
+    let mut depth = Depth::new(usize::MAX, usize::MAX);
     let _ = depth.scan(html);
     depth.peak
+}
+
+/// The work [`too_deep_or_costly`] counts on `html`.
+#[cfg(test)]
+pub(super) fn work(html: &str) -> usize {
+    let mut depth = Depth::new(usize::MAX, usize::MAX);
+    let _ = depth.scan(html);
+    depth.work
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -423,6 +443,10 @@ impl Segment {
 struct Depth {
     max: usize,
     peak: usize,
+    /// The most [`Depth::work`] before the scan stops.
+    max_work: usize,
+    /// The estimated depth summed over the tags read so far (#1530).
+    work: usize,
     open: Vec<Elem>,
     /// Where in `open` each name is, innermost last.
     at: HashMap<String, Vec<usize>>,
@@ -479,10 +503,12 @@ struct Depth {
 }
 
 impl Depth {
-    fn new(max: usize) -> Self {
+    fn new(max: usize, max_work: usize) -> Self {
         Self {
             max,
             peak: 0,
+            max_work,
+            work: 0,
             in_text: 0,
             foreign_open: 0,
             inert: Vec::new(),
@@ -562,6 +588,7 @@ impl Depth {
                         .unwrap_or_default();
                     self.in_text = self.in_text.saturating_add(tags_in(text));
                     self.check(0)?;
+                    self.count_text_work(text)?;
                     let Some(end) = end else {
                         return ControlFlow::Continue(());
                     };
@@ -597,6 +624,7 @@ impl Depth {
                 return ControlFlow::Continue(());
             };
             i = tag.end;
+            self.count_work()?;
             if closing {
                 self.end(name);
                 continue;
@@ -617,11 +645,12 @@ impl Depth {
             // it. With an SVG or MathML element open, html5ever may not read
             // it as text at all, so its tags count for good.
             if self.foreign_open > 0 {
-                let text = content.get(..close.unwrap_or(content.len()));
-                self.in_text = self
-                    .in_text
-                    .saturating_add(tags_in(text.unwrap_or_default()));
+                let text = content
+                    .get(..close.unwrap_or(content.len()))
+                    .unwrap_or_default();
+                self.in_text = self.in_text.saturating_add(tags_in(text));
                 self.check(0)?;
+                self.count_text_work(text)?;
             }
             let Some(close) = close else {
                 return ControlFlow::Continue(());
@@ -641,18 +670,46 @@ impl Depth {
         ControlFlow::Continue(())
     }
 
-    /// Whether `depth` plus `extra` is still within the limit.
-    /// Records the depth with `extra` more levels in the peak, and returns it.
-    fn note(&mut self, extra: usize) -> usize {
-        let depth = self
-            .open
+    /// The estimated depth now.
+    fn depth(&self) -> usize {
+        self.open
             .len()
             .saturating_add(self.pending)
             .saturating_add(self.removed)
             .saturating_add(self.in_text)
-            .saturating_add(extra);
+    }
+
+    /// Records the depth with `extra` more levels in the peak, and returns it.
+    fn note(&mut self, extra: usize) -> usize {
+        let depth = self.depth().saturating_add(extra);
         self.peak = self.peak.max(depth);
         depth
+    }
+
+    /// Adds the depth at a tag, before it's handled, to the work, and stops
+    /// the scan once that's over the budget (#1530).
+    fn count_work(&mut self) -> Flow {
+        self.work = self.work.saturating_add(self.depth());
+        if self.work > self.max_work {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Adds the work of text the scan skips but html5ever may read as
+    /// markup (a CDATA section, raw text with an SVG or MathML element open):
+    /// each start or end tag in it at the depth now, which already counts
+    /// its start tags. Otherwise a run of `</p>` there would walk the whole
+    /// stack in html5ever each and cost nothing here (#1530 self-review).
+    fn count_text_work(&mut self, text: &str) -> Flow {
+        let cost = markup_in(text).saturating_mul(self.depth());
+        self.work = self.work.saturating_add(cost);
+        if self.work > self.max_work {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 
     fn check(&mut self, extra: usize) -> Flow {
@@ -1803,6 +1860,24 @@ fn tags_in(text: &str) -> usize {
         .count()
 }
 
+/// How many start and end tags `text` has: `<` or `</` before a letter.
+fn markup_in(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(at, &b)| {
+            let next = at.saturating_add(1);
+            let name = if bytes.get(next) == Some(&b'/') {
+                next.saturating_add(1)
+            } else {
+                next
+            };
+            b == b'<' && bytes.get(name).is_some_and(u8::is_ascii_alphabetic)
+        })
+        .count()
+}
+
 /// Whether `text` has `</name` at `at`, followed by what ends a tag name.
 fn closer_at(text: &str, at: usize, name: &str) -> bool {
     let bytes = text.as_bytes();
@@ -2054,6 +2129,147 @@ fn comment_end(tail: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// #1530: the work is the estimated depth before each tag, summed by
+    /// hand here.
+    #[test]
+    fn the_work_is_the_depth_summed_over_the_tags() {
+        // <div> at 0, <div> at 1, <div> at 2, <br> at 3, <br> at 3.
+        assert_eq!(work("<div><div><div><br><br>"), 9);
+        // Then </div> at 3, 2 and 1.
+        assert_eq!(work("<div><div><div><br><br></div></div></div>"), 15);
+        // Text, comments and the tags in a comment, a script or a style add
+        // nothing; the `<script>` and `<style>` start tags count, at 1.
+        assert_eq!(
+            work("<div>a<!--<p><p>--><script><p><p></script><style><b></style>b"),
+            2
+        );
+        // A `</p>` with no `<p>` open closes the `<p>` html5ever inserts:
+        // each one at 2 under two `<div>`s.
+        assert_eq!(work("<div><div></p></p></p>"), 1 + 3 * 2);
+        // A `<b>` popped by `</div>` still counts while it's pending:
+        // <div> 0, <b> 1, </div> 2, then `<i>` at 1 (the pending `<b>`).
+        assert_eq!(work("<div><b></div><i>"), 4);
+        // The sum saturates instead of overflowing.
+        let mut depth = Depth::new(usize::MAX, usize::MAX);
+        depth.work = usize::MAX - 1;
+        let _ = depth.scan("<div><div><div>");
+        assert_eq!(depth.work, usize::MAX);
+    }
+
+    /// #1530: over the work budget the scan stops; under it, it doesn't,
+    /// however deep (within the depth limit) or flat the input is.
+    #[test]
+    fn the_work_budget_stops_the_scan() {
+        let deep = "<div>".repeat(1000);
+        let tags = "</p>".repeat(5_000);
+        // About 1,000 levels times 5,000 tags.
+        assert!(!too_deep_or_costly(
+            &format!("{deep}{tags}"),
+            1024,
+            6_000_000
+        ));
+        assert!(too_deep_or_costly(
+            &format!("{deep}{tags}"),
+            1024,
+            4_000_000
+        ));
+        // Near the depth limit with almost no tags after it: the budget
+        // doesn't decide.
+        assert!(!too_deep_or_costly(&"<div>".repeat(1022), 1024, 1_000_000));
+        // Flat: a million `<br>`s at depth 0 are no work at all.
+        assert_eq!(work(&"<br>".repeat(1_000_000)), 0);
+    }
+
+    /// #1530 self-review: text the scan skips but html5ever may read as
+    /// markup, a `<style>` html5ever keeps in MathML or a CDATA section, is
+    /// charged for its tags too, end tags included, at the depth there.
+    #[test]
+    fn skipped_foreign_text_is_charged_its_tags() {
+        // `<style>` under an `annotation-xml` whose encoding html5ever
+        // doesn't decode: raw text to the scan, markup to html5ever.
+        let style = format!(
+            "{}<math><annotation-xml encoding=\"&amp;\"><style>{}",
+            "<div>".repeat(1000),
+            "</p>".repeat(1_000_000)
+        );
+        assert!(!too_deep(&style, 1024), "the depth alone doesn't decide");
+        assert!(too_deep_or_costly(&style, 1024, 30_000_000));
+        let cdata = format!(
+            "{}<svg><![CDATA[{}]]>",
+            "<div>".repeat(1000),
+            "</p>".repeat(1_000_000)
+        );
+        assert!(!too_deep(&cdata, 1024));
+        assert!(too_deep_or_costly(&cdata, 1024, 30_000_000));
+        // Hand-computed: depth 2 at `<style>` (math, annotation-xml) is
+        // charged 2; its text `<b></b>` adds one level to `in_text`, so with
+        // the `<style>` the depth is 4, times its two tags.
+        assert_eq!(
+            work("<math><annotation-xml encoding=\"&amp;\"><style><b></b>"),
+            1 + 2 + 4 * 2
+        );
+        assert_eq!(markup_in("a<b>c</d> < </ <1 </e"), 3);
+    }
+
+    /// #1530: every fixture that isn't meant to be deep stays far under the
+    /// sanitiser's work budget, a hundred times over, and so does a large
+    /// newsletter made of the layout fixtures repeated to about 1 MB.
+    #[test]
+    fn the_fixtures_stay_far_under_the_work_budget() {
+        let root = format!("{}/../../../tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+        let mut bodies = Vec::new();
+        for dir in ["html", "html/trackers", "mime"] {
+            let Ok(entries) = std::fs::read_dir(format!("{root}/{dir}")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.display().to_string();
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let html = if name.ends_with(".eml") {
+                    crate::parse_message(&bytes)
+                        .ok()
+                        .and_then(|m| m.text_html)
+                        .map(crate::UnsanitisedHtml::into_unsanitised_string)
+                } else if name.ends_with(".html") {
+                    String::from_utf8(bytes).ok()
+                } else {
+                    None
+                };
+                if let Some(html) = html {
+                    bodies.push((name, html));
+                }
+            }
+        }
+        assert!(bodies.len() > 50, "only {} fixtures", bodies.len());
+        let layout: String = bodies
+            .iter()
+            .filter(|(name, _)| name.contains("layout-"))
+            .map(|(_, html)| html.as_str())
+            .collect();
+        assert!(!layout.is_empty());
+        let big = layout.repeat((1 << 20) / layout.len() + 1);
+        bodies.push(("layout fixtures to 1 MB".to_owned(), big));
+        let budget = super::super::MAX_NESTING_WORK;
+        for (name, html) in &bodies {
+            if name.contains("costly-") {
+                // Costly on purpose: clearly over the budget, so the fallback
+                // test still tests the budget if it's tuned.
+                let work = work(html);
+                assert!(work > budget * 2, "{name}: {work}");
+                continue;
+            }
+            if too_deep(html, super::super::MAX_NESTING) {
+                // Deep on purpose (deep-*.html and the like).
+                continue;
+            }
+            let work = work(html);
+            assert!(work < budget / 100, "{name}: {work}");
+        }
+    }
 
     /// #1273 round 2: the end of a comment is found in one forward pass;
     /// both endings, the earlier one winning, and runs of dashes.

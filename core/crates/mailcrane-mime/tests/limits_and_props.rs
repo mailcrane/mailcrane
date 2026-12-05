@@ -210,6 +210,33 @@ Content-Type: multipart/mixed; boundary=\"x\"
     });
 }
 
+/// #1530: an HTML body goes through `html_to_lines` for the snippet and the
+/// plain text, and for the sanitiser's fallback. On the hostile shape (1,000
+/// levels, then cheap tags) it grows about linearly up to 4 MiB: 16 times the
+/// bytes may take at most 64 times as long (see [`assert_about_linear`]).
+#[test]
+fn four_mebibytes_of_tags_under_deep_nesting_parse_in_linear_time() {
+    let make = |len: usize| {
+        let mut s = String::from("Content-Type: text/html; charset=utf-8\r\n\r\n");
+        s.push_str(&"<div>".repeat(1000));
+        s.push('x');
+        while s.len() < len {
+            s.push_str("</p><li>y<br>");
+        }
+        s.into_bytes()
+    };
+    let small = make(256 * 1024);
+    let big = make(4 * 1024 * 1024);
+    let _ = parse_message(&small);
+    let took_small = fastest_parse(&small);
+    let took_big = fastest_parse(&big);
+    assert!(
+        took_big < took_small * 64 + Duration::from_millis(20),
+        "256 KiB: {took_small:?}, 4 MiB: {took_big:?}"
+    );
+    assert!(took_big < Duration::from_secs(30), "{took_big:?}");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 

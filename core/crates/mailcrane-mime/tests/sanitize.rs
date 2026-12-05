@@ -267,6 +267,64 @@ fn sanitize_deep_nesting_behind_ignored_closers_falls_back() -> R {
     Ok(())
 }
 
+/// #1530: a thousand levels, then a hundred thousand cheap end tags, each
+/// a walk of the whole stack in html5ever: past the work budget, the
+/// sanitiser falls back to plain text, with no links.
+#[test]
+fn sanitize_many_tags_under_deep_nesting_falls_back() -> R {
+    let html = read_fixture("costly-closers-under-deep-nesting.html")?;
+    let out = run(&html, false);
+    assert!(
+        out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("deep text"));
+    assert!(out.links.is_empty());
+    Ok(())
+}
+
+/// #1530: the sanitiser itself grows about linearly on the hostile shapes,
+/// a thousand levels and then cheap tags, in HTML and in text html5ever
+/// may read as markup: 16 times the bytes take at most 64 times as long.
+/// Before the work budget, the 4 MiB `</p>` input took about 7 s (release).
+#[test]
+fn sanitize_many_tags_under_deep_nesting_is_about_linear() {
+    let shapes: [(&str, &str); 3] = [
+        ("x", "</p><li>y<br>"),
+        ("<math><annotation-xml encoding=\"&amp;\"><style>", "</p>"),
+        ("<span>", "<br>"),
+    ];
+    for (head, tag) in shapes {
+        let make = |len: usize| {
+            let mut s = "<div>".repeat(1000);
+            s.push_str(head);
+            while s.len() < len {
+                s.push_str(tag);
+            }
+            unsanitised(&s)
+        };
+        let time = |html: &UnsanitisedHtml| {
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = sanitize_html(html, &opts(false));
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        let small = make(256 * 1024);
+        let big = make(4 * 1024 * 1024);
+        let took_small = time(&small);
+        let took_big = time(&big);
+        assert!(
+            took_big < took_small * 64 + std::time::Duration::from_millis(20),
+            "{tag}: 256 KiB: {took_small:?}, 4 MiB: {took_big:?}"
+        );
+    }
+}
+
 /// #1296: a shallow newsletter with a big minified script and stylesheet,
 /// full of `i<n` and `a<b`, keeps its HTML rather than falling back to text.
 #[test]

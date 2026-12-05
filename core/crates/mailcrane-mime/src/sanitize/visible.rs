@@ -345,9 +345,10 @@ struct Frame {
     /// `display:inline|inline-block|table-cell` or `float:left|right`: it
     /// sits beside what's around it instead of starting a new line.
     inline_level: bool,
-    /// A line break or block has started inside it, so its first line (the
-    /// one `text-indent` moves) is over.
-    past_first_line: bool,
+    /// The font size here, in px, inherited down the stack and set when the
+    /// frame is pushed (#1530); not yet clamped at 0, as in the fold it
+    /// replaced.
+    font_px: f32,
 }
 
 impl Frame {
@@ -426,6 +427,12 @@ struct Look {
 #[derive(Debug, Default)]
 pub(super) struct Visibility {
     stack: Vec<Frame>,
+    /// How many frames, from the bottom, a line break or block has started
+    /// inside, so their first line (the one `text-indent` moves) is over. A
+    /// break marks every open frame and a pushed frame starts unmarked, so
+    /// the marked frames are always the bottom ones (#1530): this is
+    /// O(1) where marking each frame walked the whole stack.
+    past_first_line: usize,
     /// The element just closed pulled what follows over a space.
     drop_leading_space: bool,
 }
@@ -436,12 +443,10 @@ impl Visibility {
     /// it over the space before it.
     pub(super) fn open(&mut self, name: &str, attrs: &[(&str, String)]) -> Opened {
         let name = name.to_ascii_lowercase();
-        let frame = Frame::new(&name, attrs);
+        let mut frame = Frame::new(&name, attrs);
         let breaks = breaks_line(&frame);
         if breaks {
-            for open in &mut self.stack {
-                open.past_first_line = true;
-            }
+            self.past_first_line = self.stack.len();
         }
         if VOID.contains(&name.as_str()) {
             return Opened {
@@ -452,6 +457,12 @@ impl Visibility {
         let pulls_left = frame
             .margin_left
             .is_some_and(|m| m.px(self.font_px()) < 0.0);
+        let parent_px = self.stack.last().map_or(DEFAULT_FONT_PX, |f| f.font_px);
+        frame.font_px = match frame.font {
+            Some(FontSize::Px(p)) => p,
+            Some(FontSize::Times(t)) => parent_px * t,
+            None => parent_px,
+        };
         self.stack.push(frame);
         self.drop_leading_space = false;
         Opened { breaks, pulls_left }
@@ -465,14 +476,13 @@ impl Visibility {
         };
         let font_px = self.font_px();
         let closed = self.stack.split_off(at);
+        self.past_first_line = self.past_first_line.min(self.stack.len());
         let Some(frame) = closed.first() else {
             return false;
         };
         self.drop_leading_space = frame.margin_right.is_some_and(|m| m.px(font_px) < 0.0);
         if breaks_line(frame) {
-            for open in &mut self.stack {
-                open.past_first_line = true;
-            }
+            self.past_first_line = self.stack.len();
             return true;
         }
         false
@@ -480,6 +490,16 @@ impl Visibility {
 
     /// The font size at the top of the stack, in px.
     fn font_px(&self) -> f32 {
+        self.stack
+            .last()
+            .map_or(DEFAULT_FONT_PX, |f| f.font_px)
+            .max(0.0)
+    }
+
+    /// The fold over the whole stack that [`Visibility::font_px`] replaced
+    /// (#1530), the oracle for the running value.
+    #[cfg(test)]
+    fn font_px_by_fold(&self) -> f32 {
         self.stack
             .iter()
             .fold(DEFAULT_FONT_PX, |px, f| match f.font {
@@ -511,9 +531,12 @@ impl Visibility {
         let indent_out = self
             .stack
             .iter()
+            .enumerate()
             .rev()
-            .find(|f| f.text_indent.is_some())
-            .is_some_and(|f| !f.past_first_line && f.text_indent.is_some_and(|t| t.far(font_px)));
+            .find(|(_, f)| f.text_indent.is_some())
+            .is_some_and(|(i, f)| {
+                i >= self.past_first_line && f.text_indent.is_some_and(|t| t.far(font_px))
+            });
         let moved_away = self.stack.iter().any(|f| {
             f.vertical_align.is_some_and(|v| v.far(font_px))
                 || [f.margin_left, f.margin_right]
@@ -829,6 +852,121 @@ mod tests {
     }
 
     use proptest::prelude::*;
+
+    /// One step of a generated tag sequence: an opening tag with a style
+    /// (and a `<font size>`), or a closing tag.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Open(&'static str, &'static str, &'static str),
+        Close(&'static str),
+    }
+
+    const STEP_NAMES: &[&str] = &[
+        "div", "p", "span", "b", "font", "td", "li", "a", "br", "img", "h1",
+    ];
+    const STEP_STYLES: &[&str] = &[
+        "",
+        "font-size:12px",
+        "font-size:50%",
+        "font-size:2em",
+        "font-size:0.3em",
+        "font-size:0",
+        "font:0/0 a",
+        "font-size:1e30em",
+        "display:inline",
+        "float:left",
+        "text-indent:-9999px",
+        "text-indent:2em;font-size:200%",
+    ];
+    const FONT_SIZES: &[&str] = &["", "1", "7", "+2", "-3"];
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            (
+                prop::sample::select(STEP_NAMES),
+                prop::sample::select(STEP_STYLES),
+                prop::sample::select(FONT_SIZES),
+            )
+                .prop_map(|(name, style, size)| Step::Open(name, style, size)),
+            prop::sample::select(STEP_NAMES).prop_map(Step::Close),
+        ]
+    }
+
+    /// The old whole-stack bookkeeping (#1530 oracle): each frame keeps its
+    /// own first-line flag, and a line break sets it on every open frame.
+    #[derive(Default)]
+    struct Marked(Vec<(Frame, bool)>);
+
+    impl Marked {
+        fn mark_all(&mut self) {
+            for open in &mut self.0 {
+                open.1 = true;
+            }
+        }
+
+        fn open(&mut self, name: &str, attrs: &[(&str, String)]) {
+            let frame = Frame::new(name, attrs);
+            if breaks_line(&frame) {
+                self.mark_all();
+            }
+            if !VOID.contains(&name) {
+                self.0.push((frame, false));
+            }
+        }
+
+        fn close(&mut self, name: &str) {
+            let Some(at) = self.0.iter().rposition(|(f, _)| f.name == name) else {
+                return;
+            };
+            let closed = self.0.split_off(at);
+            if closed.first().is_some_and(|(f, _)| breaks_line(f)) {
+                self.mark_all();
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+
+        /// #1530: the running font size and first-line watermark equal what
+        /// the old whole-stack fold and per-frame flags give, at every step
+        /// of a random tag sequence.
+        #[test]
+        fn running_values_match_the_whole_stack_fold(
+            steps in prop::collection::vec(step(), 0..80)
+        ) {
+            let mut v = Visibility::default();
+            let mut old = Marked::default();
+            for step in &steps {
+                match step {
+                    Step::Open(name, style, size) => {
+                        let mut attrs = vec![("style", (*style).to_owned())];
+                        if !size.is_empty() {
+                            attrs.push(("size", (*size).to_owned()));
+                        }
+                        v.open(name, &attrs);
+                        old.open(name, &attrs);
+                    }
+                    Step::Close(name) => {
+                        v.close(name);
+                        old.close(name);
+                    }
+                }
+                prop_assert_eq!(v.stack.len(), old.0.len());
+                prop_assert_eq!(v.font_px().to_bits(), v.font_px_by_fold().to_bits());
+                let mut px = DEFAULT_FONT_PX;
+                for (i, (frame, (_, past))) in v.stack.iter().zip(&old.0).enumerate() {
+                    px = match frame.font {
+                        Some(FontSize::Px(p)) => p,
+                        Some(FontSize::Times(t)) => px * t,
+                        None => px,
+                    };
+                    prop_assert_eq!(frame.font_px.to_bits(), px.to_bits(), "{:?}", steps);
+                    prop_assert_eq!(i < v.past_first_line, *past, "{:?}", steps);
+                }
+            }
+        }
+    }
 
     /// A unit from the length table, with the factor `len_of` uses.
     const UNITS: &[&str] = &[

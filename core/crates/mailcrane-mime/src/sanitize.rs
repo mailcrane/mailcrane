@@ -34,6 +34,22 @@ mod visible;
 /// Deepest tag nesting that is sanitised as HTML.
 const MAX_NESTING: usize = 1024;
 
+/// Most work that is sanitised as HTML (#1530): the estimated open depth
+/// summed over every start and end tag. ammonia and the link pass do about
+/// that much at each tag, so without this a message just under
+/// [`MAX_NESTING`] followed by millions of cheap tags (`</p>`, `<li>`,
+/// `<br>`) took seconds to tens of seconds, every time it was opened.
+///
+/// Real mail is far below it: no fixture passes 13,000, the layout fixtures
+/// repeated to 1 MB come to about 160,000, and a newsletter of 40,000 tags
+/// at an average depth of 25 would be 1,000,000. 1,000 levels stay HTML for
+/// about 30,000 tags after them. Just under the budget (1,000 levels, then
+/// 29,000 of one tag), the sanitiser takes up to about 0.25 s in a release
+/// build on a desktop, measured with `</p>`, `<li>`, `<table>` and `<hr>`
+/// (0.1 to 0.26 s), and several times that on a phone. That is in the range
+/// of a flat 4 MB of `<br>` (0.64 s), which is no work at all here.
+const MAX_NESTING_WORK: usize = 30_000_000;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,9 +139,11 @@ impl std::fmt::Debug for SanitizedHtml {
 
 /// Sanitises message HTML. Never panics.
 pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> SanitizedHtml {
-    // `ammonia` slows down sharply on very deep nesting, so a hostile message
-    // could freeze the app. Show such a message as plain text instead.
-    if nesting::too_deep(html.as_unsanitised_str(), MAX_NESTING) {
+    // `ammonia` slows down sharply on very deep nesting, and the work at
+    // each tag grows with the depth there, so a hostile message could freeze
+    // the app. Show a message too deep, or too much work, as plain text
+    // instead (#1266, #1530).
+    if nesting::too_deep_or_costly(html.as_unsanitised_str(), MAX_NESTING, MAX_NESTING_WORK) {
         // One line per block, as in `text_plain` (#391, #446).
         let text = crate::snippet::html_to_lines(html.as_unsanitised_str());
         return SanitizedHtml {
@@ -1134,6 +1152,53 @@ mod tests {
         assert!(!out.html.contains("<div"));
         // And the fallback is stable.
         assert_eq!(run(&out.html, false).html, out.html);
+    }
+
+    /// #1530: 1,000 levels followed by a million cheap tags is over the work
+    /// budget, though under the depth limit, and falls back to the text
+    /// `html_to_lines` gives, escaped, in a `<pre>`.
+    #[test]
+    fn many_tags_under_deep_nesting_fall_back_to_text() {
+        let deep = "<div>".repeat(1000);
+        for (label, html) in [
+            ("</p>", format!("{deep}x{}", "</p>".repeat(1_000_000))),
+            ("<li>", format!("{deep}x{}", "<li>".repeat(1_000_000))),
+            (
+                "<br>",
+                format!(
+                    "{}<span>x&lt;{}",
+                    "<div>".repeat(999),
+                    "<br>".repeat(1_000_000)
+                ),
+            ),
+        ] {
+            assert!(!nesting::too_deep(&html, MAX_NESTING), "{label}");
+            let out = run(&html, true);
+            let want = format!(
+                "<pre>{}</pre>",
+                escape(&crate::snippet::html_to_lines(&html))
+            );
+            assert!(out.html == want, "{label}");
+            assert!(out.links.is_empty() && out.trackers.is_empty(), "{label}");
+        }
+    }
+
+    /// #1530: the same nesting with a few thousand tags stays under the
+    /// budget and is sanitised as HTML, as before.
+    #[test]
+    fn a_few_thousand_tags_under_deep_nesting_stay_html() {
+        let html = format!(
+            "{}<a href=\"https://example.org/\">x</a>{}",
+            "<div>".repeat(1000),
+            "</p>".repeat(3_000)
+        );
+        let out = run(&html, false);
+        assert!(!out.html.starts_with("<pre>"));
+        assert!(out.html.contains("<div><div>"));
+        assert_eq!(out.links.len(), 1);
+        // A flat run of `<br>`s stays HTML too.
+        let out = run(&format!("<p>x{}y</p>", "<br>".repeat(200_000)), false);
+        assert!(out.html.starts_with("<p>x<br>"));
     }
 
     /// #1267: the tracker check reads a long image style in linear time.
