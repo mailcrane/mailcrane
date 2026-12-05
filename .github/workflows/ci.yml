@@ -774,9 +774,10 @@ jobs:
   # and the tests one after another in 17 to 18 minutes, the slowest job of most runs and so the
   # merge queue's pace; the tests alone took 11. So clippy has its own job and the tests run in
   # two shards, each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
-  # read by xtask's test step; the doctests and the fixture loader tests run in shard 1 only), so
-  # every test still runs exactly once. A third shard would pay its own setup, cache restore and
-  # test build (about 4 minutes) to save less than 2. Each job builds for itself: one shared
+  # read by xtask's test step; the doctests and the fixture loader tests run in the last shard
+  # only, as the slowest test hashes to shard 1), so every test still runs exactly once. A
+  # third shard would pay its own setup, cache restore and test build (about 4 minutes) for
+  # little: shard 1's slowest test alone takes 4 to 5. Each job builds for itself: one shared
   # build (nextest's archive) would run before the shards, not beside them.
   windows-lint:
     needs: changes

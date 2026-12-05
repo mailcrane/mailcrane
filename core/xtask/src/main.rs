@@ -646,8 +646,10 @@ fn test_runner(nextest: bool, profile: Option<&str>) -> Result<TestRunner<'_>, S
 
 /// Runs one part of the tests (#1617), so CI's windows job can spread them over parallel
 /// runners: `m/n` runs nextest's `--partition hash:m/n` of the workspace tests, and the
-/// doctests and the fixture loader tests only in part 1, so every test runs in exactly one
-/// part. Unset or empty runs every test.
+/// doctests and the fixture loader tests only in the last part, so every test runs in exactly
+/// one part. The last, because the slowest test (colour_flags_hold_their_invariants, 4 to 5
+/// minutes on Windows) hashes to part 1 of 2: the extras there made it the longest job by
+/// about 1.5 minutes. Unset or empty runs every test.
 const TEST_PARTITION_VAR: &str = "MAILCRANE_TEST_PARTITION";
 
 /// Part `part` of `of` (both from 1), from [`TEST_PARTITION_VAR`].
@@ -745,8 +747,8 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         Err(why) => return Ok(Outcome::Failed(why)),
     };
     let hash = partition.map(|p| format!("hash:{}/{}", p.part, p.of));
-    // The doctests and the fixture loader tests run once, in part 1.
-    let extras = partition.is_none_or(|p| p.part == 1);
+    // The doctests and the fixture loader tests run once, in the last part.
+    let extras = partition.is_none_or(|p| p.part == p.of);
     if let Some(p) = partition {
         say(format_args!(
             "{TEST_PARTITION_VAR}: part {} of {} of the workspace tests{} (#1617)",
@@ -755,7 +757,7 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
             if extras {
                 ", then the doctests and the fixture loader tests"
             } else {
-                "; the doctests and the fixture loader tests run in part 1"
+                "; the doctests and the fixture loader tests run in the last part"
             }
         ));
     }
