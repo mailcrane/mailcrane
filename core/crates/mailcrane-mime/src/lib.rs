@@ -154,9 +154,12 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             PartKind::Html => part.html_utf8().map(|h| snippet::html_to_lines(&h)),
             _ => None,
         };
-        if let Some(t) = text.filter(|t| !t.is_empty()) {
+        // An empty text/plain part is still an (empty) text body, as before
+        // #1611; an empty HTML part adds nothing to the text.
+        let keep = |t: &String| !t.is_empty() || matches!(part.kind(), PartKind::Text);
+        if let Some(t) = text.filter(keep) {
             let all = text_plain.get_or_insert_with(String::new);
-            if !all.is_empty() && !all.ends_with('\n') {
+            if !all.is_empty() && !t.is_empty() && !all.ends_with('\n') {
                 all.push('\n');
             }
             all.push_str(&t);
@@ -182,9 +185,11 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
                 }),
                 _ => None,
             };
-            if let Some(p) = piece.filter(|p| !p.is_empty()) {
+            // An empty HTML part is still an (empty) HTML body, as before
+            // #1610; only the separator skips it.
+            if let Some(p) = piece {
                 let all = html.get_or_insert_with(String::new);
-                if !all.is_empty() {
+                if !all.is_empty() && !p.is_empty() {
                     all.push_str("<br>");
                 }
                 all.push_str(&p);

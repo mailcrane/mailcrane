@@ -743,6 +743,22 @@ fn cid_image_in_mixed_without_related() -> R {
     Ok(())
 }
 
+/// An empty part is still a body, as before #1610 and #1611: an empty
+/// HTML part gives empty HTML (the sanitiser's idempotence check relies
+/// on it), an empty plain part gives empty text.
+#[test]
+fn an_empty_part_is_an_empty_body() -> R {
+    let m = parse_message(b"Content-Type: text/html\r\n\r\n")?;
+    assert_eq!(
+        m.text_html.as_ref().map(|h| h.as_unsanitised_str()),
+        Some("")
+    );
+    let m = parse_message(b"Content-Type: text/plain\r\n\r\n")?;
+    assert_eq!(m.text_plain.as_deref(), Some(""));
+    assert!(m.text_html.is_none());
+    Ok(())
+}
+
 /// #1609 review: an image in a `mixed` under `alternative` is in a body
 /// list and in `attachments`; it is inline either way.
 #[test]
