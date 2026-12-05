@@ -638,7 +638,7 @@ mod tests {
         // trigger or these rows fails here too (#904 review). Only what a
         // later migration changes on purpose is left out of the compare:
         // pending_ops (0031 adds its keyword column, with its own oracle) and
-        // drafts (0052 adds retired_by_op, #1476).
+        // drafts (0053 adds retired_by_op, #1476).
         run(&mut conn, MIGRATIONS)?;
         assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let after_schema = schema(&conn)?;
