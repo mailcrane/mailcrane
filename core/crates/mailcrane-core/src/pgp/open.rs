@@ -648,21 +648,26 @@ impl<'k> Verifiers<'k> {
         Self { bytes, for_sender }
     }
 
-    /// One status for all of a layer's signatures: a valid one if any (one on file for the sender
-    /// first), else the first.
+    /// One status for all of a layer's signatures: a bad one if any, else a valid one, else the
+    /// first. Among bad or valid ones, one on file for the sender comes first.
     fn judge(&self, sigs: &[SignatureStatus]) -> Signature {
+        let bad = |s: &&SignatureStatus| matches!(s, SignatureStatus::Bad { .. });
         let valid = |s: &&SignatureStatus| matches!(s, SignatureStatus::Valid { .. });
+        let senders = |s: &&SignatureStatus| match s {
+            SignatureStatus::Bad { fingerprint } | SignatureStatus::Valid { fingerprint } => {
+                self.for_sender.contains(fingerprint)
+            }
+            _ => false,
+        };
         // A signature that doesn't match the message wins over one that does (#1664), as
         // `combined` does across layers: anyone can add their own valid signature to a block
         // whose text they changed, and that mustn't hide the original signer's Bad.
         let chosen = sigs
             .iter()
-            .find(|s| matches!(s, SignatureStatus::Bad { .. }))
-            .or_else(|| {
-                sigs.iter().filter(valid).find(|s| {
-                    matches!(s, SignatureStatus::Valid { fingerprint } if self.for_sender.contains(fingerprint))
-                })
-            })
+            .filter(bad)
+            .find(senders)
+            .or_else(|| sigs.iter().find(bad))
+            .or_else(|| sigs.iter().filter(valid).find(senders))
             .or_else(|| sigs.iter().find(valid))
             .or_else(|| sigs.first());
         let Some(status) = chosen else {
@@ -805,7 +810,19 @@ mod tests {
         assert_eq!(v.judge(&[valid("B"), bad.clone()]), is_bad);
         assert_eq!(v.judge(&[valid("A"), bad.clone()]), is_bad);
         assert_eq!(v.judge(&[valid("B"), unknown.clone(), bad.clone()]), is_bad);
-        assert_eq!(v.judge(&[bad, valid("B"), valid("A")]), is_bad);
+        assert_eq!(v.judge(&[bad.clone(), valid("B"), valid("A")]), is_bad);
+        // Several bad ones: the sender's, whatever the packet order.
+        let bad_b = SignatureStatus::Bad {
+            fingerprint: fp("B"),
+        };
+        assert_eq!(v.judge(&[bad_b.clone(), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[bad, bad_b.clone()]), is_bad);
+        assert_eq!(
+            v.judge(&[valid("A"), bad_b]),
+            Signature::Bad {
+                fingerprint: fp("B")
+            }
+        );
         // Valid with an unknown key: as before, the valid one.
         assert_eq!(
             v.judge(&[unknown.clone(), valid("B")]),

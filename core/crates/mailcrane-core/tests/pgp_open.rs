@@ -1053,6 +1053,11 @@ fn encrypted_to_alice(plain: &[u8]) -> Vec<u8> {
 /// Opens `binary` as an inline block as alice, with heidi's public key known (not on file) when
 /// `with_heidi`.
 fn open_two_signed(binary: &[u8], with_heidi: bool) -> Opened {
+    open_with_heidi(&inline(&armored(binary)), with_heidi)
+}
+
+/// Opens the mail `raw` as alice, with heidi's public key known (not on file) when `with_heidi`.
+fn open_with_heidi(raw: &[u8], with_heidi: bool) -> Opened {
     let alice = public("alice.pub.asc");
     let heidi = public(HEIDI_SEC);
     let mut keys = vec![PublicKey {
@@ -1069,7 +1074,152 @@ fn open_two_signed(binary: &[u8], with_heidi: bool) -> Opened {
         keys: vec![alice_secret()],
         missing: None,
     };
-    open_protected(&inline(&armored(binary)), FROM, &keys, &mut secrets).unwrap()
+    open_protected(raw, FROM, &keys, &mut secrets).unwrap()
+}
+
+/// A signature by alice over other data and one by heidi over `data`, for the detached
+/// (`cleartext` false) or cleartext signature paths: alice's is Bad, heidi's Valid (#1664).
+fn forged_pair(data: &[u8], alice_first: bool, cleartext: bool) -> Vec<::pgp::packet::Signature> {
+    use ::pgp::composed::{
+        CleartextSignedMessage, Deserializable, DetachedSignature, SignedSecretKey,
+    };
+    use ::pgp::crypto::hash::HashAlgorithm;
+    use ::pgp::types::Password;
+    let secret = |name: &str| {
+        SignedSecretKey::from_armor_single(std::io::Cursor::new(fixture(name)))
+            .unwrap()
+            .0
+    };
+    let sign = |name: &str, over: &[u8]| {
+        let key = secret(name);
+        if cleartext {
+            let text = std::str::from_utf8(over).unwrap();
+            CleartextSignedMessage::sign(
+                rand::rngs::OsRng,
+                text,
+                &key.primary_key,
+                &Password::empty(),
+            )
+            .unwrap()
+            .signatures()[0]
+                .clone()
+        } else {
+            DetachedSignature::sign_binary_data(
+                rand::rngs::OsRng,
+                &key.primary_key,
+                &Password::empty(),
+                HashAlgorithm::Sha256,
+                over,
+            )
+            .unwrap()
+            .signature
+        }
+    };
+    let hers = sign("alice.sec.asc", b"What alice really wrote.");
+    let heidis = sign(HEIDI_SEC, data);
+    if alice_first {
+        vec![hers, heidis]
+    } else {
+        vec![heidis, hers]
+    }
+}
+
+/// `sigs` as one armored `PGP SIGNATURE` block (RFC 9580 §6.2).
+fn armored_signatures(sigs: &[::pgp::packet::Signature]) -> Vec<u8> {
+    use ::pgp::packet::Packet;
+    use ::pgp::ser::Serialize;
+    use base64::Engine as _;
+    let mut binary = Vec::new();
+    for sig in sigs {
+        Packet::from(sig.clone()).to_writer(&mut binary).unwrap();
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(binary);
+    let mut out = b"-----BEGIN PGP SIGNATURE-----\r\n\r\n".to_vec();
+    for line in b64.as_bytes().chunks(64) {
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"-----END PGP SIGNATURE-----\r\n");
+    out
+}
+
+/// An RFC 3156 `multipart/signed` mail whose signature part is `signature`.
+fn multipart_signed(signature: &[u8]) -> Vec<u8> {
+    let mut raw = b"From: Alice Example <alice@example.org>\r\n\
+To: Alice Example <alice@example.org>\r\n\
+Subject: signed\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=\"s1\"\r\n\
+\r\n\
+--s1\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Changed after alice signed it.\r\n\
+--s1\r\n\
+Content-Type: application/pgp-signature\r\n\
+\r\n"
+        .to_vec();
+    raw.extend_from_slice(signature);
+    raw.extend_from_slice(b"--s1--\r\n");
+    raw
+}
+
+#[test]
+fn a_bad_detached_or_cleartext_signature_is_never_hidden_by_a_valid_one() {
+    // #1664 on the two other paths that judge a layer's signatures: a PGP/MIME detached
+    // signature and a cleartext-signed block, alice's Bad and heidi's Valid in either order.
+    let entity = signed_part(&multipart_signed(b"placeholder\r\n"));
+    let text = "Changed after alice signed it.\r\n";
+    for alice_first in [true, false] {
+        let detached = multipart_signed(&armored_signatures(&forged_pair(
+            &entity,
+            alice_first,
+            false,
+        )));
+        let sigs = forged_pair(text.as_bytes(), alice_first, true);
+        let cleartext = ::pgp::composed::CleartextSignedMessage::new_many(text, |_| Ok(sigs))
+            .unwrap()
+            .to_armored_bytes(Default::default())
+            .unwrap();
+        for (path, raw) in [("detached", detached), ("cleartext", inline(&cleartext))] {
+            let opened = open_with_heidi(&raw, true);
+            assert!(
+                matches!(&opened.status.signature, Signature::Bad { fingerprint } if fingerprint == ALICE),
+                "{path}, alice first: {alice_first}: {:?}",
+                opened.status
+            );
+        }
+        // Heidi's alone is valid on both paths, so the Bad above is alice's, not a broken build.
+        let heidi_only = |cleartext: bool| {
+            let mut sigs = forged_pair(
+                if cleartext { text.as_bytes() } else { &entity },
+                true,
+                cleartext,
+            );
+            sigs.remove(0);
+            sigs
+        };
+        let detached = multipart_signed(&armored_signatures(&heidi_only(false)));
+        let sigs = heidi_only(true);
+        let cleartext = ::pgp::composed::CleartextSignedMessage::new_many(text, |_| Ok(sigs))
+            .unwrap()
+            .to_armored_bytes(Default::default())
+            .unwrap();
+        for (path, raw) in [("detached", detached), ("cleartext", inline(&cleartext))] {
+            let opened = open_with_heidi(&raw, true);
+            assert!(
+                matches!(
+                    &opened.status.signature,
+                    Signature::Valid {
+                        binding: Binding::NotOnFileForSender,
+                        ..
+                    }
+                ),
+                "{path} heidi only: {:?}",
+                opened.status
+            );
+        }
+    }
 }
 
 #[test]
