@@ -42,6 +42,12 @@ pub struct AccountSummary {
     /// opens Update password (#766).
     #[uniffi(default = false)]
     pub signs_in_with_password: bool,
+    /// The account has a server to send through: false for one kept on
+    /// this device only (#289), which compose doesn't offer to send from
+    /// (#1493). Unreadable: true, so a real account is never hidden and the
+    /// send itself reports what's wrong.
+    #[uniffi(default = true)]
+    pub can_send: bool,
 }
 
 /// Lists the accounts in the database, oldest first, for the From picker.
@@ -81,6 +87,7 @@ pub fn list_accounts(db_path: String) -> Result<Vec<AccountSummary>, SyncFailure
                 signs_in_with_password: store
                     .oauth_provider(a.id)
                     .is_ok_and(|provider| provider.is_none()),
+                can_send: !store.is_local_account(a.id).unwrap_or(false),
                 email: a.details.email,
                 display_name: a.details.display_name,
                 color: crate::messages::marker_color(&colors, a.id.0),
@@ -554,6 +561,10 @@ pub enum SendFailure {
     InvalidSender,
     #[error("no stored credentials")]
     MissingCredentials,
+    /// The account is kept on this device only and has no mail server to
+    /// send through (#1493).
+    #[error("the account has no mail server")]
+    NoServer,
     /// The account's OAuth sign-in is no longer accepted: show "Sign in
     /// again" (#663).
     #[error("sign in again")]
@@ -609,6 +620,7 @@ impl From<core::SendError> for SendFailure {
             E::AccountNotFound => Self::AccountNotFound,
             E::InvalidSender => Self::InvalidSender,
             E::MissingCredentials => Self::MissingCredentials,
+            E::NoServer => Self::NoServer,
             E::SignInAgain => Self::SignInAgain,
             E::AppPasswordRequired => Self::AppPasswordRequired,
             E::Storage => Self::Storage,
@@ -805,6 +817,7 @@ mod tests {
                 receiving_signed_out: false,
                 sending_signed_out: false,
                 signs_in_with_password: true,
+                can_send: true,
             }]
         );
         // A signed-out scope shows, read from the store (#766, #770): sending
@@ -849,6 +862,68 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_local_only_account_is_not_offered_to_send_from_and_cannot_send() {
+        // #1493: the "Fixtures" account (#289) has no server; IMAP and JMAP
+        // accounts can send.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("m.sqlite").to_string_lossy().into_owned();
+        let account = |email: &str| NewAccount {
+            display_name: String::new(),
+            email: email.into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            // Nothing listens here: a connection would report `CannotConnect`.
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 1,
+            smtp_security: Security::Tls,
+            username: email.into(),
+        };
+        let (local, imap, jmap) = {
+            let store = Store::open(&db_path).expect("open");
+            (
+                store
+                    .insert_local_account(&account("fixtures@example.org"))
+                    .expect("local"),
+                store
+                    .insert_account(&account("ann@example.org"))
+                    .expect("imap"),
+                store
+                    .insert_jmap_account(
+                        &account("bea@example.org"),
+                        "https://127.0.0.1:1/.well-known/jmap",
+                    )
+                    .expect("jmap"),
+            )
+        };
+        let can_send: Vec<(i64, bool)> = list_accounts(db_path.clone())
+            .expect("list")
+            .into_iter()
+            .map(|a| (a.id, a.can_send))
+            .collect();
+        assert_eq!(
+            can_send,
+            vec![(local.0, false), (imap.0, true), (jmap.0, true)]
+        );
+
+        let secrets = mailcrane_testkit::MemorySecretStore::new();
+        secrets
+            .put(
+                &SecretKey::account_password(local.0),
+                &Secret::from_string("pw".into()),
+            )
+            .expect("password");
+        let options = core::SendOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: Vec::new(),
+        };
+        assert_eq!(
+            send_with(&db_path, &secrets, draft(local.0), &options).await,
+            Err(SendFailure::NoServer)
+        );
+    }
+
     #[test]
     fn send_errors_map_one_to_one() {
         assert_eq!(
@@ -858,6 +933,10 @@ mod tests {
         assert_eq!(
             SendFailure::from(core::SendError::MissingCredentials),
             SendFailure::MissingCredentials
+        );
+        assert_eq!(
+            SendFailure::from(core::SendError::NoServer),
+            SendFailure::NoServer
         );
     }
 

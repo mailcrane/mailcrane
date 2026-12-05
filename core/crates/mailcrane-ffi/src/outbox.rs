@@ -9,7 +9,7 @@ use crate::secrets;
 use crate::sync::{failed, SyncEngine, SyncFailure};
 use mailcrane_core::compose::{self as core, PreparedSend};
 use mailcrane_core::events;
-use mailcrane_core::outbox::{self, OutboxError, SendOutcome};
+use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
 use mailcrane_core::secrets::SecretStore;
 use mailcrane_store::{AccountId, OutboxId, OutboxState, ScheduleMode, SentCopy, Store};
 
@@ -124,9 +124,9 @@ fn prepare_one(
     secrets: &dyn SecretStore,
     id: OutboxId,
     options: &core::SendOptions,
-) -> Result<Option<PreparedSend>, core::SendError> {
-    let store = Store::open(db_path).map_err(|_| core::SendError::Storage)?;
-    outbox::prepare(&store, secrets, id, options)
+) -> Result<Option<PreparedSend>, NotPrepared> {
+    let store = Store::open(db_path).map_err(|_| NotPrepared::Error(core::SendError::Storage))?;
+    outbox::prepare(&store, secrets, id, options, now())
 }
 
 fn record_one(
@@ -208,8 +208,17 @@ pub(crate) async fn send_via_outbox_with(
     let account = AccountId(draft.account_id);
     let id = enqueue_draft(db_path, draft)?;
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
-    let prepared = match prepare_one(db_path, secrets, id, options) {
-        Ok(Some(p)) => p,
+    // No server or credentials yet is recorded like a failed send (#1493):
+    // offline before an OAuth token could be had keeps it queued, no
+    // password or no server fails it, a sign-out keeps it waiting (#766).
+    let outcome = match prepare_one(db_path, secrets, id, options) {
+        Ok(Some(prepared)) => {
+            let result = core::send_prepared_attempt(prepared, |position, delivered| {
+                mark_copy_done(db_path, id, position, delivered)
+            })
+            .await;
+            record_one(db_path, id, result)?
+        }
         Ok(None) => {
             return Ok(SendResult {
                 rejected: Vec::new(),
@@ -217,26 +226,13 @@ pub(crate) async fn send_via_outbox_with(
                 partly_failed: false,
             })
         }
-        // Signed out (#766): kept queued with the reason, and the compose
-        // screen says to sign in again (#867 review).
-        Err(core::SendError::SignInAgain) => {
-            record_one(
-                db_path,
-                id,
-                core::SendAttempt::failed(core::SendError::SignInAgain),
-            )?;
-            return Err(core::SendError::SignInAgain.into());
-        }
-        Err(e) => {
+        Err(NotPrepared::Recorded(outcome)) => outcome,
+        Err(NotPrepared::Error(e)) => {
             delete_quietly(db_path, id);
             return Err(e.into());
         }
     };
-    let result = core::send_prepared_attempt(prepared, |position, delivered| {
-        mark_copy_done(db_path, id, position, delivered)
-    })
-    .await;
-    match record_one(db_path, id, result)? {
+    match outcome {
         SendOutcome::Sent { rejected } => Ok(SendResult {
             rejected,
             queued: false,
@@ -438,17 +434,10 @@ pub(crate) async fn send_outbox_with(
     for id in due_ids(db_path, account)? {
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
-            // Signed out for sending (#766): kept queued with the reason, and
-            // the rest wait too (no login is tried).
-            Err(core::SendError::SignInAgain) => {
-                record_one(
-                    db_path,
-                    id,
-                    core::SendAttempt::failed(core::SendError::SignInAgain),
-                )
-                .map_err(storage)?;
-                break;
-            }
+            // Kept queued: signed out for sending (#766), or offline before
+            // an OAuth token could be had (#1493). The rest would wait the
+            // same way.
+            Err(NotPrepared::Recorded(SendOutcome::Queued { .. })) => break,
             // Claimed elsewhere, or failed for good (recorded already).
             Ok(None) | Err(_) => continue,
         };

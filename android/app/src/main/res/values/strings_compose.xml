@@ -13,6 +13,12 @@
     <string name="outbox_delete_too_late">Too late to undo. The message stays deleted.</string>
     <!-- Delete tapped on an Outbox message that started sending meanwhile: it can't be deleted now (#1364). -->
     <string name="outbox_already_sending">This message is being sent now, so it can’t be deleted.</string>
+    <!-- Outbox row: not sent because no password is saved for the account on this device; not a refused login (#1493). -->
+    <string name="outbox_failed_missing_password">Not sent: this account’s password isn’t saved on this device. Update the password, then retry.</string>
+    <!-- Outbox row: not sent because the account is kept on this device only ("Load test mail") and has no server (#1493). -->
+    <string name="outbox_failed_no_server">Not sent: this account is kept on this device only and has no mail server.</string>
+    <!-- Compose: From is an account kept on this device only ("Load test mail"), so Send is off; also the error if sending from it was tried (#1493). -->
+    <string name="compose_error_no_server">This account is kept on this device only and has no mail server, so it can’t send. Send from one of your mail accounts instead.</string>
     <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
     <string name="compose_title_reply">Reply</string>
     <string name="compose_title_reply_all">Reply all</string>

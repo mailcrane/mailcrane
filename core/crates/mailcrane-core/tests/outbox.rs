@@ -212,10 +212,182 @@ async fn a_missing_password_fails_the_message() {
         .expect("removed");
     let id = enqueue(&s.store, &draft(&s, "x"), 0, NOW).expect("queued");
     assert_eq!(send_due_at(&s, NOW).await.failed, 1);
-    assert_eq!(
-        state(&s, id).last_error.as_deref(),
-        Some("missing_credentials")
-    );
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Failed);
+    // Its own code, which the Outbox words as a password not saved on this
+    // device, not as a refused login (#1493).
+    assert_eq!(m.last_error.as_deref(), Some("missing_credentials"));
+}
+
+/// An account in `s.store` with a password, whose SMTP server is `port` on
+/// `127.0.0.1` (an address, so `localhost`'s `::1` can't reach something
+/// else).
+fn account_at(s: &Setup, email: &str, port: u16, security: Security, local: bool) -> AccountId {
+    let account = NewAccount {
+        display_name: String::new(),
+        email: email.into(),
+        imap_host: "127.0.0.1".into(),
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        smtp_security: security,
+        username: email.into(),
+    };
+    let id = if local {
+        s.store.insert_local_account(&account)
+    } else {
+        s.store.insert_account(&account)
+    }
+    .expect("account");
+    s.secrets
+        .put(
+            &SecretKey::account_password(id.0),
+            &Secret::from_string(PASSWORD.into()),
+        )
+        .expect("password");
+    id
+}
+
+fn draft_from(s: &Setup, account: AccountId, subject: &str) -> ComposeDraft {
+    ComposeDraft {
+        account_id: account,
+        ..draft(s, subject)
+    }
+}
+
+#[tokio::test]
+async fn a_local_only_account_fails_with_no_server_and_retry_fails_the_same_way() {
+    // The "Fixtures" account (#289) has no server (#1493). Its host and port
+    // point at nothing, so a connection attempt would record `network`.
+    let s = setup(&[]).await;
+    let local = account_at(&s, "fixtures@example.org", 1, Security::Tls, true);
+    let id = enqueue(&s.store, &draft_from(&s, local, "Fixture"), 0, NOW).expect("queued");
+    let report = send_due(&s.store, &s.secrets, local, &options(&s), NOW)
+        .await
+        .expect("send_due");
+    assert_eq!((report.failed, report.remaining), (1, 0));
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Failed);
+    assert_eq!(m.last_error.as_deref(), Some("no_server"));
+
+    // Retry fails again the same way, still without a connection.
+    retry(&s.store, id, NOW + 10).expect("retried");
+    let report = send_due(&s.store, &s.secrets, local, &options(&s), NOW + 10)
+        .await
+        .expect("send_due");
+    assert_eq!(report.failed, 1);
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Failed);
+    assert_eq!(m.last_error.as_deref(), Some("no_server"));
+
+    // Edit reopens it as a draft, as for any failed message.
+    let draft = edit(&s.store, id, NOW + 20).expect("edited");
+    assert!(s.store.get_draft(draft).expect("read").is_some());
+    assert!(s.store.get_outbox(id).expect("read").is_none());
+}
+
+#[tokio::test]
+async fn an_oauth_account_offline_before_its_token_is_queued_not_failed() {
+    // No access token cached and the refresh couldn't be made (offline):
+    // `prepare` gets `CannotConnect` and keeps it queued with back-off,
+    // rather than failing it for good (#1493).
+    let s = setup(&[]).await;
+    s.store
+        .set_oauth_provider(s.account, Some("google"))
+        .expect("provider");
+    s.secrets
+        .put(
+            &SecretKey::oauth_refresh_token(s.account.0),
+            &Secret::from_string("refresh-example".into()),
+        )
+        .expect("token");
+    let id = enqueue(&s.store, &draft(&s, "Offline"), 0, NOW).expect("queued");
+    let report = send_due_at(&s, NOW).await;
+    assert_eq!((report.failed, report.remaining), (0, 1));
+    assert_eq!(report.next_attempt_at, Some(NOW + 30));
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued);
+    assert_eq!(m.last_error.as_deref(), Some("network"));
+    assert_eq!(m.attempts, 1);
+    assert!(s.smtp.sent().await.is_empty());
+}
+
+/// A server that isn't there, as each way it can look (#1493).
+#[derive(Debug, Clone, Copy)]
+enum Down {
+    /// Nothing listens: the connection is refused.
+    Refused,
+    /// The connection is accepted and closed at once: what `adb reverse`
+    /// does when nothing listens on the host.
+    AcceptAndClose,
+    /// The connection is accepted and nothing is ever said.
+    NeverGreets,
+}
+
+/// A port on `127.0.0.1` that behaves as `down`. The listener threads
+/// block in `accept` until the test process ends.
+fn down_port(down: Down) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    match down {
+        Down::Refused => drop(listener),
+        Down::AcceptAndClose => {
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    drop(stream);
+                }
+            });
+        }
+        Down::NeverGreets => {
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for stream in listener.incoming() {
+                    held.push(stream);
+                }
+            });
+        }
+    }
+    port
+}
+
+#[tokio::test]
+async fn an_unreachable_server_keeps_the_message_queued_never_as_a_login_problem() {
+    // Refused, accepted and closed, or silent, with implicit TLS and with
+    // STARTTLS: always a temporary code, never `auth` or
+    // `missing_credentials` (#1493).
+    let s = setup(&[]).await;
+    let mut n = 0;
+    for down in [Down::Refused, Down::AcceptAndClose, Down::NeverGreets] {
+        for security in [Security::Tls, Security::Starttls] {
+            n += 1;
+            let email = format!("down{n}@example.org");
+            let account = account_at(&s, &email, down_port(down), security, false);
+            let id = enqueue(&s.store, &draft_from(&s, account, "Down"), 0, NOW).expect("queued");
+            // Silent servers only need to outlast this.
+            let options = SendOptions {
+                timeout: Duration::from_secs(2),
+                ..options(&s)
+            };
+            let report = send_due(&s.store, &s.secrets, account, &options, NOW)
+                .await
+                .expect("send_due");
+            let m = state(&s, id);
+            let case = format!("{down:?} {security:?}: {:?}", m.last_error);
+            assert_eq!((report.failed, report.remaining), (0, 1), "{case}");
+            assert_eq!(m.state, OutboxState::Queued, "{case}");
+            // A refused port can also time out: Windows retries the
+            // connection for about two seconds before giving up.
+            let expected: &[&str] = match down {
+                Down::NeverGreets => &["timeout"],
+                Down::Refused | Down::AcceptAndClose => &["network", "tls", "timeout"],
+            };
+            assert!(
+                expected.contains(&m.last_error.as_deref().unwrap_or_default()),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

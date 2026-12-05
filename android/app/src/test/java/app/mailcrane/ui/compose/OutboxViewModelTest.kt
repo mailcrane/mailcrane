@@ -382,6 +382,20 @@ class OutboxViewModelTest {
             outboxStatus(entry(1, OutboxEntryState.FAILED, "auth")),
         )
         assertEquals(app.mailcrane.R.string.outbox_failed, outboxStatus(entry(1, OutboxEntryState.FAILED, "refused")))
+        // #1493: a missing password and an account with no server each say so; neither is "login refused".
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_missing_password,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "missing_credentials")),
+        )
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_no_server,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "no_server")),
+        )
+        // A server that can't be reached stays queued, to be tried again.
+        assertEquals(
+            app.mailcrane.R.string.outbox_will_retry,
+            outboxStatus(entry(1, OutboxEntryState.QUEUED, "timeout", 1u)),
+        )
         assertEquals(app.mailcrane.R.string.outbox_not_saved, outboxStatus(entry(1, OutboxEntryState.NOT_SAVED)))
     }
 }

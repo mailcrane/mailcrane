@@ -257,7 +257,26 @@ fun ComposeContent(
             // whole form (#435).
             val editable = !state.sending && !state.loadingContent
             if (state.showFromPicker) {
-                FromPicker(state.accounts, state.fromAccountId, editable, actions.onFromChange)
+                FromPicker(
+                    state.sendableAccounts,
+                    state.accounts.firstOrNull { it.id == state.fromAccountId },
+                    editable,
+                    actions.onFromChange,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+            // Why Send is off: From has no server (#1493). Not dismissable; it holds while From is that account.
+            if (state.fromHasNoServer) {
+                Text(
+                    stringResource(R.string.compose_error_no_server),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .testTag("compose-no-server"),
+                )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
             Recipient(RecipientField.TO, R.string.compose_to, state, actions, editable) {
@@ -438,12 +457,11 @@ private fun Recipient(
 @Composable
 private fun FromPicker(
     accounts: List<AccountSummary>,
-    selectedId: Long?,
+    selected: AccountSummary?,
     enabled: Boolean,
     onSelect: (Long) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val selected = accounts.firstOrNull { it.id == selectedId }
     ExposedDropdownMenuBox(
         expanded = expanded,
         onExpandedChange = { if (enabled) expanded = it },
@@ -531,6 +549,7 @@ internal fun errorText(error: ComposeError): Int =
         ComposeError.ACCOUNT_NOT_FOUND -> R.string.compose_error_account_not_found
         ComposeError.INVALID_SENDER -> R.string.compose_error_invalid_sender
         ComposeError.MISSING_CREDENTIALS -> R.string.compose_error_missing_credentials
+        ComposeError.NO_SERVER -> R.string.compose_error_no_server
         ComposeError.SIGN_IN_AGAIN -> R.string.compose_error_sign_in_again
         ComposeError.APP_PASSWORD_REQUIRED -> R.string.compose_error_app_password
         ComposeError.STORAGE -> R.string.compose_error_storage

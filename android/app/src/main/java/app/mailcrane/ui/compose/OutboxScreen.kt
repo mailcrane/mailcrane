@@ -477,7 +477,10 @@ internal fun outboxStatus(entry: OutboxEntry): Int =
             }
         OutboxEntryState.FAILED ->
             when (entry.lastError) {
-                "auth", "missing_credentials" -> R.string.outbox_failed_auth
+                "auth" -> R.string.outbox_failed_auth
+                // Each its own words, not a refused login (#1493).
+                "missing_credentials" -> R.string.outbox_failed_missing_password
+                "no_server" -> R.string.outbox_failed_no_server
                 "sign_in_again" -> R.string.outbox_failed_sign_in_again
                 "app_password_required" -> R.string.outbox_failed_app_password
                 "recipients_rejected" -> R.string.outbox_failed_recipients

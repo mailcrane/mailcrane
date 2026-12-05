@@ -265,3 +265,173 @@ async fn a_deleted_entry_is_not_sent_and_undo_brings_it_back_as_it_was() {
     assert_eq!(undo_delete_outbox(s.db_path.clone(), id), Ok(false));
     assert_eq!(undo_delete_outbox(s.db_path.clone(), 999), Ok(false));
 }
+
+/// An account in `s`'s database with a password: IMAP whose SMTP server is
+/// `port` on `127.0.0.1` with implicit TLS or STARTTLS, a JMAP one whose
+/// session is there, or a local-only one (#289).
+fn account_at(s: &Setup, kind: Kind, port: u16) -> i64 {
+    let email = format!("{kind:?}-{port}@example.org").to_lowercase();
+    let account = NewAccount {
+        display_name: String::new(),
+        email: email.clone(),
+        imap_host: "127.0.0.1".into(),
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        smtp_security: match kind {
+            Kind::Starttls => Security::Starttls,
+            Kind::Tls | Kind::Jmap | Kind::Local => Security::Tls,
+        },
+        username: email,
+    };
+    let store = Store::open(&s.db_path).expect("store");
+    let id = match kind {
+        Kind::Tls | Kind::Starttls => store.insert_account(&account),
+        Kind::Jmap => store.insert_jmap_account(
+            &account,
+            &format!("https://127.0.0.1:{port}/.well-known/jmap"),
+        ),
+        Kind::Local => store.insert_local_account(&account),
+    }
+    .expect("account")
+    .0;
+    s.secrets
+        .put(
+            &SecretKey::account_password(id),
+            &Secret::from_string("pw".into()),
+        )
+        .expect("password");
+    id
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Tls,
+    Starttls,
+    Jmap,
+    Local,
+}
+
+/// A port on `127.0.0.1` where nothing listens (`close: false`), or where
+/// each connection is accepted and closed at once, as `adb reverse` does
+/// with nothing behind it (`close: true`).
+fn down_port(close: bool) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    if close {
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+    }
+    port
+}
+
+fn stored(s: &Setup, id: i64) -> mailcrane_store::OutboxMessage {
+    Store::open(&s.db_path)
+        .expect("store")
+        .get_outbox(OutboxId(id))
+        .expect("read")
+        .expect("there")
+}
+
+fn short(s: &Setup) -> core::SendOptions {
+    core::SendOptions {
+        timeout: std::time::Duration::from_secs(5),
+        ..options(s)
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_be_reached_keeps_it_queued_on_both_paths() {
+    // #1493: SMTP (implicit TLS and STARTTLS) and JMAP, a refused port and
+    // one that accepts and closes, through compose's Send and through Undo
+    // send then the background sender. Never failed, never a login code.
+    let s = setup(&[]).await;
+    let temporary = ["network", "tls", "timeout"];
+    for kind in [Kind::Tls, Kind::Starttls, Kind::Jmap] {
+        for close in [false, true] {
+            let account = account_at(&s, kind, down_port(close));
+            let case = format!("{kind:?} close={close}");
+            let mut d = draft(&s, "Send");
+            d.account_id = account;
+            let result = send_via_outbox_with(&s.db_path, &s.secrets, d.clone(), &short(&s))
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(result.queued, "{case}");
+            let sent = list_outbox(s.db_path.clone(), account).expect("list")[0].id;
+
+            d.subject = "Undo".into();
+            let undo = enqueue_with_delay(s.db_path.clone(), d, 0, None).expect("queued");
+            send_outbox_with(&s.db_path, &s.secrets, AccountId(account), &short(&s))
+                .await
+                .expect("status");
+            for id in [sent, undo] {
+                let m = stored(&s, id);
+                let code = m.last_error.clone().unwrap_or_default();
+                assert_eq!(m.state, OutboxState::Queued, "{case}: {code}");
+                assert!(temporary.contains(&code.as_str()), "{case}: {code}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_local_only_account_has_no_server_on_every_path() {
+    // #1493: compose's Send reports it and takes the message back out; the
+    // background sender fails each queued one with `no_server` and goes on
+    // to the next; nothing connects (port 1 would record `network`).
+    let s = setup(&[]).await;
+    let local = account_at(&s, Kind::Local, 1);
+    let mut d = draft(&s, "Now");
+    d.account_id = local;
+    assert_eq!(
+        send_via_outbox_with(&s.db_path, &s.secrets, d.clone(), &options(&s)).await,
+        Err(SendFailure::NoServer)
+    );
+    assert!(list_outbox(s.db_path.clone(), local)
+        .expect("list")
+        .is_empty());
+
+    let ids: Vec<i64> = ["One", "Two"]
+        .into_iter()
+        .map(|subject| {
+            let mut d = d.clone();
+            d.subject = subject.into();
+            enqueue_with_delay(s.db_path.clone(), d, 0, None).expect("queued")
+        })
+        .collect();
+    let status = send_outbox_with(&s.db_path, &s.secrets, AccountId(local), &options(&s))
+        .await
+        .expect("status");
+    assert_eq!(status.remaining, 0);
+    for id in ids {
+        let m = stored(&s, id);
+        assert_eq!(m.state, OutboxState::Failed);
+        assert_eq!(m.last_error.as_deref(), Some("no_server"));
+    }
+    let listed = list_outbox(s.db_path.clone(), local).expect("list");
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .all(|e| e.last_error.as_deref() == Some("no_server")));
+}
+
+#[tokio::test]
+async fn a_jmap_secret_store_that_cannot_be_read_records_storage() {
+    // #1493: a read error isn't "no password stored".
+    let s = setup(&[]).await;
+    let account = account_at(&s, Kind::Jmap, down_port(false));
+    let mut d = draft(&s, "Locked");
+    d.account_id = account;
+    let id = enqueue_with_delay(s.db_path.clone(), d, 0, None).expect("queued");
+    s.secrets
+        .fail_with(Some(mailcrane_core::secrets::SecretError::Unavailable));
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(account), &options(&s))
+        .await
+        .expect("status");
+    s.secrets.fail_with(None);
+    assert_eq!(stored(&s, id).last_error.as_deref(), Some("storage"));
+}
