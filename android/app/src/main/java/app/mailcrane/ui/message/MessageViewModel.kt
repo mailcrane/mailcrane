@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
@@ -57,6 +58,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** One-off things the message screen does after an action. */
 sealed interface MessageEffect {
@@ -64,7 +66,7 @@ sealed interface MessageEffect {
      * Whether acting on it twice would be wrong (it navigates, or opens compose or another app), so the screen acts
      * on it exactly once; a snackbar is shown again rather than lost if a rotation cuts it short (#1149).
      */
-    val onlyOnce: Boolean get() = this !is ActionRefused && this !is Unsubscribed
+    val onlyOnce: Boolean get() = this !is ActionRefused && this !is Unsubscribed && this !is AttachmentCantOpen
 
     /** The message was marked unread or snoozed: close it. */
     data object Close : MessageEffect
@@ -102,7 +104,27 @@ sealed interface MessageEffect {
     data class Unsubscribed(
         val success: Boolean,
     ) : MessageEffect
+
+    /** Open the saved attachment [file] in another app: it needed no check, or the user said Open (#1264). */
+    data class OpenAttachment(
+        val file: java.io.File,
+        val mimeType: String,
+    ) : MessageEffect
+
+    /** The attachment couldn't be saved for opening. */
+    data object AttachmentCantOpen : MessageEffect
 }
+
+/**
+ * An attachment saved for the "Open this file?" check, waiting for the user's answer (#1264). [senderName] is
+ * the name the sender gave it, which can differ from the saved [file]'s. After process death the dialog is gone
+ * and the copy stays for `clearOldAttachments` (24 hours): accepted.
+ */
+data class PendingOpen(
+    val file: java.io.File,
+    val senderName: String,
+    val mimeType: String,
+)
 
 /** A tapped link waiting for the user to confirm it (M5-07). [url] is already cleaned. */
 data class LinkPreview(
@@ -291,6 +313,14 @@ class MessageViewModel
 
         /** Closing the screen, or explaining a refused action; held until the screen has acted on it (#1149). */
         val effects = PendingEvents<MessageEffect>()
+
+        private val _pendingOpen = MutableStateFlow<PendingOpen?>(null)
+
+        /** The saved attachment waiting for the user's yes or no in the "Open this file?" dialog (#1264). */
+        val pendingOpen: StateFlow<PendingOpen?> = _pendingOpen.asStateFlow()
+
+        /** A tap's save and check are running: another tap meanwhile is ignored (#1264). */
+        private val openingAttachment = AtomicBoolean(false)
 
         private var remoteAllowed = false
         private var markedRead = false
@@ -758,8 +788,52 @@ class MessageViewModel
             delete(folder)
         }
 
+        /**
+         * The user tapped [attachment] (#1264): saves it into [dir], then either hands it to the screen to open
+         * ([MessageEffect.OpenAttachment]) or, when the core says a file like this asks first, sets
+         * [pendingOpen] for the dialog. Runs in this view model's scope, so a rotation while it saves loses
+         * nothing. Ignored while another save or check runs, or a dialog is showing: a double tap writes one
+         * file and shows one dialog.
+         */
+        fun openAttachment(
+            attachment: AttachmentInfo,
+            dir: java.io.File,
+        ) {
+            if (_pendingOpen.value != null || !openingAttachment.compareAndSet(false, true)) return
+            viewModelScope.launch {
+                try {
+                    val file = attachmentFile(attachment.partId, dir)
+                    when {
+                        file == null -> effects.post(MessageEffect.AttachmentCantOpen)
+                        core.attachmentAsksFirst(attachment.name, file.name, attachment.mimeType) ->
+                            _pendingOpen.value = PendingOpen(file, attachment.name, attachment.mimeType)
+                        else -> effects.post(MessageEffect.OpenAttachment(file, attachment.mimeType))
+                    }
+                } finally {
+                    openingAttachment.set(false)
+                }
+            }
+        }
+
+        /** The user said Open in the dialog: the screen opens the file, which stays for the other app to read. */
+        fun confirmOpen() {
+            val pending = _pendingOpen.getAndUpdate { null } ?: return
+            effects.post(MessageEffect.OpenAttachment(pending.file, pending.mimeType))
+        }
+
+        /**
+         * The user said no, or tapped outside the dialog: the copy written for the check is deleted, through
+         * [delete] (off the main thread unless a test says otherwise).
+         */
+        fun cancelOpen(delete: (java.io.File) -> Unit = { f -> Thread { f.delete() }.start() }) {
+            val pending = _pendingOpen.getAndUpdate { null } ?: return
+            delete(pending.file)
+        }
+
         override fun onCleared() {
             closeDecryptedAttachments()
+            // The screen is gone with its dialog: the copy written for the check goes too.
+            cancelOpen()
         }
 
         /** Sets ([on]) or clears colour flag [flag] (#262); the screen shows the new state at once. */

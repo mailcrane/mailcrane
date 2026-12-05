@@ -13,4 +13,9 @@
     <string name="outbox_delete_too_late">Too late to undo. The message stays deleted.</string>
     <!-- Delete tapped on an Outbox message that started sending meanwhile: it can't be deleted now (#1364). -->
     <string name="outbox_already_sending">This message is being sent now, so it can’t be deleted.</string>
+    <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
+    <string name="compose_title_reply">Reply</string>
+    <string name="compose_title_reply_all">Reply all</string>
+    <string name="compose_title_forward">Forward</string>
+    <string name="compose_title_draft">Draft</string>
 </resources>

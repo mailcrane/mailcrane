@@ -3,6 +3,8 @@ package app.mailcrane.ui.message
 import androidx.lifecycle.SavedStateHandle
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.AttachmentFailure
+import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.AuthResult
 import app.mailcrane.core.AuthVerdict
 import app.mailcrane.core.BulkSelection
@@ -130,6 +132,15 @@ private class FakeMessageCore(
 ) : MessageCore {
     // Runs while a save is under way, before the file is written (#526).
     var duringSave: () -> Unit = {}
+
+    // The core's answer to "does opening this ask first?" (#1264): name, saved name, type.
+    var asksFirst: (String, String, String) -> Boolean = { _, _, _ -> false }
+
+    override fun attachmentAsksFirst(
+        name: String,
+        savedName: String,
+        mimeType: String,
+    ): Boolean = asksFirst(name, savedName, mimeType)
 
     // Writes a real file, as the core does (#526).
     override suspend fun saveAttachment(
@@ -1556,5 +1567,124 @@ class MessageViewModelTest {
             } finally {
                 cache.deleteRecursively()
             }
+        }
+
+    private fun attachment(
+        name: String = "update.apk.",
+        partId: String = "2",
+    ) = AttachmentInfo(name = name, mimeType = "application/octet-stream", size = 2uL, partId = partId)
+
+    private fun openedFiles(vm: MessageViewModel) =
+        vm.effects.items.value
+            .map { it.value }
+            .filterIsInstance<MessageEffect.OpenAttachment>()
+            .map { it.file }
+
+    private fun withCache(block: (java.io.File) -> Unit) {
+        val cache =
+            kotlin.io.path
+                .createTempDirectory("attachments")
+                .toFile()
+        try {
+            block(cache)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun anAttachmentTheCoreDoesNotQuestionIsOpenedAtOnce() =
+        withCache { cache ->
+            val vm = messageViewModel(core = FakeMessageCore().apply { asksFirst = { _, _, _ -> false } })
+            vm.openAttachment(attachment(name = "report.pdf"), cache)
+            assertNull(vm.pendingOpen.value)
+            assertEquals(1, openedFiles(vm).size)
+            assertTrue(openedFiles(vm).single().exists())
+        }
+
+    @Test
+    fun anAttachmentTheCoreQuestionsWaitsForTheDialogAndKeepsItsFile() =
+        withCache { cache ->
+            // The check gets the sender's name, the saved name and the type (#1258, #1264).
+            val seen = mutableListOf<Triple<String, String, String>>()
+            val core =
+                FakeMessageCore().apply {
+                    asksFirst = { name, saved, type ->
+                        seen += Triple(name, saved, type)
+                        true
+                    }
+                }
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(), cache)
+            val pending = requireNotNull(vm.pendingOpen.value)
+            assertEquals(listOf(Triple("update.apk.", pending.file.name, "application/octet-stream")), seen)
+            assertEquals("update.apk.", pending.senderName)
+            assertTrue(pending.file.exists())
+            assertEquals("no open before the user says so", emptyList<java.io.File>(), openedFiles(vm))
+            // A rotation keeps the same view model: the dialog's state is the same one.
+            assertEquals(pending, vm.pendingOpen.value)
+        }
+
+    @Test
+    fun cancellingTheDialogDeletesTheCopy() =
+        withCache { cache ->
+            val vm = messageViewModel(core = FakeMessageCore().apply { asksFirst = { _, _, _ -> true } })
+            vm.openAttachment(attachment(), cache)
+            val file = requireNotNull(vm.pendingOpen.value).file
+            vm.cancelOpen { it.delete() }
+            assertNull(vm.pendingOpen.value)
+            assertFalse(file.exists())
+            assertEquals(emptyList<java.io.File>(), openedFiles(vm))
+            // A second cancel does nothing.
+            vm.cancelOpen { error("nothing to delete") }
+        }
+
+    @Test
+    fun openingFromTheDialogKeepsTheCopyForTheOtherApp() =
+        withCache { cache ->
+            val vm = messageViewModel(core = FakeMessageCore().apply { asksFirst = { _, _, _ -> true } })
+            vm.openAttachment(attachment(), cache)
+            val file = requireNotNull(vm.pendingOpen.value).file
+            vm.confirmOpen()
+            assertNull(vm.pendingOpen.value)
+            assertTrue(file.exists())
+            assertEquals(listOf(file), openedFiles(vm))
+        }
+
+    @Test
+    fun aSecondTapDuringTheSaveOrWhileTheDialogShowsIsIgnored() =
+        withCache { cache ->
+            val core = FakeMessageCore().apply { asksFirst = { _, _, _ -> true } }
+            val vm = messageViewModel(core = core)
+            // A tap on another attachment while the first is still being saved.
+            core.duringSave = {
+                core.duringSave = {}
+                vm.openAttachment(attachment(name = "other.apk", partId = "3"), cache)
+            }
+            vm.openAttachment(attachment(), cache)
+            val pending = requireNotNull(vm.pendingOpen.value)
+            // And one while the dialog shows.
+            vm.openAttachment(attachment(name = "third.apk", partId = "4"), cache)
+            assertEquals(pending, vm.pendingOpen.value)
+            assertEquals("one file written", listOf(pending.file.name), cache.listFiles()?.map { it.name }.orEmpty())
+        }
+
+    @Test
+    fun anAttachmentThatCantBeSavedSaysSo() =
+        withCache { cache ->
+            val core = FakeMessageCore()
+            core.duringSave = { throw AttachmentFailure.NotFound() }
+            val vm = messageViewModel(core = core)
+            vm.openAttachment(attachment(), cache)
+            assertNull(vm.pendingOpen.value)
+            assertEquals(
+                listOf<MessageEffect>(MessageEffect.AttachmentCantOpen),
+                vm.effects.items.value
+                    .map { it.value },
+            )
+            // The failed tap left nothing locked: the next one works.
+            core.duringSave = {}
+            vm.openAttachment(attachment(), cache)
+            assertTrue(vm.pendingOpen.value != null || openedFiles(vm).isNotEmpty())
         }
 }
