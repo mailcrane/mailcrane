@@ -28,7 +28,7 @@
     <!-- One refused file whose size its app didn't give, or gave wrong: its name and the limit (#1315). -->
     <string name="compose_attach_refused_large">%1$s: larger than %2$s, the most attachments can add up to</string>
     <!-- One refused file its app didn't give the contents of (#1315). -->
-    <string name="compose_attach_refused_unreadable">%1$s: couldn’t be read</string>
+    <string name="compose_attach_refused_unreadable">%1$s: couldn’t be read. Try saving it to your phone first, then attach it from there</string>
     <!-- Content description of the close button on the notice about files that weren't attached (#1315). -->
     <string name="compose_attach_refused_dismiss">Dismiss notice</string>
     <!-- Mailbox strip while the background sender uploads this account's mail; opens the Outbox on tap (#1314). -->

@@ -54,6 +54,28 @@ pub struct ComposeDraft {
     /// The priority to send it with (#264): High or Low write `X-Priority`
     /// and `Importance`; Normal writes nothing.
     pub priority: mailcrane_mime::Priority,
+    /// Whether to sign or encrypt it with OpenPGP (#527).
+    pub security: ComposeSecurity,
+}
+
+/// OpenPGP for a message being written (#527). The default is neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ComposeSecurity {
+    /// Sign it with the sender's own key.
+    pub sign: bool,
+    /// Encrypt it to every recipient and the sender.
+    pub encrypt: bool,
+    /// The user confirmed sending it unencrypted (still signed, if `sign`)
+    /// when a recipient has no key: without this, encrypting refuses with
+    /// [`SendError::MissingKeys`].
+    pub allow_unencrypted: bool,
+}
+
+impl ComposeSecurity {
+    /// Whether it asks for any protection.
+    pub fn any(self) -> bool {
+        self.sign || self.encrypt
+    }
 }
 
 /// Which recipient field an entry is in.
@@ -134,6 +156,23 @@ pub enum SendError {
     /// account password alone won't do (#766). Permanent.
     #[error("an app password is required")]
     AppPasswordRequired,
+    /// Encryption is on and these recipients have no usable key (#527):
+    /// the user removes them, imports their keys, turns encryption off, or
+    /// confirms sending unencrypted ([`ComposeSecurity::allow_unencrypted`]).
+    /// Nothing was queued.
+    #[error("no usable OpenPGP key for {} recipient(s)", addresses.len())]
+    MissingKeys {
+        /// As the draft gave them, each once.
+        addresses: Vec<String>,
+    },
+    /// Signing or encrypting needs a key of the user's own for the sender's
+    /// address, and none is usable (#527).
+    #[error("no usable OpenPGP key of your own")]
+    NoOwnKey,
+    /// The user's own key couldn't be unlocked: the screen lock is needed,
+    /// or the stored key can't be read (#527). Nothing was queued.
+    #[error("your OpenPGP key couldn't be unlocked")]
+    KeyUnavailable,
     /// The local database failed.
     #[error("storage failure")]
     Storage,
@@ -234,6 +273,45 @@ pub struct PreparedSend {
     transport: Transport,
     envelope: Envelope,
     message: Vec<u8>,
+    /// Bcc copies of an encrypted message still to send (#527), each to its
+    /// one address, before `message`: (position, address, message).
+    bcc: Vec<(u32, String, Vec<u8>)>,
+    /// What earlier attempts did with the other copies (#1537 review).
+    copies_before: CopiesBefore,
+}
+
+/// The Bcc copies earlier attempts finished with (#1537 review): a retry
+/// sends only the rest, but still counts these.
+#[derive(Debug, Default)]
+pub(crate) struct CopiesBefore {
+    /// How many the server accepted: someone has the message.
+    pub(crate) delivered: usize,
+    /// The addresses it refused for good, reported again as refused.
+    pub(crate) refused: Vec<String>,
+}
+
+/// How one [`send_prepared_attempt`] went: the result, and which Bcc copies
+/// the server accepted on the way, even when the main message then failed
+/// (#527): a retry doesn't send those again.
+#[derive(Debug)]
+pub struct SendAttempt {
+    pub result: Result<SendReport, SendError>,
+    /// Positions of the Bcc copies accepted.
+    pub bcc_sent: Vec<u32>,
+    /// Positions of the Bcc copies whose address was refused for good
+    /// (#1537 review): done with, but not delivered.
+    pub bcc_refused: Vec<u32>,
+}
+
+impl SendAttempt {
+    /// An attempt that failed before anything was handed over.
+    pub fn failed(error: SendError) -> Self {
+        Self {
+            result: Err(error),
+            bcc_sent: Vec::new(),
+            bcc_refused: Vec::new(),
+        }
+    }
 }
 
 /// How an account sends: SMTP, or JMAP submission (M3-04).
@@ -306,6 +384,22 @@ pub(crate) fn build_with_calendar(
     draft: &ComposeDraft,
     calendar: Option<mailcrane_mime::CalendarPart>,
 ) -> Result<BuiltMessage, SendError> {
+    let (message, envelope, message_id) = outgoing(store, draft, calendar)?;
+    let raw = build_message(&message).map_err(build_error)?;
+    Ok(BuiltMessage {
+        envelope,
+        raw,
+        message_id,
+    })
+}
+
+/// The message [`build_with_calendar`] builds, unbuilt, with its envelope
+/// and fresh Message-ID: validated, and with the account read.
+fn outgoing(
+    store: &Store,
+    draft: &ComposeDraft,
+    calendar: Option<mailcrane_mime::CalendarPart>,
+) -> Result<(OutgoingMessage, Envelope, String), SendError> {
     let recipients = validate_recipients(draft)?;
     let account = store
         .get_account(draft.account_id)
@@ -326,7 +420,7 @@ pub(crate) fn build_with_calendar(
         .map(|(_, d)| d)
         .unwrap_or_default();
     let message_id = mailcrane_mime::new_message_id(domain).map_err(|_| SendError::Internal)?;
-    let raw = build_message(&OutgoingMessage {
+    let message = OutgoingMessage {
         priority: draft.priority,
         from,
         to: recipients.to,
@@ -354,19 +448,113 @@ pub(crate) fn build_with_calendar(
             tracing::debug!(error = %e, "no Autocrypt header");
             None
         }),
-    })
-    .map_err(|e| match e {
+    };
+    Ok((message, envelope, message_id))
+}
+
+fn build_error(e: BuildError) -> SendError {
+    match e {
         BuildError::InvalidAddress { .. } => SendError::InvalidSender,
         BuildError::NoRecipients => SendError::NoRecipients,
         BuildError::TooManyRecipients => SendError::TooManyRecipients,
         BuildError::TooLarge => SendError::TooLarge,
         BuildError::Random | BuildError::InvalidCalendarMethod => SendError::Internal,
-    })?;
-    Ok(BuiltMessage {
-        envelope,
-        raw,
-        message_id,
+    }
+}
+
+/// A message built for the outbox, signed or encrypted as its draft asks
+/// (#527).
+pub(crate) struct ProtectedBuild {
+    /// The message for To and Cc (and Bcc, when it isn't encrypted), and the
+    /// Sent copy. Its envelope leaves out the Bcc recipients who get a copy
+    /// of their own.
+    pub built: BuiltMessage,
+    /// `built.raw` is encrypted.
+    pub encrypted: bool,
+    /// Each Bcc recipient's own encrypted copy: the address, the message.
+    pub bcc: Vec<(String, Vec<u8>)>,
+}
+
+/// [`build_for_sending`] with the draft's [`ComposeSecurity`] applied
+/// (#527): the message signed or encrypted with the keys on file, through
+/// `kw` for the user's own secret key. A draft that asks for neither is
+/// built as usual. Encrypting without a key for every recipient refuses
+/// with [`SendError::MissingKeys`], unless the user confirmed sending it
+/// unencrypted: then it is only signed (if asked) or sent plain.
+pub(crate) fn build_protected(
+    store: &Store,
+    kw: &dyn crate::secret_at_rest::KeyWrap,
+    draft: &ComposeDraft,
+    now: i64,
+) -> Result<ProtectedBuild, SendError> {
+    let (message, envelope, message_id) = outgoing(store, draft, None)?;
+    let mut security = crate::pgp::Security {
+        sign: draft.security.sign,
+        encrypt: draft.security.encrypt,
+    };
+    let mut protected = crate::pgp::protect(store, kw, draft.account_id, &message, security, now);
+    if draft.security.allow_unencrypted
+        && matches!(protected, Err(crate::pgp::ProtectError::MissingKeys { .. }))
+    {
+        security.encrypt = false;
+        protected = crate::pgp::protect(store, kw, draft.account_id, &message, security, now);
+    }
+    let Some(protected) = protected.map_err(protect_error)? else {
+        let raw = build_message(&message).map_err(build_error)?;
+        return Ok(ProtectedBuild {
+            built: BuiltMessage {
+                envelope,
+                raw,
+                message_id,
+            },
+            encrypted: false,
+            bcc: Vec::new(),
+        });
+    };
+    let bcc: Vec<(String, Vec<u8>)> = protected
+        .bcc
+        .into_iter()
+        .map(|copy| (copy.address, copy.raw))
+        .collect();
+    // A Bcc recipient with a copy of their own isn't sent the main message.
+    let envelope = Envelope {
+        to: envelope
+            .to
+            .into_iter()
+            .filter(|to| {
+                !bcc.iter()
+                    .any(|(b, _)| b.trim().eq_ignore_ascii_case(to.trim()))
+            })
+            .collect(),
+        ..envelope
+    };
+    Ok(ProtectedBuild {
+        built: BuiltMessage {
+            envelope,
+            raw: protected.main,
+            message_id,
+        },
+        encrypted: security.encrypt,
+        bcc,
     })
+}
+
+fn protect_error(e: crate::pgp::ProtectError) -> SendError {
+    use crate::pgp::ProtectError as P;
+    match e {
+        P::MissingKeys { addresses } => SendError::MissingKeys { addresses },
+        P::NoOwnKey => SendError::NoOwnKey,
+        P::Pgp(crate::pgp::PgpError::Store(_)) => SendError::Storage,
+        // No error text in logs: a key error can name a fingerprint.
+        P::Pgp(_) => SendError::KeyUnavailable,
+        P::Build(e) => build_error(e),
+        P::TooLarge { .. } => SendError::TooLarge,
+        P::Compose(mailcrane_pgp::ComposeError::TooLarge { .. }) => SendError::TooLarge,
+        P::Compose(_) => {
+            tracing::warn!("OpenPGP protection failed");
+            SendError::Internal
+        }
+    }
 }
 
 /// The account's SMTP server and credentials (the password from the secret
@@ -438,6 +626,22 @@ pub(crate) fn prepared(transport: Transport, envelope: Envelope, message: Vec<u8
         transport,
         envelope,
         message,
+        bcc: Vec::new(),
+        copies_before: CopiesBefore::default(),
+    }
+}
+
+impl PreparedSend {
+    /// Adds the Bcc copies still to send (#527), and what earlier attempts
+    /// did with the others.
+    pub(crate) fn with_bcc(
+        mut self,
+        bcc: Vec<(u32, String, Vec<u8>)>,
+        copies_before: CopiesBefore,
+    ) -> Self {
+        self.bcc = bcc;
+        self.copies_before = copies_before;
+        self
     }
 }
 
@@ -499,6 +703,11 @@ pub fn prepare_send(
     draft: &ComposeDraft,
     options: &SendOptions,
 ) -> Result<PreparedSend, SendError> {
+    // A signed or encrypted message goes through the outbox, which unlocks
+    // the user's key and keeps no plaintext (#527).
+    if draft.security.any() {
+        return Err(SendError::Internal);
+    }
     let built = build_for_sending(store, draft)?;
     let transport = send_settings(store, secrets, draft.account_id, options)?;
     Ok(prepared(transport, built.envelope, built.raw))
@@ -506,24 +715,133 @@ pub fn prepare_send(
 
 /// Sends a prepared message.
 pub async fn send_prepared(prepared: PreparedSend) -> Result<SendReport, SendError> {
-    let (config, auth) = match prepared.transport {
+    send_prepared_attempt(prepared, |_, _| {}).await.result
+}
+
+/// [`send_prepared`], saying which Bcc copies went (#527): each copy first,
+/// to its one address, then the main message. `copy_done` is called with a
+/// copy's position as soon as the server accepts it (`true`) or refuses its
+/// address for good (`false`), so a stop part-way (the app killed, the
+/// connection lost) never sends it again.
+///
+/// A copy whose one address the server refuses is listed in the report's
+/// `rejected`, as a refused To or Cc address is, and the rest still go. Any
+/// other failure stops it there. Copies an earlier attempt finished with
+/// count as they did then (#1537 review).
+pub async fn send_prepared_attempt(
+    prepared: PreparedSend,
+    mut copy_done: impl FnMut(u32, bool),
+) -> SendAttempt {
+    let mut bcc_sent = Vec::new();
+    let mut bcc_refused = Vec::new();
+    let CopiesBefore {
+        delivered: delivered_before,
+        refused: mut rejected,
+    } = prepared.copies_before;
+    let mut filed_in_sent = false;
+    let last_copy = prepared.bcc.len().checked_sub(1);
+    let only_copies = prepared.envelope.to.is_empty();
+    for (index, (position, address, message)) in prepared.bcc.into_iter().enumerate() {
+        let envelope = Envelope {
+            from: prepared.envelope.from.clone(),
+            to: vec![address],
+        };
+        // The main message is the Sent copy. With no main message (every
+        // recipient a Bcc), a JMAP server files the last copy instead, which
+        // the sender can read too; an IMAP account keeps the main one itself.
+        let file_in_sent = only_copies && Some(index) == last_copy;
+        match send_one_message(&prepared.transport, &envelope, message, file_in_sent).await {
+            Ok(report) => {
+                rejected.extend(report.rejected);
+                filed_in_sent |= report.filed_in_sent;
+                copy_done(position, true);
+                bcc_sent.push(position);
+            }
+            Err(SendError::RecipientsRejected { rejected: refused }) => {
+                // Refused for good: done with, like a refused To address,
+                // but nobody got it (#1537 review).
+                rejected.extend(refused);
+                copy_done(position, false);
+                bcc_refused.push(position);
+            }
+            Err(error) => {
+                return SendAttempt {
+                    result: Err(error),
+                    bcc_sent,
+                    bcc_refused,
+                }
+            }
+        }
+    }
+    // Someone has it, from this attempt or an earlier one (#1537 review).
+    let copies_accepted = delivered_before + bcc_sent.len() > 0;
+    let main = if only_copies {
+        Ok(SendReport {
+            rejected: Vec::new(),
+            filed_in_sent,
+        })
+    } else {
+        send_one_message(
+            &prepared.transport,
+            &prepared.envelope,
+            prepared.message,
+            true,
+        )
+        .await
+    };
+    let result = match main {
+        Ok(mut report) => {
+            rejected.append(&mut report.rejected);
+            if only_copies && !copies_accepted {
+                // Nobody got it.
+                Err(SendError::RecipientsRejected { rejected })
+            } else {
+                report.rejected = rejected;
+                Ok(report)
+            }
+        }
+        // Every To and Cc refused, but a Bcc copy went: it was sent.
+        Err(SendError::RecipientsRejected {
+            rejected: mut refused,
+        }) if copies_accepted => {
+            rejected.append(&mut refused);
+            Ok(SendReport {
+                rejected,
+                filed_in_sent: false,
+            })
+        }
+        Err(SendError::RecipientsRejected {
+            rejected: mut refused,
+        }) => {
+            rejected.append(&mut refused);
+            Err(SendError::RecipientsRejected { rejected })
+        }
+        Err(error) => Err(error),
+    };
+    SendAttempt {
+        result,
+        bcc_sent,
+        bcc_refused,
+    }
+}
+
+/// Sends one message over the account's transport. `file_in_sent`: a JMAP
+/// server files it in Sent (a Bcc copy isn't, #527).
+async fn send_one_message(
+    transport: &Transport,
+    envelope: &Envelope,
+    message: Vec<u8>,
+    file_in_sent: bool,
+) -> Result<SendReport, SendError> {
+    let (config, auth) = match transport {
         Transport::Smtp { config, auth } => (config, auth),
         Transport::Jmap {
             session_url,
             auth,
             config,
-        } => {
-            return send_jmap(
-                &session_url,
-                &auth,
-                &config,
-                &prepared.envelope,
-                prepared.message,
-            )
-            .await
-        }
+        } => return send_jmap(session_url, auth, config, envelope, message, file_in_sent).await,
     };
-    let report = mailcrane_smtp::send(&config, &auth, &prepared.envelope, &prepared.message)
+    let report = mailcrane_smtp::send(config, auth, envelope, &message)
         .await
         .map_err(map_smtp)?;
     if !report.rejected.is_empty() {
@@ -574,6 +892,7 @@ async fn send_jmap(
     config: &mailcrane_jmap::ClientConfig,
     envelope: &Envelope,
     raw: Vec<u8>,
+    file_in_sent: bool,
 ) -> Result<SendReport, SendError> {
     let session = mailcrane_jmap::discover(session_url, auth, config)
         .await
@@ -602,15 +921,18 @@ async fn send_jmap(
             .find(|m| m.role == Some(role))
             .map(|m| m.id.clone())
     };
-    let sent = with_role(mailcrane_jmap::MailboxRole::Sent);
+    let sent_mailbox = with_role(mailcrane_jmap::MailboxRole::Sent);
     // `Email/import` needs a mailbox (RFC 8621 §4.8). Drafts if there is
     // one; else straight into Sent; else, as the copy is destroyed on
     // success, the Inbox or any mailbox. No mailbox at all can't hold it.
     let drafts = with_role(mailcrane_jmap::MailboxRole::Drafts)
-        .or_else(|| sent.clone())
+        .or_else(|| sent_mailbox.clone())
         .or_else(|| with_role(mailcrane_jmap::MailboxRole::Inbox))
         .or_else(|| mailboxes.first().map(|m| m.id.clone()))
         .ok_or(SendError::Refused { temporary: false })?;
+    // A message not to file (a Bcc copy, #527) is destroyed once submitted,
+    // as without a Sent mailbox.
+    let sent = sent_mailbox.filter(|_| file_in_sent);
     let filed_in_sent = sent.is_some();
     let out = mailcrane_jmap::Outgoing {
         raw,
@@ -679,6 +1001,7 @@ mod tests {
     fn draft(to: &[&str], cc: &[&str], bcc: &[&str]) -> ComposeDraft {
         let v = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect();
         ComposeDraft {
+            security: Default::default(),
             priority: Default::default(),
             account_id: AccountId(1),
             to: v(to),

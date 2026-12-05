@@ -66,6 +66,12 @@ interface ComposeCore {
         draft: ComposeDraft,
     ): Long
 
+    /**
+     * Sends [accountId]'s saved drafts to its Drafts folder soon, rather than at the next sync that sends local
+     * changes (#1471): compose calls it when it closes with a draft. Returns at once.
+     */
+    fun uploadDraftsSoon(accountId: Long) {}
+
     /** The saved draft. @throws DraftFailure */
     suspend fun getDraft(draftId: Long): ComposeDraft
 
@@ -152,6 +158,8 @@ interface ComposeCore {
 class UniffiComposeCore(
     private val dbPath: String,
     private val outbox: OutboxSender? = null,
+    /** Starts the account's upload of local changes, drafts included (#1471). */
+    private val pushLocalChanges: (Long) -> Unit = {},
     private val io: CoroutineDispatcher = Dispatchers.IO,
 ) : ComposeCore {
     override suspend fun listAccounts(): List<AccountSummary> = withContext(io) { listAccounts(dbPath) }
@@ -202,6 +210,8 @@ class UniffiComposeCore(
         draftId: Long?,
         draft: ComposeDraft,
     ): Long = withContext(io) { app.mailcrane.core.saveDraft(dbPath, draftId, draft) }
+
+    override fun uploadDraftsSoon(accountId: Long) = pushLocalChanges(accountId)
 
     override suspend fun getDraft(draftId: Long): ComposeDraft =
         withContext(io) { app.mailcrane.core.getDraft(dbPath, draftId) }

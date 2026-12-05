@@ -92,7 +92,7 @@ private fun AttachNotice(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val limit = Formatter.formatShortFileSize(context, MAX_ATTACHMENT_LABEL_BYTES)
+    val limit = Formatter.formatShortFileSize(context, MAX_ATTACHMENT_BYTES)
     Row(
         modifier =
             Modifier
@@ -117,7 +117,7 @@ private fun AttachNotice(
                     text = refusedLine(file, limit, context),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

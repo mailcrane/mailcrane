@@ -50,6 +50,7 @@ import app.mailcrane.ui.compose.OutboxScreen
 import app.mailcrane.ui.compose.OutboxViewModel
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.SendingStrip
+import app.mailcrane.ui.compose.nowSeconds
 import app.mailcrane.ui.compose.sendingCount
 import app.mailcrane.ui.conversation.ConversationScreen
 import app.mailcrane.ui.mailLayoutFor
@@ -448,7 +449,8 @@ fun MailboxScreen(
             // "Sending N messages…" while a sender uploads this account's mail (#1314), from state, so it comes back
             // after a rotation or a return to the mailbox, and goes as soon as the attempt ends.
             val outboxSending by outbox.sendingNow.collectAsStateWithLifecycle()
-            val sendingNow = sendingCount(outboxEntries, outboxSending, System.currentTimeMillis() / 1000)
+            val sendingNow =
+                sendingCount(outboxEntries, outboxSending, nowSeconds(ticking = outboxSending, entries = outboxEntries))
             // Counted again whenever the drawer opens, so the Outbox entry is current.
             LaunchedEffect(drawerState.isOpen) { outbox.refresh() }
             val scope = rememberCoroutineScope()

@@ -211,7 +211,7 @@ class ComposeContentTest {
                 )
             }
         }
-        val limit = size(MAX_ATTACHMENT_LABEL_BYTES)
+        val limit = size(MAX_ATTACHMENT_BYTES)
         compose.onNodeWithText("3 files weren’t attached", substring = true).assertIsDisplayed()
         val huge = context.getString(R.string.compose_attach_refused_size, "huge.bin", size(60_000_000), limit)
         compose.onNodeWithText(huge, substring = true).assertIsDisplayed()

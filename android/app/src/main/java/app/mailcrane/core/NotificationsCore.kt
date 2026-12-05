@@ -22,6 +22,14 @@ interface NotificationsCore {
      */
     suspend fun ackNewMail(mail: List<NewMailNotification>)
 
+    /**
+     * Which of the [shown] notifications, each named by its account and the key its take gave it, are
+     * about mail known to be no longer new: read, deleted, moved out of the inbox or snoozed (#1454).
+     * A key with no stored copy is never returned, as its folder may be downloaded again under new
+     * rows (#1548); nor is anything past the first 500. @throws SyncFailure
+     */
+    suspend fun noLongerNew(shown: List<ShownNotification>): List<ShownNotification>
+
     /** A notification button: archive or mark read, like the same action in the app. */
     suspend fun applyAction(
         messageId: Long,

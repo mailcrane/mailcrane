@@ -511,6 +511,8 @@ class SignInAgainTest {
                         } else {
                             null
                         }
+
+                    override suspend fun unsentCount(accountId: Long): Int = 0
                 }
             val vm = SignInAgainViewModel(SignInAgainCore(), inbox, live, details)
             assertEquals(AccountDetailsLoader("ann", "imap.example.org"), vm.detailsFor(7))

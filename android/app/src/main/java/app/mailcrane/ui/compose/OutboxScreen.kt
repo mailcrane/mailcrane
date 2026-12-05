@@ -24,6 +24,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +68,7 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -299,6 +301,7 @@ fun OutboxContent(
     onUndoTapped: (Any) -> Unit = {},
     sendingNow: Boolean = false,
 ) {
+    val now = nowSeconds(ticking = sendingNow, entries = entries)
     Scaffold(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
@@ -322,7 +325,7 @@ fun OutboxContent(
         } else {
             LazyColumn(Modifier.fillMaxSize().padding(padding), flingBehavior = tapThroughFling()) {
                 items(items = entries, key = { it.id }) { entry ->
-                    val beingSent = isBeingSent(entry, sendingNow, System.currentTimeMillis() / 1000)
+                    val beingSent = isBeingSent(entry, sendingNow, now)
                     OutboxRow(entry, beingSent, onRetry, onSendNow, onEdit, onDelete)
                     HorizontalDivider()
                 }
@@ -424,6 +427,31 @@ fun SendingStrip(
             LinearProgressIndicator(Modifier.fillMaxWidth())
         }
     }
+}
+
+/**
+ * The wall clock in Unix seconds for [isBeingSent]. While [ticking], it is read again each time one of [entries]
+ * falls due, so a row that falls due during a send attempt is shown as being sent without waiting for the next
+ * re-read (#1314 review). It waits only for rows that will fall due, so it never ticks without end.
+ */
+@Composable
+fun nowSeconds(
+    ticking: Boolean,
+    entries: List<OutboxEntry>,
+): Long {
+    val now = remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
+    LaunchedEffect(ticking, entries) {
+        now.longValue = System.currentTimeMillis() / 1000
+        while (ticking) {
+            val next =
+                entries
+                    .filter { it.state == OutboxEntryState.QUEUED && it.nextAttemptAt > now.longValue }
+                    .minOfOrNull { it.nextAttemptAt } ?: break
+            delay((next - now.longValue) * 1000)
+            now.longValue = System.currentTimeMillis() / 1000
+        }
+    }
+    return now.longValue
 }
 
 /**

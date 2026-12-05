@@ -8,7 +8,7 @@ use mailcrane_core::search::{local_search, parse_query};
 use mailcrane_core::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, FolderId, NewAccount, Security, Store};
-use mailcrane_testkit::FakeImap;
+use mailcrane_testkit::{FakeImap, Fault};
 use std::time::Duration;
 
 const USER: &str = "alice@example.org";
@@ -234,5 +234,73 @@ async fn server_search_refreshes_the_flags_of_stored_matches() {
     assert!(
         search("label:personal").await.is_empty(),
         "held back for the queued clear"
+    );
+}
+
+/// #1506: a server that gives no `EXISTS` count at SELECT doesn't make the
+/// search find nothing: the scan goes by UID, below `UIDNEXT`, with the keys.
+#[tokio::test]
+async fn server_search_finds_a_message_when_select_gives_no_message_count() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![raw("Lunch", "Noon?"), raw("Report", "Numbers")],
+        )
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    imap.mailbox()
+        .deliver("INBOX", raw("Holiday photos", "From the zebrafish trip"))
+        .await;
+    imap.mailbox()
+        .deliver("INBOX", raw("Other", "Nothing here"))
+        .await;
+    let liar = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .fault(Fault::SelectExistsOnce(None))
+        .start()
+        .await
+        .expect("imap");
+    let mut session = connect(&liar).await;
+    let mut syncer =
+        FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default());
+    let stored = syncer
+        .search_server(inbox, &parse_query("zebrafish"))
+        .await
+        .expect("server search");
+    assert_eq!(stored, 1);
+    let hits = local_search(&store, account, None, &parse_query("holiday"), 50).expect("local");
+    assert_eq!(hits.len(), 1);
+}
+
+/// #1506: a folder that never held mail (`UIDNEXT 1`) is searched with no
+/// `UID SEARCH` at all.
+#[tokio::test]
+async fn server_search_of_a_never_used_folder_sends_no_search() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", Vec::new())
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let before = imap.received_commands().await.len();
+    let mut session = connect(&imap).await;
+    let mut syncer =
+        FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default());
+    let stored = syncer
+        .search_server(inbox, &parse_query("zebrafish"))
+        .await
+        .expect("server search");
+    assert_eq!(stored, 0);
+    let after = imap.received_commands().await;
+    assert!(
+        !after.iter().skip(before).any(|c| c == "UID SEARCH"),
+        "{after:?}"
     );
 }

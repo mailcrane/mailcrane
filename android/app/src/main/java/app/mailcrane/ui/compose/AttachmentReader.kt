@@ -12,18 +12,13 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
 /**
- * The most a message's attachments may add up to, and so the largest single file read in. It mirrors the core's
- * `mailcrane_mime::MAX_ATTACHMENT_BYTES` (35 MiB, `core/crates/mailcrane-mime/src/build.rs`), which refuses more
- * at Send; checking here tells the person when they pick the file instead (#1315).
+ * The most a message's attachments may add up to, and so the largest single file read in: 35 MB in the decimal
+ * units the chips and the notice show sizes in (`Formatter.formatShortFileSize`), so what the notice says is what
+ * is checked (#1315 review). The core's `mailcrane_mime::MAX_ATTACHMENT_BYTES` (35 MiB,
+ * `core/crates/mailcrane-mime/src/build.rs`) refuses more at Send; this is a little under it, so a file accepted
+ * here is never refused there.
  */
-internal const val MAX_ATTACHMENT_BYTES = 35L * 1024 * 1024
-
-/**
- * [MAX_ATTACHMENT_BYTES] as the notice shows it: "35 MB", as the limit is known, and not the "37 MB" that the
- * decimal units of `Formatter.formatShortFileSize` give for 35 MiB. It rounds down, so no file is promised to fit
- * that doesn't.
- */
-internal const val MAX_ATTACHMENT_LABEL_BYTES = 35_000_000L
+internal const val MAX_ATTACHMENT_BYTES = 35_000_000L
 
 /** Why a picked file wasn't attached (#1315). */
 enum class RefusedReason {

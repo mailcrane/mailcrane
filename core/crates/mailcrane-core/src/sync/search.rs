@@ -68,9 +68,25 @@ impl FolderSyncer<'_> {
         // Among the newest MAX_NEW + known matches there are MAX_NEW not
         // stored yet, if there are that many at all.
         let want = MAX_NEW.saturating_add(known.len());
+        // No UID at or above UIDNEXT exists (RFC 9051 §2.3.1.1), so the UID
+        // scan for a folder with no usable message count starts below it
+        // (#1506). A folder that never held mail sends no command.
+        // With a count, the search is by sequence number and a match
+        // delivered after SELECT is still wanted, so no bound applies.
+        if info.is_empty() {
+            return Ok(0);
+        }
+        let high = if info.exists_known {
+            u32::MAX
+        } else {
+            info.uidnext.saturating_sub(1)
+        };
+        if high == 0 {
+            return Ok(0);
+        }
         let found = self
             .session
-            .uid_search_newest(info.exists, 1, u32::MAX, keys, want)
+            .uid_search_newest(info.exists, 1, high, keys, want)
             .await?;
         if refresh {
             // The newest MAX_NEW stored matches, as many as the results show (#1117 review), not
