@@ -26,7 +26,7 @@
 use super::initial::{log_failure, FolderSyncer, SyncConfig, SyncError};
 use super::WriteLock;
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId, SyncErrorKind};
-use mailcrane_imap::{save_folders, IdleOutcome, ImapAuth, ImapConfig, ImapError, Session};
+use mailcrane_imap::{IdleOutcome, ImapAuth, ImapConfig, ImapError, Session};
 use mailcrane_store::Store;
 use std::future::Future;
 use std::time::Duration;
@@ -462,7 +462,13 @@ impl<'a, L: Fn() -> Result<ImapLogin, SyncErrorKind>> Source for ImapSource<'a, 
                         return Err(e.kind());
                     }
                 };
-                save_folders(self.store, self.account, &folders).map_err(|e| {
+                crate::account::stored::save_listed_folders(
+                    self.store,
+                    self.account,
+                    &folders,
+                    self.listener,
+                )
+                .map_err(|e| {
                     let e = SyncError::from(e);
                     log_failure("live save folders", &e, None);
                     e.kind()

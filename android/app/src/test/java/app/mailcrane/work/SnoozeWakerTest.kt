@@ -6,6 +6,7 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.ServerSearchResult
 import app.mailcrane.core.WokenMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -97,7 +98,7 @@ internal class FakeSnoozes : MailboxCore {
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ) = 0
+    ) = ServerSearchResult(false, 0u, emptyList())
 
     override suspend fun searchAllAccounts(
         query: String,

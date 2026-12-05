@@ -33,7 +33,11 @@ pub enum SyncErrorKind {
     Timeout,
     /// The local database failed.
     Storage,
-    /// The folder, or the account, does not exist (any more).
+    /// The folder, or the account, does not exist (any more). For
+    /// [`CoreEvent::ActionFailed`] of a move: the move's destination folder
+    /// was deleted, here or on the server, before the move was finished;
+    /// its messages show again where they were, and only there (#1430). If
+    /// the server had already expunged one, the next sync removes it.
     NotFound,
     /// The message is gone: moved or deleted on the server, or no longer
     /// stored here (#748). Not a folder problem.

@@ -201,20 +201,24 @@ impl SyncEngine {
         let (store, account, kind) = self.admin_folder(folder_id)?;
         let folders = list(&store, account)?;
         let folder = admin::plan_delete(&folders, FolderId(folder_id))?;
-        match kind {
+        // Moves queued into it, undone (#1430); JMAP reports its own.
+        let dropped = match kind {
             Kind::Jmap => {
                 let target = folder.clone();
                 self.jmap_admin(account, move |s| {
                     Box::pin(async move { Ok(s.delete_folder(&target).await) })
                 })?;
+                Vec::new()
             }
             Kind::Imap => {
                 self.on_server(account, async |s| admin::delete_on_server(s, &folder).await)?;
-                admin::save_deleted(&store, &folder)?;
+                admin::save_deleted(&store, &folder)?
             }
             Kind::Local => admin::save_deleted(&store, &folder)?,
-        }
+        };
         self.folder_changed(folder.id);
+        let listener = ListenerAdapter(self.listener.clone());
+        mailcrane_core::actions::report_moves_dropped(&listener, account, dropped);
         Ok(())
     }
 }

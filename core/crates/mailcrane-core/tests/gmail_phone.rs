@@ -240,6 +240,7 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE accounts DROP COLUMN autocrypt_prefer_encrypt;
              ALTER TABLE folders DROP COLUMN selectable;
              ALTER TABLE folders DROP COLUMN virtual_role;
+             ALTER TABLE folders DROP COLUMN first_sync_failures;
              ALTER TABLE folders DROP COLUMN synced_at;
              ALTER TABLE accounts DROP COLUMN local_only;
              ALTER TABLE rules DROP COLUMN missing_folder;

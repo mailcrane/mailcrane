@@ -33,6 +33,7 @@ import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.core.ServerSearchResult
 import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.oauth.OAuthResult
@@ -140,7 +141,7 @@ private class FakeInbox : MailboxCore {
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ) = 0
+    ) = ServerSearchResult(false, 0u, emptyList())
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

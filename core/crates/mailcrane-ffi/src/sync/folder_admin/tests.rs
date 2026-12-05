@@ -192,3 +192,91 @@ fn an_inbox_namespace_is_the_top_level() {
     engine.move_folder(year, None).expect("move");
     assert_eq!(remote(year), "INBOX.2026");
 }
+
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<CoreEvent>>);
+
+impl CoreEventListener for Recorder {
+    fn on_event(&self, event: CoreEvent) {
+        if let Ok(mut events) = self.0.lock() {
+            events.push(event);
+        }
+    }
+}
+
+#[test]
+fn deleting_a_folder_undoes_the_moves_queued_into_it() {
+    // #1430: a message moved into Work, then Work deleted before the move
+    // was sent. The message shows in the Inbox again, with a notice.
+    let (_dir, path, account) = local_account();
+    let recorder = Arc::new(Recorder::default());
+    let engine = SyncEngine::new(path.clone(), recorder.clone());
+    let work = engine
+        .create_folder(account, None, "Work".into())
+        .expect("create");
+    let store = Store::open(&path).expect("store");
+    let account_id = mailcrane_store::AccountId(account);
+    let inbox = store
+        .list_folders(account_id)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.remote_name == "INBOX")
+        .map(|f| f.id)
+        .expect("inbox");
+    let message = store
+        .upsert_message_header(&mailcrane_store::NewMessageHeader {
+            folder_id: inbox,
+            uid: 7,
+            message_id_header: Some("<7@example.org>".into()),
+            in_reply_to: None,
+            references_json: "[]".into(),
+            thread_id: None,
+            subject: "Hello".into(),
+            from_name: Some("Bob".into()),
+            from_addr: Some("bob@example.org".into()),
+            to_json: "[]".into(),
+            cc_json: "[]".into(),
+            date: 1_700_000_000,
+            internal_date: 1_700_000_000,
+            size: 10,
+            flags: mailcrane_store::Flags::default(),
+            keywords_json: "[]".into(),
+            has_attachments: false,
+            snippet: String::new(),
+        })
+        .expect("message");
+    store
+        .queue_op(
+            account_id,
+            mailcrane_store::OpKind::Move,
+            inbox,
+            Some(FolderId(work)),
+            &[mailcrane_store::OpMessage {
+                message_id: message,
+                uid: 7,
+            }],
+            100,
+        )
+        .expect("queue")
+        .expect("queued");
+    assert!(store.list_messages(inbox, 10, 0).expect("list").is_empty());
+
+    engine.delete_folder(work).expect("delete");
+
+    let shown: Vec<_> = store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(shown, [message]);
+    assert_eq!(store.count_pending_ops(account_id).expect("count"), 0);
+    let events = recorder.0.lock().expect("lock").clone();
+    assert!(events.contains(&CoreEvent::MessagesChanged { folder_id: inbox.0 }));
+    assert!(events.contains(&CoreEvent::ActionFailed {
+        account_id: account,
+        action: crate::actions::ActionKind::Move,
+        message_ids: vec![message.0],
+        reason: crate::sync::SyncErrorKind::NotFound,
+    }));
+}

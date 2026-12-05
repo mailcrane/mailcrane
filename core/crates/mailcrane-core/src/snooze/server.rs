@@ -94,7 +94,7 @@ use super::{format_keyword, snoozed_folder, KEYWORD_PREFIX};
 use crate::actions::backoff_secs;
 use crate::events::{CoreEvent, EventListener, SyncErrorKind};
 use crate::sync::{FolderSyncer, SyncConfig, SyncError};
-use mailcrane_imap::{save_folders, ChangeError, ImapError, Session, SystemFlag};
+use mailcrane_imap::{ChangeError, ImapError, Session, SystemFlag};
 use mailcrane_store::{AccountId, Folder, FolderId, Snooze, SnoozeState, Store, StoreError};
 
 /// How far a move without MOVE got, saved on the snooze row after each
@@ -222,7 +222,7 @@ async fn move_rows(
                 .await
                 .map(|()| None)
         } else if cur.state == SnoozeState::ToSnooze {
-            Box::pin(snooze_one(store, session, &mut cur))
+            Box::pin(snooze_one(store, session, listener, &mut cur))
                 .await
                 .map(Some)
         } else {
@@ -610,10 +610,12 @@ fn undo(store: &Store, s: &Snooze, listener: &dyn EventListener) -> Result<(), S
     Ok(())
 }
 
-/// The Snoozed folder, created on the server if missing.
+/// The Snoozed folder, created on the server if missing. Listing again
+/// tells `listener` of moves it undid (#1430).
 async fn ensure_snoozed_folder(
     store: &Store,
     session: &mut Session,
+    listener: &dyn EventListener,
     account: AccountId,
 ) -> Result<Folder, ChangeError> {
     if let Some(f) = snoozed_folder(store, account).map_err(store_err)? {
@@ -631,10 +633,12 @@ async fn ensure_snoozed_folder(
         .create_folder(&crate::folder_match::snoozed_name_for(namespace.as_deref()))
         .await?;
     let listed = session.list_folders().await?;
-    save_folders(store, account, &listed).map_err(|e| match e {
-        ImapError::Store(e) => store_err(e),
-        other => ChangeError::Imap(other),
-    })?;
+    crate::account::stored::save_listed_folders(store, account, &listed, listener).map_err(
+        |e| match e {
+            ImapError::Store(e) => store_err(e),
+            other => ChangeError::Imap(other),
+        },
+    )?;
     snoozed_folder(store, account)
         .map_err(store_err)?
         // Created but not listed: give up on this one.
@@ -1023,11 +1027,12 @@ fn newest(s: &Snooze, uids: Vec<u32>) -> Vec<u32> {
 async fn snooze_one(
     store: &Store,
     session: &mut Session,
+    listener: &dyn EventListener,
     s: &mut Snooze,
 ) -> Result<Vec<FolderId>, ChangeError> {
     // A move this install started earlier, resumed now.
     let resumed = s.step != STEP_NONE;
-    let snoozed = ensure_snoozed_folder(store, session, s.account_id).await?;
+    let snoozed = ensure_snoozed_folder(store, session, listener, s.account_id).await?;
     // Where the message is now: its hidden row's folder, or (re-snoozing)
     // the Snoozed folder.
     let local = match s.local_message_id {

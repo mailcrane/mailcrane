@@ -9,8 +9,9 @@
 
 mod replay;
 
-pub(crate) use replay::{action_kind, finish_half_done, report_folder_reset};
+pub use replay::report_moves_dropped;
 pub use replay::{backoff_secs, replay, ReplayReport};
+pub(crate) use replay::{finish_half_done, report_folder_reset, user_action};
 
 use crate::events::{CoreEvent, EventListener};
 use mailcrane_store::{
@@ -287,6 +288,8 @@ fn plan(
                     !crate::flags::has_colour_flag(&h.details.keywords_json, l)
                 }
                 OpKind::RemoveKeyword(l) => crate::flags::header_has(h, l),
+                // Never a user action: queued by the store only (#1435).
+                OpKind::Undelete => false,
             }
         })
         .map(|h| OpMessage {

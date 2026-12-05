@@ -20,7 +20,9 @@
 //! - Two folders under the same parent can't have the same name.
 
 use mailcrane_imap::{mutf7, ChangeError, FolderCommandError, Session};
-use mailcrane_store::{AccountId, Folder, FolderId, FolderRole, NewFolder, Store, StoreError};
+use mailcrane_store::{
+    AccountId, DroppedOp, Folder, FolderId, FolderRole, NewFolder, Store, StoreError,
+};
 
 /// The longest folder name accepted, in characters.
 pub const MAX_FOLDER_NAME_CHARS: usize = 100;
@@ -616,10 +618,13 @@ pub fn save_renamed(store: &Store, plan: &RenamePlan) -> Result<(), FolderAdminE
     Ok(store.rename_folders(&plan.rows)?)
 }
 
-/// Removes a deleted folder, with its messages, from the store.
-pub fn save_deleted(store: &Store, folder: &Folder) -> Result<(), FolderAdminError> {
-    store.delete_folder(folder.id)?;
-    Ok(())
+/// Removes a deleted folder, with its messages, from the store. Returns the
+/// moves queued into it, undone and dropped (#1430), for the caller to
+/// report with [`crate::actions::report_moves_dropped`].
+pub fn save_deleted(store: &Store, folder: &Folder) -> Result<Vec<DroppedOp>, FolderAdminError> {
+    Ok(store
+        .delete_folder_reporting(folder.id)?
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
