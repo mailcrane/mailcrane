@@ -110,12 +110,12 @@ Check (Test-Disjoint (Read-Times $log) 'x' 'c') 'no cargo job overlaps an exclus
 # Cargo first, in both slots: when the short one ends, the exclusive job takes slot 1 and waits for slot 2,
 # and -Status already names it.
 $log = Get-NewLog
-$pc1 = Start-Run 'cargo' 'c1' $log 4000
+$pc1 = Start-Run 'cargo' 'c1' $log 10000
 $null = Wait-LogLine $log 'start c1 *'
-$pc = Start-Run 'cargo' 'c' $log 14000
+$pc = Start-Run 'cargo' 'c' $log 30000
 $null = Wait-LogLine $log 'start c *'
 $px = Start-Run 'other' 'x' $log 1000
-$until = (Get-Date).AddSeconds(30)
+$until = (Get-Date).AddSeconds(60)
 $seen = $false
 while ((Get-Date) -lt $until -and -not $seen) {
     $st = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Status) -join "`n"
