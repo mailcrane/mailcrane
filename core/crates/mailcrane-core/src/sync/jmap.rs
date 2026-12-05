@@ -23,6 +23,8 @@ use std::collections::{BTreeSet, HashMap};
 const EMAIL: &str = "Email";
 /// The `Mailbox` data type's state key in the store.
 const MAILBOX: &str = "Mailbox";
+/// Failed first syncs in a row after which a folder that holds some mail counts as synced (#1347).
+const FIRST_SYNC_GIVE_UP: u32 = 3;
 /// Ids per `Email/get` call.
 const GET_BATCH: usize = 50;
 /// Changes asked for per `Email/changes` call.
@@ -650,9 +652,58 @@ impl<'a> JmapSyncer<'a> {
             .get_folder(folder)?
             .ok_or(SyncError::UnknownFolder)?;
         if row.details.uidvalidity.is_none() {
-            stored = stored.saturating_add(self.first_sync(folder, &mailbox).await?);
+            match self.first_sync(folder, &mailbox).await {
+                Ok(n) => stored = stored.saturating_add(n),
+                Err(e) => {
+                    self.count_first_sync_failure(folder, &e);
+                    return Err(e);
+                }
+            }
         }
         Ok(stored)
+    }
+
+    /// A first sync failed. One that failed for the server's answer (not a lost connection), in a
+    /// folder that already holds mail, is counted; the third in a row counts
+    /// the folder as synced with what it has, so a server that always refuses
+    /// one batch doesn't leave it unsynced for good (#1347). Older mail still
+    /// loads on scroll (`load_older`). The error is returned by the caller
+    /// either way, so this sync reports it. Best effort: a store failure here
+    /// leaves the count as it was.
+    fn count_first_sync_failure(&self, folder: FolderId, error: &SyncError) {
+        let counts = matches!(
+            error,
+            SyncError::Jmap(
+                JmapError::Http(_)
+                    | JmapError::TooLarge
+                    | JmapError::Malformed
+                    | JmapError::Method(_)
+                    | JmapError::BlobForbidden
+            )
+        );
+        if !counts {
+            return;
+        }
+        let result = (|| -> Result<(), SyncError> {
+            if self.store.count_folder_messages(folder)? == 0 {
+                return Ok(());
+            }
+            if self.store.bump_first_sync_failures(folder)? < FIRST_SYNC_GIVE_UP {
+                return Ok(());
+            }
+            self.store.mark_folder_synced(folder)?;
+            self.store
+                .folder_synced_at(folder, super::incremental::unix_now())?;
+            tracing::warn!(
+                folder = folder.0,
+                kind = ?error.kind(),
+                "first sync gave up; older mail loads on scroll"
+            );
+            Ok(())
+        })();
+        if let Err(e) = result {
+            tracing::warn!(folder = folder.0, error = %e, "first sync failure not counted");
+        }
     }
 
     /// The folder's newest emails, for its first sync. The folder counts as
@@ -690,7 +741,24 @@ impl<'a> JmapSyncer<'a> {
             limit,
         )
         .await?;
-        let stored = self.store_into(folder, mailbox, &page.ids).await?;
+        // Resume: the rows a run cut off before holds are its progress (#1347).
+        let held = self.store.jmap_ids_in_folder(folder, &page.ids)?;
+        let missing: Vec<String> = page
+            .ids
+            .iter()
+            .filter(|id| !held.contains(*id))
+            .cloned()
+            .collect();
+        // What the folder held before this run: rows stored below its newest
+        // message filled a gap, they didn't arrive, so they don't notify (#1347, #1348).
+        let mark = self.store.folder_mark(folder)?;
+        let result = self.store_into(folder, mailbox, &missing).await;
+        if let Some(mark) = mark {
+            // Also after a failure: a give-up makes the rows stored so far notifiable.
+            self.store
+                .ack_filled_gap(self.account, folder, mark, started)?;
+        }
+        let stored = result?;
         self.store.mark_folder_synced(folder)?;
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
         if let Err(e) = self.store.folder_synced_at(folder, started) {

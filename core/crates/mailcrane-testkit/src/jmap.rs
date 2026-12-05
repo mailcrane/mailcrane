@@ -134,6 +134,11 @@ struct State {
     refuse_uploads: bool,
     /// Whether API requests answer HTTP 403, as for a refused account (#886).
     refuse_api: bool,
+    /// Whether API requests with an `Email/get` call answer HTTP 500, as for a server failing on
+    /// one batch (#1347).
+    fail_email_get: bool,
+    /// The body of every API request answered, oldest first (#1347).
+    api_bodies: Vec<String>,
     /// Emails left out of `Email/set` replies (in neither the done nor the
     /// not-done map, against RFC 8620 §5.3), with whether the change is
     /// still carried out (#448).
@@ -449,6 +454,10 @@ impl FakeJmap {
     pub fn root_cert_der(&self) -> &[u8] {
         &self.root_cert_der
     }
+    /// The body of every API request the fake answered, oldest first.
+    pub fn api_bodies(&self) -> Vec<String> {
+        lock(&self.state).api_bodies.clone()
+    }
     pub async fn requests(&self) -> Vec<JmapSentRequest> {
         self.requests.read().await.clone()
     }
@@ -560,9 +569,16 @@ impl FakeJmap {
         lock(&self.state).refuse_api = true;
     }
 
-    /// Ends [`Self::refuse_api`]: API requests are answered again.
+    /// From now on, every API request with an `Email/get` call answers HTTP 500, a failure that
+    /// says nothing about the account (#1347). Ended by [`Self::accept_api`].
+    pub fn fail_email_get(&self) {
+        lock(&self.state).fail_email_get = true;
+    }
+
+    /// Ends [`Self::refuse_api`] and [`Self::fail_email_get`]: API requests are answered again.
     pub fn accept_api(&self) {
         lock(&self.state).refuse_api = false;
+        lock(&self.state).fail_email_get = false;
     }
 
     /// Adds `keyword` to email `id` on the server, as another client would.
@@ -1337,6 +1353,15 @@ async fn jmap_response(
         "/api" if is_post => {
             let bytes = body_bytes(request).await;
             hold_if_asked(&config, &bytes).await;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if lock(&config.state).fail_email_get && text.contains("\"Email/get\"") {
+                return Ok(reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    String::new(),
+                    None,
+                ));
+            }
+            lock(&config.state).api_bodies.push(text);
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(v) => {
                     let using: Vec<&str> = v

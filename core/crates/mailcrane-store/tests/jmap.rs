@@ -284,3 +284,105 @@ fn an_emails_priority_is_written_with_its_row() -> R {
     assert_eq!(priority(high)?, Priority::High);
     Ok(())
 }
+
+/// #1347: which of some ids a folder holds, in chunks past SQLite's variable limit, and only
+/// that folder's.
+#[test]
+fn jmap_ids_in_folder_tells_which_emails_the_folder_holds() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let work = store.upsert_folder(&folder(a, "Work"))?;
+    store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    store.upsert_jmap_email(&header(work, false), "e2", "b2", Priority::Normal)?;
+    let mut ids: Vec<String> = (0..1200).map(|n| format!("x{n}")).collect();
+    ids.push("e1".into());
+    ids.push("e2".into());
+    let held = store.jmap_ids_in_folder(inbox, &ids)?;
+    assert_eq!(held, ["e1".to_string()].into_iter().collect());
+    assert!(store.jmap_ids_in_folder(inbox, &[])?.is_empty());
+    Ok(())
+}
+
+/// #1347: failures are counted per folder, a completed first sync and a forgotten folder start
+/// the count again, and a new folder starts at 0.
+#[test]
+fn first_sync_failures_count_and_reset() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let work = store.upsert_folder(&folder(a, "Work"))?;
+    assert_eq!(store.first_sync_failures(inbox)?, 0);
+    assert_eq!(store.bump_first_sync_failures(inbox)?, 1);
+    assert_eq!(store.bump_first_sync_failures(inbox)?, 2);
+    assert_eq!(store.first_sync_failures(work)?, 0);
+    store.mark_folder_synced(inbox)?;
+    assert_eq!(store.first_sync_failures(inbox)?, 0);
+    assert_eq!(store.bump_first_sync_failures(inbox)?, 1);
+    store.forget_folder(inbox)?;
+    assert_eq!(store.first_sync_failures(inbox)?, 0);
+    Ok(())
+}
+
+/// #1347, #1348: rows stored below the folder's newest message are recorded as seen by the
+/// notifications, those above it and read ones are not.
+#[test]
+fn ack_filled_gap_covers_only_older_unread_rows() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    let at = |id: &str, date: i64, seen: bool| {
+        let mut h = header(inbox, seen);
+        h.message_id_header = Some(format!("{id}@example.net"));
+        h.internal_date = date;
+        h
+    };
+    store.upsert_jmap_email(&at("held", 500, false), "e0", "b0", Priority::Normal)?;
+    let mark = store.folder_mark(inbox)?.expect("a row");
+    assert_eq!(mark.1, 500);
+    store.upsert_jmap_email(&at("older", 400, false), "e1", "b1", Priority::Normal)?;
+    store.upsert_jmap_email(&at("older-read", 300, true), "e2", "b2", Priority::Normal)?;
+    store.upsert_jmap_email(&at("newer", 600, false), "e3", "b3", Priority::Normal)?;
+    assert_eq!(store.ack_filled_gap(a, inbox, mark, 1_000)?, 1);
+    assert_eq!(store.folder_mark(FolderId(9999))?, None);
+    Ok(())
+}
+
+/// Migration 0050 (#1347, #1348): every JMAP folder runs its first sync again, an IMAP one is
+/// left as it was, and all start with no failed first syncs.
+#[test]
+fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let (jmap_folder, imap_folder) = {
+        let store = Store::open(&path)?;
+        let j =
+            store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+        let i = store.insert_account(&account("b@example.org"))?;
+        let mut jf = folder(j, "Inbox");
+        jf.uidvalidity = Some(1);
+        let jf = store.upsert_folder(&jf)?;
+        store.set_jmap_mailbox(jf, "mb-inbox")?;
+        let mut imf = folder(i, "INBOX");
+        imf.uidvalidity = Some(77);
+        (jf, store.upsert_folder(&imf)?)
+    };
+    {
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(
+            "ALTER TABLE folders DROP COLUMN first_sync_failures;
+             PRAGMA user_version = 49;",
+        )?;
+    }
+    let store = Store::open(&path)?;
+    let uidvalidity = |f| {
+        store
+            .get_folder(f)
+            .map(|f| f.and_then(|f| f.details.uidvalidity))
+    };
+    assert_eq!(uidvalidity(jmap_folder)?, None);
+    assert_eq!(uidvalidity(imap_folder)?, Some(77));
+    assert_eq!(store.first_sync_failures(jmap_folder)?, 0);
+    assert_eq!(store.first_sync_failures(imap_folder)?, 0);
+    Ok(())
+}

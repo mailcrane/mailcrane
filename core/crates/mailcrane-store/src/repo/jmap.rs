@@ -353,7 +353,8 @@ impl Store {
             params![folder.0],
         )?;
         tx.execute(
-            "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, highestmodseq = NULL WHERE id = ?1",
+            "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, highestmodseq = NULL, \
+             first_sync_failures = 0 WHERE id = ?1",
             params![folder.0],
         )?;
         tx.commit()?;
@@ -362,13 +363,101 @@ impl Store {
 
     /// Marks a JMAP folder as synced once, when its first sync has stored
     /// every email it fetched. Storing an email doesn't, so a first sync cut
-    /// off part way runs again (#1327).
+    /// off part way runs again (#1327). Sets the folder's count of failed
+    /// first syncs back to 0 (#1347).
     pub fn mark_folder_synced(&self, folder: FolderId) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE folders SET uidvalidity = COALESCE(uidvalidity, 1), uidnext = COALESCE(uidnext, 1) \
-             WHERE id = ?1",
+            "UPDATE folders SET uidvalidity = COALESCE(uidvalidity, 1), uidnext = COALESCE(uidnext, 1), \
+             first_sync_failures = 0 WHERE id = ?1",
             params![folder.0],
         )?;
         Ok(())
+    }
+
+    /// Which of `ids` the folder already holds a row for (#1347): a first
+    /// sync fetches only the others, so a run cut off part way continues
+    /// where it stopped. In chunks within SQLite's variable limit.
+    pub fn jmap_ids_in_folder(
+        &self,
+        folder: FolderId,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut held = std::collections::HashSet::new();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT j.email_id FROM jmap_emails j JOIN messages m ON m.id = j.message_id \
+                 WHERE m.folder_id = ?1 AND j.email_id IN ({marks})"
+            ))?;
+            let args = std::iter::once(rusqlite::types::Value::Integer(folder.0)).chain(
+                chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Text(id.clone())),
+            );
+            for id in stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))? {
+                held.insert(id?);
+            }
+        }
+        Ok(held)
+    }
+
+    /// Counts one more first sync of the folder that failed for a reason
+    /// that is the batch's fault, and returns the count (#1347).
+    pub fn bump_first_sync_failures(&self, folder: FolderId) -> Result<u32, StoreError> {
+        let n: Option<i64> = self
+            .conn
+            .query_row(
+                "UPDATE folders SET first_sync_failures = first_sync_failures + 1 \
+                 WHERE id = ?1 RETURNING first_sync_failures",
+                params![folder.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(n.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)))
+    }
+
+    /// The folder's count of failed first syncs (#1347).
+    pub fn first_sync_failures(&self, folder: FolderId) -> Result<u32, StoreError> {
+        let n: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT first_sync_failures FROM folders WHERE id = ?1",
+                params![folder.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(n.map_or(0, |n| u32::try_from(n).unwrap_or(0)))
+    }
+
+    /// The highest message id and the newest `internal_date` the folder
+    /// holds, `None` for an empty folder (#1347). Taken before a first sync
+    /// runs, for [`Store::ack_filled_gap`].
+    pub fn folder_mark(&self, folder: FolderId) -> Result<Option<(i64, i64)>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT max(id), max(internal_date) FROM messages WHERE folder_id = ?1",
+            params![folder.0],
+            |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?)),
+        )?)
+    }
+
+    /// Records as acknowledged, in the account's `notified`, the unread rows
+    /// a first sync stored (ids above `mark.0`) that are older than the
+    /// newest message the folder held before it (`mark.1`): they filled a
+    /// gap, they didn't arrive (#1347, #1348). An existing key keeps its
+    /// state. Newer rows still notify.
+    pub fn ack_filled_gap(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+        mark: (i64, i64),
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO notified (account_id, key, notified_at) \
+             SELECT ?1, COALESCE(m.message_id_header, 'uid:' || m.folder_id || ':' || m.uid), ?5 \
+             FROM messages m WHERE m.folder_id = ?2 AND m.id > ?3 AND m.internal_date < ?4 \
+             AND m.seen = 0",
+            params![account.0, folder.0, mark.0, mark.1, now],
+        )?)
     }
 }

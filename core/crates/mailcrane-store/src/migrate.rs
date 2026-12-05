@@ -54,6 +54,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0046_outbox_deleted.sql"),
     include_str!("../migrations/0047_autocrypt_peers.sql"),
     include_str!("../migrations/0048_outbox_protected.sql"),
+    include_str!("../migrations/0050_jmap_first_sync.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -369,7 +370,7 @@ mod tests {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
-        // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527).
+        // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(
@@ -407,6 +408,7 @@ mod tests {
             )
             .replace(", kept_sessions_json TEXT NOT NULL DEFAULT '{}'", "")
             .replace(", synced_at INTEGER", "")
+            .replace(", first_sync_failures INTEGER NOT NULL DEFAULT 0", "")
             .replace(
                 ", subject TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL DEFAULT ''",
                 "",
