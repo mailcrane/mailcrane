@@ -1,21 +1,23 @@
 # Keeps ci.yml's Rust caches fresh, and the Actions cache under GitHub's 10 GB (#1540).
 #
-# ci.yml saves its Rust caches only on main, and since #752 a push to main that came through the
-# merge queue builds only android-apk, so the test, lint, windows and android-lint caches were never
-# saved again: GitHub evicted them (the cache sat above 10 GB) and windows compiled every crate from
-# scratch on every pull request. Every 6 hours, and by hand, this workflow builds what those jobs build
-# (no tests run, no checks judged), on main only, so pull requests restore a full cache.
+# ci.yml saves its caches only on main, and since #752 a push to main that came through the merge
+# queue builds only android-apk, so the test, lint, windows, android-lint and android-test caches were
+# never saved again: GitHub evicted them (the cache sat above 10 GB) and windows compiled every crate
+# from scratch on every pull request. Every 6 hours, and by hand, this workflow builds what those jobs
+# build, on main only, so pull requests restore a full cache. The Rust jobs only build (no tests run);
+# the Android ones run their job's command, since Gradle drives their builds.
 #
 # Each job here has the same job id, toolchain, workflow-level env and cache key as its ci.yml
 # twin: Swatinem/rust-cache builds its key from those (key, GITHUB_JOB, the runner, rustc and the
 # CARGO*/RUST* variables, Cargo.lock), so a change to one side must change the other. rust-cache saves
 # only when its key changed (a new Cargo.lock or toolchain), so a run with nothing new writes nothing.
 #
-# prune then deletes main's superseded cache entries: every push to main saves new Gradle entries
-# (about 260 MB for android-apk alone), and older Rust entries stay after a Cargo.lock change, until
-# GitHub's eviction. It keeps the newest Gradle User Home entry per job and the newest Rust entry per
-# job and runner, and deletes other Gradle entries (transforms, build cache, dependencies) nobody
-# restored for 24 hours. It never touches another branch's caches or another kind of key.
+# prune then deletes main's superseded cache entries: every push to main saves a new Gradle User
+# Home entry per Android job, and older Rust entries stay after a Cargo.lock change, until GitHub's
+# eviction. It keeps the newest Gradle User Home entry per job and the newest Rust entry per job,
+# runner and toolchain. The Gradle entries only an old home entry used are then restored by nobody,
+# so GitHub's least-recently-used eviction takes them before anything warmed here. It never touches
+# another branch's caches or another kind of key.
 #
 # What it trusts (rule 96): only this repository's own events and cache list. A pull request can't
 # write a cache main reads: its caches belong to its own ref, and this workflow runs only on main.
@@ -33,7 +35,8 @@ permissions:
 
 concurrency:
   group: cache-warm
-  cancel-in-progress: true
+  # A run saves only when its jobs end, so a second run queues rather than throw a cold build away.
+  cancel-in-progress: false
 
 # The same as ci.yml's: rust-cache hashes the CARGO* variables into its key.
 env:
@@ -96,6 +99,11 @@ jobs:
           key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # rust-cache keeps what lands in ~/.cargo/bin, so the cache holds ci.yml's tools too.
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny,cargo-about@0.9.3
+
       - name: Build what the lint job builds
         working-directory: core
         run: |
@@ -141,8 +149,8 @@ jobs:
           cargo test -p mailcrane-core --features fixtures --lib --no-run
           cargo test -p mailcrane-ffi --features debug-fixtures --lib --no-run
 
-  # ci.yml's android-lint job, whose Rust cache was evicted the same way (rule 72). Its Rust and
-  # Gradle builds come from Gradle's own tasks, so it runs the job's command itself.
+  # ci.yml's android-lint and android-test jobs, whose caches were evicted the same way (rule 72).
+  # Their Rust and Gradle builds come from Gradle's own tasks, so each runs its job's command itself.
   android-lint:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -162,9 +170,28 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
+  android-test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: android-test
+
+      - run: cargo xtask ci --strict --only android-test
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+
   # After the builds above saved their caches (rust-cache saves in its post step, at each job's end).
   prune:
-    needs: [test, lint, windows, android-lint]
+    needs: [test, lint, windows, android-lint, android-test]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -182,19 +209,21 @@ jobs:
           usage() { gh api "repos/$REPO/actions/cache/usage" --jq '"\(.active_caches_count) entries, \(.active_caches_size_in_bytes / 1048576 | floor) MB"'; }
           echo "before: $(usage)"
           gh api --paginate --slurp "repos/$REPO/actions/caches?ref=refs/heads/main&per_page=100" > "$t/caches.json"
-          # Keep the newest per group, by when it was created; return the rest.
+          # Keep the newest per group, by when it was created; return the rest. Gradle User Home
+          # entries group by job (the key minus its commit SHA); Rust entries by job, runner and
+          # toolchain (the key minus its Cargo.lock hash), so open pull requests still on the old
+          # toolchain keep theirs. setup-gradle's other entries (dependencies, transforms, build
+          # cache) are shared between home entries, and the list can't say which a kept one needs,
+          # so they're left to GitHub's least-recently-used eviction.
           # shellcheck disable=SC2016
           jq -r '
             def superseded(group): group_by(group) | map(sort_by(.created_at) | .[:-1][]);
-            def age: (.last_accessed_at | sub("\\.[0-9]+"; "") | fromdateiso8601);
             [.[].actions_caches[]] as $all
             | ($all | map(select(.key | startswith("gradle-home-v2|")))
                     | superseded(.key | sub("-[0-9a-f]{40}$"; ""))) as $home
             | ($all | map(select(.key | startswith("v0-rust-")))
-                    | superseded(.key | sub("-[0-9a-f]{8}-[0-9a-f]{8}$"; ""))) as $rust
-            | ($all | map(select((.key | startswith("gradle-")) and ((.key | startswith("gradle-home-v2|")) | not)
-                                 and age < (now - 86400)))) as $stale
-            | ($home + $rust + $stale) | unique_by(.id) | sort_by(.created_at) | .[]
+                    | superseded(.key | sub("-[0-9a-f]{8}$"; ""))) as $rust
+            | ($home + $rust) | sort_by(.created_at) | .[]
             | "\(.id)\t\(.size_in_bytes / 1048576 | floor)\t\(.key)"
           ' "$t/caches.json" > "$t/delete.tsv"
           echo "$(wc -l < "$t/delete.tsv") superseded entries"
