@@ -357,7 +357,10 @@ pub(crate) fn report_folder_reset(
 /// (#1430): per move, its messages show again in their own folder. Every
 /// move is reported as `NotFound`, even one partly done on the server: its
 /// copy went with the folder, and a flagged source gets an undelete
-/// (#1435), so the message is only where it was. Only moves come
+/// (#1435), so the message is only where it was. Two cases the store can't
+/// see stay open: an EXPUNGE whose OK was lost (the original is gone too,
+/// and the next sync removes its row), and an undelete a refresh of the
+/// source drops before it runs (#1565). Only moves come
 /// here; anything else (an [`OpKind::Undelete`] in the removed folder
 /// itself cascades away, not through this) isn't reported.
 pub fn report_moves_dropped(

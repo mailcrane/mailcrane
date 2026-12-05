@@ -1429,7 +1429,9 @@ const STEP_COPIED: u8 = 1;
 /// went with the destination (#1435). From step 1, not 2: the `\Deleted`
 /// STORE may have reached the server with its OK lost, which leaves the op
 /// at step 1, and `-FLAGS (\Deleted)` on a message without the flag does no
-/// harm. A move that hadn't copied yet needs nothing.
+/// harm. Accepted cost: at step 1 it also clears a `\Deleted` another
+/// client set and didn't expunge; bringing that message back beats losing
+/// the only copy. A move that hadn't copied yet needs nothing.
 pub(crate) fn take_ops_into(
     tx: &Transaction<'_>,
     folder: FolderId,

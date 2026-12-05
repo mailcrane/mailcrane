@@ -7,7 +7,7 @@ use super::*;
 use crate::events::{CoreEvent, EventListener};
 use crate::snooze::{list_snoozed, snooze, wake_due};
 use crate::sync::{FolderSyncer, SyncConfig};
-use mailcrane_imap::{ImapConfig, ImapSecurity, Secret};
+use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret};
 use mailcrane_store::{MessageId, NewAccount, Security};
 use mailcrane_testkit::FakeImap;
 use std::time::Duration;
