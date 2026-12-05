@@ -54,13 +54,19 @@ fn names_decode_as_the_full_parse_decodes_them() {
             "attachment; filename*=UTF-8''R%C3%A9sum%C3%A9.pdf",
         ),
         (
-            raw(&[("filename*0", "quarterly-"), ("filename*1", "numbers.xlsx")], &[]),
+            raw(
+                &[("filename*0", "quarterly-"), ("filename*1", "numbers.xlsx")],
+                &[],
+            ),
             "application/octet-stream",
             "attachment; filename*0=\"quarterly-\"; filename*1=\"numbers.xlsx\"",
         ),
         (
             raw(
-                &[("filename*0*", "UTF-8''R%C3%A9"), ("filename*1*", "sum%C3%A9.pdf")],
+                &[
+                    ("filename*0*", "UTF-8''R%C3%A9"),
+                    ("filename*1*", "sum%C3%A9.pdf"),
+                ],
                 &[],
             ),
             "application/pdf",
@@ -95,7 +101,11 @@ fn names_decode_as_the_full_parse_decodes_them() {
     for (i, (r, content_type, disposition)) in cases.iter().enumerate() {
         let want = full_parse(content_type, disposition);
         assert!(want.is_some(), "case {i}: the full parse has a name");
-        assert_eq!(decode_names(std::slice::from_ref(r)), Vec::from_iter(want), "case {i}");
+        assert_eq!(
+            decode_names(std::slice::from_ref(r)),
+            Vec::from_iter(want),
+            "case {i}"
+        );
     }
 }
 
@@ -117,8 +127,17 @@ fn blank_names_are_left_out() {
 #[test]
 fn a_value_stays_inside_its_parameter() {
     let list = [
-        raw(&[("filename", "a\r\nContent-Type: text/html\r\n\r\n--=_b--.txt")], &[]),
-        raw(&[("filename\r\nx", "evil.txt"), ("filename", "kept.txt")], &[]),
+        raw(
+            &[(
+                "filename",
+                "a\r\nContent-Type: text/html\r\n\r\n--=_b--.txt",
+            )],
+            &[],
+        ),
+        raw(
+            &[("filename\r\nx", "evil.txt"), ("filename", "kept.txt")],
+            &[],
+        ),
         raw(&[("filename*", "UTF-8''a\"b; c=d")], &[]),
     ];
     let names = decode_names(&list);

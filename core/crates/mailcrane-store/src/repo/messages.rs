@@ -86,7 +86,7 @@ pub(super) fn from_row(r: &Row<'_>) -> Result<MessageHeader, StoreError> {
             keywords_json: r.get(20)?,
             has_attachments: flag(r, 21, "has_attachments")?,
             snippet: r.get(22)?,
-            attachment_names: Vec::new(),
+            attachment_names: None,
         },
         body_state,
         local_keywords_json: r.get(24)?,
@@ -275,7 +275,9 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let id = MessageId(id);
-        index_header_attachment_names(conn, id, &m.attachment_names)?;
+        if let Some(names) = &m.attachment_names {
+            index_header_attachment_names(conn, id, names)?;
+        }
         if no_body {
             if let Some(header) = m.message_id_header.as_deref().filter(|h| !h.is_empty()) {
                 adopt_moved_body(conn, id, m, header)?;
@@ -653,21 +655,23 @@ impl Store {
 
     /// Like [`Store::store_body`], and in the same transaction sets the
     /// snippet and `has_attachments` and replaces the message's attachment
-    /// metadata. Returns whether the message exists; if not, nothing is
-    /// stored. On error nothing is stored.
+    /// metadata. `attachments` is `None` for a body that couldn't be
+    /// parsed: its attachment list is unknown, so `has_attachments`, the
+    /// list and the searchable names stay as they were. Returns whether the
+    /// message exists; if not, nothing is stored. On error nothing is stored.
     pub fn store_parsed_body(
         &self,
         id: MessageId,
         raw: &[u8],
         fetched_at: i64,
         snippet: &str,
-        attachments: &[NewAttachment],
+        attachments: Option<&[NewAttachment]>,
     ) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
         let n = tx.execute(
-            "UPDATE messages SET body_state = 'fetched', snippet = ?2, has_attachments = ?3 \
-             WHERE id = ?1",
-            params![id.0, snippet, !attachments.is_empty()],
+            "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+             has_attachments = coalesce(?3, has_attachments) WHERE id = ?1",
+            params![id.0, snippet, attachments.map(|a| !a.is_empty())],
         )?;
         if n == 0 {
             return Ok(false);
@@ -690,15 +694,15 @@ impl Store {
         body: &FetchedBody<'_>,
     ) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
-        let has_attachments = !body.attachments.is_empty();
+        let has_attachments = body.attachments.map(|a| !a.is_empty());
         let n = match identity {
             RowIdentity::Imap {
                 folder,
                 uidvalidity,
                 uid,
             } => tx.execute(
-                "UPDATE messages SET body_state = 'fetched', snippet = ?2, has_attachments = ?3 \
-                 WHERE id = ?1 AND folder_id = ?4 AND uid = ?5 AND EXISTS (SELECT 1 FROM folders f \
+                "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+                 has_attachments = coalesce(?3, has_attachments) WHERE id = ?1 AND folder_id = ?4 AND uid = ?5 AND EXISTS (SELECT 1 FROM folders f \
                  WHERE f.id = ?4 AND f.uidvalidity = ?6)",
                 params![
                     id.0,
@@ -710,8 +714,9 @@ impl Store {
                 ],
             )?,
             RowIdentity::Jmap { account, email_id } => tx.execute(
-                "UPDATE messages SET body_state = 'fetched', snippet = ?2, has_attachments = ?3 \
-                 WHERE id = ?1 AND EXISTS (SELECT 1 FROM jmap_emails j \
+                "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+                 has_attachments = coalesce(?3, has_attachments) WHERE id = ?1 \
+                 AND EXISTS (SELECT 1 FROM jmap_emails j \
                  JOIN folders f ON f.id = messages.folder_id \
                  WHERE j.message_id = ?1 AND j.email_id = ?4 AND f.account_id = ?5)",
                 params![id.0, body.snippet, has_attachments, email_id, account.0],
@@ -948,13 +953,14 @@ pub(super) fn index_header_attachment_names(
 }
 
 /// The raw message and its attachment list, inside `tx`, for a row whose
-/// state was just set.
+/// state was just set. With no list (`None`: the body couldn't be parsed)
+/// the stored list and the searchable names are left as they are.
 fn write_body_parts(
     tx: &rusqlite::Transaction<'_>,
     id: MessageId,
     raw: &[u8],
     fetched_at: i64,
-    attachments: &[NewAttachment],
+    attachments: Option<&[NewAttachment]>,
 ) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO message_bodies (message_id, raw, fetched_at) VALUES (?1,?2,?3) \
@@ -962,6 +968,9 @@ fn write_body_parts(
          fetched_at = excluded.fetched_at",
         params![id.0, raw, fetched_at],
     )?;
+    let Some(attachments) = attachments else {
+        return Ok(());
+    };
     tx.execute(
         "DELETE FROM attachments WHERE message_id = ?1",
         params![id.0],

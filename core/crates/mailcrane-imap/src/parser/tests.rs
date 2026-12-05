@@ -164,7 +164,10 @@ fn fetch_headers_are_read() {
     assert_eq!(env.message_id.as_deref(), Some(&b"<1@example.org>"[..]));
     let names = d.attachment_names.expect("names");
     assert_eq!(names.len(), 1);
-    assert_eq!(names[0].filename, [("filename".to_string(), b"a.pdf".to_vec())]);
+    assert_eq!(
+        names[0].filename,
+        [("filename".to_string(), b"a.pdf".to_vec())]
+    );
     assert!(names[0].name.is_empty());
 }
 
@@ -191,6 +194,8 @@ fn structure_attachment_names_are_collected() {
         (\"APPLICATION\" \"OCTET-STREAM\" (\"name\" \"=?UTF-8?Q?a?=\") NIL NIL \"BASE64\" 4)\
         (\"IMAGE\" \"JPEG\" (\"NAME\" \"cid.jpg\") \"<c@x>\" NIL \"BASE64\" 4)\
         (\"TEXT\" \"CSV\" (\"NAME\" \"no-disposition.csv\") NIL NIL \"7BIT\" 1 1)\
+        (\"IMAGE\" \"GIF\" (\"NAME\" \"shown.gif\") NIL NIL \"BASE64\" 4)\
+        (\"VIDEO\" \"MP4\" (\"NAME\" \"shown.mp4\") NIL NIL \"BASE64\" 4 NIL NIL NIL)\
         (\"APPLICATION\" \"ZIP\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" NIL) NIL)\
         (\"APPLICATION\" \"X-ODD\" (\"NAMES\" \"not-a-name\") NIL NIL \"BASE64\" 4 NIL (\"X-UNKNOWN\" (\"FILENAME\" \"odd.bin\")) NIL)\
         (\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"inner.pdf\")) NIL) 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"fwd.eml\")) NIL) \
@@ -219,8 +224,8 @@ fn structure_attachment_names_are_collected() {
                 name: Vec::new(),
             },
         ],
-        "not text or an inline part, not one with a body id and no \
-         disposition, not inside an attached message"
+        "not text or an inline part, not media or one with a body id and \
+         no disposition, not inside an attached message"
     );
     assert!(names_of("(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)").is_empty());
 }

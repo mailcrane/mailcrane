@@ -67,7 +67,7 @@ fn receive(store: &Store, folder: FolderId, uid: u32, name: &str, addr: &str, da
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
-            attachment_names: Vec::new(),
+            attachment_names: None,
         })
         .expect("message");
 }

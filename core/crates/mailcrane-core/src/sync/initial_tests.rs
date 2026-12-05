@@ -728,7 +728,7 @@ fn stored_header(store: &Store, folder: FolderId, uid: u32) -> MessageId {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
-            attachment_names: Vec::new(),
+            attachment_names: None,
         })
         .expect("header")
 }
@@ -1306,7 +1306,9 @@ fn a_repair_rederives_a_stored_bodys_snippet_and_search_text() {
     let id = stored_header(&store, folder, 1);
     let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\n\
 <HTML> <BODY> Hello Ann, the doctype is fine</BODY></HTML>\r\n";
-    assert!(store.store_parsed_body(id, raw, 1, "", &[]).expect("body"));
+    assert!(store
+        .store_parsed_body(id, raw, 1, "", Some(&[]))
+        .expect("body"));
     stored_before_1244(
         &dir,
         id,
@@ -1358,7 +1360,9 @@ fn a_row_whose_repair_fails_is_dequeued_and_the_next_is_repaired() {
     let (dir, store, _account, folder) = setup_reusing_unsynced();
     let bad = stored_header(&store, folder, 1);
     let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\nHi\r\n";
-    assert!(store.store_parsed_body(bad, raw, 1, "", &[]).expect("body"));
+    assert!(store
+        .store_parsed_body(bad, raw, 1, "", Some(&[]))
+        .expect("body"));
     stored_before_1244(&dir, bad, "<html>Bad", "");
     // A body that isn't a blob: reading it fails.
     let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");

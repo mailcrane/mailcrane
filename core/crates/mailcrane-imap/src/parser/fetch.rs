@@ -126,8 +126,9 @@ struct Found {
 
 impl Found {
     /// Keeps a single part's file name if the part is an attachment: its
-    /// disposition isn't `INLINE`, or it has none and is neither text nor
-    /// marked with a body id (the parts a reader shows in place).
+    /// disposition isn't `INLINE`, or it has none and is neither text,
+    /// image, audio nor video nor marked with a body id (the parts a reader
+    /// shows in place, which the full parse files as inline too).
     fn keep_name(&mut self, items: &[Value], disposition: Option<&[Value]>) {
         if self.names.len() >= MAX_ATTACHMENT_NAMES {
             return;
@@ -135,8 +136,11 @@ impl Found {
         match disposition {
             Some(d) if d.first().is_some_and(|k| k.text_is("INLINE")) => return,
             Some(_) => {}
-            None if items.first().is_some_and(|t| t.text_is("TEXT"))
-                || matches!(items.get(3), Some(Value::Text(_))) =>
+            None if items.first().is_some_and(|t| {
+                ["TEXT", "IMAGE", "AUDIO", "VIDEO"]
+                    .iter()
+                    .any(|k| t.text_is(k))
+            }) || matches!(items.get(3), Some(Value::Text(_))) =>
             {
                 return
             }
@@ -144,9 +148,14 @@ impl Found {
         }
         let filename = named_params(disposition.and_then(|d| d.get(1)), "filename");
         let name = named_params(items.get(2), "name");
-        let size = |p: &[(String, Vec<u8>)]| p.iter().map(|(_, v)| v.len()).sum::<usize>();
+        let size =
+            |p: &[(String, Vec<u8>)]| p.iter().fold(0usize, |n, (_, v)| n.saturating_add(v.len()));
         let fits = |p: &[(String, Vec<u8>)]| size(p) <= MAX_ATTACHMENT_NAME_BYTES;
-        let filename = if fits(&filename) { filename } else { Vec::new() };
+        let filename = if fits(&filename) {
+            filename
+        } else {
+            Vec::new()
+        };
         let name = if fits(&name) { name } else { Vec::new() };
         if !filename.is_empty() || !name.is_empty() {
             self.names.push(RawAttachmentName { filename, name });
@@ -252,9 +261,7 @@ fn structure(value: &Value, depth: usize, found: &mut Found) -> Result<(), ()> {
         // A `message/rfc822` part's envelope and body are longer lists.
         let disposition = items.iter().skip(7).find_map(|item| match item {
             Value::List(d)
-                if d.len() == 2
-                    && matches!(d[0], Value::Text(_))
-                    && matches!(d[1], Value::List(_) | Value::Nil) =>
+                if matches!(d.as_slice(), [Value::Text(_), Value::List(_) | Value::Nil]) =>
             {
                 Some(d.as_slice())
             }

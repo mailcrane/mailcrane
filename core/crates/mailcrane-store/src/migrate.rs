@@ -1264,7 +1264,14 @@ mod tests {
              FROM messages_fts ORDER BY rowid",
         )?
         .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?
         .collect()
     }
@@ -1340,7 +1347,13 @@ mod tests {
             .collect();
         assert_eq!(
             columns,
-            ["subject", "from_text", "to_text", "body_text", "attachment_names"]
+            [
+                "subject",
+                "from_text",
+                "to_text",
+                "body_text",
+                "attachment_names"
+            ]
         );
         let after = fts_rows(&conn)?;
         let four: Vec<_> = after
@@ -1362,9 +1375,11 @@ mod tests {
 
         // The column filters keep their meaning, and a name word matches.
         let hits = |q: &str| -> Result<Vec<i64>, rusqlite::Error> {
-            conn.prepare("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1 ORDER BY rowid")?
-                .query_map([q], |r| r.get(0))?
-                .collect()
+            conn.prepare(
+                "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1 ORDER BY rowid",
+            )?
+            .query_map([q], |r| r.get(0))?
+            .collect()
         };
         assert_eq!(hits("subject : hello")?, [10]);
         assert_eq!(hits("zebrafile")?, [10]);

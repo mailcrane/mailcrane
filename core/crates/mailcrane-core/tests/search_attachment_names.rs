@@ -188,8 +188,65 @@ async fn a_jmap_sync_asks_for_and_indexes_the_file_names() {
     assert_eq!(hits.len(), 1, "found by its file name");
     assert!(headers_only(&store, hits[0]));
     assert!(
-        server.api_bodies().iter().any(|b| b.contains("\"attachments\"")
-            && b.contains("\"bodyProperties\":[\"name\",\"disposition\",\"type\"]")),
+        server
+            .api_bodies()
+            .iter()
+            .any(|b| b.contains("\"attachments\"")
+                && b.contains("\"bodyProperties\":[\"name\",\"disposition\",\"type\",\"cid\"]")),
         "Email/get asks for the attachments' names"
     );
+}
+
+/// #1438: once a body is downloaded, its parsed names are searchable,
+/// decoded (an RFC 2231 name in pieces), and inline images aren't files.
+#[tokio::test]
+async fn a_downloaded_bodys_decoded_file_names_are_found() {
+    let fixture = |name: &str| {
+        let raw = std::fs::read_to_string(format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture");
+        raw.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes()
+    };
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![
+                fixture("rfc2231-filename.eml"),
+                fixture("attachments-and-cid-images.eml"),
+            ],
+        )
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, _) = sync_inbox(&imap, &store).await;
+    let ids: Vec<MessageId> = ["files", "logos"]
+        .iter()
+        .flat_map(|q| found(&store, account, q))
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let mut session = connect(&imap).await;
+    {
+        let mut syncer =
+            FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default());
+        for id in &ids {
+            syncer.fetch_body(*id).await.expect("body");
+        }
+    }
+    session.logout().await;
+    assert!(ids.iter().all(|id| !headers_only(&store, *id)));
+    let subject = |q: &str| -> Vec<String> {
+        local_search(&store, account, None, &parse_query(q), 50)
+            .expect("search")
+            .into_iter()
+            .map(|h| h.details.subject)
+            .collect()
+    };
+    assert_eq!(subject("naïve"), ["Files"], "RFC 2231 pieces, decoded");
+    assert_eq!(subject("resume"), ["Files"]);
+    assert_eq!(subject("pdf"), ["Report with logos"], "the attached report");
+    assert!(subject("again").is_empty(), "an inline image isn't a file");
 }

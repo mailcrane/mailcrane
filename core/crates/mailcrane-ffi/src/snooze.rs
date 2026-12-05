@@ -255,7 +255,7 @@ mod tests {
                 keywords_json: "[]".into(),
                 has_attachments: false,
                 snippet: "Hello".into(),
-                attachment_names: Vec::new(),
+                attachment_names: None,
             })
             .expect("message");
         let engine = SyncEngine::new(path, std::sync::Arc::new(Quiet));

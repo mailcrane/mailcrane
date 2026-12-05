@@ -82,7 +82,7 @@ impl Setup {
                 keywords_json: "[]".into(),
                 has_attachments: false,
                 snippet: String::new(),
-                attachment_names: Vec::new(),
+                attachment_names: None,
             })
             .expect("message");
         assert!(self.store.store_body(id, raw, NOW).expect("body"));

@@ -302,7 +302,7 @@ fn the_entry_points_report_a_job_thread_that_could_not_run() {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
-            attachment_names: Vec::new(),
+            attachment_names: None,
         })
         .expect("message");
     drop(store);

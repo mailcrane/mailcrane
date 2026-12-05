@@ -127,7 +127,7 @@ fn header(folder: FolderId, uid: u32, name: &str, addr: &str) -> NewMessageHeade
         keywords_json: "[]".into(),
         has_attachments: false,
         snippet: String::new(),
-        attachment_names: Vec::new(),
+        attachment_names: None,
     }
 }
 

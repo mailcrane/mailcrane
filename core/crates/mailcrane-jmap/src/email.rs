@@ -117,23 +117,47 @@ pub const MAX_ATTACHMENT_NAMES: usize = 100;
 
 /// The `EmailBodyPart` properties asked for with `attachments`: only what
 /// [`attachment_names`] reads (RFC 8621 §4.1.4; `bodyProperties`, §4.2).
-const ATTACHMENT_PROPERTIES: &[&str] = &["name", "disposition", "type"];
+const ATTACHMENT_PROPERTIES: &[&str] = &["name", "disposition", "type", "cid"];
 
-/// The names of an email's `attachments` (RFC 8621 §4.1.4) that have one and
-/// whose disposition isn't `inline`, in the server's order: the parts the
+/// Longest attachment name kept, in characters (#1441). A longer one is
+/// left out, not cut, as IMAP sync leaves out one over 1,024 bytes.
+const MAX_ATTACHMENT_NAME_CHARS: usize = 1024;
+
+/// Whether `part` (an `EmailBodyPart`) is shown in place rather than
+/// filed: its disposition is `inline`, or it has none and has a `cid` (an
+/// image the HTML shows) or is an image, audio or video (shown in the
+/// body). The full parse files those parts as inline too.
+fn shown_in_place(part: &Value) -> bool {
+    match part.get("disposition").and_then(Value::as_str) {
+        Some(d) => d.eq_ignore_ascii_case("inline"),
+        None => {
+            part.get("cid").and_then(Value::as_str).is_some()
+                || part
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .and_then(|t| t.split('/').next())
+                    .is_some_and(|t| {
+                        ["image", "audio", "video"]
+                            .iter()
+                            .any(|m| t.eq_ignore_ascii_case(m))
+                    })
+        }
+    }
+}
+
+/// The names of an email's `attachments` (RFC 8621 §4.1.4) that have one,
+/// aren't [shown in place](shown_in_place) and aren't over
+/// [`MAX_ATTACHMENT_NAME_CHARS`], in the server's order: the parts the
 /// full parse files as named attachments (#1441).
 fn attachment_names(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .map(|parts| {
             parts
                 .iter()
-                .filter(|p| {
-                    !p.get("disposition")
-                        .and_then(Value::as_str)
-                        .is_some_and(|d| d.eq_ignore_ascii_case("inline"))
-                })
+                .filter(|p| !shown_in_place(p))
                 .filter_map(|p| p.get("name").and_then(Value::as_str))
-                .map(|n| clean(n, 1024))
+                .filter(|n| n.chars().nth(MAX_ATTACHMENT_NAME_CHARS).is_none())
+                .map(|n| clean(n, MAX_ATTACHMENT_NAME_CHARS))
                 .filter(|n| !n.trim().is_empty())
                 .take(MAX_ATTACHMENT_NAMES)
                 .collect()
@@ -571,19 +595,26 @@ mod tests {
         assert_eq!(parse_emails(&json!({})), Err(JmapError::Malformed));
     }
 
-    /// #1441: the names of the non-inline `attachments` that have one, in
-    /// the server's order, cleaned and capped like the other list text.
+    /// #1441: the names of the `attachments` that are filed, not shown in
+    /// place, in the server's order, cleaned; a name over 1,024 characters
+    /// is left out.
     #[test]
     fn attachment_names_parse() {
-        let long = "a".repeat(2000);
+        let fits = "a".repeat(1024);
+        let long = "b".repeat(1025);
         let args = json!({"list": [{"id": "M1", "attachments": [
             {"name": "report.pdf", "disposition": "attachment", "type": "application/pdf"},
             {"name": "logo.png", "disposition": "inline", "type": "image/png"},
             {"name": "LOGO2.PNG", "disposition": "INLINE", "type": "image/png"},
+            {"name": "cid.png", "disposition": null, "type": "application/octet-stream", "cid": "c@x"},
+            {"name": "shown.gif", "type": "IMAGE/gif"},
+            {"name": "shown.mp4", "disposition": null, "type": "video/mp4", "cid": null},
+            {"name": "photo.jpg", "disposition": "attachment", "type": "image/jpeg", "cid": "p@x"},
             {"name": null, "disposition": "attachment", "type": "text/plain"},
             {"name": "   ", "type": "text/plain"},
             {"name": "no-disposition.txt", "disposition": null, "type": "text/plain"},
             {"name": "two\r\nlines.txt", "type": "text/plain"},
+            {"name": fits, "type": "text/plain"},
             {"name": long, "type": "text/plain"},
             {"type": "text/plain"}
         ]}, {"id": "M2", "attachments": null}, {"id": "M3", "attachments": [
@@ -591,19 +622,28 @@ mod tests {
         ]}]});
         let list = parse_emails(&args).expect("parse");
         assert_eq!(
-            list[0].attachment_names[..3],
-            ["report.pdf", "no-disposition.txt", "two  lines.txt"]
+            list[0].attachment_names[..4],
+            [
+                "report.pdf",
+                "photo.jpg",
+                "no-disposition.txt",
+                "two  lines.txt"
+            ]
         );
-        assert_eq!(list[0].attachment_names[3], "a".repeat(1024));
-        assert_eq!(list[0].attachment_names.len(), 4);
+        assert_eq!(list[0].attachment_names[4], "a".repeat(1024));
+        assert_eq!(
+            list[0].attachment_names.len(),
+            5,
+            "the longer one is left out"
+        );
         assert!(list[1].attachment_names.is_empty());
         assert!(list[2].attachment_names.is_empty());
 
         let many: Vec<Value> = (0..150)
             .map(|i| json!({"name": format!("f{i}.txt"), "disposition": "attachment"}))
             .collect();
-        let list = parse_emails(&json!({"list": [{"id": "M1", "attachments": many}]}))
-            .expect("parse");
+        let list =
+            parse_emails(&json!({"list": [{"id": "M1", "attachments": many}]})).expect("parse");
         assert_eq!(list[0].attachment_names.len(), MAX_ATTACHMENT_NAMES);
         assert_eq!(list[0].attachment_names[99], "f99.txt");
     }

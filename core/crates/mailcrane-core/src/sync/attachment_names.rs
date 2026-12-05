@@ -49,7 +49,13 @@ fn params(out: &mut Vec<u8>, list: &[(String, Vec<u8>)]) {
         out.push(b'=');
         let value: Vec<u8> = value
             .iter()
-            .map(|&b| if matches!(b, b'\r' | b'\n' | 0) { b' ' } else { b })
+            .map(|&b| {
+                if matches!(b, b'\r' | b'\n' | 0) {
+                    b' '
+                } else {
+                    b
+                }
+            })
             .collect();
         // An extended value (RFC 2231 §4: `charset'lang'%XX…`) is a token.
         if key.ends_with('*') && !value.is_empty() && value.iter().all(token) {

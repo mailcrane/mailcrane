@@ -423,11 +423,9 @@ impl Store {
             )?;
             // An email's attachments never change (RFC 8621 §4.1), but a row
             // stored before #1441 has no names yet.
-            super::messages::index_header_attachment_names(
-                &tx,
-                MessageId(id),
-                &header.attachment_names,
-            )?;
+            if let Some(names) = &header.attachment_names {
+                super::messages::index_header_attachment_names(&tx, MessageId(id), names)?;
+            }
             MessageId(id)
         } else {
             let uid: i64 = tx.query_row(

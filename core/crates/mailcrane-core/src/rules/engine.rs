@@ -150,7 +150,7 @@ mod tests {
                 keywords_json: "[]".into(),
                 has_attachments: attach,
                 snippet: String::new(),
-                attachment_names: Vec::new(),
+                attachment_names: None,
             },
             body_state: BodyState::None,
             local_keywords_json: "[]".into(),

@@ -391,7 +391,7 @@ fn search_finds_a_message_moved_in_a_local_account() {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
-            attachment_names: Vec::new(),
+            attachment_names: None,
         })
         .expect("message");
     drop(store);

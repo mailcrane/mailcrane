@@ -7,6 +7,10 @@
 -- (`repo::messages::ATTACHMENT_NAMES`, the same rule the store writes them with). A message
 -- without a body gets its names at its next header sync.
 
+-- A message's attachments by message: the copy below, the store's name rule and its
+-- header-names check all look them up per message, and until now each was a full scan.
+CREATE INDEX attachments_by_message ON attachments(message_id);
+
 -- The triggers go first: a table can't be renamed while a trigger names one that is gone.
 DROP TRIGGER messages_fts_insert;
 DROP TRIGGER messages_fts_update;

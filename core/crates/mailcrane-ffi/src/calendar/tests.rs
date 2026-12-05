@@ -70,7 +70,7 @@ fn deliver(path: &str, folder: FolderId, uid: u32, raw: &[u8]) -> i64 {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
-            attachment_names: Vec::new(),
+            attachment_names: None,
         })
         .expect("header");
     assert!(store.store_body(id, raw, DATE).expect("body"));

@@ -1259,7 +1259,7 @@ mod tests {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: "Hello".into(),
-            attachment_names: Vec::new(),
+            attachment_names: None,
         }
     }
 
@@ -1466,7 +1466,7 @@ mod tests {
             })
             .collect();
         assert!(store
-            .store_parsed_body(id, raw, 1, "", &attachments)
+            .store_parsed_body(id, raw, 1, "", Some(&attachments))
             .expect("body"));
         id.0
     }
