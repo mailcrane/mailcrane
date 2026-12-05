@@ -104,7 +104,7 @@ pub fn default_identity(
         return Ok(None);
     };
     let list = store.jmap_identities(account).map_err(|_| storage())?;
-    Ok(core::default_identity(&list, &details.details.email, None, &[]).map(Into::into))
+    Ok(core::default_identity(&list, &details.details.email, None, None, &[]).map(Into::into))
 }
 
 #[cfg(test)]

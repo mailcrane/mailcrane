@@ -185,22 +185,31 @@ fn prepare(
             .chain(&parsed.cc)
             .map(|a| a.email.clone())
             .collect();
+        // Earliest hop first, and only those the servers added (#1675
+        // review): the alias a forward came through before the account's
+        // own address.
         original_recipients.extend(mailcrane_mime::delivered_to(&raw).unwrap_or_default());
+        // The user's own message: sent as the identity it came from.
+        let original_from = parsed.from.first().map(|a| a.email.as_str());
         draft.identity = super::identity::default_identity(
             &identities,
             &account.details.email,
             Some(kind),
+            original_from,
             &original_recipients,
         );
         if let (ReplyKind::ReplyAll, Some(chosen)) = (kind, &draft.identity) {
             // Reply all leaves the address it is sent from out, as it does
             // the account's own; a plain reply keeps To as `recipients`
-            // made it (a note to self goes back to self).
+            // made it (a note to self goes back to self). Only an entry
+            // that is that address alone: one with no address is kept, as
+            // is a group that holds others too (#1675 review).
             let not_own = |entry: &String| {
                 mailcrane_mime::parse_address_list(entry).map_or(true, |list| {
-                    !list
-                        .iter()
-                        .all(|a| a.email.eq_ignore_ascii_case(&chosen.email))
+                    list.is_empty()
+                        || !list
+                            .iter()
+                            .all(|a| a.email.eq_ignore_ascii_case(&chosen.email))
                 })
             };
             draft.to.retain(not_own);

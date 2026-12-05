@@ -179,6 +179,11 @@ pub enum SendError {
     /// address, and none is usable (#527).
     #[error("no usable OpenPGP key of your own")]
     NoOwnKey,
+    /// Signing was asked for a From that is an identity alias with no
+    /// signing key of its own; the account's key isn't used for it (#1677
+    /// decision). Send it unsigned, or from the account's address.
+    #[error("this From address has no OpenPGP signing key of its own")]
+    NoKeyForAlias,
     /// The user's own key couldn't be unlocked: the screen lock is needed,
     /// or the stored key can't be read (#527). Nothing was queued.
     #[error("your OpenPGP key couldn't be unlocked")]
@@ -580,6 +585,7 @@ fn protect_error(e: crate::pgp::ProtectError) -> SendError {
     match e {
         P::MissingKeys { addresses } => SendError::MissingKeys { addresses },
         P::NoOwnKey => SendError::NoOwnKey,
+        P::NoKeyForAlias => SendError::NoKeyForAlias,
         P::Pgp(crate::pgp::PgpError::Store(_)) => SendError::Storage,
         // No error text in logs: a key error can name a fingerprint.
         P::Pgp(_) => SendError::KeyUnavailable,

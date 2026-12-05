@@ -61,6 +61,29 @@ async fn setup_with(store: Store) -> Setup {
                   Subject: Note\r\nMessage-ID: <m2@example.org>\r\n\r\nNote\r\n"
                 .into(),
         })
+        .email(FakeEmail {
+            id: "m3".into(),
+            mailbox_id: "mb-inbox".into(),
+            received_at: "2026-11-18T08:00:00Z".into(),
+            subject: "Forwarded to the admin alias".into(),
+            from: "bob@example.net".into(),
+            seen: false,
+            // To a list, then the admin alias, forwarded to the account's
+            // address: only the Delivered-To fields name them (#1675 review).
+            raw: include_str!("../../../../tests/fixtures/mime/delivered-to-alias.eml").into(),
+        })
+        .email(FakeEmail {
+            id: "m4".into(),
+            mailbox_id: "mb-inbox".into(),
+            received_at: "2026-11-17T08:00:00Z".into(),
+            subject: "Sent as admin".into(),
+            from: "admin@example.org".into(),
+            seen: false,
+            // The user's own message, sent as the admin alias.
+            raw: "From: Admin <admin@example.org>\r\nTo: Bob <bob@example.net>\r\n\
+                  Subject: Sent as admin\r\nMessage-ID: <m4@example.org>\r\n\r\nHi\r\n"
+                .into(),
+        })
         .start()
         .await
         .expect("server");
@@ -247,6 +270,24 @@ async fn identities_load_on_sync_and_follow_the_server() {
         .put_identity(json!({"id": "id-1", "name": "Alice", "email": "alice@example.org"}));
     j.refresh_identities().await.expect("identities");
     assert_eq!(ids(&s.store, s.account), vec!["id-1", "id-admin"]);
+}
+
+/// #1675 review, finding 7: changed identities are read no more per
+/// `Identity/get` than the server's maxObjectsInGet (RFC 8620 §5.1).
+#[tokio::test]
+async fn changed_identities_are_read_in_maxobjectsinget_chunks() {
+    let s = setup().await;
+    s.server.set_max_objects_in_get(1);
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    assert_eq!(ids(&s.store, s.account), vec!["id-1"]);
+    s.server.put_identity(admin());
+    s.server
+        .put_identity(json!({"id": "id-1", "name": "Alice A.", "email": "alice@example.org"}));
+    j.refresh_identities().await.expect("identities");
+    assert_eq!(ids(&s.store, s.account), vec!["id-1", "id-admin"]);
+    let stored = s.store.jmap_identities(s.account).expect("identities");
+    assert!(stored.iter().any(|i| i.name == "Alice A."), "{stored:?}");
 }
 
 /// Criterion 2: the inbox sync a push wakes brings a renamed identity in,
@@ -587,6 +628,60 @@ async fn a_reply_to_the_admin_alias_is_sent_as_admin() {
         "{everyone}"
     );
     assert!(everyone.contains("carol@example.net"), "{everyone}");
+}
+
+/// A reply of `kind` to the synced message with `subject`, the admin alias
+/// on the server.
+async fn reply_to(s: &Setup, subject: &str, kind: ReplyKind) -> ComposeDraft {
+    s.server.put_identity(admin());
+    let mut j = syncer(s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("refresh")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let message = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == subject)
+        .expect("message")
+        .id;
+    j.fetch_body(message).await.expect("body");
+    prepare_reply(&s.store, message, kind, "wrote:").expect("reply")
+}
+
+/// #1675 review, finding 1: sent to a list, delivered to the admin alias
+/// and forwarded from it to the account's address, a reply starts as the
+/// alias: the earliest Delivered-To, not the account's address above it.
+#[tokio::test]
+async fn a_reply_through_a_forwarding_alias_is_sent_as_the_alias() {
+    let s = setup().await;
+    for kind in [ReplyKind::Reply, ReplyKind::ReplyAll] {
+        let reply = reply_to(&s, "Forwarded to the admin alias", kind).await;
+        assert_eq!(
+            reply.identity,
+            Some(ComposeIdentity {
+                identity_id: "id-admin".into(),
+                email: "admin@example.org".into(),
+            }),
+            "{kind:?}"
+        );
+    }
+}
+
+/// #1675 review, finding 5: a reply to the user's own message sent as the
+/// admin alias starts as the alias, not the account's address.
+#[tokio::test]
+async fn a_reply_to_a_message_sent_as_an_alias_is_sent_as_it() {
+    let s = setup().await;
+    let reply = reply_to(&s, "Sent as admin", ReplyKind::Reply).await;
+    assert_eq!(
+        reply.identity.map(|i| i.identity_id).as_deref(),
+        Some("id-admin")
+    );
 }
 
 /// Criterion 8: a draft keeps the identity chosen for it.

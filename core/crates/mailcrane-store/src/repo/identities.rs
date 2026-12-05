@@ -190,14 +190,18 @@ impl Store {
     /// Forgets the account's identities, as for an account whose server no
     /// longer offers sending.
     pub fn clear_jmap_identities(&self, account: AccountId) -> Result<(), StoreError> {
-        self.conn.execute(
+        // Both or neither: a state left without its list would only ask
+        // for changes next time, never the whole list (#1675 self-review).
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM jmap_identities WHERE account_id = ?1",
             params![account.0],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM jmap_identity_state WHERE account_id = ?1",
             params![account.0],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }

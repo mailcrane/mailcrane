@@ -1523,6 +1523,7 @@ internal fun SendFailure.toComposeError(): ComposeError =
         // come back; the security controls bring their own messages.
         is SendFailure.MissingKeys, is SendFailure.NoOwnKey, is SendFailure.KeyUnavailable ->
             ComposeError.UNEXPECTED
+        is SendFailure.NoKeyForAlias -> ComposeError.UNEXPECTED
     }
 
 /** Most recipient suggestions shown at once. */

@@ -568,8 +568,10 @@ fn attached_ics_file_is_read_without_a_method_parameter() -> R {
     Ok(())
 }
 
-/// #1661: every top-level Delivered-To (RFC 9228) in order, the junk one
-/// skipped, and none from the body; Reply-To (RFC 5322 §3.6.2) is read.
+/// #1661: the top-level Delivered-To fields (RFC 9228) servers added, the
+/// earliest hop first, the junk one skipped, none from the body, and not the
+/// one the sender wrote below the last Received (#1675 review); Reply-To
+/// (RFC 5322 §3.6.2) is read.
 #[test]
 fn every_delivered_to_of_an_alias_message_is_read() -> R {
     let path = format!(
@@ -579,7 +581,7 @@ fn every_delivered_to_of_an_alias_message_is_read() -> R {
     let raw = std::fs::read(path)?;
     assert_eq!(
         mailcrane_mime::delivered_to(&raw)?,
-        ["alice@example.org", "ADMIN@example.org"]
+        ["ADMIN@example.org", "alice@example.org"]
     );
     let m = parse_message(&raw)?;
     assert_eq!(

@@ -769,7 +769,8 @@ impl FakeJmap {
     }
 
     /// Advertises `maxObjectsInGet` = `n` in the session and refuses a
-    /// larger `Email/get` with `requestTooLarge` (RFC 8620 §3.6.2).
+    /// larger `Email/get` or `Identity/get` with `requestTooLarge` (RFC 8620
+    /// §3.6.2).
     pub fn set_max_objects_in_get(&self, n: usize) {
         lock(&self.state).max_objects_in_get = Some(n);
     }
@@ -1379,6 +1380,12 @@ fn method_responses(
                 .get("ids")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).collect());
+            // RFC 8620 §5.1: more ids than maxObjectsInGet is refused.
+            if let (Some(w), Some(n)) = (&wanted, state.max_objects_in_get) {
+                if w.len() > n {
+                    return vec![json!(["error", {"type": "requestTooLarge"}, id])];
+                }
+            }
             let id_of = |i: &Value| {
                 i.get("id")
                     .and_then(Value::as_str)
