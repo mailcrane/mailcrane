@@ -951,6 +951,8 @@ class SelfReviewTests(unittest.TestCase):
         self.assertIsNone(self.problem("Self-review: done (High, 8 findings, 6 fixed)"))
         self.assertIsNone(self.problem("Self-review: done (medium, 1 finding, 1 fixed)"))
         self.assertIsNone(self.problem("Self-review: done (max, 0 findings, 0 fixed)"))
+        for level in ("low", "xhigh", "ultra", "Medium"):
+            self.assertIsNone(self.problem(f"Self-review: done ({level}, 2 findings, 2 fixed)"), level)
 
     def test_a_level_does_not_loosen_the_numbers(self):
         bodies = (
@@ -961,6 +963,10 @@ class SelfReviewTests(unittest.TestCase):
             "Self-review: done (high, high, 8 findings, 6 fixed)",
             "Self-review: done (high-ish, 8 findings, 6 fixed)",
             "Self-review: done (8 findings, 6 fixed, high)",
+            # Only the skill's levels: a word saying no review ran isn't one (#962's case).
+            "Self-review: done (skipped, 0 findings, 0 fixed)",
+            "Self-review: done (pending, 0 findings, 0 fixed)",
+            "Self-review: done (none, 0 findings, 0 fixed)",
         )
         for body in bodies:
             self.assertIsNotNone(self.problem(body), body)

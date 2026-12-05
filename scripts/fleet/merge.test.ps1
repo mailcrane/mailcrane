@@ -143,7 +143,8 @@ try {
             @{ Body = "Closes #50`nSelf-review: done (medium, 0 findings, 0 fixed)"; Ok = $true },
             @{ Body = "Closes #50`nSelf-review: done (high, <n> findings, <m> fixed)"; Ok = $false },
             @{ Body = "Closes #50`nSelf-review: done (high 8 findings, 6 fixed)"; Ok = $false },
-            @{ Body = "Closes #50`nSelf-review: done (8 findings, 6 fixed, high)"; Ok = $false }
+            @{ Body = "Closes #50`nSelf-review: done (8 findings, 6 fixed, high)"; Ok = $false },
+            @{ Body = "Closes #50`nSelf-review: done (skipped, 0 findings, 0 fixed)"; Ok = $false }
         )
         $files = Join-Path $dir 'sr-files.txt'
         Set-Content -LiteralPath $files -Value 'core/src/lib.rs' -Encoding ascii

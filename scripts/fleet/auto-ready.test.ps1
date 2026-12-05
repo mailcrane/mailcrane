@@ -127,6 +127,8 @@ $r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (High, 1 finding, 0 fi
 Check ($r.Ready) "a capitalised level goes ready ($($r.Out))"
 $r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (high, <n> findings, <m> fixed)"
 Check (-not $r.Ready) "a level with the placeholder numbers isn't a self-review ($($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (skipped, 0 findings, 0 fixed)"
+Check (-not $r.Ready) "a word that isn't a level keeps it a draft ($($r.Out))"
 $r = Invoke-AutoReady -Body 'Closes #1' -Files @('docs/fleet.md', 'website/content/docs/faq.md', '.claude/agents/mailcrane-dev.md', 'docs/changelog.d/1.internal.md')
 Check ($r.Ready) "a docs-only PR goes ready without the line ($($r.Out))"
 $r = Invoke-AutoReady -Body 'Closes #1' -Files @('docs/fleet.md', 'scripts/fleet/merge.ps1')
