@@ -231,3 +231,27 @@ fn a_plain_part_holding_html_is_quoted_as_its_visible_text() {
         "{reply}"
     );
 }
+
+#[test]
+fn replies_and_forwards_quote_the_folded_history_too() {
+    // #1376: the reader folds a trailing quote; a reply or forward still
+    // quotes the whole stored text, history included.
+    let mut o = original();
+    o.text_plain = Some("Thanks!\n\nOn Tue, Ben wrote:\n> line 1\n> line 2\n".into());
+    let reply = draft(&o, ReplyKind::Reply);
+    assert!(
+        reply.body_text.ends_with(&format!(
+            "{HEADER}\n> Thanks!\n>\n> On Tue, Ben wrote:\n> > line 1\n> > line 2\n"
+        )),
+        "{}",
+        reply.body_text
+    );
+    let forward = draft(&o, ReplyKind::Forward);
+    assert!(
+        forward
+            .body_text
+            .ends_with("Thanks!\n\nOn Tue, Ben wrote:\n> line 1\n> line 2\n"),
+        "{}",
+        forward.body_text
+    );
+}

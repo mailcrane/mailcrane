@@ -20,6 +20,7 @@ pub mod limits;
 mod model;
 pub mod org;
 pub mod protected;
+mod quote;
 pub mod richtext;
 mod sanitize;
 mod snippet;
@@ -42,6 +43,7 @@ pub use filename::is_invisible;
 pub use filename::safe_filename;
 pub use joiner::is_kept_joiner;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
+pub use quote::{split_html_quote, split_plain_quote};
 pub use snippet::{html_snippet, looks_like_html};
 
 /// The priority given by `X-Priority`, `Importance` and `Priority` header
