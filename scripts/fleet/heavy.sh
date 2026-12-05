@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
-# Runs one heavy command (Gradle, or cargo build/test/clippy/xtask ci) at a time
-# on this machine (#602). The Git Bash twin of scripts/fleet/heavy.ps1: on
+# Runs heavy commands (Gradle, or cargo build/test/clippy/xtask ci): two cargo jobs, or one other job, at a time
+# on this machine (#602, #1539). The Git Bash twin of scripts/fleet/heavy.ps1: on
 # Windows it hands over to heavy.ps1, so both share the same machine-wide
-# mutex; elsewhere it takes an flock on a lock file. See heavy.ps1 for details.
+# mutexes; elsewhere it takes one flock (no second slot). See heavy.ps1 for details.
 #
 # Usage: scripts/fleet/heavy.sh ./gradlew ktlintCheck
 set -eu

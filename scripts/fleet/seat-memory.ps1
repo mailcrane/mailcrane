@@ -95,20 +95,24 @@ function Find-SeatWindow($Processes, [string] $Seat) {
 }
 
 # Why a restart must not happen now, or $null when it may.
-function Get-RestartRefusal([string] $Seat, [bool] $Confirmed, $Window, [string] $HeavyHolder) {
+function Get-RestartRefusal([string] $Seat, [bool] $Confirmed, $Window, [string[]] $HeavyHolder) {
     if ($Seat -eq 'lead') { return "the lead doesn't restart itself: the maintainer restarts the lead's window by hand" }
     if (-not $Confirmed) { return "add -Confirm once mailbot.$Seat has said 'ready to restart' (work pushed, board task current, no heavy job)" }
     if (-not $Window) { return "mailbot.$Seat isn't running as a start-fleet window (no claude process with '-n mailbot.$Seat' under a PowerShell window)" }
     # heavy.ps1's lock names the seat as DEV_SYNC_SEAT has it ('dev1'); 'mailbot.dev1' is accepted too (#984's review).
-    if ($HeavyHolder -and $HeavyHolder -in @($Seat, "mailbot.$Seat")) { return "mailbot.$Seat holds the heavy-job mutex: wait for its job to end (or heavy.ps1 -Cancel from that seat)" }
+    if (@($HeavyHolder | Where-Object { $_ -in @($Seat, "mailbot.$Seat") }).Count -gt 0) { return "mailbot.$Seat holds the heavy-job mutex: wait for its job to end (or heavy.ps1 -Cancel from that seat)" }
     return $null
 }
 
-# The seat named in heavy.ps1's lock file, or ''.
+# The seat(s) named in heavy.ps1's lock files (slot 1 and slot 2), or none. Each seat once.
 function Get-HeavyHolder {
-    $lock = Join-Path $env:LOCALAPPDATA 'mailcrane\heavy.lock'
-    if (-not (Test-Path -LiteralPath $lock)) { return '' }
-    try { return "$((Get-Content -Raw -LiteralPath $lock | ConvertFrom-Json).seat)" } catch { return '' }
+    $seats = @()
+    foreach ($leaf in 'heavy.lock', 'heavy-2.lock') {
+        $lock = Join-Path $env:LOCALAPPDATA "mailcrane\$leaf"
+        if (-not (Test-Path -LiteralPath $lock)) { continue }
+        try { $seats += "$((Get-Content -Raw -LiteralPath $lock | ConvertFrom-Json).seat)" } catch { }
+    }
+    return @($seats | Where-Object { $_ } | Select-Object -Unique)
 }
 
 if ($env:MAILCRANE_SEAT_MEMORY_LIB -eq '1') { return }
