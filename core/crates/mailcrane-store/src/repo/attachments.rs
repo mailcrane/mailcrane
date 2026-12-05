@@ -3,7 +3,8 @@ use crate::{AttachmentId, AttachmentMeta, MessageId, NewAttachment, Store, Store
 use rusqlite::params;
 
 impl Store {
-    /// Inserts all attachments for a message, or none if any insert fails.
+    /// Inserts all attachments for a message, or none if any insert fails,
+    /// and indexes the message's attachment names from its whole list.
     pub fn insert_attachments(
         &self,
         message: MessageId,
@@ -29,6 +30,8 @@ impl Store {
                 ids.push(AttachmentId(tx.last_insert_rowid()));
             }
         }
+        // Search finds the message by its new names too (#1438).
+        super::messages::index_attachment_names(&tx, message)?;
         tx.commit()?;
         Ok(ids)
     }

@@ -295,7 +295,7 @@ impl Store {
         let tx = self.write_tx()?;
         let mut ids = Vec::with_capacity(headers.len());
         for h in headers {
-            ids.push(self.upsert_message_header(h)?);
+            ids.push(Self::upsert_header_in(&tx, h)?);
         }
         tx.commit()?;
         Ok(ids)
@@ -908,14 +908,19 @@ pub(crate) const MAX_ATTACHMENT_NAME_CHARS: usize = 65_536;
 /// The search text of message `?1`'s attachment names (#1438), from its
 /// attachment list: the non-inline ones with a name that isn't blank,
 /// joined with a space in list order, cut to [`MAX_ATTACHMENT_NAME_CHARS`]
-/// characters. Migration 0054 fills existing rows with the same expression.
-const ATTACHMENT_NAMES: &str = "coalesce(substr((SELECT group_concat(filename, ' ') FROM ( \
-     SELECT a.filename FROM attachments a WHERE a.message_id = ?1 AND a.is_inline = 0 \
-     AND a.filename IS NOT NULL AND trim(a.filename) <> '' ORDER BY a.id)), 1, 65536), '')";
+/// characters. Migration 0054 fills existing rows the same way. The order
+/// is `group_concat`'s own `ORDER BY` (SQLite 3.44): an aggregate needn't
+/// keep a subquery's order.
+const ATTACHMENT_NAMES: &str = "coalesce(substr((SELECT group_concat(filename, ' ' ORDER BY id) \
+     FROM attachments WHERE message_id = ?1 AND is_inline = 0 \
+     AND filename IS NOT NULL AND trim(filename) <> ''), 1, 65536), '')";
 
 /// Indexes row `id`'s attachment names from its attachment list (#1438),
 /// replacing any it had.
-fn index_attachment_names(conn: &rusqlite::Connection, id: MessageId) -> Result<(), StoreError> {
+pub(super) fn index_attachment_names(
+    conn: &rusqlite::Connection,
+    id: MessageId,
+) -> Result<(), StoreError> {
     conn.execute(
         &format!("UPDATE messages_fts SET attachment_names = {ATTACHMENT_NAMES} WHERE rowid = ?1"),
         params![id.0],
@@ -925,9 +930,12 @@ fn index_attachment_names(conn: &rusqlite::Connection, id: MessageId) -> Result<
 
 /// Indexes the attachment names the server reported with row `id`'s
 /// header (#1441), replacing the ones an earlier header sync wrote. Not
-/// once the row has a downloaded body or an attachment list: the full
-/// parse's list is the better one, and stays even after the body is
-/// forgotten. The names are joined and cut as [`ATTACHMENT_NAMES`] does.
+/// while the row has a downloaded body or an attachment list: the full
+/// parse's names are the better ones. A full parse that found no
+/// attachments leaves no list, so once such a body is forgotten a later
+/// header sync of the row writes the server's names again (a known UID
+/// isn't fetched again, so this is rare). The names are joined and cut as
+/// [`ATTACHMENT_NAMES`] does.
 pub(super) fn index_header_attachment_names(
     conn: &rusqlite::Connection,
     id: MessageId,

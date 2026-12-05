@@ -124,38 +124,140 @@ struct Found {
     names: Vec<RawAttachmentName>,
 }
 
+/// The multipart a part sits in, as far as the full parse's attachment rule
+/// cares (#1441).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parent {
+    Related,
+    Alternative,
+    /// `mixed`, any other subtype, or none: the message itself.
+    Other,
+}
+
+/// Where a single part sits: its multipart, whether it's that one's
+/// first part (a one-part message's body is its first), and whether it's a
+/// PGP/MIME protocol part (see [`protocol_parts`]).
+#[derive(Clone, Copy)]
+struct Place {
+    parent: Parent,
+    first: bool,
+    protocol: bool,
+}
+
+/// The indexes of a multipart's parts that are PGP/MIME protocol parts,
+/// never the user's files: the full parse leaves them out (#1427,
+/// `mailcrane_mime::protected::protocol_part_ids`). They are the first two
+/// parts of a `multipart/encrypted` with RFC 3156 §4's protocol, and the
+/// second part of a `multipart/signed` with §5's when that part is
+/// `application/pgp-signature`.
+fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
+    let subtype = items.get(bodies);
+    let protocol = named_params(items.get(bodies + 1), "protocol");
+    let says = |want: &str| {
+        protocol.iter().any(|(k, v)| {
+            k == "protocol" && String::from_utf8_lossy(v).trim().eq_ignore_ascii_case(want)
+        })
+    };
+    let is_signature = |i: usize| {
+        matches!(items.get(i), Some(Value::List(c))
+            if c.first().is_some_and(|v| v.text_is("APPLICATION"))
+                && c.get(1).is_some_and(|v| v.text_is("PGP-SIGNATURE")))
+    };
+    if subtype.is_some_and(|s| s.text_is("ENCRYPTED")) && says("application/pgp-encrypted") {
+        0..2
+    } else if subtype.is_some_and(|s| s.text_is("SIGNED"))
+        && says("application/pgp-signature")
+        && is_signature(1)
+    {
+        1..2
+    } else {
+        0..0
+    }
+}
+
+/// A part's `Content-Disposition` type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    None,
+    Inline,
+    Attachment,
+    Other,
+}
+
+/// Whether the full parse files a part as a non-inline attachment, the
+/// parts whose names it indexes (#1441). This is mail-parser 1.0.2's rule
+/// (`parser/classify.rs`: `Container::rfc8621_lists` picks the attachments,
+/// `renders_inline` marks some of them inline), which the full parse
+/// follows (`mailcrane_mime` `file_parts`):
+/// - shown in place: an `inline` disposition, or none on a part of a
+///   `multipart/related` other than its first;
+/// - a body part, never filed: `text/plain`, `text/html`, an image, audio or
+///   video part without an `attachment` disposition that is its container's
+///   first part, or isn't in a `related` and is media or has no file name
+///   (a named text part after the first is a file);
+/// - in an `alternative`, media is filed, not shown as a body.
+///
+/// Everything else is filed: other text (`text/csv`), `application/*`
+/// whatever its Content-ID, an attached message. Left out: media in a
+/// `mixed` once both bodies are found is filed too; that needs the whole
+/// walk's state and is rare.
+fn filed(items: &[Value], disposition: Disposition, place: Place, has_name: bool) -> bool {
+    let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
+    if disposition == Disposition::Inline
+        || disposition == Disposition::None && place.parent == Parent::Related && !place.first
+    {
+        return false;
+    }
+    let text_body = is(0, "TEXT") && (is(1, "PLAIN") || is(1, "HTML"));
+    let media = ["IMAGE", "AUDIO", "VIDEO"].iter().any(|k| is(0, k));
+    let body = (text_body || media)
+        && disposition != Disposition::Attachment
+        && (place.first || place.parent != Parent::Related && (media || !has_name));
+    !body || place.parent == Parent::Alternative && media
+}
+
+/// Whether a parameter list from [`named_params`] holds a non-empty value.
+fn has_value(params: &[(String, Vec<u8>)]) -> bool {
+    params.iter().any(|(_, v)| !v.is_empty())
+}
+
 impl Found {
-    /// Keeps a single part's file name if the part is an attachment: its
-    /// disposition isn't `INLINE`, or it has none and is neither text,
-    /// image, audio nor video nor marked with a body id (the parts a reader
-    /// shows in place, which the full parse files as inline too).
-    fn keep_name(&mut self, items: &[Value], disposition: Option<&[Value]>) {
-        if self.names.len() >= MAX_ATTACHMENT_NAMES {
+    /// Keeps a single part's file name if the full parse files the part as
+    /// a non-inline attachment ([`filed`]).
+    fn keep_name(&mut self, items: &[Value], disposition: Option<&[Value]>, place: Place) {
+        if self.names.len() >= MAX_ATTACHMENT_NAMES || place.protocol {
             return;
         }
-        match disposition {
-            Some(d) if d.first().is_some_and(|k| k.text_is("INLINE")) => return,
-            Some(_) => {}
-            None if items.first().is_some_and(|t| {
-                ["TEXT", "IMAGE", "AUDIO", "VIDEO"]
-                    .iter()
-                    .any(|k| t.text_is(k))
-            }) || matches!(items.get(3), Some(Value::Text(_))) =>
-            {
-                return
-            }
-            None => {}
-        }
+        let kind = match disposition.and_then(|d| d.first()) {
+            None => Disposition::None,
+            Some(k) if k.text_is("INLINE") => Disposition::Inline,
+            Some(k) if k.text_is("ATTACHMENT") => Disposition::Attachment,
+            Some(_) => Disposition::Other,
+        };
         let filename = named_params(disposition.and_then(|d| d.get(1)), "filename");
         let name = named_params(items.get(2), "name");
+        // As the full parse: the disposition's filename when it has one,
+        // else the type's name.
+        let has_name = if filename.is_empty() {
+            has_value(&name)
+        } else {
+            has_value(&filename)
+        };
+        if !filed(items, kind, place, has_name) {
+            return;
+        }
         let size =
             |p: &[(String, Vec<u8>)]| p.iter().fold(0usize, |n, (_, v)| n.saturating_add(v.len()));
         let fits = |p: &[(String, Vec<u8>)]| size(p) <= MAX_ATTACHMENT_NAME_BYTES;
-        let filename = if fits(&filename) {
-            filename
+        // The name the full parse would pick is too long: leave the part
+        // out rather than index another name for it.
+        if !fits(if filename.is_empty() {
+            &name
         } else {
-            Vec::new()
-        };
+            &filename
+        }) {
+            return;
+        }
         let name = if fits(&name) { name } else { Vec::new() };
         if !filename.is_empty() || !name.is_empty() {
             self.names.push(RawAttachmentName { filename, name });
@@ -223,7 +325,7 @@ fn envelope(value: &Value) -> Result<Envelope, ()> {
 
 /// Checks the shape of a `BODYSTRUCTURE`, notes in `found` whether any part
 /// is marked `ATTACHMENT`, and collects the attachments' file names.
-fn structure(value: &Value, depth: usize, found: &mut Found) -> Result<(), ()> {
+fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Result<(), ()> {
     if depth > MAX_DEPTH {
         return Err(());
     }
@@ -236,13 +338,27 @@ fn structure(value: &Value, depth: usize, found: &mut Found) -> Result<(), ()> {
             .iter()
             .take_while(|i| matches!(i, Value::List(_)))
             .count();
-        for item in items.iter().take(bodies) {
-            structure(item, depth + 1, found)?;
+        let subtype = match items.get(bodies) {
+            Some(s @ Value::Text(_)) => s,
+            _ => return Err(()),
+        };
+        let parent = if subtype.text_is("RELATED") {
+            Parent::Related
+        } else if subtype.text_is("ALTERNATIVE") {
+            Parent::Alternative
+        } else {
+            Parent::Other
+        };
+        let protocol = protocol_parts(items, bodies);
+        for (i, item) in items.iter().take(bodies).enumerate() {
+            let place = Place {
+                parent,
+                first: i == 0,
+                protocol: protocol.contains(&i),
+            };
+            structure(item, depth + 1, place, found)?;
         }
-        match items.get(bodies) {
-            Some(Value::Text(_)) => Ok(()),
-            _ => Err(()),
-        }
+        Ok(())
     } else {
         // Single part: type, subtype, parameters, id, description,
         // encoding, size, then type-specific and extension fields.
@@ -256,18 +372,28 @@ fn structure(value: &Value, depth: usize, found: &mut Found) -> Result<(), ()> {
             Value::List(d) => d.first().is_some_and(|k| k.text_is("ATTACHMENT")),
             _ => false,
         });
-        // The disposition (`body-fld-dsp`, RFC 9051 §9): after the
-        // type-specific fields and the MD5, a type and a parameter list.
-        // A `message/rfc822` part's envelope and body are longer lists.
-        let disposition = items.iter().skip(7).find_map(|item| match item {
-            Value::List(d)
+        // The disposition (`body-fld-dsp`, RFC 9051 §9, `body-ext-1part`)
+        // at its place: after the seven basic fields, the type's own ones
+        // (TEXT's lines; MESSAGE/RFC822's envelope, body and lines) and the
+        // MD5. A list further on is a `body-extension`, never the
+        // disposition, whatever it looks like.
+        let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
+        let at = if is(0, "TEXT") {
+            9
+        } else if is(0, "MESSAGE") && (is(1, "RFC822") || is(1, "GLOBAL")) {
+            11
+        } else {
+            8
+        };
+        let disposition = match items.get(at) {
+            Some(Value::List(d))
                 if matches!(d.as_slice(), [Value::Text(_), Value::List(_) | Value::Nil]) =>
             {
                 Some(d.as_slice())
             }
             _ => None,
-        });
-        found.keep_name(items, disposition);
+        };
+        found.keep_name(items, disposition, place);
         Ok(())
     }
 }
@@ -415,7 +541,12 @@ impl Cursor<'_> {
                 "BODYSTRUCTURE" | "BODY" => {
                     let value = self.value(0, &mut nodes)?;
                     let mut found = Found::default();
-                    structure(&value, 0, &mut found).map_err(|()| self.err())?;
+                    let root = Place {
+                        parent: Parent::Other,
+                        first: true,
+                        protocol: false,
+                    };
+                    structure(&value, 0, root, &mut found).map_err(|()| self.err())?;
                     data.has_attachment = Some(found.attached);
                     data.attachment_names = Some(found.names);
                 }

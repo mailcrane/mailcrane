@@ -192,7 +192,7 @@ async fn a_jmap_sync_asks_for_and_indexes_the_file_names() {
             .api_bodies()
             .iter()
             .any(|b| b.contains("\"attachments\"")
-                && b.contains("\"bodyProperties\":[\"name\",\"disposition\",\"type\",\"cid\"]")),
+                && b.contains("\"bodyProperties\":[\"name\",\"disposition\",\"type\"]")),
         "Email/get asks for the attachments' names"
     );
 }

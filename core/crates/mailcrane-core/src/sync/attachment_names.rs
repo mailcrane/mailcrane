@@ -57,9 +57,17 @@ fn params(out: &mut Vec<u8>, list: &[(String, Vec<u8>)]) {
                 }
             })
             .collect();
-        // An extended value (RFC 2231 §4: `charset'lang'%XX…`) is a token.
-        if key.ends_with('*') && !value.is_empty() && value.iter().all(token) {
-            out.extend_from_slice(&value);
+        // An extended value (RFC 2231 §4: `charset'lang'%XX…`) is never
+        // quoted. A byte a token can't hold, which a lenient server can
+        // pass on as it got it, is percent-encoded so the value stays one.
+        if key.ends_with('*') && !value.is_empty() {
+            for b in value {
+                if token(&b) {
+                    out.push(b);
+                } else {
+                    out.extend_from_slice(format!("%{b:02X}").as_bytes());
+                }
+            }
         } else {
             out.push(b'"');
             for b in value {

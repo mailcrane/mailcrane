@@ -216,6 +216,10 @@ fn structure_attachment_names_are_collected() {
                 name: vec![piece("name", "=?UTF-8?Q?a?=")],
             },
             RawAttachmentName {
+                filename: Vec::new(),
+                name: vec![piece("name", "no-disposition.csv")],
+            },
+            RawAttachmentName {
                 filename: vec![piece("filename", "odd.bin")],
                 name: Vec::new(),
             },
@@ -224,10 +228,72 @@ fn structure_attachment_names_are_collected() {
                 name: Vec::new(),
             },
         ],
-        "not text or an inline part, not media or one with a body id and \
-         no disposition, not inside an attached message"
+        "not a body, not an inline part, not media with no disposition, \
+         not inside an attached message; text other than plain or html is a file"
     );
     assert!(names_of("(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)").is_empty());
+}
+
+/// The file names of `structure` as plain text: `filename`, else `name`.
+fn plain_names(structure: &str) -> Vec<String> {
+    names_of(structure)
+        .into_iter()
+        .map(|n| {
+            let pick = if n.filename.is_empty() {
+                n.name
+            } else {
+                n.filename
+            };
+            pick.into_iter()
+                .map(|(_, v)| String::from_utf8_lossy(&v).into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// #1441 review: a part with no disposition is filed as the full parse
+/// (mail-parser 1.0.2's classifier) files it. Named text after a
+/// container's first part is a file, unnamed text is a body; a Content-ID
+/// makes nothing inline outside `multipart/related`, where every part but
+/// the first is shown in place; media in an `alternative` is a file.
+#[test]
+fn structure_names_follow_the_full_parse_without_a_disposition() {
+    let s = "((\"TEXT\" \"PLAIN\" (\"NAME\" \"first.txt\") NIL NIL \"7BIT\" 1 1)\
+        (\"TEXT\" \"PLAIN\" (\"NAME\" \"later.txt\") NIL NIL \"7BIT\" 1 1)\
+        (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+        (\"TEXT\" \"HTML\" (\"NAME\" \"page.html\") NIL NIL \"7BIT\" 1 1)\
+        (\"APPLICATION\" \"PDF\" (\"NAME\" \"cid.pdf\") \"<p@x>\" NIL \"BASE64\" 4)\
+        ((\"TEXT\" \"HTML\" (\"NAME\" \"root.html\") NIL NIL \"7BIT\" 1 1)\
+         (\"TEXT\" \"PLAIN\" (\"NAME\" \"related.txt\") NIL NIL \"7BIT\" 1 1)\
+         (\"APPLICATION\" \"PDF\" (\"NAME\" \"related.pdf\") \"<r@x>\" NIL \"BASE64\" 4)\
+         (\"APPLICATION\" \"PDF\" (\"NAME\" \"filed.pdf\") NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" NIL)) \"RELATED\")\
+        ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+         (\"IMAGE\" \"PNG\" (\"NAME\" \"alt.png\") NIL NIL \"BASE64\" 4) \"ALTERNATIVE\") \
+        \"MIXED\")";
+    assert_eq!(
+        plain_names(s),
+        ["later.txt", "page.html", "cid.pdf", "filed.pdf", "alt.png"]
+    );
+    // A one-part message's named text is its body; other text is a file.
+    assert!(
+        plain_names("(\"TEXT\" \"PLAIN\" (\"NAME\" \"a.txt\") NIL NIL \"7BIT\" 1 1)").is_empty()
+    );
+    assert_eq!(
+        plain_names("(\"TEXT\" \"CSV\" (\"NAME\" \"a.csv\") NIL NIL \"7BIT\" 1 1)"),
+        ["a.csv"]
+    );
+}
+
+/// #1441 review: the disposition is read at its RFC 9051 §9 place. With
+/// `body-fld-dsp` NIL, a later `body-extension` shaped like one is not it.
+#[test]
+fn structure_disposition_is_read_at_its_place() {
+    let s = "((\"TEXT\" \"PLAIN\" (\"NAME\" \"x.txt\") NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL (\"ATTACHMENT\" (\"FILENAME\" \"fake.txt\")))\
+        (\"APPLICATION\" \"PDF\" (\"NAME\" \"ext.pdf\") NIL NIL \"BASE64\" 4 NIL NIL NIL NIL (\"INLINE\" NIL))\
+        (\"APPLICATION\" \"PDF\" (\"NAME\" \"shown.pdf\") NIL NIL \"BASE64\" 4 NIL (\"INLINE\" NIL) NIL NIL (\"ATTACHMENT\" NIL))\
+        (\"MESSAGE\" \"RFC822\" (\"NAME\" \"fwd.eml\") NIL NIL \"7BIT\" 9 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) 1 NIL (\"INLINE\" NIL)) \
+        \"MIXED\")";
+    assert_eq!(plain_names(s), ["ext.pdf"]);
 }
 
 /// #1441: at most 100 names, and a name longer than 1,024 bytes as sent is
@@ -250,10 +316,34 @@ fn structure_attachment_names_are_capped() {
          (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"{over}x.pdf\")) NIL) \"MIXED\")"
     );
     let names = names_of(&s);
-    assert_eq!(names.len(), 2, "the third has nothing left");
+    // The second's filename, the name the full parse picks, is too long, so
+    // the part is left out rather than indexed by its other name.
+    assert_eq!(names.len(), 1, "only the first fits");
     assert_eq!(names[0].filename[0].1.len(), MAX_ATTACHMENT_NAME_BYTES);
-    assert!(names[1].filename.is_empty());
-    assert_eq!(names[1].name, [piece("name", "short.pdf")]);
+}
+
+/// #1654 review: PGP/MIME protocol parts aren't indexed, as the full parse
+/// drops them (#1427): the signature of a `multipart/signed`, the control
+/// and encrypted parts of a `multipart/encrypted`. Without the protocol
+/// parameter they are ordinary files.
+#[test]
+fn structure_names_leave_out_pgp_protocol_parts() {
+    let signed = "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+        (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signed.pdf\")) NIL)\
+        \"MIXED\")";
+    let s = format!(
+        "({signed}(\"APPLICATION\" \"PGP-SIGNATURE\" (\"NAME\" \"signature.asc\") NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signature.asc\")) NIL) \
+         \"SIGNED\" (\"MICALG\" \"pgp-sha256\" \"PROTOCOL\" \"application/pgp-signature\"))"
+    );
+    assert_eq!(plain_names(&s), ["signed.pdf"]);
+    let s = s.replace("\"PROTOCOL\" \"application/pgp-signature\"", "\"X\" \"y\"");
+    assert_eq!(plain_names(&s), ["signed.pdf", "signature.asc"]);
+
+    let encrypted = "((\"APPLICATION\" \"PGP-ENCRYPTED\" (\"NAME\" \"control\") NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" NIL) NIL)\
+        (\"APPLICATION\" \"OCTET-STREAM\" (\"NAME\" \"encrypted.asc\") NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"encrypted.asc\")) NIL)\
+        (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"third.pdf\")) NIL)\
+        \"ENCRYPTED\" (\"PROTOCOL\" \"Application/PGP-Encrypted\"))";
+    assert_eq!(plain_names(encrypted), ["third.pdf"]);
 }
 
 #[test]

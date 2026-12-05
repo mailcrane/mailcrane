@@ -117,43 +117,63 @@ pub const MAX_ATTACHMENT_NAMES: usize = 100;
 
 /// The `EmailBodyPart` properties asked for with `attachments`: only what
 /// [`attachment_names`] reads (RFC 8621 §4.1.4; `bodyProperties`, §4.2).
-const ATTACHMENT_PROPERTIES: &[&str] = &["name", "disposition", "type", "cid"];
+const ATTACHMENT_PROPERTIES: &[&str] = &["name", "disposition", "type"];
 
 /// Longest attachment name kept, in characters (#1441). A longer one is
 /// left out, not cut, as IMAP sync leaves out one over 1,024 bytes.
 const MAX_ATTACHMENT_NAME_CHARS: usize = 1024;
 
-/// Whether `part` (an `EmailBodyPart`) is shown in place rather than
-/// filed: its disposition is `inline`, or it has none and has a `cid` (an
-/// image the HTML shows) or is an image, audio or video (shown in the
-/// body). The full parse files those parts as inline too.
+/// Whether `part` (an `EmailBodyPart` of `attachments`) is shown in place
+/// rather than filed: its disposition is `inline`, or it has none and is an
+/// image, audio or video (shown in the body). The full parse files those
+/// parts as inline too. A `cid` alone doesn't make a part inline: the full
+/// parse (mail-parser 1.0.2) shows a part with no disposition in place only
+/// inside `multipart/related`, so a pdf with a Content-ID in a `mixed` is
+/// filed. `attachments` doesn't say which multipart a part sits in, so a
+/// non-media part inside a `related` with no disposition is counted as
+/// filed here, where the full parse shows it in place; that is rare.
 fn shown_in_place(part: &Value) -> bool {
     match part.get("disposition").and_then(Value::as_str) {
         Some(d) => d.eq_ignore_ascii_case("inline"),
-        None => {
-            part.get("cid").and_then(Value::as_str).is_some()
-                || part
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .and_then(|t| t.split('/').next())
-                    .is_some_and(|t| {
-                        ["image", "audio", "video"]
-                            .iter()
-                            .any(|m| t.eq_ignore_ascii_case(m))
-                    })
-        }
+        None => part
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(|t| t.split('/').next())
+            .is_some_and(|t| {
+                ["image", "audio", "video"]
+                    .iter()
+                    .any(|m| t.eq_ignore_ascii_case(m))
+            }),
     }
+}
+
+/// Whether `part` (an `EmailBodyPart`) has the media type `want`.
+fn has_type(part: &Value, want: &str) -> bool {
+    part.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case(want))
 }
 
 /// The names of an email's `attachments` (RFC 8621 §4.1.4) that have one,
 /// aren't [shown in place](shown_in_place) and aren't over
 /// [`MAX_ATTACHMENT_NAME_CHARS`], in the server's order: the parts the
-/// full parse files as named attachments (#1441).
+/// full parse files as named attachments (#1441). PGP/MIME protocol parts
+/// are left out, as the full parse leaves them out (#1427): an
+/// `application/pgp-signature` part, and an `application/pgp-encrypted`
+/// control part with the encrypted part after it (RFC 3156 §4 and §5).
+/// `attachments` doesn't say which multipart a part sits in, so this goes
+/// by type and order, not by the `multipart/signed` or `encrypted` parent.
 fn attachment_names(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .map(|parts| {
+            let mut after_control = false;
             parts
                 .iter()
+                .filter(|p| {
+                    let control = has_type(p, "application/pgp-encrypted");
+                    let encrypted = std::mem::replace(&mut after_control, control);
+                    !(control || encrypted || has_type(p, "application/pgp-signature"))
+                })
                 .filter(|p| !shown_in_place(p))
                 .filter_map(|p| p.get("name").and_then(Value::as_str))
                 .filter(|n| n.chars().nth(MAX_ATTACHMENT_NAME_CHARS).is_none())
@@ -622,18 +642,20 @@ mod tests {
         ]}]});
         let list = parse_emails(&args).expect("parse");
         assert_eq!(
-            list[0].attachment_names[..4],
+            list[0].attachment_names[..5],
             [
                 "report.pdf",
+                "cid.png",
                 "photo.jpg",
                 "no-disposition.txt",
                 "two  lines.txt"
-            ]
+            ],
+            "a cid alone doesn't make a part inline"
         );
-        assert_eq!(list[0].attachment_names[4], "a".repeat(1024));
+        assert_eq!(list[0].attachment_names[5], "a".repeat(1024));
         assert_eq!(
             list[0].attachment_names.len(),
-            5,
+            6,
             "the longer one is left out"
         );
         assert!(list[1].attachment_names.is_empty());
@@ -646,6 +668,25 @@ mod tests {
             parse_emails(&json!({"list": [{"id": "M1", "attachments": many}]})).expect("parse");
         assert_eq!(list[0].attachment_names.len(), MAX_ATTACHMENT_NAMES);
         assert_eq!(list[0].attachment_names[99], "f99.txt");
+    }
+
+    /// #1654 review: PGP/MIME protocol parts aren't indexed, as the full
+    /// parse drops them (#1427); a file next to them still is.
+    #[test]
+    fn attachment_names_leave_out_pgp_protocol_parts() {
+        let args = json!({"list": [{"id": "M1", "attachments": [
+            {"name": "keep.pdf", "disposition": "attachment", "type": "application/pdf"},
+            {"name": "signature.asc", "type": "application/pgp-signature"},
+            {"type": "Application/PGP-Encrypted"},
+            {"name": "encrypted.asc", "disposition": "attachment", "type": "application/octet-stream"},
+            {"name": "msg.asc", "type": "application/octet-stream"},
+            {"name": "after.pdf", "type": "application/pdf"}
+        ]}]});
+        let list = parse_emails(&args).expect("parse");
+        assert_eq!(
+            list[0].attachment_names,
+            ["keep.pdf", "msg.asc", "after.pdf"]
+        );
     }
 
     fn session(entered: &str, api: &str, download: &str, upload: &str) -> Session {

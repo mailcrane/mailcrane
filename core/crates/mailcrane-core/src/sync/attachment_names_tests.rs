@@ -146,3 +146,15 @@ fn a_value_stays_inside_its_parameter() {
     assert!(!names[0].contains(['\r', '\n']));
     assert_eq!(names[1], "kept.txt");
 }
+
+/// #1654 review: an extended value a server passes on with bytes a token
+/// can't hold (a space, parentheses) is still read as RFC 2231 encoded,
+/// not taken literally with its charset prefix.
+#[test]
+fn a_lenient_extended_value_is_still_decoded() {
+    let list = [
+        raw(&[("filename*", "utf-8''R%C3%A9sum%C3%A9 (1).pdf")], &[]),
+        raw(&[("filename*", "UTF-8''a\"b; c=d")], &[]),
+    ];
+    assert_eq!(decode_names(&list), ["Résumé (1).pdf", "a\"b; c=d"]);
+}

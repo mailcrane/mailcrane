@@ -106,6 +106,7 @@ impl Fixture {
                 account_name: None,
                 folder: None,
                 folder_name: None,
+                folder_role: None,
                 fts: Some(format!("\"{term}\"")),
                 unread: false,
                 flagged: false,
@@ -376,5 +377,16 @@ fn an_adopted_body_brings_its_names() -> R {
     assert_eq!(row.body_state, BodyState::Fetched, "adopted");
     assert_eq!(f.found("kestrel")?, [ids[0]]);
     assert!(f.found("zebrafile")?.is_empty());
+    Ok(())
+}
+
+/// #1654 review: an attachment list written on its own is searchable too.
+#[test]
+fn inserted_attachments_are_indexed() -> R {
+    let f = fixture()?;
+    let id = f.store.upsert_message_header(&header(f.inbox, 1, &[]))?;
+    f.store
+        .insert_attachments(id, &[file("2", Some("kestrel.pdf"), false)])?;
+    assert_eq!(f.found("kestrel")?, [id]);
     Ok(())
 }
