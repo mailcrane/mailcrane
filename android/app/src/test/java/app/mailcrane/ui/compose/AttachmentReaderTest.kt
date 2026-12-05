@@ -126,7 +126,7 @@ class AttachmentReaderTest {
             )
             // Reported as exactly the limit, so the size it really has isn't known.
             val overPick = readAttachments(app, listOf(uri("over")))
-            assertEquals(emptyList<ComposeAttachment>(), overPick.files)
+            assertEquals(0, overPick.files.size)
             assertEquals(listOf(RefusedFile("over.bin", RefusedReason.TOO_LARGE, null)), overPick.refused)
         }
 
