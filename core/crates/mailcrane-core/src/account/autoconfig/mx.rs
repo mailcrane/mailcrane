@@ -132,6 +132,8 @@ mod tests {
         assert_eq!(i("mxs.mail.ru").as_deref(), Some("mail.ru"));
         assert_eq!(i("aspmx.l.google.com").as_deref(), Some("google.com"));
         assert_eq!(i("mx.example.info.pl").as_deref(), Some("example.info.pl"));
+        // #1263: a tenant of a private suffix, for the offline lookup only.
+        assert_eq!(i("mx.alice.github.io").as_deref(), Some("alice.github.io"));
         for none in [
             "info.pl",
             "herokuapp.com",

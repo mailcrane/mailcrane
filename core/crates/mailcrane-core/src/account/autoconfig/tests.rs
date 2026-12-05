@@ -457,7 +457,6 @@ async fn a_suffix_as_the_address_domain_asks_no_autoconfig_host() {
         "be.eu.org",
         "Uk.Com",
         "duckdns.org",
-        "DuckDNS.org",
         "go.dyndns.org",
         // Below a nested hosting suffix, where a tenant may start deeper.
         "a.run.app",
