@@ -64,7 +64,7 @@ pub(crate) fn save_attachment_with(
             let entity = decrypted_entity(&store, id, kw)
                 .map_err(|_| AttachmentFailure::Storage)?
                 .ok_or(AttachmentFailure::NotFound)?;
-            attachments::save_attachment_from(&entity.bytes, inner, dest)?
+            attachments::save_attachment_from(entity.bytes(), inner, dest)?
         }
         None => attachments::save_attachment(&store, id, part_id, dest)?,
     };

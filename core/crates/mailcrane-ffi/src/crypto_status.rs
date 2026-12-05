@@ -16,6 +16,15 @@ use mailcrane_core::secret_at_rest::KeyWrap;
 use mailcrane_mime::protected::{self, Protection};
 use mailcrane_store::Store;
 
+/// Whether `raw` has OpenPGP protection that [`open_message`] opens: not for plain mail, nor for
+/// a message whose structure can't be read.
+pub(crate) fn is_protected(raw: &[u8]) -> bool {
+    !matches!(
+        protected::protection(raw),
+        Ok(Protection::None) | Err(protected::ProtectionError::Mime(_))
+    )
+}
+
 /// Opens the stored message `raw` sent by `from`: `None` if it has no OpenPGP protection or it
 /// couldn't be worked out. Protection is extra, so the message opens either way. Plain mail never
 /// reads `pgp_keys`.
@@ -29,10 +38,7 @@ pub(crate) fn open_message(
     raw: &[u8],
     from: &str,
 ) -> Option<pgp::Opened> {
-    if matches!(
-        protected::protection(raw),
-        Ok(Protection::None) | Err(protected::ProtectionError::Mime(_))
-    ) {
+    if !is_protected(raw) {
         return None;
     }
     let opened = match kw {
