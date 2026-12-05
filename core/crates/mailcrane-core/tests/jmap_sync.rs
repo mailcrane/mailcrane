@@ -2455,3 +2455,104 @@ async fn a_folder_cut_off_before_the_fix_gets_its_gap_filled_without_notifying()
         .expect("take");
     assert_eq!(new.len(), 1);
 }
+
+/// #1448, #1456, #1457: a JMAP move names its destination, and the sync of
+/// it stores the moved message there: counted, found by search (body text
+/// too), and with the body it had, not downloaded again.
+#[tokio::test]
+async fn a_moved_message_is_synced_into_its_destination_with_its_body() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_store::{BodyState, SearchFilter};
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2")
+        .id;
+    j.fetch_body(m2).await.expect("body");
+    let trash = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(FolderRole::Trash))
+        .expect("trash")
+        .id;
+    assert!(s
+        .store
+        .list_messages(trash, 10, 0)
+        .expect("list")
+        .is_empty());
+
+    apply_action(&s.store, &[m2], Action::Delete, 0, &NoListener).expect("delete");
+    assert_eq!(s.store.count_unread(trash).expect("count"), 1, "queued");
+    let report = j.replay_actions(0).await.expect("replay");
+    assert_eq!(report.done, 1);
+    assert_eq!(report.moved_into, vec![trash]);
+    assert_eq!(
+        s.store.moved_into_unsynced(s.account).expect("owed"),
+        vec![trash]
+    );
+    let downloads =
+        |paths: Vec<String>| paths.iter().filter(|p| p.starts_with("/download/")).count();
+    let before = downloads(
+        s.server
+            .requests()
+            .await
+            .into_iter()
+            .map(|r| r.path)
+            .collect(),
+    );
+    j.sync_moved_into().await.expect("sync");
+    assert!(s
+        .store
+        .moved_into_unsynced(s.account)
+        .expect("owed")
+        .is_empty());
+
+    let rows = s.store.list_messages(trash, 10, 0).expect("list");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].details.subject, "Subject m2");
+    assert_eq!(rows[0].body_state, BodyState::Fetched);
+    assert_eq!(s.store.count_unread(trash).expect("count"), 1, "stored");
+    let body = s.store.get_body(rows[0].id).expect("read").expect("kept");
+    assert!(String::from_utf8_lossy(&body).contains("Body m2"));
+    let after = downloads(
+        s.server
+            .requests()
+            .await
+            .into_iter()
+            .map(|r| r.path)
+            .collect(),
+    );
+    assert_eq!(after, before, "no download");
+    let found = s
+        .store
+        .search_messages(&SearchFilter {
+            account: Some(s.account),
+            account_name: None,
+            folder: None,
+            folder_name: None,
+            fts: Some("\"m2\"".into()),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            labels: Vec::new(),
+            after: None,
+            before: None,
+            limit: 50,
+        })
+        .expect("search");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].details.folder_id, trash);
+}

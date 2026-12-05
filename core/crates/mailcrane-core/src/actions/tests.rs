@@ -544,6 +544,27 @@ async fn bad_requests_change_nothing() {
 }
 
 /// Multi-select (M4-14): every selected message in one op, one server move.
+/// The replay names each folder its moves reached, once, so the caller
+/// syncs them (#1448); a flag change names none.
+#[tokio::test]
+async fn the_replay_reports_the_folders_moved_into() {
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+
+    act(&s, 1, Action::MarkRead, &events);
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 1);
+    assert!(report.moved_into.is_empty());
+
+    let work = s.folder("Work");
+    act(&s, 2, Action::Move { to: work }, &events);
+    act(&s, 3, Action::Move { to: work }, &events);
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.done, 2);
+    assert_eq!(report.moved_into, vec![work]);
+}
+
 #[tokio::test]
 async fn bulk_archive_is_one_op_and_reaches_the_server() {
     let imap = fake(&[], &[]).await;

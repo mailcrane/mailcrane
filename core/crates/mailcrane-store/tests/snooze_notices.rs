@@ -725,10 +725,11 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
         a
     };
     {
-        // Back to schema 44: 0045's columns go, and 0046's table and triggers (#1364), and 0047's table and column (#528), and 0051's table (#1246).
+        // Back to schema 44: 0045's columns go, and 0046's table and triggers (#1364), and 0047's table and column (#528), and 0051's table (#1246), and 0052's (#1457).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "DROP TABLE snippet_repairs;
+            "DROP TABLE moved_into_unsynced; DROP TABLE moved_bodies;
+             DROP TABLE snippet_repairs;
              ALTER TABLE folders DROP COLUMN first_sync_failures;
              DROP TRIGGER outbox_bcc_copies_outbox_deleted;
              DROP TRIGGER outbox_bcc_copies_held_deleted;

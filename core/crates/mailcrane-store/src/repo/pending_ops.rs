@@ -839,6 +839,61 @@ fn carry_hidden(
     Ok(())
 }
 
+/// How long a moved message's stashed body waits for its destination's row (#1457), in seconds.
+const MOVED_BODY_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Stashes the downloaded bodies of move `op`'s rows in `from` for their rows in `to` (#1457),
+/// inside `tx`: see `migrations/0052_moved_bodies.sql`. Only rows with a fetched body and a
+/// Message-ID, of an account with a server (a local-only account's move keeps its row, see
+/// [`Store::complete_local_move`]). One `INSERT ... SELECT`: no body passes through memory. A
+/// stash row of the same message left from an earlier move goes first, so a body is adopted
+/// once, and stash rows older than 7 days are pruned.
+fn stash_moved_bodies(
+    tx: &Transaction<'_>,
+    op: OpId,
+    from: FolderId,
+    to: FolderId,
+) -> Result<(), StoreError> {
+    let now = unix_now();
+    tx.execute(
+        "DELETE FROM moved_bodies WHERE stashed_at < ?1",
+        params![now.saturating_sub(MOVED_BODY_SECS)],
+    )?;
+    let rows = "FROM pending_op_messages pm \
+         JOIN messages m ON m.id = pm.message_id AND m.uid = pm.uid AND m.folder_id = ?2 \
+         JOIN folders f ON f.id = m.folder_id \
+         JOIN accounts a ON a.id = f.account_id AND a.local_only = 0 \
+         JOIN message_bodies b ON b.message_id = m.id \
+         WHERE pm.op_id = ?1 AND m.body_state = 'fetched' \
+           AND m.message_id_header IS NOT NULL AND m.message_id_header <> ''";
+    tx.execute(
+        &format!(
+            "DELETE FROM moved_bodies WHERE EXISTS (SELECT 1 {rows} \
+             AND f.account_id = moved_bodies.account_id \
+             AND m.message_id_header = moved_bodies.message_id_header \
+             AND m.size = moved_bodies.size AND m.internal_date = moved_bodies.internal_date)"
+        ),
+        params![op.0, from.0],
+    )?;
+    tx.execute(
+        &format!(
+            "INSERT INTO moved_bodies (account_id, dest_folder_id, message_id_header, size, \
+             internal_date, raw, fetched_at, snippet, has_attachments, body_text, \
+             attachments_json, stashed_at) \
+             SELECT f.account_id, ?3, m.message_id_header, m.size, m.internal_date, b.raw, \
+             b.fetched_at, m.snippet, m.has_attachments, \
+             coalesce((SELECT t.body_text FROM messages_fts t WHERE t.rowid = m.id), ''), \
+             (SELECT json_group_array(json_object('part_id', x.part_id, \
+               'filename', x.filename, 'mime_type', x.mime_type, 'size', x.size, \
+               'content_id', x.content_id, 'is_inline', x.is_inline)) \
+              FROM (SELECT * FROM attachments WHERE message_id = m.id ORDER BY id) x), \
+             ?4 {rows}"
+        ),
+        params![op.0, from.0, to.0, now],
+    )?;
+    Ok(())
+}
+
 /// A row with a kept colour, as the candidates query reads it: its id, Message-ID, the shared
 /// copy's keeping session, the row's own keeping session, and its account.
 type CandidateRow = (i64, Option<String>, Option<i64>, Option<i64>, i64);
@@ -1664,6 +1719,18 @@ impl Store {
             }
             _ => None,
         };
+        // #1457: a move's downloaded bodies wait for the destination's own rows, whether the
+        // source rows go now or with the source's next sync.
+        // #1448 review: and the destination is owed a sync, kept until it runs.
+        if let Some((OpKind::Move, folder, Some(dest), _)) = &gone {
+            stash_moved_bodies(&tx, op, *folder, *dest)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO moved_into_unsynced (folder_id) \
+                 SELECT f.id FROM folders f JOIN accounts a ON a.id = f.account_id \
+                 WHERE f.id = ?1 AND a.local_only = 0",
+                params![dest.0],
+            )?;
+        }
         if remove_messages {
             // Only rows that are still those messages (#503).
             tx.execute(
@@ -1696,6 +1763,85 @@ impl Store {
         }
         delete_op(&tx, op)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Confirms move `op` of a local-only account (#289, #1456): there is no server whose sync
+    /// would bring the destination's row, so each of the op's hidden rows that still holds its
+    /// message is moved into the destination itself, with the next free UID there, and shows
+    /// again, body, attachments and search text included. Then the op goes. `false`, with
+    /// nothing changed, if `op` is not a move: confirm it with [`Store::complete_op`].
+    pub fn complete_local_move(&self, op: OpId) -> Result<bool, StoreError> {
+        let tx = self.write_tx()?;
+        let Some((OpKind::Move, folder)) = op_folder(&tx, op)? else {
+            return Ok(false);
+        };
+        let dest: Option<i64> = tx.query_row(
+            "SELECT dest_folder_id FROM pending_ops WHERE id = ?1",
+            params![op.0],
+            |r| r.get(0),
+        )?;
+        let Some(dest) = dest else {
+            return Ok(false);
+        };
+        // #1156, as in `complete_op`: what the rows hid goes with them (#1448 review).
+        let headers = headers_of(
+            &tx,
+            folder,
+            "EXISTS (SELECT 1 FROM pending_op_messages pm WHERE pm.op_id = ?2 \
+             AND pm.message_id = m.id AND pm.uid = m.uid)",
+            Some(op.0),
+        )?;
+        let account: Option<i64> = tx
+            .query_row(
+                "SELECT account_id FROM folders WHERE id = ?1",
+                params![folder.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        for m in load_messages(&tx, op)? {
+            tx.execute(
+                "UPDATE messages SET folder_id = ?4, hidden = 0, \
+                 uid = (SELECT coalesce(max(uid), 0) + 1 FROM messages WHERE folder_id = ?4) \
+                 WHERE id = ?1 AND folder_id = ?2 AND uid = ?3 AND hidden = 1",
+                params![m.message_id.0, folder.0, m.uid, dest],
+            )?;
+        }
+        if let Some(account) = account {
+            carry_hidden(&tx, account, folder, FolderId(dest), &headers)?;
+        }
+        delete_op(&tx, op)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The folders of `account` that a completed move went to and that haven't synced since
+    /// (#1448 review), for [`Store::moved_into_synced`] once their sync has run.
+    pub fn moved_into_unsynced(&self, account: AccountId) -> Result<Vec<FolderId>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT u.folder_id FROM moved_into_unsynced u JOIN folders f ON f.id = u.folder_id \
+             WHERE f.account_id = ?1 ORDER BY u.folder_id",
+        )?;
+        let rows = stmt.query_map(params![account.0], |r| r.get(0).map(FolderId))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// `folder` has synced since the moves into it completed (#1448 review).
+    pub fn moved_into_synced(&self, folder: FolderId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM moved_into_unsynced WHERE folder_id = ?1",
+            params![folder.0],
+        )?;
+        Ok(())
+    }
+
+    /// Drops the stashed bodies of moved messages that no sync adopted within 7 days (#1457
+    /// review): not only when another move completes, so a body never stays for good.
+    pub fn prune_moved_bodies(&self) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM moved_bodies WHERE stashed_at < ?1",
+            params![unix_now().saturating_sub(MOVED_BODY_SECS)],
+        )?;
         Ok(())
     }
 

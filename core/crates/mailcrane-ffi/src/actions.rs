@@ -466,10 +466,23 @@ impl SyncEngine {
             // queued, so Undo works in a local account too (#644 review).
             let store = self.open_store()?;
             let at = self.now();
+            let listener = ListenerAdapter(self.listener.clone());
             let mut held = 0u32;
             for op in store.pending_ops(account).map_err(storage)? {
                 if op.next_attempt_at > at {
                     held = held.saturating_add(1);
+                    continue;
+                }
+                // A move's rows go to its destination: completing it as a
+                // server move would delete them, and with them the message
+                // (#1456).
+                if store.complete_local_move(op.id).map_err(storage)? {
+                    if let Some(dest) = op.dest_folder_id {
+                        events::EventListener::on_event(
+                            &listener,
+                            events::CoreEvent::MessagesChanged { folder_id: dest },
+                        );
+                    }
                     continue;
                 }
                 store.complete_op(op.id, true).map_err(storage)?;
@@ -486,7 +499,10 @@ impl SyncEngine {
                 .count();
             let ops = store.count_pending_ops(account).map_err(storage)?
                 + store.count_pending_sent_copies(account).map_err(storage)?
-                + u64::try_from(snoozes).unwrap_or(u64::MAX);
+                + u64::try_from(snoozes).unwrap_or(u64::MAX)
+                // A folder a move went to still owes its sync (#1448 review).
+                + u64::try_from(store.moved_into_unsynced(account).map_err(storage)?.len())
+                    .unwrap_or(u64::MAX);
             let drafts = store
                 .list_drafts(account)
                 .map_err(storage)?
@@ -503,9 +519,14 @@ impl SyncEngine {
         // The folder sync after a snooze move uses the engine's settings (#1387).
         let config = self.config;
         // JMAP accounts (M3-04): actions only. Drafts stay on this device and
-        // snoozes are local until JMAP gets its own way to share them.
+        // snoozes are local until JMAP gets its own way to share them. The
+        // folders moves went to are synced after (#1448).
         if let Some(r) = self.run_jmap(account, |s| {
-            Box::pin(async move { s.replay_actions(clock.now()).await.map(|r| r.remaining) })
+            Box::pin(async move {
+                let replayed = s.replay_actions(clock.now()).await?;
+                s.sync_moved_into().await?;
+                Ok(replayed.remaining)
+            })
         }) {
             return r.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         }
@@ -540,6 +561,18 @@ impl SyncEngine {
                     account,
                     clock.now(),
                     config,
+                ))
+                .await?;
+                // The folders moves went to, so their counts, lists and
+                // search have the moved messages (#1448, #1456); one the
+                // snooze sync just synced isn't synced again.
+                Box::pin(actions::sync_moved_into(
+                    store,
+                    session,
+                    listener,
+                    account,
+                    config,
+                    &snoozes.synced,
                 ))
                 .await?;
                 Ok(replayed

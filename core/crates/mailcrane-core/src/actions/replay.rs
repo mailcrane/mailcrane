@@ -1,7 +1,7 @@
 //! Carrying queued actions out on the server.
 
 use crate::events::{ActionKind, CoreEvent, EventListener, SyncErrorKind};
-use crate::sync::SyncError;
+use crate::sync::{FolderSyncer, SyncConfig, SyncError};
 use mailcrane_imap::{ChangeError, ImapError, Session, SystemFlag};
 use mailcrane_store::{AccountId, DroppedOp, FolderId, MessageId, OpKind, PendingOp, Store};
 
@@ -30,6 +30,23 @@ pub struct ReplayReport {
     pub failed: usize,
     /// Actions still queued (not due yet, or deferred after a failure).
     pub remaining: usize,
+    /// The destination folders of the moves done, each once, in the order
+    /// first done (#1448): the caller syncs them, so the moved messages show,
+    /// count and are found there before the user opens them.
+    pub moved_into: Vec<FolderId>,
+}
+
+impl ReplayReport {
+    /// Notes that `op` is done: a move's destination joins
+    /// [`ReplayReport::moved_into`].
+    pub fn note_done(&mut self, op: &PendingOp) {
+        self.done = self.done.saturating_add(1);
+        if let (OpKind::Move, Some(dest)) = (op.kind, op.dest_folder_id) {
+            if !self.moved_into.contains(&dest) {
+                self.moved_into.push(dest);
+            }
+        }
+    }
 }
 
 /// How carrying out one action ended.
@@ -85,7 +102,7 @@ pub async fn replay(
         match run(store, session, op).await {
             Ok(Outcome::Done { expunged }) => {
                 store.complete_op(op.id, expunged)?;
-                report.done = report.done.saturating_add(1);
+                report.note_done(op);
             }
             Ok(Outcome::KeptLocal) => {
                 store.complete_op(op.id, false)?;
@@ -171,6 +188,53 @@ pub async fn replay(
         report.remaining = usize::try_from(store.count_pending_ops(account)?).unwrap_or(usize::MAX);
     }
     Ok(report)
+}
+
+/// Syncs each folder of `account` that a completed move went to and that
+/// hasn't synced since ([`Store::moved_into_unsynced`], #1448), with `config`,
+/// then tells the apps it changed: the moved messages are stored there, so
+/// they count, list and are found by search without the user opening the
+/// folder (#1456). A never-synced folder gets its first sync. The list is kept
+/// in the store, so a folder whose sync failed, or never ran because the app
+/// stopped, is synced on the next replay (#1448 review). `synced` are folders
+/// this run already synced after the moves (the snooze sync's): they are only
+/// marked done. Stashed bodies left 7 days unadopted are pruned first (#1457).
+///
+/// Best effort, as the sync after a snooze move: a failure is logged, and the
+/// folder stays owed. A failure of that one folder lets the next one sync (a
+/// folder gone from the server is no longer owed); any other failure that may
+/// pass ends them, as the connection is likely gone. Only a local database
+/// failure comes back as the error.
+pub async fn sync_moved_into(
+    store: &Store,
+    session: &mut Session,
+    listener: &dyn EventListener,
+    account: AccountId,
+    config: SyncConfig,
+    synced: &[FolderId],
+) -> Result<(), SyncError> {
+    store.prune_moved_bodies()?;
+    for &folder in synced {
+        store.moved_into_synced(folder)?;
+    }
+    for folder in store.moved_into_unsynced(account)? {
+        let mut syncer = FolderSyncer::new(store, session, listener, account, config);
+        let result = Box::pin(syncer.sync_changes(folder)).await;
+        // The move's own op is gone: the folder's count changed either way.
+        listener.on_event(CoreEvent::MessagesChanged { folder_id: folder });
+        let Err(e) = result else {
+            store.moved_into_synced(folder)?;
+            continue;
+        };
+        tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a move failed");
+        match e.kind() {
+            SyncErrorKind::Storage => return Err(e),
+            SyncErrorKind::NotFound => store.moved_into_synced(folder)?,
+            SyncErrorKind::MessageGone | SyncErrorKind::FolderReset => {}
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 /// Finishes the folder's half-done actions (#541) before its cache is reset:
