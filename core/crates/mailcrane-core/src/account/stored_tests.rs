@@ -353,3 +353,115 @@ async fn a_move_into_a_folder_gone_from_the_server_is_undone_and_reported() {
         reason: crate::events::SyncErrorKind::NotFound,
     }));
 }
+
+/// Secrets in memory whose `put` runs `then` right after storing (#1416): the removal finishing while the password
+/// is written. Counts the puts.
+struct RacingSecrets<F: Fn() + Send + Sync> {
+    inner: Secrets,
+    puts: Mutex<usize>,
+    then: F,
+}
+
+impl<F: Fn() + Send + Sync> SecretStore for RacingSecrets<F> {
+    fn put(&self, key: &SecretKey, value: &StoredSecret) -> Result<(), SecretError> {
+        *self.puts.lock().expect("lock") += 1;
+        self.inner.put(key, value)?;
+        (self.then)();
+        Ok(())
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<StoredSecret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// A password account in a database file (so a second connection can remove it), with no secret yet.
+fn account_on_disk(dir: &tempfile::TempDir) -> (String, Store, AccountId) {
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let id = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: USER.into(),
+            imap_host: "imap.example.org".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "smtp.example.org".into(),
+            smtp_port: 587,
+            smtp_security: Security::Starttls,
+            username: USER.into(),
+        })
+        .expect("account");
+    (path, store, id)
+}
+
+#[test]
+fn a_password_checked_after_its_account_was_removed_is_never_written() {
+    // #1416: Remove account ran while the new password was being checked.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_, store, id) = account_on_disk(&dir);
+    let secrets = RacingSecrets {
+        inner: Secrets::default(),
+        puts: Mutex::new(0),
+        then: || {},
+    };
+    assert!(store.delete_account(id).expect("removed"));
+    let new = StoredSecret::new(b"new-password".to_vec());
+    assert_eq!(
+        keep_new_password(&store, &secrets, id, &new),
+        Err(crate::account::setup::AddAccountError::SaveFailed)
+    );
+    assert_eq!(*secrets.puts.lock().expect("lock"), 0, "nothing written");
+    assert!(secrets.inner.0.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn a_password_written_while_its_account_is_removed_is_deleted_again() {
+    // #1416: the removal deletes the secrets, then the row; here the row goes while the password is written, after
+    // the removal's secret pass.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (path, store, id) = account_on_disk(&dir);
+    let remover = path.clone();
+    let secrets = RacingSecrets {
+        inner: Secrets::default(),
+        puts: Mutex::new(0),
+        then: move || {
+            Store::open(&remover)
+                .expect("store")
+                .delete_account(id)
+                .expect("removed");
+        },
+    };
+    let new = StoredSecret::new(b"new-password".to_vec());
+    assert_eq!(
+        keep_new_password(&store, &secrets, id, &new),
+        Err(crate::account::setup::AddAccountError::SaveFailed)
+    );
+    assert_eq!(*secrets.puts.lock().expect("lock"), 1);
+    assert!(
+        secrets
+            .get(&SecretKey::account_password(id.0))
+            .expect("get")
+            .is_none(),
+        "no password outlives the account"
+    );
+}
+
+#[test]
+fn a_password_for_a_live_account_is_kept() {
+    // #1416: the checks change nothing for an account that stays.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_, store, id) = account_on_disk(&dir);
+    let secrets = Secrets::default();
+    let new = StoredSecret::new(b"new-password".to_vec());
+    keep_new_password(&store, &secrets, id, &new).expect("kept");
+    assert_eq!(
+        secrets
+            .get(&SecretKey::account_password(id.0))
+            .expect("get")
+            .map(|s| s.expose().to_vec()),
+        Some(b"new-password".to_vec())
+    );
+}

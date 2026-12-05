@@ -82,7 +82,9 @@ pub enum Fault {
         flags: usize,
     },
     /// IMAP: the first command whose line contains `text`, ignoring case;
-    /// JMAP: the first API request whose body contains `text`. The server
+    /// JMAP: the first API request whose body contains `text`, or the first
+    /// authorised session request whose path contains it (such as
+    /// `/.well-known/jmap`, a login). The server
     /// waits on `hold` (see [`Hold`]), then carries it out as usual. Only
     /// once per server.
     HoldOnce {
