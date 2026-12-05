@@ -1,7 +1,10 @@
 //! The Public Suffix List, vendored as data (#1263).
 //!
-//! `data/public_suffix_list.dat` is the list verbatim (MPL-2.0), ICANN and
-//! private sections both, refreshed by hand with
+//! `data/public_suffix_list.dat` holds the list (MPL-2.0), ICANN and private
+//! sections both: the licence header, `VERSION`/`COMMIT`, the section
+//! markers and every rule verbatim. Its other comments are dropped, because
+//! they name contributors and their addresses (AGENTS.md 4.1; a note in the
+//! file's header says so). It is refreshed by hand with
 //! `scripts/fleet/psl-refresh.ps1`. Nothing is fetched at run time (ADR
 //! 0006). [`public_suffix_len`] follows the "Formal algorithm" on
 //! <https://publicsuffix.org/list/>: an exception rule wins, then the

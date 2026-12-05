@@ -352,7 +352,11 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 /// (`alice.herokuapp.com`). A name that is itself a suffix is its own
 /// organisation, and never aligns ([`dkim_aligned`]). An IP address is its
 /// own organisation, whole (`10.0.0.1` and `192.168.0.1` don't share
-/// `0.1`), and so is a name with an empty label (`a..github.io`). Below a
+/// `0.1`). The suffix is read on the labels after the last empty one, so a
+/// name whose organisation would take in an empty label (`a..github.io`,
+/// `.github.io`) is its own organisation, whole; one whose empty label lies
+/// further left keeps the usual answer (`a..example.com` gives
+/// `example.com`). Below a
 /// suffix in [`crate::org::NESTED_HOSTING_SUFFIXES`] (`*.run.app`, regional
 /// `amazonaws.com` names), where a tenant may start deeper, each host is its
 /// own organisation, failing closed.
