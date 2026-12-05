@@ -46,6 +46,8 @@ env:
 
 jobs:
   # ci.yml's test job: the workspace's tests and the fixture loader's (xtask's test step), built only.
+  # test, lint and windows copy their cargo commands from core/xtask/src/main.rs (its test and clippy
+  # steps): a feature or flag changed there must change here too, or these warm a different build.
   test:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -66,6 +68,8 @@ jobs:
           workspaces: core
           key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # rust-cache skips the save when a step fails; what built is still worth keeping.
+          cache-on-failure: true
 
       - name: Build what the test job builds
         working-directory: core
@@ -98,6 +102,8 @@ jobs:
           workspaces: core
           key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # rust-cache skips the save when a step fails; what built is still worth keeping.
+          cache-on-failure: true
 
       # rust-cache keeps what lands in ~/.cargo/bin, so the cache holds ci.yml's tools too.
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -137,6 +143,8 @@ jobs:
           workspaces: core
           key: windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # rust-cache skips the save when a step fails; what built is still worth keeping.
+          cache-on-failure: true
 
       - name: Build what the windows job builds
         working-directory: core
@@ -210,7 +218,8 @@ jobs:
           echo "before: $(usage)"
           gh api --paginate --slurp "repos/$REPO/actions/caches?ref=refs/heads/main&per_page=100" > "$t/caches.json"
           # Keep the newest per group, by when it was created; return the rest. Gradle User Home
-          # entries group by job (the key minus its commit SHA); Rust entries by job, runner and
+          # entries group by job (the key minus its "[instance]" and commit SHA, so entries saved
+          # before android-setup fixed the instance go too); Rust entries by job, runner and
           # toolchain (the key minus its Cargo.lock hash), so open pull requests still on the old
           # toolchain keep theirs. setup-gradle's other entries (dependencies, transforms, build
           # cache) are shared between home entries, and the list can't say which a kept one needs,
@@ -220,7 +229,7 @@ jobs:
             def superseded(group): group_by(group) | map(sort_by(.created_at) | .[:-1][]);
             [.[].actions_caches[]] as $all
             | ($all | map(select(.key | startswith("gradle-home-v2|")))
-                    | superseded(.key | sub("-[0-9a-f]{40}$"; ""))) as $home
+                    | superseded(.key | sub("\\[[^]]*\\]-[0-9a-f]{40}$"; ""))) as $home
             | ($all | map(select(.key | startswith("v0-rust-")))
                     | superseded(.key | sub("-[0-9a-f]{8}$"; ""))) as $rust
             | ($home + $rust) | sort_by(.created_at) | .[]

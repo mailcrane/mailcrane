@@ -43,6 +43,15 @@ runs:
       shell: bash
       run: sdkmanager "ndk;${NDK_VERSION}"
 
+    # setup-gradle keys Gradle User Home as `<job>[<hash of the workflow name and matrix>]-<sha>`,
+    # and a job restores its own `<job>[<hash>]` entry before any other. A fixed value in place of
+    # the hash makes ci.yml's jobs restore what cache-warm.yml's jobs of the same name saved (#1540).
+    # Job names stay in the key, so each job keeps its own entry. GITHUB_ENV reaches the post step,
+    # where the entry is saved under the same key.
+    - name: Share Gradle cache keys across workflows
+      shell: bash
+      run: echo "GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE=android-setup" >> "$GITHUB_ENV"
+
     - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       with:
         cache-read-only: ${{ github.ref != 'refs/heads/main' }}
