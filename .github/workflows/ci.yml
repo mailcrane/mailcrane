@@ -837,13 +837,14 @@ jobs:
           # Same version as rust-toolchain.toml.
           toolchain: "1.100.0"
 
-      # Both shards build the same thing, so they share the key and only shard 1 saves it: two
-      # shards saving one key on main would race.
+      # Both shards build the workspace tests, so they share the key; only shard 2 saves it, as it
+      # also builds the doctests and the fixture builds (so its cache covers both), and two shards
+      # saving one key on main would race.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
           key: windows
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 2 }}
 
       # The test step runs cargo-nextest when it's installed: a process per test, binaries side by
       # side (#1541). The ci profile is in core/.config/nextest.toml. release.yml and nightly.yml's

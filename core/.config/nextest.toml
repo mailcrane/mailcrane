@@ -26,6 +26,9 @@ failure-output = "immediate-final"
 
 # The colour-flags model test takes 3 to 4 minutes on Windows: it gets 10, so
 # a slow runner doesn't fail it while every other test keeps the 6-minute stop.
+# Its name hashes it to part 1 of CI's two Windows shards, which is why the
+# doctests and fixture tests run in the last part (xtask, #1617): renaming it
+# can move it there, so check the shards' times if you do.
 [[profile.ci.overrides]]
 filter = 'test(=colour_flags_hold_their_invariants)'
 slow-timeout = { period = "60s", terminate-after = 10 }

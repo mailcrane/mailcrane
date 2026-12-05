@@ -663,6 +663,12 @@ struct Partition {
 /// `m/n` with 1 <= m <= n is an error, and so is a partition without nextest: plain cargo
 /// test can't split, and running every test in each part would hide nothing but waste the
 /// split.
+/// Whether this run also runs the doctests and the fixture loader tests: every run but a
+/// partitioned one's earlier parts, so they run exactly once, in the last part (#1617).
+fn runs_extras(partition: Option<Partition>) -> bool {
+    partition.is_none_or(|p| p.part == p.of)
+}
+
 fn test_partition(value: Option<&str>, nextest: bool) -> Result<Option<Partition>, String> {
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
@@ -747,8 +753,7 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         Err(why) => return Ok(Outcome::Failed(why)),
     };
     let hash = partition.map(|p| format!("hash:{}/{}", p.part, p.of));
-    // The doctests and the fixture loader tests run once, in the last part.
-    let extras = partition.is_none_or(|p| p.part == p.of);
+    let extras = runs_extras(partition);
     if let Some(p) = partition {
         say(format_args!(
             "{TEST_PARTITION_VAR}: part {} of {} of the workspace tests{} (#1617)",
@@ -1376,6 +1381,19 @@ mod tests {
             test_args(false, &rest),
             ["test", "-p", "mailcrane-core", "--lib", "fixtures"]
         );
+    }
+
+    /// #1617: the doctests and the fixture loader tests run in exactly one part, the last.
+    #[test]
+    fn the_extras_run_once_in_the_last_part() {
+        assert!(runs_extras(None));
+        for of in 1..=4 {
+            let parts: Vec<bool> = (1..=of)
+                .map(|part| runs_extras(Some(Partition { part, of })))
+                .collect();
+            assert_eq!(parts.iter().filter(|&&x| x).count(), 1, "{of} parts");
+            assert!(parts[parts.len() - 1], "the last of {of} parts");
+        }
     }
 
     /// #1617: `m/n` is a partition, unset or blank is every test, and anything else, or a
