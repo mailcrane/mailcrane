@@ -823,12 +823,6 @@ pub fn parse_internal_date(text: &str) -> Option<i64> {
         .checked_sub(offset)
 }
 
-/// Merges a later FETCH response for the same message into `kept`
-/// (#1396). `FLAGS` and `MODSEQ` are the message's state, so the later
-/// copy's win, as a pair: later `FLAGS` without a `MODSEQ` leave none, as
-/// the old one went with the old flags. Any other item fills one `kept`
-/// doesn't have, and the first copy's stays when both have it, so a
-/// repeat can't change a message already taken.
 /// Whether a FETCH response carries any of the items header sync asks for
 /// besides the UID and FLAGS.
 fn answers_headers(data: &FetchData) -> bool {
@@ -897,6 +891,12 @@ pub(crate) fn next_modseq(
     }
 }
 
+/// Merges a later FETCH response for the same message into `kept`
+/// (#1396). `FLAGS` and `MODSEQ` are the message's state, so the later
+/// copy's win, as a pair: later `FLAGS` without a `MODSEQ` leave none, as
+/// the old one went with the old flags. Any other item fills one `kept`
+/// doesn't have, and the first copy's stays when both have it, so a
+/// repeat can't change a message already taken.
 pub(crate) fn merge_fetch(kept: &mut FetchData, later: FetchData) {
     let FetchData {
         seq: _,
