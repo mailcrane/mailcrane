@@ -332,14 +332,301 @@ fn srv_targets_must_belong_to_the_provider() {
     assert!(!trusted_target("notexample.com", &l));
 }
 
-struct OneSrv(Vec<u8>);
+fn sieve_login(imap_host: &str, email_domain: &str) -> SieveLogin {
+    SieveLogin {
+        username: "u".into(),
+        password: Secret::new("p"),
+        imap_host: imap_host.into(),
+        email_domain: email_domain.into(),
+        extra_root_cert: None,
+        port_override: None,
+    }
+}
+
+/// #1415: the oracle is the Public Suffix List's facts (`co.uk`, `com.au`,
+/// `co.jp` and `herokuapp.com` are public suffixes, so the names below them
+/// are separate registrants), written out by hand, never computed with
+/// `org::known_registrable_domain`.
+#[test]
+fn srv_targets_never_cross_a_public_suffix() {
+    // (IMAP host, email domain, SRV target, may it get the password?)
+    let table: &[(&str, &str, &str, bool)] = &[
+        // A registrable domain under a two-label suffix.
+        ("example.co.uk", "example.co.uk", "evil.co.uk", false),
+        ("example.co.uk", "example.co.uk", "x.co.uk", false),
+        ("example.co.uk", "example.co.uk", "co.uk", false),
+        (
+            "example.co.uk",
+            "example.co.uk",
+            "sieve.example.co.uk",
+            true,
+        ),
+        ("example.co.uk", "example.co.uk", "EVIL.CO.UK.", false),
+        ("example.co.uk", "example.co.uk", "notexample.co.uk", false),
+        (
+            "example.co.uk",
+            "example.co.uk",
+            "example.co.uk.evil.net",
+            false,
+        ),
+        (
+            "imap.example.co.uk",
+            "example.net",
+            "sieve.example.co.uk",
+            true,
+        ),
+        (
+            "imap.example.co.uk",
+            "example.net",
+            "sieve.other.co.uk",
+            false,
+        ),
+        ("imap.example.co.uk", "example.net", "example.co.uk", true),
+        (
+            "Imap.Example.Co.Uk.",
+            "example.net",
+            "SIEVE.example.co.uk.",
+            true,
+        ),
+        // A private suffix our lists miss, under a listed TLD: the
+        // registrable domain they give (`pythonanywhere.com`) spans tenants,
+        // so only the IMAP host's parent counts (#1553 review).
+        (
+            "mail.alice.pythonanywhere.com",
+            "example.net",
+            "mallory.pythonanywhere.com",
+            false,
+        ),
+        (
+            "mail.alice.pythonanywhere.com",
+            "example.net",
+            "pythonanywhere.com",
+            false,
+        ),
+        (
+            "mail.alice.pythonanywhere.com",
+            "example.net",
+            "sieve.alice.pythonanywhere.com",
+            true,
+        ),
+        ("mail.example.waw.pl", "example.net", "evil.waw.pl", false),
+        ("mail.example.waw.pl", "example.net", "waw.pl", false),
+        // Never wider than the parent: a sibling of the parent isn't trusted.
+        (
+            "imap.mail.example.com",
+            "example.net",
+            "sieve.example.com",
+            false,
+        ),
+        (
+            "imap.mail.example.com",
+            "example.net",
+            "sieve.mail.example.com",
+            true,
+        ),
+        (
+            "Imap.Example.Co.Uk.",
+            "example.net",
+            "imap.example.co.uk",
+            true,
+        ),
+        (
+            "Imap.Example.Co.Uk.",
+            "example.net",
+            "sieve.other.co.uk",
+            false,
+        ),
+        ("example.com.au", "example.net", "evil.com.au", false),
+        ("example.co.jp", "example.net", "evil.co.jp", false),
+        ("example.co.nz", "example.net", "evil.co.nz", false),
+        ("example.com.br", "example.net", "evil.com.br", false),
+        (
+            "mail.example.co.za",
+            "example.net",
+            "sieve.example.co.za",
+            true,
+        ),
+        // Tenants of a shared hosting suffix.
+        (
+            "tenant.herokuapp.com",
+            "example.net",
+            "mallory.herokuapp.com",
+            false,
+        ),
+        (
+            "tenant.herokuapp.com",
+            "example.net",
+            "x.herokuapp.com",
+            false,
+        ),
+        (
+            "tenant.herokuapp.com",
+            "example.net",
+            "herokuapp.com",
+            false,
+        ),
+        (
+            "tenant.herokuapp.com",
+            "example.net",
+            "tenant.herokuapp.com.",
+            true,
+        ),
+        // An IMAP host that is itself a suffix covers only itself.
+        ("co.uk", "example.net", "co.uk", true),
+        ("co.uk", "example.net", "a.co.uk", false),
+        ("herokuapp.com", "example.net", "herokuapp.com", true),
+        ("herokuapp.com", "example.net", "a.herokuapp.com", false),
+        // No known registrable domain: only the IMAP host (fail closed).
+        (
+            "mail.tenant.herokuapp.com",
+            "example.net",
+            "mail.tenant.herokuapp.com",
+            true,
+        ),
+        (
+            "mail.tenant.herokuapp.com",
+            "example.net",
+            "sieve.tenant.herokuapp.com",
+            false,
+        ),
+        (
+            "mail.tenant.herokuapp.com",
+            "example.net",
+            "tenant.herokuapp.com",
+            false,
+        ),
+        ("imap.example.fr", "example.net", "imap.example.fr", true),
+        ("imap.example.fr", "example.net", "sieve.example.fr", false),
+        ("a.run.app", "example.net", "b.run.app", false),
+        ("x.a.run.app", "example.net", "y.a.run.app", false),
+        (
+            "bucket.s3.amazonaws.com",
+            "example.net",
+            "other.s3.amazonaws.com",
+            false,
+        ),
+        // The address's domain, whatever the IMAP host.
+        (
+            "imap.provider.example.org",
+            "example.com",
+            "sieve.example.com",
+            true,
+        ),
+        (
+            "tenant.herokuapp.com",
+            "example.com",
+            "sieve.example.com",
+            true,
+        ),
+        ("imap.example.fr", "Example.COM.", "sieve.example.com", true),
+        ("imap.example.fr", "example.com", "notexample.com", false),
+        // An address's domain that is a suffix counts only exactly.
+        ("imap.example.org", "herokuapp.com", "herokuapp.com", true),
+        (
+            "imap.example.org",
+            "herokuapp.com",
+            "x.herokuapp.com",
+            false,
+        ),
+        ("imap.example.org", "co.uk", "evil.co.uk", false),
+        ("imap.example.org", "info.pl", "evil.info.pl", false),
+        ("imap.example.org", "", "example.org", true),
+        ("imap.example.org", "", "evil.example.net", false),
+        // An IP address trusts only itself.
+        ("192.0.2.1", "example.net", "192.0.2.1", true),
+        ("192.0.2.1", "example.net", "192.0.2.2", false),
+        ("192.0.2.1", "example.net", "1.192.0.2.1", false),
+        // Nothing at all.
+        ("imap.example.org", "example.com", "", false),
+        ("imap.example.org", "example.com", ".", false),
+        ("imap.example.org", "example.com", ".example.com.", false),
+        ("imap.example.org", "example.com", "a..example.com", false),
+        ("imap.example.org", "example.com", "..", false),
+    ];
+    for &(imap, domain, target, want) in table {
+        assert_eq!(
+            trusted_target(target, &sieve_login(imap, domain)),
+            want,
+            "IMAP host {imap:?}, email domain {domain:?}, target {target:?}"
+        );
+    }
+}
+
+/// Answers one SRV query name with a fixed message.
+struct OneSrv(&'static str, Vec<u8>);
+
+impl OneSrv {
+    fn example_com(answer: Vec<u8>) -> Self {
+        OneSrv("_sieve._tcp.example.com", answer)
+    }
+}
 
 impl DnsResolver for OneSrv {
     fn query(&self, name: &str, rtype: RecordType) -> impl Future<Output = Option<Vec<u8>>> + Send {
-        let answer =
-            (name == "_sieve._tcp.example.com" && rtype == RecordType::Srv).then(|| self.0.clone());
+        let answer = (name == self.0 && rtype == RecordType::Srv).then(|| self.1.clone());
         std::future::ready(answer)
     }
+}
+
+/// #1415: a forged SRV answer under `co.uk` never gets the password, and a
+/// refused first record doesn't hide a later trusted one.
+#[tokio::test]
+async fn endpoints_skip_a_target_across_a_public_suffix() {
+    let l = sieve_login("example.co.uk", "example.co.uk");
+    let name = "_sieve._tcp.example.co.uk";
+    let evil = OneSrv(
+        name,
+        build::response(
+            name,
+            RecordType::Srv,
+            0,
+            &[build::srv(0, 0, 4190, "evil.co.uk.")],
+        ),
+    );
+    assert_eq!(
+        endpoints(&evil, &l).await,
+        [("example.co.uk".to_string(), 4190)]
+    );
+    let mixed = OneSrv(
+        name,
+        build::response(
+            name,
+            RecordType::Srv,
+            0,
+            &[
+                build::srv(0, 0, 4190, "evil.co.uk."),
+                build::srv(10, 0, 2000, "sieve.example.co.uk."),
+            ],
+        ),
+    );
+    assert_eq!(
+        endpoints(&mixed, &l).await,
+        [
+            ("sieve.example.co.uk".to_string(), 2000),
+            ("example.co.uk".to_string(), 4190)
+        ]
+    );
+}
+
+/// #1553 review: an IMAP host written with a trailing dot, named by the SRV
+/// answer on port 4190, is one server, tried (and sent the password) once.
+#[tokio::test]
+async fn endpoints_list_a_dotted_imap_host_once() {
+    let l = sieve_login("imap.example.co.uk.", "example.co.uk");
+    let name = "_sieve._tcp.example.co.uk";
+    let same = OneSrv(
+        name,
+        build::response(
+            name,
+            RecordType::Srv,
+            0,
+            &[build::srv(0, 0, 4190, "IMAP.example.co.uk.")],
+        ),
+    );
+    assert_eq!(
+        endpoints(&same, &l).await,
+        [("imap.example.co.uk".to_string(), 4190)]
+    );
 }
 
 #[tokio::test]
@@ -356,7 +643,7 @@ async fn endpoints_try_srv_then_the_imap_host() {
         endpoints(&NoDns, &l).await,
         [("imap.example.com".to_string(), 4190)]
     );
-    let good = OneSrv(build::response(
+    let good = OneSrv::example_com(build::response(
         "_sieve._tcp.example.com",
         RecordType::Srv,
         0,
@@ -369,7 +656,7 @@ async fn endpoints_try_srv_then_the_imap_host() {
             ("imap.example.com".to_string(), 4190)
         ]
     );
-    let evil = OneSrv(build::response(
+    let evil = OneSrv::example_com(build::response(
         "_sieve._tcp.example.com",
         RecordType::Srv,
         0,

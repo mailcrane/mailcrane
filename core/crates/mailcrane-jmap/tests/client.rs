@@ -221,3 +221,68 @@ async fn a_cross_organisation_session_asking_for_credentials_gets_none() {
         "{requests:?}"
     );
 }
+
+/// #1189: the entered server redirects discovery to the same host on
+/// another port, where another tenant or service may listen. That hop gets
+/// no `Authorization` header, and discovery fails with `InvalidUrl` (the
+/// server's address is the problem), not `Unauthorized`.
+#[tokio::test]
+async fn a_redirect_to_another_port_never_gets_the_credentials() {
+    let other = FakeJmap::builder()
+        .user("alice@example.org", "app-password")
+        .start()
+        .await
+        .expect("other server");
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "app-password")
+        .redirect_session_to_host(&format!("localhost:{}", other.addr().port()))
+        .start()
+        .await
+        .expect("server");
+    let cfg = ClientConfig {
+        timeout: HANG_GUARD,
+        extra_roots: vec![
+            server.root_cert_der().to_vec(),
+            other.root_cert_der().to_vec(),
+        ],
+    };
+    let err = discover(&server.base_url(), &alice(), &cfg)
+        .await
+        .expect_err("another port");
+    assert_eq!(err, JmapError::InvalidUrl);
+    let entered = server.requests().await;
+    assert!(
+        entered.iter().all(|r| r.path == "/.well-known/jmap"),
+        "{entered:?}"
+    );
+    let elsewhere = other.requests().await;
+    assert!(
+        !elsewhere.is_empty(),
+        "the redirect was followed: {elsewhere:?}"
+    );
+    assert!(
+        elsewhere.iter().all(|r| !r.authorized),
+        "credentials went to another port: {elsewhere:?}"
+    );
+}
+
+/// #1189: an absolute redirect to the entered host and port keeps the
+/// credentials on every hop, as before.
+#[tokio::test]
+async fn a_redirect_on_the_entered_port_keeps_the_credentials() {
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "app-password")
+        .redirect_session_to_host("localhost")
+        .start()
+        .await
+        .expect("server");
+    let session = discover(&server.base_url(), &alice(), &config(&server))
+        .await
+        .expect("session");
+    assert_eq!(
+        session.api_url.as_str(),
+        format!("{}/api", server.base_url())
+    );
+    let requests = server.requests().await;
+    assert!(requests.iter().all(|r| r.authorized), "{requests:?}");
+}

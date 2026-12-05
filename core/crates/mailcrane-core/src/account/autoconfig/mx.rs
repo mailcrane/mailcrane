@@ -37,7 +37,7 @@ use super::{
 /// a tenant may start at any depth. Suffixes we don't list (`waw.pl`,
 /// `pythonanywhere.com`) aren't caught: that gap closes only with the Public
 /// Suffix List (see `mailcrane_mime::org`, #1263).
-pub(super) fn is_suffix(d: &str) -> bool {
+pub(crate) fn is_suffix(d: &str) -> bool {
     let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
     org::is_listed_suffix(&d) || auth::is_multi_part_suffix(&d) || org::under_nested_hosting(&d)
 }
