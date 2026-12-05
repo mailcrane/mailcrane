@@ -377,6 +377,37 @@ fn sanitize_big_shallow_script_keeps_the_html() -> R {
     Ok(())
 }
 
+/// #1336: the same under an unclosed SVG `<foreignObject>`: the tags in
+/// the stylesheet there don't count either.
+#[test]
+fn sanitize_big_style_under_a_foreign_object_keeps_the_html() -> R {
+    let html = read_fixture("shallow-foreign-object-big-style.html")?;
+    let out = run(&html, false);
+    assert!(
+        !out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("<p>The week in review</p>"));
+    Ok(())
+}
+
+/// #1336 self-review: html5ever closes the `<foreignObject>` the model
+/// keeps open, so the `<style>` after it is SVG and its `<div>`s nest; the
+/// nesting still counts.
+#[test]
+fn sanitize_deep_style_after_a_closed_foreign_object_falls_back() -> R {
+    let html = read_fixture("deep-style-after-a-closed-foreign-object.html")?;
+    let out = run(&html, false);
+    assert!(
+        out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("deep text"));
+    Ok(())
+}
+
 /// #1359: an `<a>` inside a `<select>` takes the old `<a>` out of the middle
 /// of the stack while what it holds stays open; the nesting still counts.
 #[test]

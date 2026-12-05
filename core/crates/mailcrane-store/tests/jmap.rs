@@ -375,7 +375,9 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
     {
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "DROP TABLE snippet_repairs;
+            "ALTER TABLE drafts DROP COLUMN retired_by_op;
+             DROP TABLE moved_into_unsynced; DROP TABLE moved_bodies;
+             DROP TABLE snippet_repairs;
              ALTER TABLE folders DROP COLUMN first_sync_failures;
              PRAGMA user_version = 49;",
         )?;

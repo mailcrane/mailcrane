@@ -161,9 +161,15 @@ struct State {
     pushes: Vec<FakePush>,
     /// If set, every `expires` a client asks for becomes this.
     push_expiry_cap: Option<String>,
+    /// Mailbox changes made elsewhere; the Mailbox state string is
+    /// `mb-state-<1 + this>` (#1431).
+    mailbox_changes: u64,
 }
 
 impl State {
+    fn mailbox_state(&self) -> String {
+        format!("mb-state-{}", self.mailbox_changes.saturating_add(1))
+    }
     fn email_state(&self) -> String {
         format!("e{}", self.version)
     }
@@ -433,6 +439,50 @@ impl FakeJmap {
     /// The mailboxes as they are now, after any `Mailbox/set`.
     pub fn mailboxes(&self) -> Vec<FakeMailbox> {
         lock(&self.state).mailboxes.clone()
+    }
+
+    /// Renames or moves mailbox `id` as another client would (#1431): its
+    /// id stays (RFC 8621 §2) and the Mailbox state changes. Returns whether
+    /// it exists.
+    pub fn rename_mailbox(&self, id: &str, name: &str, parent_id: Option<&str>) -> bool {
+        let mut state = lock(&self.state);
+        let Some(m) = state.mailboxes.iter_mut().find(|m| m.id == id) else {
+            return false;
+        };
+        m.name = name.into();
+        m.parent_id = parent_id.map(Into::into);
+        state.mailbox_changes += 1;
+        true
+    }
+
+    /// Destroys mailbox `id` as another client would (#1431): it leaves the
+    /// list and its emails leave it; the Mailbox state changes. Returns
+    /// whether it existed.
+    pub fn remove_mailbox(&self, id: &str) -> bool {
+        let mut state = lock(&self.state);
+        let before = state.mailboxes.len();
+        state.mailboxes.retain(|m| m.id != id);
+        if state.mailboxes.len() == before {
+            return false;
+        }
+        for e in &mut state.emails {
+            e.mailboxes.remove(id);
+        }
+        state.mailbox_changes += 1;
+        true
+    }
+
+    /// Creates a mailbox as another client would (#1431), with a new id
+    /// never used before; the Mailbox state changes.
+    pub fn add_mailbox(&self, id: &str, name: &str, parent_id: Option<&str>) {
+        let mut state = lock(&self.state);
+        state.mailboxes.push(FakeMailbox {
+            id: id.into(),
+            name: name.into(),
+            role: None,
+            parent_id: parent_id.map(Into::into),
+        });
+        state.mailbox_changes += 1;
     }
 
     pub fn builder() -> FakeJmapBuilder {
@@ -1135,7 +1185,7 @@ fn method_responses(
                     })
                 })
                 .collect();
-            json!(["Mailbox/get", {"accountId": "A1", "state": "mb-state-1", "list": list, "notFound": []}, id])
+            json!(["Mailbox/get", {"accountId": "A1", "state": state.mailbox_state(), "list": list, "notFound": []}, id])
         }
         "Identity/get" => json!(["Identity/get", {
             "accountId": "A1", "state": "i1", "notFound": [],
@@ -1325,7 +1375,12 @@ async fn jmap_response(
             String::new(),
             Some("/jmap/session"),
         ),
-        "/.well-known/jmap" | "/jmap/session" => reply(StatusCode::OK, session(&config), None),
+        "/.well-known/jmap" | "/jmap/session" => {
+            // `Fault::HoldOnce` with the path: a login held before it's
+            // answered (#1416).
+            hold_if_asked(&config, path.as_bytes()).await;
+            reply(StatusCode::OK, session(&config), None)
+        }
         p if p.starts_with("/download/A1/") => {
             let blob = p.trim_start_matches("/download/A1/").split('/').next();
             let state = lock(&config.state);
@@ -1671,7 +1726,7 @@ fn mailbox_set(state: &mut State, args: &Value, id: &str) -> Value {
         }
     }
     json!(["Mailbox/set", {
-        "accountId": "A1", "oldState": "mb-state-1", "newState": "mb-state-1",
+        "accountId": "A1", "oldState": state.mailbox_state(), "newState": state.mailbox_state(),
         "created": created, "notCreated": not_created,
         "updated": updated, "notUpdated": not_updated,
         "destroyed": destroyed, "notDestroyed": not_destroyed

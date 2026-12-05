@@ -117,14 +117,21 @@ pub fn delete_draft(db_path: String, draft_id: i64) -> Result<(), DraftFailure> 
     Ok(drafts::delete_draft(&store, DraftId(draft_id), now())?)
 }
 
-/// The account's drafts, most recently changed first.
+/// The account's drafts, most recently changed first. Not those going with
+/// a queued delete or move of their copy (#1476): the user deleted them.
 #[uniffi::export]
 pub fn list_drafts(db_path: String, account_id: i64) -> Result<Vec<DraftSummary>, DraftFailure> {
-    let list = open(&db_path)?
-        .list_drafts(AccountId(account_id))
+    let store = open(&db_path)?;
+    let account = AccountId(account_id);
+    let list = store
+        .list_drafts(account)
+        .map_err(|_| DraftFailure::Storage)?;
+    let retiring = store
+        .retiring_drafts(account)
         .map_err(|_| DraftFailure::Storage)?;
     Ok(list
         .into_iter()
+        .filter(|d| !retiring.contains(&d.id))
         .map(|d| DraftSummary {
             id: d.id.0,
             to: one_line(&d.fields.to.join(", ")),
@@ -303,6 +310,94 @@ line two
             .expect("queued");
         let id = crate::outbox::edit_outbox(path.clone(), outbox).expect("edit");
         assert_eq!(get_draft(path, id).expect("read"), draft);
+    }
+
+    #[test]
+    fn a_draft_whose_copy_is_being_deleted_is_not_listed() {
+        // #1476: deleted from the Drafts folder, it leaves Local drafts at
+        // once, though the draft row goes only once the server has done it.
+        use mailcrane_store::{
+            DraftFields, Flags, FolderRole, NewFolder, NewMessageHeader, OpKind, OpMessage,
+            ServerCopy,
+        };
+        let (_dir, path, account) = setup();
+        let store = Store::open(&path).expect("store");
+        let folder = |name: &str, role| {
+            store
+                .upsert_folder(&NewFolder {
+                    account_id: AccountId(account),
+                    remote_name: name.into(),
+                    display_name: name.into(),
+                    delimiter: Some("/".into()),
+                    role: Some(role),
+                    uidvalidity: Some(1),
+                    uidnext: Some(10),
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+        };
+        let drafts = folder("Drafts", FolderRole::Drafts);
+        let trash = folder("Trash", FolderRole::Trash);
+        let message = store
+            .upsert_message_header(&NewMessageHeader {
+                folder_id: drafts,
+                uid: 1,
+                message_id_header: Some("a@example.org".into()),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: "Plans".into(),
+                from_name: None,
+                from_addr: None,
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: 1,
+                internal_date: 1,
+                size: 10,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+            })
+            .expect("message");
+        let id = store
+            .import_draft(
+                AccountId(account),
+                &DraftFields::default(),
+                "a@example.org",
+                ServerCopy {
+                    folder: drafts,
+                    uid: 1,
+                },
+                false,
+                1,
+            )
+            .expect("draft");
+        let listed = |path: &str| -> Vec<i64> {
+            list_drafts(path.into(), account)
+                .expect("list")
+                .iter()
+                .map(|d| d.id)
+                .collect()
+        };
+        assert_eq!(listed(&path), vec![id.0]);
+        store
+            .queue_op(
+                AccountId(account),
+                OpKind::Move,
+                drafts,
+                Some(trash),
+                &[OpMessage {
+                    message_id: message,
+                    uid: 1,
+                }],
+                1,
+            )
+            .expect("queued");
+        assert!(listed(&path).is_empty());
     }
 
     #[test]

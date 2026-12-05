@@ -260,6 +260,13 @@ private class FakeMessageCore(
         contentId: String,
     ): InlinePart? = parts[contentId]
 
+    // The messages the screen closed (#1514).
+    val closed = mutableListOf<Long>()
+
+    override fun closeMessage(messageId: Long) {
+        closed += messageId
+    }
+
     val actions = mutableListOf<MessageAction>()
     var actionFailure: ActionFailure? = null
     var unsubscribe: UnsubscribeInfo? = null
@@ -1563,6 +1570,25 @@ class MessageViewModelTest {
             } finally {
                 cache.deleteRecursively()
             }
+        }
+
+    @Test
+    fun leavingTheMessageDropsTheCoresDecryptedCopyOffTheMainThread() =
+        runTest {
+            // #1514: the core keeps a decrypted message while it's read; leaving the screen drops it.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core = core)
+            val released = mutableListOf<() -> Unit>()
+            vm.closeDecryptedAttachments(release = { released += it }) { it.deleteRecursively() }
+            assertEquals("not on the calling thread", emptyList<Long>(), core.closed)
+            released.forEach { it() }
+            assertEquals(listOf(ID), core.closed)
+            // With nothing decrypted on disk, closing again still tells the core (a rotation, then a back).
+            vm.closeDecryptedAttachments(release = { it() }) { it.deleteRecursively() }
+            assertEquals(listOf(ID, ID), core.closed)
+            // A rotation keeps it: the new screen reads the message again at once.
+            vm.closeDecryptedAttachments(keepOpened = true, release = { it() }) { it.deleteRecursively() }
+            assertEquals(listOf(ID, ID), core.closed)
         }
 
     @Test

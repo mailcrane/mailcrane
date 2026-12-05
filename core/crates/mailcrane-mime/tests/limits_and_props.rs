@@ -528,6 +528,27 @@ proptest! {
         prop_assert_eq!(attachments_of(&raw), reference);
     }
 
+    /// #1609: every file `parse_message` lists, inline or attached, is
+    /// listed once and can be saved through `attachment_part`.
+    #[test]
+    fn every_listed_file_is_listed_once_and_can_be_saved(
+        mixed in any::<bool>(),
+        parts in proptest::collection::vec(gen_part(), 0..40),
+    ) {
+        let raw = gen_message(if mixed { "mixed" } else { "related" }, &parts);
+        let Ok(parsed) = parse_message(&raw) else {
+            return Ok(());
+        };
+        let mut ids: Vec<&str> = parsed.attachments.iter().map(|a| a.part_id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        prop_assert_eq!(ids.len(), parsed.attachments.len(), "a part is listed twice");
+        for info in &parsed.attachments {
+            let found = attachment_part(&raw, &info.part_id);
+            prop_assert!(matches!(found, Ok(Some(_))), "{} can't be saved", info.part_id);
+        }
+    }
+
     /// #1377: every entry of `inline_parts` is what `inline_part` finds
     /// for that id, every Content-ID of the message has its one entry, and
     /// an id that isn't there finds nothing in either.

@@ -323,6 +323,44 @@ async fn server_search_returns_stored_matches_found_by_body_text() {
     assert_eq!(found.matches, [trip]);
 }
 
+/// #1404: `in:spam` asks the server of a folder with the Spam role whatever
+/// it is called, as local search finds it; another role's keyword doesn't.
+#[tokio::test]
+async fn server_search_asks_a_folder_named_by_its_role() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "Noon?")])
+        .folder("Bulk", vec![raw("Offer", "A zebrafish for sale")])
+        .special_use("Bulk", "\\Junk")
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, _) = setup(&imap, &store).await;
+    let bulk = store
+        .list_folders(account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.remote_name == "Bulk")
+        .map(|f| f.id)
+        .expect("bulk");
+    let mut session = connect(&imap).await;
+    FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default())
+        .sync_folder(bulk)
+        .await
+        .expect("sync");
+    session.logout().await;
+    let offer = id_of(&store, bulk, 1);
+
+    let found = server_search(&imap, &store, account, bulk, "zebrafish in:spam").await;
+    assert!(found.asked);
+    assert_eq!(found.matches, [offer]);
+    let found = server_search(&imap, &store, account, bulk, "zebrafish in:junk").await;
+    assert_eq!(found.matches, [offer]);
+    let found = server_search(&imap, &store, account, bulk, "zebrafish in:trash").await;
+    assert_eq!(found, ServerSearch::default());
+}
+
 /// #1339: a message delivered after the last sync, matched by a word in its
 /// body, is stored and returned.
 #[tokio::test]

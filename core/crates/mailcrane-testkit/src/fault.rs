@@ -60,6 +60,18 @@ pub enum Fault {
     /// the EXISTS line out. The mailbox itself is unchanged. Only once per
     /// server (#1496).
     SelectExistsOnce(Option<String>),
+    /// IMAP: the first successful SELECT or EXAMINE (on any connection) that
+    /// closes the folder selected before, the same one or another, and so
+    /// starts with `* OK [CLOSED]` (QRESYNC enabled, RFC 7162 §3.2.11),
+    /// sends these raw lines (each ending in CRLF) before that `[CLOSED]`, as
+    /// a server's still-pending answers for the folder being closed. The
+    /// mailbox itself is unchanged. Only once per server; several of them
+    /// (with different lines) fire in the order given, one per closing
+    /// SELECT (#1624).
+    BeforeClosedOnce(String),
+    /// IMAP: LOGOUT is answered with the untagged `* BYE` only (RFC 9051
+    /// §6.1.3), and the connection then closes before the tagged `OK` (#1625).
+    CloseAfterLogoutBye,
     /// IMAP: the first command (on any connection) whose line contains
     /// `text`, ignoring case, is carried out as usual, but extra untagged
     /// responses come before the usual reply, so the answer holds `count`
@@ -82,7 +94,9 @@ pub enum Fault {
         flags: usize,
     },
     /// IMAP: the first command whose line contains `text`, ignoring case;
-    /// JMAP: the first API request whose body contains `text`. The server
+    /// JMAP: the first API request whose body contains `text`, or the first
+    /// authorised session request whose path contains it (such as
+    /// `/.well-known/jmap`, a login). The server
     /// waits on `hold` (see [`Hold`]), then carries it out as usual. Only
     /// once per server.
     HoldOnce {

@@ -16,6 +16,11 @@ fn the_configuration_is_googles() {
     assert_eq!(p.scopes, ["https://mail.google.com/"]);
     assert!(p.client_id.ends_with(".apps.googleusercontent.com"));
     assert_eq!(p.redirect_uri, "app.mailcrane:/oauth2redirect");
+    // #1508: RFC 7009 revocation at Google's published endpoint.
+    assert_eq!(
+        p.revocation_endpoint.as_ref().map(url::Url::as_str),
+        Some("https://oauth2.googleapis.com/revoke")
+    );
     assert_eq!(super::super::by_id("google"), Some(p));
     assert_eq!(super::super::by_id("example"), None);
 }

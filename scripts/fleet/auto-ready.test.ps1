@@ -120,6 +120,15 @@ $r = Invoke-AutoReady -Body "Closes #1`r`n  Self-review: done (1 finding, 0 fixe
 Check ($r.Ready) "an indented line, one finding, CRLF body: ready ($($r.Out))"
 $r = Invoke-AutoReady -Body 'Self-review: done (<n> findings, <m> fixed)'
 Check (-not $r.Ready) "the template's placeholder isn't a self-review ($($r.Out))"
+# #1615: the line may record the /code-review level, in either case; the numbers stay required.
+$r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (high, 8 findings, 6 fixed)"
+Check ($r.Ready) "a line with the level goes ready ($($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (High, 1 finding, 0 fixed)"
+Check ($r.Ready) "a capitalised level goes ready ($($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (high, <n> findings, <m> fixed)"
+Check (-not $r.Ready) "a level with the placeholder numbers isn't a self-review ($($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (skipped, 0 findings, 0 fixed)"
+Check (-not $r.Ready) "a word that isn't a level keeps it a draft ($($r.Out))"
 $r = Invoke-AutoReady -Body 'Closes #1' -Files @('docs/fleet.md', 'website/content/docs/faq.md', '.claude/agents/mailcrane-dev.md', 'docs/changelog.d/1.internal.md')
 Check ($r.Ready) "a docs-only PR goes ready without the line ($($r.Out))"
 $r = Invoke-AutoReady -Body 'Closes #1' -Files @('docs/fleet.md', 'scripts/fleet/merge.ps1')

@@ -227,6 +227,7 @@ async fn batches_save_whole_bodies_without_marking_anything_seen() {
             account_name: None,
             folder: Some(folder),
             folder_name: None,
+            folder_role: None,
             fts: Some("\"word17\"".into()),
             unread: false,
             flagged: false,

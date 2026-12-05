@@ -1,0 +1,19 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Logo in mixed
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <cidmixed@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mx"
+
+--mx
+Content-Type: text/html; charset=utf-8
+
+<p>Logo:</p><img src="cid:logo@example.org">
+--mx
+Content-Type: image/png
+Content-ID: <logo@example.org>
+Content-Transfer-Encoding: base64
+
+UE5HQllURVM=
+--mx--

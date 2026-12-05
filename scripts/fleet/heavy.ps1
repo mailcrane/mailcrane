@@ -199,6 +199,21 @@ function Stop-Tree([int] $Id) {
     return (-not (Get-Process -Id $Id -ErrorAction SilentlyContinue))
 }
 
+# One CIM query, tried 3 times 200 ms apart: WMI can fail for a moment on a busy machine, and one
+# failed read must not abort a run (#1636). $null when every try failed or found nothing. Tests set
+# MAILCRANE_HEAVY_CIM_FAIL to a class name (or *) to make every read of it fail.
+function Get-CimRetry([string] $Class, [string] $Filter) {
+    if ($env:MAILCRANE_HEAVY_CIM_FAIL -and ($Class -like $env:MAILCRANE_HEAVY_CIM_FAIL)) { return $null }
+    for ($try = 1; $try -le 3; $try++) {
+        try {
+            $found = if ($Filter) { Get-CimInstance $Class -Filter $Filter -ErrorAction Stop } else { Get-CimInstance $Class -ErrorAction Stop }
+            if ($found) { return $found }
+        } catch {}
+        if ($try -lt 3) { Start-Sleep -Milliseconds 200 }
+    }
+    return $null
+}
+
 # The direct children of a process, with their start times.
 function Get-Children([int] $Id) {
     @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $Id" -ErrorAction SilentlyContinue | ForEach-Object {
@@ -397,7 +412,10 @@ if ($Command[0] -eq '-Status') {
 }
 
 # --- A command. First, unless this is already the child: relaunch in a child powershell.exe ---
-$myParent = [int](Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+$me = Get-CimRetry Win32_Process "ProcessId = $PID"
+# Exit 3, "try later": nothing ran, so it must not read as the command failing (1).
+if (-not $me) { Write-Host "heavy: busy: couldn't read this run's parent process from WMI (3 tries); try later."; exit 3 }
+$myParent = [int]$me.ParentProcessId
 if ($env:MAILCRANE_HEAVY_PARENT -ne "$myParent") {
     # The child checks the marker against its own parent's id, so a value inherited from anywhere else
     # never makes a shell skip the relaunch.
@@ -524,20 +542,39 @@ $serverBuilds = Get-ServerBuilds $exe $arguments
 
 # Available memory in MB: free plus the standby cache Windows reclaims at once (#763). Tests point
 # MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
+# A reading of 0, or none, is unknown ($null), wherever it comes from (#1636): a perf counter can read 0
+# while it starts up, and a file being rewritten can read empty. Unknown is never taken as "none free".
 function Get-FreeMB {
     if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
-        return [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim()
+        $mb = 0
+        try { $mb = [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim() } catch {}
+        if ($mb -gt 0) { return $mb }
+        return $null
     }
-    $perf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction SilentlyContinue
-    if ($perf) { return [int]$perf.AvailableMBytes }
-    $os = Get-CimInstance Win32_OperatingSystem
-    return [int]($os.FreePhysicalMemory / 1024)
+    # The perf counter, 3 tries 500 ms apart (a 0 is retried: it can read 0 while it starts up). The
+    # OS's strict free memory understates what is usable (#763), so it stands in only when no try gave
+    # a reading: a perf class that can't be read, or one stuck at 0 (broken counters), never waits the
+    # whole maximum wait on an unknown reading.
+    for ($try = 1; $try -le 3; $try++) {
+        $perf = Get-CimRetry Win32_PerfFormattedData_PerfOS_Memory
+        if ($perf -and [int]$perf.AvailableMBytes -gt 0) { return [int]$perf.AvailableMBytes }
+        if ($try -lt 3) { Start-Sleep -Milliseconds 500 }
+    }
+    $os = Get-CimRetry Win32_OperatingSystem
+    if ($os -and [int]($os.FreePhysicalMemory / 1024) -gt 0) { return [int]($os.FreePhysicalMemory / 1024) }
+    return $null
 }
 
 # Free memory alone (without the standby cache), only for the messages: the coach compares both (#763).
+# Never throws; '?' when there is no reading.
 function Get-StrictFreeMB {
-    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) { return (Get-FreeMB) }
-    return [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
+    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) { $mb = Get-FreeMB }
+    else {
+        $os = Get-CimRetry Win32_OperatingSystem
+        $mb = if ($os) { [int]($os.FreePhysicalMemory / 1024) } else { $null }
+    }
+    if ($mb) { return $mb }
+    return '?'
 }
 
 function Exit-Busy([string] $Why) {
@@ -547,7 +584,7 @@ function Exit-Busy([string] $Why) {
 
 # Waits, without the mutex, until enough memory is free for a Gradle build.
 # Records a refusal for the coach (#809): time, seat, command class, available and needed MB.
-function Write-Refusal([int] $Available) {
+function Write-Refusal($Available) {
     try {
         # Tests point MAILCRANE_HEAVY_REFUSALS_FILE elsewhere, so they don't count.
         $file = $env:MAILCRANE_HEAVY_REFUSALS_FILE
@@ -558,23 +595,30 @@ function Write-Refusal([int] $Available) {
         }
         $kind = if ($isGradle) { 'gradle' } else { 'other' }
         $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { 'unknown' }
-        "$([DateTime]::UtcNow.ToString('o')),$seat,$kind,$Available,$minFree" | Add-Content -LiteralPath $file
+        # No reading is written as "unknown", never as an empty field the coach could take for 0 (#1636).
+        $shownAvailable = if ($null -eq $Available) { 'unknown' } else { $Available }
+        "$([DateTime]::UtcNow.ToString('o')),$seat,$kind,$shownAvailable,$minFree" | Add-Content -LiteralPath $file
     } catch {}
 }
 
 function Wait-ForMemory {
-    # Far below the gate at the start: refuse at once instead of waiting it out (#809).
-    $first = Get-FreeMB
-    if ($first -lt $minFree - $FailFastMarginMB) {
-        Write-Refusal $first
-        Write-Host ("heavy: not enough memory for a local build ({0:N1} GB available, needs {1:N1}): push and let CI compile (rule 99)." -f ($first / 1024), ($minFree / 1024))
-        exit 3
-    }
+    # Far below the gate on the first known reading: refuse at once instead of waiting it out (#809).
+    # An unknown reading never refuses (#1636): it waits, and the next known one is checked.
+    $checkedFar = $false
     while ($true) {
         $free = Get-FreeMB
-        if ($free -ge $minFree) { return }
-        if ([DateTime]::UtcNow -ge $deadline) { Write-Refusal $free; Exit-Busy "memory ($free MB available, $needs $minFree MB)" }
-        Write-Host "heavy: waiting for memory: $free MB available ($(Get-StrictFreeMB) MB free), $needs $minFree MB. Using the most:"
+        if (-not $checkedFar -and $null -ne $free) {
+            $checkedFar = $true
+            if ($free -lt $minFree - $FailFastMarginMB) {
+                Write-Refusal $free
+                Write-Host ("heavy: not enough memory for a local build ({0:N1} GB available, needs {1:N1}): push and let CI compile (rule 99)." -f ($free / 1024), ($minFree / 1024))
+                exit 3
+            }
+        }
+        if ($null -ne $free -and $free -ge $minFree) { return }
+        $shown = if ($null -eq $free) { 'no reading of available memory' } else { "$free MB available" }
+        if ([DateTime]::UtcNow -ge $deadline) { Write-Refusal $free; Exit-Busy "memory ($shown, $needs $minFree MB)" }
+        Write-Host "heavy: waiting for memory: $shown ($(Get-StrictFreeMB) MB free), $needs $minFree MB. Using the most:"
         Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
             Write-Host ("heavy:   {0,-24} {1,6} MB (pid {2})" -f $_.ProcessName, [int]($_.WorkingSet64 / 1MB), $_.Id)
         }
@@ -600,7 +644,7 @@ if ($isCargo -and -not $env:RUSTC_WRAPPER -and (Get-Command sccache -ErrorAction
 # has ended, after stopping anything the run left behind.
 $myStart = Get-StartTicks $PID
 $parentStart = Get-StartTicks $myParent
-$caller = [int](Get-CimInstance Win32_Process -Filter "ProcessId = $myParent" -ErrorAction SilentlyContinue).ParentProcessId
+$caller = [int](Get-CimRetry Win32_Process "ProcessId = $myParent").ParentProcessId
 $callerStart = if ($caller -gt 0) { Get-StartTicks $caller } else { [long]0 }
 if ($callerStart -le 0) { $caller = 0 }
 Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
@@ -640,13 +684,34 @@ if ($isGradle) {
     $resolved = Resolve-Path -LiteralPath $gradlewArg -ErrorAction SilentlyContinue
     $gradlewPath = if ($resolved) { $resolved.Path } else { $gradlewArg }
 }
+$recordWarned = $false
 function Write-Records {
     $record = [pscustomobject]@{
         pid = $PID; pidStart = $myStart; parentPid = $myParent; parentStart = $parentStart
         seat = Get-Seat; dir = Get-WorkDir; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
     } | ConvertTo-Json -Compress
-    if ($script:have1) { Set-Content -Encoding utf8 -LiteralPath $lockPath -Value $record }
-    if ($script:have2) { Set-Content -Encoding utf8 -LiteralPath $lockPath2 -Value $record }
+    # The record is bookkeeping for -Status, -Cancel and -Release; the mutex is the lock. A write that
+    # still fails after 5 tries is reported, and the run goes on (#1636).
+    $paths = @()
+    if ($script:have1) { $paths += $lockPath }
+    if ($script:have2) { $paths += $lockPath2 }
+    foreach ($path in $paths) {
+        for ($try = 1; $try -le 5; $try++) {
+            try { Set-Content -Encoding utf8 -LiteralPath $path -Value $record -ErrorAction Stop; break }
+            catch {
+                if ($try -eq 5) {
+                    # An older record left in place would name another holder to -Status, -Cancel and
+                    # -Release; removed, they see none. The file may be locked for that too.
+                    $why = $_.Exception.Message
+                    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                    if (-not $script:recordWarned) { Write-Host "heavy: couldn't record the holder ($why); running anyway as pid ${PID}. -Status, -Cancel and -Release may name an older holder or none: to stop this run, stop pid $PID." }
+                    $script:recordWarned = $true
+                    break
+                }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
 }
 function Release-Slots {
     Remove-LockIfOurs $PID $myStart
@@ -690,10 +755,13 @@ try {
                         $mutex2.ReleaseMutex()
                         $have1 = $true; break
                     }
-                    if ((Get-FreeMB) -ge $second) { $have1 = $true; $needMB = $second; break }
+                    # An unknown reading ($null) is not "enough": the slot is let go and the wait goes on.
+                    $freeNow = Get-FreeMB
+                    if ($null -ne $freeNow -and $freeNow -ge $second) { $have1 = $true; $needMB = $second; break }
                     $mutex1.ReleaseMutex()
                 } elseif (Wait-Mutex $mutex2 0) {
-                    if ((Get-FreeMB) -ge $second) { $have2 = $true; $needMB = $second; break }
+                    $freeNow = Get-FreeMB
+                    if ($null -ne $freeNow -and $freeNow -ge $second) { $have2 = $true; $needMB = $second; break }
                     $mutex2.ReleaseMutex()
                 }
                 if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holders) }
@@ -708,10 +776,12 @@ try {
         }
         $held = $true
         # Checked again while holding the slot: another job may have taken the memory meanwhile.
-        if ((Get-FreeMB) -lt $needMB) {
+        $freeNow = Get-FreeMB
+        if ($null -eq $freeNow -or $freeNow -lt $needMB) {
             Release-Slots
-            if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory (it dropped again under $needMB MB)" }
-            Write-Host 'heavy: memory dropped before starting; letting go and waiting again.'
+            $why = if ($null -eq $freeNow) { 'no reading of available memory' } else { "it dropped again under $needMB MB" }
+            if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($why)" }
+            Write-Host "heavy: memory before starting: $why; letting go and waiting again."
             Start-Sleep -Milliseconds ([int]($memoryPoll * 1000))
         }
     }

@@ -1486,10 +1486,12 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
         // 0040's outbox columns go too, so its re-run doesn't add them twice, and 0041's
         // table and trigger (#1156), which 0041 makes again, 0042's column (#1261), and 0043's table and triggers (#263), and 0044's (#1350), and 0045's columns (#1386),
         // and 0046's table and trigger (#1364), and 0047's table and column (#528),
-        // and 0048's table, triggers and columns (#527), and 0051's table (#1246).
+        // and 0048's table, triggers and columns (#527), and 0051's table (#1246), and 0053's column (#1476).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "DROP TABLE snippet_repairs;
+            "ALTER TABLE drafts DROP COLUMN retired_by_op;
+             DROP TABLE moved_into_unsynced; DROP TABLE moved_bodies;
+             DROP TABLE snippet_repairs;
              DROP TRIGGER outbox_bcc_copies_outbox_deleted;
              DROP TRIGGER outbox_bcc_copies_held_deleted;
              DROP TABLE outbox_bcc_copies;
@@ -1730,6 +1732,7 @@ fn every_reader_agrees_on_a_hidden_copy() -> R {
             account_name: None,
             folder: None,
             folder_name: None,
+            folder_role: None,
             fts: None,
             unread: false,
             flagged: false,

@@ -240,6 +240,42 @@ fn signed(part: &MessagePart<'_>, coverage: Coverage) -> Protection {
     })
 }
 
+/// The part ids ([`crate::AttachmentInfo::part_id`]) of `raw`'s PGP/MIME protocol parts, which
+/// are never the user's files (#1427): the first two children of every `multipart/encrypted`
+/// with RFC 3156 §4's protocol, well formed or not (swapped, a bad version, one child; a third
+/// one isn't §4's, so it stays a file), and the
+/// `application/pgp-signature` second child of every `multipart/signed` with §5's. Anywhere in
+/// the message's own structure, not only where [`protection`] looks; never inside an attached
+/// message (`message/rfc822`), which is a file of its own. Empty if `raw` can't be parsed.
+pub fn protocol_part_ids(raw: &[u8]) -> Vec<String> {
+    let Ok(message) = parse_limited(raw) else {
+        return Vec::new();
+    };
+    let root = message.root();
+    let mut ids = Vec::new();
+    // `parse_limited` caps the depth; a stack keeps the walk off the call stack anyway.
+    let mut parts = vec![root.root_part()];
+    while let Some(part) = parts.pop() {
+        // Only a multipart has children: an attached message's parts are never reached.
+        let children: Vec<MessagePart<'_>> = part.children().collect();
+        if part.is_content_type("multipart", "encrypted") && has_protocol(&part, ENCRYPTED_PROTOCOL)
+        {
+            ids.extend(children.iter().take(2).map(|c| c.id().to_string()));
+        } else if part.is_content_type("multipart", "signed")
+            && has_protocol(&part, SIGNED_PROTOCOL)
+        {
+            if let Some(signature) = children
+                .get(1)
+                .filter(|s| s.is_content_type("application", "pgp-signature"))
+            {
+                ids.push(signature.id().to_string());
+            }
+        }
+        parts.extend(children);
+    }
+    ids
+}
+
 fn has_protocol(part: &MessagePart<'_>, protocol: &str) -> bool {
     part.content_type()
         .and_then(|ct| ct.attribute("protocol"))

@@ -17,9 +17,14 @@ function Check([bool] $ok, [string] $what) {
 }
 
 # The fake gh: `api user` answers fleet-account; `issue view` prints the fixture file named by FAKE_ISSUE
-# (exit 1 when FAKE_ISSUE is "unreadable"). Every call is logged, to show that nothing is written.
+# (exit 1 when FAKE_ISSUE is "unreadable"). Every call is logged, to show that nothing is written. A log
+# write retries 10 times, 50 ms apart, then exits 97, so a lost line fails the run instead of hiding a call (#1634).
 Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value @'
-Add-Content -LiteralPath $env:FAKE_LOG -Value ($args -join ' ')
+$line = $args -join ' '
+for ($try = 1; $try -le 10; $try++) {
+    try { [IO.File]::AppendAllText($env:FAKE_LOG, "$line`r`n"); break } catch { Start-Sleep -Milliseconds 50 }
+}
+if ($try -gt 10) { [Console]::Error.WriteLine("fake: couldn't write the log ($line)"); exit 97 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'view') {
     if ($env:FAKE_ISSUE -eq 'unreadable') { exit 1 }

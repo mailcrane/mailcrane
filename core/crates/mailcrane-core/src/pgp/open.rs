@@ -25,6 +25,7 @@ use mailcrane_store::Store;
 use zeroize::Zeroizing;
 
 pub use mailcrane_mime::protected::Coverage;
+pub use mailcrane_pgp::Recipients;
 
 use super::{secret_key, PgpError};
 use crate::secret_at_rest::KeyWrap;
@@ -44,8 +45,9 @@ pub struct PublicKey<'a> {
     pub on_file: bool,
 }
 
-/// The user's secret keys, unwrapped, to decrypt with. Asked for only when a message is encrypted,
-/// so a signed message never raises a screen-lock prompt.
+/// The user's secret keys, unwrapped, to decrypt with. Asked for only when a message is encrypted
+/// to a public key, so a signed or password-only message never raises a screen-lock prompt, and
+/// only for the keys it names (#1433).
 pub struct Secrets {
     /// The keys that unwrapped.
     pub keys: Vec<SecretKeyMaterial>,
@@ -121,6 +123,8 @@ pub enum CannotDecrypt {
     OverLimit,
     /// It uses something this version doesn't support.
     Unsupported,
+    /// It's encrypted only with a password, which this version can't open (#1429).
+    PassphraseOnly,
     /// None of the user's keys that could be read decrypts it, and one of them is damaged (its
     /// stored copy can't be unwrapped or read).
     KeyDamaged,
@@ -196,13 +200,17 @@ impl fmt::Debug for Content {
 ///
 /// `from` is the From address shown with it. `keys` are the public keys to check signatures
 /// against; past [`MAX_VERIFIERS`], the keys on file come first (those whose user ids name `from`
-/// before the others), then the rest (those naming `from` first). `secrets` is asked
-/// for once, only if there's something to decrypt.
+/// before the others), then the rest (those naming `from` first).
+///
+/// `secrets` is asked for once per layer encrypted to a public key, with the recipients that layer
+/// names (RFC 9580 §5.1). It returns the user's keys among them, or every key when a recipient is
+/// anonymous; a key it gave for an earlier layer is kept, so it needn't give it again. It's never
+/// asked for a message that's only signed, damaged, or encrypted only with a password.
 pub fn open_protected(
     raw: &[u8],
     from: &str,
     keys: &[PublicKey<'_>],
-    secrets: &mut dyn FnMut() -> Secrets,
+    secrets: &mut dyn FnMut(&Recipients) -> Secrets,
 ) -> Option<Opened> {
     let protection = match protected::protection(raw) {
         Ok(Protection::None) | Err(ProtectionError::Mime(_)) => return None,
@@ -221,7 +229,8 @@ pub fn open_protected(
     let mut walk = Walk {
         verifiers: Verifiers::new(keys, from),
         secrets,
-        loaded: None,
+        loaded: Vec::new(),
+        missing: None,
         status: CryptoStatus {
             encryption: Encryption::None,
             signature: Signature::None,
@@ -235,8 +244,19 @@ pub fn open_protected(
     })
 }
 
+/// Whether `recipients` may be for the stored key whose public key is `public_key`: they're
+/// anonymous, they name one of its decryption keys ([`mailcrane_pgp::names_key`]), or the stored
+/// public key no longer parses (then it's tried as before #1433).
+pub fn may_be_for(recipients: &Recipients, public_key: &[u8]) -> bool {
+    recipients.anonymous
+        || mailcrane_pgp::public_key_info(public_key)
+            .map_or(true, |info| mailcrane_pgp::names_key(recipients, &info))
+}
+
 /// [`open_protected`] with the stored keys: every public key on file, and the secret keys unwrapped
-/// through `kw` (only if the message is encrypted). A secret key that's damaged is skipped.
+/// through `kw`: only the ones an encrypted layer may be for ([`may_be_for`]), each at most once. A
+/// message to a subkey the stored key doesn't bind for encryption (spec of #1433) unwraps nothing.
+/// A secret key that's damaged is skipped.
 pub fn open_stored(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -251,26 +271,43 @@ pub fn open_stored(
             on_file: true,
         })
         .collect();
-    let mut secrets = || {
+    // Fingerprints already unwrapped (or tried) for an earlier layer, with why one failed.
+    let mut tried: Vec<(&str, Option<CannotDecrypt>)> = Vec::new();
+    let mut secrets = |recipients: &Recipients| {
         let mut out = Secrets {
             keys: Vec::new(),
             missing: None,
         };
         for row in rows.iter().filter(|row| row.wrapped.is_some()) {
-            match secret_key(store, kw, &row.fingerprint) {
-                Ok(key) => out.keys.push(key),
-                Err(PgpError::KeysUnavailable) => {
-                    out.missing = first_reason(out.missing, CannotDecrypt::KeysUnavailable);
+            if !may_be_for(recipients, &row.public_key) {
+                continue;
+            }
+            // Loaded for an earlier layer, or failed then: say again why, for this layer.
+            if let Some((_, failed)) = tried.iter().find(|(f, _)| *f == row.fingerprint) {
+                if let Some(reason) = *failed {
+                    out.missing = first_reason(out.missing, reason);
                 }
+                continue;
+            }
+            let failed = match secret_key(store, kw, &row.fingerprint) {
+                Ok(key) => {
+                    out.keys.push(key);
+                    None
+                }
+                Err(PgpError::KeysUnavailable) => Some(CannotDecrypt::KeysUnavailable),
                 Err(PgpError::AuthenticationRequired) => {
-                    out.missing = first_reason(out.missing, CannotDecrypt::AuthenticationRequired);
+                    Some(CannotDecrypt::AuthenticationRequired)
                 }
                 Err(e) => {
                     // Error codes only (AGENTS.md §4.4): the error names no key.
                     tracing::warn!(error = %e, "secret key skipped");
-                    out.missing = first_reason(out.missing, CannotDecrypt::KeyDamaged);
+                    Some(CannotDecrypt::KeyDamaged)
                 }
+            };
+            if let Some(reason) = failed {
+                out.missing = first_reason(out.missing, reason);
             }
+            tried.push((&row.fingerprint, failed));
         }
         out
     };
@@ -293,8 +330,11 @@ fn first_reason(have: Option<CannotDecrypt>, new: CannotDecrypt) -> Option<Canno
 
 struct Walk<'k, 's> {
     verifiers: Verifiers<'k>,
-    secrets: &'s mut dyn FnMut() -> Secrets,
-    loaded: Option<Secrets>,
+    secrets: &'s mut dyn FnMut(&Recipients) -> Secrets,
+    /// The secret keys loaded so far, one per fingerprint.
+    loaded: Vec<SecretKeyMaterial>,
+    /// Why some keys the current layer may be for couldn't be loaded ([`first_reason`]).
+    missing: Option<CannotDecrypt>,
     status: CryptoStatus,
 }
 
@@ -436,23 +476,22 @@ impl Walk<'_, '_> {
         None
     }
 
-    /// Decrypts `message`. The secret keys are loaded once, and only for a message that's
-    /// encrypted and readable: a signed-only or damaged block never raises a screen-lock prompt.
+    /// Decrypts `message`. Who it's encrypted to is read from its packet headers first, so a
+    /// signed-only, damaged or password-only block never raises a screen-lock prompt, and only the
+    /// keys it names are asked for (#1429, #1433). Keys loaded for an earlier layer are kept.
     fn decrypt(&mut self, message: &[u8]) -> Result<Zeroizing<Vec<u8>>, MessageError> {
-        let decrypted = match &self.loaded {
-            Some(secrets) => {
-                let keys: Vec<&SecretKeyMaterial> = secrets.keys.iter().collect();
-                mailcrane_pgp::decrypt(message, &keys, &self.verifiers.bytes)
-            }
-            None => match mailcrane_pgp::decrypt(message, &[], &self.verifiers.bytes) {
-                Err(MessageError::NoKey) => {
-                    let secrets = self.loaded.insert((self.secrets)());
-                    let keys: Vec<&SecretKeyMaterial> = secrets.keys.iter().collect();
-                    mailcrane_pgp::decrypt(message, &keys, &self.verifiers.bytes)
-                }
-                other => other,
-            },
-        }?;
+        let recipients = mailcrane_pgp::recipients(message)?;
+        // An inner layer may open with a key an outer one loaded: then nothing more is unwrapped.
+        let decrypted = if self.loaded.is_empty() {
+            Err(MessageError::NoKey)
+        } else {
+            let keys: Vec<&SecretKeyMaterial> = self.loaded.iter().collect();
+            mailcrane_pgp::decrypt(message, &keys, &self.verifiers.bytes)
+        };
+        let decrypted = match decrypted {
+            Err(MessageError::NoKey) => self.decrypt_with_more(message, &recipients)?,
+            other => other?,
+        };
         self.status.encryption = Encryption::Decrypted;
         // Signed and encrypted in one OpenPGP message (RFC 3156 §6.2): the signature is inside the
         // encryption, over the plaintext (RFC 9580 §10.3), so it counts for what's shown.
@@ -463,11 +502,33 @@ impl Walk<'_, '_> {
         Ok(Zeroizing::new(decrypted.plaintext().to_vec()))
     }
 
+    /// Asks for the secret keys `recipients` may be for, and decrypts with every key loaded.
+    fn decrypt_with_more(
+        &mut self,
+        message: &[u8],
+        recipients: &Recipients,
+    ) -> Result<mailcrane_pgp::Decrypted, MessageError> {
+        let more = (self.secrets)(recipients);
+        self.missing = more.missing;
+        for key in more.keys {
+            let fingerprint = &key.info().fingerprint;
+            if !self
+                .loaded
+                .iter()
+                .any(|k| &k.info().fingerprint == fingerprint)
+            {
+                self.loaded.push(key);
+            }
+        }
+        let keys: Vec<&SecretKeyMaterial> = self.loaded.iter().collect();
+        mailcrane_pgp::decrypt(message, &keys, &self.verifiers.bytes)
+    }
+
     /// Records why a layer didn't decrypt.
     fn refuse(&mut self, e: MessageError) {
-        let missing = self.loaded.as_ref().and_then(|s| s.missing);
         let reason = match e {
-            MessageError::NoKey => missing.unwrap_or(CannotDecrypt::NoSecretKey),
+            MessageError::NoKey => self.missing.unwrap_or(CannotDecrypt::NoSecretKey),
+            MessageError::PassphraseOnly => CannotDecrypt::PassphraseOnly,
             MessageError::Integrity => CannotDecrypt::NotIntegrityProtected,
             MessageError::TooLarge { .. }
             | MessageError::PlaintextTooLarge { .. }
@@ -758,7 +819,7 @@ mod tests {
         );
         let still_encrypted = std::fs::read(&path).expect("fixture");
         let mut asked = 0;
-        let mut secrets = || {
+        let mut secrets = |_: &Recipients| {
             asked += 1;
             Secrets {
                 keys: Vec::new(),
@@ -768,7 +829,8 @@ mod tests {
         let mut walk = Walk {
             verifiers: Verifiers::new(&[], ""),
             secrets: &mut secrets,
-            loaded: None,
+            loaded: Vec::new(),
+            missing: None,
             status: CryptoStatus {
                 encryption: Encryption::Decrypted,
                 signature: Signature::Valid {
@@ -808,14 +870,15 @@ mod tests {
             Err(ProtectionError::Malformed)
         ));
         for depth in [1, MAX_LAYERS] {
-            let mut secrets = || Secrets {
+            let mut secrets = |_: &Recipients| Secrets {
                 keys: Vec::new(),
                 missing: None,
             };
             let mut walk = Walk {
                 verifiers: Verifiers::new(&[], ""),
                 secrets: &mut secrets,
-                loaded: None,
+                loaded: Vec::new(),
+                missing: None,
                 status: CryptoStatus {
                     encryption: Encryption::Decrypted,
                     signature: Signature::Valid {

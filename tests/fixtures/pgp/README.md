@@ -7,9 +7,21 @@ They are shared by the `mailcrane-pgp` and `mailcrane-mime` tests and the
 
 - `*.asc`, `fingerprints.txt`: the keys, from `make-fixtures.sh`.
 - `messages/`: bare OpenPGP messages and signatures, from `messages/make-messages.sh`.
+  Two later scripts add to it without rewriting the rest:
+  - `make-passphrase.sh` (#1429): `symmetric-only.asc`, encrypted only with a
+    password, and `symmetric-and-alice.asc`, to a password and to alice.
+  - `make-recipients.sh` (#1433): the keys `heidi.sec.asc`,
+    `ivan-expired-subkey.sec.asc` (its encryption subkey expired in 2020) and
+    `judy-revoked-subkey.pub.asc` (its encryption subkey revoked), and messages
+    to alice's subkey (`to-alice-subkey.asc`), to an anonymous recipient
+    (`to-alice-anonymous.asc`), to alice and heidi (`to-alice-and-heidi.asc`)
+    and to ivan's subkey while it was valid (`to-ivan-expired-subkey.asc`).
+    The key ids GnuPG wrote, the tests' oracle, are in its header.
 - `*.eml`: whole messages in RFC 3156 PGP/MIME or with inline armor, from
   `make-mime.sh` (GnuPG 2.4, see `gpg-version.txt`), and the layered ones
-  from `make-mime-layers.sh`, which reuses `make-mime.sh`'s output. Each `X.inner.eml` (or
+  from `make-mime-layers.sh`, which reuses `make-mime.sh`'s output;
+  `encrypted-html-view.eml` from `make-view.sh` (#1514), which adds it without
+  rewriting the rest. Each `X.inner.eml` (or
   `.inner.txt`) is what `X.eml` holds encrypted, the test oracle: the
   decrypted bytes must equal it exactly.
 
@@ -30,6 +42,7 @@ it too fails if a new `.eml` has no row.
 |---|---|---|
 | `encrypted.eml` | Encrypted | decrypts to `encrypted.inner.eml` |
 | `encrypted-html-cid.eml` | Encrypted | decrypts to an HTML part with a `cid:` image and a remote image (spec tricky input 8) |
+| `encrypted-html-view.eml` | Encrypted | decrypts to an HTML part with three `cid:` images and a `notes.txt` attachment (#1514, from `make-view.sh`) |
 | `encrypted-other-key.eml` | Encrypted | `NoKey`: encrypted to another key |
 | `encrypted-bomb.eml` | Encrypted | `PlaintextTooLarge`: 40 MiB compressed to 56 KB (tricky input 7) |
 | `encrypted-no-mdc.eml` | Encrypted | `Integrity`: SED without an MDC, EFAIL's malleable kind |

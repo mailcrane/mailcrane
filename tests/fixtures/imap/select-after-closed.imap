@@ -1,0 +1,12 @@
+* VANISHED 42
+* 7 FETCH (UID 9 FLAGS (\Seen) MODSEQ (90))
+* 3 EXISTS
+* OK [HIGHESTMODSEQ 90] Old folder
+* OK [CLOSED] Previous mailbox closed
+* 5 EXISTS
+* OK [UIDVALIDITY 3857529046] UIDs valid
+* OK [UIDNEXT 120] Predicted next UID
+* FLAGS (\Answered \Flagged \Deleted \Seen \Draft)
+* OK [PERMANENTFLAGS (\Deleted \Seen \*)] Limited
+* OK [HIGHESTMODSEQ 4100] Highest
+a4 OK [READ-WRITE] SELECT completed

@@ -2232,3 +2232,95 @@ async fn a_message_with_an_unusable_answer_is_stored_by_the_next_refresh() {
         assert_eq!(store_state(&store, folder), server_state(&imap).await);
     }
 }
+
+/// Adds folder `name` to `account` in the store.
+fn add_folder(store: &Store, account: AccountId, name: &str) -> FolderId {
+    store
+        .upsert_folder(&NewFolder {
+            account_id: account,
+            remote_name: name.into(),
+            display_name: name.into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("folder")
+}
+
+/// #1624: on one QRESYNC session, folder A is synced and then folder B. The
+/// server still owes A's expunge of UID 42, A's flag change on UID 9 and A's
+/// size, and sends them before `* OK [CLOSED]` when B is selected (RFC 7162
+/// §3.2.11). None of it is applied to B: B's UID 42 stays, its UID 9 stays
+/// unread, and B's own change after `[CLOSED]` is still applied. On `main`,
+/// B's UID 42 was deleted and its UID 9 marked read.
+#[tokio::test]
+async fn the_old_folders_answers_before_closed_never_reach_the_new_folder() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(INBOX, raws(1))
+        .folder("A", raws(42))
+        .folder("B", raws(42))
+        .start()
+        .await
+        .expect("fake imap starts");
+    let (store, account, _) = setup();
+    let (a, b) = (
+        add_folder(&store, account, "A"),
+        add_folder(&store, account, "B"),
+    );
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, a).await;
+    synced(&store, &mut session, &events, account, b).await;
+    let before = store_state(&store, b);
+    let nine = before
+        .iter()
+        .find(|r| r.uid == 9)
+        .cloned()
+        .expect("B holds UID 9");
+    assert!(!nine.flags.seen, "B's UID 9 starts unread");
+    assert!(before.iter().any(|r| r.uid == 42), "B holds UID 42");
+
+    // B's own change, so its QRESYNC SELECT has something to report.
+    imap.mailbox().add_flag("B", 2, FLAGGED).await;
+    // A second server on the same mailbox, owing A's answers once.
+    let closing = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .fault(Fault::BeforeClosedOnce(
+            "* VANISHED 42\r\n* 7 FETCH (UID 9 FLAGS (\\Seen) MODSEQ (90))\r\n* 3 EXISTS\r\n"
+                .into(),
+        ))
+        .start()
+        .await
+        .expect("fake imap starts");
+    let mut session = connect(&closing).await;
+    let report = sync_changes(&store, &mut session, &events, account, a).await;
+    assert_eq!(report.strategy, Strategy::Qresync);
+    let report = sync_changes(&store, &mut session, &events, account, b).await;
+    assert_eq!(report.strategy, Strategy::Qresync);
+
+    let after = store_state(&store, b);
+    assert!(after.iter().any(|r| r.uid == 42), "B's UID 42 is kept");
+    assert_eq!(
+        after.iter().find(|r| r.uid == 9),
+        Some(&nine),
+        "B's UID 9 is unchanged"
+    );
+    let server_b: Vec<RemoteFlags> = imap
+        .mailbox()
+        .messages("B")
+        .await
+        .iter()
+        .map(|m| remote_flags(m.uid, &m.flags))
+        .collect();
+    assert_eq!(
+        after, server_b,
+        "B matches the server, its own flag included"
+    );
+}

@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
 Tests run-fleet-tests.ps1 (#1128): each fleet test runs in its own process, and one that hangs is ended at
-the time limit with its whole process tree, named, counted as failed, and the next test still runs; the
-run's deadline ends it before the job's timeout.
+the time limit with everything it started, named, counted as failed, and the next test still runs; the
+run's deadline ends it before the job's timeout. Output is printed as it's written, and processes a test
+leaves behind are stopped (#1668).
 .DESCRIPTION
 Runs the runner on folders of fake tests. Limits are short so it takes seconds, but generous enough (20 s)
 for a cold powershell.exe on a busy CI runner wherever a fake is meant to pass.
@@ -66,6 +67,29 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $child = if (Test-Path -LiteralPath $pidFile) { [int](Get-Content -LiteralPath $pidFile) } else { 0 }
     Check ($child -gt 0 -and -not (Get-Process -Id $child -ErrorAction SilentlyContinue)) "the hung test's child process is killed with it (pid $child)"
 
+    # A test's output is printed as it's written (#1668): when the whole run is killed mid-test, as a job
+    # timeout or a dying runner would, the log already names the test and has what it printed. Only the
+    # runner is killed, not its tree: the test's job goes with it (kill on close).
+    $kPid = Join-Path $root 'k.pid'
+    $d = New-Fakes 'stream' @{ 'k-hang.test.ps1' = "Set-Content -LiteralPath '$kPid' -Value `$PID`nWrite-Host 'k printed this before hanging'`nStart-Sleep -Seconds 600`n" }
+    $log = Join-Path $root 'stream.log'
+    $run = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$runner`"", '-Dir', "`"$d`"", '-TimeoutSeconds', '300' -RedirectStandardOutput $log -WindowStyle Hidden -PassThru
+    $until = (Get-Date).AddSeconds(40)
+    $seen = ''
+    while ((Get-Date) -lt $until -and $seen -notmatch 'k printed this') {
+        Start-Sleep -Milliseconds 500
+        try { $seen = [IO.File]::ReadAllText($log) } catch { $seen = '' }
+    }
+    Stop-Process -Id $run.Id -Force -ErrorAction SilentlyContinue
+    $null = $run.WaitForExit(10000)
+    $k = if (Test-Path -LiteralPath $kPid) { [int](Get-Content -LiteralPath $kPid) } else { 0 }
+    for ($i = 0; $i -lt 50 -and $k -gt 0 -and (Get-Process -Id $k -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+    $kAlive = $k -gt 0 -and [bool](Get-Process -Id $k -ErrorAction SilentlyContinue)
+    if ($kAlive) { Stop-Process -Id $k -Force -ErrorAction SilentlyContinue }
+    Check ($k -gt 0 -and -not $kAlive) "the running test is stopped with the runner killed from outside (pid $k)"
+    try { $seen = [IO.File]::ReadAllText($log) } catch {}
+    Check ($seen -match '== k-hang.test.ps1\s+k printed this before hanging') "a run killed mid-test has already logged the test's name and output:`n$seen"
+
     # The run's deadline: once it's spent, the rest don't run and are named, so the job ends with its log.
     $d = New-Fakes 'deadline' @{
         'f-hang.test.ps1' = "Start-Sleep -Seconds 600`n"
@@ -75,13 +99,19 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     Check ($r.Code -eq 1 -and $r.Out -match "f-hang.test.ps1 stopped at the run's 15 s deadline" -and $r.Out -match "g-later.test.ps1 didn't run: the run's 15 s deadline") "the deadline cuts the limit, says so, and names what didn't run:`n$($r.Out)"
 
     # A test that leaves a process holding its output open: the read doesn't throw, and the run goes on to its
-    # summary (#1139 review).
+    # summary (#1139 review). The leftover is stopped when the test ends and named in a warning (#1668), even
+    # once its parent is gone: a leftover that holds the job's output open keeps the step from ending.
+    $orphanFile = Join-Path $root 'orphan.pid'
     $d = New-Fakes 'orphan' @{
-        'h-orphan.test.ps1' = "Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 15' -NoNewWindow`nWrite-Host 'h left a process behind'`nexit 0`n"
+        'h-orphan.test.ps1' = "`$c = Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 120' -NoNewWindow -PassThru`n" +
+            "Set-Content -LiteralPath '$orphanFile' -Value `$c.Id`nWrite-Host 'h left a process behind'`nexit 0`n"
         'i-next.test.ps1' = "Write-Host 'i ran'`nexit 0`n"
     }
     $r = Invoke-Runner $d 20
     Check ($r.Code -eq 0 -and $r.Out -match 'h left a process behind' -and $r.Out -match 'i ran' -and $r.Out -match '2 fleet test scripts passed') "an output file still held by a leftover process is read, and the run finishes (exit $($r.Code)):`n$($r.Out)"
+    $orphan = if (Test-Path -LiteralPath $orphanFile) { [int](Get-Content -LiteralPath $orphanFile) } else { 0 }
+    Check ($orphan -gt 0 -and -not (Get-Process -Id $orphan -ErrorAction SilentlyContinue)) "a process the test left behind is stopped when it ends (pid $orphan)"
+    Check ($r.Out -match '::warning title=Fleet script tests::h-orphan.test.ps1 left 1 process\(es\) running; stopped them' -and $r.Out -notmatch 'i-next.test.ps1 left') "the leftover is named in a warning, and only for its own test:`n$($r.Out)"
 
     # A missing folder is named.
     $r = Invoke-Runner (Join-Path $root 'nowhere') 20

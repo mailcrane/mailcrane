@@ -16,7 +16,11 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    "Depends on #N" in its body isn't merged or closed yet (#647); or its
    body has no "Self-review: done (<n> findings, <m> fixed)" line (#981,
    rule 117; docs-only PRs, every file under docs/, website/ or
-   .claude/agents/ or a top-level *.md, and Renovate's are exempt);
+   .claude/agents/ or a top-level *.md, and Renovate's are exempt); or
+   the merge would close an issue (GitHub's closingIssuesReferences, or
+   a closing keyword anywhere in the body, which close-merged.ps1 acts
+   on; it prints them) that no "Closes #n" line of the body's opening
+   section names (#1516; Renovate's are exempt);
 3. it is a draft, its CI hasn't passed on its head (`ci-ok` into main,
    `build` into website), it has a merge conflict, or a review thread is
    unresolved;
@@ -110,7 +114,7 @@ function Get-FirstFailedStep($Check) {
 $owner, $name = $Repo.Split('/', 2)
 
 $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json',
-    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,changedFiles,statusCheckRollup,mergeable,body')
+    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,changedFiles,statusCheckRollup,mergeable,body,closingIssuesReferences')
 if (-not $json) { Exit-Error "can't read #$Pr (gh pr view failed)." }
 $info = $json | ConvertFrom-Json
 $head = $info.headRefOid
@@ -182,6 +186,28 @@ if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.
 if (-not $renovate) {
     $refsProblem = Test-IssueRefs "$($info.body)" $Repo
     if ($refsProblem) { Exit-Refused $refsProblem }
+    # Every issue the merge will close is named on a Closes line of the body's opening section (#1516):
+    # #1507's "it needs its own fix: #1510", in its notes, closed #1510. Closed by GitHub (its
+    # closingIssuesReferences: into main only, and with any issue linked in the sidebar) or by
+    # close-merged.ps1 (every closing keyword in the body, into website too).
+    $byGitHub = @($info.closingIssuesReferences | Where-Object { $_ } | ForEach-Object {
+            $where = "$($_.repository.owner.login)/$($_.repository.name)"
+            if ($where -eq $Repo) { "#$($_.number)" } else { "$where#$($_.number)" }
+        })
+    $byKeyword = @((Get-ClosedIssues "$($info.body)" $Repo) | ForEach-Object { "#$_" })
+    $closing = @(@($byGitHub) + @($byKeyword) | Select-Object -Unique)
+    Write-Output "merge: closes $(if ($closing.Count) { $closing -join ', ' } else { 'no issue' })."
+    $named = @((Get-ClosingLineIssues "$($info.body)" $Repo))
+    $stray = @($closing | Where-Object { $named -notcontains $_ })
+    if ($stray.Count -gt 0) {
+        $list = if ($stray.Count -eq 1) { $stray[0] } else { "$(($stray | Select-Object -SkipLast 1) -join ', ') and $($stray[-1])" }
+        $why = if (@($stray | Where-Object { $byKeyword -notcontains $_ }).Count -gt 0) {
+            "a closing keyword anywhere in the body (``fix: #n``, ``closes #n``) or a link in the PR's Development sidebar closes the issue. Name it on a 'Closes #n' line at the top, or reword the mention (``deferred to #n``) or unlink it"
+        } else {
+            "a closing keyword anywhere in the body (``fix: #n``, ``closes #n``) closes the issue. Name it on a 'Closes #n' line at the top, or reword the mention (``deferred to #n``)"
+        }
+        Exit-Refused "the merge would also close $list, which no Closes line at the top names: $why (#1516)."
+    }
 }
 
 # 3. Ready, green, mergeable, every thread resolved.

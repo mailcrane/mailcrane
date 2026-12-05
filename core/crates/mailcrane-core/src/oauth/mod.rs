@@ -17,7 +17,7 @@ mod provider;
 pub mod providers;
 mod tokens;
 
-pub use flow::{begin, complete, refresh, AuthRequest, PendingAuth, Tokens};
+pub use flow::{begin, complete, refresh, revoke, AuthRequest, PendingAuth, Tokens};
 pub use provider::OAuthProvider;
 pub use tokens::{AccessToken, TokenCache};
 

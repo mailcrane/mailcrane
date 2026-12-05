@@ -40,11 +40,11 @@ pub use compose::{
     can_encrypt_to, can_sign_with, encrypt, recipient_key_ids, sign_detached, ComposeError,
     Detached, MAX_ENCRYPT_BYTES, MAX_RECIPIENT_KEYS, MAX_SIGN_BYTES,
 };
-pub use info::KeyInfo;
+pub use info::{KeyInfo, KeyRef};
 pub use read::{
-    decrypt, verify_cleartext, verify_detached_signature, CleartextVerified, Decrypted,
-    MessageError, SignatureStatus, MAX_COMPRESSION_LAYERS, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES,
-    MAX_VERIFIERS,
+    decrypt, names_key, recipients, verify_cleartext, verify_detached_signature, CleartextVerified,
+    Decrypted, MessageError, RecipientId, Recipients, SignatureStatus, MAX_COMPRESSION_LAYERS,
+    MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES, MAX_VERIFIERS,
 };
 
 /// The largest input [`parse_keys`] accepts, checked before parsing.

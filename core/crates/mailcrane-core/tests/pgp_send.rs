@@ -133,7 +133,7 @@ fn open_as(raw: &[u8], secret: SecretKeyMaterial) -> Opened {
         on_file: true,
     }];
     let mut slot = Some(secret);
-    let mut secrets = || Secrets {
+    let mut secrets = |_: &pgp::Recipients| Secrets {
         keys: slot.take().into_iter().collect(),
         missing: None,
     };

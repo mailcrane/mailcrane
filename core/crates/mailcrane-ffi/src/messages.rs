@@ -728,8 +728,8 @@ fn plain_text(text: &str) -> String {
 }
 
 /// What an OpenPGP message's [`AttachmentInfo::part_id`]s start with when the part is inside its
-/// protected entity (#526): the part is found in the entity, opened again per request, not in the
-/// stored body. A stored part id is a number, so it never starts with this.
+/// protected entity (#526): the part is found in the entity, opened in memory for the view
+/// ([`crate::opened_cache`]), not in the stored body. A stored part id is a number, so it never starts with this.
 pub(crate) const PROTECTED_PART_PREFIX: &str = "pgp/";
 
 /// Returns one message, ready to show. HTML goes through the sanitiser and
@@ -800,9 +800,11 @@ fn get_message_with(
     let Some(raw) = raw else {
         return Ok(detail);
     };
-    let opened = crate::crypto_status::open_message(
+    // Opened once per view (#1514): the other reads of this message are served from memory.
+    let opened = crate::opened_cache::open(
         &store,
         kw,
+        id,
         &raw,
         d.from_addr.as_deref().unwrap_or_default(),
     );
@@ -810,10 +812,11 @@ fn get_message_with(
     if let Some(opened) = opened.as_ref() {
         crate::autocrypt::gossip_on_open(&store, d.folder_id, d.internal_date, &raw, opened);
     }
-    let protected = Protected::of(opened.as_ref());
+    let protected = Protected::of(opened.as_deref());
     // Of a decrypted message's stored parts, only those beside the protected part are its own
     // attachments: with whole coverage they're the encryption's (the control part and the
-    // ciphertext).
+    // ciphertext). Bodies stored since #1427 have no rows for those; this hides the ones stored
+    // before it, when the message is decrypted (#1427 decision 3: no migration for the rest).
     let stored = if protected.decrypted && protected.whole {
         Vec::new()
     } else {
@@ -822,38 +825,34 @@ fn get_message_with(
             .map_err(|_| storage())?
             .into_iter()
             .map(|a| a.details)
-            .filter(|a| {
-                !(a.is_inline && a.content_id.is_some() && a.mime_type.starts_with("image/"))
-            })
-            .map(|a| AttachmentInfo {
-                name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                mime_type: one_line(&a.mime_type),
-                size: u64::try_from(a.size).unwrap_or(0),
-                part_id: a.part_id,
+            .map(|a| Listed {
+                shown_as: shown_cid(a.is_inline, a.content_id.as_deref(), &a.mime_type),
+                info: AttachmentInfo {
+                    name: display_filename(a.filename.as_deref().unwrap_or_default()),
+                    mime_type: one_line(&a.mime_type),
+                    size: u64::try_from(a.size).unwrap_or(0),
+                    part_id: a.part_id,
+                },
             })
             .collect()
     };
-    detail.attachments = stored;
-    // The decrypted entity's own, opened again per request (`save_attachment`).
+    let mut listed: Vec<Listed> = stored;
+    // The decrypted entity's own, saved from the opened copy (`save_attachment`).
     if protected.decrypted {
         if let Some(inner) = &protected.entity {
-            detail.attachments.extend(
-                inner
-                    .attachments
-                    .iter()
-                    // Inline images are shown in the body, not listed.
-                    .filter(|a| {
-                        !(a.disposition == mailcrane_mime::Disposition::Inline
-                            && a.content_id.is_some()
-                            && a.mime_type.starts_with("image/"))
-                    })
-                    .map(|a| AttachmentInfo {
-                        name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                        mime_type: one_line(&a.mime_type),
-                        size: u64::try_from(a.size).unwrap_or(0),
-                        part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
-                    }),
-            );
+            listed.extend(inner.attachments.iter().map(|a| Listed {
+                shown_as: shown_cid(
+                    a.disposition == mailcrane_mime::Disposition::Inline,
+                    a.content_id.as_deref(),
+                    &a.mime_type,
+                ),
+                info: AttachmentInfo {
+                    name: display_filename(a.filename.as_deref().unwrap_or_default()),
+                    mime_type: one_line(&a.mime_type),
+                    size: u64::try_from(a.size).unwrap_or(0),
+                    part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
+                },
+            }));
         }
     }
     detail.body = match parse_message(&raw) {
@@ -934,7 +933,37 @@ fn get_message_with(
             body => protected_body(body, protected.entity, allow_remote),
         },
     };
+    // An inline image is left out of the list only when the body shows it (#1609): an
+    // iPhone photo beside a plain-text body has a Content-ID too, but nothing shows it.
+    let shown_html = match &detail.body {
+        MessageBody::Html { html, .. } => Some(html.as_str()),
+        _ => None,
+    };
+    detail.attachments = listed
+        .into_iter()
+        .filter(|l| match (&l.shown_as, shown_html) {
+            // The whole attribute value, so `cid:img1` isn't shown by `cid:img10`.
+            (Some(url), Some(html)) => !html.contains(&format!("\"{url}\"")),
+            _ => true,
+        })
+        .map(|l| l.info)
+        .collect();
     Ok(detail)
+}
+
+/// A file for the reader's list, with the URL the body would show it at.
+struct Listed {
+    info: AttachmentInfo,
+    /// For an inline image with a Content-ID: its `cid:` URL in the shown HTML.
+    shown_as: Option<String>,
+}
+
+/// Where the body would show this part: the rewritten `cid:` URL of an inline image with a
+/// Content-ID that `get_inline_part` serves; `None` for any other part, which stays
+/// listed so it can be saved.
+fn shown_cid(inline: bool, content_id: Option<&str>, mime_type: &str) -> Option<String> {
+    let id = content_id.filter(|id| !id.is_empty())?;
+    (inline && INLINE_IMAGE_TYPES.contains(&mime_type)).then(|| cid_url(id))
 }
 
 /// What an OpenPGP message's body is built from (#526).
@@ -1087,7 +1116,7 @@ fn render_body(
 /// A stored message, opened if it's OpenPGP-protected.
 struct Stored {
     raw: Vec<u8>,
-    opened: Option<pgp::Opened>,
+    opened: Option<Arc<pgp::Opened>>,
 }
 
 /// The stored message `id`, opened if it's OpenPGP-protected; `None` if its body isn't stored.
@@ -1104,7 +1133,7 @@ fn stored_or_opened(
         .map_err(|_| storage())?
         .and_then(|h| h.details.from_addr)
         .unwrap_or_default();
-    let opened = crate::crypto_status::open_message(store, kw, &raw, &from);
+    let opened = crate::opened_cache::open(store, kw, id, &raw, &from);
     Ok(Some(Stored { raw, opened }))
 }
 
@@ -1114,8 +1143,9 @@ fn stored_or_opened(
 /// supported image type. Reads only the local database.
 ///
 /// For an encrypted OpenPGP message (#526) only the decrypted entity is
-/// searched, decrypted again in memory: the body shows nothing else, so
-/// nothing else is asked for. Unwrapping may block, as for [`get_message`].
+/// searched, decrypted in memory once per view ([`crate::opened_cache`]): the
+/// body shows nothing else, so nothing else is asked for. Unwrapping may
+/// block, as for [`get_message`].
 #[uniffi::export]
 pub fn get_inline_part(
     db_path: String,
@@ -1223,14 +1253,32 @@ pub(crate) fn decrypted_entity(
     store: &Store,
     id: MessageId,
     kw: Option<&Arc<dyn KeyWrap>>,
-) -> Result<Option<pgp::Content>, SyncFailure> {
+) -> Result<Option<DecryptedEntity>, SyncFailure> {
     let Some(Stored { opened, .. }) = stored_or_opened(store, id, kw)? else {
         return Ok(None);
     };
     Ok(opened
         .filter(|o| o.status.encryption == pgp::Encryption::Decrypted)
-        .and_then(|o| o.content)
-        .filter(|c| c.kind == pgp::ContentKind::Entity))
+        .filter(|o| {
+            o.content
+                .as_ref()
+                .is_some_and(|c| c.kind == pgp::ContentKind::Entity)
+        })
+        .map(DecryptedEntity))
+}
+
+/// A decrypted message's entity ([`decrypted_entity`]), shared with the other reads of its view.
+pub(crate) struct DecryptedEntity(Arc<pgp::Opened>);
+
+impl DecryptedEntity {
+    /// The entity, headers included.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0
+            .content
+            .as_ref()
+            .map(|c| c.bytes.as_slice())
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -2200,6 +2248,108 @@ b@example.net"
         assert!(a.size > 0);
     }
 
+    /// #1609: an iPhone photo between two text parts of a `multipart/mixed`
+    /// is listed, although it has a Content-ID, as the plain body doesn't
+    /// show it, and it can be saved.
+    #[test]
+    fn an_inline_photo_beside_a_plain_body_is_listed_and_saved() {
+        let (dir, path, folder) = setup();
+        let id = with_body(
+            &path,
+            folder,
+            1,
+            &fixture("mime", "mixed-inline-image-ios.eml"),
+        );
+        let m = get_message(path.clone(), id, false).expect("message");
+        assert!(
+            matches!(&m.body, MessageBody::Plain { text } if text.contains("Here you go\nSent from my iPhone")),
+            "{:?}",
+            m.body
+        );
+        assert_eq!(m.attachments.len(), 1);
+        let a = &m.attachments[0];
+        assert_eq!(a.name, "IMG_1234.jpg");
+        assert_eq!(a.mime_type, "image/jpeg");
+        assert_eq!(a.size, 16);
+        let out = dir.path().join("saved");
+        std::fs::create_dir(&out).expect("dir");
+        let saved = crate::attachments::save_attachment(
+            path,
+            id,
+            a.part_id.clone(),
+            out.to_string_lossy().into_owned(),
+        )
+        .expect("save");
+        assert!(saved.ends_with("IMG_1234.jpg"));
+        assert_eq!(std::fs::read(saved).expect("read"), b"0123456789abcdef");
+    }
+
+    /// #1609: a `cid:` image in `multipart/mixed` with no `related` wrapper
+    /// is shown in the body and served, so it isn't listed.
+    #[test]
+    fn a_cid_image_in_mixed_is_shown_not_listed() {
+        let (_dir, path, folder) = setup();
+        let id = with_body(
+            &path,
+            folder,
+            1,
+            &fixture("mime", "mixed-cid-no-related.eml"),
+        );
+        let m = get_message(path.clone(), id, false).expect("message");
+        let (html, _) = html_of(&m);
+        assert!(html.contains("src=\"mailcrane-cid://part/logo%40example.org\""));
+        assert!(m.attachments.is_empty(), "{:?}", m.attachments);
+        let part = get_inline_part(path, id, "logo@example.org".into())
+            .expect("read")
+            .expect("part");
+        assert_eq!(part.bytes, b"PNGBYTES");
+    }
+
+    /// #1609 review: an image the HTML doesn't show stays listed, even when
+    /// another one's Content-ID starts with its own (`img1` and `img10`),
+    /// and so does a shown image the reader can't serve (HEIC).
+    #[test]
+    fn only_images_the_body_shows_leave_the_list() {
+        let (_dir, path, folder) = setup();
+        let raw = [
+            "From: a@example.org",
+            "To: b@example.org",
+            "Subject: s",
+            "MIME-Version: 1.0",
+            "Content-Type: multipart/mixed; boundary=\"b\"",
+            "",
+            "--b",
+            "Content-Type: text/html",
+            "",
+            "<p><img src=\"cid:img10@example.org\"><img src=\"cid:h@example.org\"></p>",
+            "--b",
+            "Content-Type: image/png",
+            "Content-ID: <img1@example.org>",
+            "Content-Disposition: inline; filename=one.png",
+            "",
+            "AAAA",
+            "--b",
+            "Content-Type: image/png",
+            "Content-ID: <img10@example.org>",
+            "Content-Disposition: inline; filename=ten.png",
+            "",
+            "BBBB",
+            "--b",
+            "Content-Type: image/heic",
+            "Content-ID: <h@example.org>",
+            "Content-Disposition: inline; filename=photo.heic",
+            "",
+            "CCCC",
+            "--b--",
+            "",
+        ]
+        .join("\r\n");
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let m = get_message(path, id, false).expect("message");
+        let names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["one.png", "photo.heic"]);
+    }
+
     /// A message with one attachment whose `filename*` is `encoded`.
     fn with_attachment_named(path: &str, folder: FolderId, encoded: &str) -> i64 {
         let disposition = format!("Content-Disposition: attachment; filename*=UTF-8''{encoded}");
@@ -3006,5 +3156,389 @@ b@example.net"
             } => (html.as_str(), *remote_blocked),
             other => panic!("expected HTML, got {other:?}"),
         }
+    }
+
+    /// The test oracle of #1514: a key wrap that counts its unwraps, and after `works` of them
+    /// asks for the screen lock, as a key that needs a recent unlock does once its window ends.
+    struct CountingKeyWrap {
+        inner: mailcrane_testkit::MemoryKeyWrap,
+        unwraps: std::sync::atomic::AtomicUsize,
+        works: usize,
+    }
+
+    impl CountingKeyWrap {
+        fn unwraps(&self) -> usize {
+            self.unwraps.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl KeyWrap for CountingKeyWrap {
+        fn key_state(
+            &self,
+            policy: mailcrane_core::secret_at_rest::WrapPolicy,
+        ) -> Result<
+            mailcrane_core::secret_at_rest::KeyState,
+            mailcrane_core::secret_at_rest::WrapError,
+        > {
+            self.inner.key_state(policy)
+        }
+
+        fn create_key(
+            &self,
+            policy: mailcrane_core::secret_at_rest::WrapPolicy,
+        ) -> Result<(), mailcrane_core::secret_at_rest::WrapError> {
+            self.inner.create_key(policy)
+        }
+
+        fn delete_key(
+            &self,
+            policy: mailcrane_core::secret_at_rest::WrapPolicy,
+        ) -> Result<(), mailcrane_core::secret_at_rest::WrapError> {
+            self.inner.delete_key(policy)
+        }
+
+        fn wrap(
+            &self,
+            policy: mailcrane_core::secret_at_rest::WrapPolicy,
+            aad: &[u8],
+            plaintext: &[u8],
+        ) -> Result<
+            mailcrane_core::secret_at_rest::Wrapped,
+            mailcrane_core::secret_at_rest::WrapError,
+        > {
+            self.inner.wrap(policy, aad, plaintext)
+        }
+
+        fn unwrap(
+            &self,
+            policy: mailcrane_core::secret_at_rest::WrapPolicy,
+            aad: &[u8],
+            nonce: &[u8],
+            ciphertext: &[u8],
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, mailcrane_core::secret_at_rest::WrapError>
+        {
+            let n = self
+                .unwraps
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n >= self.works {
+                return Err(mailcrane_core::secret_at_rest::WrapError::AuthenticationRequired);
+            }
+            self.inner.unwrap(policy, aad, nonce, ciphertext)
+        }
+    }
+
+    /// alice's secret key in `pgp_keys`, wrapped under a counting key wrap whose first `works`
+    /// unwraps succeed. Returns it, and the same as the `dyn` the reads take.
+    fn with_counted_alice_key(
+        path: &str,
+        works: usize,
+    ) -> (Arc<CountingKeyWrap>, Arc<dyn KeyWrap>) {
+        let store = Store::open(path).expect("store");
+        let counting = Arc::new(CountingKeyWrap {
+            inner: mailcrane_testkit::MemoryKeyWrap::new(),
+            unwraps: std::sync::atomic::AtomicUsize::new(0),
+            works,
+        });
+        mailcrane_core::pgp::import(
+            &store,
+            counting.as_ref(),
+            &fixture("pgp", "alice.sec.asc"),
+            None,
+            None,
+            mailcrane_core::secret_at_rest::WrapPolicy::Plain,
+            1_800_000_000,
+        )
+        .expect("import");
+        let kw: Arc<dyn KeyWrap> = counting.clone();
+        (counting, kw)
+    }
+
+    /// Reads `id` as its view does (#1514): the body three times, the three `cid:` images from
+    /// three threads at once, and the attachment saved. Checks every answer.
+    fn read_the_view(path: &str, id: i64, kw: &Arc<dyn KeyWrap>) {
+        use crate::attachments::save_attachment_with;
+        use crate::crypto_status::CryptoEncryption;
+        let mut part_id = None;
+        for _ in 0..3 {
+            let m = get_message_with(path, id, false, Some(kw)).expect("message");
+            assert_eq!(
+                m.crypto.map(|c| c.encryption),
+                Some(CryptoEncryption::Decrypted)
+            );
+            let MessageBody::Html { html, .. } = &m.body else {
+                panic!("{:?}", m.body);
+            };
+            assert!(html.contains("canary-5e2b9d71c04a8f36"));
+            let names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, ["notes.txt"]);
+            part_id = Some(m.attachments[0].part_id.clone());
+        }
+        std::thread::scope(|s| {
+            let images: Vec<_> = ["one", "two", "three"]
+                .into_iter()
+                .map(|name| {
+                    s.spawn(move || {
+                        get_inline_part_with(path, id, &format!("{name}@example.org"), Some(kw))
+                    })
+                })
+                .collect();
+            for image in images {
+                let part = image.join().expect("thread").expect("read").expect("found");
+                assert!(part.bytes.starts_with(b"\x89PNG"));
+            }
+        });
+        let dest = tempfile::tempdir().expect("dest");
+        let dest = dest.path().to_string_lossy().into_owned();
+        let part_id = part_id.expect("listed");
+        let saved = save_attachment_with(path, id, &part_id, &dest, Some(kw)).expect("saved");
+        assert_eq!(
+            std::fs::read(saved).expect("read"),
+            // The line break before the boundary is the boundary's (RFC 2046 §5.1.1).
+            b"Notes for the example meeting."
+        );
+    }
+
+    #[test]
+    fn a_message_view_unwraps_once_and_close_message_drops_it() {
+        let (_dir, path, folder) = setup();
+        let (counting, kw) = with_counted_alice_key(&path, usize::MAX);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-html-view.eml"),
+        );
+        read_the_view(&path, id, &kw);
+        assert_eq!(counting.unwraps(), 1);
+        crate::opened_cache::close_message(path.clone(), id);
+        // Again, and a message never opened: no-ops.
+        crate::opened_cache::close_message(path.clone(), id);
+        crate::opened_cache::close_message(path.clone(), id + 100);
+        get_message_with(&path, id, false, Some(&kw)).expect("message");
+        assert_eq!(counting.unwraps(), 2, "opened again after the close");
+    }
+
+    #[test]
+    fn a_view_outlasts_the_keys_unlock_window() {
+        // The key unwraps once, then needs the screen lock again: the rest of the view is
+        // served from the first opening.
+        let (_dir, path, folder) = setup();
+        let (counting, kw) = with_counted_alice_key(&path, 1);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-html-view.eml"),
+        );
+        read_the_view(&path, id, &kw);
+        assert_eq!(counting.unwraps(), 1);
+    }
+
+    #[test]
+    fn a_message_needing_the_screen_lock_is_opened_again_on_the_next_read() {
+        use crate::crypto_status::{CannotDecryptReason, CryptoEncryption};
+        let (_dir, path, folder) = setup();
+        let (counting, kw) = with_counted_alice_key(&path, 0);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted.eml"),
+        );
+        for n in 1..=2 {
+            let m = get_message_with(&path, id, false, Some(&kw)).expect("message");
+            assert_eq!(
+                m.crypto.map(|c| c.encryption),
+                Some(CryptoEncryption::CannotDecrypt {
+                    reason: CannotDecryptReason::AuthenticationRequired
+                })
+            );
+            assert_eq!(counting.unwraps(), n, "not kept: the user may unlock now");
+        }
+    }
+
+    #[test]
+    fn the_kept_opening_gives_the_same_answers_as_a_fresh_one() {
+        let (_dir, path, folder) = setup();
+        let (_counting, kw) = with_counted_alice_key(&path, usize::MAX);
+        let store = Store::open(&path).expect("store");
+        for (uid, name) in [
+            (1, "encrypted-html-view.eml"),
+            (2, "signed.eml"),
+            (3, "signed-then-encrypted.eml"),
+            (4, "encrypted-in-signed-encrypted.eml"),
+        ] {
+            let raw = fixture("pgp", name);
+            let id = with_header_and_body(&path, &from_alice(folder, uid), &raw);
+            let first = crate::opened_cache::open(
+                &store,
+                Some(&kw),
+                MessageId(id),
+                &raw,
+                "alice@example.org",
+            )
+            .expect("opened");
+            let kept = crate::opened_cache::open(
+                &store,
+                Some(&kw),
+                MessageId(id),
+                &raw,
+                "alice@example.org",
+            )
+            .expect("opened");
+            assert!(Arc::ptr_eq(&first, &kept), "{name}: served from memory");
+            let fresh =
+                crate::crypto_status::open_message(&store, Some(&kw), &raw, "alice@example.org")
+                    .expect("opened");
+            assert_eq!(kept.status, fresh.status, "{name}");
+            assert_eq!(
+                kept.content.as_ref().map(|c| (c.kind, c.bytes.to_vec())),
+                fresh.content.as_ref().map(|c| (c.kind, c.bytes.to_vec())),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_signed_wrapping_encrypted_message_unwraps_once_per_view() {
+        let (_dir, path, folder) = setup();
+        let (counting, kw) = with_counted_alice_key(&path, usize::MAX);
+        for (uid, name) in [
+            (1, "encrypted-in-signed-encrypted.eml"),
+            (2, "signed-then-encrypted.eml"),
+        ] {
+            let before = counting.unwraps();
+            let id = with_header_and_body(&path, &from_alice(folder, uid), &fixture("pgp", name));
+            for _ in 0..3 {
+                get_message_with(&path, id, false, Some(&kw)).expect("message");
+                get_inline_parts_with(&path, id, Some(&kw)).expect("read");
+            }
+            assert_eq!(counting.unwraps() - before, 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_changed_key_set_or_body_opens_the_message_again() {
+        let (_dir, path, folder) = setup();
+        let (counting, kw) = with_counted_alice_key(&path, usize::MAX);
+        let store = Store::open(&path).expect("store");
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted.eml"),
+        );
+        let read = || get_message_with(&path, id, false, Some(&kw)).expect("message");
+        read();
+        read();
+        assert_eq!(counting.unwraps(), 1);
+        // A key imported.
+        let carol = mailcrane_core::pgp::import(
+            &store,
+            kw.as_ref(),
+            &fixture("pgp", "carol-sign-only.pub.asc"),
+            None,
+            None,
+            mailcrane_core::secret_at_rest::WrapPolicy::Plain,
+            1_800_000_000,
+        )
+        .expect("import");
+        read();
+        assert_eq!(counting.unwraps(), 2);
+        // A key deleted.
+        assert!(store.delete_pgp_key(&carol[0]).expect("delete"));
+        read();
+        assert_eq!(counting.unwraps(), 3);
+        // The body replaced.
+        assert!(store
+            .store_body(MessageId(id), &fixture("pgp", "encrypted-html-view.eml"), 2)
+            .expect("body"));
+        let MessageBody::Html { html, .. } = read().body else {
+            panic!("the new body");
+        };
+        assert!(html.contains("canary-5e2b9d71c04a8f36"));
+        assert_eq!(counting.unwraps(), 4);
+    }
+
+    #[test]
+    fn removing_an_account_drops_its_databases_opened_messages_only() {
+        let (_dir_a, path_a, folder_a) = setup();
+        let (_dir_b, path_b, folder_b) = setup();
+        let (_, kw_a) = with_counted_alice_key(&path_a, usize::MAX);
+        let (counting_b, kw_b) = with_counted_alice_key(&path_b, usize::MAX);
+        let raw = fixture("pgp", "encrypted.eml");
+        let id_a = with_header_and_body(&path_a, &from_alice(folder_a, 1), &raw);
+        let id_b = with_header_and_body(&path_b, &from_alice(folder_b, 1), &raw);
+        assert_eq!(id_a, id_b, "the same message id in both databases");
+        get_message_with(&path_a, id_a, false, Some(&kw_a)).expect("message");
+        get_message_with(&path_b, id_b, false, Some(&kw_b)).expect("message");
+        let (scope_a, scope_b) = (Store::scope_of(&path_a), Store::scope_of(&path_b));
+        assert!(crate::opened_cache::is_open(&scope_a, id_a));
+
+        let account = Store::open(&path_a)
+            .expect("store")
+            .get_folder(folder_a)
+            .expect("folder")
+            .expect("exists")
+            .details
+            .account_id;
+        let secrets = mailcrane_testkit::MemorySecretStore::new();
+        crate::account::remove_account_with(&path_a, &secrets, account.0).expect("removed");
+        assert!(!crate::opened_cache::is_open(&scope_a, id_a));
+        assert!(crate::opened_cache::is_open(&scope_b, id_b));
+        get_message_with(&path_b, id_b, false, Some(&kw_b)).expect("message");
+        assert_eq!(counting_b.unwraps(), 1, "the other database's copy is kept");
+    }
+
+    /// #1427: a message stored the way sync stores it (`load_test_mail` saves through the same
+    /// path) has no rows for PGP/MIME's own parts. Opened with no usable key, it lists no
+    /// attachments, not the ciphertext; with alice's key, the decrypted message's own. Needs
+    /// `load_test_mail`, so it runs with `debug-fixtures`, as CI's
+    /// `cargo test -p mailcrane-ffi --features debug-fixtures` does.
+    #[cfg(feature = "debug-fixtures")]
+    #[test]
+    fn an_encrypted_message_lists_no_protocol_parts_with_or_without_a_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let files = ["encrypted.eml", "encrypted-html-view.eml", "signed.eml"]
+            .into_iter()
+            .map(|name| crate::fixtures::FixtureFile {
+                path: name.into(),
+                bytes: fixture("pgp", name),
+            })
+            .collect();
+        let report = crate::fixtures::load_test_mail(path.clone(), files).expect("loads");
+        let store = Store::open(&path).expect("store");
+        let rows = store
+            .list_messages(FolderId(report.inbox_folder_id), 10, 0)
+            .expect("list");
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert!(!row.details.has_attachments, "{}", row.details.subject);
+            let m = get_message_with(&path, row.id.0, false, None).expect("message");
+            assert!(
+                m.attachments.is_empty(),
+                "{}: {:?}",
+                row.details.subject,
+                m.attachments
+            );
+        }
+        let kw = with_alice_key(&path, true);
+        let names: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| {
+                get_message_with(&path, row.id.0, false, Some(&kw))
+                    .expect("message")
+                    .attachments
+                    .into_iter()
+                    .map(|a| a.name)
+                    .collect()
+            })
+            .collect();
+        assert!(
+            names.contains(&vec!["notes.txt".to_string()]),
+            "the decrypted message's own: {names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|n| n.is_empty()).count(),
+            2,
+            "{names:?}"
+        );
     }
 }

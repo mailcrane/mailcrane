@@ -790,13 +790,20 @@ class MessageViewModel
         }
 
         /**
-         * Deletes the decrypted attachments this screen wrote (#526), off the main thread. Called when the
-         * message leaves the screen: the view model can outlive that, kept by the mailbox's back-stack entry.
-         * A viewer still reading one of them loses it; plaintext on disk is the worse outcome.
+         * Deletes the decrypted attachments this screen wrote (#526), off the main thread, and has the core drop
+         * the decrypted copy it keeps while the message is read (#1514), through [release] (off the main thread
+         * too). Called when the message leaves the screen: the view model can outlive that, kept by the
+         * mailbox's back-stack entry. A viewer still reading one of them loses it; plaintext on disk is the
+         * worse outcome. Opened again, the message is decrypted again. On a rotation ([keepOpened]) the core keeps
+         * its copy: the new screen reads the message again straight away, maybe after the key's unlock window.
          */
         fun closeDecryptedAttachments(
+            keepOpened: Boolean = false,
+            release: (() -> Unit) -> Unit = { work -> Thread(work).start() },
             delete: (java.io.File) -> Unit = { f -> Thread { f.deleteRecursively() }.start() },
         ) {
+            val id = messageId
+            if (!keepOpened) release { core.closeMessage(id) }
             decryptedFolderName =
                 java.util.UUID
                     .randomUUID()

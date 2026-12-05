@@ -262,7 +262,7 @@ async fn an_encrypted_draft_reaches_the_server_encrypted_to_the_sender_only() {
     );
 
     // bob, a recipient of the message once it's sent, can't read the draft.
-    let mut bobs = || Secrets {
+    let mut bobs = |_: &pgp::Recipients| Secrets {
         keys: bob.take().into_iter().collect(),
         missing: None,
     };

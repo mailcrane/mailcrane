@@ -570,8 +570,27 @@ pub(crate) async fn sign_in_again_with(
             return Err(AddAccountError::SaveFailed);
         }
     }
-    crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, account_id)
+    let scope = Store::scope_of(db_path);
+    crate::oauth::attach_with(secrets, &scope, sign_in_id, account_id)
         .map_err(|_| AddAccountError::SaveFailed)?;
+    // Removed between that check and the attach (#1416): the refresh token
+    // just stored goes again. A read error keeps it: a removal in this
+    // process left a tombstone that `attach_with` already honoured (#1508),
+    // and the removal deletes the secrets once more after the row (#1416).
+    let gone = Store::open(db_path)
+        .and_then(|store| store.oauth_provider(mailcrane_store::AccountId(account_id)))
+        .is_ok_and(|provider| provider.is_none());
+    if gone {
+        let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(account_id);
+        if secrets.delete(&key).is_err() {
+            tracing::warn!(
+                account = account_id,
+                "couldn't delete a removed account's token"
+            );
+        }
+        mailcrane_core::oauth::token_cache().forget(&scope, account_id);
+        return Err(AddAccountError::SaveFailed);
+    }
     // Signed in again: every scope may log in again (#766). Best effort: the
     // tokens are kept either way, and the next sign-in clears it (#867 review).
     let cleared = Store::open(db_path)
@@ -1073,6 +1092,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sign_in_for_another_address_leaves_the_accounts_secrets_as_they_were() {
+        // #1453: with `oauth_attach` gone, signing in again is the only way to put a finished sign-in on an
+        // existing account. A sign-in made for b@example.net can't log in to a@example.org's server, so it is
+        // refused, and a's stored refresh token is the one it had before.
+        use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
+        use mailcrane_testkit::{FakeImap, FakeSmtp, FakeTokenEndpoint, MemorySecretStore};
+        let tokens = FakeTokenEndpoint::start().await.expect("token endpoint");
+        let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+        // a's server takes only a's own token.
+        let imap = FakeImap::builder()
+            .user("a@example.org", "unused")
+            .xoauth2_token("a-token")
+            .start()
+            .await
+            .expect("fake imap");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("mail.db").to_string_lossy().into_owned();
+        let id = {
+            let store = Store::open(&db_path).expect("store");
+            let id = store
+                .insert_account(&mailcrane_store::NewAccount {
+                    display_name: "A".into(),
+                    email: "a@example.org".into(),
+                    imap_host: "localhost".into(),
+                    imap_port: imap.addr().port(),
+                    imap_security: mailcrane_store::Security::Tls,
+                    smtp_host: "localhost".into(),
+                    smtp_port: smtp.addr().port(),
+                    smtp_security: mailcrane_store::Security::Tls,
+                    username: "a@example.org".into(),
+                })
+                .expect("account");
+            assert!(store.set_oauth_provider(id, Some("google")).expect("oauth"));
+            id.0
+        };
+        let secrets = MemorySecretStore::new();
+        let key = SecretKey::oauth_refresh_token(id);
+        secrets
+            .put(&key, &Secret::from_string("a-refresh".into()))
+            .expect("put");
+        // Every key, and the one value an account has.
+        let snapshot = |s: &MemorySecretStore| {
+            let value = s.get(&key).expect("read").map(|v| v.expose().to_owned());
+            (s.keys(), value)
+        };
+        let before = snapshot(&secrets);
+
+        // b's sign-in: its token is b's, which a's server refuses.
+        let (b_sign_in, b_token) = signed_in(&tokens).await;
+        assert_ne!(b_token, "a-token");
+        let options = core::SetupOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+        };
+        assert_eq!(
+            sign_in_again_with(&db_path, &secrets, &b_sign_in, id, &options).await,
+            Err(AddAccountError::AuthFailed {
+                server: MailServer::Imap
+            })
+        );
+        assert_eq!(snapshot(&secrets), before);
+        assert_eq!(
+            before,
+            (vec![key.as_str().to_owned()], Some(b"a-refresh".to_vec()))
+        );
+        assert_eq!(
+            mailcrane_core::oauth::token_cache().cached(&Store::scope_of(&db_path), id, 60),
+            None,
+            "b's access token isn't cached for a"
+        );
+    }
+
+    #[tokio::test]
     async fn a_duplicate_is_refused_before_any_server_is_contacted() {
         // #346: the account is already in the database; its servers don't
         // exist, so reaching them would fail with CannotConnect instead.
@@ -1290,6 +1382,51 @@ pub(crate) fn remove_account_with(
     secrets: &dyn SecretStore,
     account_id: i64,
 ) -> Result<(), RemoveAccountFailure> {
+    remove_account_revoking(db_path, secrets, account_id, &Revocation::default()).map(|_| ())
+}
+
+/// The provider for a stored `accounts.oauth_provider` id, if known.
+type ProviderById = Box<dyn Fn(&str) -> Option<mailcrane_core::oauth::OAuthProvider>>;
+
+/// How removing an account revokes its OAuth refresh token (#1508).
+pub(crate) struct Revocation {
+    /// The provider for a stored `accounts.oauth_provider` id.
+    pub(crate) provider: ProviderById,
+    /// A test server's certificate.
+    pub(crate) extra_roots: Vec<Vec<u8>>,
+    pub(crate) timeout: std::time::Duration,
+}
+
+impl Default for Revocation {
+    /// The providers Mailcrane knows, 5 seconds. Tests never reach a real
+    /// provider (AGENTS.md §7): their accounts are stored as `google`, so
+    /// under `cfg(test)` no provider is known here, and the tests that check
+    /// revocation pass a fake one.
+    fn default() -> Self {
+        #[cfg(not(test))]
+        let provider = mailcrane_core::oauth::providers::by_id;
+        #[cfg(test)]
+        let provider = |_: &str| None;
+        Self {
+            provider: Box::new(provider),
+            extra_roots: Vec::new(),
+            timeout: REVOKE_LIMIT,
+        }
+    }
+}
+
+/// How long the revocation of a removed account's refresh token may take.
+/// Removal never waits for it.
+const REVOKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`remove_account_with`], revoking as `how` says. Returns the thread that
+/// revokes the refresh token, if one was started: only tests wait for it.
+pub(crate) fn remove_account_revoking(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    account_id: i64,
+    how: &Revocation,
+) -> Result<Option<std::thread::JoinHandle<()>>, RemoveAccountFailure> {
     let store = mailcrane_store::Store::open(db_path).map_err(|_| RemoveAccountFailure::Storage)?;
     let id = mailcrane_store::AccountId(account_id);
     if store
@@ -1299,21 +1436,127 @@ pub(crate) fn remove_account_with(
     {
         return Err(RemoveAccountFailure::NotFound);
     }
+    // Before anything is deleted: what revoking needs (#1508).
+    let revocation = to_revoke(&store, secrets, id, how);
     // While its password is still there: stop the server pushing to this
     // phone for an account it no longer has (M4-27). Best effort; a
     // subscription the server isn't told about expires there.
     destroy_push_subscription(&store, id, None, PUSH_TEARDOWN_LIMIT);
-    mailcrane_core::secrets::delete_account_secrets(secrets, account_id)
-        .map_err(|_| RemoveAccountFailure::Storage)?;
-    // An OAuth account's access token (M3-02) goes from memory too: this
+    // From here a refresh or sign-in that finishes keeps nothing for this
+    // account (#1508), and its access token (M3-02) goes from memory: this
     // database's only, never another's account with the same ID (#434).
-    mailcrane_core::oauth::token_cache().forget(store.cache_scope(), account_id);
+    // Before the secrets are deleted, so a token written meanwhile is either
+    // deleted below or dropped by `TokenCache::save`.
+    let cache = mailcrane_core::oauth::token_cache();
+    let scope = store.cache_scope().to_owned();
+    cache.remove_account(&scope, account_id);
+    // A failed removal lifts the tombstone only while the row is still
+    // there: another removal (a double tap) may have deleted it meanwhile.
+    let failed = || {
+        if matches!(store.get_account(id), Ok(Some(_))) {
+            cache.removal_failed(&scope, account_id);
+        }
+        RemoveAccountFailure::Storage
+    };
+    if mailcrane_core::secrets::delete_account_secrets(secrets, account_id).is_err() {
+        // The account stays, so it may keep tokens again.
+        return Err(failed());
+    }
     match store.delete_account(id) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(RemoveAccountFailure::NotFound),
-        Err(_) => Err(RemoveAccountFailure::Storage),
+        // Its messages' opened copies go from memory (#1514): this database's, all of them,
+        // as the cache doesn't know which account a message was in.
+        Ok(true) => crate::opened_cache::forget_database(&scope),
+        // Already gone: the tombstone stays.
+        Ok(false) => return Err(RemoveAccountFailure::NotFound),
+        Err(_) => return Err(failed()),
+    }
+    // A write that raced the first pass (a password update finishing its
+    // check, #1416) is removed here. The row is gone, so a failure is only
+    // logged: reporting it would invite a retry that gets `NotFound`.
+    if mailcrane_core::secrets::delete_account_secrets(secrets, account_id).is_err() {
+        tracing::warn!(
+            account = account_id,
+            "couldn't delete a removed account's secrets"
+        );
+    }
+    // Only once the local wipe succeeded: tell the provider (#1508).
+    Ok(revocation.and_then(|(provider, token)| revoke_later(account_id, provider, token, how)))
+}
+
+/// The provider and refresh token to revoke for `id`: only for a provider
+/// Mailcrane knows that publishes an RFC 7009 endpoint, and only when a
+/// refresh token is stored. A failed read revokes nothing.
+fn to_revoke(
+    store: &mailcrane_store::Store,
+    secrets: &dyn SecretStore,
+    id: mailcrane_store::AccountId,
+    how: &Revocation,
+) -> Option<(mailcrane_core::oauth::OAuthProvider, Secret)> {
+    let stored = store.oauth_provider(id).ok().flatten()?;
+    let provider = (how.provider)(&stored).filter(|p| p.revocation_endpoint.is_some())?;
+    let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(id.0);
+    let token = secrets.get(&key).ok().flatten()?;
+    Some((provider, token))
+}
+
+/// Revokes `token` on a thread of its own, once, within `how.timeout`
+/// (RFC 7009 §2.1); the removal doesn't wait. Failures are logged as an
+/// error code only, never the token or the provider's answer. Best effort:
+/// a refresh token rotated by a refresh still out is stale, and revoking it
+/// may do nothing (RFC 7009 §2.2 answers 200 for an invalid token), though
+/// Google revokes the whole grant for any of its refresh tokens. If the
+/// process ends first, nothing is revoked: there is no retry queue.
+fn revoke_later(
+    account_id: i64,
+    provider: mailcrane_core::oauth::OAuthProvider,
+    token: Secret,
+    how: &Revocation,
+) -> Option<std::thread::JoinHandle<()>> {
+    let roots = how.extra_roots.clone();
+    let timeout = how.timeout;
+    let started = crate::worker::job_thread("mailcrane-revoke".into(), move || {
+        revoke_now(account_id, &provider, &token, &roots, timeout);
+    });
+    match started {
+        Ok(handle) => Some(handle),
+        Err(_) => {
+            tracing::info!(account = account_id, "refresh token not revoked: no thread");
+            None
+        }
     }
 }
+
+/// [`revoke_later`]'s work, on the calling thread.
+fn revoke_now(
+    account_id: i64,
+    provider: &mailcrane_core::oauth::OAuthProvider,
+    token: &Secret,
+    roots: &[Vec<u8>],
+    timeout: std::time::Duration,
+) {
+    let Ok(refresh) = std::str::from_utf8(token.expose()) else {
+        return;
+    };
+    let Ok(runtime) = crate::sync::runtime() else {
+        tracing::info!(
+            account = account_id,
+            "refresh token not revoked: no runtime"
+        );
+        return;
+    };
+    let done = runtime.block_on(mailcrane_core::oauth::revoke(
+        provider, refresh, roots, timeout,
+    ));
+    match done {
+        Ok(()) => tracing::info!(account = account_id, "refresh token revoked"),
+        // The variant only: `OAuthError` never carries a token or server text.
+        Err(e) => tracing::info!(account = account_id, error = ?e, "refresh token not revoked"),
+    }
+}
+
+#[cfg(test)]
+#[path = "account_removal_tests.rs"]
+mod removal_tests;
 
 /// How long removing an account waits for its server to drop the push
 /// subscription. Best effort: a subscription the server isn't told about

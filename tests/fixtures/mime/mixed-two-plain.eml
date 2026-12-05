@@ -1,0 +1,17 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Two notes
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <twoplain@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mx"
+
+--mx
+Content-Type: text/plain; charset=utf-8
+
+See you at 5
+--mx
+Content-Type: text/plain; charset=utf-8
+
+Thanks, Ana
+--mx--

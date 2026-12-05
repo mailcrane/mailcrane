@@ -945,6 +945,32 @@ class SelfReviewTests(unittest.TestCase):
         self.assertIsNone(self.problem("Closes #1\nSelf-review: done (8 findings, 6 fixed)\n"))
         self.assertIsNone(self.problem("  Self-review: done (1 finding, 0 fixed)\r\nkept one: see below"))
 
+    def test_the_form_with_a_level_passes(self):
+        # #1615: the line may record the /code-review level; the old form above stays valid.
+        self.assertIsNone(self.problem("Closes #1\nSelf-review: done (high, 8 findings, 6 fixed)\n"))
+        self.assertIsNone(self.problem("Self-review: done (High, 8 findings, 6 fixed)"))
+        self.assertIsNone(self.problem("Self-review: done (medium, 1 finding, 1 fixed)"))
+        self.assertIsNone(self.problem("Self-review: done (max, 0 findings, 0 fixed)"))
+        for level in ("low", "xhigh", "ultra", "Medium"):
+            self.assertIsNone(self.problem(f"Self-review: done ({level}, 2 findings, 2 fixed)"), level)
+
+    def test_a_level_does_not_loosen_the_numbers(self):
+        bodies = (
+            "Self-review: done (high, <n> findings, <m> fixed)",
+            "Self-review: done (high 8 findings, 6 fixed)",
+            "Self-review: done (high, 8 findings)",
+            "Self-review: done (, 8 findings, 6 fixed)",
+            "Self-review: done (high, high, 8 findings, 6 fixed)",
+            "Self-review: done (high-ish, 8 findings, 6 fixed)",
+            "Self-review: done (8 findings, 6 fixed, high)",
+            # Only the skill's levels: a word saying no review ran isn't one (#962's case).
+            "Self-review: done (skipped, 0 findings, 0 fixed)",
+            "Self-review: done (pending, 0 findings, 0 fixed)",
+            "Self-review: done (none, 0 findings, 0 fixed)",
+        )
+        for body in bodies:
+            self.assertIsNotNone(self.problem(body), body)
+
     def test_remarks_inside_the_brackets_fail_and_say_where_they_go(self):
         problem = self.problem("Self-review: done (8 findings, 6 fixed, 1 kept)")
         self.assertIn("Self-review: done (<n> findings, <m> fixed)", problem)
