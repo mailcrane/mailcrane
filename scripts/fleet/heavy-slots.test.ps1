@@ -122,6 +122,7 @@ while ((Get-Date) -lt $until -and -not $seen) {
     $seen = ($st -match 'step\.ps1') -and ([regex]::Matches($st, 'heavy: held by')).Count -eq 2
     if (-not $seen) { Start-Sleep -Milliseconds 500 }
 }
+if (-not $seen) { Write-Host "last -Status: $st"; Write-Host ((Get-Content $log) -join ' | '); Get-ChildItem $dir -Filter 'heavy*.lock' | ForEach-Object { Write-Host "$($_.Name): $(Get-Content $_.FullName -Raw)" } }
 Check $seen 'an exclusive job waiting for slot 2 is already named in -Status'
 @($pc1, $pc, $px) | Wait-Process -Timeout 180 -ErrorAction SilentlyContinue
 Check (Test-Disjoint (Read-Times $log) 'x' 'c') 'an exclusive job waits for a running cargo job (cargo first)'
