@@ -581,7 +581,10 @@ pub(crate) async fn sign_in_again_with(
     if !still {
         let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(account_id);
         if secrets.delete(&key).is_err() {
-            tracing::warn!(account = account_id, "couldn't delete a removed account's token");
+            tracing::warn!(
+                account = account_id,
+                "couldn't delete a removed account's token"
+            );
         }
         mailcrane_core::oauth::token_cache().forget(&scope, account_id);
         return Err(AddAccountError::SaveFailed);
@@ -1390,7 +1393,10 @@ pub(crate) fn remove_account_revoking(
     // check, #1416) is removed here. The row is gone, so a failure is only
     // logged: reporting it would invite a retry that gets `NotFound`.
     if mailcrane_core::secrets::delete_account_secrets(secrets, account_id).is_err() {
-        tracing::warn!(account = account_id, "couldn't delete a removed account's secrets");
+        tracing::warn!(
+            account = account_id,
+            "couldn't delete a removed account's secrets"
+        );
     }
     // Only once the local wipe succeeded: tell the provider (#1508).
     Ok(revocation.and_then(|(provider, token)| revoke_later(account_id, provider, token, how)))
@@ -1451,7 +1457,10 @@ fn revoke_now(
         return;
     };
     let Ok(runtime) = crate::sync::runtime() else {
-        tracing::info!(account = account_id, "refresh token not revoked: no runtime");
+        tracing::info!(
+            account = account_id,
+            "refresh token not revoked: no runtime"
+        );
         return;
     };
     let done = runtime.block_on(mailcrane_core::oauth::revoke(

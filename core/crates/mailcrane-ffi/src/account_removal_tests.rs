@@ -34,8 +34,7 @@ fn provider(server: &FakeTokenEndpoint, revoking: bool) -> OAuthProvider {
         scopes: vec!["mail".into()],
         redirect_uri: REDIRECT.into(),
         extra_auth_params: vec![],
-        revocation_endpoint: revoking
-            .then(|| url::Url::parse(&server.revoke_url()).expect("url")),
+        revocation_endpoint: revoking.then(|| url::Url::parse(&server.revoke_url()).expect("url")),
     }
 }
 
@@ -155,7 +154,11 @@ async fn finished(handle: std::thread::JoinHandle<()>) {
 fn assert_gone(path: &str, secrets: &MemorySecretStore, id: i64) {
     let store = Store::open(path).expect("store");
     assert!(store.get_account(AccountId(id)).expect("read").is_none());
-    assert!(secrets.keys().is_empty(), "no secret left: {:?}", secrets.keys());
+    assert!(
+        secrets.keys().is_empty(),
+        "no secret left: {:?}",
+        secrets.keys()
+    );
     assert_eq!(token_cache().cached(store.cache_scope(), id, now()), None);
 }
 
@@ -187,8 +190,8 @@ async fn a_provider_without_an_endpoint_or_no_refresh_token_sends_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let secrets = MemorySecretStore::new();
     let (path, id, _) = signed_in_account(&server, &dir, &secrets).await;
-    let handle = remove_account_revoking(&path, &secrets, id, &revocation(&server, false))
-        .expect("removed");
+    let handle =
+        remove_account_revoking(&path, &secrets, id, &revocation(&server, false)).expect("removed");
     assert!(handle.is_none());
     assert_gone(&path, &secrets, id);
 
@@ -374,7 +377,8 @@ async fn a_refresh_racing_removal_keeps_nothing(rotate: bool) {
     let hold = server.hold_next_refresh();
     let p = provider(&server, false);
     let roots = [server.root_cert_der().to_vec()];
-    let refreshing = token_cache().access_token(&secrets, &scope, id, &p, now(), &roots, HANG_GUARD);
+    let refreshing =
+        token_cache().access_token(&secrets, &scope, id, &p, now(), &roots, HANG_GUARD);
     let removing = async {
         hold.reached().await;
         remove_account_with(&path, &secrets, id).expect("removed");
@@ -503,7 +507,7 @@ fn password_account_on(
 #[tokio::test]
 async fn an_imap_password_update_racing_removal_keeps_nothing() {
     // #1416 end to end: the account is removed while the server checks the new password.
-    use mailcrane_testkit::{Fault, FakeImap, FakeSmtp, Hold};
+    use mailcrane_testkit::{FakeImap, FakeSmtp, Fault, Hold};
     let hold = Hold::new();
     let imap = FakeImap::builder()
         .user("alice@example.org", "s3cret-value")
@@ -538,7 +542,7 @@ async fn an_imap_password_update_racing_removal_keeps_nothing() {
 #[tokio::test]
 async fn a_jmap_password_update_racing_removal_keeps_nothing() {
     // #1416 end to end, JMAP: the account is removed while the session request (the login) is held.
-    use mailcrane_testkit::{Fault, FakeJmap, Hold};
+    use mailcrane_testkit::{FakeJmap, Fault, Hold};
     let hold = Hold::new();
     let server = FakeJmap::builder()
         .user("ana@example.org", "app-password")

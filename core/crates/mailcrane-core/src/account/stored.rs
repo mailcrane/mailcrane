@@ -237,7 +237,10 @@ fn keep_new_password(
     // again. The removal's second pass covers the other order (#1416).
     if !still_there() {
         if secrets.delete(&key).is_err() {
-            tracing::warn!(account = account.0, "couldn't delete a removed account's password");
+            tracing::warn!(
+                account = account.0,
+                "couldn't delete a removed account's password"
+            );
         }
         return Err(AddAccountError::SaveFailed);
     }

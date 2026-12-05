@@ -220,8 +220,8 @@ fn held(state: &Mutex<State>, revoking: bool, body: &[u8]) -> Option<Hold> {
     if revoking {
         return s.hold_revoke.take();
     }
-    let refreshing = url::form_urlencoded::parse(body)
-        .any(|(k, v)| k == "grant_type" && v == "refresh_token");
+    let refreshing =
+        url::form_urlencoded::parse(body).any(|(k, v)| k == "grant_type" && v == "refresh_token");
     if refreshing {
         s.hold_refresh.take()
     } else {

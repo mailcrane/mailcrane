@@ -361,9 +361,11 @@ mod tests {
     #[tokio::test]
     async fn a_plain_http_revocation_endpoint_is_refused() {
         let mut p = provider("https://auth.example.org/token");
-        p.revocation_endpoint = Some(url::Url::parse("https://auth.example.org/revoke").expect("url"));
+        p.revocation_endpoint =
+            Some(url::Url::parse("https://auth.example.org/revoke").expect("url"));
         assert_eq!(p.check(), Ok(()));
-        p.revocation_endpoint = Some(url::Url::parse("http://auth.example.org/revoke").expect("url"));
+        p.revocation_endpoint =
+            Some(url::Url::parse("http://auth.example.org/revoke").expect("url"));
         assert_eq!(p.check(), Err(OAuthError::InvalidProvider));
         assert_eq!(
             revoke(&p, "refresh-1", &[], Duration::from_secs(1)).await,

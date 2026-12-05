@@ -203,7 +203,10 @@ pub fn forget_if_removed(store: &Store, secrets: &dyn SecretStore, account: Acco
         .delete(&SecretKey::oauth_refresh_token(account.0))
         .is_err()
     {
-        tracing::warn!(account = account.0, "couldn't delete a removed account's token");
+        tracing::warn!(
+            account = account.0,
+            "couldn't delete a removed account's token"
+        );
     }
     token_cache().forget(store.cache_scope(), account.0);
     true
