@@ -555,7 +555,7 @@ fn read_plaintext_signed(
                     judge(sig, verifiers, |signer| {
                         match msg.verify_nested_explicit(i, signer.as_dyn()) {
                             Ok(_) => Check::Matches,
-                            Err(_) if i >= lined_up => Check::CannotCheck,
+                            Err(_) if i >= lined_up => Check::Uncheckable,
                             Err(e) => Err(e).into(),
                         }
                     })
@@ -698,7 +698,7 @@ enum Check {
     Mismatch,
     /// It can't be checked here (a hash or public-key algorithm rPGP doesn't
     /// verify): that says nothing about it (#1669).
-    CannotCheck,
+    Uncheckable,
 }
 
 impl From<pgp::errors::Result<()>> for Check {
@@ -707,7 +707,7 @@ impl From<pgp::errors::Result<()>> for Check {
             Ok(()) => Self::Matches,
             Err(
                 pgp::errors::Error::Unsupported { .. } | pgp::errors::Error::Unimplemented { .. },
-            ) => Self::CannotCheck,
+            ) => Self::Uncheckable,
             Err(_) => Self::Mismatch,
         }
     }
@@ -763,7 +763,7 @@ fn judge(
         // which would outrank a signature that verifies (#1669).
         match verifies(signer) {
             Check::Matches => {}
-            Check::CannotCheck => return SignatureStatus::Unverifiable { fingerprint },
+            Check::Uncheckable => return SignatureStatus::Unverifiable { fingerprint },
             Check::Mismatch => return SignatureStatus::Bad { fingerprint },
         }
         // It verifies, but over a hash collisions can forge: not valid.
