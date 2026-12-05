@@ -309,6 +309,14 @@ async fn server_search_returns_stored_matches_found_by_body_text() {
     // A query of such filters only asks the server nothing.
     let found = server_search(&imap, &store, account, inbox, "has:attachment").await;
     assert_eq!(found, ServerSearch::default());
+    // `in:` and `account:` aren't sent to the server: a folder or account
+    // they leave out has no matches; one they name keeps its matches.
+    let found = server_search(&imap, &store, account, inbox, "zebrafish in:archive").await;
+    assert_eq!(found, ServerSearch::default());
+    let found = server_search(&imap, &store, account, inbox, "zebrafish account:nobody").await;
+    assert_eq!(found, ServerSearch::default());
+    let found = server_search(&imap, &store, account, inbox, "zebrafish in:inb").await;
+    assert_eq!(found.matches, [trip]);
 }
 
 /// #1339: a message delivered after the last sync, matched by a word in its

@@ -110,13 +110,15 @@ interface MailboxCore {
     ): ServerSearchResult
 
     /**
-     * The rows of [messageIds] (server matches from [searchServer]) as stored now in account [accountId], newest
-     * first (#1339): ones a sync removed are left out. @throws SyncFailure
+     * The rows of [messageIds] (server matches for [query] from [searchServer]) as stored now in account [accountId],
+     * newest first (#1339): ones a sync removed, or that [query]'s filters no longer keep, are left out. Null when
+     * unknown, so the matches shown stay. @throws SyncFailure
      */
     suspend fun searchMatchesNow(
         accountId: Long,
+        query: String,
         messageIds: List<Long>,
-    ): List<MessageSummary> = emptyList()
+    ): List<MessageSummary>? = null
 
     /** Searches the stored mail of every account (M4-21); each row names its account. */
     suspend fun searchAllAccounts(
@@ -578,8 +580,9 @@ class UniffiMailboxCore(
 
     override suspend fun searchMatchesNow(
         accountId: Long,
+        query: String,
         messageIds: List<Long>,
-    ): List<MessageSummary> = withContext(io) { searchMatchesNow(dbPath, accountId, messageIds) }
+    ): List<MessageSummary> = withContext(io) { searchMatchesNow(dbPath, accountId, query, messageIds) }
 
     override suspend fun searchAllAccounts(
         query: String,

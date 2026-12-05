@@ -131,10 +131,20 @@ fn pooled_and_sync_calls_run_from_a_small_stack_thread() {
     let again = crate::search::search_matches_now(
         path.to_string_lossy().into_owned(),
         account.0,
+        "Lunch".into(),
         found.matches.iter().map(|m| m.id).collect(),
     )
     .expect("again");
     assert_eq!(again, found.matches);
+    // A filter the rows no longer pass leaves them out: neither is flagged.
+    let flagged = crate::search::search_matches_now(
+        path.to_string_lossy().into_owned(),
+        account.0,
+        "Lunch is:flagged".into(),
+        found.matches.iter().map(|m| m.id).collect(),
+    )
+    .expect("flagged");
+    assert!(flagged.is_empty());
     // A folder change on the server (its own connection).
     on_small_stack(|| {
         assert!(engine

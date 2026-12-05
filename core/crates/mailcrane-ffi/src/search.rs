@@ -11,6 +11,7 @@ use mailcrane_core::events;
 use mailcrane_core::search::{
     format_day, label_key, local_search, local_search_all, parse_query, with_filter, Filter,
 };
+use mailcrane_core::sync::server_match_keeps;
 use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Store};
 
 /// Most results returned at once.
@@ -100,16 +101,19 @@ pub struct ServerSearchResult {
     pub matches: Vec<MessageSummary>,
 }
 
-/// The rows of `message_ids` (the server's matches from
+/// The rows of `message_ids` (the server's matches for `query` from
 /// `SyncEngine::search_server`) as they are stored now in `account_id`,
-/// newest first (#1339): a match a sync removed since is left out, and the
+/// newest first (#1339): a match a sync removed since is left out, and so is
+/// one `query`'s filters no longer keep (read with `is:unread`, say); the
 /// others show their current flags. At most 500. Reads only the database.
 #[uniffi::export]
 pub fn search_matches_now(
     db_path: String,
     account_id: i64,
+    query: String,
     message_ids: Vec<i64>,
 ) -> Result<Vec<MessageSummary>, SyncFailure> {
+    let query = parse_query(&query);
     let storage = |_| failed(events::SyncErrorKind::Storage);
     let store = Store::open(&db_path).map_err(storage)?;
     let ids: Vec<MessageId> = message_ids
@@ -120,7 +124,11 @@ pub fn search_matches_now(
     let found = store
         .headers_by_ids(AccountId(account_id), &ids)
         .map_err(storage)?;
-    Ok(found.into_iter().map(MessageSummary::from).collect())
+    Ok(found
+        .into_iter()
+        .filter(|h| server_match_keeps(&query, h))
+        .map(MessageSummary::from)
+        .collect())
 }
 
 /// Searches the stored mail of every account (M4-21) for `query`, which

@@ -10,7 +10,7 @@ mod local;
 pub mod prefetch;
 pub mod push;
 mod search;
-pub use search::ServerSearch;
+pub use search::{server_match_keeps, ServerSearch};
 
 pub use incremental::{Strategy, SyncReport};
 pub use initial::{log_failure, FailureLog, FolderSyncer, SyncConfig, SyncError};

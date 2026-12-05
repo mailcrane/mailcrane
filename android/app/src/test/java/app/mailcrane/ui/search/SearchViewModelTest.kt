@@ -96,6 +96,7 @@ private class FakeSearch : MailboxCore {
 
     override suspend fun searchMatchesNow(
         accountId: Long,
+        query: String,
         messageIds: List<Long>,
     ): List<MessageSummary> {
         matchesReadAgain++
@@ -328,6 +329,12 @@ class SearchViewModelTest {
         assertFalse(vm.state.value.searchingServer)
         // #1339: never "no matches on the server" when it wasn't asked (offline, refused, a JMAP account).
         assertFalse(vm.state.value.serverSearched)
+        // ...and a notice says the server couldn't be searched (#1339 review).
+        assertEquals(
+            listOf(app.mailcrane.R.string.search_server_failed),
+            vm.notices.items.value
+                .map { it.value },
+        )
     }
 
     private fun ids(vm: SearchViewModel) = vm.state.value.results?.map { it.id }

@@ -62,7 +62,7 @@ impl FolderSyncer<'_> {
         // Colour flags the server stores (#262); ones kept on this device only
         // are found by the local search.
         keys.extend(query.labels.iter().map(|l| SearchKey::Keyword(l.keyword())));
-        if keys.is_empty() {
+        if keys.is_empty() || !self.in_scope(folder, query)? {
             return Ok(ServerSearch::default());
         }
         // A colour, unread or flagged state changed elsewhere since the last flag sync: the
@@ -138,7 +138,7 @@ impl FolderSyncer<'_> {
                 .store
                 .headers_by_ids(self.account, &ids)?
                 .into_iter()
-                .filter(|h| h.details.folder_id == folder && keeps(query, h))
+                .filter(|h| h.details.folder_id == folder && server_match_keeps(query, h))
                 .map(|h| (h.id, h))
                 .collect();
             // In UID order, newest first, up to the cap.
@@ -159,11 +159,41 @@ impl FolderSyncer<'_> {
     }
 }
 
+impl FolderSyncer<'_> {
+    /// Whether `folder` is one `query`'s `in:` and `account:` filters keep,
+    /// as the local search narrows by them (store `search_messages`: the
+    /// value anywhere in the name, ignoring case). The server isn't told
+    /// about them, so a folder they leave out has no matches (#1339 review).
+    fn in_scope(&self, folder: FolderId, query: &SearchQuery) -> Result<bool, SyncError> {
+        let has = |text: &str, part: &str| text.to_lowercase().contains(&part.to_lowercase());
+        if let Some(name) = &query.folder {
+            let named = self
+                .store
+                .get_folder(folder)?
+                .is_some_and(|f| has(&f.details.display_name, name));
+            if !named {
+                return Ok(false);
+            }
+        }
+        if let Some(name) = &query.account {
+            let named = self
+                .store
+                .get_account(self.account)?
+                .is_some_and(|a| has(&a.details.email, name) || has(&a.details.display_name, name));
+            if !named {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Whether `header` passes the filters of `query` the local search applies
 /// besides the words, as `local_search` would (store `search_messages`):
 /// the server doesn't do dates or attachments, and its unread, flagged and
-/// colour state may lag a change made here.
-fn keeps(query: &SearchQuery, header: &MessageHeader) -> bool {
+/// colour state may lag a change made here. The apps apply it again when
+/// they read the matches again after a change (#1339 review).
+pub fn server_match_keeps(query: &SearchQuery, header: &MessageHeader) -> bool {
     let d = &header.details;
     if query.unread && d.flags.seen {
         return false;

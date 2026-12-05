@@ -210,6 +210,9 @@ class SearchViewModel
 
         private var typing: Job? = null
 
+        /** The last submit's search; a new submit replaces it (#1339 review). */
+        private var searching: Job? = null
+
         /** Searching from the Unified Inbox searches every account (M4-21). */
         private val everyAccount = folderId == UNIFIED_FOLDER_ID
 
@@ -261,41 +264,44 @@ class SearchViewModel
             val query = _state.value.query.trim()
             if (query.isEmpty()) return
             typing?.cancel()
-            viewModelScope.launch {
-                settings.addRecentSearch(query)
-                searchLocal(query)
-                // The Unified Inbox is no one folder to ask the server about.
-                if (everyAccount) return@launch
-                _state.update { it.copy(searchingServer = true) }
-                val found =
-                    try {
-                        core.searchServer(folderId, query)
-                    } catch (_: SyncFailure) {
-                        // Offline, refused or a JMAP account: the local results stand, and the server is still
-                        // not asked as far as the screen says.
-                        null
-                    }
-                // The just-stored matches are found locally too now; a failed read keeps the results shown.
-                val local = if (found == null) null else findLocal(query)
-                _state.update {
-                    when {
-                        found == null -> it.copy(searchingServer = false)
-                        // Only for the query it was asked for (#808).
-                        it.query.trim() != query -> it.copy(searchingServer = false)
-                        else -> {
-                            val shown = local ?: it.results.orEmpty()
-                            it.copy(
-                                searchingServer = false,
-                                serverSearched = true,
-                                serverMatches = found.matches,
-                                results = mergeResults(shown, found.matches),
-                                resultsQuery = query,
-                                failed = if (local == null) it.failed else false,
-                            )
+            searching?.cancel()
+            searching =
+                viewModelScope.launch {
+                    settings.addRecentSearch(query)
+                    searchLocal(query)
+                    // The Unified Inbox is no one folder to ask the server about.
+                    if (everyAccount) return@launch
+                    _state.update { it.copy(searchingServer = true) }
+                    val found =
+                        try {
+                            core.searchServer(folderId, query)
+                        } catch (_: SyncFailure) {
+                            // Offline, refused or a JMAP account: the local results stand, and the server is still
+                            // not asked as far as the screen says; a notice says why nothing came (#1339 review).
+                            notices.post(R.string.search_server_failed)
+                            null
+                        }
+                    // The just-stored matches are found locally too now; a failed read keeps the results shown.
+                    val local = if (found == null) null else findLocal(query)
+                    _state.update {
+                        when {
+                            found == null -> it.copy(searchingServer = false)
+                            // Only for the query it was asked for (#808).
+                            it.query.trim() != query -> it.copy(searchingServer = false)
+                            else -> {
+                                val shown = local ?: it.results.orEmpty()
+                                it.copy(
+                                    searchingServer = false,
+                                    serverSearched = true,
+                                    serverMatches = found.matches,
+                                    results = mergeResults(shown, found.matches),
+                                    resultsQuery = query,
+                                    failed = if (local == null) it.failed else false,
+                                )
+                            }
                         }
                     }
                 }
-            }
         }
 
         /** A chip turned an on/off filter on or off. */
@@ -369,7 +375,7 @@ class SearchViewModel
                     asked
                 } else {
                     try {
-                        core.searchMatchesNow(accountId, asked.map { it.id })
+                        core.searchMatchesNow(accountId, query.trim(), asked.map { it.id }) ?: asked
                     } catch (_: SyncFailure) {
                         asked
                     }
