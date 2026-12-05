@@ -690,6 +690,8 @@ impl<'k> Verifiers<'k> {
             SignatureStatus::Expired { fingerprint } => Signature::Expired { fingerprint },
             SignatureStatus::WeakHash { fingerprint } => Signature::WeakHash { fingerprint },
             SignatureStatus::Bad { fingerprint } => Signature::Bad { fingerprint },
+            // Can't be checked here (#1669): it says nothing, as an unreadable one doesn't.
+            SignatureStatus::Unverifiable { .. } => Signature::Unreadable,
             SignatureStatus::UnknownKey { issuer } => Signature::UnknownKey { key_id: issuer },
         }
     }
@@ -811,6 +813,20 @@ mod tests {
         assert_eq!(v.judge(&[valid("A"), bad.clone()]), is_bad);
         assert_eq!(v.judge(&[valid("B"), unknown.clone(), bad.clone()]), is_bad);
         assert_eq!(v.judge(&[bad.clone(), valid("B"), valid("A")]), is_bad);
+        // One that can't be checked (#1669) never outranks Valid or Bad, in either order; alone,
+        // it's unreadable.
+        let unverifiable = SignatureStatus::Unverifiable {
+            fingerprint: fp("B"),
+        };
+        let sender_valid = Signature::Valid {
+            fingerprint: fp("A"),
+            binding: Binding::OnFileForSender,
+        };
+        assert_eq!(v.judge(&[valid("A"), unverifiable.clone()]), sender_valid);
+        assert_eq!(v.judge(&[unverifiable.clone(), valid("A")]), sender_valid);
+        assert_eq!(v.judge(&[bad.clone(), unverifiable.clone()]), is_bad);
+        assert_eq!(v.judge(&[unverifiable.clone(), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[unverifiable]), Signature::Unreadable);
         // Several bad ones: the sender's, whatever the packet order.
         let bad_b = SignatureStatus::Bad {
             fingerprint: fp("B"),

@@ -127,6 +127,13 @@ pub enum SignatureStatus {
         /// The claimed signer's primary key fingerprint.
         fingerprint: String,
     },
+    /// The key is known, but the signature can't be checked: its hash or
+    /// public-key algorithm isn't one this build verifies. Nothing is known
+    /// about it, so it never outranks a signature that verifies (#1669).
+    Unverifiable {
+        /// The claimed signer's primary key fingerprint.
+        fingerprint: String,
+    },
     /// None of the given keys made it.
     UnknownKey {
         /// The issuer it names, upper-case hex: a fingerprint when the
@@ -404,8 +411,8 @@ pub fn verify_detached_signature(
         .iter()
         .map(|sig| {
             judge(&sig.signature, &verifiers, |signer| match signer {
-                Signer::Primary(k) => sig.verify(k, data).is_ok(),
-                Signer::Subkey(k) => sig.verify(k, data).is_ok(),
+                Signer::Primary(k) => sig.verify(k, data),
+                Signer::Subkey(k) => sig.verify(k, data),
             })
         })
         .collect())
@@ -428,8 +435,8 @@ pub fn verify_cleartext(
         .map(|sig| {
             let text = msg.signed_text();
             judge(sig, &verifiers, |signer| match signer {
-                Signer::Primary(k) => sig.verify(k, text.as_bytes()).is_ok(),
-                Signer::Subkey(k) => sig.verify(k, text.as_bytes()).is_ok(),
+                Signer::Primary(k) => sig.verify(k, text.as_bytes()),
+                Signer::Subkey(k) => sig.verify(k, text.as_bytes()),
             })
         })
         .collect();
@@ -533,7 +540,7 @@ fn read_plaintext_signed(
             .filter_map(|i| reader.signature(i).map(|sig| (i, sig)))
             .map(|(i, sig)| {
                 judge(sig, verifiers, |signer| {
-                    msg.verify_nested_explicit(i, signer.as_dyn()).is_ok()
+                    msg.verify_nested_explicit(i, signer.as_dyn()).map(|_| ())
                 })
             })
             .collect(),
@@ -665,12 +672,21 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Whether a failed check means the signature can't be checked here (a hash
+/// or public-key algorithm rPGP doesn't verify), not that it doesn't match.
+fn cannot_check(e: &pgp::errors::Error) -> bool {
+    matches!(
+        e,
+        pgp::errors::Error::Unsupported { .. } | pgp::errors::Error::Unimplemented { .. }
+    )
+}
+
 /// Finds the key a signature names among `verifiers` and checks it with
 /// `verifies`. A subkey counts only as [`signing_subkey`] allows.
 fn judge(
     sig: &Signature,
     verifiers: &[SignedPublicKey],
-    verifies: impl Fn(Signer<'_>) -> bool,
+    verifies: impl Fn(Signer<'_>) -> pgp::errors::Result<()>,
 ) -> SignatureStatus {
     let fingerprints: Vec<Vec<u8>> = sig
         .issuer_fingerprint()
@@ -711,8 +727,12 @@ fn judge(
         let fingerprint = hex_upper(primary.fingerprint().as_bytes());
         // Verified first: a signature that only names a key proves nothing
         // about it, so a forged one is Bad, never attributed (#898 review).
-        if !verifies(signer) {
-            return SignatureStatus::Bad { fingerprint };
+        // One that can't be checked at all says nothing either way: not Bad,
+        // which would outrank a signature that verifies (#1669).
+        match verifies(signer) {
+            Ok(()) => {}
+            Err(e) if cannot_check(&e) => return SignatureStatus::Unverifiable { fingerprint },
+            Err(_) => return SignatureStatus::Bad { fingerprint },
         }
         // It verifies, but over a hash collisions can forge: not valid.
         if weak_hash(sig) {

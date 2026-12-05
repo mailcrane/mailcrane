@@ -1128,11 +1128,93 @@ fn forged_pair(data: &[u8], alice_first: bool, cleartext: bool) -> Vec<::pgp::pa
 fn armored_signatures(sigs: &[::pgp::packet::Signature]) -> Vec<u8> {
     use ::pgp::packet::Packet;
     use ::pgp::ser::Serialize;
-    use base64::Engine as _;
     let mut binary = Vec::new();
     for sig in sigs {
         Packet::from(sig.clone()).to_writer(&mut binary).unwrap();
     }
+    armored_packets(&binary)
+}
+
+/// A detached binary signature by `name`'s primary key over `data`.
+fn detached_by(name: &str, data: &[u8]) -> ::pgp::packet::Signature {
+    use ::pgp::composed::{Deserializable, DetachedSignature, SignedSecretKey};
+    use ::pgp::crypto::hash::HashAlgorithm;
+    use ::pgp::types::Password;
+    let (key, _) = SignedSecretKey::from_armor_single(std::io::Cursor::new(fixture(name))).unwrap();
+    DetachedSignature::sign_binary_data(
+        rand::rngs::OsRng,
+        &key.primary_key,
+        &Password::empty(),
+        HashAlgorithm::Sha256,
+        data,
+    )
+    .unwrap()
+    .signature
+}
+
+/// `sig` as a v4 signature packet (RFC 9580 §5.2.3) whose hash algorithm octet is 110, a
+/// private/experimental id no build verifies: its key is known, but it can't be checked.
+fn with_unknown_hash(sig: &::pgp::packet::Signature) -> Vec<u8> {
+    use ::pgp::ser::Serialize;
+    let mut body = Vec::new();
+    sig.to_writer(&mut body).unwrap();
+    assert_eq!(body[0], 4, "a v4 signature");
+    body[3] = 110;
+    // New-format header, tag 2 (RFC 9580 §4.2.1): one- or two-octet length.
+    let mut packet = vec![0xC2];
+    let len = body.len();
+    if len < 192 {
+        packet.push(len as u8);
+    } else {
+        let n = len - 192;
+        packet.extend_from_slice(&[(n >> 8) as u8 + 192, (n & 0xFF) as u8]);
+    }
+    packet.extend_from_slice(&body);
+    packet
+}
+
+#[test]
+fn a_signature_that_cant_be_checked_never_outranks_a_checked_one() {
+    // #1669: heidi's signature with an unknown hash can't be checked. Next to alice's Valid it
+    // leaves Valid, next to alice's Bad it leaves Bad, in either order; alone it's unreadable.
+    let entity = signed_part(&multipart_signed(b"placeholder\r\n"));
+    let uncheckable = with_unknown_hash(&detached_by(HEIDI_SEC, &entity));
+    let packet = |sig: ::pgp::packet::Signature| {
+        use ::pgp::packet::Packet;
+        use ::pgp::ser::Serialize;
+        let mut out = Vec::new();
+        Packet::from(sig).to_writer(&mut out).unwrap();
+        out
+    };
+    let valid = packet(detached_by("alice.sec.asc", &entity));
+    let bad = packet(detached_by("alice.sec.asc", b"What alice really wrote."));
+    let open = |first: &[u8], second: &[u8]| {
+        let raw = multipart_signed(&armored_packets(&[first, second].concat()));
+        open_with_heidi(&raw, true).status.signature
+    };
+    for (alice, want) in [
+        (&valid, valid_on_file()),
+        (
+            &bad,
+            Signature::Bad {
+                fingerprint: ALICE.to_string(),
+            },
+        ),
+    ] {
+        assert_eq!(open(alice, &uncheckable), want);
+        assert_eq!(open(&uncheckable, alice), want);
+    }
+    assert_eq!(
+        open_with_heidi(&multipart_signed(&armored_packets(&uncheckable)), true)
+            .status
+            .signature,
+        Signature::Unreadable
+    );
+}
+
+/// Binary OpenPGP packets as one armored `PGP SIGNATURE` block (RFC 9580 §6.2).
+fn armored_packets(binary: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD.encode(binary);
     let mut out = b"-----BEGIN PGP SIGNATURE-----\r\n\r\n".to_vec();
     for line in b64.as_bytes().chunks(64) {
