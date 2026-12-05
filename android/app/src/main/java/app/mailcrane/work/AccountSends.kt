@@ -1,16 +1,22 @@
 package app.mailcrane.work
 
 import app.mailcrane.core.SyncFailure
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Qualifier
 
 /**
  * One sender at a time per account, and each account's interrupted sends checked before its first send
  * (#838 review). Checking puts a message left "sending" back in the queue unless it is in Sent, so it
  * must never run while another sender of the same account is mid-send: that message would go out twice.
  * The send loops of [OutboxSender] and [OutboxWorker] both go through [send], under the same lock.
- * Each send attempt then tells [changed], [OutboxChanges] in the app, so an open Outbox re-reads (#1358).
+ * Each send attempt tells [changed], [OutboxChanges] in the app, as it starts and when it ends, so an open Outbox
+ * re-reads (#1358, #1314), and [active] says which accounts have one running, for the mailbox's "Sending" strip.
  */
 internal class AccountSends(
     private val changed: (Long) -> Unit = OutboxChanges::changed,
@@ -23,6 +29,11 @@ internal class AccountSends(
     private val owed: MutableSet<Long> = ConcurrentHashMap.newKeySet()
 
     @Volatile private var startUpRead = false
+
+    private val running = MutableStateFlow<Set<Long>>(emptySet())
+
+    /** The accounts with a send attempt running now, its check of interrupted sends included (#1314). */
+    val active: StateFlow<Set<Long>> = running.asStateFlow()
 
     /** Start-up read [listed], every account with mail queued or sending: checks each one now. */
     suspend fun startUp(
@@ -37,8 +48,8 @@ internal class AccountSends(
     /**
      * Sends [accountId]'s outbox with [send], after checking its interrupted sends with [recover] if that
      * hasn't succeeded yet in this process. A failed check is tried again next time; queued mail is sent
-     * meanwhile, since a message left "sending" isn't picked up until it is checked. Afterwards, sent,
-     * failed or thrown, the account's outbox is marked changed.
+     * meanwhile, since a message left "sending" isn't picked up until it is checked. The account is in [active]
+     * from the start until the end, sent, failed or thrown, and its outbox is marked changed at both (#1314).
      */
     suspend fun <T> send(
         accountId: Long,
@@ -46,10 +57,14 @@ internal class AccountSends(
         send: suspend (Long) -> T,
     ): T =
         lock(accountId).withLock {
-            if (needsRecovery(accountId)) tryRecover(accountId, recover)
+            running.update { it + accountId }
             try {
+                changed(accountId)
+                if (needsRecovery(accountId)) tryRecover(accountId, recover)
                 send(accountId)
             } finally {
+                // Out of [active] first, so the re-read the change starts sees the attempt ended.
+                running.update { it - accountId }
                 changed(accountId)
             }
         }
@@ -72,3 +87,8 @@ internal class AccountSends(
 
     private fun lock(accountId: Long): Mutex = locks.computeIfAbsent(accountId) { Mutex() }
 }
+
+/** Marks the injected [AccountSends.active] of the app's senders, so screens and tests can supply their own (#1314). */
+@Qualifier
+@Retention(AnnotationRetention.BINARY)
+annotation class SendingAccounts

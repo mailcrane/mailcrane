@@ -1646,7 +1646,7 @@ class ComposeViewModelTest {
         val core = FakeCore()
         val vm = started(core)
         vm.addAttachments(
-            listOf(
+            picked(
                 ComposeAttachment("a.pdf", "application/pdf", byteArrayOf(1, 2, 3)),
                 ComposeAttachment("b.png", "image/png", byteArrayOf(4)),
             ),
@@ -1666,8 +1666,88 @@ class ComposeViewModelTest {
     @Test
     fun overTwentyFiveMegabytesWarns() {
         val vm = started()
-        vm.addAttachments(listOf(ComposeAttachment("big.bin", "application/octet-stream", ByteArray(26 * 1024 * 1024))))
+        vm.addAttachments(picked(file("big.bin", 26 * MIB)))
         assertTrue(vm.state.value.attachmentsTooLarge)
+        assertNull(vm.state.value.attachNotice)
+    }
+
+    private fun picked(
+        vararg files: ComposeAttachment,
+        refused: List<RefusedFile> = emptyList(),
+    ) = PickedFiles(files.toList(), refused)
+
+    private fun file(
+        name: String,
+        bytes: Int,
+    ) = ComposeAttachment(name, "application/octet-stream", ByteArray(bytes))
+
+    @Test
+    fun aFileThatWouldTakeTheTotalOverTheLimitIsRefusedAndTheAttachedOneStays() {
+        // #1315: 20 MiB attached, then a 20 MiB pick: the core would refuse 40 MiB at Send.
+        val vm = started()
+        vm.addAttachments(picked(file("first.bin", 20 * MIB)))
+        assertNull(vm.state.value.attachNotice)
+        vm.addAttachments(picked(file("second.bin", 20 * MIB)))
+        assertEquals(
+            listOf("first.bin"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+        assertEquals(
+            listOf(RefusedFile("second.bin", RefusedReason.TOO_LARGE, 20L * MIB)),
+            vm.state.value.attachNotice,
+        )
+    }
+
+    @Test
+    fun aMixedPickAttachesWhatFitsAndNamesEveryRefusedFileInOneNotice() {
+        val vm = started()
+        val unreadable = RefusedFile("gone.txt", RefusedReason.UNREADABLE)
+        val huge = RefusedFile("huge.bin", RefusedReason.TOO_LARGE, 60_000_000)
+        vm.addAttachments(
+            picked(
+                file("a.bin", 30 * MIB),
+                file("b.bin", 6 * MIB),
+                file("c.bin", 5 * MIB),
+                refused = listOf(huge, unreadable),
+            ),
+        )
+        // 30 + 6 is over 35 MiB, 30 + 5 is exactly it.
+        assertEquals(
+            listOf("a.bin", "c.bin"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+        assertEquals(
+            listOf(huge, unreadable, RefusedFile("b.bin", RefusedReason.TOO_LARGE, 6L * MIB)),
+            vm.state.value.attachNotice,
+        )
+    }
+
+    @Test
+    fun theNoticeStaysUntilDismissedOrTheNextPickAndACancelledPickChangesNothing() {
+        val vm = started()
+        val first = RefusedFile("huge.bin", RefusedReason.TOO_LARGE, 60_000_000)
+        vm.addAttachments(picked(refused = listOf(first)))
+        assertEquals(listOf(first), vm.state.value.attachNotice)
+        // Cancelled: nothing picked.
+        vm.addAttachments(picked())
+        assertEquals(listOf(first), vm.state.value.attachNotice)
+        // A new pick replaces it, never adds to it.
+        val second = RefusedFile("other.bin", RefusedReason.UNREADABLE)
+        vm.addAttachments(picked(refused = listOf(second)))
+        assertEquals(listOf(second), vm.state.value.attachNotice)
+        // One that attaches everything clears it.
+        vm.addAttachments(picked(file("ok.bin", 23)))
+        assertNull(vm.state.value.attachNotice)
+        vm.addAttachments(picked(refused = listOf(first)))
+        vm.dismissAttachNotice()
+        assertNull(vm.state.value.attachNotice)
+        assertEquals(
+            listOf("ok.bin"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
     }
 
     @Test
@@ -1713,3 +1793,5 @@ class ComposeViewModelTest {
         assertEquals(R.string.compose_title_draft, composeTitle(draft.state.value))
     }
 }
+
+private const val MIB = 1024 * 1024

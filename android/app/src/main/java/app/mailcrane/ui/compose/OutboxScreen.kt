@@ -1,9 +1,12 @@
 package app.mailcrane.ui.compose
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -11,9 +14,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -23,8 +28,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -48,6 +60,7 @@ import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.work.OutboxChangeFlow
+import app.mailcrane.work.SendingAccounts
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -55,9 +68,12 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import app.mailcrane.ui.components.undoTimeLeft as timeLeftOf
@@ -81,6 +97,7 @@ class OutboxViewModel
         @OutboxChangeFlow changes: Flow<@JvmSuppressWildcards Long>,
         @Assisted private val accountId: Long,
         private val clock: UndoClock,
+        @SendingAccounts sending: StateFlow<@JvmSuppressWildcards Set<Long>> = MutableStateFlow(emptySet()),
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -89,6 +106,10 @@ class OutboxViewModel
 
         private val _entries = MutableStateFlow<List<OutboxEntry>>(emptyList())
         val entries: StateFlow<List<OutboxEntry>> = _entries.asStateFlow()
+
+        /** Whether a sender is working on this account's outbox now (#1314): see [isBeingSent]. */
+        val sendingNow: StateFlow<Boolean> =
+            sending.map { accountId in it }.stateIn(viewModelScope, SharingStarted.Eagerly, accountId in sending.value)
 
         // Reads started so far, on the main thread only: a read that finishes after a newer one started
         // is dropped, so overlapping reads never leave an older list on screen (#1358).
@@ -227,6 +248,7 @@ fun OutboxScreen(
 ) {
     LaunchedEffect(viewModel) { viewModel.refresh() }
     val entries by viewModel.entries.collectAsStateWithLifecycle()
+    val sendingNow by viewModel.sendingNow.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
     // Held until shown, and shown again by the next screen if a rotation cuts one short (#1149).
@@ -252,6 +274,7 @@ fun OutboxScreen(
     }
     OutboxContent(
         entries = entries,
+        sendingNow = sendingNow,
         onRetry = viewModel::retry,
         onSendNow = viewModel::sendNow,
         onEdit = { viewModel.edit(it, onEdit) },
@@ -273,6 +296,7 @@ fun OutboxContent(
     onBack: () -> Unit,
     snackbar: SnackbarHostState = remember { SnackbarHostState() },
     onUndoTapped: (Any) -> Unit = {},
+    sendingNow: Boolean = false,
 ) {
     Scaffold(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
@@ -297,7 +321,8 @@ fun OutboxContent(
         } else {
             LazyColumn(Modifier.fillMaxSize().padding(padding), flingBehavior = tapThroughFling()) {
                 items(items = entries, key = { it.id }) { entry ->
-                    OutboxRow(entry, onRetry, onSendNow, onEdit, onDelete)
+                    val beingSent = isBeingSent(entry, sendingNow, System.currentTimeMillis() / 1000)
+                    OutboxRow(entry, beingSent, onRetry, onSendNow, onEdit, onDelete)
                     HorizontalDivider()
                 }
             }
@@ -308,6 +333,7 @@ fun OutboxContent(
 @Composable
 private fun OutboxRow(
     entry: OutboxEntry,
+    beingSent: Boolean,
     onRetry: (Long) -> Unit,
     onSendNow: (Long) -> Unit,
     onEdit: (Long) -> Unit,
@@ -327,8 +353,9 @@ private fun OutboxRow(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
+        val status = stringResource(if (beingSent) R.string.outbox_sending else outboxStatus(entry))
         Text(
-            text = stringResource(outboxStatus(entry)),
+            text = status,
             color =
                 if (entry.state == OutboxEntryState.FAILED) {
                     MaterialTheme.colorScheme.error
@@ -337,6 +364,15 @@ private fun OutboxRow(
                 },
             style = MaterialTheme.typography.bodySmall,
         )
+        if (beingSent) {
+            LinearProgressIndicator(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+                    .testTag("outbox-sending-${entry.id}")
+                    .semantics { contentDescription = status },
+            )
+        }
         if (entry.state != OutboxEntryState.SENDING && entry.state != OutboxEntryState.HELD_BY_SERVER) {
             Row {
                 if (entry.state == OutboxEntryState.FAILED || entry.state == OutboxEntryState.NOT_SAVED) {
@@ -354,6 +390,63 @@ private fun OutboxRow(
         }
     }
 }
+
+/**
+ * "Sending N messages…" with a progress bar, at the top of the mailbox while a sender uploads [count] of the account's
+ * messages (#1314); a tap opens the Outbox with [onOpen]. A live region, so TalkBack says it once when it appears.
+ */
+@Composable
+fun SendingStrip(
+    count: Int,
+    onOpen: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("outbox-sending-strip")
+                .clickable(role = Role.Button, onClick = onOpen)
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+    ) {
+        Column {
+            Text(
+                text = pluralStringResource(R.plurals.outbox_sending_strip, count, count),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            )
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+    }
+}
+
+/**
+ * Whether [entry] goes out in the send attempt running now (#1314), with [sendingNow] true while one runs for its
+ * account: the one being sent, or a queued one that is due, since an attempt sends every due message and the core
+ * only marks each "sending" as it gets to it. A row left "sending" while no attempt runs (the app stopped mid-send)
+ * isn't, until the next attempt checks it; nor is one waiting out Undo send, a later retry or its scheduled time.
+ * [nowSeconds] is Unix time, like [OutboxEntry.nextAttemptAt].
+ */
+internal fun isBeingSent(
+    entry: OutboxEntry,
+    sendingNow: Boolean,
+    nowSeconds: Long,
+): Boolean =
+    sendingNow &&
+        (
+            entry.state == OutboxEntryState.SENDING ||
+                entry.state == OutboxEntryState.QUEUED &&
+                entry.nextAttemptAt <= nowSeconds
+        )
+
+/** How many of [entries] the send attempt running now sends (#1314): see [isBeingSent]. */
+internal fun sendingCount(
+    entries: List<OutboxEntry>,
+    sendingNow: Boolean,
+    nowSeconds: Long,
+): Int = entries.count { isBeingSent(it, sendingNow, nowSeconds) }
 
 /** Why the message is still here, in words. */
 internal fun outboxStatus(entry: OutboxEntry): Int =

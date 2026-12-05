@@ -1,33 +1,47 @@
 package app.mailcrane.ui.compose
 
+import android.content.Context
 import android.text.format.Formatter
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 
-/** Attached files as chips (name, size, remove), with the size warning (M2-04). */
+/**
+ * Attached files as chips (name, size, remove), with the size warning (M2-04), and the notice naming picked files
+ * that weren't attached (#1315), which shows even when nothing is attached.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ComposeAttachments(
     state: ComposeUiState,
     onRemove: (Int) -> Unit,
+    onDismissNotice: () -> Unit = {},
 ) {
+    state.attachNotice?.let { AttachNotice(it, onDismissNotice) }
     if (state.attachments.isEmpty() && state.forwardAttachmentsOf == null) return
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("compose-attachments")) {
@@ -66,3 +80,73 @@ internal fun ComposeAttachments(
         }
     }
 }
+
+/**
+ * The picked files that weren't attached, each with why (#1315): its size against the limit, or that it couldn't be
+ * read. It stays until closed or the next pick (P3), and TalkBack reads it when it appears (P8). Names come from the
+ * providing app: plain text, cut short, never interpreted.
+ */
+@Composable
+private fun AttachNotice(
+    refused: List<RefusedFile>,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val limit = Formatter.formatShortFileSize(context, MAX_ATTACHMENT_LABEL_BYTES)
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, top = 8.dp)
+                .testTag("compose-attach-notice"),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(
+            Modifier
+                .weight(1f)
+                .padding(vertical = 4.dp)
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        ) {
+            Text(
+                text = pluralStringResource(R.plurals.compose_attach_refused, refused.size, refused.size),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
+            refused.forEach { file ->
+                Text(
+                    text = refusedLine(file, limit, context),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        IconButton(onClick = onDismiss) {
+            Icon(
+                painterResource(R.drawable.ic_mc_close),
+                contentDescription = stringResource(R.string.compose_attach_refused_dismiss),
+            )
+        }
+    }
+}
+
+/** One refused file's line: its name, and why it wasn't attached. */
+@Composable
+private fun refusedLine(
+    file: RefusedFile,
+    limit: String,
+    context: Context,
+): String =
+    when (file.reason) {
+        RefusedReason.UNREADABLE -> stringResource(R.string.compose_attach_refused_unreadable, file.name)
+        RefusedReason.TOO_LARGE ->
+            file.size?.let {
+                stringResource(
+                    R.string.compose_attach_refused_size,
+                    file.name,
+                    Formatter.formatShortFileSize(context, it),
+                    limit,
+                )
+            } ?: stringResource(R.string.compose_attach_refused_large, file.name, limit)
+    }

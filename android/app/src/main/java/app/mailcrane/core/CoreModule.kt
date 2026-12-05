@@ -8,6 +8,7 @@ import app.mailcrane.contacts.DeviceContacts
 import app.mailcrane.work.OutboxChangeFlow
 import app.mailcrane.work.OutboxChanges
 import app.mailcrane.work.OutboxSender
+import app.mailcrane.work.SendingAccounts
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -17,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import javax.inject.Singleton
 
@@ -83,6 +85,11 @@ object CoreModule {
     @Provides
     @OutboxChangeFlow
     fun provideOutboxChanges(): Flow<Long> = OutboxChanges.flow
+
+    /** The accounts with a send running now (#1314): the mailbox's "Sending" strip and the Outbox's bars. */
+    @Provides
+    @SendingAccounts
+    fun provideSendingAccounts(): StateFlow<Set<Long>> = OutboxSender.sends.active
 
     @Provides
     fun provideLinkCleaner(): LinkCleaner = CoreLinkCleaner

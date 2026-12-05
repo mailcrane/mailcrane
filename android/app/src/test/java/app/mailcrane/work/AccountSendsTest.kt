@@ -100,16 +100,53 @@ class AccountSendsTest {
     @Test
     fun everySendAttemptMarksTheAccountsOutboxChangedEvenWhenItThrows() =
         runTest {
-            // #1358: an open Outbox re-reads after each try, sent, failed or thrown.
+            // #1358: an open Outbox re-reads after each try, sent, failed or thrown; #1314: and when it starts, to
+            // show which rows are going out.
             val changed = mutableListOf<Long>()
             val sends = AccountSends(changed = { changed += it })
             sends.send(3, ::recover, ::send)
-            assertEquals(listOf(3L), changed)
+            assertEquals(listOf(3L, 3L), changed)
             try {
                 sends.send(3, ::recover) { throw SyncFailure.Failed(SyncErrorKind.NETWORK) }
             } catch (_: SyncFailure) {
                 // expected
             }
-            assertEquals(listOf(3L, 3L), changed)
+            assertEquals(listOf(3L, 3L, 3L, 3L), changed)
+        }
+
+    @Test
+    fun anAccountIsActiveOnlyWhileItsSendRuns() =
+        runTest {
+            // #1314: what the "Sending…" strip and the Outbox rows show.
+            val changed = mutableListOf<Long>()
+            val sends = AccountSends(changed = { changed += it })
+            assertEquals(emptySet<Long>(), sends.active.value)
+            val release = CompletableDeferred<Unit>()
+            val seen = mutableListOf<Set<Long>>()
+            val running =
+                async {
+                    sends.send(7, ::recover) {
+                        seen += sends.active.value
+                        release.await()
+                    }
+                }
+            yield()
+            assertEquals(setOf(7L), sends.active.value)
+            assertEquals(listOf(7L), changed)
+            release.complete(Unit)
+            running.await()
+            assertEquals(listOf(setOf(7L)), seen)
+            assertEquals(emptySet<Long>(), sends.active.value)
+            assertEquals(listOf(7L, 7L), changed)
+            try {
+                sends.send(7, ::recover) {
+                    seen += sends.active.value
+                    throw SyncFailure.Failed(SyncErrorKind.NETWORK)
+                }
+            } catch (_: SyncFailure) {
+                // expected
+            }
+            assertEquals(listOf(setOf(7L), setOf(7L)), seen)
+            assertEquals(emptySet<Long>(), sends.active.value)
         }
 }

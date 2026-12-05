@@ -198,6 +198,11 @@ data class ComposeUiState(
     val attachments: List<ComposeAttachment> = emptyList(),
     /** A forward: the original message, whose attachments go along. */
     val forwardAttachmentsOf: Long? = null,
+    /**
+     * The files of the last pick that weren't attached, and why (#1315), or null. Shown until dismissed or the next
+     * pick. Screen state only: never saved with a draft, Undo send or the outbox.
+     */
+    val attachNotice: List<RefusedFile>? = null,
     /** Bold, italic and links of [body], one per character (M2-09). */
     val bodyStyles: List<CharStyle> = emptyList(),
     /** Send plain text only, even with formatting. Replies start this way. */
@@ -683,10 +688,35 @@ class ComposeViewModel
             clearSuggestions()
         }
 
-        /** Adds picked files to the message. */
-        fun addAttachments(files: List<ComposeAttachment>) {
-            if (files.isEmpty()) return
-            _state.update { it.copy(attachments = it.attachments + files) }
+        /**
+         * Adds the picked files to the message (M2-04), and names in [ComposeUiState.attachNotice] each one that
+         * wasn't attached (#1315): those [picked] refused already, and any that would take the attachments over
+         * [MAX_ATTACHMENT_BYTES] together, so the person learns it now rather than at Send. A forward's attachments
+         * are added by the core at send time and their size isn't known here, so they don't count. A pick replaces
+         * the last notice; a cancelled one (nothing picked) changes nothing.
+         */
+        fun addAttachments(picked: PickedFiles) {
+            if (picked.files.isEmpty() && picked.refused.isEmpty()) return
+            _state.update { s ->
+                var total = s.attachments.sumOf { it.bytes.size.toLong() }
+                val added = mutableListOf<ComposeAttachment>()
+                val refused = picked.refused.toMutableList()
+                for (file in picked.files) {
+                    val size = file.bytes.size.toLong()
+                    if (total + size > MAX_ATTACHMENT_BYTES) {
+                        refused += RefusedFile(file.filename, RefusedReason.TOO_LARGE, size)
+                    } else {
+                        added += file
+                        total += size
+                    }
+                }
+                s.copy(attachments = s.attachments + added, attachNotice = refused.ifEmpty { null })
+            }
+        }
+
+        /** The person closed the notice about files that weren't attached. */
+        fun dismissAttachNotice() {
+            _state.update { it.copy(attachNotice = null) }
         }
 
         fun removeAttachment(index: Int) {

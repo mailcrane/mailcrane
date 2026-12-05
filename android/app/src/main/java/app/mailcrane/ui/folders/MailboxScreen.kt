@@ -49,6 +49,8 @@ import app.mailcrane.ui.compose.LocalDraftsScreen
 import app.mailcrane.ui.compose.OutboxScreen
 import app.mailcrane.ui.compose.OutboxViewModel
 import app.mailcrane.ui.compose.ReplyRequest
+import app.mailcrane.ui.compose.SendingStrip
+import app.mailcrane.ui.compose.sendingCount
 import app.mailcrane.ui.conversation.ConversationScreen
 import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.mailShortcuts
@@ -443,6 +445,10 @@ fun MailboxScreen(
                     creationCallback = { factory -> factory.create(accountId) },
                 )
             val outboxEntries by outbox.entries.collectAsStateWithLifecycle()
+            // "Sending N messages…" while a sender uploads this account's mail (#1314), from state, so it comes back
+            // after a rotation or a return to the mailbox, and goes as soon as the attempt ends.
+            val outboxSending by outbox.sendingNow.collectAsStateWithLifecycle()
+            val sendingNow = sendingCount(outboxEntries, outboxSending, System.currentTimeMillis() / 1000)
             // Counted again whenever the drawer opens, so the Outbox entry is current.
             LaunchedEffect(drawerState.isOpen) { outbox.refresh() }
             val scope = rememberCoroutineScope()
@@ -536,12 +542,15 @@ fun MailboxScreen(
                             MessageListScreen(
                                 accountId = accountId,
                                 banner =
-                                    if (needing.isEmpty()) {
+                                    if (needing.isEmpty() && sendingNow == 0) {
                                         null
                                     } else {
                                         {
-                                            // Keyed by account (#895 review).
-                                            SignInAgainBanners(needing, onSignedIn = onAccountsChanged)
+                                            Column {
+                                                if (sendingNow > 0) SendingStrip(sendingNow) { showOutbox = true }
+                                                // Keyed by account (#895 review).
+                                                SignInAgainBanners(needing, onSignedIn = onAccountsChanged)
+                                            }
                                         }
                                     },
                                 onSignInExpired = onAccountsChanged,

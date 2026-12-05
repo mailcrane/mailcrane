@@ -1,16 +1,22 @@
 package app.mailcrane.ui.compose
 
 import android.app.Application
+import android.text.format.Formatter
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -19,12 +25,15 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientProblem
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -180,5 +189,68 @@ class ComposeContentTest {
         state = base.copy(openedDraft = DraftRequest(draftId = 3))
         compose.waitForIdle()
         compose.onNodeWithText("Draft").assertIsDisplayed()
+    }
+
+    @Test
+    fun refusedFilesAreNamedWithWhyUntilTheNoticeIsClosed() {
+        // #1315: nothing attached, and the notice still shows; sizes as the chips format them.
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val size = { bytes: Long -> Formatter.formatShortFileSize(context, bytes) }
+        val refused =
+            listOf(
+                RefusedFile("huge.bin", RefusedReason.TOO_LARGE, 60_000_000),
+                RefusedFile("stream.bin", RefusedReason.TOO_LARGE),
+                RefusedFile("gone.txt", RefusedReason.UNREADABLE),
+            )
+        var state by mutableStateOf(ComposeUiState(accounts = one, fromAccountId = 1, attachNotice = refused))
+        compose.setContent {
+            MailcraneTheme {
+                ComposeContent(
+                    state,
+                    ComposeActions(onDismissAttachNotice = { state = state.copy(attachNotice = null) }),
+                )
+            }
+        }
+        val limit = size(MAX_ATTACHMENT_LABEL_BYTES)
+        compose.onNodeWithText("3 files weren’t attached", substring = true).assertIsDisplayed()
+        val huge = context.getString(R.string.compose_attach_refused_size, "huge.bin", size(60_000_000), limit)
+        compose.onNodeWithText(huge, substring = true).assertIsDisplayed()
+        assertTrue(huge, "60 MB" in huge && "35 MB" in huge)
+        compose
+            .onNodeWithText(
+                context.getString(R.string.compose_attach_refused_large, "stream.bin", limit),
+                substring = true,
+            ).assertIsDisplayed()
+        compose
+            .onNodeWithText(context.getString(R.string.compose_attach_refused_unreadable, "gone.txt"), substring = true)
+            .assertIsDisplayed()
+        // Read out by TalkBack when it appears.
+        compose
+            .onNode(
+                hasText("3 files weren’t attached", substring = true) and
+                    SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite),
+            ).assertExists()
+        compose.onNodeWithContentDescription("Dismiss notice").performClick()
+        compose.waitForIdle()
+        assertEquals(0, compose.onAllNodesWithTag("compose-attach-notice").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun sendingSaysSoInWordsWithAProgressBar() {
+        // #1314: not only a spinner inside the Send button.
+        var state by mutableStateOf(ComposeUiState(accounts = one, fromAccountId = 1))
+        compose.setContent { MailcraneTheme { ComposeContent(state, ComposeActions()) } }
+        assertEquals(0, compose.onAllNodesWithTag("compose-sending").fetchSemanticsNodes().size)
+        state = state.copy(sending = true)
+        compose.waitForIdle()
+        compose.onNodeWithText("Sending…").assertIsDisplayed()
+        compose.onNodeWithTag("compose-sending-bar", useUnmergedTree = true).assertIsDisplayed()
+        // One live region, so it's read once.
+        compose
+            .onNodeWithTag("compose-sending")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        state = state.copy(sending = false)
+        compose.waitForIdle()
+        assertEquals(0, compose.onAllNodesWithTag("compose-sending").fetchSemanticsNodes().size)
     }
 }
