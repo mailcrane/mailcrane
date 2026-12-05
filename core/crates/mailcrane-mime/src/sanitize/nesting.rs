@@ -736,11 +736,15 @@ struct Depth {
     /// [`raw_text_end`] and [`script_end`] follow the tokenizer, and a
     /// property test checks them against html5ever.
     in_text: usize,
-    /// Whether a CDATA section the scan read as text had a tag in it:
-    /// html5ever may have read it as markup (an HTML copy of a pending
-    /// formatting element on top makes it a bogus comment), and then be in
-    /// another namespace from there on (#1336).
-    cdata_tags: bool,
+    /// Whether the model's stack may have left html5ever's at some point:
+    /// an adoption made elements inert or removed a copy, an SVG or MathML
+    /// end tag was kept open in case copies were above it, or a CDATA
+    /// section the scan read as text had a `<` in it (html5ever reads it
+    /// as a bogus comment when an HTML copy of a pending formatting element
+    /// is on top, and the markup after it may open or hide anything).
+    /// Sticky: once it may have, popping what showed it proves nothing
+    /// (#1336 self-review).
+    desync: bool,
     /// How many of `open` are SVG or MathML elements. While any is, the scan
     /// may read HTML rules where html5ever is still in foreign content (an
     /// inert top, an element the scan keeps open that html5ever closed),
@@ -798,7 +802,7 @@ impl Depth {
             fostered: Vec::new(),
             fostered_below: 0,
             in_text: 0,
-            cdata_tags: false,
+            desync: false,
             foreign_open: 0,
             inert: Vec::new(),
             open: Vec::new(),
@@ -869,9 +873,8 @@ impl Depth {
                     let text = section
                         .get(..end.unwrap_or(section.len()))
                         .unwrap_or_default();
-                    let tags = tags_in(text);
-                    self.cdata_tags |= tags > 0;
-                    self.in_text = self.in_text.saturating_add(tags);
+                    self.desync |= text.contains('<');
+                    self.in_text = self.in_text.saturating_add(tags_in(text));
                     self.check(0)?;
                     self.count_text_work(text)?;
                     self.hedge_markup(text)?;
@@ -1231,16 +1234,14 @@ impl Depth {
     /// nearest SVG or MathML element under it is an HTML or MathML text
     /// integration point: a start tag there, or above it under HTML
     /// elements, goes by the HTML rules (the adjusted current node check),
-    /// and those open the element in a raw-text state. That holds only while
-    /// the model's stack is html5ever's: no inert range and no removed copy
-    /// anywhere, since the adoption agency may have closed the integration
-    /// point or moved what's above it, even from a formatting element far
-    /// below it (a misnested `<a>` whose furthest block is the
-    /// `annotation-xml` takes the `<math>` under it off the stack), and no
-    /// CDATA section with a tag in it read before (see
-    /// [`Depth::cdata_tags`]).
+    /// and those open the element in a raw-text state. That holds only if
+    /// the model's stack has been html5ever's all along (see
+    /// [`Depth::desync`]): the adoption agency may have closed the
+    /// integration point or moved what's above it, even from a formatting
+    /// element far below it (a misnested `<a>` whose furthest block is the
+    /// `annotation-xml` takes the `<math>` under it off the stack).
     fn raw_text_may_be_markup(&self) -> bool {
-        if self.cdata_tags {
+        if self.desync {
             return true;
         }
         let Some((top, below)) = self.open.split_last() else {
@@ -1252,11 +1253,9 @@ impl Depth {
         let Some(k) = below.iter().rposition(|e| e.ns != Ns::Html) else {
             return true;
         };
-        let sure = below
+        !below
             .get(k)
-            .is_some_and(|e| matches!(e.ip, Ip::Html | Ip::AnnotationHtml | Ip::Text));
-        let moved = !self.inert.is_empty() || !self.removed_copies.is_empty();
-        !sure || moved
+            .is_some_and(|e| matches!(e.ip, Ip::Html | Ip::AnnotationHtml | Ip::Text))
     }
 
     fn top_inert(&self) -> bool {
@@ -1278,6 +1277,7 @@ impl Depth {
         if from >= to {
             return;
         }
+        self.desync = true;
         let lo = self.inert.partition_point(|&(_, end)| end < from);
         let hi = self.inert.partition_point(|&(start, _)| start <= to);
         let (mut a, mut b) = (from, to);
@@ -1315,8 +1315,12 @@ impl Depth {
                 // `special_tag` names HTML elements only, so a `<li>` in a
                 // `<desc>` still closes the `<li>` outside the `<svg>`.
                 // Treating them as special would leave the scan in foreign
-                // content, where it reads `<![CDATA[` differently.
-                let scoped = ip != Ip::None || (ns, name) == (Ns::Math, "annotation-xml");
+                // content, where it reads `<![CDATA[` differently. Not an
+                // `annotation-xml`, with or without an HTML encoding: unlike
+                // the spec's, html5ever's default scope leaves it out, so a
+                // `</dd>` over one closes the `<math>` and the `<dd>`
+                // (#1336, found at 50,000 cases).
+                let scoped = matches!(ip, Ip::Text | Ip::Html);
                 let classes = if scoped {
                     1 << SCOPE | 1 << BUTTON_SCOPE | 1 << LIST_SCOPE
                 } else {
@@ -1584,15 +1588,29 @@ impl Depth {
             // pending formatting elements on top: then html5ever's current
             // node is HTML, and its in-body rules stop at the `<mi>`, which
             // is special, and close nothing below (#1336). Keeping all
-            // open errs high.
+            // open errs high, except for raw text: if html5ever did close
+            // an integration point, it's back in SVG or MathML.
             if self.may_have_reopened() {
+                self.desync = true;
                 return;
             }
             // Close the innermost SVG or MathML element of that name, if
-            // only SVG and MathML elements are above it.
+            // only SVG and MathML elements are above it: not the HTML
+            // copies of pending formatting elements either, which aren't in
+            // `open` (#1336: `<math><mtext><p><b></p><svg></math>` keeps
+            // the `<svg>` open, as html5ever reaches the `<b>` first).
             let html = self.last(HTML);
+            let copy = self
+                .reopened
+                .last()
+                .copied()
+                .filter(|_| self.segments.last().is_some_and(|s| s.count > 0));
             match self.last_named(&format!("^{name}")) {
-                Some(index) if html.is_none_or(|h| index > h) => self.pop_to(index),
+                Some(index)
+                    if html.is_none_or(|h| index > h) && copy.is_none_or(|r| r <= index) =>
+                {
+                    self.pop_to(index)
+                }
                 _ if html.is_some() => self.html_end(name),
                 _ => {}
             }
@@ -1978,6 +1996,7 @@ impl Depth {
                                     n = n.saturating_add(m);
                                 }
                                 self.removed_copies.push((at, n));
+                                self.desync = true;
                                 self.removed = self.removed.saturating_add(1);
                             }
                         }
@@ -2576,7 +2595,8 @@ fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
 /// far as comparing it with an ASCII word goes: what isn't ASCII becomes a
 /// 0. Numeric references are decoded, and of the named ones only `&sol;`
 /// and `&plus;`, since no other stands for an ASCII letter, `/` or `+`
-/// (`&fjlig;` stands for `fj`, which no word compared here holds). A `&`
+/// (`&fjlig;` stands for `fj`, which no word compared here holds; checked
+/// against web_atoms 0.3.0's table, the one html5ever 0.40 uses). A `&`
 /// that starts no reference stays, and spells none of those words either.
 fn decode_ascii(value: &[u8]) -> Vec<u8> {
     let mut letters = Vec::new();
@@ -3562,12 +3582,58 @@ mod tests {
 
     /// #1336: the `<b>` reopened on top after the `<input>` is HTML, so
     /// html5ever reads `<![CDATA[>` as a bogus comment and opens the
-    /// `<math>`: the `<xmp>` is MathML there, and its tags count.
+    /// `<math>`: the `<xmp>` is MathML there, and its tags count. Raw text
+    /// after any point where the model may have left html5ever's stack
+    /// counts, even once nothing on the stack shows it (self-review).
     #[test]
-    fn raw_text_after_a_cdata_section_with_tags_counts() {
+    fn foreign_end_tags_follow_html5evers_scopes() {
+        for (html, real) in [
+            // html5ever's default scope has no `annotation-xml`: the `</dd>`
+            // closes the `<math>`, and what follows is HTML.
+            (
+                "<dd><math><annotation-xml></dd><template><annotation-xml><img><h2><dt><annotation-xml><noframes>",
+                6,
+            ),
+            // The `<b>` copy under the `<svg>` is HTML: html5ever handles
+            // `</math>` with its in-body rules, which ignore it.
+            ("<math><mtext><p><b></p><svg></math><a>", 5),
+            ("<math><mtext><table><b></table><svg></math><a>", 5),
+            (
+                "<svg><foreignObject><math><mtext></noframes\t><table><b id=1></table><svg></math><a id=1>",
+                7,
+            ),
+        ] {
+            assert_eq!(oracle(html), real, "{html}");
+            assert!(estimate(html) >= real, "{html}: {}", estimate(html));
+        }
+    }
+
+    #[test]
+    fn raw_text_after_a_possible_desync_counts() {
         let html = "<svg><foreignObject><select><b><input><![CDATA[><math>]]><xmp><mi>";
         assert_eq!(oracle(html), 6);
         assert!(estimate(html) >= 6);
+        let divs = repeat("<div>", 300);
+        for html in [
+            // A `<!--` in the section opens a real comment that hides the
+            // `<style>` start tag from html5ever.
+            format!(
+                "<svg><foreignObject><select><b><input><![CDATA[><!--]]><style>-->{divs}</style>"
+            ),
+            format!("<math><mi><select><b><input><![CDATA[><!--]]><style>-->{divs}</style>"),
+            // The `</b>` drops the copy, so `</foreignObject>` closes it.
+            format!("<svg><foreignObject><p><b></p>x</b></foreignObject><style>{divs}</style>"),
+            format!("<svg><desc><p><b></p>x</b></desc><textarea>{divs}</textarea>"),
+            format!("<math><mi><p><b></p>x</b></mi><style>{divs}</style>"),
+        ] {
+            let real = oracle(&html);
+            assert!(real >= 300, "{html}: {real}");
+            assert!(
+                estimate(&html) >= real,
+                "{html}: {} < {real}",
+                estimate(&html)
+            );
+        }
     }
 
     /// #1336: the `<math>` opened over the pending `<b>`'s copy goes with
@@ -3644,9 +3710,9 @@ mod tests {
 
     /// #1336: misnested formatting elements make html5ever's stack differ
     /// from the model's, so raw text after them still counts: above the
-    /// integration point, or from below it (the second `<a>`'s furthest
-    /// block is the `annotation-xml`, and html5ever takes the `<math>` off
-    /// the stack).
+    /// integration point, or from below it (the second `<a>` finds no
+    /// furthest block, since html5ever's special elements are all HTML, and
+    /// takes the `<math>` off the stack with the first).
     #[test]
     fn raw_text_after_an_adoption_in_a_foreign_object_counts() {
         let divs = repeat("<div>", 200);
@@ -3657,7 +3723,12 @@ mod tests {
             "<a><math><annotation-xml encoding=\"text/html\"><a><style>",
         ] {
             let html = format!("{case}{divs}</style>");
-            assert!(estimate(&html) >= 200, "{case}: {}", estimate(&html));
+            let real = oracle(&html);
+            assert!(
+                estimate(&html) >= real,
+                "{case}: {} < {real}",
+                estimate(&html)
+            );
         }
     }
 
@@ -4045,7 +4116,9 @@ mod tests {
     }
 
     /// How deep html5ever's tree for `html` nests, parsed as ammonia parses
-    /// it: a fragment in a `<div>`, with no scripting. Every element counts,
+    /// it: a fragment in a `<div>`, with ammonia's options (the default
+    /// ones, scripting on, so `<noscript>` is raw text; the `false` is only
+    /// whether the context element allows scripting). Every element counts,
     /// SVG and MathML ones too, and raw text is a text node (#1336).
     fn oracle(html: &str) -> usize {
         html5ever::parse_fragment(
