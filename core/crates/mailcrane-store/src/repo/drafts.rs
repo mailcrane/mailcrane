@@ -180,6 +180,114 @@ fn write_attachments(
     Ok(())
 }
 
+/// Whether `fields`, as a save would store them (empty recipient entries
+/// dropped and line breaks in them made spaces, the references split on
+/// whitespace), equal `stored` apart from the files, which
+/// [`Store::same_attachments`] compares.
+fn same_text(stored: &DraftFields, fields: &DraftFields) -> bool {
+    // Every field named, so a new one can't be left out of the comparison.
+    let DraftFields {
+        to,
+        cc,
+        bcc,
+        subject,
+        body,
+        in_reply_to,
+        references,
+        priority,
+        rich_json,
+        forward_of,
+        attachments: _,
+        security,
+    } = fields;
+    let references = references.join(" ");
+    stored.to == split_lines(&join_lines(to))
+        && stored.cc == split_lines(&join_lines(cc))
+        && stored.bcc == split_lines(&join_lines(bcc))
+        && stored.subject == *subject
+        && stored.body == *body
+        && stored.in_reply_to == *in_reply_to
+        && stored
+            .references
+            .iter()
+            .map(String::as_str)
+            .eq(references.split_whitespace())
+        && stored.priority == *priority
+        && stored.rich_json == *rich_json
+        && stored.forward_of == *forward_of
+        && stored.security == *security
+}
+
+/// Whether draft `d` owns a copy that pending op `o` still holds (#1476): in
+/// the op's folder, with one of its UIDs or, for a copy whose UID isn't known
+/// (no UIDPLUS and a failed search), the Message-ID of one of its rows when
+/// that row is the folder's only one with it (another may be an older copy
+/// left behind, and deleting that one isn't deleting the draft). Only the
+/// op's rows that also meet `rows` (SQL on `pm`) count.
+fn owns_op_copy(rows: &str) -> String {
+    format!(
+        "d.server_folder_id = o.folder_id AND EXISTS \
+         (SELECT 1 FROM pending_op_messages pm WHERE pm.op_id = o.id AND ({rows}) \
+         AND (pm.uid = d.server_uid \
+         OR (d.server_uid IS NULL AND EXISTS (SELECT 1 FROM messages m WHERE m.id = pm.message_id \
+             AND m.folder_id = o.folder_id AND m.uid = pm.uid \
+             AND m.message_id_header = d.message_id_header \
+             AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.folder_id = m.folder_id \
+                 AND m2.message_id_header = m.message_id_header AND m2.id != m.id)))))"
+    )
+}
+
+/// A move or expunge `op` was just queued inside `tx` (#1476): every draft of
+/// its account that owns one of its copies is marked as going with it.
+pub(crate) fn mark_retired_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    op: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        &format!(
+            "UPDATE drafts SET retired_by_op = ?1 WHERE id IN (SELECT d.id FROM drafts d \
+             JOIN pending_ops o ON o.id = ?1 AND o.account_id = d.account_id \
+             AND o.kind IN ('move', 'expunge') WHERE {owns})",
+            owns = owns_op_copy("1")
+        ),
+        params![op],
+    )?;
+    Ok(())
+}
+
+/// Op `op` completed on the server (#1476): deletes the drafts marked as going
+/// with it whose copy it still holds (an Undo of one message of a bulk action
+/// took that one out). Called before the op and its rows are deleted.
+pub(crate) fn retire_in_tx(tx: &rusqlite::Transaction<'_>, op: i64) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        &format!(
+            "DELETE FROM drafts WHERE id IN (SELECT d.id FROM drafts d \
+             JOIN pending_ops o ON o.id = d.retired_by_op WHERE o.id = ?1 AND {owns})",
+            owns = owns_op_copy("1")
+        ),
+        params![op],
+    )?)
+}
+
+/// Message `message` of op `op` is done on the server, the rest not yet
+/// (a half-done op finished in part, #1476): deletes the drafts marked as
+/// going with the op whose copy is that message's. Called before its row
+/// is deleted.
+pub(crate) fn retire_message_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    op: i64,
+    message: i64,
+) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        &format!(
+            "DELETE FROM drafts WHERE id IN (SELECT d.id FROM drafts d \
+             JOIN pending_ops o ON o.id = d.retired_by_op WHERE o.id = ?1 AND {})",
+            owns_op_copy("pm.message_id = ?2")
+        ),
+        params![op, message],
+    )?)
+}
+
 /// Writes a new dirty draft inside `tx`, which the caller commits: on its
 /// own ([`Store::create_draft`]) or with the outbox row it replaces
 /// ([`Store::outbox_to_draft`], #1151).
@@ -314,19 +422,39 @@ impl Store {
 
     /// Saves new content for a draft and marks it for upload (now, without
     /// back-off: the user is active). Returns whether it exists.
+    ///
+    /// Content equal to what is stored, as it would be stored, makes no new
+    /// version (#1476): closing compose on a draft opened from the Drafts
+    /// folder doesn't make it dirty, so no upload adds a copy back. A draft
+    /// already waiting to upload is still sent now. A real change also clears
+    /// a mark from a queued delete or move of its copy: the user is still
+    /// working on it, so it is kept, and uploaded once that op is done or
+    /// undone ([`Store::held_drafts`]).
     pub fn update_draft(
         &self,
         id: DraftId,
         fields: &DraftFields,
         now: i64,
     ) -> Result<bool, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
+        let Some(stored) = self.draft_row(id)? else {
+            return Ok(false);
+        };
+        let files = &fields.attachments[..fitting(&fields.attachments)];
+        if same_text(&stored.fields, fields) && self.same_attachments(id, files)? {
+            tx.execute(
+                "UPDATE drafts SET attempts = 0, next_attempt_at = ?2 WHERE id = ?1 AND dirty = 1",
+                params![id.0, now],
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
         let n = tx.execute(
             "UPDATE drafts SET to_list = ?2, cc_list = ?3, bcc_list = ?4, subject = ?5, \
              body = ?6, in_reply_to = ?7, references_list = ?8, dirty = 1, attempts = 0, \
              next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
-             rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14 \
-             WHERE id = ?1",
+             rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14, \
+             retired_by_op = NULL WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -415,6 +543,47 @@ impl Store {
         rows.next()?.map(from_row).transpose()
     }
 
+    /// Whether draft `id`'s stored files are `files`: names, types and sizes
+    /// first, so a change there reads no file, then the bytes one file at a
+    /// time.
+    fn same_attachments(&self, id: DraftId, files: &[DraftAttachment]) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT filename, mime_type, length(bytes) FROM draft_attachments \
+             WHERE draft_id = ?1 ORDER BY position",
+        )?;
+        let stored = stmt
+            .query_map(params![id.0], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let same_shape = stored.len() == files.len()
+            && stored.iter().zip(files).all(|((name, mime, len), f)| {
+                *name == f.filename
+                    && *mime == f.mime_type
+                    && usize::try_from(*len).is_ok_and(|len| len == f.bytes.len())
+            });
+        if !same_shape {
+            return Ok(false);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT bytes FROM draft_attachments WHERE draft_id = ?1 ORDER BY position")?;
+        let mut rows = stmt.query(params![id.0])?;
+        for f in files {
+            let Some(r) = rows.next()? else {
+                return Ok(false);
+            };
+            if r.get::<_, Vec<u8>>(0)? != f.bytes {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// `draft` with its attachments read.
     fn with_attachments(&self, mut draft: Draft) -> Result<Draft, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -463,6 +632,35 @@ impl Store {
             drafts.push(from_row(r)?);
         }
         Ok(drafts)
+    }
+
+    /// The account's drafts that go with a queued delete or move of their copy
+    /// (#1476): the draft goes once that op is done, and the Local drafts list
+    /// leaves them out. An Undo makes them ordinary drafts again.
+    pub fn retiring_drafts(&self, account: AccountId) -> Result<Vec<DraftId>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT d.id FROM drafts d JOIN pending_ops o ON o.id = d.retired_by_op \
+             WHERE d.account_id = ?1 AND {owns}",
+            owns = owns_op_copy("1")
+        ))?;
+        let rows = stmt.query_map(params![account.0], |r| r.get(0).map(DraftId))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The account's drafts whose copy a queued delete or move still holds
+    /// (#1476), whether they go with it or were edited since: no upload sends
+    /// them meanwhile, since replacing the copy would take it from under that
+    /// op (and from an Undo of it). An edited one uploads once the op is done
+    /// or undone.
+    pub fn held_drafts(&self, account: AccountId) -> Result<Vec<DraftId>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT DISTINCT d.id FROM drafts d JOIN pending_ops o \
+             ON o.account_id = d.account_id AND o.kind IN ('move', 'expunge') \
+             WHERE d.account_id = ?1 AND {owns}",
+            owns = owns_op_copy("1")
+        ))?;
+        let rows = stmt.query_map(params![account.0], |r| r.get(0).map(DraftId))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// UIDs in `folder` that belong to drafts other than `except`.
