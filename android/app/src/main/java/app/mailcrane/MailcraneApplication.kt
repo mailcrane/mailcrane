@@ -33,6 +33,8 @@ class MailcraneApplication : Application() {
 
     @Inject lateinit var reusedConnections: app.mailcrane.sync.ReusedConnections
 
+    @Inject lateinit var staleAccounts: app.mailcrane.notify.StaleAccountSweep
+
     override fun onCreate() {
         super.onCreate()
         // Before anything connects: the core checks certificates through Android's trust store.
@@ -66,6 +68,9 @@ class MailcraneApplication : Application() {
         outbox.start()
         // The home-screen widget follows mail changes (M4-11).
         widgets.start()
+        // Notifications and channels of accounts no longer on this device, a late post after a removal
+        // among them, go (#1324, #1439); off the main thread.
+        staleAccounts.start()
         // Attachments opened more than a day ago (M2-04), and every decrypted one (#526): a message
         // left open when the app was stopped never deleted its own.
         val startedAt = System.currentTimeMillis()

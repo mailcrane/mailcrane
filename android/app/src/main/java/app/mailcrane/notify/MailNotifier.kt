@@ -379,6 +379,67 @@ class MailNotifier
                 return id
             }
 
+            /**
+             * The account of new-mail channel [channelId], or null unless it is exactly `mail-` and digits that
+             * fit a Long (#1439): `mail-check`, `mail--1` or an overflowing id is never an account's.
+             */
+            internal fun accountOfChannel(channelId: String?): Long? =
+                channelId
+                    ?.takeIf { MAIL_CHANNEL.matches(it) }
+                    ?.removePrefix("mail-")
+                    ?.toLongOrNull()
+
+            /**
+             * Cancels every notification, summaries included, on the new-mail channel of an account not in
+             * [liveAccountIds] (#1324). Goes by the channel, not the extras, so notifications posted by older
+             * builds go too. Needs no permission and never throws.
+             */
+            fun withdrawAccountsExcept(
+                context: Context,
+                liveAccountIds: Set<Long>,
+            ) {
+                val system = context.getSystemService(NotificationManager::class.java) ?: return
+                val active =
+                    try {
+                        system.activeNotifications.orEmpty()
+                    } catch (_: RuntimeException) {
+                        return
+                    }
+                for (sbn in active) {
+                    val account = accountOfChannel(sbn.notification.channelId) ?: continue
+                    if (account in liveAccountIds) continue
+                    try {
+                        system.cancel(sbn.tag, sbn.id)
+                    } catch (_: RuntimeException) {
+                        // The system refused: the next start tries again, and nothing to log.
+                    }
+                }
+            }
+
+            /**
+             * Deletes the new-mail channel of each account not in [liveAccountIds] (#1439), so a removed
+             * account's address leaves the system's notification settings. Live accounts' channels keep
+             * the user's settings, and every other channel, `mail-check` say, is left alone. With no
+             * channel left in it, the "accounts" group goes too; [ensureChannel] makes it again. Never throws.
+             */
+            fun pruneChannels(
+                context: Context,
+                liveAccountIds: Set<Long>,
+            ) {
+                val system = context.getSystemService(NotificationManager::class.java) ?: return
+                try {
+                    for (channel in system.notificationChannels.orEmpty()) {
+                        val account = accountOfChannel(channel.id) ?: continue
+                        if (account !in liveAccountIds) system.deleteNotificationChannel(channel.id)
+                    }
+                    val groupEmpty = system.notificationChannels.orEmpty().none { it.group == GROUP_CHANNELS }
+                    val groupShown = system.notificationChannelGroups.orEmpty().any { it.id == GROUP_CHANNELS }
+                    if (groupEmpty && groupShown) system.deleteNotificationChannelGroup(GROUP_CHANNELS)
+                } catch (_: RuntimeException) {
+                    // The system refused: the next start tries again, and nothing to log.
+                }
+            }
+
             // Message notifications use the message id; summaries live below zero.
             fun notificationId(messageId: Long): Int = (messageId and 0x3fffffff).toInt()
 

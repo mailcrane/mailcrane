@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -24,6 +25,7 @@ import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.WokenMessage
 import app.mailcrane.notify.notificationGate
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.widget.EXTRA_ACCOUNT_ID
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -281,6 +283,8 @@ object SnoozeNotifier {
                     .setAutoCancel(true)
                     // Message text stays off the lock screen.
                     .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    // Its account, so removing the account takes the notice away too (#1324).
+                    .addExtras(Bundle().apply { putLong(EXTRA_ACCOUNT_ID, message.accountId) })
                     .build()
             try {
                 manager.notify(TAG, notificationId(message.noticeId), notification)
@@ -290,6 +294,34 @@ object SnoozeNotifier {
             posted += message.noticeId
         }
         return posted
+    }
+
+    /**
+     * Cancels the notices of every account not in [liveAccountIds] (#1324). A notice posted by an
+     * older build names no account and is left alone: it opens only the app. Never throws.
+     */
+    fun withdrawAccountsExcept(
+        context: Context,
+        liveAccountIds: Set<Long>,
+    ) {
+        val system = context.getSystemService(NotificationManager::class.java) ?: return
+        val active =
+            try {
+                system.activeNotifications.orEmpty()
+            } catch (_: RuntimeException) {
+                return
+            }
+        for (sbn in active) {
+            if (sbn.tag != TAG) continue
+            val extras = sbn.notification.extras ?: continue
+            if (!extras.containsKey(EXTRA_ACCOUNT_ID)) continue
+            if (extras.getLong(EXTRA_ACCOUNT_ID) in liveAccountIds) continue
+            try {
+                system.cancel(TAG, sbn.id)
+            } catch (_: RuntimeException) {
+                // The system refused: the next start tries again, and nothing to log.
+            }
+        }
     }
 
     private fun allowed(context: Context): Boolean =

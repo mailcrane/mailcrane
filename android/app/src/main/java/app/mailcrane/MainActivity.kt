@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -246,13 +247,17 @@ class MainActivity : FragmentActivity() {
         val accountsModel: AccountsViewModel = hiltViewModel()
         val accounts by accountsModel.state.collectAsStateWithLifecycle()
         var addingAccount by rememberSaveable { mutableStateOf(false) }
-        // A widget tap opens that message's account first.
-        LaunchedEffect(openRequest, accounts.accounts) {
-            openRequest?.let { (account, _) ->
-                if (accounts.currentId !=
-                    account
-                ) {
-                    accountsModel.select(account)
+        // A widget or notification tap opens that message's account first. One for a removed account opens
+        // nothing and says so, once (#1324); one that comes while the accounts are being read waits for them.
+        LaunchedEffect(openRequest, accounts.accounts, accounts.loadFailed) {
+            val (account, _) = openRequest ?: return@LaunchedEffect
+            when (openRequestFor(account, accounts)) {
+                OpenRequestAction.Wait -> Unit
+                OpenRequestAction.Open -> if (accounts.currentId != account) accountsModel.select(account)
+                OpenRequestAction.AccountGone -> {
+                    openRequest = null
+                    NavLog.event("open request dropped: account $account is gone")
+                    Toast.makeText(this@MainActivity, R.string.open_request_account_removed, Toast.LENGTH_LONG).show()
                 }
             }
         }
