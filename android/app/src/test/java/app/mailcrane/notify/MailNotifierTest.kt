@@ -249,6 +249,7 @@ class MailNotifierTest {
             listOf(WokenMessage(1, null, "Lunch", "Ana", 7)),
         )
         notifier.withdraw(listOf(7L))
+        notifier.sweepSummaries(keepSummariesOf = emptySet())
         assertEquals(1, manager.activeNotifications.size)
         assertEquals(SnoozeNotifier.TAG, manager.activeNotifications.single().tag)
     }
