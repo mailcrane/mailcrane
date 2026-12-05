@@ -411,8 +411,8 @@ pub fn verify_detached_signature(
         .iter()
         .map(|sig| {
             judge(&sig.signature, &verifiers, |signer| match signer {
-                Signer::Primary(k) => sig.verify(k, data),
-                Signer::Subkey(k) => sig.verify(k, data),
+                Signer::Primary(k) => sig.verify(k, data).into(),
+                Signer::Subkey(k) => sig.verify(k, data).into(),
             })
         })
         .collect())
@@ -435,8 +435,8 @@ pub fn verify_cleartext(
         .map(|sig| {
             let text = msg.signed_text();
             judge(sig, &verifiers, |signer| match signer {
-                Signer::Primary(k) => sig.verify(k, text.as_bytes()),
-                Signer::Subkey(k) => sig.verify(k, text.as_bytes()),
+                Signer::Primary(k) => sig.verify(k, text.as_bytes()).into(),
+                Signer::Subkey(k) => sig.verify(k, text.as_bytes()).into(),
             })
         })
         .collect();
@@ -508,8 +508,8 @@ fn read_plaintext(
 }
 
 /// As [`read_plaintext`], also telling whether the message was signed at all: rPGP leaves out
-/// a signature whose hash it can't compute, so an empty list alone doesn't mean unsigned
-/// (#1656 review).
+/// a one-pass signature whose hash it can't compute, so an empty list alone doesn't mean
+/// unsigned (#1656 review).
 fn read_plaintext_signed(
     mut msg: Message<'_>,
     verifiers: &[SignedPublicKey],
@@ -536,14 +536,32 @@ fn read_plaintext_signed(
     }
     let signed = matches!(msg, Message::Signed { .. });
     let signatures = match &msg {
-        Message::Signed { reader, .. } => (0..reader.num_signatures())
-            .filter_map(|i| reader.signature(i).map(|sig| (i, sig)))
-            .map(|(i, sig)| {
-                judge(sig, verifiers, |signer| {
-                    msg.verify_nested_explicit(i, signer.as_dyn()).map(|_| ())
+        Message::Signed { reader, .. } => {
+            // rPGP 0.21 keeps no hash for a one-pass signature whose hash it can't compute
+            // and leaves its signature out, so from there on the hashes and signatures no
+            // longer line up: a signature that doesn't verify then proves nothing, as it may
+            // have been checked against another one's hash (#1669). One that verifies still
+            // does. Before the first missing hash, nothing was left out.
+            let total = reader.num_signatures();
+            let left_out = reader.signatures().map_or(0, <[_]>::len) < total;
+            let lined_up = if left_out {
+                (0..total).find(|&i| reader.hash(i).is_none()).unwrap_or(total)
+            } else {
+                total
+            };
+            (0..total)
+                .filter_map(|i| reader.signature(i).map(|sig| (i, sig)))
+                .map(|(i, sig)| {
+                    judge(sig, verifiers, |signer| {
+                        match msg.verify_nested_explicit(i, signer.as_dyn()) {
+                            Ok(_) => Check::Matches,
+                            Err(_) if i >= lined_up => Check::CannotCheck,
+                            Err(e) => Err(e).into(),
+                        }
+                    })
                 })
-            })
-            .collect(),
+                .collect()
+        }
         _ => Vec::new(),
     };
     Ok(Unencrypted {
@@ -672,13 +690,27 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Whether a failed check means the signature can't be checked here (a hash
-/// or public-key algorithm rPGP doesn't verify), not that it doesn't match.
-fn cannot_check(e: &pgp::errors::Error) -> bool {
-    matches!(
-        e,
-        pgp::errors::Error::Unsupported { .. } | pgp::errors::Error::Unimplemented { .. }
-    )
+/// What checking a signature against its key found.
+enum Check {
+    /// It verifies.
+    Matches,
+    /// It was checked and doesn't match.
+    Mismatch,
+    /// It can't be checked here (a hash or public-key algorithm rPGP doesn't
+    /// verify): that says nothing about it (#1669).
+    CannotCheck,
+}
+
+impl From<pgp::errors::Result<()>> for Check {
+    fn from(checked: pgp::errors::Result<()>) -> Self {
+        match checked {
+            Ok(()) => Self::Matches,
+            Err(
+                pgp::errors::Error::Unsupported { .. } | pgp::errors::Error::Unimplemented { .. },
+            ) => Self::CannotCheck,
+            Err(_) => Self::Mismatch,
+        }
+    }
 }
 
 /// Finds the key a signature names among `verifiers` and checks it with
@@ -686,7 +718,7 @@ fn cannot_check(e: &pgp::errors::Error) -> bool {
 fn judge(
     sig: &Signature,
     verifiers: &[SignedPublicKey],
-    verifies: impl Fn(Signer<'_>) -> pgp::errors::Result<()>,
+    verifies: impl Fn(Signer<'_>) -> Check,
 ) -> SignatureStatus {
     let fingerprints: Vec<Vec<u8>> = sig
         .issuer_fingerprint()
@@ -730,9 +762,9 @@ fn judge(
         // One that can't be checked at all says nothing either way: not Bad,
         // which would outrank a signature that verifies (#1669).
         match verifies(signer) {
-            Ok(()) => {}
-            Err(e) if cannot_check(&e) => return SignatureStatus::Unverifiable { fingerprint },
-            Err(_) => return SignatureStatus::Bad { fingerprint },
+            Check::Matches => {}
+            Check::CannotCheck => return SignatureStatus::Unverifiable { fingerprint },
+            Check::Mismatch => return SignatureStatus::Bad { fingerprint },
         }
         // It verifies, but over a hash collisions can forge: not valid.
         if weak_hash(sig) {

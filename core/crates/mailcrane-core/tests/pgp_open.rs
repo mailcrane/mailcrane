@@ -1212,6 +1212,56 @@ fn a_signature_that_cant_be_checked_never_outranks_a_checked_one() {
     );
 }
 
+/// `binary` (from [`signed_by_two`]) with heidi's one-pass signature packet naming hash 110, a
+/// private id no build computes, so her signature can't be checked (#1669).
+fn heidis_hash_unknown(binary: &[u8]) -> Vec<u8> {
+    use ::pgp::composed::{Deserializable, SignedSecretKey};
+    use ::pgp::types::KeyDetails;
+    let (heidi, _) =
+        SignedSecretKey::from_armor_single(std::io::Cursor::new(fixture(HEIDI_SEC))).unwrap();
+    let id = heidi.primary_key.legacy_key_id();
+    let id: &[u8] = id.as_ref();
+    let mut out = binary.to_vec();
+    // A one-pass signature packet (tag 4, new format, 13 octets): version 3, type, hash, key
+    // algorithm, key ID, nested flag (RFC 9580 §5.4).
+    let ops = out
+        .windows(15)
+        .position(|w| w[0] == 0xC4 && w[1] == 13 && w[2] == 3 && &w[6..14] == id)
+        .unwrap();
+    out[ops + 4] = 110;
+    out
+}
+
+#[test]
+fn a_one_pass_signature_that_cant_be_checked_is_never_bad() {
+    // #1669 on the one-pass path, signed-only and encrypted: heidi's signature can't be checked.
+    // rPGP 0.21 then leaves her signature out and pairs the ones after it with the wrong hash,
+    // so alice's can be checked only when heidi's one-pass packet comes after hers; otherwise
+    // nothing is known, and the block shows as unreadable, never as changed.
+    let text = b"Signed by alice and heidi.";
+    for alice_first in [true, false] {
+        for forge in [false, true] {
+            let binary = heidis_hash_unknown(&signed_by_two(text, alice_first, forge));
+            for opened in [
+                open_two_signed(&binary, true),
+                open_two_signed(&encrypted_to_alice(&binary), true),
+            ] {
+                let want = match (alice_first, forge) {
+                    (true, false) => valid_on_file(),
+                    (true, true) => Signature::Bad {
+                        fingerprint: ALICE.to_string(),
+                    },
+                    (false, _) => Signature::Unreadable,
+                };
+                assert_eq!(
+                    opened.status.signature, want,
+                    "alice first: {alice_first}, forged: {forge}"
+                );
+            }
+        }
+    }
+}
+
 /// Binary OpenPGP packets as one armored `PGP SIGNATURE` block (RFC 9580 §6.2).
 fn armored_packets(binary: &[u8]) -> Vec<u8> {
     use base64::Engine as _;

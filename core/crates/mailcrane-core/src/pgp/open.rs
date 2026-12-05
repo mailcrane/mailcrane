@@ -172,7 +172,8 @@ pub enum Signature {
         /// The signer's fingerprint.
         fingerprint: String,
     },
-    /// The signature data couldn't be read.
+    /// The signature data couldn't be read, or uses an algorithm this build can't check
+    /// (#1669).
     Unreadable,
 }
 
@@ -669,6 +670,11 @@ impl<'k> Verifiers<'k> {
             .or_else(|| sigs.iter().find(bad))
             .or_else(|| sigs.iter().filter(valid).find(senders))
             .or_else(|| sigs.iter().find(valid))
+            // One that can't be checked says the least: any other status comes first (#1669).
+            .or_else(|| {
+                sigs.iter()
+                    .find(|s| !matches!(s, SignatureStatus::Unverifiable { .. }))
+            })
             .or_else(|| sigs.first());
         let Some(status) = chosen else {
             return Signature::None;
@@ -826,6 +832,30 @@ mod tests {
         assert_eq!(v.judge(&[unverifiable.clone(), valid("A")]), sender_valid);
         assert_eq!(v.judge(&[bad.clone(), unverifiable.clone()]), is_bad);
         assert_eq!(v.judge(&[unverifiable.clone(), bad.clone()]), is_bad);
+        // Nor a revoked, expired or weak one, which says more.
+        let revoked = SignatureStatus::RevokedKey {
+            fingerprint: fp("A"),
+        };
+        let weak = SignatureStatus::WeakHash {
+            fingerprint: fp("A"),
+        };
+        for (other, want) in [
+            (
+                &revoked,
+                Signature::KeyRevoked {
+                    fingerprint: fp("A"),
+                },
+            ),
+            (
+                &weak,
+                Signature::WeakHash {
+                    fingerprint: fp("A"),
+                },
+            ),
+        ] {
+            assert_eq!(v.judge(&[unverifiable.clone(), other.clone()]), want);
+            assert_eq!(v.judge(&[other.clone(), unverifiable.clone()]), want);
+        }
         assert_eq!(v.judge(&[unverifiable]), Signature::Unreadable);
         // Several bad ones: the sender's, whatever the packet order.
         let bad_b = SignatureStatus::Bad {
