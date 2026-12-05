@@ -68,8 +68,10 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     Check ($child -gt 0 -and -not (Get-Process -Id $child -ErrorAction SilentlyContinue)) "the hung test's child process is killed with it (pid $child)"
 
     # A test's output is printed as it's written (#1668): when the whole run is killed mid-test, as a job
-    # timeout or a dying runner would, the log already names the test and has what it printed.
-    $d = New-Fakes 'stream' @{ 'k-hang.test.ps1' = "Write-Host 'k printed this before hanging'`nStart-Sleep -Seconds 600`n" }
+    # timeout or a dying runner would, the log already names the test and has what it printed. Only the
+    # runner is killed, not its tree: the test's job goes with it (kill on close).
+    $kPid = Join-Path $root 'k.pid'
+    $d = New-Fakes 'stream' @{ 'k-hang.test.ps1' = "Set-Content -LiteralPath '$kPid' -Value `$PID`nWrite-Host 'k printed this before hanging'`nStart-Sleep -Seconds 600`n" }
     $log = Join-Path $root 'stream.log'
     $run = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$runner`"", '-Dir', "`"$d`"", '-TimeoutSeconds', '300' -RedirectStandardOutput $log -WindowStyle Hidden -PassThru
     $until = (Get-Date).AddSeconds(40)
@@ -78,8 +80,13 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
         Start-Sleep -Milliseconds 500
         try { $seen = [IO.File]::ReadAllText($log) } catch { $seen = '' }
     }
-    & taskkill.exe /T /F /PID $run.Id 2>&1 | Out-Null
+    Stop-Process -Id $run.Id -Force -ErrorAction SilentlyContinue
     $null = $run.WaitForExit(10000)
+    $k = if (Test-Path -LiteralPath $kPid) { [int](Get-Content -LiteralPath $kPid) } else { 0 }
+    for ($i = 0; $i -lt 50 -and $k -gt 0 -and (Get-Process -Id $k -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+    $kAlive = $k -gt 0 -and [bool](Get-Process -Id $k -ErrorAction SilentlyContinue)
+    if ($kAlive) { Stop-Process -Id $k -Force -ErrorAction SilentlyContinue }
+    Check ($k -gt 0 -and -not $kAlive) "the running test is stopped with the runner killed from outside (pid $k)"
     try { $seen = [IO.File]::ReadAllText($log) } catch {}
     Check ($seen -match '== k-hang.test.ps1\s+k printed this before hanging') "a run killed mid-test has already logged the test's name and output:`n$seen"
 

@@ -143,7 +143,7 @@ public sealed class FleetTestProcess : IDisposable {
 
     public int Id { get; private set; }
 
-    public FleetTestProcess(string commandLine) {
+    public FleetTestProcess(string commandLine, string directory) {
         job = CreateJobObject(IntPtr.Zero, null);
         if (job == IntPtr.Zero) throw new Win32Exception();
         var limit = new ExtendedLimit();
@@ -153,7 +153,7 @@ public sealed class FleetTestProcess : IDisposable {
         startup.cb = Marshal.SizeOf(typeof(StartupInfo));
         ProcessInfo info;
         if (!CreateProcess(null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false, CreateSuspended,
-                IntPtr.Zero, null, ref startup, out info)) Fail();
+                IntPtr.Zero, directory, ref startup, out info)) Fail();
         process = info.process;
         Id = info.processId;
         if (!AssignProcessToJobObject(job, process)) {
@@ -163,7 +163,13 @@ public sealed class FleetTestProcess : IDisposable {
             Dispose();
             throw error;
         }
-        ResumeThread(info.thread);
+        if (ResumeThread(info.thread) == 0xFFFFFFFF) {
+            var error = new Win32Exception();
+            TerminateJobObject(job, 1);
+            CloseHandle(info.thread);
+            Dispose();
+            throw error;
+        }
         CloseHandle(info.thread);
     }
 
@@ -174,7 +180,11 @@ public sealed class FleetTestProcess : IDisposable {
     }
 
     // Whether the test's own process (cmd) ended within the time given.
-    public bool WaitForExit(int milliseconds) { return WaitForSingleObject(process, (uint)milliseconds) == 0; }
+    public bool WaitForExit(int milliseconds) {
+        uint result = WaitForSingleObject(process, (uint)milliseconds);
+        if (result == 0xFFFFFFFF) throw new Win32Exception();
+        return result == 0;
+    }
 
     public int ExitCode {
         get { uint code; return GetExitCodeProcess(process, out code) ? (int)code : -1; }
@@ -189,7 +199,8 @@ public sealed class FleetTestProcess : IDisposable {
     }
 
     // Stops every process in the job, however it was started and whether or not its parent is still running.
-    public void Kill() { TerminateJobObject(job, 1); }
+    // Whether Windows took the order; the processes end a moment later (Running counts them down).
+    public bool Kill() { return TerminateJobObject(job, 1); }
 
     public void Dispose() {
         if (process != IntPtr.Zero) { CloseHandle(process); process = IntPtr.Zero; }
@@ -204,16 +215,24 @@ public sealed class FleetTestProcess : IDisposable {
 function Open-Output([string] $Path) {
     try {
         $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
-        return [pscustomobject]@{ Stream = $stream; Reader = (New-Object IO.StreamReader($stream, $encoding)); Pending = '' }
+        return [pscustomobject]@{ Stream = $stream; Reader = (New-Object IO.StreamReader($stream, $encoding)); Pending = ''; Failed = $false }
     } catch {
         return $null
     }
 }
 
 # Prints the whole lines the test has written since the last call, as written (blank lines kept), and keeps a
-# line still being written for the next call. -Final prints that unfinished line too, if there is one.
+# line still being written for the next call. -Final prints that unfinished line too, if there is one. A read
+# that fails marks the output as unreadable (the test then fails by name) rather than ending the run.
 function Write-NewOutput($Output, [switch] $Final) {
-    $lines = ($Output.Pending + $Output.Reader.ReadToEnd()) -split "`r?`n"
+    if ($Output.Failed) { return }
+    try {
+        $new = $Output.Reader.ReadToEnd()
+    } catch {
+        $Output.Failed = $true
+        return
+    }
+    $lines = ($Output.Pending + $new) -split "`r?`n"
     $Output.Pending = $lines[-1]
     for ($i = 0; $i -lt $lines.Count - 1; $i++) { Write-Host $lines[$i] }
     if ($Final -and $Output.Pending) {
@@ -243,9 +262,12 @@ foreach ($t in $tests) {
     $p = $null
     try {
         # Its own process, so a hang can be ended without ending this one. Through cmd, so stdout and stderr
-        # land in one file in the order written. The file is printed as it grows (#1668): when a test hangs,
-        # or the job dies around this script, the log still has what the test printed so far.
-        $p = New-Object FleetTestProcess "`"$cmd`" /d /s /c `"`"$exe`" -NoProfile -ExecutionPolicy Bypass -File `"$($t.FullName)`" > `"$out`" 2>&1`""
+        # land in one file in the order written, and stdin is NUL (nothing is inherited from this script).
+        # The file is printed as it grows (#1668): when a test hangs, or the job dies around this script, the
+        # log still has what the test printed so far. In this script's folder, as Start-Process ran it before.
+        $p = New-Object FleetTestProcess -ArgumentList @(
+            "`"$cmd`" /d /s /c `"`"$exe`" -NoProfile -ExecutionPolicy Bypass -File `"$($t.FullName)`" < NUL > `"$out`" 2>&1`"",
+            (Get-Location -PSProvider FileSystem).ProviderPath)
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $timedOut = $false
         while (-not $p.WaitForExit(500)) {
@@ -257,16 +279,16 @@ foreach ($t in $tests) {
             }
         }
         # Whatever is still running in its job: everything, after a timeout; what it left behind, otherwise.
-        # The job's count can lag its last process's exit by a moment, so a second is allowed for it.
+        # A helper may still be closing (heavy.ps1's watchdog polls every 2 s), so 5 s are allowed for that.
         $leftBehind = 0
         if (-not $timedOut) {
-            for ($i = 0; $i -lt 10 -and ($leftBehind = $p.Running) -gt 0; $i++) { Start-Sleep -Milliseconds 100 }
+            for ($i = 0; $i -lt 50 -and ($leftBehind = $p.Running) -gt 0; $i++) { Start-Sleep -Milliseconds 100 }
         }
-        $p.Kill()
-        if (-not $p.WaitForExit(10000)) {
+        $killed = $p.Kill()
+        for ($i = 0; $i -lt 100 -and $p.Running -ne 0; $i++) { Start-Sleep -Milliseconds 100 }
+        if (-not $killed -or $p.Running -ne 0) {
             Write-Host "::warning title=Fleet script tests::$($t.Name)'s processes hadn't all ended 10 s after the kill"
-        }
-        if ($leftBehind -gt 0) {
+        } elseif ($leftBehind -gt 0) {
             Write-Host "::warning title=Fleet script tests::$($t.Name) left $leftBehind process(es) running; stopped them"
         }
         # The rest of the output, its last line included.
@@ -277,7 +299,10 @@ foreach ($t in $tests) {
             continue
         }
         Write-NewOutput $output -Final
-        if ($timedOut -and $limit -lt $TimeoutSeconds) {
+        if ($output.Failed) {
+            Write-Host "::error title=Fleet script tests::$($t.Name)'s output couldn't be read"
+            $failed += $t.Name
+        } elseif ($timedOut -and $limit -lt $TimeoutSeconds) {
             # Cut short by the run's deadline, not by its own limit: not necessarily this test's fault.
             Write-Host "::error title=Fleet script tests::$($t.Name) stopped at the run's $DeadlineSeconds s deadline (after $limit s)"
             $failed += $t.Name
@@ -287,6 +312,10 @@ foreach ($t in $tests) {
         } elseif ($p.ExitCode -ne 0) {
             $failed += $t.Name
         }
+    } catch {
+        # Windows refused to start, wait on or stop the test: that test fails by name, and the run goes on.
+        Write-Host "::error title=Fleet script tests::$($t.Name) couldn't be run: $($_.Exception.Message)"
+        $failed += $t.Name
     } finally {
         if ($p) { $p.Dispose() }
         if ($output) { $output.Stream.Dispose() }
