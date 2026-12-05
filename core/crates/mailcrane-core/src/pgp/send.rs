@@ -329,8 +329,12 @@ pub fn protect(
     let mut parts = parts_for(draft)?;
     // The sender's own addresses (From, which may be an alias, and the account's), as a To or Cc,
     // are never gossiped and don't count towards the "more than one recipient" of Level 1 "Key
-    // Gossip", as for `autocrypt::recommend`.
-    let account_address = super::autocrypt::own_address(store, account)?;
+    // Gossip". The account's address only decides gossip, so a store error reading it doesn't
+    // fail the send: only From then counts as self.
+    let account_address = super::autocrypt::own_address(store, account).unwrap_or_else(|e| {
+        tracing::debug!(error = %e, "account address unreadable: only From counts as self");
+        None
+    });
     let is_self = |address: &str| {
         same_address(address, &draft.from.email)
             || account_address

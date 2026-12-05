@@ -884,6 +884,40 @@ fn a_single_recipient_gets_no_gossip() {
     assert!(gossiped(&b, &encrypted(&alice, &d).main).is_empty());
 }
 
+/// Sending from an alias, the account's own address in Cc is self too: never gossiped and not a
+/// second recipient (self-review 2 on #1517).
+#[test]
+fn the_account_address_beside_an_alias_from_is_never_gossiped() {
+    let b = seat("b@example.org");
+    let c = seat("c@example.org");
+    let alice = sender(&[&b, &c]);
+    pgp::generate(
+        &alice.store,
+        &alice.kw,
+        "Alias <al@example.org>",
+        Some(alice.account),
+        WrapPolicy::Plain,
+        now() - DAY,
+    )
+    .unwrap();
+    let d = OutgoingMessage {
+        from: addr("al@example.org"),
+        to: vec![addr("b@example.org")],
+        cc: vec![addr("Alice@example.org")],
+        body_text: "hello".into(),
+        ..OutgoingMessage::default()
+    };
+    assert!(gossiped(&b, &encrypted(&alice, &d).main).is_empty());
+    let d = OutgoingMessage {
+        to: vec![addr("b@example.org"), addr("c@example.org")],
+        ..d
+    };
+    assert_eq!(
+        gossiped(&b, &encrypted(&alice, &d).main),
+        ["b@example.org", "c@example.org"]
+    );
+}
+
 /// Autocrypt is the second source of recipient keys: a key known only from bob's header encrypts.
 #[test]
 fn an_autocrypt_key_encrypts_when_none_is_on_file() {

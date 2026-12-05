@@ -329,7 +329,8 @@ pub fn recommend(
     }
     let rows = usable(store.pgp_keys()?, now);
     let can_encrypt: Vec<_> = rows.iter().filter(|u| u.encrypt).collect();
-    // The key `protect` encrypts to self with, as `own_key` finds it, from the rows parsed once.
+    // The account address's own key, as `own_key` finds it, from the rows parsed once: the key
+    // `protect` encrypts to self with when From is the account address (not an alias, #1535).
     if newest_for(&can_encrypt, &own, true).is_none() {
         return Ok(Recommendation::Disable);
     }
