@@ -347,6 +347,20 @@ pub fn inline_part(raw: &[u8], content_id: &str) -> Result<Option<InlinePart>, M
 /// [`inline_part`] finds it. One parse for all the `cid:` images of a
 /// message (#1377). Enforces the same limits as [`parse_message`].
 pub fn inline_parts(raw: &[u8]) -> Result<Vec<(String, InlinePart)>, MimeError> {
+    inline_parts_where(raw, |_| true)
+}
+
+/// [`inline_parts`], keeping only the parts whose lower-case
+/// `type/subtype` passes `keep`. A part left out is never copied out of
+/// the message, so a large attachment that has a Content-ID (Apple Mail
+/// gives every part one) costs nothing (#1555 review). Ids are still taken
+/// in message order before `keep` is asked: when two parts share an id and
+/// the first is left out, so is the id, as [`inline_part`] finds only the
+/// first.
+pub fn inline_parts_where(
+    raw: &[u8],
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, InlinePart)>, MimeError> {
     let message = parse_limited(raw)?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -357,7 +371,12 @@ pub fn inline_parts(raw: &[u8]) -> Result<Vec<(String, InlinePart)>, MimeError> 
         if id.is_empty() || !seen.insert(id.clone()) {
             continue;
         }
-        out.push((id, inline_data_of(&part)));
+        let mime_type = mime_type_of(&part);
+        if !keep(&mime_type) {
+            continue;
+        }
+        let bytes = part.decoded().into_owned();
+        out.push((id, InlinePart { mime_type, bytes }));
     }
     Ok(out)
 }

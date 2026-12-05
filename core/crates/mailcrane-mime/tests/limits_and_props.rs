@@ -1,8 +1,8 @@
 //! Limits and property tests.
 
 use mailcrane_mime::{
-    attachment_part, attachments_of, inline_part, inline_parts, limits, looks_like_html,
-    parse_message, Disposition, MimeError,
+    attachment_part, attachments_of, inline_part, inline_parts, inline_parts_where, limits,
+    looks_like_html, parse_message, Disposition, MimeError,
 };
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
@@ -304,15 +304,16 @@ fn four_mebibytes_with_990_parts(kind: &str, part: impl Fn(usize) -> String) -> 
     s.into_bytes()
 }
 
-/// `f` costs about one parse of `raw`: at most 4 times the fastest
-/// `parse_message` of the same bytes, plus 20 ms for timer noise. A ratio,
-/// not a wall-clock bound (#673); the 30 s bound is only a hang guard.
+/// `f` costs about one parse of `raw`: at most 10 times the fastest
+/// `parse_message` of the same bytes, plus 200 ms for a busy runner (#1555
+/// review). A parse per part would cost 990 times. A ratio, not a
+/// wall-clock bound (#673); the 30 s bound is only a hang guard.
 fn assert_about_one_parse<T>(raw: &[u8], what: &str, f: impl Fn(&[u8]) -> T) {
     let _ = parse_message(raw);
     let parse = fastest(raw, parse_message);
     let took = fastest(raw, f);
     assert!(
-        took < parse * 4 + Duration::from_millis(20),
+        took < parse * 10 + Duration::from_millis(200),
         "{what}: {took:?}, parse_message: {parse:?}"
     );
     assert!(took < Duration::from_secs(30), "{took:?}");
@@ -345,6 +346,46 @@ fn inline_parts_four_mebibytes_with_990_images_costs_one_parse() {
     });
     assert_eq!(inline_parts(&raw).map(|p| p.len()), Ok(990));
     assert_about_one_parse(&raw, "inline_parts", inline_parts);
+}
+
+/// #1555 review: a large attachment with a Content-ID (Apple Mail gives
+/// every part one) is left out by type before it is copied, and `keep` is
+/// asked once per id, in message order.
+#[test]
+fn inline_parts_where_leaves_out_a_big_attachment_by_type() {
+    let pdf =
+        "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n".repeat(64 * 1024);
+    let raw = format!(
+        "Subject: x\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.org\">\r\n\
+         --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\
+         Content-ID: <doc@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+         {pdf}--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\n\
+         Content-ID: <logo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+         iVBORw0KGgo=\r\n--b--\r\n"
+    );
+    let asked = std::cell::RefCell::new(Vec::new());
+    let images = inline_parts_where(raw.as_bytes(), |t| {
+        asked.borrow_mut().push(t.to_owned());
+        t.starts_with("image/")
+    })
+    .map(|all| {
+        all.into_iter()
+            .map(|(id, p)| (id, p.mime_type, p.bytes))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        images,
+        Ok(vec![(
+            "logo@example.org".to_owned(),
+            "image/png".to_owned(),
+            b"\x89PNG\r\n\x1a\n".to_vec()
+        )])
+    );
+    assert_eq!(asked.into_inner(), ["application/pdf", "image/png"]);
+    // Without a filter the PDF is there too.
+    assert_eq!(inline_parts(raw.as_bytes()).map(|all| all.len()), Ok(2));
 }
 
 #[test]
@@ -483,6 +524,15 @@ proptest! {
         keys.sort();
         keys.dedup();
         prop_assert_eq!(keys.len(), all.len(), "an id is listed twice");
+        // Filtering by type keeps exactly the matching entries, in order
+        // (#1555 review).
+        let images = inline_parts_where(&raw, |t| t.starts_with("image/"));
+        let want: Vec<_> = all
+            .iter()
+            .filter(|(_, p)| p.mime_type.starts_with("image/"))
+            .cloned()
+            .collect();
+        prop_assert_eq!(images, Ok(want));
         for id in parsed.attachments.iter().filter_map(|a| a.content_id.as_ref()) {
             prop_assert!(id.is_empty() || all.iter().any(|(k, _)| k == id), "{} is missing", id);
         }

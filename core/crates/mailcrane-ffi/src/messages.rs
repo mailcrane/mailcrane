@@ -1083,7 +1083,9 @@ fn get_inline_part_with(
 /// that can't be decrypted now (no key wrap) is searched as received, so
 /// its hidden images aren't in the list: callers that cache the list
 /// should cache it per message open. Reads only the local database, and
-/// decrypts as [`get_inline_part`] does.
+/// decrypts as [`get_inline_part`] does. Unwrapping may block, as for
+/// [`get_message`], so call this off the main thread (not on the
+/// WebView's UI thread).
 #[uniffi::export]
 pub fn get_inline_parts(
     db_path: String,
@@ -1099,12 +1101,16 @@ fn get_inline_parts_with(
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<Option<Vec<InlineImage>>, SyncFailure> {
     with_inline_source(db_path, message_id, kw, |source| {
+        // Only images are copied out: an attachment with a Content-ID is
+        // skipped before it's decoded (#1555 review).
         let parts = source
-            .map(|s| mailcrane_mime::inline_parts(s).unwrap_or_default())
+            .map(|s| {
+                mailcrane_mime::inline_parts_where(s, |t| INLINE_IMAGE_TYPES.contains(&t))
+                    .unwrap_or_default()
+            })
             .unwrap_or_default();
         parts
             .into_iter()
-            .filter(|(_, p)| INLINE_IMAGE_TYPES.contains(&p.mime_type.as_str()))
             .map(|(content_id, p)| InlineImage {
                 content_id,
                 mime_type: p.mime_type,
@@ -1891,6 +1897,34 @@ b@example.net"
     }
 
     #[test]
+    fn get_inline_parts_skips_a_big_attachment_with_a_content_id() {
+        // #1555 review: Apple Mail gives every part a Content-ID. A large
+        // PDF among the images isn't served, only the image is.
+        let (_dir, path, folder) = setup();
+        let pdf = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n"
+            .repeat(64 * 1024);
+        let raw = format!(
+            "Subject: x\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.org\">\r\n\
+             --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\
+             Content-ID: <doc@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             {pdf}--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\n\
+             Content-ID: <logo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             iVBORw0KGgo=\r\n--b--\r\n"
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        assert_eq!(
+            get_inline_parts(path, id),
+            Ok(Some(vec![InlineImage {
+                content_id: "logo@example.org".into(),
+                mime_type: "image/png".into(),
+                bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            }]))
+        );
+    }
+
+    #[test]
     fn inline_part_serves_only_raster_images() {
         let (_dir, path, folder) = setup();
         let raw = b"Subject: x\r\nMIME-Version: 1.0\r\n\
@@ -2460,13 +2494,16 @@ b@example.net"
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!(all[0].content_id, "logo@example.org");
         assert_eq!(all[0].bytes, part.bytes);
-        // Not decrypted now (no key wrap): nothing inside it is shown.
+        // Only the image: the decrypted HTML, with its canary, is no part.
+        assert!(all
+            .iter()
+            .all(|p| !has(&p.bytes, "canary-a83d5f10c2e97b64")));
+        // Not decrypted now (no key wrap): nothing inside it is shown. As
+        // received, the message has no part with a Content-ID at all.
         assert!(get_inline_part_with(&path, id, "logo@example.org", None)
             .expect("read")
             .is_none());
-        assert!(get_inline_parts_with(&path, id, None)
-            .expect("read")
-            .is_some_and(|all| all.iter().all(|p| p.content_id != "logo@example.org")));
+        assert_eq!(get_inline_parts_with(&path, id, None), Ok(Some(vec![])));
         assert!(!has(&on_disk(&path), "canary-a83d5f10c2e97b64"));
     }
 
