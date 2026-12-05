@@ -17,6 +17,7 @@ use crate::events::{AccountId, CoreEvent, EventListener, FolderId};
 use crate::folder_admin::{CreatePlan, FolderAdminError, RenamePlan};
 use mailcrane_jmap::{Auth, ClientConfig, JmapEmail, JmapError, MailboxRole, Session};
 use mailcrane_store::{BodyState, Folder, FolderRole, MessageId, NewFolder, Store, VirtualRole};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 /// The `Email` data type's state key in the store.
@@ -101,19 +102,20 @@ impl<'a> JmapSyncer<'a> {
             Some(p) => Some(self.mailbox_of(p)?),
             None => None,
         };
-        let name = leaf(&plan.remote_name);
+        // The path's segments are escaped (#1434); the server gets the name.
+        let name = unescape_segment(leaf(&plan.remote_name));
         let id = mailcrane_jmap::create_mailbox(
             &self.session,
             &self.auth,
             &self.config,
-            name,
+            &name,
             parent_mailbox.as_deref(),
         )
         .await?;
         let folder = self.store.upsert_folder(&NewFolder {
             account_id: self.account,
             remote_name: plan.remote_name.clone(),
-            display_name: name.to_owned(),
+            display_name: name.into_owned(),
             delimiter: Some("/".into()),
             role: None,
             uidvalidity: None,
@@ -156,15 +158,15 @@ impl<'a> JmapSyncer<'a> {
             &self.auth,
             &self.config,
             &mailbox,
-            leaf(&plan.new_remote),
+            &unescape_segment(leaf(&plan.new_remote)),
             parent_mailbox.as_deref(),
         )
         .await?;
-        // JMAP folders show their own name, not the path.
+        // JMAP folders show their own name, not the path (#1434: unescaped).
         let rows: Vec<_> = plan
             .rows
             .iter()
-            .map(|(id, remote, _)| (*id, remote.clone(), leaf(remote).to_owned()))
+            .map(|(id, remote, _)| (*id, remote.clone(), unescape_segment(leaf(remote)).into_owned()))
             .collect();
         self.store.rename_folders(&rows)?;
         Ok(())
@@ -665,11 +667,12 @@ impl<'a> JmapSyncer<'a> {
             mailcrane_jmap::get_mailboxes(&self.session, &self.auth, &self.config).await?;
         let by_id: HashMap<&str, &mailcrane_jmap::JmapMailbox> =
             mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
-        let existing = self.store.list_folders(self.account)?;
-        let mut inbox = None;
+        let mut rows = Vec::with_capacity(mailboxes.len());
         for m in &mailboxes {
-            // "Parent/Child", following parents (RFC 8621 §2: parentId).
-            let mut parts = vec![m.name.as_str()];
+            // "Parent/Child", following parents (RFC 8621 §2: parentId). A
+            // `/` or `%` in a name is escaped, so a name can't pass for a
+            // path (#1434).
+            let mut parts = vec![escape_segment(&m.name)];
             let mut parent = m.parent_id.as_deref();
             let mut depth = 0;
             while let Some(p) = parent.and_then(|id| by_id.get(id)) {
@@ -677,33 +680,49 @@ impl<'a> JmapSyncer<'a> {
                 if depth > MAX_DEPTH {
                     break;
                 }
-                parts.push(p.name.as_str());
+                parts.push(escape_segment(&p.name));
                 parent = p.parent_id.as_deref();
             }
             parts.reverse();
-            let path = parts.join("/");
-            let old = existing.iter().find(|f| f.details.remote_name == path);
             let role = m.role.as_ref().and_then(folder_role);
-            let virtual_role = m.role.as_ref().and_then(virtual_role);
-            let id = self.store.upsert_folder(&NewFolder {
-                account_id: self.account,
-                remote_name: path,
-                display_name: m.name.clone(),
-                delimiter: Some("/".into()),
-                role,
-                uidvalidity: old.and_then(|f| f.details.uidvalidity),
-                uidnext: old.and_then(|f| f.details.uidnext),
-                highestmodseq: None,
-                is_subscribed: true,
-                selectable: true,
-                virtual_role,
-            })?;
-            self.store.set_jmap_mailbox(id, &m.id)?;
-            if role == Some(FolderRole::Inbox) {
-                inbox = Some(id);
-            }
+            rows.push((
+                m.id.clone(),
+                NewFolder {
+                    account_id: self.account,
+                    remote_name: parts.join("/"),
+                    display_name: m.name.clone(),
+                    delimiter: Some("/".into()),
+                    role,
+                    uidvalidity: None,
+                    uidnext: None,
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: m.role.as_ref().and_then(virtual_role),
+                },
+            ));
         }
+        // A mailbox keeps its id through a rename or a move, and a deleted
+        // one's id is never listed again (RFC 8621 §2): the folders follow
+        // the ids, not the paths (#1431).
+        let applied = self.store.apply_jmap_mailboxes(self.account, &rows)?;
+        // Only once the list is saved: a failure asks for it again.
         self.store.set_jmap_state(self.account, MAILBOX, &state)?;
+        for folder in applied.removed.iter().chain(&applied.renamed) {
+            self.listener
+                .on_event(CoreEvent::FolderChanged { folder_id: *folder });
+        }
+        crate::actions::report_moves_dropped(self.listener, self.account, applied.dropped);
+        let inbox = rows
+            .iter()
+            .filter(|(_, f)| f.role == Some(FolderRole::Inbox))
+            .find_map(|(id, _)| {
+                applied
+                    .ids
+                    .iter()
+                    .find(|(saved, _)| saved == id)
+                    .map(|(_, folder)| *folder)
+            });
         Ok(inbox)
     }
 
@@ -1420,7 +1439,86 @@ fn virtual_role(role: &MailboxRole) -> Option<VirtualRole> {
         _ => None,
     }
 }
-/// The last path segment: a JMAP mailbox's own name.
+/// The last path segment: a JMAP mailbox's own name, still escaped (see
+/// [`escape_segment`]).
 fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A mailbox name as one segment of a folder path (#1434): `%` becomes
+/// `%25`, then `/` becomes `%2F`, so a name holding `/` never reads as a
+/// parent and child. A JMAP name may hold any character (RFC 8621 §2); the
+/// path is ours, so the name shown stays the server's.
+fn escape_segment(name: &str) -> Cow<'_, str> {
+    if name.contains(['%', '/']) {
+        Cow::Owned(name.replace('%', "%25").replace('/', "%2F"))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// The mailbox names a JMAP folder's path is made of, outermost first: its
+/// remote name split at `/`, each segment unescaped (#1434).
+pub fn jmap_path_names(path: &str) -> Vec<Cow<'_, str>> {
+    path.split('/').map(unescape_segment).collect()
+}
+
+/// The mailbox name of one path segment: [`escape_segment`] undone. A `%`
+/// that doesn't start `%25` or `%2F` stays as it is.
+fn unescape_segment(segment: &str) -> Cow<'_, str> {
+    if !segment.contains('%') {
+        return Cow::Borrowed(segment);
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if tail.starts_with("%25") {
+            out.push('%');
+            rest = &tail[3..];
+        } else if tail.starts_with("%2F") {
+            out.push('/');
+            rest = &tail[3..];
+        } else {
+            out.push('%');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::{escape_segment, jmap_path_names, unescape_segment};
+    use proptest::prelude::*;
+
+    #[test]
+    fn names_with_a_slash_or_percent_are_escaped() {
+        for (name, segment) in [
+            ("a/b", "a%2Fb"),
+            ("50%", "50%25"),
+            ("%", "%25"),
+            ("/", "%2F"),
+            ("//", "%2F%2F"),
+            ("/a/", "%2Fa%2F"),
+            ("%2F", "%252F"),
+            ("Work", "Work"),
+            ("Ünïcode", "Ünïcode"),
+        ] {
+            assert_eq!(escape_segment(name), segment, "{name}");
+            assert_eq!(unescape_segment(segment), name, "{segment}");
+        }
+        assert_eq!(jmap_path_names("a/a%2Fb"), ["a", "a/b"]);
+    }
+
+    proptest! {
+        #[test]
+        fn escaping_round_trips_and_never_holds_a_slash(s in "[/%2F5éж]{0,12}") {
+            let escaped = escape_segment(&s);
+            prop_assert!(!escaped.contains('/'));
+            prop_assert_eq!(unescape_segment(&escaped), s.as_str());
+        }
+    }
 }

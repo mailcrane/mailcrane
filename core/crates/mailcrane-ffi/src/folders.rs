@@ -2,6 +2,7 @@
 //! returns an account's folders already in display order, with their depth
 //! and unread counts.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -195,7 +196,13 @@ fn list_folders_with(
     // Shown without the personal namespace prefix (#325), as the folder
     // list suggests it; nothing is asked of the server here.
     let namespace = imap_namespace(&store, &folders);
-    let arranged = arrange(&folders, namespace.as_deref());
+    let jmap = matches!(
+        store
+            .account_protocol(AccountId(account_id))
+            .map_err(|_| storage())?,
+        Some(mailcrane_store::Protocol::Jmap { .. })
+    );
+    let arranged = arrange(&folders, namespace.as_deref(), jmap);
     let mut looks = Vec::with_capacity(arranged.len());
     for (folder, place) in arranged {
         let unread = store.count_unread(folder.id).map_err(|_| storage())?;
@@ -602,8 +609,13 @@ struct Place {
     parent: Vec<String>,
 }
 
-/// The folder's decoded path split at its delimiter.
-fn segments(folder: &Folder) -> Vec<&str> {
+/// The folder's decoded path split at its delimiter. A JMAP folder shows
+/// only its own name, so its path is its mailbox names, read from the
+/// escaped remote name: a name holding `/` stays one segment (#1434).
+fn segments(folder: &Folder, jmap: bool) -> Vec<Cow<'_, str>> {
+    if jmap {
+        return mailcrane_core::sync::jmap_path_names(&folder.details.remote_name);
+    }
     let name = folder.details.display_name.as_str();
     match folder
         .details
@@ -611,15 +623,20 @@ fn segments(folder: &Folder) -> Vec<&str> {
         .as_deref()
         .filter(|d| !d.is_empty())
     {
-        Some(d) => name.split(d).collect(),
-        None => vec![name],
+        Some(d) => name.split(d).map(Cow::Borrowed).collect(),
+        None => vec![Cow::Borrowed(name)],
     }
 }
 
 /// Sorts the folders into display order and works out each one's place.
 /// `namespace` is the account's personal namespace prefix (#325, such as
-/// `INBOX.`): folders under it are labelled without it.
-fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folder, Place)> {
+/// `INBOX.`): folders under it are labelled without it. `jmap`: the
+/// folders are a JMAP account's ([`segments`]).
+fn arrange<'a>(
+    folders: &'a [Folder],
+    namespace: Option<&str>,
+    jmap: bool,
+) -> Vec<(&'a Folder, Place)> {
     let (mut standard, mut other): (Vec<&Folder>, Vec<&Folder>) = folders
         .iter()
         .partition(|f| FolderRole::of(&f.details).is_some());
@@ -628,24 +645,24 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
         let rank = |f: &Folder| FolderRole::of(&f.details).map(FolderRole::rank);
         rank(a)
             .cmp(&rank(b))
-            .then_with(|| by_path(a, b))
+            .then_with(|| by_path(a, b, jmap))
             .then_with(|| a.id.cmp(&b.id))
     });
     // Comparing paths segment by segment puts each child right after its
     // parent and before the parent's next sibling.
-    other.sort_by(|a, b| by_path(a, b).then_with(|| a.id.cmp(&b.id)));
+    other.sort_by(|a, b| by_path(a, b, jmap).then_with(|| a.id.cmp(&b.id)));
 
     // A folder is indented under another only if that one is listed among
     // the other folders; a standard parent (as in `INBOX/Receipts`) is
     // shown at the top, so its children are not indented under it.
-    let shown: HashSet<Vec<&str>> = other.iter().map(|f| segments(f)).collect();
+    let shown: HashSet<Vec<Cow<'_, str>>> = other.iter().map(|f| segments(f, jmap)).collect();
 
     let mut out = Vec::with_capacity(folders.len());
     for f in standard {
-        let name = segments(f)
+        let name = segments(f, jmap)
             .last()
             .filter(|s| !s.is_empty())
-            .map_or_else(|| f.details.display_name.clone(), |s| (*s).to_owned());
+            .map_or_else(|| f.details.display_name.clone(), |s| s.to_string());
         out.push((
             f,
             Place {
@@ -656,7 +673,7 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
         ));
     }
     for f in other {
-        let path = segments(f);
+        let path = segments(f, jmap);
         let ancestors: Vec<usize> = (1..path.len())
             .filter(|&n| path.get(..n).is_some_and(|p| shown.contains(p)))
             .collect();
@@ -679,7 +696,7 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
         let parent = ancestors
             .last()
             .and_then(|&n| path.get(..n))
-            .map(|p| p.iter().map(|s| (*s).to_owned()).collect())
+            .map(|p| p.iter().map(|s| s.to_string()).collect())
             .unwrap_or_default();
         out.push((
             f,
@@ -696,9 +713,9 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
 /// Orders folders by their path as shown ([`folder_name_line`]), segment
 /// by segment, ignoring case; the exact server name breaks ties so the
 /// order is stable.
-fn by_path(a: &Folder, b: &Folder) -> Ordering {
+fn by_path(a: &Folder, b: &Folder, jmap: bool) -> Ordering {
     let key = |f: &Folder| -> Vec<String> {
-        segments(f)
+        segments(f, jmap)
             .iter()
             .map(|s| folder_name_line(s).to_lowercase())
             .collect()
@@ -1356,6 +1373,49 @@ mod tests {
         assert_eq!(
             shown_names(&path, account),
             ["INBOX", "Rec&IA4-eipts", "Receipts"]
+        );
+    }
+
+    #[test]
+    fn a_jmap_name_with_a_slash_is_one_folder_at_its_own_place() {
+        // #1434: JMAP stores each mailbox's own name to show and the
+        // escaped path; "a/b" at the top is not a child of "a".
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        let mut child = folder(account, "a/b", None);
+        child.display_name = "b".into();
+        let mut slashed = folder(account, "a%2Fb", None);
+        slashed.display_name = "a/b".into();
+        store
+            .upsert_folders(&[folder(account, "a", None), child, slashed])
+            .expect("folders");
+        drop(store);
+
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                ("a".to_string(), 0),
+                ("b".to_string(), 1),
+                ("a/b".to_string(), 0)
+            ]
         );
     }
 
