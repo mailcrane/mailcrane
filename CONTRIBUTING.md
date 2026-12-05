@@ -39,6 +39,7 @@ Open a **feature request** first and wait for a maintainer to label it `accepted
 - **One issue, one PR**, branched from current `main`. Small enough to review in one sitting, ideally under 400 changed lines.
 - Branch name: `<issue-number>-<short-name>`, for example `42-imap-idle`.
 - Run **`cargo xtask ci`** before pushing. It runs every check CI runs.
+- Dev and test builds of the core carry line tables only (file and line in panics and backtraces), and no debug info for dependencies, to keep builds fast (#1542). For a debugger that shows variables in the workspace's own crates, build with full debug info: `CARGO_PROFILE_DEV_DEBUG=true cargo build` (PowerShell: `$env:CARGO_PROFILE_DEV_DEBUG = 'true'`). Dependencies stay without it unless you edit `[profile.dev.package."*"]` in `core/Cargo.toml` locally, and Gradle builds of the app ignore the variable, since they set their own.
 - Big feature? Split it into **stacked PRs**. Each later one says `Builds on #<n>` and stays a draft until the one before it lands.
 - Add a **changelog fragment**: one small file in `docs/changelog.d/` (see the README there). Never edit a shared changelog table, which avoids merge conflicts.
 - Leave **"Allow edits by maintainers"** ticked, so small fixes don't need a round trip.
@@ -56,7 +57,7 @@ A pull request runs only the jobs its files need (the `changes` job decides, #53
 | `test` | Ubuntu | The core's tests. |
 | `android-lint` | Ubuntu | ktlint, then Android lint. |
 | `android-test` | Ubuntu | The app's unit tests. |
-| `android-apk` | Ubuntu | The debug and release builds (the core cross-compiled for arm64-v8a and x86_64), the free-dependencies check, and a check that each APK packages its own core. The debug APK is uploaded as the `android-debug-apk` artifact for 7 days, so you can install it with `adb install` without building. |
+| `android-apk` | Ubuntu | The debug build (the core cross-compiled for arm64-v8a and x86_64), the free-dependencies check, and a check that the APK packages the debug core. In the merge queue, on `main` and in a run started by hand, also the release build and a check that each APK packages its own core (`--only android-release`, #1542): a pull request skips it, so a release-only failure (an R8 rule, say) first shows in the queue. To check one earlier, run `gh workflow run ci.yml --ref <branch>`. The debug APK is uploaded as the `android-debug-apk` artifact for 7 days, so you can install it with `adb install` without building. |
 | `windows` | Windows | fmt, clippy and tests of the core (`--strict --only fmt,lint,test`), so it stays portable. |
 | `changes` | Ubuntu | Which jobs the change needs, from its files. |
 | `ci-ok` | Ubuntu | Passes only if every job the change needs passed. Look here first. |

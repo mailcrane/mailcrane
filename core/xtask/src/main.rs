@@ -71,10 +71,11 @@ const CI_STEPS: [Step; 7] = [
     },
 ];
 
-/// The `android` step in three parts, for CI's parallel jobs (#604):
-/// `--only android-lint,android-test,android-apk` checks what `android`
-/// checks. A plain `ci` runs `android` instead, in one Gradle run.
-const ANDROID_PARTS: [Step; 3] = [
+/// The `android` step in four parts, for CI's parallel jobs (#604):
+/// `--only android-lint,android-test,android-apk,android-release` checks what
+/// `android` checks. A plain `ci` runs `android` instead, in one Gradle run.
+/// CI runs `android-release` only in the merge queue, on main and when started by hand (#1542).
+const ANDROID_PARTS: [Step; 4] = [
     Step {
         name: "android-lint",
         run: android_lint,
@@ -86,6 +87,10 @@ const ANDROID_PARTS: [Step; 3] = [
     Step {
         name: "android-apk",
         run: android_apk,
+    },
+    Step {
+        name: "android-release",
+        run: android_release,
     },
 ];
 
@@ -115,9 +120,11 @@ Commands:
             tests), assembleDebug and checkFreeDependencies
             through Gradle; then assembleRelease and assembleDebug, and a check that
             each APK packages its own core (the debug one has the fixture loader)
-  android-lint, android-test, android-apk
-            the android step in three parts, for CI's parallel jobs (#604): ktlintCheck
-            then lintDebug; verifyRoborazziDebug; and the APK builds and checks. Only with
+  android-lint, android-test, android-apk, android-release
+            the android step in four parts, for CI's parallel jobs (#604): ktlintCheck
+            then lintDebug; verifyRoborazziDebug; assembleDebug, checkFreeDependencies and
+            the debug APK's core check; and the release build with both APKs' core checks
+            (CI runs it only in the merge queue, on main and by hand, #1542). Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
   fuzz <target> [--seconds N]
@@ -876,8 +883,9 @@ fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
     Ok(gradle_run(&dir, &wrapper, &["verifyRoborazziDebug"])?.unwrap_or(Outcome::Passed))
 }
 
-/// `android`'s builds (#604): the debug APK and the free-dependencies check,
-/// then [`apk_checks`].
+/// `android`'s debug build (#604): the debug APK, the free-dependencies
+/// check, and that the debug APK packages the debug core. The release build
+/// is [`android_release`], which pull request CI skips (#1542).
 fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
     let (dir, wrapper) = match gradle_wrapper(ctx) {
         Ok(found) => found,
@@ -886,6 +894,22 @@ fn android_apk(ctx: &Ctx) -> Result<Outcome, Error> {
     if let Some(failed) = gradle_run(&dir, &wrapper, &["assembleDebug", "checkFreeDependencies"])? {
         return Ok(failed);
     }
+    let apk = dir.join("app/build/outputs/apk/debug/app-debug.apk");
+    Ok(match check_apk_core(&apk, true) {
+        Ok(()) => Outcome::Passed,
+        Err(e) => Outcome::Failed(e),
+    })
+}
+
+/// `android`'s release build (#1542): [`apk_checks`], which builds release
+/// and then debug again and checks each APK's core. CI runs it in the merge
+/// queue, on main and when started by hand, not on pull requests: the
+/// release build (two ABIs, fat LTO, R8) took about 5 minutes of each run.
+fn android_release(ctx: &Ctx) -> Result<Outcome, Error> {
+    let (dir, wrapper) = match gradle_wrapper(ctx) {
+        Ok(found) => found,
+        Err(skipped) => return Ok(skipped),
+    };
     apk_checks(&dir, &wrapper)
 }
 
@@ -1372,6 +1396,16 @@ mod tests {
         assert_eq!(names(&o), ["android-lint", "android-apk"]);
         let o = parse(&["--only", "design,fmt,lint,deny"]).unwrap();
         assert_eq!(names(&o), ["design", "fmt", "lint", "deny"]);
+    }
+
+    /// #1542: the release build is a part of its own, after the debug build,
+    /// so CI can run it only in the merge queue, on main and by hand.
+    #[test]
+    fn android_release_is_its_own_part_after_the_debug_build() {
+        let o = parse(&["--only", "android-release,android-apk"]).unwrap();
+        assert_eq!(names(&o), ["android-apk", "android-release"]);
+        let o = parse(&["--only", "android-release"]).unwrap();
+        assert_eq!(names(&o), ["android-release"]);
     }
 
     /// #1016: advisories run on their own, and `deny` no longer includes them.
