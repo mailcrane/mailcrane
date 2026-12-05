@@ -172,7 +172,8 @@ pub enum Signature {
         /// The signer's fingerprint.
         fingerprint: String,
     },
-    /// The signature data couldn't be read.
+    /// The signature data couldn't be read, or uses an algorithm this build can't check
+    /// (#1669).
     Unreadable,
 }
 
@@ -380,11 +381,37 @@ impl Walk<'_, '_> {
                 match i.kind {
                     InlineKind::Encrypted => match self.decrypt(&armored) {
                         Ok(bytes) => text(bytes),
-                        // A PGP MESSAGE block that's only signed (`gpg --sign --armor`): not
-                        // read here, so shown as it is, with a signature that can't be checked.
+                        // A PGP MESSAGE block that isn't encrypted (#1428): `gpg --store` has no
+                        // signature, `gpg --sign` a one-pass one (RFC 9580 §10.3). Its text is
+                        // shown, and a signature is judged like any other; no signature leaves an
+                        // outer layer's as it is, but a signature that couldn't be evaluated is
+                        // unreadable, not absent. Encrypted packets found inside (a compressed
+                        // layer around an encryption) are refused, as any other encrypted block
+                        // that can't be opened. Only a block that can't be read is shown as it
+                        // came, with a signature that can't be checked.
                         Err(MessageError::NotEncrypted) => {
-                            self.sign(Signature::Unreadable);
-                            text(armored)
+                            match mailcrane_pgp::read_unencrypted(&armored, &self.verifiers.bytes) {
+                                Ok(read) => {
+                                    if !read.signatures().is_empty() {
+                                        let found = self.verifiers.judge(read.signatures());
+                                        self.sign(found);
+                                    } else if read.is_signed() {
+                                        self.sign(Signature::Unreadable);
+                                    }
+                                    text(Zeroizing::new(read.plaintext().to_vec()))
+                                }
+                                // Encrypted data anywhere in it: refused, never shown.
+                                // Anything else (bzip2 compression, which this build lacks,
+                                // too) is shown as it came.
+                                Err(e @ MessageError::EncryptedInside) => {
+                                    self.refuse(e);
+                                    None
+                                }
+                                Err(_) => {
+                                    self.sign(Signature::Unreadable);
+                                    text(armored)
+                                }
+                            }
                         }
                         Err(e) => {
                             self.refuse(e);
@@ -498,6 +525,10 @@ impl Walk<'_, '_> {
         if !decrypted.signatures().is_empty() {
             let found = self.verifiers.judge(decrypted.signatures());
             self.sign(found);
+        } else if decrypted.is_signed() {
+            // Signed, but no signature could be evaluated: unreadable, not unsigned, as for an
+            // unencrypted block (#1656 review).
+            self.sign(Signature::Unreadable);
         }
         Ok(Zeroizing::new(decrypted.plaintext().to_vec()))
     }
@@ -534,7 +565,9 @@ impl Walk<'_, '_> {
             | MessageError::PlaintextTooLarge { .. }
             | MessageError::TooDeep
             | MessageError::TooManyKeys { .. } => CannotDecrypt::OverLimit,
-            MessageError::Unsupported { .. } => CannotDecrypt::Unsupported,
+            MessageError::Unsupported { .. } | MessageError::EncryptedInside => {
+                CannotDecrypt::Unsupported
+            }
             MessageError::Malformed | MessageError::NotEncrypted => CannotDecrypt::Malformed,
         };
         self.status.encryption = Encryption::CannotDecrypt(reason);
@@ -625,17 +658,32 @@ impl<'k> Verifiers<'k> {
         Self { bytes, for_sender }
     }
 
-    /// One status for all of a layer's signatures: a valid one if any (one on file for the sender
-    /// first), else the first.
+    /// One status for all of a layer's signatures: a bad one if any, else a valid one, else the
+    /// first. Among bad or valid ones, one on file for the sender comes first.
     fn judge(&self, sigs: &[SignatureStatus]) -> Signature {
+        let bad = |s: &&SignatureStatus| matches!(s, SignatureStatus::Bad { .. });
         let valid = |s: &&SignatureStatus| matches!(s, SignatureStatus::Valid { .. });
+        let senders = |s: &&SignatureStatus| match s {
+            SignatureStatus::Bad { fingerprint } | SignatureStatus::Valid { fingerprint } => {
+                self.for_sender.contains(fingerprint)
+            }
+            _ => false,
+        };
+        // A signature that doesn't match the message wins over one that does (#1664), as
+        // `combined` does across layers: anyone can add their own valid signature to a block
+        // whose text they changed, and that mustn't hide the original signer's Bad.
         let chosen = sigs
             .iter()
-            .filter(valid)
-            .find(|s| {
-                matches!(s, SignatureStatus::Valid { fingerprint } if self.for_sender.contains(fingerprint))
-            })
+            .filter(bad)
+            .find(senders)
+            .or_else(|| sigs.iter().find(bad))
+            .or_else(|| sigs.iter().filter(valid).find(senders))
             .or_else(|| sigs.iter().find(valid))
+            // One that can't be checked says the least: any other status comes first (#1669).
+            .or_else(|| {
+                sigs.iter()
+                    .find(|s| !matches!(s, SignatureStatus::Unverifiable { .. }))
+            })
             .or_else(|| sigs.first());
         let Some(status) = chosen else {
             return Signature::None;
@@ -657,6 +705,8 @@ impl<'k> Verifiers<'k> {
             SignatureStatus::Expired { fingerprint } => Signature::Expired { fingerprint },
             SignatureStatus::WeakHash { fingerprint } => Signature::WeakHash { fingerprint },
             SignatureStatus::Bad { fingerprint } => Signature::Bad { fingerprint },
+            // Can't be checked here (#1669): it says nothing, as an unreadable one doesn't.
+            SignatureStatus::Unverifiable { .. } => Signature::Unreadable,
             SignatureStatus::UnknownKey { issuer } => Signature::UnknownKey { key_id: issuer },
         }
     }
@@ -742,13 +792,7 @@ mod tests {
         );
         let valid = |f: &str| SignatureStatus::Valid { fingerprint: fp(f) };
         assert_eq!(
-            v.judge(&[
-                SignatureStatus::Bad {
-                    fingerprint: fp("A")
-                },
-                valid("B"),
-                valid("A")
-            ]),
+            v.judge(&[valid("B"), valid("A")]),
             Signature::Valid {
                 fingerprint: fp("A"),
                 binding: Binding::OnFileForSender
@@ -759,6 +803,94 @@ mod tests {
             Signature::Valid {
                 fingerprint: fp("B"),
                 binding: Binding::NotOnFileForSender
+            }
+        );
+    }
+
+    /// #1664: within one layer a Bad signature wins over a Valid one, in any order, as
+    /// `combined` does across layers; without a Bad, today's order stands.
+    #[test]
+    fn a_bad_signature_is_never_hidden_by_a_valid_one() {
+        let v = Verifiers {
+            bytes: Vec::new(),
+            for_sender: vec![fp("A")],
+        };
+        let valid = |f: &str| SignatureStatus::Valid { fingerprint: fp(f) };
+        let bad = SignatureStatus::Bad {
+            fingerprint: fp("A"),
+        };
+        let unknown = SignatureStatus::UnknownKey { issuer: None };
+        let is_bad = Signature::Bad {
+            fingerprint: fp("A"),
+        };
+        assert_eq!(v.judge(&[bad.clone(), valid("B")]), is_bad);
+        assert_eq!(v.judge(&[valid("B"), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[valid("A"), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[valid("B"), unknown.clone(), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[bad.clone(), valid("B"), valid("A")]), is_bad);
+        // One that can't be checked (#1669) never outranks Valid or Bad, in either order; alone,
+        // it's unreadable.
+        let unverifiable = SignatureStatus::Unverifiable {
+            fingerprint: fp("B"),
+        };
+        let sender_valid = Signature::Valid {
+            fingerprint: fp("A"),
+            binding: Binding::OnFileForSender,
+        };
+        assert_eq!(v.judge(&[valid("A"), unverifiable.clone()]), sender_valid);
+        assert_eq!(v.judge(&[unverifiable.clone(), valid("A")]), sender_valid);
+        assert_eq!(v.judge(&[bad.clone(), unverifiable.clone()]), is_bad);
+        assert_eq!(v.judge(&[unverifiable.clone(), bad.clone()]), is_bad);
+        // Nor a revoked, expired or weak one, which says more.
+        let revoked = SignatureStatus::RevokedKey {
+            fingerprint: fp("A"),
+        };
+        let weak = SignatureStatus::WeakHash {
+            fingerprint: fp("A"),
+        };
+        for (other, want) in [
+            (
+                &revoked,
+                Signature::KeyRevoked {
+                    fingerprint: fp("A"),
+                },
+            ),
+            (
+                &weak,
+                Signature::WeakHash {
+                    fingerprint: fp("A"),
+                },
+            ),
+        ] {
+            assert_eq!(v.judge(&[unverifiable.clone(), other.clone()]), want);
+            assert_eq!(v.judge(&[other.clone(), unverifiable.clone()]), want);
+        }
+        assert_eq!(v.judge(&[unverifiable]), Signature::Unreadable);
+        // Several bad ones: the sender's, whatever the packet order.
+        let bad_b = SignatureStatus::Bad {
+            fingerprint: fp("B"),
+        };
+        assert_eq!(v.judge(&[bad_b.clone(), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[bad, bad_b.clone()]), is_bad);
+        assert_eq!(
+            v.judge(&[valid("A"), bad_b]),
+            Signature::Bad {
+                fingerprint: fp("B")
+            }
+        );
+        // Valid with an unknown key: as before, the valid one.
+        assert_eq!(
+            v.judge(&[unknown.clone(), valid("B")]),
+            Signature::Valid {
+                fingerprint: fp("B"),
+                binding: Binding::NotOnFileForSender
+            }
+        );
+        assert_eq!(
+            v.judge(&[valid("A"), unknown]),
+            Signature::Valid {
+                fingerprint: fp("A"),
+                binding: Binding::OnFileForSender
             }
         );
     }

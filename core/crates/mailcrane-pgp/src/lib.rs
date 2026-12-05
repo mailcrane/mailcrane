@@ -42,9 +42,9 @@ pub use compose::{
 };
 pub use info::{KeyInfo, KeyRef};
 pub use read::{
-    decrypt, names_key, recipients, verify_cleartext, verify_detached_signature, CleartextVerified,
-    Decrypted, MessageError, RecipientId, Recipients, SignatureStatus, MAX_COMPRESSION_LAYERS,
-    MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES, MAX_VERIFIERS,
+    decrypt, names_key, read_unencrypted, recipients, verify_cleartext, verify_detached_signature,
+    CleartextVerified, Decrypted, MessageError, RecipientId, Recipients, SignatureStatus,
+    Unencrypted, MAX_COMPRESSION_LAYERS, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES, MAX_VERIFIERS,
 };
 
 /// The largest input [`parse_keys`] accepts, checked before parsing.
