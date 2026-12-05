@@ -7,6 +7,7 @@ mod contacts;
 mod drafts;
 mod flags_owed;
 mod folders;
+mod identities;
 mod invite_replies;
 mod jmap;
 mod messages;
@@ -30,6 +31,7 @@ pub use drafts::{
     Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, DraftSecurity, ServerCopy,
     MAX_DRAFT_ATTACHMENT_BYTES,
 };
+pub use identities::{IdentityAddress, IdentityChange, StoredIdentity};
 pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use jmap::{JmapMailboxesApplied, JmapRow, JmapUpserted, Protocol};
 pub use notify::{NewMail, MAX_DELIVERIES as MAX_NOTICE_DELIVERIES};

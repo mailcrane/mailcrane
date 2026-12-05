@@ -77,6 +77,7 @@ fn draft(s: &Setup, subject: &str) -> ComposeDraft {
         attachments: Vec::new(),
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     }
 }
 

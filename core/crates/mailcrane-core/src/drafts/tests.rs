@@ -664,6 +664,7 @@ async fn the_server_copy_has_no_files_and_another_clients_copy_opens_with_them()
         priority: mailcrane_mime::Priority::Normal,
         calendar: None,
         autocrypt: None,
+        reply_to: vec![],
     })
     .expect("built");
     imap.mailbox()

@@ -26,6 +26,9 @@ pub struct Session {
     /// The most ids one `/get` call may ask for (RFC 8620 §2,
     /// `maxObjectsInGet` of the core capability), when the server says.
     pub max_objects_in_get: Option<usize>,
+    /// The server offers sending (`urn:ietf:params:jmap:submission`, RFC
+    /// 8621 §1.3.2), and with it identities (§6).
+    pub submission: bool,
 }
 
 /// The session URL for what the user typed: a domain becomes
@@ -97,7 +100,9 @@ pub fn parse_session(
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .filter(|n| *n > 0);
+    let submission = caps.is_some_and(|c| c.contains_key(crate::CAP_SUBMISSION));
     Ok(Session {
+        submission,
         entered_url: entered.clone(),
         api_url,
         max_objects_in_get,

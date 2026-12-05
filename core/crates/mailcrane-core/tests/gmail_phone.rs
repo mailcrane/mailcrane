@@ -226,7 +226,15 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
     {
         let conn = rusqlite::Connection::open(&path).expect("open");
         conn.execute_batch(
-            "UPDATE folders SET uidvalidity = 1, uidnext = 5 WHERE remote_name = 'INBOX';
+            "DROP TABLE jmap_identities;
+             DROP TABLE jmap_identity_state;
+             ALTER TABLE drafts DROP COLUMN identity_id;
+             ALTER TABLE drafts DROP COLUMN identity_email;
+             ALTER TABLE outbox DROP COLUMN identity_id;
+             ALTER TABLE outbox DROP COLUMN identity_email;
+             ALTER TABLE outbox_deleted DROP COLUMN identity_id;
+             ALTER TABLE outbox_deleted DROP COLUMN identity_email;
+             UPDATE folders SET uidvalidity = 1, uidnext = 5 WHERE remote_name = 'INBOX';
              UPDATE messages SET uid = uid + 100000 WHERE uid % 7 = 0;
              ALTER TABLE drafts DROP COLUMN retired_by_op;
              DROP TABLE moved_into_unsynced; DROP TABLE moved_bodies;

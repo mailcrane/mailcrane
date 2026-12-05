@@ -8,7 +8,7 @@ use mailcrane_mime::OutgoingAttachment;
 use mailcrane_store::{AccountId, DraftAttachment, DraftFields, DraftSecurity};
 use serde_json::{json, Value};
 
-use crate::compose::ComposeDraft;
+use crate::compose::{ComposeDraft, ComposeIdentity};
 
 /// The stored fields of `draft`, every one.
 pub fn fields_of_compose(draft: ComposeDraft) -> DraftFields {
@@ -44,6 +44,8 @@ pub(crate) fn text_fields_of_compose(draft: &ComposeDraft) -> DraftFields {
         forward_of: None,
         attachments: Vec::new(),
         security: security_of_compose(draft.security),
+        identity_id: draft.identity.as_ref().map(|i| i.identity_id.clone()),
+        identity_email: draft.identity.as_ref().map(|i| i.email.clone()),
     }
 }
 
@@ -65,6 +67,7 @@ pub fn compose_of_fields(account: AccountId, fields: DraftFields) -> ComposeDraf
             allow_unencrypted: false,
         },
         account_id: account,
+        identity: identity_of_fields(&fields),
         priority: crate::mime_priority(fields.priority),
         rich: fields.rich_json.as_deref().and_then(rich_from_json),
         forward_attachments_of: fields.forward_of,
@@ -84,6 +87,17 @@ pub fn compose_of_fields(account: AccountId, fields: DraftFields) -> ComposeDraf
         body_text: fields.body,
         in_reply_to: fields.in_reply_to,
         references: fields.references,
+    }
+}
+
+/// The identity stored `fields` are sent as (#1661), when both halves are kept.
+pub(crate) fn identity_of_fields(fields: &DraftFields) -> Option<ComposeIdentity> {
+    match (&fields.identity_id, &fields.identity_email) {
+        (Some(identity_id), Some(email)) => Some(ComposeIdentity {
+            identity_id: identity_id.clone(),
+            email: email.clone(),
+        }),
+        _ => None,
     }
 }
 

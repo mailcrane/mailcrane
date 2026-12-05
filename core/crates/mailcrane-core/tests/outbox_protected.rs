@@ -123,6 +123,7 @@ impl World {
             rich: None,
             priority: Default::default(),
             security,
+            identity: None,
         }
     }
 

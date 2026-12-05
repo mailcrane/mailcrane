@@ -400,18 +400,102 @@ fn without_an_own_key_for_the_sender_nothing_is_sent() {
     let w = world(&["Grace Example <grace@example.org>"]);
     let mut d = draft(&["grace@example.org"], &[]);
     d.from = addr("someone-else@example.org");
-    assert!(matches!(protect(&w, &d, BOTH), Err(ProtectError::NoOwnKey)));
+    // No account to fall back to either (#1661): no own key at all.
+    let unknown = AccountId(w.account.0 + 1000);
+    let protect = |security| pgp::protect(&w.store, &w.kw, unknown, &d, security, NOW);
+    assert!(matches!(protect(BOTH), Err(ProtectError::NoOwnKey)));
     assert!(matches!(
-        protect(
-            &w,
-            &d,
-            Security {
-                sign: false,
-                encrypt: true
-            }
-        ),
+        protect(Security {
+            sign: false,
+            encrypt: true
+        }),
         Err(ProtectError::NoOwnKey)
     ));
+    assert!(matches!(
+        pgp::encrypt_to_self(&w.store, unknown, &d, NOW),
+        Err(ProtectError::NoOwnKey)
+    ));
+}
+
+/// #1677 decision (#1675 review, finding 2): signing as an identity alias
+/// with no key of its own is refused with its own error, signed only or
+/// signed and encrypted: the account's signature would tie the alias to the
+/// account's address. The account's own address, in any case, still signs.
+#[test]
+fn signing_as_an_alias_without_a_key_is_refused() {
+    let w = world(&["Grace Example <grace@example.org>"]);
+    let mut d = draft(&["grace@example.org"], &[]);
+    d.from = addr("Admin@Example.org");
+    let sign = Security {
+        sign: true,
+        encrypt: false,
+    };
+    // Not an identity the server lists: simply no key (#1675 self-review).
+    for security in [sign, BOTH] {
+        match protect(&w, &d, security) {
+            Err(ProtectError::NoOwnKey) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let identity = |id: &str, email: &str| mailcrane_store::StoredIdentity {
+        identity_id: id.into(),
+        email: email.into(),
+        ..Default::default()
+    };
+    let list = vec![
+        identity("id-1", "alice@example.org"),
+        identity("id-admin", "admin@example.org"),
+    ];
+    w.store
+        .apply_jmap_identities(
+            w.account,
+            &mailcrane_store::IdentityChange::Full(list),
+            "s1",
+        )
+        .unwrap();
+    for security in [sign, BOTH] {
+        match protect(&w, &d, security) {
+            Err(ProtectError::NoKeyForAlias) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut own = draft(&["grace@example.org"], &[]);
+    own.from = addr("ALICE@example.org");
+    protect(&w, &own, sign).unwrap();
+}
+
+/// #1661 review: sent from an identity alias with no key of its own, the
+/// message is encrypted to the account's key too (#1677: encryption is
+/// unchanged), so an encrypted reply that defaults to the alias can still be
+/// sent unsigned and its Sent copy read.
+#[test]
+fn an_identity_alias_without_a_key_encrypts_to_the_accounts() {
+    let w = world(&["Grace Example <grace@example.org>"]);
+    let mut d = draft(&["grace@example.org"], &[]);
+    d.from = addr("admin@example.org");
+    let encrypt = Security {
+        sign: false,
+        encrypt: true,
+    };
+    let p = protect(&w, &d, encrypt).unwrap();
+    for reader in [dup(&w.others[0]), alice_secret()] {
+        let opened = open_as(&p.main, reader);
+        assert_eq!(opened.status.encryption, Encryption::Decrypted);
+    }
+    // #1675 review: but no Autocrypt header, whose addr must be From
+    // (Level 1) and would name the account's address. From the account's
+    // own address, it has one.
+    let autocrypt = |raw: &[u8]| {
+        mailcrane_mime::autocrypt::autocrypt_fields(raw)
+            .unwrap()
+            .autocrypt
+    };
+    assert!(autocrypt(&p.main).is_empty());
+    let own = protect(&w, &draft(&["grace@example.org"], &[]), BOTH).unwrap();
+    assert_eq!(autocrypt(&own.main).len(), 1);
+    let copy = pgp::encrypt_to_self(&w.store, w.account, &d, NOW).unwrap();
+    let opened = open_as(&copy, alice_secret());
+    assert_eq!(opened.status.encryption, Encryption::Decrypted);
 }
 
 /// A v4 Ed25519 key with a Cv25519 encryption subkey, both made at `created` (Unix seconds),

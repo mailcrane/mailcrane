@@ -699,6 +699,7 @@ mod tests {
             mail_account_id: "A 1".into(),
             state: String::new(),
             max_objects_in_get: None,
+            submission: true,
         }
     }
 

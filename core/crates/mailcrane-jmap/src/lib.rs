@@ -43,7 +43,9 @@ pub use push::{
 pub use request::{call, parse_response, MethodCall, MethodResponse};
 pub use session::{discover, Session};
 pub use submission::{
-    get_identities, send_message, upload, Identity, Outgoing, Sent, CAP_SUBMISSION,
+    get_identities, get_identity_list, identity_changes, parse_identity_list, refresh_identities,
+    send_message, upload, Identity, IdentityList, IdentityUpdate, Outgoing, Sent, CAP_SUBMISSION,
+    MAX_IDENTITIES, MAX_SIGNATURE_CHARS,
 };
 
 /// The name of this crate.

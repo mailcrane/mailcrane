@@ -68,6 +68,7 @@ pub use repo::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing,
 };
+pub use repo::{IdentityAddress, IdentityChange, StoredIdentity};
 pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use repo::{JmapMailboxesApplied, JmapRow, JmapUpserted, Protocol};
 pub use repo::{NewMail, MAX_NOTICE_DELIVERIES};

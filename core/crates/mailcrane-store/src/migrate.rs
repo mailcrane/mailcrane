@@ -60,6 +60,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0052_moved_bodies.sql"),
     include_str!("../migrations/0053_draft_retired_by_op.sql"),
     include_str!("../migrations/0054_search_attachment_names.sql"),
+    include_str!("../migrations/0055_jmap_identities.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -638,14 +639,15 @@ mod tests {
         // The whole chain, so a later migration that breaks an index, a
         // trigger or these rows fails here too (#904 review). Only what a
         // later migration changes on purpose is left out of the compare:
-        // pending_ops (0031 adds its keyword column, with its own oracle) and
-        // drafts (0053 adds retired_by_op, #1476), and the search index with
-        // its triggers (0054 adds attachment_names, with its own oracle).
+        // pending_ops (0031 adds its keyword column, with its own oracle),
+        // drafts (0053 adds retired_by_op, #1476), the search index with its
+        // triggers (0054 adds attachment_names, with its own oracle) and
+        // outbox (0055 adds the identity columns, #1661).
         run(&mut conn, MIGRATIONS)?;
         assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let after_schema = schema(&conn)?;
         for (kind, name, sql) in &before_schema {
-            if kind == "table" && (name == "pending_ops" || name == "drafts") {
+            if kind == "table" && matches!(name.as_str(), "pending_ops" | "drafts" | "outbox") {
                 continue;
             }
             if name.starts_with("messages_fts") {

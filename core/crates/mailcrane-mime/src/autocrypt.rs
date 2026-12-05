@@ -94,7 +94,7 @@ pub fn autocrypt_fields(raw: &[u8]) -> Result<AutocryptFields, MimeError> {
 
 /// `raw` up to and including the blank line that ends its header (RFC 5322 §2.1), or all of it
 /// when there's none.
-fn header_block(raw: &[u8]) -> &[u8] {
+pub(crate) fn header_block(raw: &[u8]) -> &[u8] {
     let end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")

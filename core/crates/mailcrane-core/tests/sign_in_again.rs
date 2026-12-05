@@ -61,6 +61,7 @@ fn draft(account: AccountId) -> ComposeDraft {
         attachments: Vec::new(),
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     }
 }
 
