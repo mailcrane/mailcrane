@@ -746,16 +746,46 @@ fn arrange<'a>(
 /// Orders folders by their path as shown ([`folder_name_line`]), segment
 /// by segment, ignoring case; the exact server name breaks ties so the
 /// order is stable.
+///
+/// Each segment's tie (`QAF1` and `qaf1`, or `Receipts` and a look-alike of
+/// it, fold equal) is broken by that segment's server name before the next
+/// segment is compared: a child then comes straight after its own parent,
+/// never after a case variant of it (#1443).
 fn by_path(a: &Folder, b: &Folder, jmap: bool) -> Ordering {
-    let key = |f: &Folder| -> Vec<String> {
-        segments(f, jmap)
+    let key = |f: &Folder| -> Vec<(String, String)> {
+        let shown = segments(f, jmap);
+        let remote = remote_segments(f, jmap);
+        shown
             .iter()
-            .map(|s| folder_name_line(s).to_lowercase())
+            .enumerate()
+            .map(|(i, s)| {
+                let exact = match remote.as_deref() {
+                    Some(r) if r.len() == shown.len() => r.get(i).copied().unwrap_or_default(),
+                    _ => s.as_ref(),
+                };
+                (folder_name_line(s).to_lowercase(), exact.to_owned())
+            })
             .collect()
     };
     key(a)
         .cmp(&key(b))
         .then_with(|| a.details.remote_name.cmp(&b.details.remote_name))
+        .then_with(|| a.id.0.cmp(&b.id.0))
+}
+
+/// The server name's own segments (IMAP: still encoded), to break ties
+/// between segments that fold equal. `None` for JMAP, whose [`segments`]
+/// already are the server's names.
+fn remote_segments(f: &Folder, jmap: bool) -> Option<Vec<&str>> {
+    if jmap {
+        return None;
+    }
+    let d = f.details.delimiter.as_deref().filter(|d| !d.is_empty());
+    let remote = f.details.remote_name.as_str();
+    Some(match d {
+        Some(d) => remote.split(d).collect(),
+        None => vec![remote],
+    })
 }
 
 /// The personal namespace the folder list suggests (#325), for IMAP and
@@ -854,6 +884,197 @@ mod tests {
         rows.iter()
             .map(|r| (r.display_name.clone(), r.depth))
             .collect()
+    }
+
+    /// Each row's server name and depth, in display order.
+    fn remotes_and_depths(path: &str, account: AccountId) -> Vec<(String, u32)> {
+        let store = Store::open(path).expect("store");
+        let remote: HashMap<i64, String> = store
+            .list_folders(account)
+            .expect("folders")
+            .into_iter()
+            .map(|f| (f.id.0, f.details.remote_name))
+            .collect();
+        list_folders(path.to_owned(), account.0)
+            .expect("list")
+            .into_iter()
+            .map(|r| (remote.get(&r.id).cloned().unwrap_or_default(), r.depth))
+            .collect()
+    }
+
+    fn pairs(rows: &[(&str, u32)]) -> Vec<(String, u32)> {
+        rows.iter().map(|(n, d)| ((*n).to_owned(), *d)).collect()
+    }
+
+    #[test]
+    fn case_variant_parents_keep_their_children() {
+        // #1443: the three parents fold equal; each child comes straight after its own parent.
+        let (_dir, path, account, ids) = setup(&[
+            ("qaf1", None),
+            ("QAf1/kid", None),
+            ("QAF1", None),
+            ("QAF1/child", None),
+            ("QAf1", None),
+        ]);
+        let rows = list_folders(path.clone(), account.0).expect("list");
+        // Case-only differences are visible, so the names stay plain (no encoding).
+        assert_eq!(
+            names_and_depths(&rows),
+            pairs(&[
+                ("QAF1", 0),
+                ("child", 1),
+                ("QAf1", 0),
+                ("kid", 1),
+                ("qaf1", 0)
+            ])
+        );
+        // The move picker reuses the rows, in the same order.
+        let targets = move_targets(path, ids[0].0).expect("targets");
+        let order: Vec<i64> = targets.folders.iter().map(|r| r.id).collect();
+        let listed: Vec<i64> = rows
+            .iter()
+            .map(|r| r.id)
+            .filter(|id| order.contains(id))
+            .collect();
+        assert!(order.len() >= 3, "{order:?}");
+        assert_eq!(order, listed);
+    }
+
+    #[test]
+    fn case_variants_with_and_without_children_and_case_variant_children() {
+        let (_dir, path, account, _) = setup(&[
+            ("b", None),
+            ("B/y", None),
+            ("A/Kid", None),
+            ("a", None),
+            ("A", None),
+            ("A/kid", None),
+            ("B", None),
+            ("Ä/x", None),
+            ("ä", None),
+            ("Ä", None),
+        ]);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            pairs(&[
+                ("A", 0),
+                ("Kid", 1),
+                ("kid", 1),
+                ("a", 0),
+                ("B", 0),
+                ("y", 1),
+                ("b", 0),
+                ("Ä", 0),
+                ("x", 1),
+                ("ä", 0),
+            ])
+        );
+    }
+
+    #[test]
+    fn case_variant_paths_two_levels_down_keep_their_children() {
+        // Neither `A` nor `a` is listed: `A/x` and `a/x` are labelled with their parent's name.
+        let (_dir, path, account, _) = setup(&[("a/x", None), ("A/x/deep", None), ("A/x", None)]);
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            pairs(&[("A/x", 0), ("deep", 1), ("a/x", 0)])
+        );
+    }
+
+    #[test]
+    fn look_alike_parents_keep_their_children() {
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Rec\u{200E}eipts/child", "Rec&IA4-eipts/child", None),
+            ("Receipts/child", "Receipts/child", None),
+            ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
+            ("Receipts", "Receipts", None),
+        ]);
+        assert_eq!(
+            remotes_and_depths(&path, account),
+            pairs(&[
+                ("Rec&IA4-eipts", 0),
+                ("Rec&IA4-eipts/child", 1),
+                ("Receipts", 0),
+                ("Receipts/child", 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn case_variants_under_the_namespace_keep_their_children() {
+        let (_dir, path, account, _) = setup_with(
+            &[
+                ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+                ("INBOX.qaf1", "INBOX.qaf1", None),
+                ("INBOX.QAF1.child", "INBOX.QAF1.child", None),
+                ("INBOX.QAF1", "INBOX.QAF1", None),
+            ],
+            ".",
+        );
+        assert_eq!(
+            remotes_and_depths(&path, account),
+            pairs(&[
+                ("INBOX", 0),
+                ("INBOX.QAF1", 0),
+                ("INBOX.QAF1.child", 1),
+                ("INBOX.qaf1", 0),
+            ])
+        );
+    }
+
+    #[test]
+    fn ordinary_names_keep_case_insensitive_order() {
+        let (_dir, path, account, _) =
+            setup(&[("cherry", None), ("apple", None), ("Banana", None)]);
+        assert_eq!(shown_names(&path, account), ["apple", "Banana", "cherry"]);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        /// Every row at depth d > 0 comes after its parent's row, with only the parent's other
+        /// descendants between: the nearest row above it at depth d - 1 is its parent.
+        #[test]
+        fn children_follow_their_own_parent(
+            paths in proptest::collection::btree_set(
+                proptest::collection::vec(proptest::sample::select(vec!["a", "A", "b", "B"]), 1..=3),
+                1..10,
+            )
+        ) {
+            let names: Vec<String> = paths.iter().map(|p| p.join("/")).collect();
+            let folders: Vec<(&str, Option<StoreRole>)> =
+                names.iter().map(|n| (n.as_str(), None)).collect();
+            let (_dir, path, account, _) = setup(&folders);
+            let store = Store::open(&path).expect("store");
+            let stored = store.list_folders(account).expect("folders");
+            let rows = arrange(&stored, None, false);
+            for (i, (folder, place)) in rows.iter().enumerate() {
+                if place.depth == 0 {
+                    continue;
+                }
+                let above = rows
+                    .get(..i)
+                    .unwrap_or_default()
+                    .iter()
+                    .rev()
+                    .find(|(_, p)| p.depth + 1 == place.depth);
+                let Some((parent, _)) = above else {
+                    proptest::prop_assert!(false, "no row above {}", folder.details.remote_name);
+                    continue;
+                };
+                let parent_path: Vec<String> =
+                    segments(parent, false).iter().map(|s| s.to_string()).collect();
+                proptest::prop_assert_eq!(
+                    &parent_path,
+                    &place.parent,
+                    "{} is under {}",
+                    folder.details.remote_name,
+                    parent.details.remote_name
+                );
+            }
+        }
     }
 
     #[test]
