@@ -58,6 +58,7 @@ fn header(folder_id: FolderId, uid: u32, message_id: &str) -> NewMessageHeader {
         keywords_json: "[]".into(),
         has_attachments: false,
         snippet: String::new(),
+        attachment_names: None,
     }
 }
 
@@ -117,8 +118,13 @@ impl Fixture {
         let id = self
             .store
             .upsert_message_header(&header(self.inbox, uid, message_id))?;
-        self.store
-            .store_parsed_body(id, RAW, 1_700_000_500, "zebrafinch café", &attachments())?;
+        self.store.store_parsed_body(
+            id,
+            RAW,
+            1_700_000_500,
+            "zebrafinch café",
+            Some(&attachments()),
+        )?;
         self.store.index_body_text(id, text)?;
         Ok(OpMessage {
             message_id: id,

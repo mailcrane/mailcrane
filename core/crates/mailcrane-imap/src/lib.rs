@@ -53,7 +53,10 @@ pub use fetch::{
     SEARCH_WINDOW,
 };
 pub use idle::IdleOutcome;
-pub use parser::{parse_response, Envelope, EnvelopeAddress, FetchData, Limits};
+pub use parser::{
+    parse_response, Envelope, EnvelopeAddress, FetchData, Limits, RawAttachmentName,
+    MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES,
+};
 pub use quirks::{detect as detect_quirks, FolderCommandError, ServerQuirk};
 pub use session::{
     earlier_run_ended, save_folder_list, save_folders, session_ended, FolderList, ImapConfig,

@@ -35,9 +35,22 @@ both files. A run that waits names the holder, and says so plainly when the
 holder looks stale.
 
 A watchdog process watches each run. If the process that started the run dies (a seat stopped with
-TaskStop, a closed terminal), it stops the run and everything the run started. If the run itself is
-killed, it stops what the run had started: on Windows, cargo, rustc and Gradle don't die with their
+TaskStop, a closed terminal), it stops the run and everything the run started. When the run ends, killed
+or not, it stops whatever the run left running: on Windows, cargo, rustc and Gradle don't die with their
 parent. So no orphan keeps the mutex, and no orphaned build keeps running beside the next one.
+
+Everything a run starts is in a Windows job object of its own (#1673, scripts/fleet/heavy-jobs.ps1), so
+the watchdog, -Cancel and -Release stop every process in the job, never with `taskkill /T`:
+that walks parent ids, which Windows reuses, so it missed processes whose parent had exited and could stop
+an unrelated process holding a reused id (#1668). sccache's server is started before the job, so the
+seats' shared compiler cache never goes down with one run; an adb server a run starts is in its job but
+left running, as every seat's emulator sessions use it. A run whose job can't be made falls back to the
+processes found under it by parent id, each checked to have started after its parent.
+
+Each run also writes a job record beside the lock file (<lock file>.job-<pid>.json): pid, seat, worktree,
+command, cargo target folder, from its start (waiting included) to its end, with the exit code (#1673).
+pr-sweep flags a seat still waiting on a job whose process is gone (STALLED WAIT), and disk-sweep keeps
+the target folder of every live job.
 
 After a Gradle command it runs `gradlew --stop`, so no daemon keeps its memory (docs/fleet.md rule 52).
 For cargo commands it uses the fleet's shared compiler cache when sccache is installed and the seat
@@ -107,6 +120,8 @@ $lockPath = Get-LockPath
 $lockPath2 = if ($lockPath -match '\.lock$') { $lockPath -replace '\.lock$', '-2.lock' } else { "$lockPath-2" }
 $mutexName2 = "$mutexName-2"
 $lockPaths = @($lockPath, $lockPath2)
+# Job objects and job records (#1673).
+. (Join-Path $PSScriptRoot 'heavy-jobs.ps1')
 
 function Get-Seat {
     if ($env:DEV_SYNC_SEAT) { return $env:DEV_SYNC_SEAT }
@@ -191,12 +206,48 @@ function Format-Holder($Holder) {
     return "$($Holder.seat) (pid $($Holder.pid)) running $($Holder.command) since $since"
 }
 
-# Stops a process and everything under it. Returns whether it's gone afterwards.
-function Stop-Tree([int] $Id) {
-    $ErrorActionPreference = 'Continue'
-    & taskkill.exe /T /F /PID $Id 2>&1 | Out-Null
-    for ($i = 0; $i -lt 10 -and (Get-Process -Id $Id -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 200 }
-    return (-not (Get-Process -Id $Id -ErrorAction SilentlyContinue))
+# A process's descendants as they are now, with their start times, from one process list. A child
+# found by parent id counts only if it started after that parent: an older one has the id of a parent that
+# exited before this one reused it.
+function Get-Descendants([int] $Id, [long] $StartTicks) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $found = @()
+    $queue = [Collections.Generic.Queue[object]]::new()
+    $queue.Enqueue(@($Id, $StartTicks))
+    while ($queue.Count -gt 0) {
+        $parentId, $parentStart = $queue.Dequeue()
+        foreach ($p in $all) {
+            if ([int]$p.ParentProcessId -ne $parentId -or [int]$p.ProcessId -eq $parentId -or -not $p.CreationDate) { continue }
+            $start = [long]$p.CreationDate.ToUniversalTime().Ticks
+            if ($parentStart -gt 0 -and $start -lt $parentStart - 10000) { continue }
+            if ($found.Id -contains [int]$p.ProcessId) { continue }
+            $found += [pscustomobject]@{ Id = [int]$p.ProcessId; Start = $start }
+            $queue.Enqueue(@([int]$p.ProcessId, $start))
+        }
+    }
+    return $found
+}
+
+# Stops processes remembered with their start times, each only while it's still the one remembered.
+function Stop-Remembered($Processes) {
+    foreach ($c in @($Processes)) {
+        if (Test-SameStart (Get-StartTicks $c.Id) $c.Start) { Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# Stops a run and everything it started: its job object (#1673), so a process whose parent has exited is
+# stopped too, and nothing outside the job ever is (shared daemons such as adb's server aside). A run with
+# no job (one started by a heavy.ps1 from before #1673, or whose job couldn't be made) has its own process
+# and its descendants found now stopped, each checked by start time. Returns whether the process is gone
+# afterwards.
+function Stop-Tree([int] $Id, [long] $StartTicks) {
+    if (-not (Stop-HeavyJob $Id $StartTicks) -and (Test-Alive $Id $StartTicks -Sure)) {
+        $below = @(Get-Descendants $Id $StartTicks | Where-Object { $_.Id -ne $PID })
+        Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
+        Stop-Remembered $below
+    }
+    for ($i = 0; $i -lt 10 -and (Test-Alive $Id $StartTicks -Sure); $i++) { Start-Sleep -Milliseconds 200 }
+    return (-not (Test-Alive $Id $StartTicks -Sure))
 }
 
 # One CIM query, tried 3 times 200 ms apart: WMI can fail for a moment on a busy machine, and one
@@ -212,13 +263,6 @@ function Get-CimRetry([string] $Class, [string] $Filter) {
         if ($try -lt 3) { Start-Sleep -Milliseconds 200 }
     }
     return $null
-}
-
-# The direct children of a process, with their start times.
-function Get-Children([int] $Id) {
-    @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $Id" -ErrorAction SilentlyContinue | ForEach-Object {
-            [pscustomobject]@{ Id = [int]$_.ProcessId; Start = [long]$_.CreationDate.ToUniversalTime().Ticks }
-        })
 }
 
 # Runs `gradlew --stop` for a recorded Gradle run, so its daemons let go of their memory (rule 52).
@@ -250,28 +294,44 @@ if ($Command[0] -eq '-Watch') {
     $callerPid, $callerStart = [int]$Command[5], [long]$Command[6]
     $poll = if ($env:MAILCRANE_HEAVY_WATCH_SECONDS) { [double]$env:MAILCRANE_HEAVY_WATCH_SECONDS } else { 2 }
     $children = @()
+    # The run's job object (#1673), held open from the first poll that finds it: the run creates it just
+    # after starting this watchdog, and a held handle still reaches what the run left once it has ended.
+    $job = $null
     while (Test-Alive $runPid $runStart -Sure) {
+        if (-not $job) { $job = Open-HeavyJob $runPid $runStart }
         if (-not (Test-Alive $parentPid $parentStart -Sure) -or
             ($callerPid -gt 0 -and -not (Test-Alive $callerPid $callerStart -Sure))) {
-            # The lock file first: this watchdog is in the run's tree, so stopping the tree stops it too.
             $h = Get-Holders | Where-Object { [int]$_.pid -eq $runPid } | Select-Object -First 1
             Remove-LockIfOurs $runPid $runStart
             Write-Host "heavy: the process that started run $runPid is gone; stopping the run so it frees the mutex."
             if ($h) { Stop-GradleDaemons $h }
-            Stop-Tree $runPid | Out-Null
+            # Through the handle held here: by name, the job is gone once the run's own handle closes.
+            if ($job) {
+                $null = Stop-HeavyJobProcesses $job
+                $job.Dispose()
+            } else {
+                Stop-Remembered $children
+            }
+            Stop-Tree $runPid $runStart | Out-Null
+            Complete-HeavyJobRecord $lockPath $runPid $runStart 'stopped'
             exit 0
         }
-        # Remembered while the run is alive: once it's gone, its children can't be found by parent.
-        # This watchdog is one of them, and the first: stopping its own tree would end it before it
-        # reached the build.
-        $children = @(Get-Children $runPid | Where-Object { $_.Id -ne $PID })
+        # Without a job: its descendants, remembered while the run is alive (once it's gone, they can't
+        # be found by parent). This watchdog isn't one to stop.
+        if (-not $job) { $children = @(Get-Descendants $runPid $runStart | Where-Object { $_.Id -ne $PID }) }
         Start-Sleep -Milliseconds ([int]($poll * 1000))
     }
-    # The run itself was killed: stop what it had started, which Windows leaves running.
-    foreach ($c in $children) {
-        if (Test-SameStart (Get-StartTicks $c.Id) $c.Start) { Stop-Tree $c.Id | Out-Null }
+    # The run has ended, killed or not: stop what it left running, which Windows doesn't stop with it.
+    # Shared daemons it started (adb's server) are left running for the other seats.
+    if ($job) {
+        if ($job.Running -gt 0) { $null = Stop-HeavyJobProcesses $job }
+        $job.Dispose()
+    } else {
+        Stop-Remembered $children
     }
     Remove-LockIfOurs $runPid $runStart
+    # A run that ended normally has written its own end; one killed from outside hasn't.
+    Complete-HeavyJobRecord $lockPath $runPid $runStart 'killed'
     exit 0
 }
 
@@ -289,7 +349,7 @@ if ($Command[0] -eq '-Cancel') {
     if ($own.Count -eq 0 -and $servers.Count -gt 0) {
         $code = 0
         foreach ($srv in $servers) {
-            if (Stop-Tree ([int]$srv.pid)) {
+            if (Stop-Tree ([int]$srv.pid) ([long]$srv.pidStart)) {
                 Remove-Item -Force -LiteralPath (Get-ServerRecordPath ([int]$srv.pid)) -ErrorAction SilentlyContinue
                 Write-Host "heavy: stopped the server $(Format-Holder $srv)."
             } else {
@@ -314,13 +374,16 @@ if ($Command[0] -eq '-Cancel') {
     }
     $code = 0
     foreach ($h in $own) {
-        if (-not (Stop-Tree ([int]$h.pid))) {
+        # Recorded first: the watchdog sees the run gone before this is done and would call it 'killed'.
+        Complete-HeavyJobRecord $lockPath ([int]$h.pid) ([long]$h.pidStart) 'cancelled'
+        if (-not (Stop-Tree ([int]$h.pid) ([long]$h.pidStart))) {
             Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
             $code = 1
             continue
         }
         Stop-GradleDaemons $h
         Remove-LockIfOurs ([int]$h.pid) ([long]$h.pidStart)
+        Complete-HeavyJobRecord $lockPath ([int]$h.pid) ([long]$h.pidStart) 'cancelled'
         Write-Host "heavy: cancelled $(Format-Holder $h); the mutex is free."
     }
     exit $code
@@ -349,7 +412,7 @@ if ($Command[0] -eq '-Release') {
         }
         $holderPid = [int]$h.pid
         if (Test-Alive $holderPid ([long]$h.pidStart) -Sure) {
-            if (-not (Stop-Tree $holderPid)) {
+            if (-not (Stop-Tree $holderPid ([long]$h.pidStart))) {
                 Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
                 $code = 1
                 continue
@@ -362,6 +425,7 @@ if ($Command[0] -eq '-Release') {
             continue
         }
         Remove-LockIfOurs $holderPid ([long]$h.pidStart)
+        Complete-HeavyJobRecord $lockPath $holderPid ([long]$h.pidStart) 'released'
         Write-Host "heavy: released $(Format-Holder $h): $why."
         $released++
     }
@@ -579,6 +643,7 @@ function Get-StrictFreeMB {
 
 function Exit-Busy([string] $Why) {
     Write-Host "heavy: busy: $Why; waited $([int]$maxWait) s, try later."
+    $script:code = 3
     exit 3
 }
 
@@ -612,6 +677,7 @@ function Wait-ForMemory {
             if ($free -lt $minFree - $FailFastMarginMB) {
                 Write-Refusal $free
                 Write-Host ("heavy: not enough memory for a local build ({0:N1} GB available, needs {1:N1}): push and let CI compile (rule 99)." -f ($free / 1024), ($minFree / 1024))
+                $script:code = 3
                 exit 3
             }
         }
@@ -651,6 +717,44 @@ Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$self`"", '-Watch',
     "$PID", "$myStart", "$myParent", "$parentStart", "$caller", "$callerStart"
 ) | Out-Null
+
+# sccache's server is shared by every seat: started here, before the job object, it's never in a run's
+# job, so stopping one run never stops it under another (#1673). Already running is fine.
+if ($env:RUSTC_WRAPPER -eq 'sccache' -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+    $ErrorActionPreference = 'Continue'
+    & sccache --start-server 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+}
+# This run, and everything it starts from here on, in a job object of its own (#1673): the watchdog,
+# -Cancel and -Release stop the job, never a tree found by parent ids. The watchdog was started above, so
+# it isn't in it.
+$jobWhy = ''
+$heavyJob = New-HeavyJob $PID $myStart ([ref]$jobWhy)
+if (-not $heavyJob) { Write-Host "heavy: couldn't put this run in a job object ($jobWhy); a cancel stops the processes it finds by parent." }
+
+# The job record (#1673): from now, waiting included, until the run ends. pr-sweep reads it for a seat
+# still waiting on a job that has died; disk-sweep keeps a live job's target folder.
+$jobRecordPath = Get-HeavyJobRecordPath $lockPath $PID
+$jobTarget = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR).TrimEnd('\') } else { $null }
+$jobCommand = ($Command -join ' ')
+if ($jobCommand.Length -gt 120) { $jobCommand = $jobCommand.Substring(0, 120) + '...' }
+function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
+    try {
+        [pscustomobject]@{
+            pid = $PID; pidStart = $myStart; seat = Get-Seat; dir = Get-WorkDir; command = $jobCommand
+            target = $jobTarget; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
+        } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
+    } catch {}
+}
+$jobSince = [DateTime]::UtcNow.Ticks
+# Records of runs that started over 24 hours ago and have ended are of no use to anyone any more. A
+# server's (#1210) runs on all day, and keeps its target folder safe from disk-sweep while it does.
+foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
+    if ([long]$old.sinceTicks -lt [DateTime]::UtcNow.AddHours(-24).Ticks -and -not (Test-HeavyJobAlive ([int]$old.pid) ([long]$old.pidStart))) {
+        Remove-Item -Force -LiteralPath $old.Path -ErrorAction SilentlyContinue
+    }
+}
+Write-JobRecord
 
 $mutex1 = [System.Threading.Mutex]::new($false, $mutexName)
 $mutex2 = [System.Threading.Mutex]::new($false, $mutexName2)
@@ -813,6 +917,8 @@ try {
     Release-Slots
     $mutex1.Dispose()
     $mutex2.Dispose()
+    # A server (#1210) runs on with the record ended: its process is still alive, so it reads as live.
+    Write-JobRecord ([DateTime]::UtcNow.Ticks) $code
 }
 if ($serverBuilds) {
     if ($code -ne 0) {

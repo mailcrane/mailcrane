@@ -1,5 +1,6 @@
 //! Syncing folders with the server.
 
+mod attachment_names;
 mod convert;
 pub mod follow;
 mod incremental;

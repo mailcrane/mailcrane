@@ -73,6 +73,7 @@ fn header(folder_id: FolderId, uid: u32, date: i64) -> NewMessageHeader {
         keywords_json: "[]".into(),
         has_attachments: false,
         snippet: String::new(),
+        attachment_names: None,
     }
 }
 
@@ -310,8 +311,8 @@ fn store_parsed_body_replaces_attachments_and_is_atomic() -> R {
     let f = s.upsert_folder(&folder(acc, "INBOX"))?;
     let m = s.upsert_message_header(&header(f, 1, 100))?;
 
-    assert!(s.store_parsed_body(m, b"raw", 5, "snip", &[attachment()])?);
-    assert!(s.store_parsed_body(m, b"raw", 6, "snip", &[attachment()])?);
+    assert!(s.store_parsed_body(m, b"raw", 5, "snip", Some(&[attachment()]))?);
+    assert!(s.store_parsed_body(m, b"raw", 6, "snip", Some(&[attachment()]))?);
     let got = s.get_message_header(m)?.ok_or("missing")?;
     assert_eq!(got.body_state, BodyState::Fetched);
     assert_eq!(got.details.snippet, "snip");
@@ -319,7 +320,7 @@ fn store_parsed_body_replaces_attachments_and_is_atomic() -> R {
     assert_eq!(s.list_attachments(m)?.len(), 1);
 
     // An unknown message stores nothing.
-    assert!(!s.store_parsed_body(MessageId(999), b"raw", 5, "x", &[])?);
+    assert!(!s.store_parsed_body(MessageId(999), b"raw", 5, "x", Some(&[]))?);
     Ok(())
 }
 
