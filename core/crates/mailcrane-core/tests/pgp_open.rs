@@ -963,6 +963,167 @@ fn a_signed_block_with_no_signature_left_is_unreadable_not_unsigned() {
     );
 }
 
+/// `text` signed (one-pass) by alice and heidi, in that order or the other. With `forge`, alice's
+/// signature is swapped for one she made over other text, as when someone changes what alice
+/// signed and adds their own valid signature (#1664): hers is then Bad, heidi's Valid.
+fn signed_by_two(text: &[u8], alice_first: bool, forge: bool) -> Vec<u8> {
+    use ::pgp::composed::{Deserializable, MessageBuilder, SignedSecretKey};
+    use ::pgp::crypto::hash::HashAlgorithm;
+    use ::pgp::packet::{Packet, PacketParser};
+    use ::pgp::ser::Serialize;
+    use ::pgp::types::{KeyDetails, Password};
+    let secret = |name: &str| {
+        SignedSecretKey::from_armor_single(std::io::Cursor::new(fixture(name)))
+            .unwrap()
+            .0
+    };
+    let alice = secret("alice.sec.asc");
+    let heidi = secret(HEIDI_SEC);
+    let mut builder = MessageBuilder::from_bytes("", text.to_vec());
+    let order = if alice_first {
+        [&alice, &heidi]
+    } else {
+        [&heidi, &alice]
+    };
+    for key in order {
+        builder.sign(&key.primary_key, Password::empty(), HashAlgorithm::Sha256);
+    }
+    let both = builder.to_vec(rand::rngs::OsRng).unwrap();
+    if !forge {
+        return both;
+    }
+    let packets = |bytes: &[u8]| -> Vec<Packet> {
+        PacketParser::new(std::io::BufReader::new(bytes))
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut other = MessageBuilder::from_bytes("", b"What alice really wrote.".to_vec());
+    other.sign(&alice.primary_key, Password::empty(), HashAlgorithm::Sha256);
+    let alice_fp = alice.primary_key.fingerprint();
+    let is_alices = |p: &Packet| matches!(p, Packet::Signature(sig) if sig.issuer_fingerprint().iter().any(|f| **f == alice_fp));
+    let hers = packets(&other.to_vec(rand::rngs::OsRng).unwrap())
+        .into_iter()
+        .find(|p| is_alices(p))
+        .unwrap();
+    let mut forged = Vec::new();
+    let mut swapped = 0;
+    for packet in packets(&both) {
+        let packet = if is_alices(&packet) {
+            swapped += 1;
+            hers.clone()
+        } else {
+            packet
+        };
+        packet.to_writer(&mut forged).unwrap();
+    }
+    assert_eq!(swapped, 1);
+    forged
+}
+
+/// `plain` (an OpenPGP message's packets) encrypted to alice's subkey (RFC 9580 §5.1, §5.13).
+fn encrypted_to_alice(plain: &[u8]) -> Vec<u8> {
+    use ::pgp::composed::{Deserializable, SignedPublicKey};
+    use ::pgp::crypto::sym::SymmetricKeyAlgorithm;
+    use ::pgp::packet::{Packet, PublicKeyEncryptedSessionKey, SymEncryptedProtectedData};
+    use ::pgp::ser::Serialize;
+    let (alice, _) =
+        SignedPublicKey::from_armor_single(std::io::Cursor::new(fixture("alice.pub.asc"))).unwrap();
+    let alg = SymmetricKeyAlgorithm::AES128;
+    let session_key = alg.new_session_key(rand::rngs::OsRng);
+    let pkesk = PublicKeyEncryptedSessionKey::from_session_key_v3(
+        rand::rngs::OsRng,
+        &session_key,
+        alg,
+        &alice.public_subkeys[0],
+    )
+    .unwrap();
+    let seipd = SymEncryptedProtectedData::encrypt_seipdv1(
+        rand::rngs::OsRng,
+        alg,
+        session_key.as_ref(),
+        plain,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    Packet::from(pkesk).to_writer(&mut out).unwrap();
+    Packet::from(seipd).to_writer(&mut out).unwrap();
+    out
+}
+
+/// Opens `binary` as an inline block as alice, with heidi's public key known (not on file) when
+/// `with_heidi`.
+fn open_two_signed(binary: &[u8], with_heidi: bool) -> Opened {
+    let alice = public("alice.pub.asc");
+    let heidi = public(HEIDI_SEC);
+    let mut keys = vec![PublicKey {
+        key: &alice,
+        on_file: true,
+    }];
+    if with_heidi {
+        keys.push(PublicKey {
+            key: &heidi,
+            on_file: false,
+        });
+    }
+    let mut secrets = |_: &Recipients| Secrets {
+        keys: vec![alice_secret()],
+        missing: None,
+    };
+    open_protected(&inline(&armored(binary)), FROM, &keys, &mut secrets).unwrap()
+}
+
+#[test]
+fn a_bad_signature_is_never_hidden_by_another_valid_one() {
+    // #1664 criteria 1 and 2: alice's signature made Bad, heidi's Valid, in either order, in a
+    // signed-only block and in a signed-then-encrypted one.
+    let text = b"Changed after alice signed it.";
+    for alice_first in [true, false] {
+        let forged = signed_by_two(text, alice_first, true);
+        let plain = open_two_signed(&forged, true);
+        assert_eq!(plain.status.encryption, Encryption::None);
+        assert!(
+            matches!(&plain.status.signature, Signature::Bad { fingerprint } if fingerprint == ALICE),
+            "alice first: {alice_first}: {:?}",
+            plain.status
+        );
+        let sealed = open_two_signed(&encrypted_to_alice(&forged), true);
+        assert_eq!(
+            sealed.status.encryption,
+            Encryption::Decrypted,
+            "{:?}",
+            sealed.status
+        );
+        assert!(
+            matches!(&sealed.status.signature, Signature::Bad { fingerprint } if fingerprint == ALICE),
+            "alice first: {alice_first}: {:?}",
+            sealed.status
+        );
+    }
+}
+
+#[test]
+fn two_good_signatures_or_a_good_and_an_unknown_one_stay_valid() {
+    // #1664 criteria 3 and 4, unchanged by the fix: alice's binding when one valid signature is
+    // hers; with heidi's key missing, her signature is unknown and alice's valid one stands.
+    let text = b"Signed by alice and heidi.";
+    for alice_first in [true, false] {
+        let both = signed_by_two(text, alice_first, false);
+        for opened in [
+            open_two_signed(&both, true),
+            open_two_signed(&both, false),
+            open_two_signed(&encrypted_to_alice(&both), true),
+        ] {
+            assert_eq!(
+                opened.status.signature,
+                valid_on_file(),
+                "alice first: {alice_first}: {:?}",
+                opened.status
+            );
+            check("two signed", &opened, &Shows::Text(text.to_vec()));
+        }
+    }
+}
+
 #[test]
 fn an_unencrypted_block_inside_other_text_is_not_opened() {
     // As `inline-encrypted-partial.eml`: a PGP MESSAGE block with text around it is left alone,

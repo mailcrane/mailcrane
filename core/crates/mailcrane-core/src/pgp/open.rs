@@ -652,11 +652,16 @@ impl<'k> Verifiers<'k> {
     /// first), else the first.
     fn judge(&self, sigs: &[SignatureStatus]) -> Signature {
         let valid = |s: &&SignatureStatus| matches!(s, SignatureStatus::Valid { .. });
+        // A signature that doesn't match the message wins over one that does (#1664), as
+        // `combined` does across layers: anyone can add their own valid signature to a block
+        // whose text they changed, and that mustn't hide the original signer's Bad.
         let chosen = sigs
             .iter()
-            .filter(valid)
-            .find(|s| {
-                matches!(s, SignatureStatus::Valid { fingerprint } if self.for_sender.contains(fingerprint))
+            .find(|s| matches!(s, SignatureStatus::Bad { .. }))
+            .or_else(|| {
+                sigs.iter().filter(valid).find(|s| {
+                    matches!(s, SignatureStatus::Valid { fingerprint } if self.for_sender.contains(fingerprint))
+                })
             })
             .or_else(|| sigs.iter().find(valid))
             .or_else(|| sigs.first());
@@ -765,13 +770,7 @@ mod tests {
         );
         let valid = |f: &str| SignatureStatus::Valid { fingerprint: fp(f) };
         assert_eq!(
-            v.judge(&[
-                SignatureStatus::Bad {
-                    fingerprint: fp("A")
-                },
-                valid("B"),
-                valid("A")
-            ]),
+            v.judge(&[valid("B"), valid("A")]),
             Signature::Valid {
                 fingerprint: fp("A"),
                 binding: Binding::OnFileForSender
@@ -782,6 +781,44 @@ mod tests {
             Signature::Valid {
                 fingerprint: fp("B"),
                 binding: Binding::NotOnFileForSender
+            }
+        );
+    }
+
+    /// #1664: within one layer a Bad signature wins over a Valid one, in any order, as
+    /// `combined` does across layers; without a Bad, today's order stands.
+    #[test]
+    fn a_bad_signature_is_never_hidden_by_a_valid_one() {
+        let v = Verifiers {
+            bytes: Vec::new(),
+            for_sender: vec![fp("A")],
+        };
+        let valid = |f: &str| SignatureStatus::Valid { fingerprint: fp(f) };
+        let bad = SignatureStatus::Bad {
+            fingerprint: fp("A"),
+        };
+        let unknown = SignatureStatus::UnknownKey { issuer: None };
+        let is_bad = Signature::Bad {
+            fingerprint: fp("A"),
+        };
+        assert_eq!(v.judge(&[bad.clone(), valid("B")]), is_bad);
+        assert_eq!(v.judge(&[valid("B"), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[valid("A"), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[valid("B"), unknown.clone(), bad.clone()]), is_bad);
+        assert_eq!(v.judge(&[bad, valid("B"), valid("A")]), is_bad);
+        // Valid with an unknown key: as before, the valid one.
+        assert_eq!(
+            v.judge(&[unknown.clone(), valid("B")]),
+            Signature::Valid {
+                fingerprint: fp("B"),
+                binding: Binding::NotOnFileForSender
+            }
+        );
+        assert_eq!(
+            v.judge(&[valid("A"), unknown]),
+            Signature::Valid {
+                fingerprint: fp("A"),
+                binding: Binding::OnFileForSender
             }
         );
     }
