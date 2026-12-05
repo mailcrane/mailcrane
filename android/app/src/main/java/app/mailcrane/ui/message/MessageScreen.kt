@@ -551,11 +551,7 @@ private fun Message(
             is MessageBody.Plain -> PlainBody(body.text, onOpenLink)
             is MessageBody.Html -> {
                 val dark = LocalDarkTheme.current
-                val nightConfiguration =
-                    LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-                        Configuration.UI_MODE_NIGHT_YES
-                val darken =
-                    darkensMessageBody(dark, LocalDarkMessageBodies.current, nightConfiguration, darkeningSupported)
+                val darken = darkenMessageBody()
                 val webView = @Composable { m: Modifier ->
                     SafeWebView(
                         html = body.html,
@@ -1147,6 +1143,17 @@ private val darkeningSupported: Boolean get() = Build.VERSION.SDK_INT >= Build.V
  * that configuration only once the app has been in the background (`LaunchThemeMirror`). Until then a darkened,
  * transparent page would show its default black text on the dark screen (#1602), so it takes the paper card.
  */
+@Composable
+internal fun darkenMessageBody(): Boolean =
+    darkensMessageBody(
+        darkTheme = LocalDarkTheme.current,
+        darkBodies = LocalDarkMessageBodies.current,
+        nightConfiguration =
+            LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES,
+        supported = darkeningSupported,
+    )
+
+/** [darkenMessageBody]'s rule, apart from the composition. */
 internal fun darkensMessageBody(
     darkTheme: Boolean,
     darkBodies: Boolean,
