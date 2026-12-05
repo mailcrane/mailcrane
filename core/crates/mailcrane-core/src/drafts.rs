@@ -70,7 +70,7 @@ pub(crate) fn fresh_message_id(store: &Store, account: AccountId) -> Result<Stri
 /// A draft saved with another account than the one it was made for (the
 /// user changed From) moves to it (#1254): a new draft on `account`, and the
 /// old one is deleted as a discard is, its server copy removed through the
-/// action queue. The new id is returned.
+/// action queue, in one transaction. The new id is returned.
 pub fn save_draft(
     store: &Store,
     account: AccountId,
@@ -80,17 +80,13 @@ pub fn save_draft(
 ) -> Result<DraftId, DraftError> {
     match id {
         Some(id) if store.draft_account(id)?.is_some_and(|a| a != account) => {
-            // Made first, so the draft is never lost. If the old one can't
-            // be deleted, the new one goes again: all or nothing (AGENTS.md
-            // §3), and the next save tries the move anew rather than make
-            // another copy.
+            // One store transaction (#1554 review): the new draft, the old
+            // one's delete and its server copy's Expunge all happen, or on
+            // error none does (AGENTS.md §3), and the next save tries again.
             let message_id = fresh_message_id(store, account)?;
-            let moved = store.create_draft(account, fields, &message_id, now)?;
-            if let Err(e) = delete_draft(store, id, now) {
-                let _ = store.delete_draft(moved);
-                return Err(e);
-            }
-            Ok(moved)
+            store
+                .move_draft(id, account, fields, &message_id, now)?
+                .ok_or(DraftError::NotFound)
         }
         Some(id) => {
             if store.update_draft(id, fields, now)? {

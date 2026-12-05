@@ -251,6 +251,50 @@ impl Store {
         Ok(id)
     }
 
+    /// Moves draft `id` to `account` (#1254): a new draft with `fields` and
+    /// `message_id_header`, the old row deleted and an Expunge of its server
+    /// copy queued on its own account, all in one transaction, so a failure
+    /// changes nothing (AGENTS.md §3). `None` if `id` doesn't exist.
+    pub fn move_draft(
+        &self,
+        id: DraftId,
+        account: AccountId,
+        fields: &DraftFields,
+        message_id_header: &str,
+        now: i64,
+    ) -> Result<Option<DraftId>, StoreError> {
+        let tx = self.write_tx()?;
+        let Some(old) = self.draft_row(id)? else {
+            return Ok(None);
+        };
+        let moved = insert_draft(&tx, account, fields, message_id_header, now)?;
+        tx.execute("DELETE FROM drafts WHERE id = ?1", params![id.0])?;
+        if let (Some(folder), Some(uid)) = (old.server_folder_id, old.server_uid) {
+            let local: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                    params![folder.0, uid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            super::pending_ops::queue_in_tx(
+                &tx,
+                old.account_id,
+                crate::OpKind::Expunge,
+                folder,
+                None,
+                &[crate::OpMessage {
+                    message_id: crate::MessageId(local.unwrap_or(0)),
+                    uid,
+                }],
+                now,
+                now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(moved))
+    }
+
     /// Saves new content for a draft and marks it for upload (now, without
     /// back-off: the user is active). Returns whether it exists.
     pub fn update_draft(

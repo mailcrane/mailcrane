@@ -268,7 +268,8 @@ private fun unsentWarning(accountId: Long): String? {
     val read by page.state.collectAsStateWithLifecycle()
     val unsent = read.unsent
     return when {
-        !counted || read.unsentUnknown -> stringResource(R.string.accounts_remove_unsent_unknown)
+        // Null too while a newer count than this opening's runs (#1554 review): it says they may be lost.
+        !counted || read.unsentUnknown || unsent == null -> stringResource(R.string.accounts_remove_unsent_unknown)
         unsent != null && unsent > 0 -> pluralStringResource(R.plurals.accounts_remove_unsent, unsent, unsent)
         else -> null
     }
@@ -566,6 +567,8 @@ class AccountPageViewModel
          * opens, as one may have failed since the page showed. A failed read says it's unknown.
          */
         suspend fun countUnsent() {
+            // The newest count wins (#1554 review): the page's refresh and the dialog's may overlap.
+            val mine = ++unsentReads
             val unsent =
                 try {
                     core.unsentCount(accountId)
@@ -575,8 +578,11 @@ class AccountPageViewModel
                     // Not only OutboxFailure: any failure says it's unknown rather than end the page.
                     null
                 }
-            _state.update { it.copy(unsent = unsent, unsentUnknown = unsent == null) }
+            if (mine == unsentReads) _state.update { it.copy(unsent = unsent, unsentUnknown = unsent == null) }
         }
+
+        /** Which [countUnsent] is the newest; an older one's result is dropped. Main thread only. */
+        private var unsentReads = 0L
     }
 
 /** An account's name, or its address when it has none. */
