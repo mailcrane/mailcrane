@@ -50,7 +50,9 @@ function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
         [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = 'Self-review: done (2 findings, 2 fixed)',
-        [object[]] $Others = @(), [object[]] $CiRuns = $null, [switch] $RawBody, [int] $ChangedFiles = -1)
+        [object[]] $Others = @(), [object[]] $CiRuns = $null, [switch] $RawBody, [int] $ChangedFiles = -1,
+        # The issues GitHub will close on merge (#1516): a number in this repository, or "owner/name#n".
+        [object[]] $Closing = @())
     # merge.ps1 refuses a body that names no issue (#1075): fixtures that aren't about that get a No issue line.
     if (-not $RawBody -and $Body -notmatch '(?i)(closes|fixes|resolves|part of|no issue)') { $Body = "$Body`nNo issue: a test fixture" }
     [pscustomobject]@{
@@ -63,6 +65,10 @@ function New-Pr {
                     @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
                     @{ name = $Checks; conclusion = 'SUCCESS' }) }) + $Others
         mergeable = $Mergeable; body = $Body; changedFiles = $(if ($ChangedFiles -ge 0) { $ChangedFiles } else { @($Files).Count })
+        closingIssuesReferences = @($Closing | ForEach-Object {
+                $o, $n, $num = if ("$_" -match '^([^/]+)/([^#]+)#(\d+)$') { $Matches[1], $Matches[2], [int]$Matches[3] } else { 'mailcrane', 'mailcrane', [int]$_ }
+                @{ number = $num; repository = @{ name = $n; owner = @{ login = $o } } }
+            })
     } | ConvertTo-Json -Depth 5 -Compress
 }
 
@@ -186,6 +192,25 @@ try {
     Test-Merge 'a bare Part of' (New-Pr -RawBody -Body "Part of #748.`nSelf-review: done (1 finding, 1 fixed)") 2 "says 'Part of #n' but not what's left"
     Test-Merge 'Closes only in a comment' (New-Pr -RawBody -Body "<!-- Closes #1 -->`nSelf-review: done (1 finding, 1 fixed)") 2 'its body names no issue'
     Test-Merge 'Part of with what''s left' (New-Pr -RawBody -Body "Part of #748, remaining: the Android half.`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # #1516: every issue GitHub will close must be named on a Closes line of the opening section. #1507 said
+    # "it needs its own fix: #1510" in its notes; GitHub read that as closing #1510, and the merge closed it.
+    $sr = 'Self-review: done (1 finding, 1 fixed)'
+    Test-Merge 'a fix: #n in passing is refused' (New-Pr -RawBody -Closing 1497, 1510 -Body "Closes #1497`n$sr`n`n## What this changes`n`nNot fixed: QRESYNC's answer can pass the cap, so it needs its own fix: #1510.") 2 'the merge would also close #1510, which no Closes line at the top names'
+    Test-Merge 'the closing issues are printed' (New-Pr -RawBody -Closing 1497, 1510 -Body "Closes #1497`n$sr`n`nits own fix: #1510") 2 'merge: closes #1497, #1510'
+    Test-Merge 'one Closes line per issue' (New-Pr -RawBody -Closing 1636, 1634 -Body "Closes #1636`nCloses #1634`nOwner: mailbot.dev1`n$sr`n`n## What`n`nFixes both.") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'several on one line, any keyword and case' (New-Pr -RawBody -Closing 4, 5, 6 -Body "- fixes: #4, Resolves #5 and closed mailcrane/mailcrane#6.`n$sr") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'prose after the Closes run names nothing' (New-Pr -RawBody -Closing 1497, 1510 -Body "Closes #1497; it needs its own fix: #1510`n$sr") 2 'the merge would also close #1510, which'
+    Test-Merge 'a Closes line with a remark after it' (New-Pr -RawBody -Closing 527 -Body "Closes #527 (the last parts: drafts encrypted to self; part A was #1537)`n$sr") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'an Oxford comma joins pairs' (New-Pr -RawBody -Closing 4, 5, 6 -Body "Fixes #4, resolves #5, and closes #6`n$sr") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'a Closes line after a setext heading doesn''t count' (New-Pr -RawBody -Closing 50, 51 -Body "Closes #50`n$sr`n`nNotes`n-----`nCloses #51") 2 'the merge would also close #51,'
+    Test-Merge 'an issue in another repository named on a Closes line' (New-Pr -RawBody -Closing 50, 'other/repo#5' -Body "Closes #50`nCloses other/repo#5`n$sr") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'a sidebar link the body never mentions' (New-Pr -RawBody -Closing 50, 77 -Body "Closes #50`n$sr") 2 'Development sidebar closes the issue'
+    # Into website GitHub closes nothing, but close-merged.ps1 closes every keyword in the body.
+    Test-Merge 'website: a fix: #n in passing is refused' (New-Pr -RawBody -Base 'website' -Checks 'build' -Files @('website/index.html') -Body "Closes #1400`n$sr`n`n## Notes`n`nThe mobile layout needs its own fix: #1510") 2 'the merge would also close #1510, which'
+    Test-Merge 'a Closes line after the first heading doesn''t count' (New-Pr -RawBody -Closing 50, 51 -Body "Closes #50`n$sr`n`n## Notes`nCloses #51") 2 'the merge would also close #51,'
+    Test-Merge 'a Closes line in a code block doesn''t count' (New-Pr -RawBody -Closing 50, 51 -Body "Closes #50`n$sr`n```````n Closes #51`n```````n") 2 'the merge would also close #51,'
+    Test-Merge 'an issue in another repository is refused' (New-Pr -RawBody -Closing 50, 'other/repo#50' -Body "Closes #50`n$sr") 2 'the merge would also close other/repo#50,'
+    Test-Merge 'a Closes line GitHub doesn''t act on is fine' (New-Pr -RawBody -Closing 50 -Body "Closes #50`nCloses #51`n$sr") 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'No issue with a reason' (New-Pr -RawBody -Body "No issue: a docs note.`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     # #1111: a 100-file list may hide android/ files, so it needs QA too, as the queue gate counts it.
     Test-Merge 'a cut-short file list without QA' (New-Pr -Files @(1..100 | ForEach-Object { "core/f$_.rs" }) -ChangedFiles 150) 2 'file list is cut short \(100 of 150\)'

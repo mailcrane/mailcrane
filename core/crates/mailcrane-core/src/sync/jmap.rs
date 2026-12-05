@@ -17,12 +17,17 @@ use crate::events::{AccountId, CoreEvent, EventListener, FolderId};
 use crate::folder_admin::{CreatePlan, FolderAdminError, RenamePlan};
 use mailcrane_jmap::{Auth, ClientConfig, JmapEmail, JmapError, MailboxRole, Session};
 use mailcrane_store::{BodyState, Folder, FolderRole, MessageId, NewFolder, Store, VirtualRole};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 /// The `Email` data type's state key in the store.
 const EMAIL: &str = "Email";
 /// The `Mailbox` data type's state key in the store.
 const MAILBOX: &str = "Mailbox";
+/// Kept in `jmap_state` beside the data types' states: set once the account's mailboxes
+/// were refreshed with escaped paths, so [`merged_by_a_slash`] runs on its first refresh
+/// after the upgrade only (#1434 review). Never a JMAP data type's name.
+const ESCAPED_PATHS: &str = "mailcrane:escaped-paths";
 /// Failed first syncs in a row after which a folder that holds some mail counts as synced (#1347).
 const FIRST_SYNC_GIVE_UP: u32 = 3;
 /// Ids per `Email/get` call.
@@ -101,19 +106,20 @@ impl<'a> JmapSyncer<'a> {
             Some(p) => Some(self.mailbox_of(p)?),
             None => None,
         };
-        let name = leaf(&plan.remote_name);
+        // The path's segments are escaped (#1434); the server gets the name.
+        let name = unescape_segment(leaf(&plan.remote_name));
         let id = mailcrane_jmap::create_mailbox(
             &self.session,
             &self.auth,
             &self.config,
-            name,
+            &name,
             parent_mailbox.as_deref(),
         )
         .await?;
         let folder = self.store.upsert_folder(&NewFolder {
             account_id: self.account,
             remote_name: plan.remote_name.clone(),
-            display_name: name.to_owned(),
+            display_name: name.into_owned(),
             delimiter: Some("/".into()),
             role: None,
             uidvalidity: None,
@@ -156,15 +162,21 @@ impl<'a> JmapSyncer<'a> {
             &self.auth,
             &self.config,
             &mailbox,
-            leaf(&plan.new_remote),
+            &unescape_segment(leaf(&plan.new_remote)),
             parent_mailbox.as_deref(),
         )
         .await?;
-        // JMAP folders show their own name, not the path.
+        // JMAP folders show their own name, not the path (#1434: unescaped).
         let rows: Vec<_> = plan
             .rows
             .iter()
-            .map(|(id, remote, _)| (*id, remote.clone(), leaf(remote).to_owned()))
+            .map(|(id, remote, _)| {
+                (
+                    *id,
+                    remote.clone(),
+                    unescape_segment(leaf(remote)).into_owned(),
+                )
+            })
             .collect();
         self.store.rename_folders(&rows)?;
         Ok(())
@@ -665,11 +677,12 @@ impl<'a> JmapSyncer<'a> {
             mailcrane_jmap::get_mailboxes(&self.session, &self.auth, &self.config).await?;
         let by_id: HashMap<&str, &mailcrane_jmap::JmapMailbox> =
             mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
-        let existing = self.store.list_folders(self.account)?;
-        let mut inbox = None;
+        let mut rows = Vec::with_capacity(mailboxes.len());
         for m in &mailboxes {
-            // "Parent/Child", following parents (RFC 8621 §2: parentId).
-            let mut parts = vec![m.name.as_str()];
+            // "Parent/Child", following parents (RFC 8621 §2: parentId). A
+            // `/` or `%` in a name is escaped, so a name can't pass for a
+            // path (#1434).
+            let mut parts = vec![escape_segment(&m.name)];
             let mut parent = m.parent_id.as_deref();
             let mut depth = 0;
             while let Some(p) = parent.and_then(|id| by_id.get(id)) {
@@ -677,33 +690,71 @@ impl<'a> JmapSyncer<'a> {
                 if depth > MAX_DEPTH {
                     break;
                 }
-                parts.push(p.name.as_str());
+                parts.push(escape_segment(&p.name));
                 parent = p.parent_id.as_deref();
             }
             parts.reverse();
-            let path = parts.join("/");
-            let old = existing.iter().find(|f| f.details.remote_name == path);
             let role = m.role.as_ref().and_then(folder_role);
-            let virtual_role = m.role.as_ref().and_then(virtual_role);
-            let id = self.store.upsert_folder(&NewFolder {
-                account_id: self.account,
-                remote_name: path,
-                display_name: m.name.clone(),
-                delimiter: Some("/".into()),
-                role,
-                uidvalidity: old.and_then(|f| f.details.uidvalidity),
-                uidnext: old.and_then(|f| f.details.uidnext),
-                highestmodseq: None,
-                is_subscribed: true,
-                selectable: true,
-                virtual_role,
-            })?;
-            self.store.set_jmap_mailbox(id, &m.id)?;
-            if role == Some(FolderRole::Inbox) {
-                inbox = Some(id);
+            rows.push((
+                m.id.clone(),
+                NewFolder {
+                    account_id: self.account,
+                    remote_name: parts.join("/"),
+                    display_name: m.name.clone(),
+                    delimiter: Some("/".into()),
+                    role,
+                    uidvalidity: None,
+                    uidnext: None,
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: m.role.as_ref().and_then(virtual_role),
+                },
+            ));
+        }
+        // A mailbox keeps its id through a rename or a move, and a deleted
+        // one's id is never listed again (RFC 8621 §2): the folders follow
+        // the ids, not the paths (#1431).
+        let before: HashMap<FolderId, String> = self
+            .store
+            .list_folders(self.account)?
+            .into_iter()
+            .map(|f| (f.id, f.details.remote_name))
+            .collect();
+        // Before #1434, a mailbox named "a/b" and the child "b" of "a" could share a folder; only
+        // the first refresh since can tell. Later, a new mailbox named "a/b" looks the same but
+        // shared nothing: its neighbour's mail and queued actions stay (#1434 review).
+        let upgrading = self
+            .store
+            .jmap_state(self.account, ESCAPED_PATHS)?
+            .is_none();
+        let applied = self.store.apply_jmap_mailboxes(self.account, &rows)?;
+        if upgrading {
+            for folder in merged_by_a_slash(&rows, &applied.ids, &before) {
+                self.forget_and_report(folder)?;
             }
         }
+        // Only once the list is saved: a failure asks for it again.
         self.store.set_jmap_state(self.account, MAILBOX, &state)?;
+        if upgrading {
+            self.store
+                .set_jmap_state(self.account, ESCAPED_PATHS, "1")?;
+        }
+        for folder in applied.removed.iter().chain(&applied.renamed) {
+            self.listener
+                .on_event(CoreEvent::FolderChanged { folder_id: *folder });
+        }
+        crate::actions::report_moves_dropped(self.listener, self.account, applied.dropped);
+        let inbox = rows
+            .iter()
+            .filter(|(_, f)| f.role == Some(FolderRole::Inbox))
+            .find_map(|(id, _)| {
+                applied
+                    .ids
+                    .iter()
+                    .find(|(saved, _)| saved == id)
+                    .map(|(_, folder)| *folder)
+            });
         Ok(inbox)
     }
 
@@ -1299,28 +1350,35 @@ impl<'a> JmapSyncer<'a> {
         // Everything is read again: nothing is held back any more (#841 review).
         self.store.clear_held_syncs(&self.held_scope())?;
         for (folder, _) in self.store.jmap_mailboxes(self.account)? {
-            let dropped = self.store.forget_folder(folder)?;
-            self.listener
-                .on_event(CoreEvent::MessagesChanged { folder_id: folder });
-            // Its queued changes were keyed by the rows just forgotten (#517).
-            for op in dropped {
-                let Some(action) = crate::actions::user_action(op.kind) else {
-                    continue;
-                };
-                tracing::warn!(
-                    folder = folder.0,
-                    kind = ?op.kind,
-                    "queued action dropped: the folder was refreshed from the server"
-                );
-                self.listener.on_event(CoreEvent::ActionFailed {
-                    account_id: self.account,
-                    action,
-                    message_ids: op.message_ids,
-                    reason: crate::events::SyncErrorKind::FolderReset,
-                });
-            }
+            self.forget_and_report(folder)?;
         }
         self.store.clear_jmap_state(self.account, EMAIL)?;
+        Ok(())
+    }
+
+    /// Forgets `folder`'s emails, so it fills again on its next sync, and
+    /// tells the user of the queued actions that went with them.
+    fn forget_and_report(&self, folder: FolderId) -> Result<(), SyncError> {
+        let dropped = self.store.forget_folder(folder)?;
+        self.listener
+            .on_event(CoreEvent::MessagesChanged { folder_id: folder });
+        // Its queued changes were keyed by the rows just forgotten (#517).
+        for op in dropped {
+            let Some(action) = crate::actions::user_action(op.kind) else {
+                continue;
+            };
+            tracing::warn!(
+                folder = folder.0,
+                kind = ?op.kind,
+                "queued action dropped: the folder was refreshed from the server"
+            );
+            self.listener.on_event(CoreEvent::ActionFailed {
+                account_id: self.account,
+                action,
+                message_ids: op.message_ids,
+                reason: crate::events::SyncErrorKind::FolderReset,
+            });
+        }
         Ok(())
     }
 
@@ -1420,7 +1478,203 @@ fn virtual_role(role: &MailboxRole) -> Option<VirtualRole> {
         _ => None,
     }
 }
-/// The last path segment: a JMAP mailbox's own name.
+/// The last path segment: a JMAP mailbox's own name, still escaped (see
+/// [`escape_segment`]).
 fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The folders that may hold two mailboxes' mail since before #1434, when
+/// paths joined raw names: a mailbox named `a/b` and the child `b` of `a`
+/// shared one `a/b` folder. Run on the first refresh after the upgrade only
+/// (the caller's to check: later, a new mailbox named `a/b` looks the same).
+/// Mailboxes whose old, unescaped paths are equal shared a folder if one of
+/// their folders was still at that path `before` (folder → path): their
+/// folders that existed `before` are returned, to fill again from the
+/// server. Comparing the old paths, not an old path against the new ones,
+/// keeps a name holding `%` from matching another (#1434 review), and finds
+/// the merge again on a retry after a failed refresh, while the old folder
+/// still has its path.
+fn merged_by_a_slash(
+    rows: &[(String, NewFolder)],
+    ids: &[(String, FolderId)],
+    before: &HashMap<FolderId, String>,
+) -> BTreeSet<FolderId> {
+    let folder_of: HashMap<&str, FolderId> = ids.iter().map(|(id, f)| (id.as_str(), *f)).collect();
+    let mut by_old_path: HashMap<String, Vec<FolderId>> = HashMap::new();
+    for (id, f) in rows {
+        if let Some(&folder) = folder_of.get(id.as_str()) {
+            by_old_path
+                .entry(jmap_path_names(&f.remote_name).join("/"))
+                .or_default()
+                .push(folder);
+        }
+    }
+    let mut merged = BTreeSet::new();
+    for (old_path, folders) in by_old_path {
+        let shared = folders.len() > 1
+            && folders
+                .iter()
+                .any(|f| before.get(f).is_some_and(|p| *p == old_path));
+        if shared {
+            merged.extend(folders.into_iter().filter(|f| before.contains_key(f)));
+        }
+    }
+    merged
+}
+
+/// A mailbox name as one segment of a folder path (#1434): `%` becomes
+/// `%25`, then `/` becomes `%2F`, so a name holding `/` never reads as a
+/// parent and child, and NUL becomes `%00`, so no path holds one: the store
+/// uses such paths while it renames folders. A JMAP name may hold any
+/// character (RFC 8621 §2); the path is ours, so the name shown stays the
+/// server's.
+fn escape_segment(name: &str) -> Cow<'_, str> {
+    if name.contains(['%', '/', '\0']) {
+        Cow::Owned(
+            name.replace('%', "%25")
+                .replace('/', "%2F")
+                .replace('\0', "%00"),
+        )
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// The mailbox names a JMAP folder's path is made of, outermost first: its
+/// remote name split at `/`, each segment unescaped (#1434).
+pub fn jmap_path_names(path: &str) -> Vec<Cow<'_, str>> {
+    path.split('/').map(unescape_segment).collect()
+}
+
+/// The mailbox name of one path segment: [`escape_segment`] undone. A `%`
+/// that doesn't start `%25`, `%2F` or `%00` stays as it is.
+fn unescape_segment(segment: &str) -> Cow<'_, str> {
+    if !segment.contains('%') {
+        return Cow::Borrowed(segment);
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+    while let Some((before, tail)) = rest.split_once('%') {
+        out.push_str(before);
+        if let Some(after) = tail.strip_prefix("25") {
+            out.push('%');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("2F") {
+            out.push('/');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("00") {
+            out.push('\0');
+            rest = after;
+        } else {
+            out.push('%');
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::{escape_segment, jmap_path_names, merged_by_a_slash, unescape_segment};
+    use mailcrane_store::{AccountId, FolderId, NewFolder};
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+
+    /// Mailbox `id` at (new, escaped) `path`, in folder `folder`.
+    fn row(id: &str, path: &str) -> (String, NewFolder) {
+        let f = NewFolder {
+            account_id: AccountId(1),
+            remote_name: path.into(),
+            display_name: String::new(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        };
+        (id.into(), f)
+    }
+
+    fn merged(listed: &[(&str, &str, i64)], before: &[(i64, &str)]) -> Vec<i64> {
+        let rows: Vec<_> = listed.iter().map(|(id, path, _)| row(id, path)).collect();
+        let ids: Vec<_> = listed
+            .iter()
+            .map(|(id, _, f)| ((*id).to_string(), FolderId(*f)))
+            .collect();
+        let before: HashMap<_, _> = before
+            .iter()
+            .map(|(f, p)| (FolderId(*f), (*p).to_string()))
+            .collect();
+        merged_by_a_slash(&rows, &ids, &before)
+            .into_iter()
+            .map(|f| f.0)
+            .collect()
+    }
+
+    /// #1434 review: mailboxes share a folder only if their old paths were equal; a `%` in a
+    /// name neither makes nor hides a match.
+    #[test]
+    fn only_mailboxes_with_one_old_path_shared_a_folder() {
+        // Child "b" of "a" kept folder 2 at "a/b"; the one named "a/b" is new (3).
+        assert_eq!(
+            merged(&[("m2", "a/b", 2), ("m3", "a%2Fb", 3)], &[(2, "a/b")]),
+            [2]
+        );
+        // Retried after a failed refresh: both folders exist, the old one at its old path.
+        assert_eq!(
+            merged(
+                &[("m2", "a/b", 2), ("m3", "a%2Fb", 3)],
+                &[(2, "a/b"), (3, "a%2Fb")]
+            ),
+            [2, 3]
+        );
+        // A name holding "%" (old path "a/b%" for both).
+        assert_eq!(
+            merged(
+                &[("m2", "a/b%25", 2), ("m3", "a%2Fb%25", 3)],
+                &[(2, "a/b%")]
+            ),
+            [2]
+        );
+        // Named literally "a%2Fb" (old path "a%2Fb") and named "a/b" (old path "a/b"): apart.
+        assert!(merged(
+            &[("z", "a%252Fb", 1), ("x", "a%2Fb", 2)],
+            &[(1, "a%2Fb"), (2, "a/b")]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn names_with_a_slash_or_percent_are_escaped() {
+        for (name, segment) in [
+            ("a/b", "a%2Fb"),
+            ("50%", "50%25"),
+            ("%", "%25"),
+            ("/", "%2F"),
+            ("//", "%2F%2F"),
+            ("/a/", "%2Fa%2F"),
+            ("%2F", "%252F"),
+            ("\0jmap-rename-7", "%00jmap-rename-7"),
+            ("Work", "Work"),
+            ("Ünïcode", "Ünïcode"),
+        ] {
+            assert_eq!(escape_segment(name), segment, "{name}");
+            assert_eq!(unescape_segment(segment), name, "{segment}");
+        }
+        assert_eq!(jmap_path_names("a/a%2Fb"), ["a", "a/b"]);
+    }
+
+    proptest! {
+        #[test]
+        fn escaping_round_trips_and_never_holds_a_slash(s in "[/%2F05éж\0]{0,12}") {
+            let escaped = escape_segment(&s);
+            prop_assert!(!escaped.contains(['/', '\0']));
+            prop_assert_eq!(unescape_segment(&escaped), s.as_str());
+        }
+    }
 }

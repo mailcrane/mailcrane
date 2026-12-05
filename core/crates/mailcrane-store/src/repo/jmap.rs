@@ -3,9 +3,11 @@
 
 use super::HAS_QUEUED_OP;
 use crate::{
-    AccountId, Flags, FolderId, MessageId, NewAccount, NewMessageHeader, Store, StoreError,
+    AccountId, Flags, FolderId, FolderRole, MessageId, NewAccount, NewFolder, NewMessageHeader,
+    Store, StoreError, VirtualRole,
 };
 use rusqlite::{params, OptionalExtension};
+use std::collections::{HashMap, HashSet};
 
 /// The protocol an account speaks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,20 @@ pub struct JmapUpserted {
     /// asked for again once the action is done (#659 review), as IMAP keeps
     /// its `HIGHESTMODSEQ`.
     pub held_back: bool,
+}
+
+/// What [`Store::apply_jmap_mailboxes`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JmapMailboxesApplied {
+    /// Each saved row: (mailbox id, its folder), in list order. A row whose
+    /// mailbox id or path came earlier in the list isn't here.
+    pub ids: Vec<(String, FolderId)>,
+    /// Folders removed: their mailbox is gone from the list.
+    pub removed: Vec<FolderId>,
+    /// Folders whose path changed.
+    pub renamed: Vec<FolderId>,
+    /// Moves queued into the removed folders, undone and dropped (#1430).
+    pub dropped: Vec<crate::DroppedOp>,
 }
 
 /// A message row that is a JMAP email in one folder.
@@ -118,6 +134,186 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![account.0], |r| Ok((FolderId(r.get(0)?), r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Saves the account's whole mailbox list (#1431), in one transaction:
+    /// on error nothing changes. Each row is `(mailbox id, folder)`. A
+    /// mailbox id never changes (RFC 8621 §2), so a folder already mapped to
+    /// a listed id keeps its row, messages and sync state, and only takes the
+    /// new path and name; a mapped folder whose id isn't listed any more is
+    /// removed as [`Store::delete_folder`] does. A listed id with no folder
+    /// yet takes the folder at its path, if that one has no mailbox, or a new
+    /// one. A folder with no mailbox that isn't listed is left alone, unless
+    /// a mailbox is renamed to its path: then it goes, as the renamed
+    /// folder holds the mailbox's mail. Only the first row of a mailbox id
+    /// counts, and of a path; a mailbox whose path an earlier row took keeps
+    /// its folder as it is. A row whose path holds a NUL is skipped: the
+    /// renames use such paths.
+    ///
+    /// The removals come first, so a mailbox re-created under a deleted one's
+    /// name gets a fresh folder, then the renames, in two steps, so mailboxes
+    /// that swapped names or moved along a chain never meet on
+    /// `UNIQUE (account_id, remote_name)`.
+    pub fn apply_jmap_mailboxes(
+        &self,
+        account: AccountId,
+        rows: &[(String, NewFolder)],
+    ) -> Result<JmapMailboxesApplied, StoreError> {
+        let tx = self.write_tx()?;
+        // Only the first row of a mailbox id counts. Every listed id keeps
+        // its folder; only the first row of a path is saved.
+        let mut seen_ids = HashSet::new();
+        let listed: Vec<&(String, NewFolder)> = rows
+            .iter()
+            .filter(|(id, f)| !f.remote_name.contains('\0') && seen_ids.insert(id.as_str()))
+            .collect();
+        let mut seen_paths = HashSet::new();
+        let rows: Vec<&(String, NewFolder)> = listed
+            .iter()
+            .copied()
+            .filter(|(_, f)| seen_paths.insert(f.remote_name.as_str()))
+            .collect();
+        // The mapped folders: (folder, mailbox id, path), oldest first.
+        let mapped: Vec<(FolderId, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT f.id, j.mailbox_id, f.remote_name FROM jmap_mailboxes j \
+                 JOIN folders f ON f.id = j.folder_id WHERE f.account_id = ?1 ORDER BY f.id",
+            )?;
+            let found = stmt.query_map(params![account.0], |r| {
+                Ok((FolderId(r.get(0)?), r.get(1)?, r.get(2)?))
+            })?;
+            found.collect::<Result<_, _>>()?
+        };
+        // Each listed id keeps its oldest folder: the user's rules, queued
+        // moves and sync history point at it. Any other folder of that id
+        // (left by a rename before #1431) and every folder of an id gone
+        // from the list go.
+        let mut keep: HashMap<&str, FolderId> = HashMap::new();
+        for (id, _) in &listed {
+            if let Some((folder, _, _)) = mapped.iter().find(|(_, m, _)| m == id) {
+                keep.insert(id.as_str(), *folder);
+            }
+        }
+        let kept: HashSet<FolderId> = keep.values().copied().collect();
+        let mut removed: Vec<FolderId> = mapped
+            .iter()
+            .map(|(folder, _, _)| *folder)
+            .filter(|folder| !kept.contains(folder))
+            .collect();
+        let mut dropped = Vec::new();
+        for folder in &removed {
+            dropped.extend(self.remove_folder(&tx, *folder)?.unwrap_or_default());
+        }
+        // Renames: every moving folder first steps aside to a path no row
+        // has (it holds a NUL), then takes its new one below.
+        let mut renamed = Vec::new();
+        for (id, f) in &rows {
+            let Some(folder) = keep.get(id.as_str()) else {
+                continue;
+            };
+            let moves = mapped
+                .iter()
+                .any(|(m, _, p)| m == folder && *p != f.remote_name);
+            if moves {
+                tx.execute(
+                    "UPDATE folders SET remote_name = ?2 WHERE id = ?1",
+                    params![folder.0, format!("\u{0}jmap-rename-{}", folder.0)],
+                )?;
+                renamed.push(*folder);
+            }
+        }
+        // A folder still at a renamed one's new path is no listed mailbox's
+        // (one with no mailbox, or one whose path an earlier row took): the
+        // renamed folder holds that mailbox's mail, so it goes, rather than
+        // failing every refresh on the path (#1431 review).
+        for (id, f) in &rows {
+            let Some(folder) = keep.get(id.as_str()) else {
+                continue;
+            };
+            if !renamed.contains(folder) {
+                continue;
+            }
+            let in_the_way: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM folders WHERE account_id = ?1 AND remote_name = ?2",
+                    params![account.0, f.remote_name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(other) = in_the_way.map(FolderId) {
+                dropped.extend(self.remove_folder(&tx, other)?.unwrap_or_default());
+                removed.push(other);
+            }
+        }
+        // A move whose own folder went too has no messages left to show.
+        dropped.retain(|op| !removed.contains(&op.folder_id));
+        let mut ids = Vec::with_capacity(rows.len());
+        for (id, f) in &rows {
+            let folder = match keep.get(id.as_str()) {
+                Some(folder) => {
+                    // Its sync state stays: the mailbox is the same.
+                    tx.execute(
+                        "UPDATE folders SET remote_name = ?2, display_name = ?3, delimiter = ?4, \
+                         role = ?5, is_subscribed = ?6, selectable = ?7, virtual_role = ?8 \
+                         WHERE id = ?1",
+                        params![
+                            folder.0,
+                            f.remote_name,
+                            f.display_name,
+                            f.delimiter,
+                            f.role.map(FolderRole::as_str),
+                            f.is_subscribed,
+                            f.selectable,
+                            f.virtual_role.map(VirtualRole::as_str)
+                        ],
+                    )?;
+                    *folder
+                }
+                None => {
+                    // A folder already at its path has no mailbox: every
+                    // mapped one was kept and moved aside, or removed, above.
+                    // It keeps its sync state, as a refresh before #1431 did.
+                    let new: i64 = tx.query_row(
+                        "INSERT INTO folders (account_id, remote_name, display_name, delimiter, \
+                         role, uidvalidity, uidnext, highestmodseq, is_subscribed, selectable, \
+                         virtual_role) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) \
+                         ON CONFLICT (account_id, remote_name) DO UPDATE SET \
+                           display_name = excluded.display_name, delimiter = excluded.delimiter, \
+                           role = excluded.role, is_subscribed = excluded.is_subscribed, \
+                           selectable = excluded.selectable, virtual_role = excluded.virtual_role \
+                         RETURNING id",
+                        params![
+                            account.0,
+                            f.remote_name,
+                            f.display_name,
+                            f.delimiter,
+                            f.role.map(FolderRole::as_str),
+                            f.uidvalidity,
+                            f.uidnext,
+                            f.highestmodseq,
+                            f.is_subscribed,
+                            f.selectable,
+                            f.virtual_role.map(VirtualRole::as_str)
+                        ],
+                        |r| r.get(0),
+                    )?;
+                    FolderId(new)
+                }
+            };
+            tx.execute(
+                "INSERT INTO jmap_mailboxes (folder_id, mailbox_id) VALUES (?1, ?2) \
+                 ON CONFLICT (folder_id) DO UPDATE SET mailbox_id = excluded.mailbox_id",
+                params![folder.0, id],
+            )?;
+            ids.push((id.clone(), folder));
+        }
+        tx.commit()?;
+        Ok(JmapMailboxesApplied {
+            ids,
+            removed,
+            renamed,
+            dropped,
+        })
     }
 
     /// The stored state string for a data type ("Email", "Mailbox").

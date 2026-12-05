@@ -1463,7 +1463,9 @@ pub(crate) fn remove_account_revoking(
         return Err(failed());
     }
     match store.delete_account(id) {
-        Ok(true) => {}
+        // Its messages' opened copies go from memory (#1514): this database's, all of them,
+        // as the cache doesn't know which account a message was in.
+        Ok(true) => crate::opened_cache::forget_database(&scope),
         // Already gone: the tombstone stays.
         Ok(false) => return Err(RemoveAccountFailure::NotFound),
         Err(_) => return Err(failed()),

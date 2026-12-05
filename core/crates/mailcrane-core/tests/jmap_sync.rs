@@ -2556,3 +2556,604 @@ async fn a_moved_message_is_synced_into_its_destination_with_its_body() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].details.folder_id, trash);
 }
+
+/// A server with an Inbox and `boxes` (id, name, parent id), holding
+/// `emails`, and an account on it in a new store.
+async fn setup_mailboxes(boxes: &[(&str, &str, Option<&str>)], emails: Vec<FakeEmail>) -> Setup {
+    let mut builder = FakeJmap::builder().mailbox("mb-inbox", "Inbox", Some("inbox"), None);
+    for (id, name, parent) in boxes {
+        builder = builder.mailbox(id, name, None, *parent);
+    }
+    for e in emails {
+        builder = builder.email(e);
+    }
+    let server = builder.start().await.expect("server");
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    let config = ClientConfig {
+        timeout: HANG_GUARD,
+        extra_roots: vec![server.root_cert_der().to_vec()],
+    };
+    Setup {
+        server,
+        store,
+        account,
+        config,
+    }
+}
+
+/// The folder mapped to `mailbox`.
+fn folder_of(s: &Setup, mailbox: &str) -> FolderId {
+    s.store
+        .jmap_mailboxes(s.account)
+        .expect("mailboxes")
+        .into_iter()
+        .find(|(_, m)| m == mailbox)
+        .map(|(f, _)| f)
+        .expect("mapped")
+}
+
+/// The account's folders as (path, shown name), sorted.
+fn paths(s: &Setup) -> Vec<(String, String)> {
+    let mut v: Vec<_> = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .map(|f| (f.details.remote_name, f.details.display_name))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The `FolderChanged` folders sent so far.
+fn changed_folders(events: &Events) -> Vec<FolderId> {
+    events
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter_map(|e| match e {
+            mailcrane_core::events::CoreEvent::FolderChanged { folder_id } => Some(*folder_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #1431: a mailbox renamed by another client is the same folder under its
+/// new name, with its messages and sync state, not a second folder; its id
+/// never changes (RFC 8621 §2).
+#[tokio::test]
+async fn a_mailbox_renamed_elsewhere_keeps_its_folder() {
+    let s = setup_mailboxes(
+        &[("mb-work", "Work", None)],
+        vec![email("w1", "mb-work", "2026-11-20T08:00:00Z", true)],
+    )
+    .await;
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    let work = folder_of(&s, "mb-work");
+    j.sync_folder(work).await.expect("sync");
+    let synced = s.store.get_folder(work).expect("get").expect("folder");
+    assert!(synced.details.uidvalidity.is_some(), "first sync done");
+
+    assert!(s.server.rename_mailbox("mb-work", "Projects", None));
+    j.refresh_mailboxes().await.expect("refresh again");
+    assert_eq!(
+        paths(&s),
+        [
+            ("Inbox".to_string(), "Inbox".to_string()),
+            ("Projects".to_string(), "Projects".to_string())
+        ]
+    );
+    assert_eq!(s.store.jmap_mailboxes(s.account).expect("rows").len(), 2);
+    assert_eq!(folder_of(&s, "mb-work"), work, "the same folder");
+    let renamed = s.store.get_folder(work).expect("get").expect("folder");
+    assert_eq!(renamed.details.uidvalidity, synced.details.uidvalidity);
+    assert_eq!(renamed.details.uidnext, synced.details.uidnext);
+    assert_eq!(subjects(&s.store, work), ["Subject w1"]);
+    assert_eq!(changed_folders(&events), [work]);
+    assert_eq!(
+        s.store
+            .jmap_state(s.account, "Mailbox")
+            .expect("state")
+            .as_deref(),
+        Some("mb-state-2")
+    );
+}
+
+/// #1431: a mailbox moved under another, and a parent renamed: each folder
+/// keeps its id and takes the new path, children included.
+#[tokio::test]
+async fn a_mailbox_moved_or_its_parent_renamed_keeps_its_folder() {
+    let s = setup_mailboxes(
+        &[
+            ("mb-parent", "Parent", None),
+            ("mb-work", "Work", None),
+            ("mb-kid", "Kid", Some("mb-parent")),
+        ],
+        vec![],
+    )
+    .await;
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    let (parent, work, kid) = (
+        folder_of(&s, "mb-parent"),
+        folder_of(&s, "mb-work"),
+        folder_of(&s, "mb-kid"),
+    );
+    assert!(s
+        .server
+        .rename_mailbox("mb-work", "Work", Some("mb-parent")));
+    j.refresh_mailboxes().await.expect("moved");
+    assert!(s.server.rename_mailbox("mb-parent", "Top", None));
+    j.refresh_mailboxes().await.expect("parent renamed");
+    let path = |f: FolderId| {
+        s.store
+            .get_folder(f)
+            .expect("get")
+            .expect("folder")
+            .details
+            .remote_name
+    };
+    assert_eq!(path(parent), "Top");
+    assert_eq!(path(work), "Top/Work");
+    assert_eq!(path(kid), "Top/Kid");
+    assert_eq!(s.store.list_folders(s.account).expect("folders").len(), 4);
+}
+
+/// #1431: a mailbox deleted by another client takes its folder with it, and
+/// the folder list is told; a new mailbox under the same name later is a
+/// new folder with no sync state.
+#[tokio::test]
+async fn a_mailbox_deleted_elsewhere_removes_its_folder() {
+    let s = setup_mailboxes(
+        &[("mb-work", "Work", None)],
+        vec![email("w1", "mb-work", "2026-11-20T08:00:00Z", true)],
+    )
+    .await;
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    let work = folder_of(&s, "mb-work");
+    j.sync_folder(work).await.expect("sync");
+
+    assert!(s.server.remove_mailbox("mb-work"));
+    j.refresh_mailboxes().await.expect("refresh again");
+    assert!(s.store.get_folder(work).expect("get").is_none());
+    assert_eq!(paths(&s), [("Inbox".to_string(), "Inbox".to_string())]);
+    assert_eq!(changed_folders(&events), [work]);
+
+    s.server.add_mailbox("mb-work-2", "Work", None);
+    j.refresh_mailboxes().await.expect("re-created");
+    let again = folder_of(&s, "mb-work-2");
+    assert_ne!(again, work);
+    let fresh = s.store.get_folder(again).expect("get").expect("folder");
+    assert_eq!(fresh.details.uidvalidity, None, "never synced");
+    assert_eq!(subjects(&s.store, again), Vec::<String>::new());
+}
+
+/// #1431: two mailboxes that swap names, and a chain (A→B, B→C), each keep
+/// their folder and their own mail.
+#[tokio::test]
+async fn mailboxes_that_swap_or_chain_names_keep_their_folders() {
+    let s = setup_mailboxes(
+        &[("mb-a", "A", None), ("mb-b", "B", None)],
+        vec![
+            email("a1", "mb-a", "2026-11-20T08:00:00Z", true),
+            email("b1", "mb-b", "2026-11-21T08:00:00Z", true),
+        ],
+    )
+    .await;
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    let (a, b) = (folder_of(&s, "mb-a"), folder_of(&s, "mb-b"));
+    j.sync_folder(a).await.expect("sync a");
+    j.sync_folder(b).await.expect("sync b");
+    let name = |f: FolderId| {
+        s.store
+            .get_folder(f)
+            .expect("get")
+            .expect("folder")
+            .details
+            .remote_name
+    };
+
+    assert!(s.server.rename_mailbox("mb-a", "B", None));
+    assert!(s.server.rename_mailbox("mb-b", "A", None));
+    j.refresh_mailboxes().await.expect("swapped");
+    assert_eq!((name(a), name(b)), ("B".into(), "A".into()));
+
+    // A chain: mb-b (now "A") to "B"'s place, mb-a (now "B") to "C".
+    assert!(s.server.rename_mailbox("mb-a", "C", None));
+    assert!(s.server.rename_mailbox("mb-b", "B", None));
+    j.refresh_mailboxes().await.expect("chain");
+    assert_eq!((name(a), name(b)), ("C".into(), "B".into()));
+    assert_eq!(subjects(&s.store, a), ["Subject a1"]);
+    assert_eq!(subjects(&s.store, b), ["Subject b1"]);
+    assert_eq!(s.store.list_folders(s.account).expect("folders").len(), 3);
+}
+
+/// #1431: the inbox renamed is still found by its role.
+#[tokio::test]
+async fn a_renamed_inbox_is_still_the_inbox() {
+    let s = setup_mailboxes(&[], vec![]).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("refresh")
+        .expect("inbox");
+    assert!(s.server.rename_mailbox("mb-inbox", "Posteingang", None));
+    assert_eq!(j.refresh_mailboxes().await.expect("again"), Some(inbox));
+    assert_eq!(
+        paths(&s),
+        [("Posteingang".to_string(), "Posteingang".to_string())]
+    );
+}
+
+/// #1431 review: a mailbox renamed to the path of a folder with no
+/// mailbox, as an older version could leave one, keeps its own folder, and
+/// the one in the way goes, rather than every refresh failing on the path.
+#[tokio::test]
+async fn a_rename_onto_a_folder_with_no_mailbox_takes_its_path() {
+    let s = setup_mailboxes(&[("mb-work", "Work", None)], vec![]).await;
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    // A folder with no mailbox, as an older version could leave one.
+    s.store
+        .upsert_folder(&mailcrane_store::NewFolder {
+            account_id: s.account,
+            remote_name: "Projects".into(),
+            display_name: "Projects".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("unmapped folder");
+    let work = folder_of(&s, "mb-work");
+
+    assert!(s.server.rename_mailbox("mb-work", "Projects", None));
+    s.server.add_mailbox("mb-new", "New", None);
+    j.refresh_mailboxes().await.expect("refresh");
+    assert_eq!(folder_of(&s, "mb-work"), work);
+    assert_eq!(
+        paths(&s),
+        [
+            ("Inbox".to_string(), "Inbox".to_string()),
+            ("New".to_string(), "New".to_string()),
+            ("Projects".to_string(), "Projects".to_string())
+        ]
+    );
+    assert_eq!(s.store.jmap_mailboxes(s.account).expect("rows").len(), 3);
+    assert_eq!(
+        s.store
+            .jmap_state(s.account, "Mailbox")
+            .expect("state")
+            .as_deref(),
+        Some("mb-state-3")
+    );
+}
+
+/// #1431: an install that kept two folders for one mailbox (a rename before
+/// the fix stored the new path as a second folder) keeps the older one,
+/// which the user's rules and queued moves point at, under the mailbox's
+/// path, and drops the other (#1431 review).
+#[tokio::test]
+async fn a_stale_second_folder_of_a_mailbox_is_removed() {
+    let s = setup_mailboxes(&[("mb-work", "Projects", None)], vec![]).await;
+    let folder = |name: &str| mailcrane_store::NewFolder {
+        account_id: s.account,
+        remote_name: name.into(),
+        display_name: name.into(),
+        delimiter: Some("/".into()),
+        role: None,
+        uidvalidity: None,
+        uidnext: None,
+        highestmodseq: None,
+        is_subscribed: true,
+        selectable: true,
+        virtual_role: None,
+    };
+    let stale = s.store.upsert_folder(&folder("Work")).expect("stale");
+    let current = s.store.upsert_folder(&folder("Projects")).expect("current");
+    s.store
+        .set_jmap_mailbox(stale, "mb-work")
+        .expect("map stale");
+    s.store
+        .set_jmap_mailbox(current, "mb-work")
+        .expect("map current");
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    assert_eq!(folder_of(&s, "mb-work"), stale);
+    assert!(s.store.get_folder(current).expect("get").is_none());
+    assert_eq!(
+        paths(&s),
+        [
+            ("Inbox".to_string(), "Inbox".to_string()),
+            ("Projects".to_string(), "Projects".to_string())
+        ]
+    );
+    assert_eq!(s.store.jmap_mailboxes(s.account).expect("rows").len(), 2);
+    assert_eq!(changed_folders(&events), [current, stale]);
+}
+
+/// #1434: a mailbox name holding `/` is its own folder, escaped in the path,
+/// and doesn't merge with a child mailbox of the same path.
+#[tokio::test]
+async fn a_name_with_a_slash_is_its_own_folder() {
+    let s = setup_mailboxes(
+        &[
+            ("m1", "a", None),
+            ("m2", "b", Some("m1")),
+            ("m3", "a/b", None),
+            ("m4", "50%", None),
+        ],
+        vec![
+            email("e1", "m1", "2026-11-20T08:00:00Z", true),
+            email("e2", "m2", "2026-11-21T08:00:00Z", true),
+            email("e3", "m3", "2026-11-22T08:00:00Z", true),
+        ],
+    )
+    .await;
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    assert_eq!(
+        paths(&s),
+        [
+            ("50%25".to_string(), "50%".to_string()),
+            ("Inbox".to_string(), "Inbox".to_string()),
+            ("a".to_string(), "a".to_string()),
+            ("a%2Fb".to_string(), "a/b".to_string()),
+            ("a/b".to_string(), "b".to_string()),
+        ]
+    );
+    for (mailbox, subject) in [
+        ("m1", "Subject e1"),
+        ("m2", "Subject e2"),
+        ("m3", "Subject e3"),
+    ] {
+        let folder = folder_of(&s, mailbox);
+        j.sync_folder(folder).await.expect("sync");
+        assert_eq!(subjects(&s.store, folder), [subject], "{mailbox}");
+    }
+}
+
+/// #1434: renaming "a" sends the server the plain name and moves only its
+/// real child; the top-level "a/b" stays where it is. A folder created
+/// under it gets an ordinary path.
+#[tokio::test]
+async fn renaming_a_parent_leaves_a_slashed_name_alone() {
+    use mailcrane_core::folder_admin::{plan_create, plan_rename};
+    let s = setup_mailboxes(
+        &[
+            ("m1", "a", None),
+            ("m2", "b", Some("m1")),
+            ("m3", "a/b", None),
+        ],
+        vec![],
+    )
+    .await;
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    let (a, child, slashed) = (
+        folder_of(&s, "m1"),
+        folder_of(&s, "m2"),
+        folder_of(&s, "m3"),
+    );
+    let folders = s.store.list_folders(s.account).expect("folders");
+    let plan = plan_create(&folders, s.account, Some(a), "Work", None).expect("plan create");
+    assert_eq!(plan.remote_name, "a/Work");
+    j.create_folder(&plan, Some(a)).await.expect("create");
+
+    let folders = s.store.list_folders(s.account).expect("folders");
+    let plan = plan_rename(&folders, a, "c").expect("plan rename");
+    j.rename_folder(a, &plan).await.expect("rename");
+    let m1 = s
+        .server
+        .mailboxes()
+        .into_iter()
+        .find(|m| m.id == "m1")
+        .expect("m1");
+    assert_eq!(m1.name, "c");
+    let get = |f: FolderId| s.store.get_folder(f).expect("get").expect("folder").details;
+    assert_eq!(get(child).remote_name, "c/b");
+    assert_eq!(get(child).display_name, "b");
+    assert_eq!(get(slashed).remote_name, "a%2Fb");
+    assert_eq!(get(slashed).display_name, "a/b");
+    // The server's own list agrees: nothing moves on the next refresh.
+    let before = paths(&s);
+    j.refresh_mailboxes().await.expect("refresh again");
+    assert_eq!(paths(&s), before);
+}
+
+/// #1434: an install that stored "a/b" for the mailbox named "a/b" renames
+/// that folder in place and gives the real child "b" its own folder. The
+/// renamed folder may hold the child's mail too, so it fills again from the
+/// server (#1434 review).
+#[tokio::test]
+async fn an_upgraded_slashed_folder_is_renamed_in_place() {
+    let s = setup_mailboxes(
+        &[
+            ("m1", "a", None),
+            ("m2", "b", Some("m1")),
+            ("m3", "a/b", None),
+        ],
+        vec![email("e3", "m3", "2026-11-22T08:00:00Z", true)],
+    )
+    .await;
+    // What a refresh before the fix stored: one "a/b" folder, mapped to the
+    // last mailbox listed at that path.
+    let old = s
+        .store
+        .upsert_folder(&mailcrane_store::NewFolder {
+            account_id: s.account,
+            remote_name: "a/b".into(),
+            display_name: "a/b".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("old folder");
+    s.store.set_jmap_mailbox(old, "m3").expect("map");
+    let mut j = syncer(&s).await;
+    j.sync_folder(old).await.expect("sync old");
+    assert_eq!(subjects(&s.store, old), ["Subject e3"]);
+    let synced = s
+        .store
+        .get_folder(old)
+        .expect("get")
+        .expect("folder")
+        .details;
+
+    j.refresh_mailboxes().await.expect("refresh");
+    assert_eq!(folder_of(&s, "m3"), old, "renamed in place");
+    let now = s
+        .store
+        .get_folder(old)
+        .expect("get")
+        .expect("folder")
+        .details;
+    assert_eq!(now.remote_name, "a%2Fb");
+    assert!(synced.uidvalidity.is_some());
+    assert_eq!(now.uidvalidity, None, "fills again");
+    assert!(subjects(&s.store, old).is_empty());
+    j.sync_folder(old).await.expect("sync again");
+    assert_eq!(subjects(&s.store, old), ["Subject e3"]);
+    let child = folder_of(&s, "m2");
+    assert_ne!(child, old);
+    assert_eq!(
+        s.store
+            .get_folder(child)
+            .expect("get")
+            .expect("folder")
+            .details
+            .remote_name,
+        "a/b"
+    );
+}
+
+/// #1434 review, round 2: a mailbox named "a/b" created after the upgrade
+/// shared nothing with the child "b" of "a": the child's mail and queued
+/// actions stay, and nothing is reported as reset.
+#[tokio::test]
+async fn a_slashed_mailbox_created_later_leaves_its_neighbour_alone() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_core::events::{CoreEvent, SyncErrorKind};
+    let s = setup_mailboxes(
+        &[("m1", "a", None), ("m2", "b", Some("m1"))],
+        vec![email("e2", "m2", "2026-11-21T08:00:00Z", true)],
+    )
+    .await;
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    j.refresh_mailboxes().await.expect("refresh");
+    let child = folder_of(&s, "m2");
+    j.sync_folder(child).await.expect("sync child");
+    let message = s.store.list_messages(child, 10, 0).expect("list")[0].id;
+    apply_action(&s.store, &[message], Action::Flag, 0, &NoListener).expect("flag");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 1);
+
+    s.server.add_mailbox("m3", "a/b", None);
+    j.refresh_mailboxes().await.expect("refresh again");
+    assert_ne!(folder_of(&s, "m3"), child);
+    assert_eq!(subjects(&s.store, child), ["Subject e2"], "kept");
+    assert_eq!(
+        s.store.count_pending_ops(s.account).expect("count"),
+        1,
+        "still queued"
+    );
+    let reset = events.0.lock().expect("lock").iter().any(|e| {
+        matches!(
+            e,
+            CoreEvent::ActionFailed {
+                reason: SyncErrorKind::FolderReset,
+                ..
+            }
+        )
+    });
+    assert!(!reset, "no action failed");
+}
+
+/// #1434 review: an install whose one "a/b" folder held both the child
+/// "b"'s mail and the mailbox named "a/b"'s, mapped to the child, fills
+/// that folder again, so the other mailbox's mail leaves it for its own.
+#[tokio::test]
+async fn a_folder_two_mailboxes_shared_fills_again() {
+    let s = setup_mailboxes(
+        &[
+            ("m1", "a", None),
+            ("m2", "b", Some("m1")),
+            ("m3", "a/b", None),
+        ],
+        vec![
+            email("e2", "m2", "2026-11-21T08:00:00Z", true),
+            email("e3", "m3", "2026-11-22T08:00:00Z", true),
+        ],
+    )
+    .await;
+    // Before the fix: one "a/b" folder, synced while mapped to m3, then
+    // mapped to m2, listed last.
+    let old = s
+        .store
+        .upsert_folder(&mailcrane_store::NewFolder {
+            account_id: s.account,
+            remote_name: "a/b".into(),
+            display_name: "a/b".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("old folder");
+    s.store.set_jmap_mailbox(old, "m3").expect("map m3");
+    let mut j = syncer(&s).await;
+    j.sync_folder(old).await.expect("sync old");
+    s.store.set_jmap_mailbox(old, "m2").expect("map m2");
+    assert_eq!(subjects(&s.store, old), ["Subject e3"]);
+
+    j.refresh_mailboxes().await.expect("refresh");
+    assert_eq!(folder_of(&s, "m2"), old, "the child keeps it");
+    assert!(subjects(&s.store, old).is_empty(), "forgotten");
+    let slashed = folder_of(&s, "m3");
+    assert_ne!(slashed, old);
+    j.sync_folder(old).await.expect("sync child");
+    j.sync_folder(slashed).await.expect("sync slashed");
+    assert_eq!(subjects(&s.store, old), ["Subject e2"]);
+    assert_eq!(subjects(&s.store, slashed), ["Subject e3"]);
+    // Once settled, a refresh forgets nothing.
+    j.refresh_mailboxes().await.expect("refresh again");
+    assert_eq!(subjects(&s.store, old), ["Subject e2"]);
+    assert_eq!(subjects(&s.store, slashed), ["Subject e3"]);
+}

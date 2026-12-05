@@ -21,7 +21,8 @@ per category, and with -Apply deletes:
 -Apply runs only inside scripts/fleet/heavy.ps1, whose mutex is the one
 heavy-job queue (docs/fleet.md rule 11), so no build starts while it deletes;
 it refuses outside it (heavy.ps1 sets MAILCRANE_HEAVY=1 for the command it
-runs, #721). It also refuses while a cargo, rustc or Java process is running. It never deletes outside
+runs, #721). It also refuses while a cargo, rustc or Java process is running, except a dev-mail server
+(`cargo xtask dev-mail`) and what it runs, which serve all day outside the heavy slot (#1473). It never deletes outside
 .worktrees/, and never a worktree, a branch or a source file.
 
 .EXAMPLE
@@ -54,7 +55,10 @@ param(
     [string[]] $Crates,
     [string[]] $Targets,
     # For the tests: no QA, report-only or process checks (they look at this machine, not the fixture).
-    [switch] $CargoOnly
+    [switch] $CargoOnly,
+    # For the tests: a JSON list of processes (ProcessId, ParentProcessId, Name, CommandLine) to check
+    # instead of this machine's; with it, -Apply checks them even with -CargoOnly.
+    [string] $ProcessesFile
 )
 
 # Not 'Stop': in Windows PowerShell that turns any stderr line from a native
@@ -90,6 +94,43 @@ function Select-Stale($Dirs, [int] $Keep, [datetime] $Cutoff) {
     $dated = @($Dirs | ForEach-Object { [pscustomobject]@{ dir = $_; last = Get-LastWrite $_ } } |
             Sort-Object last -Descending)
     return @($dated | Select-Object -Skip $Keep | Where-Object { $_.last -lt $Cutoff } | ForEach-Object { $_.dir })
+}
+
+# A dev-mail server's own command line (#1473), as heavy.ps1 knows the servers (#1210): `cargo xtask
+# dev-mail`, the xtask.exe it starts (`xtask.exe dev-mail`), and `cargo run ... --bin dev-mail` (or
+# `--bin=dev-mail`), which that one starts. A build, test or clippy of the binary isn't one.
+$script:DevMailPattern = '(?i)\bxtask(?:\.exe)?"?[ \t]+dev-mail\b|(?:^|[ \t"])run[ \t][^\r\n]*?--bin(?:=|[ \t]+)"?dev-mail\b'
+
+# Of $Procs (every process: ProcessId, ParentProcessId, Name, CommandLine, CreationDate when known), the
+# ones that may be writing build output: cargo, rustc and java, except a dev-mail server (#1473). QA keeps
+# dev-mail up most of the day, outside the heavy slot (#1210), so counting it blocked every sweep. A server
+# is a cargo or xtask process whose command line starts one (never a shell that runs it), and the cargo and
+# xtask processes under it; a rustc under it still counts, since a server that is compiling writes to its
+# target. A child counts only if it started after its parent, so a reused process id never adopts a build.
+function Get-BuildProcesses($Procs) {
+    $children = @{}
+    foreach ($p in $Procs) {
+        $k = [int]$p.ParentProcessId
+        if (-not $children.ContainsKey($k)) { $children[$k] = New-Object System.Collections.ArrayList }
+        [void]$children[$k].Add($p)
+    }
+    $serving = New-Object 'System.Collections.Generic.HashSet[int]'
+    $queue = New-Object System.Collections.Queue
+    foreach ($p in $Procs) {
+        if ("$($p.Name)" -match '^(?i)(cargo|xtask)(\.exe)?$' -and "$($p.CommandLine)" -match $script:DevMailPattern) { $queue.Enqueue($p) }
+    }
+    while ($queue.Count -gt 0) {
+        $p = $queue.Dequeue()
+        if (-not $serving.Add([int]$p.ProcessId) -or -not $children.ContainsKey([int]$p.ProcessId)) { continue }
+        foreach ($c in $children[[int]$p.ProcessId]) {
+            if ($c.CreationDate -and $p.CreationDate -and [datetime]$c.CreationDate -lt [datetime]$p.CreationDate) { continue }
+            $queue.Enqueue($c)
+        }
+    }
+    return , @($Procs | Where-Object {
+            "$($_.Name)" -match '^(?i)rustc(\.exe)?$' -or
+            ("$($_.Name)" -match '^(?i)(cargo|java)(\.exe)?$' -and -not $serving.Contains([int]$_.ProcessId))
+        })
 }
 
 # --- Where ---------------------------------------------------------------------
@@ -131,10 +172,21 @@ if ($Apply) {
     if ($env:MAILCRANE_HEAVY -ne '1') {
         Stop-Sweep '-Apply deletes build output, so it runs only inside the heavy-job mutex (docs/fleet.md rule 11): scripts/fleet/heavy.ps1 powershell -NoProfile -File scripts/fleet/disk-sweep.ps1 -Apply'
     }
-    if (-not $CargoOnly) {
-        $busy = @(Get-Process -Name cargo, rustc, java -ErrorAction SilentlyContinue)
+    if (-not $CargoOnly -or $ProcessesFile) {
+        $procs = if ($ProcessesFile) {
+            @(Get-Content -Raw -LiteralPath $ProcessesFile | ConvertFrom-Json)
+        } else {
+            @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+        }
+        # Without a process table (WMI failing), every cargo, rustc and java counts, as before #1473.
+        if ($procs.Count -eq 0) {
+            $procs = @(Get-Process -Name cargo, rustc, java -ErrorAction SilentlyContinue | ForEach-Object {
+                    [pscustomobject]@{ ProcessId = $_.Id; ParentProcessId = 0; Name = $_.ProcessName; CommandLine = '' }
+                })
+        }
+        $busy = Get-BuildProcesses $procs
         if ($busy.Count -gt 0) {
-            $names = ($busy | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ', '
+            $names = ($busy | ForEach-Object { "$($_.Name -replace '(?i)\.exe$', '') ($($_.ProcessId))" }) -join ', '
             Stop-Sweep "a build may be writing: $names. Wait for it (and run ./gradlew --stop), then try again."
         }
     }

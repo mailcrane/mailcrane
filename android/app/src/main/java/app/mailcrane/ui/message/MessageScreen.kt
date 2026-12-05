@@ -172,8 +172,14 @@ fun MessageScreen(
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    // Decrypted attachments go when the message leaves the screen (#526), not when the mailbox does.
-    DisposableEffect(viewModel) { onDispose { viewModel.closeDecryptedAttachments() } }
+    // Decrypted attachments go when the message leaves the screen (#526), not when the mailbox does. A rotation
+    // keeps the core's decrypted copy (#1514): the new screen reads the same message again at once.
+    val activity = LocalActivity.current
+    DisposableEffect(viewModel) {
+        onDispose {
+            viewModel.closeDecryptedAttachments(keepOpened = activity?.isChangingConfigurations == true)
+        }
+    }
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
@@ -226,7 +232,6 @@ fun MessageScreen(
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
     // Leaving drops a link tap still waiting for the settings (#696 review); leaving for good, not for a rotation,
     // also drops a link or navigation not acted on yet (#1149).
-    val activity = LocalActivity.current
     DisposableEffect(viewModel) {
         viewModel.onShown()
         onDispose { viewModel.onHidden(leftForGood = activity?.isChangingConfigurations != true) }

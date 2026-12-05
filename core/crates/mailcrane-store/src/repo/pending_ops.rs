@@ -360,6 +360,10 @@ fn apply_and_queue_in_tx(
                 mirrored
             ])?;
         }
+        // #1476: a draft whose copy this deletes or moves away goes with it.
+        if matches!(kind, OpKind::Move | OpKind::Expunge) {
+            super::drafts::mark_retired_in_tx(tx, op)?;
+        }
         Some(OpId(op))
     })
 }
@@ -1700,6 +1704,10 @@ impl Store {
     /// messages back with their new UIDs).
     pub fn complete_op(&self, op: OpId, remove_messages: bool) -> Result<(), StoreError> {
         let tx = self.write_tx()?;
+        // #1476: the drafts whose copy the user deleted or moved away go with
+        // it, so no upload puts it back. Before the op's rows go: a copy
+        // without a known UID is matched by its row's Message-ID.
+        super::drafts::retire_in_tx(&tx, op.0)?;
         // #1156: the Message-IDs of the op's rows, read before they go, for their hides.
         let gone = match op_folder(&tx, op)? {
             Some((kind @ (OpKind::Expunge | OpKind::Move), folder)) => {
@@ -1784,6 +1792,9 @@ impl Store {
         let Some(dest) = dest else {
             return Ok(false);
         };
+        // #1476, as in `complete_op`: the drafts that go with the moved copies,
+        // before the rows move (#1638 review).
+        super::drafts::retire_in_tx(&tx, op.0)?;
         // #1156, as in `complete_op`: what the rows hid goes with them (#1448 review).
         let headers = headers_of(
             &tx,
@@ -1942,7 +1953,8 @@ impl Store {
 
     /// Takes `messages` out of the action without touching their rows (#541):
     /// the ones of a half-done action already finished after a renumber, so
-    /// the rest can be dropped and reported. Returns the ids it took out.
+    /// the rest can be dropped and reported. A draft going with one of their
+    /// copies goes too (#1476). Returns the ids it took out.
     pub fn drop_op_messages(
         &self,
         op: OpId,
@@ -1951,6 +1963,9 @@ impl Store {
         let tx = self.write_tx()?;
         let mut dropped = Vec::new();
         for m in messages {
+            // Finished on the server: a draft going with its copy goes now
+            // (#1476), before the row that ties it to the op does.
+            super::drafts::retire_message_in_tx(&tx, op.0, m.0)?;
             let n = tx.execute(
                 "DELETE FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2",
                 params![op.0, m.0],

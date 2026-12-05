@@ -31,7 +31,7 @@ pub use drafts::{
     MAX_DRAFT_ATTACHMENT_BYTES,
 };
 pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
-pub use jmap::{JmapRow, JmapUpserted, Protocol};
+pub use jmap::{JmapMailboxesApplied, JmapRow, JmapUpserted, Protocol};
 pub use notify::{NewMail, MAX_DELIVERIES as MAX_NOTICE_DELIVERIES};
 pub use outbox::{
     NewOutboxMessage, OutboxBccCopy, OutboxId, OutboxMessage, OutboxState, SaveSentCopy,

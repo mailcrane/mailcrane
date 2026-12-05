@@ -118,7 +118,7 @@ impl Store {
     /// folder's name (`rules.missing_folder`); the action itself goes with
     /// the folder, as a move needs a folder. `None` if there was no such
     /// folder.
-    fn remove_folder(
+    pub(crate) fn remove_folder(
         &self,
         tx: &rusqlite::Transaction<'_>,
         id: FolderId,
