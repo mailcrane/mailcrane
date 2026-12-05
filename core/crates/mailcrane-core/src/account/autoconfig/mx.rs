@@ -43,9 +43,32 @@ pub(crate) fn is_suffix(d: &str) -> bool {
 }
 
 /// [`is_suffix`] without the Public Suffix List: only our own lists.
-pub(crate) fn is_hand_listed_suffix(d: &str) -> bool {
+fn is_hand_listed_suffix(d: &str) -> bool {
     let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
     org::is_listed_suffix(&d) || auth::is_multi_part_suffix(&d) || org::under_nested_hosting(&d)
+}
+
+/// The one owner of `host` (any case, one trailing dot allowed), for the
+/// gates that let one host vouch for another (Sieve SRV targets, JMAP
+/// redirects): its registrable domain when the suffix above it is
+/// positively known ([`org::known_registrable_domain`]), or the Public
+/// Suffix List's registrable domain when the list knows a deeper suffix
+/// there (`alice.pythonanywhere.com` for `mail.alice.pythonanywhere.com`,
+/// `alice.dyn.cosidns.de`, #1651). `None` when that is a suffix, at or
+/// under a suffix of our own lists (`tenant.herokuapp.com`), or unknown
+/// (`imap.example.fr`, any `.io` name): then a host vouches only for
+/// itself.
+pub(crate) fn site(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let r = org::known_registrable_domain(&host)?;
+    if is_hand_listed_suffix(&r) {
+        return None;
+    }
+    let o = auth::org_domain(&host);
+    if o.ends_with(&format!(".{r}")) {
+        return (!is_suffix(&o)).then_some(o);
+    }
+    (!is_suffix(&r)).then_some(r)
 }
 
 /// The domain whose autoconfig file may be fetched for an MX `exchange`:
@@ -55,8 +78,8 @@ pub(crate) fn is_hand_listed_suffix(d: &str) -> bool {
 /// suffix itself. `None` otherwise (an unknown TLD, `mx.example.info.pl`,
 /// `x.y.run.app`, an IP address), and then nothing is fetched. Nor is
 /// anything under a private suffix of the Public Suffix List
-/// (`mx.x.github.io`), whose registrable domain we see as the suffix itself
-/// (#1651).
+/// (`mx.alice.pythonanywhere.com`), whose registrable domain under a TLD we
+/// list is that suffix itself (#1651).
 pub fn network_domain(exchange: &str) -> Option<String> {
     org::known_registrable_domain(exchange).filter(|d| valid_host(d) && !is_suffix(d))
 }
@@ -160,6 +183,35 @@ mod tests {
     /// #1651: a suffix that only the Public Suffix List names, private
     /// (`github.io`), wildcard (`*.ck`) or in Unicode, is a suffix too; a
     /// name below it, or a wildcard's exception (`!www.ck`), isn't.
+    #[test]
+    fn sites() {
+        let s = |h: &str| site(h);
+        assert_eq!(s("imap.example.org").as_deref(), Some("example.org"));
+        assert_eq!(s("Mail.Example.CO.UK.").as_deref(), Some("example.co.uk"));
+        assert_eq!(
+            s("mail.alice.pythonanywhere.com").as_deref(),
+            Some("alice.pythonanywhere.com")
+        );
+        assert_eq!(
+            s("alice.dyn.cosidns.de").as_deref(),
+            Some("alice.dyn.cosidns.de")
+        );
+        assert_eq!(s("x.cosidns.de").as_deref(), Some("cosidns.de"));
+        for none in [
+            "pythonanywhere.com",
+            "dyn.cosidns.de",
+            "co.uk",
+            "mail.tenant.herokuapp.com",
+            "herokuapp.com",
+            "imap.example.fr",
+            "mail.alice.github.io",
+            "localhost",
+            "",
+        ] {
+            assert_eq!(s(none), None, "{none}");
+        }
+    }
+
     #[test]
     fn suffixes_of_the_public_suffix_list() {
         for yes in [

@@ -13,9 +13,8 @@
 //! place and changes nothing locally.
 
 use crate::account::autoconfig::dns::{parse_srv, RecordType};
-use crate::account::autoconfig::mx::{is_hand_listed_suffix, is_suffix};
+use crate::account::autoconfig::mx::{is_suffix, site};
 use crate::account::autoconfig::DnsResolver;
-use mailcrane_mime::{auth, org};
 pub use mailcrane_sieve::script::Extensions;
 use mailcrane_sieve::script::{self, Field, Flag, Moving, ScriptRule, Test};
 pub use mailcrane_sieve::{Secret, SieveError};
@@ -317,15 +316,16 @@ fn needs_check(state: Option<&ServerRules>, script_hash: Option<&str>, now: i64)
 ///    which then covers only itself;
 /// 3. a host at or under the IMAP host's parent that has the same
 ///    registrable domain as the IMAP host, when the public suffix above it
-///    is positively known ([`site`]: [`org::known_registrable_domain`], the
-///    rule JMAP credentials use, or below a suffix only the Public Suffix
-///    List names, #1651): `sieve.example.co.uk` for `imap.example.co.uk`
-///    and `sieve.alice.github.io` for `mail.alice.github.io`, but never
-///    `evil.co.uk`, nor another tenant of a hosting suffix
+///    is positively known ([`site`]:
+///    [`mailcrane_mime::org::known_registrable_domain`], the rule JMAP
+///    credentials use, or the Public Suffix List's when it knows a deeper
+///    suffix, #1651): `sieve.example.co.uk` for `imap.example.co.uk` and
+///    `sieve.alice.pythonanywhere.com` for `mail.alice.pythonanywhere.com`,
+///    but never `evil.co.uk`, nor another tenant of a hosting suffix
 ///    (`mallory.herokuapp.com` for `tenant.herokuapp.com`), nor of a
 ///    private suffix (`mallory.pythonanywhere.com` for
-///    `mail.alice.pythonanywhere.com`, `evil.github.io` for
-///    `alice.github.io`).
+///    `mail.alice.pythonanywhere.com` or `alice.pythonanywhere.com`,
+///    `mallory.dyn.cosidns.de` for `alice.dyn.cosidns.de`).
 ///
 /// All three names are compared lowercase with one trailing dot removed.
 /// An IMAP host that is a suffix, an IP address, or under a suffix we don't
@@ -371,24 +371,6 @@ fn trusted_target(target: &str, login: &SieveLogin) -> bool {
             .map_or(r.as_str(), |(_, parent)| parent)
     };
     (t == anchor || under(anchor)) && site(&t).as_deref() == Some(r.as_str())
-}
-
-/// The registrable domain of a lowercase `host` for [`trusted_target`]'s
-/// third rule: [`org::known_registrable_domain`], unless that is a suffix.
-/// One of our own lists (`herokuapp.com`) gives `None`. One only the
-/// Public Suffix List names (`github.io`, `pythonanywhere.com`) gives the
-/// list's registrable domain under it instead (`alice.github.io` for
-/// `mail.alice.github.io`, #1651), or `None` when there is none.
-fn site(host: &str) -> Option<String> {
-    let r = org::known_registrable_domain(host)?;
-    if !is_suffix(&r) {
-        return Some(r);
-    }
-    if is_hand_listed_suffix(&r) {
-        return None;
-    }
-    let o = auth::org_domain(host);
-    (o.ends_with(&format!(".{r}")) && !is_suffix(&o)).then_some(o)
 }
 
 /// Where to look for the server, in order: a trusted `_sieve._tcp` SRV

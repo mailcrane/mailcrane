@@ -19,7 +19,6 @@
 //! host to propose; the login and the tenant check stay in
 //! `check_jmap_account` (#1191).
 
-use mailcrane_mime::org;
 use tokio::time::Instant;
 
 use super::dns::{parse_srv, RecordType};
@@ -67,25 +66,24 @@ fn is_session(body: &[u8]) -> bool {
 }
 
 /// Whether `host` belongs to the same owner as `origin`: the same host, a
-/// name under it, or a host with the same registrable domain under a suffix
-/// we know ([`org::known_registrable_domain`], the rule JMAP credentials
-/// use), which must not itself be a suffix. So `example.org` may send the
+/// name under it, or a host of the same [`mx::site`]: the same registrable
+/// domain under a suffix we know, or under a deeper one the Public Suffix
+/// List names (#1651), never itself a suffix. So `example.org` may send the
 /// probe on to `jmap.example.org` or `mail.example.org` from `example.org`,
-/// never to `example.net` or to another tenant of a hosting suffix.
+/// never to `example.net` or to another tenant of a hosting or private
+/// suffix.
 pub fn same_site(origin: &str, host: &str) -> bool {
     let origin = origin.trim_end_matches('.').to_ascii_lowercase();
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if !valid_host(&host) {
         return false;
     }
-    if host == origin || host.ends_with(&format!(".{origin}")) {
+    // A suffix (`pythonanywhere.com`) covers only itself, never its tenants.
+    if host == origin || (!mx::is_suffix(&origin) && host.ends_with(&format!(".{origin}"))) {
         return true;
     }
-    match (
-        org::known_registrable_domain(&origin),
-        org::known_registrable_domain(&host),
-    ) {
-        (Some(a), Some(b)) => a == b && !mx::is_suffix(&a),
+    match (mx::site(&origin), mx::site(&host)) {
+        (Some(a), Some(b)) => a == b,
         _ => false,
     }
 }
@@ -534,6 +532,21 @@ mod tests {
         // Two tenants of a hosting suffix are two owners.
         assert!(!same_site("a.herokuapp.com", "b.herokuapp.com"));
         // And of a private suffix only the Public Suffix List names (#1651).
+        assert!(!same_site("a.pythonanywhere.com", "b.pythonanywhere.com"));
+        assert!(!same_site("pythonanywhere.com", "b.pythonanywhere.com"));
+        assert!(!same_site(
+            "mail.alice.pythonanywhere.com",
+            "mallory.pythonanywhere.com"
+        ));
+        assert!(same_site(
+            "mail.alice.pythonanywhere.com",
+            "jmap.alice.pythonanywhere.com"
+        ));
+        assert!(!same_site("alice.dyn.cosidns.de", "mallory.dyn.cosidns.de"));
+        assert!(same_site(
+            "mail.example.cosidns.de",
+            "jmap.example.cosidns.de"
+        ));
         assert!(!same_site("a.github.io", "b.github.io"));
         assert!(same_site("alice.github.io", "jmap.alice.github.io"));
         assert!(!same_site("example.org", "192.0.2.1"));

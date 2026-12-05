@@ -383,11 +383,12 @@ async fn mx_never_asks_a_public_or_hosting_suffix() {
             &["dyndns.org", "go.dyndns.org", "a.go.dyndns.org"],
         ),
         // #1651: a private suffix only the Public Suffix List names.
-        ("mx.x.github.io", &["github.io", "x.github.io"]),
         (
-            "mx.Home.Synology.ME.",
-            &["synology.me", "home.synology.me"],
+            "mx.alice.pythonanywhere.com",
+            &["pythonanywhere.com", "alice.pythonanywhere.com"],
         ),
+        ("mx.x.github.io", &["github.io", "x.github.io"]),
+        ("mx.Home.Synology.ME.", &["synology.me", "home.synology.me"]),
         ("github.io", &["github.io"]),
         ("info.zz", &["info.zz"]),
         ("herokuapp.com", &["herokuapp.com"]),

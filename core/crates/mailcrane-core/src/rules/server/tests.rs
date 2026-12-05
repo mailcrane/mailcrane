@@ -534,7 +534,12 @@ fn srv_targets_never_cross_a_public_suffix() {
         ("imap.example.org", "github.io", "evil.github.io", false),
         ("imap.example.org", "GitHub.IO.", "evil.github.io", false),
         ("imap.example.org", "github.io", "github.io", true),
-        ("imap.example.org", "alice.github.io", "evil.github.io", false),
+        (
+            "imap.example.org",
+            "alice.github.io",
+            "evil.github.io",
+            false,
+        ),
         (
             "imap.example.org",
             "alice.github.io",
@@ -549,7 +554,12 @@ fn srv_targets_never_cross_a_public_suffix() {
             "sieve.alice.github.io",
             false,
         ),
-        ("mail.alice.github.io", "example.net", "evil.github.io", false),
+        (
+            "mail.alice.github.io",
+            "example.net",
+            "evil.github.io",
+            false,
+        ),
         // An IMAP host that is a tenant itself: its parent is the suffix,
         // which spans every tenant, so only its own site counts.
         (
@@ -569,6 +579,32 @@ fn srv_targets_never_cross_a_public_suffix() {
             "example.net",
             "pythonanywhere.com",
             false,
+        ),
+        // A private suffix deeper than the registrable domain our lists see
+        // (`dyn.cosidns.de` under `cosidns.de`).
+        (
+            "alice.dyn.cosidns.de",
+            "example.net",
+            "mallory.dyn.cosidns.de",
+            false,
+        ),
+        (
+            "mail.alice.dyn.cosidns.de",
+            "example.net",
+            "sieve.alice.dyn.cosidns.de",
+            true,
+        ),
+        (
+            "mail.alice.dyn.cosidns.de",
+            "example.net",
+            "mallory.dyn.cosidns.de",
+            false,
+        ),
+        (
+            "imap.x.cosidns.de",
+            "example.net",
+            "sieve.x.cosidns.de",
+            true,
         ),
         ("imap.example.org", "", "example.org", true),
         ("imap.example.org", "", "evil.example.net", false),
