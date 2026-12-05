@@ -175,6 +175,9 @@ struct State {
     identity_log_from: u64,
     /// The session leaves out the submission capability (#1661).
     no_submission: bool,
+    /// `Identity/get` answers with an empty `state`, as a server that
+    /// can't give one might (#1680 review).
+    blank_identity_state: bool,
 }
 
 /// The identity every fake server starts with.
@@ -836,6 +839,11 @@ impl FakeJmap {
         lock(&self.state).no_submission = true;
     }
 
+    /// From now on `Identity/get` gives an empty `state` (#1680 review).
+    pub fn blank_identity_state(&self) {
+        lock(&self.state).blank_identity_state = true;
+    }
+
     /// The identity state string, `i<n>`.
     pub fn identity_state(&self) -> String {
         lock(&self.state).identity_state()
@@ -1393,8 +1401,13 @@ fn method_responses(
                 .filter(|w| !state.identities.iter().any(|i| id_of(i) == **w))
                 .copied()
                 .collect();
+            let get_state = if state.blank_identity_state {
+                String::new()
+            } else {
+                state.identity_state()
+            };
             json!(["Identity/get", {
-                "accountId": "A1", "state": state.identity_state(), "notFound": not_found,
+                "accountId": "A1", "state": get_state, "notFound": not_found,
                 "list": list
             }, id])
         }

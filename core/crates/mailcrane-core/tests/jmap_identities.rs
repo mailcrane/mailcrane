@@ -158,6 +158,48 @@ async fn send_draft(s: &Setup, d: &ComposeDraft) -> Result<(), SendError> {
     send(&s.store, &secrets, d, &options).await.map(|_| ())
 }
 
+/// #1680 review: a server that gives no Identity state still has its whole
+/// list applied on every refresh, so a new identity shows up.
+#[tokio::test]
+async fn identities_follow_a_server_that_gives_no_state() {
+    let s = setup().await;
+    s.server.blank_identity_state();
+    let mut j = syncer(&s).await;
+    j.refresh_identities().await.expect("identities");
+    assert_eq!(ids(&s.store, s.account), vec!["id-1"]);
+    s.server.put_identity(admin());
+    j.refresh_identities().await.expect("identities");
+    assert_eq!(ids(&s.store, s.account), vec!["id-1", "id-admin"]);
+}
+
+/// #1680 review: a From kept without an identity id (none stored yet, or a
+/// server copy's From) stays on the outbox row, so Undo gives it back
+/// rather than the account's address.
+#[tokio::test]
+async fn the_outbox_keeps_a_from_without_an_identity_id() {
+    use mailcrane_core::outbox::{enqueue, undo_send};
+    let s = setup().await;
+    // No sync: no identities are stored.
+    let kept = ComposeIdentity {
+        identity_id: String::new(),
+        email: "sales@example.org".into(),
+    };
+    let id = enqueue(&s.store, &draft(&s, Some(kept.clone())), 1_000, 0).expect("queued");
+    let m = s.store.get_outbox(id).expect("get").expect("row");
+    assert_eq!(
+        m.fields.identity_email.as_deref(),
+        Some("sales@example.org")
+    );
+    let draft_id = undo_send(&s.store, id, 1)
+        .expect("undo send")
+        .expect("draft");
+    let saved = s.store.get_draft(draft_id).expect("get").expect("draft");
+    assert_eq!(
+        compose_of_fields(s.account, saved.fields).identity,
+        Some(kept)
+    );
+}
+
 /// Criteria 1 and 2: the sync loads every identity with its fields, then
 /// follows creations, updates and removals through `Identity/changes`, and
 /// reloads them all when the server can't calculate the changes.
