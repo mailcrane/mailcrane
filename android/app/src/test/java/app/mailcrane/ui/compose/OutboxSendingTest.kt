@@ -147,29 +147,6 @@ class OutboxSendingTest {
             compose.onAllNodesWithTag("outbox-sending-1", useUnmergedTree = true).fetchSemanticsNodes().size,
         )
     }
-}
-
-/** The view model follows the senders' running accounts for its own account only. */
-@OptIn(ExperimentalCoroutinesApi::class)
-class OutboxViewModelSendingTest {
-    @Before
-    fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
-
-    @After
-    fun tearDown() = Dispatchers.resetMain()
-
-    @Test
-    fun sendingNowFollowsTheAccountsOwnAttempt() {
-        val running = MutableStateFlow(setOf(1L))
-        val vm = OutboxViewModel(FakeOutboxCore(), emptyFlow(), 1, TestUndoClock(1_000), running)
-        assertTrue(vm.sendingNow.value)
-        running.value = setOf(2L)
-        assertFalse(vm.sendingNow.value)
-        running.value = setOf(1L, 2L)
-        assertTrue(vm.sendingNow.value)
-        running.value = emptySet()
-        assertFalse(vm.sendingNow.value)
-    }
 
     // The core picks an attempt's due messages once, at its start, so a row that falls due mid-attempt isn't this
     // attempt's: the time stays the attempt's start until the attempt ends (#1314 review).
@@ -192,5 +169,28 @@ class OutboxViewModelSendingTest {
         ticking = true
         compose.waitForIdle()
         assertTrue(seen.last() > start)
+    }
+}
+
+/** The view model follows the senders' running accounts for its own account only. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class OutboxViewModelSendingTest {
+    @Before
+    fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
+
+    @After
+    fun tearDown() = Dispatchers.resetMain()
+
+    @Test
+    fun sendingNowFollowsTheAccountsOwnAttempt() {
+        val running = MutableStateFlow(setOf(1L))
+        val vm = OutboxViewModel(FakeOutboxCore(), emptyFlow(), 1, TestUndoClock(1_000), running)
+        assertTrue(vm.sendingNow.value)
+        running.value = setOf(2L)
+        assertFalse(vm.sendingNow.value)
+        running.value = setOf(1L, 2L)
+        assertTrue(vm.sendingNow.value)
+        running.value = emptySet()
+        assertFalse(vm.sendingNow.value)
     }
 }
