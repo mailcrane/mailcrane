@@ -663,7 +663,7 @@ fn an_encrypted_message_is_never_read_as_unencrypted() {
         assert!(
             matches!(
                 read_unencrypted(&message(name), &[&alice_public()]),
-                Err(MessageError::Unsupported { .. })
+                Err(MessageError::EncryptedInside)
             ),
             "{name}"
         );

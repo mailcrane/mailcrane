@@ -81,9 +81,11 @@ pub enum MessageError {
     /// part-way (the integrity check, MDC or AEAD, didn't hold).
     #[error("the encrypted data is damaged or was changed")]
     Integrity,
-    /// Encrypted data inside a message that was read as not encrypted, or
-    /// inside an encryption already opened (#1656 review): nothing writes
-    /// that, and its ciphertext is never returned as plaintext.
+    /// Encrypted data in a message read as not encrypted (at its top, or
+    /// under a compressed or signed layer), or inside an encryption already
+    /// opened (#1656 review). Its ciphertext is never returned as plaintext.
+    /// Nothing writes encrypted data under a signature or inside another
+    /// encryption.
     #[error("the message holds encrypted data inside")]
     EncryptedInside,
     /// Something this version doesn't support (such as BZip2 compression).
@@ -353,7 +355,8 @@ fn passphrase_only(esk: &[Esk]) -> bool {
 /// Only integrity-protected encryption is read (SEIPD v1 with MDC, or v2):
 /// the old malleable kind is refused as [`MessageError::Integrity`]. A
 /// message sealed only with a password is [`MessageError::PassphraseOnly`],
-/// whatever keys are given.
+/// whatever keys are given. Encrypted data again inside the plaintext, under
+/// any compressed or signed layer, is [`MessageError::EncryptedInside`].
 pub fn decrypt(
     message: &[u8],
     secret_keys: &[&SecretKeyMaterial],
@@ -387,16 +390,17 @@ pub fn decrypt(
 /// `verifiers` (binary transferable public keys) as [`decrypt`] checks the
 /// ones inside an encryption, under the same size and compression limits.
 ///
-/// An encrypted message is refused as [`MessageError::Unsupported`], and no
-/// plaintext comes back: [`decrypt`] is the way to read one.
+/// Encrypted data, at the top or under any compressed or signed layer, is
+/// refused as [`MessageError::EncryptedInside`], and no plaintext comes back:
+/// [`decrypt`] is the way to read an encrypted message. Anything else this
+/// build can't read (such as BZip2 compression) is
+/// [`MessageError::Unsupported`].
 pub fn read_unencrypted(message: &[u8], verifiers: &[&[u8]]) -> Result<Unencrypted, MessageError> {
     check_size(message)?;
     let verifiers = parse_verifiers(verifiers)?;
     let msg = parse_message(message)?;
-    if msg.is_encrypted() {
-        return Err(MessageError::Unsupported {
-            what: "an encrypted message read without decrypting it",
-        });
+    if encrypted_inside(&msg) {
+        return Err(MessageError::EncryptedInside);
     }
     read_plaintext_signed(msg, &verifiers)
 }
@@ -624,11 +628,16 @@ fn encrypted_inside(msg: &Message<'_>) -> bool {
     }
 }
 
-/// A signed message whose signed data is compressed: rPGP opens that through
-/// `decompress` on the signed message.
+/// A signed message whose signed data is compressed, under any depth of
+/// signed layers: rPGP's `decompress` on the signed message goes down through
+/// them to it (#1656 review: stopping at the first left a compressed packet,
+/// encrypted data and all, to be read as the literal).
 fn is_signed_compressed(msg: &Message<'_>) -> bool {
     match msg {
-        Message::Signed { reader, .. } => reader.get_ref().is_compressed(),
+        Message::Signed { reader, .. } => {
+            let inner = reader.get_ref();
+            inner.is_compressed() || is_signed_compressed(inner)
+        }
         _ => false,
     }
 }

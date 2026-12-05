@@ -400,9 +400,9 @@ impl Walk<'_, '_> {
                                     }
                                     text(Zeroizing::new(read.plaintext().to_vec()))
                                 }
-                                // Encrypted data inside: refused, never shown. Anything else
-                                // (bzip2 compression, which this build lacks, too) is shown
-                                // as it came.
+                                // Encrypted data anywhere in it: refused, never shown.
+                                // Anything else (bzip2 compression, which this build lacks,
+                                // too) is shown as it came.
                                 Err(e @ MessageError::EncryptedInside) => {
                                     self.refuse(e);
                                     None

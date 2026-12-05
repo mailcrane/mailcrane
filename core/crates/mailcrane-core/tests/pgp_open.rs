@@ -923,6 +923,17 @@ fn an_unencrypted_block_that_cant_be_read_is_shown_as_it_came() {
     assert!(!shown.windows(10).any(|w| w == b"cut short "));
 }
 
+/// `packets` in a compressed data packet (RFC 9580 §5.6) with algorithm 0, uncompressed.
+fn uncompressed(packets: &[u8]) -> Vec<u8> {
+    let mut body = vec![0u8];
+    body.extend_from_slice(packets);
+    let len = u32::try_from(body.len()).unwrap();
+    let mut out = vec![0xC8, 0xFF]; // tag 8, new format, five-octet length
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
 #[test]
 fn an_encryption_inside_a_compressed_block_is_refused_not_shown_as_plain() {
     // #1656 review: a compressed packet (algorithm 0, RFC 9580 §5.6) around alice's encrypted
@@ -932,13 +943,7 @@ fn an_encryption_inside_a_compressed_block_is_refused_not_shown_as_plain() {
     ::pgp::armor::Dearmor::new(std::io::Cursor::new(message("encrypted-alice.asc")))
         .read_to_end(&mut encrypted)
         .unwrap();
-    let mut body = vec![0u8]; // uncompressed
-    body.extend_from_slice(&encrypted);
-    let len = u32::try_from(body.len()).unwrap();
-    let mut wrapped = vec![0xC8, 0xFF]; // tag 8, new format, five-octet length
-    wrapped.extend_from_slice(&len.to_be_bytes());
-    wrapped.extend_from_slice(&body);
-    let opened = open_without_secrets(&inline(&armored(&wrapped)));
+    let opened = open_without_secrets(&inline(&armored(&uncompressed(&encrypted))));
     assert_eq!(
         opened.status.encryption,
         Encryption::CannotDecrypt(CannotDecrypt::Unsupported)
@@ -999,19 +1004,38 @@ fn an_encryption_under_a_one_pass_signature_is_refused_not_shown_as_plain() {
         }
     }
     assert_eq!(replaced, 1);
-    let opened = open_without_secrets(&inline(&armored(&binary)));
-    assert_eq!(
-        opened.status.encryption,
-        Encryption::CannotDecrypt(CannotDecrypt::Unsupported)
-    );
-    assert!(opened.content.is_none());
-    // Inside an encryption, too.
-    let opened = open_two_signed(&encrypted_to_alice(&binary), false);
-    assert_eq!(
-        opened.status.encryption,
-        Encryption::CannotDecrypt(CannotDecrypt::Unsupported)
-    );
-    assert!(opened.content.is_none());
+    // Deeper: a one-pass signature over a compressed packet holding another one-pass signature
+    // over a compressed packet holding the encryption.
+    let nested = {
+        let packets: Vec<Packet> = PacketParser::new(std::io::BufReader::new(signed.as_slice()))
+            .map(Result::unwrap)
+            .collect();
+        let mut ops = Vec::new();
+        packets[0].to_writer(&mut ops).unwrap();
+        let mut sig = Vec::new();
+        packets[2].to_writer(&mut sig).unwrap();
+        let mut literal = Vec::new();
+        packets[1].to_writer(&mut literal).unwrap();
+        let layer = |inside: &[u8]| [ops.as_slice(), &uncompressed(inside), &sig].concat();
+        layer(&layer(&encrypted_to_alice(&literal)))
+    };
+    for (what, block) in [("one-pass", &binary), ("nested", &nested)] {
+        let opened = open_without_secrets(&inline(&armored(block)));
+        assert_eq!(
+            opened.status.encryption,
+            Encryption::CannotDecrypt(CannotDecrypt::Unsupported),
+            "{what}"
+        );
+        assert!(opened.content.is_none(), "{what}");
+        // Inside an encryption, too.
+        let opened = open_two_signed(&encrypted_to_alice(block), false);
+        assert_eq!(
+            opened.status.encryption,
+            Encryption::CannotDecrypt(CannotDecrypt::Unsupported),
+            "{what}"
+        );
+        assert!(opened.content.is_none(), "{what}");
+    }
 }
 
 #[test]
