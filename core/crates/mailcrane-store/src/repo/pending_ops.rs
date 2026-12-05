@@ -1950,7 +1950,8 @@ impl Store {
 
     /// Takes `messages` out of the action without touching their rows (#541):
     /// the ones of a half-done action already finished after a renumber, so
-    /// the rest can be dropped and reported. Returns the ids it took out.
+    /// the rest can be dropped and reported. A draft going with one of their
+    /// copies goes too (#1476). Returns the ids it took out.
     pub fn drop_op_messages(
         &self,
         op: OpId,
@@ -1959,6 +1960,9 @@ impl Store {
         let tx = self.write_tx()?;
         let mut dropped = Vec::new();
         for m in messages {
+            // Finished on the server: a draft going with its copy goes now
+            // (#1476), before the row that ties it to the op does.
+            super::drafts::retire_message_in_tx(&tx, op.0, m.0)?;
             let n = tx.execute(
                 "DELETE FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2",
                 params![op.0, m.0],

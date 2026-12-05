@@ -387,13 +387,13 @@ pub async fn upload_drafts(
     now: i64,
 ) -> Result<UploadReport, SyncError> {
     let mut report = UploadReport::default();
-    // Not one whose copy is being deleted or moved away: the draft goes with
-    // that copy once the op is done (#1476).
-    let retiring = store.retiring_drafts(account)?;
+    // Not one whose copy a queued delete or move holds (#1476): the draft
+    // goes with that copy once the op is done or, edited since, uploads then.
+    let held = store.held_drafts(account)?;
     let pending: Vec<Draft> = store
         .list_drafts(account)?
         .into_iter()
-        .filter(|d| d.dirty && !retiring.contains(&d.id))
+        .filter(|d| d.dirty && !held.contains(&d.id))
         .collect();
     if pending.is_empty() {
         return Ok(report);
@@ -416,6 +416,10 @@ pub async fn upload_drafts(
         let Some(draft) = store.get_draft(draft.id)? else {
             continue;
         };
+        // Deleted or moved away since the list was read (#1476).
+        if store.held_drafts(account)?.contains(&draft.id) {
+            continue;
+        }
         // A draft that can't be built (or encrypted, #527) waits on its own:
         // the drafts after it still go.
         let message = match message_bytes(store, &draft, now) {
@@ -548,6 +552,25 @@ async fn upload_one(
             .filter(|uid| !before.contains(uid) && !others.contains(uid))
             .max(),
     };
+
+    // Its copy deleted or moved away while this ran (#1476): the draft goes
+    // with that copy once the op is done, so the copy just added goes now,
+    // and the old one is left to the op.
+    if store
+        .retiring_drafts(draft.account_id)
+        .map_err(store_error)?
+        .contains(&draft.id)
+    {
+        if let Some(uid) = new_uid {
+            session
+                .uid_store_flag(&[uid], SystemFlag::Deleted, true)
+                .await?;
+            if session.supports_uid_expunge() {
+                session.uid_expunge(&[uid]).await?;
+            }
+        }
+        return Ok(kept);
+    }
 
     let stale: Vec<u32> = before
         .iter()

@@ -310,6 +310,13 @@ async fn undo_keeps_a_version_saved_on_another_device() {
     crate::outbox::undo_send(&store, queued, NOW + 1)
         .expect("undo")
         .expect("in time");
+    // As a sync does: the queued expunge of the old copy first, then the
+    // upload, which waits for it (#1476).
+    let mut session = connect(&imap).await;
+    replay(&store, &mut session, &Events::default(), account, NOW + 2)
+        .await
+        .expect("replay");
+    session.logout().await;
     let report = upload(&imap, &store, account, NOW + 2).await;
     assert_eq!(report.conflicts, 1);
 
@@ -1009,8 +1016,14 @@ async fn a_draft_deleted_from_the_drafts_list_stays_deleted() {
         assert!(drafts.is_empty(), "edited: {edited}: {drafts:?}");
         let trash = copies_in(&imap, "Trash").await;
         assert_eq!(trash.len(), 1, "edited: {edited}");
-        assert!(trash[0].contains("From another device"), "the local edit is dropped");
-        assert!(store.list_drafts(account).expect("list").is_empty(), "edited: {edited}");
+        assert!(
+            trash[0].contains("From another device"),
+            "the local edit is dropped"
+        );
+        assert!(
+            store.list_drafts(account).expect("list").is_empty(),
+            "edited: {edited}"
+        );
     }
 }
 
@@ -1060,6 +1073,39 @@ async fn undoing_the_delete_keeps_the_draft() {
     assert!(live[0].contains("Finished here"));
 }
 
+/// Edited from Local drafts after its copy was deleted (#1476 review): the
+/// draft stays, nothing uploads while the delete holds the copy, so the old
+/// copy still reaches Trash, and the edit uploads after it. With Undo instead,
+/// the edit replaces the copy in Drafts.
+#[tokio::test]
+async fn a_draft_edited_after_its_copy_is_deleted_uploads_after_the_delete() {
+    for undone in [false, true] {
+        let (imap, store, account, message, id) = opened_from_drafts(true).await;
+        act(&store, message, crate::actions::Action::Delete);
+        let mut fields = store.get_draft(id).expect("read").expect("kept").fields;
+        fields.body = "Still writing".into();
+        save_draft(&store, account, Some(id), &fields, NOW + 3).expect("saved");
+        let report = upload(&imap, &store, account, NOW + 4).await;
+        assert_eq!(report.uploaded, 0, "undone: {undone}");
+        if undone {
+            assert!(crate::actions::undo(&store, message, &Events::default()).expect("undo"));
+        }
+        replay_and_upload(&imap, &store, account, NOW + 10).await;
+        let drafts = copies_in(&imap, "Drafts").await;
+        assert_eq!(drafts.len(), 1, "undone: {undone}");
+        assert!(drafts[0].contains("Still writing"), "undone: {undone}");
+        let trash = copies_in(&imap, "Trash").await;
+        assert_eq!(trash.len(), usize::from(!undone), "undone: {undone}");
+        let kept: Vec<DraftId> = store
+            .list_drafts(account)
+            .expect("list")
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(kept, vec![id], "undone: {undone}");
+    }
+}
+
 /// A move to another folder, Archive, and a delete for good (no Trash, so
 /// an expunge) out of Drafts retire the draft too (#1476).
 #[tokio::test]
@@ -1091,7 +1137,10 @@ async fn moving_archiving_or_expunging_a_draft_retires_it() {
             _ => 0,
         };
         assert_eq!(elsewhere, usize::from(case != "expunge"), "{case}");
-        assert!(store.list_drafts(account).expect("list").is_empty(), "{case}");
+        assert!(
+            store.list_drafts(account).expect("list").is_empty(),
+            "{case}"
+        );
     }
 }
 

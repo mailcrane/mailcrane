@@ -3,8 +3,8 @@
 //! upload sends it meanwhile. An Undo, a refusal or a folder reset keeps it.
 
 use mailcrane_store::{
-    AccountId, DraftFields, DraftId, Flags, FolderId, FolderRole, MessageId, NewAccount,
-    NewFolder, NewMessageHeader, NewOp, OpKind, OpMessage, Security, ServerCopy, Store,
+    AccountId, DraftFields, DraftId, Flags, FolderId, FolderRole, MessageId, NewAccount, NewFolder,
+    NewMessageHeader, NewOp, OpKind, OpMessage, Security, ServerCopy, Store,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -68,7 +68,11 @@ fn fields(body: &str) -> DraftFields {
 
 impl Fixture {
     /// A synced message in Drafts at `uid` with `mid`, and a clean draft that owns it.
-    fn opened(&self, uid: u32, mid: &str) -> Result<(MessageId, DraftId), Box<dyn std::error::Error>> {
+    fn opened(
+        &self,
+        uid: u32,
+        mid: &str,
+    ) -> Result<(MessageId, DraftId), Box<dyn std::error::Error>> {
         let message = self.message(uid, mid)?;
         let draft = self.store.import_draft(
             self.account,
@@ -110,7 +114,10 @@ impl Fixture {
         })?)
     }
 
-    fn to_trash(&self, messages: &[(MessageId, u32)]) -> Result<mailcrane_store::OpId, Box<dyn std::error::Error>> {
+    fn to_trash(
+        &self,
+        messages: &[(MessageId, u32)],
+    ) -> Result<mailcrane_store::OpId, Box<dyn std::error::Error>> {
         let messages: Vec<OpMessage> = messages
             .iter()
             .map(|(message_id, uid)| OpMessage {
@@ -133,7 +140,12 @@ impl Fixture {
     }
 
     fn ids(&self) -> Result<Vec<DraftId>, Box<dyn std::error::Error>> {
-        Ok(self.store.list_drafts(self.account)?.iter().map(|d| d.id).collect())
+        Ok(self
+            .store
+            .list_drafts(self.account)?
+            .iter()
+            .map(|d| d.id)
+            .collect())
     }
 }
 
@@ -235,7 +247,9 @@ fn undo_of_one_message_of_a_bulk_delete_keeps_that_draft() -> R {
 fn a_copy_without_a_known_uid_is_matched_by_its_message_id() -> R {
     let f = fixture()?;
     // Uploaded without UIDPLUS and a failed search: the draft knows its folder only.
-    let draft = f.store.create_draft(f.account, &fields("x"), "n1@example.org", NOW)?;
+    let draft = f
+        .store
+        .create_draft(f.account, &fields("x"), "n1@example.org", NOW)?;
     let version = f.store.get_draft(draft)?.ok_or("draft")?.version;
     f.store.draft_uploaded(draft, version, f.drafts, None)?;
     let (_, other_draft) = f.opened(3, "other@example.org")?;
@@ -289,7 +303,9 @@ fn an_edit_after_the_delete_keeps_the_draft() -> R {
     let f = fixture()?;
     let (message, draft) = f.opened(1, "a@example.org")?;
     let op = f.to_trash(&[(message, 1)])?;
-    assert!(f.store.update_draft(draft, &fields("still writing"), NOW + 2)?);
+    assert!(f
+        .store
+        .update_draft(draft, &fields("still writing"), NOW + 2)?);
     assert!(f.store.retiring_drafts(f.account)?.is_empty());
     f.store.complete_op(op, true)?;
     assert_eq!(f.ids()?, vec![draft]);
@@ -316,6 +332,123 @@ fn saving_what_is_stored_changes_nothing() -> R {
     assert!(after.dirty);
     assert_eq!(after.version, before.version + 1);
     assert_eq!(after.updated_at, NOW + 6);
-    assert!(!f.store.update_draft(DraftId(9_999), &changed, NOW)?, "unknown id");
+    assert!(
+        !f.store.update_draft(DraftId(9_999), &changed, NOW)?,
+        "unknown id"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_half_done_op_retires_the_drafts_of_the_messages_it_finished() -> R {
+    // #1476 review: finish_half_done drops the finished messages of an op it
+    // can't finish whole; their drafts go then, the rest's with the op.
+    let f = fixture()?;
+    let (a, _) = f.opened(1, "a@example.org")?;
+    let (b, b_draft) = f.opened(2, "b@example.org")?;
+    let op = f.to_trash(&[(a, 1), (b, 2)])?;
+    assert_eq!(f.store.drop_op_messages(op, &[a])?, vec![a]);
+    assert_eq!(f.ids()?, vec![b_draft]);
+    f.store.complete_op(op, true)?;
+    assert!(f.ids()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_copy_without_a_known_uid_is_not_matched_beside_another_with_its_id() -> R {
+    // #1476 review: deleting an older copy with the same Message-ID, left
+    // in Drafts, isn't deleting the draft whose own copy's UID is unknown.
+    let f = fixture()?;
+    let draft = f
+        .store
+        .create_draft(f.account, &fields("x"), "n1@example.org", NOW)?;
+    let version = f.store.get_draft(draft)?.ok_or("draft")?.version;
+    f.store.draft_uploaded(draft, version, f.drafts, None)?;
+    let older = f.message(6, "n1@example.org")?;
+    f.message(7, "n1@example.org")?;
+    let op = f.to_trash(&[(older, 6)])?;
+    assert!(f.store.retiring_drafts(f.account)?.is_empty());
+    assert!(f.store.held_drafts(f.account)?.is_empty());
+    f.store.complete_op(op, true)?;
+    assert_eq!(f.ids()?, vec![draft]);
+    Ok(())
+}
+
+#[test]
+fn a_draft_edited_after_the_delete_is_held_until_the_op_is_done() -> R {
+    // #1476 review: an edit keeps the draft, and no upload replaces the copy
+    // the op holds until it is done.
+    let f = fixture()?;
+    let (message, draft) = f.opened(1, "a@example.org")?;
+    f.opened(2, "b@example.org")?;
+    let op = f.to_trash(&[(message, 1)])?;
+    assert_eq!(f.store.held_drafts(f.account)?, vec![draft]);
+    assert!(f
+        .store
+        .update_draft(draft, &fields("still writing"), NOW + 2)?);
+    assert_eq!(f.store.held_drafts(f.account)?, vec![draft]);
+    assert!(f.store.retiring_drafts(f.account)?.is_empty());
+    f.store.complete_op(op, true)?;
+    assert!(f.store.held_drafts(f.account)?.is_empty());
+    assert_eq!(f.ids()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn saving_what_is_stored_still_sends_a_waiting_draft_now() -> R {
+    // #1476 review: no new version, but a dirty draft in back-off goes at once.
+    let f = fixture()?;
+    let draft = f
+        .store
+        .create_draft(f.account, &fields("x"), "n1@example.org", NOW)?;
+    f.store.defer_draft(draft, 5, NOW + 3_600)?;
+    let before = f.store.get_draft(draft)?.ok_or("draft")?;
+    assert!(f.store.update_draft(draft, &before.fields, NOW + 10)?);
+    let after = f.store.get_draft(draft)?.ok_or("draft")?;
+    assert_eq!(
+        (after.version, after.attempts, after.next_attempt_at),
+        (before.version, 0, NOW + 10)
+    );
+    Ok(())
+}
+
+#[test]
+fn files_are_compared_by_name_type_and_bytes() -> R {
+    let f = fixture()?;
+    let file = |name: &str, bytes: &[u8]| mailcrane_store::DraftAttachment {
+        filename: name.into(),
+        mime_type: "text/plain".into(),
+        bytes: bytes.to_vec(),
+    };
+    let mut with_file = fields("x");
+    with_file.attachments = vec![file("a.txt", b"one")];
+    let draft = f
+        .store
+        .create_draft(f.account, &with_file, "n1@example.org", NOW)?;
+    let version = f.store.get_draft(draft)?.ok_or("draft")?.version;
+    assert!(f.store.update_draft(draft, &with_file, NOW + 1)?);
+    assert_eq!(
+        f.store.get_draft(draft)?.ok_or("draft")?.version,
+        version,
+        "same file"
+    );
+    let changes = [
+        vec![file("a.txt", b"two")],
+        vec![file("b.txt", b"two")],
+        vec![file("b.txt", b"two"), file("c.txt", b"")],
+        Vec::new(),
+    ];
+    for (step, files) in changes.into_iter().enumerate() {
+        let mut next = fields("x");
+        next.attachments = files.clone();
+        assert!(f.store.update_draft(draft, &next, NOW + 2)?);
+        let stored = f.store.get_draft(draft)?.ok_or("draft")?;
+        assert_eq!(
+            stored.version,
+            version + 1 + i64::try_from(step)?,
+            "step {step}"
+        );
+        assert_eq!(stored.fields.attachments, files, "step {step}");
+    }
     Ok(())
 }
