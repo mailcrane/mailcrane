@@ -43,6 +43,26 @@ fn dmarc_pass_is_verified() {
     );
 }
 
+/// #1263: a DKIM pass from another tenant of `github.io` doesn't make a
+/// message from `alice.github.io` Verified (no DMARC result); the tenant's
+/// own signature does.
+#[test]
+fn another_tenants_signature_on_github_io_is_not_verified() {
+    let verdict_for = |d: &str| {
+        let m = format!(
+            "Authentication-Results: mx1.example.org; dkim=pass header.d={d}; dmarc=none\r\n\
+             {RECEIVED}From: Alice <alice@alice.github.io>\r\nTo: a@example.org\r\n\
+             Subject: Hi\r\n\r\nHello\r\n"
+        );
+        sender_check(&parse_message(m.as_bytes()).expect("parses"), None).verdict
+    };
+    assert_eq!(
+        verdict_for("mallory.github.io"),
+        Some(AuthVerdict::NotVerified)
+    );
+    assert_eq!(verdict_for("alice.github.io"), Some(AuthVerdict::Verified));
+}
+
 #[test]
 fn dmarc_fail_is_failed() {
     let c = check(
@@ -166,6 +186,8 @@ fn fixtures_show_the_expected_chip() {
         ("auth-dkim-own-tenant", Some(Verified)),
         ("auth-dkim-other-dyndns-tenant", Some(NotVerified)),
         ("auth-dkim-own-dyndns-tenant", Some(Verified)),
+        ("auth-dkim-other-psl-tenant", Some(NotVerified)),
+        ("auth-dkim-own-psl-tenant", Some(Verified)),
         ("auth-forged-below", Some(NotVerified)),
         ("auth-forged-foreign", Some(Failed)),
         ("auth-no-received", None),

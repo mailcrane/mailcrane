@@ -44,6 +44,7 @@ fn words(word: &str) -> SearchFilter {
         account_name: None,
         folder: None,
         folder_name: None,
+        folder_role: None,
         fts: Some(format!("\"{word}\"")),
         unread: false,
         flagged: false,

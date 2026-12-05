@@ -20,16 +20,17 @@
 //! Known gaps: the list holds the common hosting, dynamic-DNS and
 //! free-subdomain suffixes (DuckDNS, No-IP, DynDNS, Shopify, ngrok and
 //! others, #1257), not the whole private section of the Public Suffix List.
-//! The other private suffixes under a listed TLD (`pythonanywhere.com`)
-//! count as ordinary registrable domains, so two sites under one of them
-//! are one registrant. Under a TLD we don't list (`github.io`) there's no
-//! registrable domain, but `auth::org_domain` still merges the tenants
-//! (#1263). Shared domains the list doesn't name at all (FreeDNS's
+//! `auth::org_domain` now reads the whole list, vendored in this crate
+//! (#1263), so the sender, link and display-name checks keep
+//! `alice.github.io` and `mallory.github.io` apart. [`known_registrable_domain`]
+//! still reads only the lists here: the other private suffixes under a
+//! listed TLD (`pythonanywhere.com`) count as ordinary registrable domains
+//! for it, so two sites under one of them are one registrant, and under a
+//! TLD we don't list (`github.io`) it names no registrable domain at all.
+//! Shared domains the Public Suffix List doesn't name at all (FreeDNS's
 //! `mooo.com`) stay one registrant whatever we do. Blogger's country
 //! domains (`blogspot.de`, `blogspot.co.uk`) left the list, which keeps
-//! only `blogspot.com`, so they aren't here either (#1252). Bundling the
-//! Public Suffix List would close the first two gaps; that's a new
-//! dependency (the maintainer's call).
+//! only `blogspot.com`, so they aren't here either (#1252).
 
 /// Public suffixes with two labels that are common in mail. A domain
 /// directly under one of these is an organisational domain of its own.

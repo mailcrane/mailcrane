@@ -54,6 +54,7 @@ fn header(folder_id: FolderId, uid: u32) -> NewMessageHeader {
         keywords_json: "[]".into(),
         has_attachments: false,
         snippet: String::new(),
+        attachment_names: None,
     }
 }
 
@@ -1740,6 +1741,7 @@ fn every_reader_agrees_on_a_hidden_copy() -> R {
             account_name: None,
             folder: None,
             folder_name: None,
+            folder_role: None,
             fts: None,
             unread: false,
             flagged: false,

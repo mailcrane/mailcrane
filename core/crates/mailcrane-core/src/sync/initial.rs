@@ -625,7 +625,8 @@ pub(crate) fn save_opened_body(
 /// A downloaded message parsed for storing.
 pub(crate) struct ParsedBody {
     snippet: String,
-    attachments: Vec<NewAttachment>,
+    /// `None` if the message couldn't be parsed: its list is unknown.
+    attachments: Option<Vec<NewAttachment>>,
     /// Plain text, or text derived from the HTML: indexed for search.
     body_text: String,
 }
@@ -650,20 +651,31 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
             // A plain part holding an HTML document is indexed by its
             // visible text, not its tags (#1246).
             let readable = parsed.readable_text();
+            // PGP/MIME's own parts (the control part and the ciphertext, a signature) are no
+            // files of the user's (#1427): a paperclip for them would show on every encrypted
+            // or signed message. What's inside the encryption is never stored, so an encrypted
+            // message's own attachments are listed only when it's opened.
+            let protocol = if mentions_pgp(raw) {
+                mailcrane_mime::protected::protocol_part_ids(raw)
+            } else {
+                Vec::new()
+            };
             ParsedBody {
-                // An encrypted message's parts are its outer, encrypted ones.
-                attachments: parsed
-                    .attachments
-                    .into_iter()
-                    .map(|a| NewAttachment {
-                        part_id: a.part_id,
-                        filename: a.filename,
-                        mime_type: a.mime_type,
-                        size: i64::try_from(a.size).unwrap_or(i64::MAX),
-                        content_id: a.content_id,
-                        is_inline: a.disposition == Disposition::Inline,
-                    })
-                    .collect(),
+                attachments: Some(
+                    parsed
+                        .attachments
+                        .into_iter()
+                        .filter(|a| !protocol.contains(&a.part_id))
+                        .map(|a| NewAttachment {
+                            part_id: a.part_id,
+                            filename: a.filename,
+                            mime_type: a.mime_type,
+                            size: i64::try_from(a.size).unwrap_or(i64::MAX),
+                            content_id: a.content_id,
+                            is_inline: a.disposition == Disposition::Inline,
+                        })
+                        .collect(),
+                ),
                 snippet: if encrypted {
                     String::new()
                 } else {
@@ -680,7 +692,7 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
             tracing::warn!(message = message.0, %error, "message could not be parsed");
             ParsedBody {
                 snippet: String::new(),
-                attachments: Vec::new(),
+                attachments: None,
                 body_text: String::new(),
             }
         }
@@ -736,6 +748,12 @@ fn repair_snippet(store: &Store, id: MessageId) -> Result<(), mailcrane_store::S
 /// The armor header of an OpenPGP message (RFC 9580 §6.2).
 pub(crate) const ARMOR_MESSAGE: &str = "-----BEGIN PGP MESSAGE-----";
 
+/// Whether `raw` says "pgp" anywhere, in any case: every PGP/MIME content type and armor line
+/// does, so without it the message isn't parsed a second time.
+fn mentions_pgp(raw: &[u8]) -> bool {
+    raw.windows(3).any(|w| w.eq_ignore_ascii_case(b"pgp"))
+}
+
 /// Whether `raw` is an OpenPGP-encrypted message: PGP/MIME (RFC 3156 §4), an
 /// inline encrypted block, or one whose PGP/MIME structure is malformed. The
 /// one test for it: sync, drafts and replies (#527) all use it, so a broken
@@ -745,7 +763,7 @@ pub(crate) fn is_encrypted(raw: &[u8]) -> bool {
     use mailcrane_mime::protected::{protection, InlineKind, Protection, ProtectionError};
     // Every one of these says "pgp" somewhere (a content type or the armor):
     // without it, skip parsing the message a second time.
-    if !raw.windows(3).any(|w| w.eq_ignore_ascii_case(b"pgp")) {
+    if !mentions_pgp(raw) {
         return false;
     }
     match protection(raw) {
@@ -778,7 +796,7 @@ fn store_body_parts(
                 raw,
                 fetched_at,
                 &parsed.snippet,
-                &parsed.attachments,
+                parsed.attachments.as_deref(),
             )? && store.index_body_text(message, &parsed.body_text)?
         }
         // One transaction, so the search text can't land on another
@@ -790,7 +808,7 @@ fn store_body_parts(
                 raw,
                 fetched_at,
                 snippet: &parsed.snippet,
-                attachments: &parsed.attachments,
+                attachments: parsed.attachments.as_deref(),
                 body_text: &parsed.body_text,
             },
         )?,

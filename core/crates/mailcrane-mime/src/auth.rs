@@ -341,33 +341,31 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
             && GENERIC_SECOND_LABELS.contains(&sld))
 }
 
-/// The organisational domain of `domain` (RFC 7489 §3.2), approximated
-/// without the full Public Suffix List and failing closed (#1167): the last
-/// two labels, or three under a multi-part public suffix (see
-/// [`is_multi_part_suffix`]), so `a.com.pl` and `b.com.pl` differ.
-/// Lowercase, without a trailing dot. An IP address is its own organisation,
-/// whole (`10.0.0.1` and `192.168.0.1` don't share `0.1`). Under a shared
-/// hosting suffix in [`crate::org::HOSTING_SUFFIXES`] the organisation is
-/// the label above it plus the suffix (`alice.herokuapp.com`, so
-/// `mallory.herokuapp.com` differs, #1191); the suffix alone is its own,
-/// and never aligns ([`dkim_aligned`]). Below a suffix in
-/// [`crate::org::NESTED_HOSTING_SUFFIXES`] (`*.run.app`, regional
+/// The organisational domain of `domain` (RFC 7489 §3.2): its public suffix
+/// plus one label, failing closed. Lowercase, without a trailing dot. The
+/// suffix is the longer of two answers (#1263): the vendored Public Suffix
+/// List's, ICANN and private sections, wildcard and exception rules
+/// (`alice.github.io` and `mallory.github.io` differ), and the hand lists'
+/// (#1167, #1191): a multi-part suffix (see [`is_multi_part_suffix`]), so
+/// `a.com.pl` and `b.com.pl` differ even where the list has no rule, or a
+/// shared hosting suffix in [`crate::org::HOSTING_SUFFIXES`]
+/// (`alice.herokuapp.com`). A name that is itself a suffix is its own
+/// organisation, and never aligns ([`dkim_aligned`]). An IP address is its
+/// own organisation, whole (`10.0.0.1` and `192.168.0.1` don't share
+/// `0.1`). The suffix is read on the labels after the last empty one, so a
+/// name whose organisation would take in an empty label (`a..github.io`,
+/// `.github.io`) is its own organisation, whole; one whose empty label lies
+/// further left keeps the usual answer (`a..example.com` gives
+/// `example.com`). Below a
+/// suffix in [`crate::org::NESTED_HOSTING_SUFFIXES`] (`*.run.app`, regional
 /// `amazonaws.com` names), where a tenant may start deeper, each host is its
 /// own organisation, failing closed.
 ///
-/// Known gaps, closed only by bundling the Public Suffix List (a new
-/// dependency, the maintainer's call):
-/// - Suffixes that aren't listed count as ordinary domains, so two
-///   registrants under one of them are one organisation: private-section
-///   ones not in [`crate::org::HOSTING_SUFFIXES`] (`github.io`,
-///   `synology.me`), shared domains the list doesn't name at all (FreeDNS's
-///   `mooo.com`, which even the list wouldn't close), regional or uncommon
-///   ICANN ones (`waw.pl`, `gr.jp`, `msk.ru`, `geek.nz`), and wildcard ones
-///   with three labels (`*.sch.uk`: every school under one local authority,
-///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation). The
-///   dynamic-DNS rules under a TLD we don't list (`ngrok.io`, `ddns.me`)
-///   are listed, so their tenants are apart (#1259 review); the rest of the
-///   private section under such TLDs isn't (#1263).
+/// Known gaps:
+/// - Shared domains the Public Suffix List doesn't name at all (FreeDNS's
+///   `mooo.com`) count as ordinary domains, so two registrants under one
+///   are one organisation. So do the ones that have left the list
+///   (Blogger's country domains such as `blogspot.de`, #1252).
 /// - The other way round, fail closed: a registrant whose own domain is a
 ///   generic label under a two-letter TLD (`id.me`) counts as a suffix, so
 ///   each of its hosts is an organisation of its own. Its DKIM signature
@@ -402,21 +400,46 @@ pub fn org_domain(domain: &str) -> String {
     if crate::org::under_nested_hosting(&d) {
         return d;
     }
-    if let Some(s) = crate::org::hosting_suffix_of(&d) {
-        let above = d.strip_suffix(s).and_then(|r| r.strip_suffix('.'));
-        return match above.and_then(|r| r.rsplit('.').next()) {
-            Some(tenant) if !tenant.is_empty() => format!("{tenant}.{s}"),
-            _ => d,
-        };
-    }
     let labels: Vec<&str> = d.split('.').collect();
     let n = labels.len();
-    let take = if n >= 3 && is_multi_part_suffix(&labels[n - 2..].join(".")) {
-        3
-    } else {
-        2
+    // The suffix by the hand lists: a hosting suffix, a multi-part one, or
+    // the TLD.
+    let hand = match crate::org::hosting_suffix_of(&d) {
+        Some(s) => s.split('.').count(),
+        None if labels
+            .get(n.saturating_sub(2)..)
+            .is_some_and(|l| l.len() == 2 && is_multi_part_suffix(&l.join("."))) =>
+        {
+            2
+        }
+        None => 1,
     };
-    labels[n.saturating_sub(take)..].join(".")
+    // The Public Suffix List's, read on the labels after the last empty
+    // one (#1263). The longer of the two wins, so neither ever merges what
+    // the other splits.
+    let tail = d.rsplit_once("..").map_or(d.as_str(), |(_, t)| t);
+    let listed = crate::psl::public_suffix_len(tail.trim_start_matches('.')).unwrap_or(0);
+    let take = hand.max(listed).saturating_add(1).min(n);
+    // A malformed name (`a..github.io`) is its own organisation, whole.
+    let Some(org) = labels.get(n.saturating_sub(take)..) else {
+        return d;
+    };
+    if org.iter().any(|l| l.is_empty()) {
+        return d;
+    }
+    org.join(".")
+}
+
+/// Whether an organisational domain from [`org_domain`] is a bare public
+/// suffix, which is many registrants and never one organisation: a TLD, a
+/// multi-part suffix, one of [`crate::org`]'s listed suffixes, any suffix
+/// in the Public Suffix List (`github.io`, #1263), or a malformed name.
+pub fn is_public_suffix(org: &str) -> bool {
+    let o = org.trim_end_matches('.').to_ascii_lowercase();
+    !o.contains('.')
+        || is_multi_part_suffix(&o)
+        || crate::org::is_listed_suffix(&o)
+        || crate::psl::public_suffix_len(&o).is_none_or(|k| k >= o.split('.').count())
 }
 
 /// Whether a DKIM signing domain is aligned with the From domain: the same
@@ -424,9 +447,7 @@ pub fn org_domain(domain: &str) -> String {
 /// public suffix never aligns, a shared hosting suffix included (#1191).
 pub fn dkim_aligned(dkim_domain: &str, from_domain: &str) -> bool {
     let (d, f) = (org_domain(dkim_domain), org_domain(from_domain));
-    let is_suffix =
-        |o: &str| !o.contains('.') || is_multi_part_suffix(o) || crate::org::is_listed_suffix(o);
-    !d.is_empty() && d == f && !is_suffix(&d)
+    !d.is_empty() && d == f && !is_public_suffix(&d)
 }
 
 /// The `by` host of a Received header value (RFC 5321 §4.4), lowercase.
@@ -559,10 +580,7 @@ pub fn trusted_results_with<'a>(
     let provider = org_domain(&received_by(provider_host?)?);
     // A bare public suffix (`com`, `com.pl`, `herokuapp.com`) is many
     // registrants, never one provider (#1167, #1191).
-    if !provider.contains('.')
-        || is_multi_part_suffix(&provider)
-        || crate::org::is_listed_suffix(&provider)
-    {
+    if is_public_suffix(&provider) {
         return None;
     }
     // Skipping is anchored to the user's setting (lead's decision on the

@@ -10,7 +10,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use mailcrane_core::account::autoconfig::{
-    self as core, DiscoveredConfig, DiscoveryError, DnsResolver, RecordType,
+    self as core, DiscoveredConfig, DiscoveredJmap, DiscoveryError, DnsResolver, JmapSource,
+    RecordType,
 };
 
 use crate::account::{ConnectionSecurity, ServerConfig};
@@ -107,6 +108,39 @@ impl From<DiscoveredConfig> for DiscoveredSettings {
     }
 }
 
+/// Where a JMAP server was found (#1652).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum JmapSettingsSource {
+    /// `/.well-known/jmap` on the address's own domain.
+    WellKnown,
+    /// The domain's `_jmap._tcp` SRV record.
+    Srv,
+}
+
+/// A JMAP server found from the address, for the user to confirm: setup
+/// puts `session_url` in the JMAP server field and logs in with
+/// `add_account_jmap` as for one typed by hand.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DiscoveredJmapSettings {
+    pub session_url: String,
+    /// The host to show before any password is sent.
+    pub host: String,
+    pub source: JmapSettingsSource,
+}
+
+impl From<DiscoveredJmap> for DiscoveredJmapSettings {
+    fn from(j: DiscoveredJmap) -> Self {
+        Self {
+            session_url: j.session_url,
+            host: j.host,
+            source: match j.source {
+                JmapSource::WellKnown => JmapSettingsSource::WellKnown,
+                JmapSource::Srv => JmapSettingsSource::Srv,
+            },
+        }
+    }
+}
+
 /// Adapts the platform's blocking resolver to the core's async trait.
 pub(crate) struct ForeignDns(pub(crate) Option<Arc<dyn PlatformDns>>);
 
@@ -143,10 +177,33 @@ pub async fn discover_settings(
     .unwrap_or(Err(DiscoverError::Timeout))
 }
 
+/// Looks for a JMAP server for `email`'s domain (#1652): its
+/// `/.well-known/jmap`, asked without credentials, and its `_jmap._tcp` SRV
+/// record, within 20 seconds. `null`/`nil` when there is none, it took too
+/// long or `email` isn't an address. Apps run it next to
+/// [`discover_settings`] and offer JMAP first. The address itself is never
+/// sent anywhere.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn discover_jmap(
+    email: String,
+    dns: Option<Arc<dyn PlatformDns>>,
+) -> Option<DiscoveredJmapSettings> {
+    crate::worker::on_worker_thread(move || async move {
+        core::discover_jmap(&email, &ForeignDns(dns))
+            .await
+            .ok()
+            .map(Into::into)
+    })
+    .await
+    .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mailcrane_core::account::autoconfig::{discover_with, FetchError, HttpFetcher};
+    use mailcrane_core::account::autoconfig::{
+        discover_jmap_with, discover_with, FetchError, HttpFetcher, Probe,
+    };
     use std::sync::Mutex;
 
     struct NoHttp;
@@ -188,6 +245,7 @@ mod tests {
             match name.as_str() {
                 "_imaps._tcp.example.org" => Some(srv_answer(&name, 993, "imap.example.org")),
                 "_submissions._tcp.example.org" => Some(srv_answer(&name, 465, "smtp.example.org")),
+                "_jmap._tcp.example.org" => Some(srv_answer(&name, 443, "jmap.example.org")),
                 _ => None,
             }
         }
@@ -219,5 +277,55 @@ mod tests {
         );
         let none = ForeignDns(None);
         assert_eq!(none.query("example.org", RecordType::Mx).await, None);
+    }
+
+    /// Answers every probe with a 401, as a JMAP session resource does.
+    struct LockedJmap(Mutex<Vec<String>>);
+    impl HttpFetcher for LockedJmap {
+        fn get(&self, _: &url::Url) -> impl Future<Output = Result<Vec<u8>, FetchError>> + Send {
+            std::future::ready(Err(FetchError::NotFound))
+        }
+        fn probe(&self, url: &url::Url) -> impl Future<Output = Result<Probe, FetchError>> + Send {
+            self.0.lock().expect("lock").push(url.to_string());
+            let only_srv = url.host_str() == Some("jmap.example.org");
+            std::future::ready(if only_srv {
+                Ok(Probe {
+                    status: 401,
+                    location: None,
+                    body: Vec::new(),
+                })
+            } else {
+                Err(FetchError::NotFound)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_platform_resolver_feeds_jmap_srv_discovery() {
+        let platform = Arc::new(SrvDns(Mutex::new(Vec::new())));
+        let dns = ForeignDns(Some(platform.clone()));
+        let http = LockedJmap(Mutex::new(Vec::new()));
+        let found: DiscoveredJmapSettings = discover_jmap_with("ana@example.org", &http, &dns)
+            .await
+            .expect("found")
+            .into();
+        assert_eq!(found.source, JmapSettingsSource::Srv);
+        assert_eq!(found.host, "jmap.example.org");
+        assert_eq!(
+            found.session_url,
+            "https://jmap.example.org/.well-known/jmap"
+        );
+        let asked = platform.0.lock().expect("lock").clone();
+        assert!(
+            asked.contains(&("_jmap._tcp.example.org".to_owned(), 33)),
+            "{asked:?}"
+        );
+        let probed = http.0.lock().expect("lock").clone();
+        assert!(probed.iter().all(|u| !u.contains("ana")), "{probed:?}");
+    }
+
+    #[tokio::test]
+    async fn no_jmap_for_a_bad_address() {
+        assert_eq!(discover_jmap("not an address".into(), None).await, None);
     }
 }

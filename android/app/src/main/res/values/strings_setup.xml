@@ -6,4 +6,11 @@
     <string name="setup_use_app_password">Use an app password instead</string>
     <!-- The server's own words beside a refused setup (#885) -->
     <string name="setup_server_message">Message from the server: %1$s</string>
+    <!-- JMAP found from the address, offered first on the confirm step (#1652) -->
+    <string name="setup_auto_jmap_use">Use JMAP (recommended)</string>
+    <!-- Where the JMAP server was found: the domain's own website. %1$s is the email address's domain, such as
+         example.org. -->
+    <string name="setup_auto_jmap_source_well_known">From %1$s’s own website.</string>
+    <!-- The other choice beside JMAP when both were found (#1652) -->
+    <string name="setup_auto_imap_option">Use IMAP and SMTP</string>
 </resources>
