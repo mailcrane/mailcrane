@@ -66,10 +66,14 @@ fn open_without_secrets(
             on_file: true,
         })
         .collect();
-    let has_secret = rows.iter().any(|row| row.wrapped.is_some());
-    let mut secrets = || pgp::Secrets {
+    // Only a layer that may be for one of the user's secret keys waits for the key wrap; one for
+    // others is `NoSecretKey`, as it is once the key wrap is installed.
+    let mut secrets = |recipients: &pgp::Recipients| pgp::Secrets {
         keys: Vec::new(),
-        missing: has_secret.then_some(pgp::CannotDecrypt::Unsupported),
+        missing: rows
+            .iter()
+            .any(|row| row.wrapped.is_some() && pgp::may_be_for(recipients, &row.public_key))
+            .then_some(pgp::CannotDecrypt::Unsupported),
     };
     Ok(pgp::open_protected(raw, from, &keys, &mut secrets))
 }
@@ -118,6 +122,8 @@ pub enum CannotDecryptReason {
     Unsupported,
     /// One of the user's keys is damaged, and none of the others decrypts it.
     KeyDamaged,
+    /// It's encrypted only with a password, which this version can't open.
+    PassphraseOnly,
 }
 
 /// What the message's signature says.
@@ -188,6 +194,7 @@ impl From<pgp::CannotDecrypt> for CannotDecryptReason {
             C::OverLimit => Self::OverLimit,
             C::Unsupported => Self::Unsupported,
             C::KeyDamaged => Self::KeyDamaged,
+            C::PassphraseOnly => Self::PassphraseOnly,
         }
     }
 }

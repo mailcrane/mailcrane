@@ -171,7 +171,7 @@ impl World {
             on_file: true,
         }];
         let mut slot = Some(self.peer(email));
-        let mut secrets = || Secrets {
+        let mut secrets = |_: &pgp::Recipients| Secrets {
             keys: slot.take().into_iter().collect(),
             missing: None,
         };

@@ -593,6 +593,39 @@ pub(crate) fn revocation(key: &SignedSecretKey) -> pgp::packet::Signature {
         .unwrap()
 }
 
+/// Revokes every user id of `public` with a certification revocation (0x30)
+/// made by `secret`, its own key, as `gpg --edit-key revuid` does.
+fn revoke_user_ids(public: &mut SignedPublicKey, secret: &SignedSecretKey, password: &Password) {
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    for user in &mut public.details.users {
+        let mut config = SignatureConfig::v4(
+            SignatureType::CertRevocation,
+            secret.primary_key.algorithm(),
+            HashAlgorithm::Sha256,
+        );
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(
+                pgp::types::Timestamp::now(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        let sig = config
+            .sign_certification(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                password,
+                pgp::types::Tag::UserId,
+                &user.id,
+            )
+            .unwrap();
+        user.signatures.push(sig);
+    }
+}
+
 #[test]
 fn every_user_id_packet_is_listed_signed_or_not() {
     let flooded = flooded_alice();
@@ -600,4 +633,281 @@ fn every_user_id_packet_is_listed_signed_or_not() {
     let key = keys.remove(0);
     assert_eq!(key.info().user_ids.len(), 1, "only alice's own counts");
     assert_eq!(key.all_user_ids().len(), 201, "but every packet is seen");
+}
+
+fn key_ref(key_id: &str, fingerprint: &str) -> KeyRef {
+    KeyRef {
+        key_id: key_id.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+    }
+}
+
+#[test]
+fn decryption_ids_list_the_encryption_subkey_not_a_signing_primary() {
+    // #1433: GnuPG's view (make-recipients.sh): alice's primary is [SC] and
+    // her Cv25519 subkey [E].
+    let key = only(&fixture("alice.pub.asc"));
+    assert_eq!(
+        key.info().decryption_ids,
+        vec![key_ref(
+            "34431318B89C8E5A",
+            "3BB4B38479300C3C640AD22D34431318B89C8E5A"
+        )]
+    );
+    // A sign-only key can't be encrypted to, so no message names it.
+    assert!(only(&fixture("carol-sign-only.pub.asc"))
+        .info()
+        .decryption_ids
+        .is_empty());
+}
+
+#[test]
+fn a_key_with_no_self_signature_left_still_lists_its_decryption_keys() {
+    // #1621 review: every user id revoked by the key itself, and no direct-key signature. It
+    // can't be used to encrypt or sign, but mail already sent to its subkey still opens with it.
+    let (alice_secret, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(fixture("alice.sec.asc"))).unwrap();
+    let mut alice = public_fixture("alice.pub.asc");
+    assert!(alice.details.direct_signatures.is_empty());
+    revoke_user_ids(&mut alice, &alice_secret, &Password::empty());
+    let info = KeyInfo::from_public(&alice).unwrap();
+    assert!(info.user_ids.is_empty(), "the revocations verify");
+    assert!(!info.can_encrypt && !info.can_sign);
+    assert_eq!(
+        info.decryption_ids,
+        vec![key_ref(
+            "34431318B89C8E5A",
+            "3BB4B38479300C3C640AD22D34431318B89C8E5A"
+        )]
+    );
+    // Alice's primary is EdDSA, which can't encrypt: not listed. A sign-only key stays out.
+    let mut carol = public_fixture("carol-sign-only.pub.asc");
+    carol.details.users.clear();
+    carol.details.direct_signatures.clear();
+    let carol = KeyInfo::from_public(&carol).unwrap();
+    assert!(!carol.can_sign, "no self-signature left");
+    assert!(carol.decryption_ids.is_empty());
+    // Bob's RSA primary is [SC]. Revoking his user id doesn't make it a decryption key: its
+    // last known flags, from the certification revoked since, still say it doesn't encrypt.
+    let (bob_secret, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(fixture("bob-rsa.sec-protected.asc")))
+            .unwrap();
+    let bob_password = Password::from(std::str::from_utf8(BOB_PASSPHRASE).unwrap());
+    let bob = public_fixture("bob-rsa.pub.asc");
+    let signed = KeyInfo::from_public(&bob).unwrap();
+    let mut revoked = bob.clone();
+    assert!(revoked.details.direct_signatures.is_empty());
+    revoke_user_ids(&mut revoked, &bob_secret, &bob_password);
+    let revoked = KeyInfo::from_public(&revoked).unwrap();
+    assert!(revoked.user_ids.is_empty(), "the revocation verifies");
+    assert_eq!(revoked.decryption_ids, signed.decryption_ids);
+    assert!(!signed
+        .decryption_ids
+        .iter()
+        .any(|r| r.fingerprint == signed.fingerprint));
+    // With no signature carrying flags at all, the algorithm decides, and RSA can encrypt.
+    let mut bob = bob;
+    bob.details.users.clear();
+    let unsigned = KeyInfo::from_public(&bob).unwrap();
+    assert!(unsigned
+        .decryption_ids
+        .iter()
+        .any(|r| r.fingerprint == unsigned.fingerprint && r.key_id == unsigned.key_id));
+}
+
+#[test]
+fn expired_and_revoked_subkeys_still_decrypt() {
+    // #1433: they no longer encrypt, but mail sent to them before still
+    // opens with them (make-recipients.sh's gpg output).
+    let ivan = only(&fixture("messages/ivan-expired-subkey.sec.asc"));
+    assert!(!ivan.info().can_encrypt);
+    assert_eq!(
+        ivan.info().decryption_ids,
+        vec![key_ref(
+            "D14CCE83900CD33A",
+            "AB531EAF4077A5EA0F805137D14CCE83900CD33A"
+        )]
+    );
+    let judy = only(&fixture("messages/judy-revoked-subkey.pub.asc"));
+    assert!(!judy.info().can_encrypt);
+    assert_eq!(
+        judy.info().decryption_ids,
+        vec![key_ref(
+            "ECED0CC2EBE8DE45",
+            "57825CC9E4F852A103FE94A6ECED0CC2EBE8DE45"
+        )]
+    );
+}
+
+#[test]
+fn a_subkey_bound_by_someone_else_is_not_a_decryption_key() {
+    // heidi's subkey appended to alice's key: its binding is heidi's, so it
+    // doesn't verify against alice's primary key.
+    let mut alice = public_fixture("alice.pub.asc");
+    let heidi = {
+        let (key, _) =
+            SignedSecretKey::from_armor_single(Cursor::new(fixture("messages/heidi.sec.asc")))
+                .unwrap();
+        key.to_public_key()
+    };
+    alice.public_subkeys.extend(heidi.public_subkeys);
+    let info = KeyInfo::from_public(&alice).unwrap();
+    assert_eq!(
+        info.decryption_ids,
+        vec![key_ref(
+            "34431318B89C8E5A",
+            "3BB4B38479300C3C640AD22D34431318B89C8E5A"
+        )]
+    );
+}
+
+/// A v6 key (Ed25519, X25519 encryption subkey), as material to decrypt with.
+fn v6_key() -> (SignedSecretKey, SecretKeyMaterial) {
+    let mut encrypt = SubkeyParamsBuilder::default();
+    encrypt
+        .version(pgp::types::KeyVersion::V6)
+        .key_type(KeyType::X25519)
+        .can_sign(false)
+        .can_encrypt(EncryptionCaps::All)
+        .can_authenticate(false);
+    let mut params = SecretKeyParamsBuilder::default();
+    params
+        .version(pgp::types::KeyVersion::V6)
+        .key_type(KeyType::Ed25519)
+        .can_certify(true)
+        .can_sign(true)
+        .can_encrypt(EncryptionCaps::None)
+        .primary_user_id("Vera Example <vera@example.org>".to_owned())
+        .subkeys(vec![encrypt.build().unwrap()]);
+    let key = params.build().unwrap().generate(rand::rngs::OsRng).unwrap();
+    let info = KeyInfo::from_public(&key.to_public_key()).unwrap();
+    let bytes = Zeroizing::new(key.to_bytes().unwrap());
+    (key, SecretKeyMaterial { bytes, info })
+}
+
+const PLAIN: &[u8] = b"Content-Type: text/plain\r\n\r\nv6 test\r\n";
+
+/// A SEIPD v2 message (RFC 9580 §5.13.2) built by `seal`.
+fn seipd_v2(
+    seal: impl FnOnce(
+        &mut pgp::composed::MessageBuilder<'_, Cursor<Vec<u8>>, pgp::composed::EncryptionSeipdV2>,
+    ),
+) -> Vec<u8> {
+    use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
+    use pgp::crypto::sym::SymmetricKeyAlgorithm;
+    let mut builder = pgp::composed::MessageBuilder::from_bytes("", PLAIN).seipd_v2(
+        rand::rngs::OsRng,
+        SymmetricKeyAlgorithm::AES128,
+        AeadAlgorithm::Ocb,
+        ChunkSize::default(),
+    );
+    seal(&mut builder);
+    builder.to_vec(rand::rngs::OsRng).unwrap()
+}
+
+#[test]
+fn a_v6_recipient_is_matched_by_fingerprint_only() {
+    // #1433: a v6 PKESK names a fingerprint (RFC 9580 §5.1.2).
+    let (key, material) = v6_key();
+    let sub = &key.secret_subkeys[0];
+    let message = seipd_v2(|b| {
+        b.encrypt_to_key(rand::rngs::OsRng, &sub.public_key())
+            .unwrap();
+    });
+    let found = recipients(&message).unwrap();
+    let fingerprint = format!("{:X}", sub.public_key().fingerprint());
+    assert_eq!(fingerprint.len(), 64);
+    assert_eq!(
+        found.ids,
+        vec![RecipientId::Fingerprint(fingerprint.clone())]
+    );
+    assert!(!found.anonymous);
+    assert!(names_key(&found, material.info()));
+    let decrypted = decrypt(&message, &[&material], &[]).unwrap();
+    assert_eq!(decrypted.plaintext(), PLAIN);
+    // Never on a prefix or on the key id alone.
+    let decryption_key = &material.info().decryption_ids[0];
+    assert_eq!(decryption_key.fingerprint, fingerprint);
+    for prefix in [
+        fingerprint[..16].to_owned(),
+        fingerprint[..40].to_owned(),
+        decryption_key.key_id.clone(),
+    ] {
+        let only_prefix = Recipients {
+            ids: vec![RecipientId::Fingerprint(prefix.clone())],
+            anonymous: false,
+        };
+        assert!(!names_key(&only_prefix, material.info()), "{prefix}");
+    }
+}
+
+#[test]
+fn an_anonymous_v6_recipient_names_nobody() {
+    // RFC 9580 §5.1.2: a v6 PKESK with no fingerprint is anonymous.
+    let (key, material) = v6_key();
+    let sub = &key.secret_subkeys[0];
+    let message = seipd_v2(|b| {
+        b.encrypt_to_key_anonymous(rand::rngs::OsRng, &sub.public_key())
+            .unwrap();
+    });
+    let found = recipients(&message).unwrap();
+    assert!(found.anonymous);
+    assert!(found.ids.is_empty());
+    assert!(!names_key(&found, material.info()));
+    assert_eq!(
+        decrypt(&message, &[&material], &[]).unwrap().plaintext(),
+        PLAIN
+    );
+}
+
+#[test]
+fn v6_and_several_password_packets_are_password_only() {
+    // #1429: v6 SKESKs (RFC 9580 §5.3) with SEIPD v2, two of them; and two
+    // v4 SKESKs with SEIPD v1. No PKESK, so no key can open either.
+    let (_, material) = v6_key();
+    let s2k = || StringToKey::new_default(rand::rngs::OsRng);
+    let v6 = seipd_v2(|b| {
+        for pw in ["one example", "two example"] {
+            b.encrypt_with_password(rand::rngs::OsRng, s2k(), &Password::from(pw))
+                .unwrap();
+        }
+    });
+    let mut builder = pgp::composed::MessageBuilder::from_bytes("", PLAIN).seipd_v1(
+        rand::rngs::OsRng,
+        pgp::crypto::sym::SymmetricKeyAlgorithm::AES128,
+    );
+    for pw in ["one example", "two example"] {
+        builder
+            .encrypt_with_password(s2k(), &Password::from(pw))
+            .unwrap();
+    }
+    let v4 = builder.to_vec(rand::rngs::OsRng).unwrap();
+    for (name, message) in [("v6", v6), ("v4", v4)] {
+        assert_eq!(
+            recipients(&message).unwrap_err(),
+            MessageError::PassphraseOnly,
+            "{name}"
+        );
+        assert_eq!(
+            decrypt(&message, &[&material], &[]).unwrap_err(),
+            MessageError::PassphraseOnly,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_encrypted_message_with_no_session_key_packet_is_not_password_only() {
+    // #1429 tricky input: SEIPD with no ESK at all (rPGP's esk_less_roundtrip).
+    // It's neither for a password nor for a key; pinned as rPGP reads it.
+    let (_, material) = v6_key();
+    let message = seipd_v2(|b| {
+        b.set_session_key(vec![1u8; 16].into()).unwrap();
+    });
+    let found = recipients(&message).unwrap();
+    assert_eq!(found, Recipients::default());
+    assert_eq!(
+        decrypt(&message, &[&material], &[]).unwrap_err(),
+        MessageError::NoKey
+    );
 }

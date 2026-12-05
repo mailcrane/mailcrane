@@ -4,16 +4,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mailcrane_core::pgp::{
     self, open_protected, Binding, CannotDecrypt, Content, ContentKind, Coverage, CryptoStatus,
-    Encryption, Opened, PublicKey, Secrets, Signature,
+    Encryption, Opened, PublicKey, Recipients, Secrets, Signature,
 };
-use mailcrane_core::secret_at_rest::WrapPolicy;
+use mailcrane_core::secret_at_rest::{KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
 use mailcrane_mime::protected::{self, Protection};
-use mailcrane_pgp::SecretKeyMaterial;
+use mailcrane_pgp::{RecipientId, SecretKeyMaterial};
 use mailcrane_store::Store;
 use mailcrane_testkit::MemoryKeyWrap;
+use zeroize::Zeroizing;
 
 const NOW: i64 = 1_800_000_000;
 const ALICE: &str = "7C6021C9856002955781935A0392472B7828E123";
@@ -52,7 +54,7 @@ fn open_as_alice(name: &str, from: &str, others: &[&[u8]]) -> Option<Opened> {
         key,
         on_file: false,
     }));
-    let mut secrets = || Secrets {
+    let mut secrets = |_: &Recipients| Secrets {
         keys: vec![alice_secret()],
         missing: None,
     };
@@ -369,7 +371,7 @@ fn secret_keys_are_asked_for_only_to_decrypt() {
         on_file: true,
     }];
     let asked = Cell::new(0);
-    let mut secrets = || {
+    let mut secrets = |_: &Recipients| {
         asked.set(asked.get() + 1);
         Secrets {
             keys: vec![alice_secret()],
@@ -414,7 +416,7 @@ fn an_unreadable_cleartext_signature_keeps_the_text() {
         key: &alice,
         on_file: true,
     }];
-    let mut secrets = || panic!("nothing to decrypt");
+    let mut secrets = |_: &Recipients| -> Secrets { panic!("nothing to decrypt") };
     let opened = open_protected(raw, FROM, &keys, &mut secrets).unwrap();
     assert_eq!(
         opened.status,
@@ -468,14 +470,14 @@ fn unavailable_keys_still_verify_signatures() {
         .unwrap()
         .unwrap();
     assert_eq!(opened.status.signature, valid_on_file());
-    // A message encrypted to someone else still says it's not for these keys... as unavailable,
-    // since the user's own keys can't be tried.
+    // A message encrypted to someone else names none of the user's keys, so none is unwrapped
+    // (#1433): it says it's for others, whether or not the keys could be unlocked.
     let opened = pgp::open_stored(&store, &kw, &fixture("encrypted-other-key.eml"), FROM)
         .unwrap()
         .unwrap();
     assert_eq!(
         opened.status.encryption,
-        Encryption::CannotDecrypt(CannotDecrypt::KeysUnavailable)
+        Encryption::CannotDecrypt(CannotDecrypt::NoSecretKey)
     );
 }
 
@@ -490,7 +492,7 @@ fn wrapped_old_ciphertext_is_not_decrypted() {
         on_file: true,
     }];
     let asked = Cell::new(false);
-    let mut secrets = || {
+    let mut secrets = |_: &Recipients| {
         asked.set(true);
         Secrets {
             keys: vec![alice_secret()],
@@ -505,7 +507,7 @@ fn wrapped_old_ciphertext_is_not_decrypted() {
 
 #[test]
 fn a_message_that_is_not_protected_is_left_alone() {
-    let mut secrets = || panic!("asked for secrets");
+    let mut secrets = |_: &Recipients| -> Secrets { panic!("asked for secrets") };
     for raw in [
         &b"From: a@example.org\r\nSubject: hi\r\n\r\nhello\r\n"[..],
         b"",
@@ -513,4 +515,287 @@ fn a_message_that_is_not_protected_is_left_alone() {
     ] {
         assert!(open_protected(raw, FROM, &[], &mut secrets).is_none());
     }
+}
+
+/// `armored` as the encrypted part of an RFC 3156 `multipart/encrypted` message.
+fn pgp_mime(armored: &[u8]) -> Vec<u8> {
+    let mut raw = b"From: Alice Example <alice@example.org>\r\n\
+To: Alice Example <alice@example.org>\r\n\
+Subject: protected\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"b1\"\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: application/pgp-encrypted\r\n\
+\r\n\
+Version: 1\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\
+\r\n"
+        .to_vec();
+    raw.extend_from_slice(armored);
+    raw.extend_from_slice(b"\r\n--b1--\r\n");
+    raw
+}
+
+/// `armored` as the whole text/plain body (inline PGP).
+fn inline(armored: &[u8]) -> Vec<u8> {
+    let mut raw = b"From: Alice Example <alice@example.org>\r\n\
+To: Alice Example <alice@example.org>\r\n\
+Subject: protected\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n"
+        .to_vec();
+    raw.extend_from_slice(armored);
+    raw
+}
+
+fn message(name: &str) -> Vec<u8> {
+    fixture(&format!("messages/{name}"))
+}
+
+/// A key wrap that counts unwraps (each one can raise the screen-lock prompt).
+#[derive(Default)]
+struct CountingKeyWrap {
+    inner: MemoryKeyWrap,
+    unwraps: AtomicUsize,
+}
+
+impl CountingKeyWrap {
+    fn unwraps(&self) -> usize {
+        self.unwraps.load(Ordering::SeqCst)
+    }
+}
+
+impl KeyWrap for CountingKeyWrap {
+    fn key_state(&self, policy: WrapPolicy) -> Result<KeyState, WrapError> {
+        self.inner.key_state(policy)
+    }
+    fn create_key(&self, policy: WrapPolicy) -> Result<(), WrapError> {
+        self.inner.create_key(policy)
+    }
+    fn delete_key(&self, policy: WrapPolicy) -> Result<(), WrapError> {
+        self.inner.delete_key(policy)
+    }
+    fn wrap(&self, policy: WrapPolicy, aad: &[u8], plaintext: &[u8]) -> Result<Wrapped, WrapError> {
+        self.inner.wrap(policy, aad, plaintext)
+    }
+    fn unwrap(
+        &self,
+        policy: WrapPolicy,
+        aad: &[u8],
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+        self.unwraps.fetch_add(1, Ordering::SeqCst);
+        self.inner.unwrap(policy, aad, nonce, ciphertext)
+    }
+}
+
+/// A store with these secret keys on file (fixture paths), and a key wrap that counts unwraps.
+fn store_with(secret_keys: &[&str]) -> (tempfile::TempDir, Store, CountingKeyWrap) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let kw = CountingKeyWrap::default();
+    for name in secret_keys {
+        pgp::import(
+            &store,
+            &kw,
+            &fixture(name),
+            None,
+            None,
+            WrapPolicy::Plain,
+            NOW,
+        )
+        .unwrap();
+    }
+    assert_eq!(kw.unwraps(), 0, "importing unwraps nothing");
+    (dir, store, kw)
+}
+
+const HEIDI_SEC: &str = "messages/heidi.sec.asc";
+const IVAN_SEC: &str = "messages/ivan-expired-subkey.sec.asc";
+
+/// The entity every `make-recipients.sh` and `make-passphrase.sh` message holds says this.
+fn shows_secret(opened: &Opened, text: &[u8]) -> bool {
+    opened
+        .content
+        .as_ref()
+        .is_some_and(|c| c.bytes.windows(text.len()).any(|w| w == text))
+}
+
+/// #1429: a message encrypted only with a password never asks for the secret keys, through
+/// PGP/MIME or inline, and says why it can't be opened.
+#[test]
+fn a_password_only_message_never_asks_for_keys() {
+    let alice = public("alice.pub.asc");
+    let keys = [PublicKey {
+        key: &alice,
+        on_file: true,
+    }];
+    let armored = message("symmetric-only.asc");
+    for (how, raw) in [
+        ("PGP/MIME", pgp_mime(&armored)),
+        ("inline", inline(&armored)),
+    ] {
+        let mut secrets = |_: &Recipients| -> Secrets { panic!("{how}: asked for secrets") };
+        let opened = open_protected(&raw, FROM, &keys, &mut secrets).unwrap();
+        assert_eq!(
+            opened.status.encryption,
+            Encryption::CannotDecrypt(CannotDecrypt::PassphraseOnly),
+            "{how}"
+        );
+        assert_eq!(opened.status.signature, Signature::None, "{how}");
+        assert!(opened.content.is_none(), "{how}");
+    }
+}
+
+/// #1429 through the stored keys: nothing is unwrapped.
+#[test]
+fn a_password_only_message_unwraps_nothing() {
+    let (_dir, store, kw) = store_with(&["alice.sec.asc"]);
+    let opened = pgp::open_stored(&store, &kw, &pgp_mime(&message("symmetric-only.asc")), FROM)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        opened.status.encryption,
+        Encryption::CannotDecrypt(CannotDecrypt::PassphraseOnly)
+    );
+    assert_eq!(opened.status.signature, Signature::None);
+    assert_eq!(kw.unwraps(), 0);
+    // To a password and to alice: her key is named, so it's unwrapped and decrypts.
+    let opened = pgp::open_stored(
+        &store,
+        &kw,
+        &pgp_mime(&message("symmetric-and-alice.asc")),
+        FROM,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(opened.status.encryption, Encryption::Decrypted);
+    assert!(shows_secret(&opened, b"protected with a password only"));
+    assert_eq!(kw.unwraps(), 1);
+}
+
+/// #1433: a message encrypted to someone else unwraps none of the user's keys.
+#[test]
+fn a_message_to_others_unwraps_nothing() {
+    let (_dir, store, kw) = store_with(&["alice.sec.asc", HEIDI_SEC]);
+    let opened = pgp::open_stored(&store, &kw, &fixture("encrypted-other-key.eml"), FROM)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        opened.status.encryption,
+        Encryption::CannotDecrypt(CannotDecrypt::NoSecretKey)
+    );
+    assert!(opened.content.is_none());
+    assert_eq!(kw.unwraps(), 0);
+}
+
+/// #1433: only the key a message names is unwrapped, matched on its encryption subkey; an
+/// anonymous recipient could be any key, so all are.
+#[test]
+fn only_the_named_keys_are_unwrapped() {
+    let secret = b"Hello, this is a secret example.";
+    let cases: [(&str, &[&str], usize); 4] = [
+        ("to-alice-subkey.asc", &["alice.sec.asc", HEIDI_SEC], 1),
+        ("to-alice-anonymous.asc", &["alice.sec.asc", HEIDI_SEC], 2),
+        ("to-alice-and-heidi.asc", &[HEIDI_SEC], 1),
+        ("to-alice-and-heidi.asc", &[HEIDI_SEC, "alice.sec.asc"], 2),
+    ];
+    for (name, on_file, unwraps) in cases {
+        let (_dir, store, kw) = store_with(on_file);
+        let opened = pgp::open_stored(&store, &kw, &pgp_mime(&message(name)), FROM)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            opened.status.encryption,
+            Encryption::Decrypted,
+            "{name} with {on_file:?}"
+        );
+        assert!(shows_secret(&opened, secret), "{name} with {on_file:?}");
+        assert_eq!(kw.unwraps(), unwraps, "{name} with {on_file:?}");
+    }
+}
+
+/// #1433: an expired encryption subkey still decrypts the mail sent to it before, so its key is
+/// unwrapped for it.
+#[test]
+fn a_message_to_an_expired_subkey_still_opens() {
+    let (_dir, store, kw) = store_with(&["alice.sec.asc", IVAN_SEC]);
+    let opened = pgp::open_stored(
+        &store,
+        &kw,
+        &pgp_mime(&message("to-ivan-expired-subkey.asc")),
+        FROM,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(opened.status.encryption, Encryption::Decrypted);
+    assert!(shows_secret(&opened, b"Hello, this is a secret example."));
+    assert_eq!(kw.unwraps(), 1, "ivan's key only");
+}
+
+/// #1433: in nested encryption each layer unwraps only the keys it names that aren't loaded yet,
+/// so no key is unwrapped twice.
+#[test]
+fn nested_layers_unwrap_each_key_once() {
+    let alice = public("alice.pub.asc");
+    let heidi = public(HEIDI_SEC);
+    let entity = b"Content-Type: text/plain; charset=utf-8\r\n\r\nThe innermost secret.\r\n";
+    // An inner layer a key loaded for the outer one opens unwraps nothing more, even when it
+    // names other keys too.
+    let cases: [(Vec<&[u8]>, usize); 3] = [
+        (vec![heidi.as_slice()], 2),
+        (vec![alice.as_slice()], 1),
+        (vec![heidi.as_slice(), alice.as_slice()], 1),
+    ];
+    for (inner_to, unwraps) in cases {
+        let inner = mailcrane_pgp::encrypt(entity, &inner_to, None, NOW).unwrap();
+        let inner = pgp_mime(inner.as_bytes());
+        let outer = mailcrane_pgp::encrypt(&inner, &[alice.as_slice()], None, NOW).unwrap();
+        let (_dir, store, kw) = store_with(&["alice.sec.asc", HEIDI_SEC]);
+        let opened = pgp::open_stored(&store, &kw, &pgp_mime(outer.as_bytes()), FROM)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.status.encryption, Encryption::Decrypted);
+        assert!(shows_secret(&opened, b"The innermost secret."));
+        assert_eq!(kw.unwraps(), unwraps);
+    }
+}
+
+/// The recipients reach the secrets closure: the key ids GnuPG wrote (make-recipients.sh).
+#[test]
+fn the_closure_is_told_who_a_layer_is_for() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let mut secrets = |r: &Recipients| {
+        seen.borrow_mut().push(r.clone());
+        Secrets {
+            keys: Vec::new(),
+            missing: None,
+        }
+    };
+    let opened = open_protected(
+        &pgp_mime(&message("to-alice-and-heidi.asc")),
+        FROM,
+        &[],
+        &mut secrets,
+    )
+    .unwrap();
+    assert_eq!(
+        opened.status.encryption,
+        Encryption::CannotDecrypt(CannotDecrypt::NoSecretKey)
+    );
+    let seen = seen.into_inner();
+    assert_eq!(
+        seen,
+        vec![Recipients {
+            ids: vec![
+                RecipientId::KeyId("34431318B89C8E5A".into()),
+                RecipientId::KeyId("8D0E1A129E543D9C".into()),
+            ],
+            anonymous: false,
+        }]
+    );
 }

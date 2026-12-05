@@ -11,8 +11,8 @@ use std::fmt;
 use std::io::{Cursor, Read};
 
 use pgp::composed::{
-    CleartextSignedMessage, Deserializable, DetachedSignature, Edata, Message, SignedPublicKey,
-    SignedPublicSubKey, SignedSecretKey,
+    CleartextSignedMessage, Deserializable, DetachedSignature, Edata, Esk, Message,
+    SignedPublicKey, SignedPublicSubKey, SignedSecretKey,
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{PublicKey, PublicSubkey, Signature, SignatureType};
@@ -72,6 +72,11 @@ pub enum MessageError {
     /// None of the given secret keys can decrypt it.
     #[error("none of your keys can decrypt this message")]
     NoKey,
+    /// It's encrypted only with a password: it has session keys sealed with
+    /// a passphrase (RFC 9580 §5.3) and none sealed to a public key (§5.1),
+    /// so no secret key can open it (#1429).
+    #[error("the message is encrypted only with a password")]
+    PassphraseOnly,
     /// The encrypted data was changed in transit, or decryption failed
     /// part-way (the integrity check, MDC or AEAD, didn't hold).
     #[error("the encrypted data is damaged or was changed")]
@@ -176,12 +181,117 @@ pub struct CleartextVerified {
     pub signatures: Vec<SignatureStatus>,
 }
 
+/// Who an encrypted message is sealed to: the recipients its public-key
+/// session key packets name (RFC 9580 §5.1). Anyone who receives the
+/// message can read these without a key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recipients {
+    /// The recipients named, in the message's order.
+    pub ids: Vec<RecipientId>,
+    /// Whether a packet leaves its recipient out (a v3 wildcard key id of
+    /// zeros, or a v6 packet with no fingerprint): it could be any key.
+    pub anonymous: bool,
+}
+
+/// A recipient a public-key session key packet names, upper-case hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecipientId {
+    /// A v3 packet's 64-bit key id (RFC 9580 §5.1.1).
+    KeyId(String),
+    /// A v6 packet's fingerprint (RFC 9580 §5.1.2).
+    Fingerprint(String),
+}
+
+/// Reads who `message` (armored or binary) is encrypted to, from its packet
+/// headers, without any key (#1433), so only the secret keys it names need
+/// to be unlocked.
+///
+/// Refuses what [`decrypt`] refuses before trying a key:
+/// [`MessageError::NotEncrypted`], [`MessageError::PassphraseOnly`], GnuPG's
+/// OCB packet as [`MessageError::Unsupported`], and the size and parse errors.
+pub fn recipients(message: &[u8]) -> Result<Recipients, MessageError> {
+    check_size(message)?;
+    let msg = parse_message(message)?;
+    check_encrypted(&msg)?;
+    let Message::Encrypted { esk, .. } = msg else {
+        return Err(MessageError::NotEncrypted);
+    };
+    let mut recipients = Recipients::default();
+    for e in &esk {
+        let Esk::PublicKeyEncryptedSessionKey(p) = e else {
+            continue;
+        };
+        if let Ok(id) = p.id() {
+            if id.is_wildcard() {
+                recipients.anonymous = true;
+            } else {
+                recipients
+                    .ids
+                    .push(RecipientId::KeyId(hex_upper(id.as_ref())));
+            }
+        } else if let Ok(fingerprint) = p.fingerprint() {
+            match fingerprint {
+                Some(f) => recipients
+                    .ids
+                    .push(RecipientId::Fingerprint(hex_upper(f.as_bytes()))),
+                None => recipients.anonymous = true,
+            }
+        }
+        // A packet of a version rPGP can't read names nobody it could open.
+    }
+    Ok(recipients)
+}
+
+/// Whether `recipients` names one of the keys `info` can decrypt with
+/// ([`KeyInfo::decryption_ids`]): a key id against key ids, a fingerprint
+/// against fingerprints, never one on a prefix of the other. An anonymous
+/// recipient isn't counted here; the caller decides what it means.
+pub fn names_key(recipients: &Recipients, info: &KeyInfo) -> bool {
+    recipients.ids.iter().any(|id| {
+        info.decryption_ids.iter().any(|key| match id {
+            RecipientId::KeyId(k) => k.eq_ignore_ascii_case(&key.key_id),
+            RecipientId::Fingerprint(f) => f.eq_ignore_ascii_case(&key.fingerprint),
+        })
+    })
+}
+
+/// Refuses what no key can open, before any key is tried: not encrypted,
+/// GnuPG's OCB packet, or a password only.
+fn check_encrypted(msg: &Message<'_>) -> Result<(), MessageError> {
+    match msg {
+        // GnuPG 2.3+'s OCB packet (type 20) isn't standard OpenPGP and rPGP
+        // won't read it: say so, rather than "damaged" (#898 review).
+        Message::Encrypted {
+            edata: Edata::GnupgAeadData { .. },
+            ..
+        } => Err(MessageError::Unsupported {
+            what: "GnuPG's OCB encryption",
+        }),
+        // Session keys sealed only with a passphrase (RFC 9580 §5.3), none to
+        // a public key (§5.1): no secret key can open it (#1429). A message
+        // with no session key packet at all isn't this case.
+        Message::Encrypted { esk, .. } if passphrase_only(esk) => Err(MessageError::PassphraseOnly),
+        msg if !msg.is_encrypted() => Err(MessageError::NotEncrypted),
+        _ => Ok(()),
+    }
+}
+
+fn passphrase_only(esk: &[Esk]) -> bool {
+    esk.iter()
+        .any(|e| matches!(e, Esk::SymKeyEncryptedSessionKey(_)))
+        && !esk
+            .iter()
+            .any(|e| matches!(e, Esk::PublicKeyEncryptedSessionKey(_)))
+}
+
 /// Decrypts `message` (armored or binary) with whichever of `secret_keys`
 /// it was encrypted to, and checks any signature inside it against
 /// `verifiers` (binary transferable public keys).
 ///
 /// Only integrity-protected encryption is read (SEIPD v1 with MDC, or v2):
-/// the old malleable kind is refused as [`MessageError::Integrity`].
+/// the old malleable kind is refused as [`MessageError::Integrity`]. A
+/// message sealed only with a password is [`MessageError::PassphraseOnly`],
+/// whatever keys are given.
 pub fn decrypt(
     message: &[u8],
     secret_keys: &[&SecretKeyMaterial],
@@ -189,20 +299,7 @@ pub fn decrypt(
 ) -> Result<Decrypted, MessageError> {
     check_size(message)?;
     let verifiers = parse_verifiers(verifiers)?;
-    match parse_message(message)? {
-        // GnuPG 2.3+'s OCB packet (type 20) isn't standard OpenPGP and rPGP
-        // won't read it: say so, rather than "damaged" (#898 review).
-        Message::Encrypted {
-            edata: Edata::GnupgAeadData { .. },
-            ..
-        } => {
-            return Err(MessageError::Unsupported {
-                what: "GnuPG's OCB encryption",
-            })
-        }
-        msg if !msg.is_encrypted() => return Err(MessageError::NotEncrypted),
-        _ => {}
-    }
+    check_encrypted(&parse_message(message)?)?;
     for material in secret_keys {
         let key = SignedSecretKey::from_bytes(Cursor::new(material.expose()))
             .map_err(|_| MessageError::Malformed)?;
