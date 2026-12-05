@@ -164,10 +164,19 @@ const SERVER_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 /// How many stored copies [`SyncEngine::fetch_body_following`] tries.
 const MAX_FOLLOW_TRIES: usize = 5;
 
-/// How many shown notifications [`SyncEngine::still_notifiable`] looks at
+/// How many shown notifications [`SyncEngine::no_longer_new`] looks at
 /// (#1454): Android shows about 50 per app, so this is never reached in
-/// practice. Ids past it are kept, never withdrawn on a guess.
+/// practice. Those past it are kept, never withdrawn on a guess.
 const MAX_STILL_NEW: usize = 500;
+
+/// A new-mail notification the app shows, named by its account and the key
+/// [`NewMailNotification::key`] gave it (#1454, #1548): stable when the
+/// message's row changes, as it does when its folder is downloaded again.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ShownNotification {
+    pub account_id: i64,
+    pub key: String,
+}
 
 /// What [`SyncEngine::fetch_body_following`] opened (#986).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -979,26 +988,28 @@ impl SyncEngine {
         .map_err(|_| failed(events::SyncErrorKind::Storage))
     }
 
-    /// Of the messages `message_ids` the app shows a new-mail notification
-    /// for, the ones that still deserve it (#1454), in the order given:
-    /// unread, visible, not snoozed and in their account's inbox. The app
-    /// withdraws the others. Unknown ids are left out. Only the first
-    /// [`MAX_STILL_NEW`] are looked at; the rest are returned as they are,
-    /// so nothing is withdrawn on a guess. Reads only the local database.
-    pub fn still_notifiable(&self, message_ids: Vec<i64>) -> Result<Vec<i64>, SyncFailure> {
-        let split = message_ids.len().min(MAX_STILL_NEW);
-        let (looked, past) = message_ids.split_at(split);
-        let ids: Vec<mailcrane_store::MessageId> = looked
+    /// Of the new-mail notifications the app shows, the ones whose message
+    /// is known to be no longer new (#1454), in the order given: every stored
+    /// copy in its account is read, deleted, hidden, a draft, snoozed or out
+    /// of the inbox. The app withdraws these. A key with no stored copy is
+    /// never returned (#1548: its folder may be downloaded again), and only
+    /// the first [`MAX_STILL_NEW`] are looked at, so nothing is withdrawn on
+    /// a guess. Reads only the local database.
+    pub fn no_longer_new(
+        &self,
+        shown: Vec<ShownNotification>,
+    ) -> Result<Vec<ShownNotification>, SyncFailure> {
+        let looked: Vec<&ShownNotification> = shown.iter().take(MAX_STILL_NEW).collect();
+        let keys: Vec<(mailcrane_store::AccountId, &str)> = looked
             .iter()
-            .map(|id| mailcrane_store::MessageId(*id))
+            .map(|n| (mailcrane_store::AccountId(n.account_id), n.key.as_str()))
             .collect();
         let store = self.open_store()?;
-        let kept = mailcrane_core::notify::still_notifiable(&store, &ids)
+        let gone = mailcrane_core::notify::no_longer_new(&store, &keys)
             .map_err(|_| failed(events::SyncErrorKind::Storage))?;
-        Ok(kept
+        Ok(gone
             .into_iter()
-            .map(|id| id.0)
-            .chain(past.iter().copied())
+            .filter_map(|i| looked.get(i).map(|n| (*n).clone()))
             .collect())
     }
 

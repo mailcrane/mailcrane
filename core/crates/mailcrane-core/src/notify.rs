@@ -6,7 +6,7 @@
 //! records what is there. This module adds the policy: how recent, how many
 //! at once, and which folder is the inbox.
 
-use mailcrane_store::{Account, AccountId, FolderId, MessageId, NewMail, Store, StoreError};
+use mailcrane_store::{Account, AccountId, FolderId, NewMail, Store, StoreError};
 use std::collections::HashMap;
 
 /// Messages that arrived longer ago than this are never notified: an old
@@ -28,30 +28,38 @@ fn inbox_of_id(store: &Store, account: AccountId) -> Result<Option<FolderId>, St
     Ok(crate::folder_match::inbox(&store.list_folders(account)?).map(|f| f.id))
 }
 
-/// Of the messages `ids` the app shows a new-mail notification for, the ones
-/// that still deserve it (#1454), in the order given: unread, not deleted,
-/// not hidden by a queued move or delete, not a draft, not snoozed, and in
-/// its account's inbox by the same rule as [`take_new_mail`] ([`inbox_of`]:
-/// the inbox role, else the folder named `INBOX` in any case). Unknown ids
-/// are left out. Read-only.
-pub fn still_notifiable(store: &Store, ids: &[MessageId]) -> Result<Vec<MessageId>, StoreError> {
-    let rows = store.unread_in_folders(ids)?;
+/// Of the new-mail notifications the app shows, each named by its account
+/// and key ([`NewMail::key`]), the ones whose message is known to be no
+/// longer new (#1454), as indexes into `shown`, ascending. The app withdraws
+/// those.
+///
+/// A message is no longer new when it has stored copies in its account and
+/// none of them is unread, not deleted, not hidden by a queued move or
+/// delete, not a draft, not snoozed, and in the account's inbox by the same
+/// rule as [`take_new_mail`] ([`inbox_of`]). A key with no stored copy is
+/// kept (#1548): its folder may be downloaded again under new rows (a new
+/// UIDVALIDITY), and its notification stays until the message is known read,
+/// moved or deleted. So is every key of an account whose inbox isn't known.
+/// Read-only.
+pub fn no_longer_new(store: &Store, shown: &[(AccountId, &str)]) -> Result<Vec<usize>, StoreError> {
     let mut inboxes: HashMap<AccountId, Option<FolderId>> = HashMap::new();
-    let mut kept = Vec::with_capacity(rows.len());
-    for (message, account, folder) in rows {
-        let inbox = match inboxes.get(&account) {
+    let mut gone = Vec::new();
+    for (index, (account, key)) in shown.iter().enumerate() {
+        let inbox = match inboxes.get(account) {
             Some(inbox) => *inbox,
             None => {
-                let inbox = inbox_of_id(store, account)?;
-                inboxes.insert(account, inbox);
+                let inbox = inbox_of_id(store, *account)?;
+                inboxes.insert(*account, inbox);
                 inbox
             }
         };
-        if inbox == Some(folder) {
-            kept.push(message);
+        let Some(inbox) = inbox else { continue };
+        let copies = store.copies_of_key(*account, key)?;
+        if !copies.is_empty() && !copies.iter().any(|&(f, new)| new && f == inbox) {
+            gone.push(index);
         }
     }
-    Ok(kept)
+    Ok(gone)
 }
 
 /// New mail to notify for `account` now (unix seconds `now`). Each message is
@@ -90,7 +98,7 @@ pub fn ack_new_mail<'a>(
 mod tests {
     use super::*;
     use mailcrane_store::{
-        Flags, FolderRole, NewAccount, NewFolder, NewMessageHeader, NewSnooze, Security,
+        Flags, FolderRole, MessageId, NewAccount, NewFolder, NewMessageHeader, NewSnooze, Security,
     };
 
     type R = Result<(), Box<dyn std::error::Error>>;
@@ -130,11 +138,20 @@ mod tests {
         })
     }
 
+    /// The key, and Message-ID, of `message(store, folder, uid)`.
+    fn key(folder: FolderId, uid: u32) -> String {
+        format!("<{}-{uid}@example.net>", folder.0)
+    }
+
     fn message(store: &Store, folder_id: FolderId, uid: u32) -> Result<MessageId, StoreError> {
-        store.upsert_message_header(&NewMessageHeader {
+        store.upsert_message_header(&header(folder_id, uid))
+    }
+
+    fn header(folder_id: FolderId, uid: u32) -> NewMessageHeader {
+        NewMessageHeader {
             folder_id,
             uid,
-            message_id_header: Some(format!("<{}-{uid}@example.net>", folder_id.0)),
+            message_id_header: Some(key(folder_id, uid)),
             in_reply_to: None,
             references_json: "[]".into(),
             thread_id: None,
@@ -150,13 +167,14 @@ mod tests {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
-        })
+        }
     }
 
-    /// #1454: what stays notified is unread mail in its account's inbox, by
-    /// the same rule as `take_new_mail`, also for an inbox without a role.
+    /// #1454: what is withdrawn is mail known to be no longer unread in its
+    /// account's inbox, by the same rule as `take_new_mail`, also for an
+    /// inbox without a role; a key with no copy is kept (#1548).
     #[test]
-    fn only_unread_inbox_mail_stays_notifiable() -> R {
+    fn only_mail_known_to_be_no_longer_new_is_withdrawn() -> R {
         let store = Store::open_in_memory()?;
         let a = account(&store, "a@example.org")?;
         let inbox = folder(&store, a, "INBOX", Some(FolderRole::Inbox))?;
@@ -166,7 +184,7 @@ mod tests {
         let roleless = folder(&store, b, "inbox", None)?;
         let b_other = folder(&store, b, "Work", None)?;
 
-        let unread_inbox = message(&store, inbox, 1)?;
+        message(&store, inbox, 1)?;
         let read = message(&store, inbox, 2)?;
         store.set_flags(
             read,
@@ -194,32 +212,64 @@ mod tests {
             snapshot_from: Some(snoozed),
             wake_at: 1_900_000_000,
         })?;
-        let in_archive = message(&store, archive, 6)?;
-        let roleless_inbox = message(&store, roleless, 7)?;
-        let elsewhere = message(&store, b_other, 8)?;
-        let unknown = MessageId(9_999);
+        message(&store, archive, 6)?;
+        message(&store, roleless, 7)?;
+        message(&store, b_other, 8)?;
+        // An account whose folders aren't known yet.
+        let c = account(&store, "c@example.org")?;
 
-        let ids = [
-            roleless_inbox,
-            read,
-            hidden,
-            unknown,
-            deleted,
-            snoozed,
-            in_archive,
-            elsewhere,
-            unread_inbox,
+        let k = key;
+        let shown = [
+            (b, k(roleless, 7)),                      // 0 kept: roleless inbox
+            (a, k(inbox, 2)),                         // 1 read
+            (a, k(inbox, 3)),                         // 2 hidden
+            (a, "<unknown@example.net>".to_string()), // 3 kept: no copy
+            (a, k(inbox, 4)),                         // 4 deleted
+            (a, k(inbox, 5)),                         // 5 snoozed
+            (a, k(archive, 6)),                       // 6 archived
+            (b, k(b_other, 8)),                       // 7 elsewhere
+            (a, k(inbox, 1)),                         // 8 kept: unread in the inbox
+            (b, k(inbox, 1)),                         // 9 kept: no copy in account b
+            (c, "<c@example.net>".to_string()),       // 10 kept: no inbox known
         ];
-        assert_eq!(
-            still_notifiable(&store, &ids)?,
-            vec![roleless_inbox, unread_inbox]
-        );
-        // A second look with nothing changed keeps the same.
-        assert_eq!(
-            still_notifiable(&store, &ids)?,
-            vec![roleless_inbox, unread_inbox]
-        );
-        assert!(still_notifiable(&store, &[])?.is_empty());
+        let shown: Vec<(AccountId, &str)> = shown.iter().map(|(a, k)| (*a, k.as_str())).collect();
+        assert_eq!(no_longer_new(&store, &shown)?, vec![1, 2, 4, 5, 6, 7]);
+        // A second look with nothing changed gives the same.
+        assert_eq!(no_longer_new(&store, &shown)?, vec![1, 2, 4, 5, 6, 7]);
+        assert!(no_longer_new(&store, &[])?.is_empty());
+        Ok(())
+    }
+
+    /// #1548: a folder downloaded again (a new UIDVALIDITY) withdraws
+    /// nothing while its rows are gone, nor after they're back unread under
+    /// new rows; a copy back read is withdrawn.
+    #[test]
+    fn a_folder_downloaded_again_keeps_its_notifications() -> R {
+        let store = Store::open_in_memory()?;
+        let a = account(&store, "a@example.org")?;
+        let inbox = folder(&store, a, "INBOX", Some(FolderRole::Inbox))?;
+        message(&store, inbox, 1)?;
+        message(&store, inbox, 2)?;
+        let (one, two) = (key(inbox, 1), key(inbox, 2));
+        let shown = [(a, one.as_str()), (a, two.as_str())];
+        assert!(no_longer_new(&store, &shown)?.is_empty());
+
+        store.reset_folder(inbox, 2, 100)?;
+        assert!(no_longer_new(&store, &shown)?.is_empty());
+
+        // Back under new rows and UIDs, with the same Message-IDs; the
+        // second was read on another device meanwhile.
+        let back = |uid: u32, id: &str, seen: bool| NewMessageHeader {
+            message_id_header: Some(id.to_string()),
+            flags: Flags {
+                seen,
+                ..Flags::default()
+            },
+            ..header(inbox, uid)
+        };
+        store.upsert_message_header(&back(11, &one, false))?;
+        store.upsert_message_header(&back(12, &two, true))?;
+        assert_eq!(no_longer_new(&store, &shown)?, vec![1]);
         Ok(())
     }
 }

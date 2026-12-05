@@ -125,7 +125,11 @@ class MailNotifierTest {
     fun eachNotificationTellsWhichMessageItShows() {
         notifier.post(listOf(mail(7), mail(8), mail(9, account = 2)), hideContent = false)
         assertEquals(
-            setOf(ShownMail(7, 1), ShownMail(8, 1), ShownMail(9, 2)),
+            setOf(
+                ShownMail(7, 1, "<7@example.net>"),
+                ShownMail(8, 1, "<8@example.net>"),
+                ShownMail(9, 2, "<9@example.net>"),
+            ),
             notifier.shownMail().toSet(),
         )
     }
@@ -145,15 +149,18 @@ class MailNotifierTest {
     }
 
     @Test
-    fun withdrawingAnAccountsLastMessagesTakesItsSummaryToo() {
+    fun withdrawingAnAccountsLastMessagesThenSweepingTakesItsSummary() {
         notifier.post(listOf(mail(7), mail(8)), hideContent = false)
         notifier.post(listOf(mail(9, account = 2)), hideContent = false)
         assertEquals(5, manager.activeNotifications.size)
 
         notifier.withdraw(listOf(7L, 8L))
+        // Withdrawing never cancels a summary: that would take a child being posted along.
+        assertEquals(3, manager.activeNotifications.size)
 
+        notifier.sweepSummaries(keepSummariesOf = emptySet())
         val left = manager.activeNotifications
-        assertEquals(listOf(ShownMail(9, 2)), notifier.shownMail())
+        assertEquals(listOf(ShownMail(9, 2, "<9@example.net>")), notifier.shownMail())
         assertEquals(2, left.size)
         val summary = left.single { isSummary(it.notification) }
         assertEquals(posted(9).group, summary.notification.group)
@@ -163,15 +170,20 @@ class MailNotifierTest {
     fun withdrawingOneOfTwoKeepsTheSummary() {
         notifier.post(listOf(mail(7), mail(8)), hideContent = false)
         notifier.withdraw(listOf(7L))
-        assertEquals(listOf(ShownMail(8, 1)), notifier.shownMail())
+        notifier.sweepSummaries(keepSummariesOf = emptySet())
+        assertEquals(listOf(ShownMail(8, 1, "<8@example.net>")), notifier.shownMail())
         assertEquals(1, manager.activeNotifications.count { isSummary(it.notification) })
     }
 
     @Test
-    fun aNotificationButtonLeavesNothingBehind() {
-        // What NotificationActionReceiver does on Archive or Mark read, before the core call.
+    fun aNotificationButtonLeavesTheSummaryForTheNextCheck() {
+        // What NotificationActionReceiver does on Archive or Mark read, outside the checker's lock:
+        // only the child goes (#1454 review). The check the action starts sweeps the summary.
         notifier.post(listOf(mail(1)), hideContent = false)
         notifier.withdraw(listOf(1L))
+        assertEquals(emptyList<ShownMail>(), notifier.shownMail())
+        assertEquals(1, manager.activeNotifications.count { isSummary(it.notification) })
+        notifier.sweepSummaries(keepSummariesOf = emptySet())
         assertEquals(0, manager.activeNotifications.size)
     }
 
@@ -180,16 +192,20 @@ class MailNotifierTest {
         // 0x40000001 and 1 map to the same notification id.
         notifier.post(listOf(mail(1)), hideContent = false)
         notifier.withdraw(listOf(0x40000001L))
-        assertEquals(listOf(ShownMail(1, 1)), notifier.shownMail())
+        assertEquals(listOf(ShownMail(1, 1, "<1@example.net>")), notifier.shownMail())
     }
 
     @Test
     fun theSummaryOfAnAccountJustPostedToStays() {
         // A summary cancel takes its children along, ones the system doesn't list yet among them.
         notifier.post(listOf(mail(7)), hideContent = false)
-        notifier.withdraw(listOf(7L), keepSummariesOf = setOf(1L))
+        notifier.post(listOf(mail(9, account = 2)), hideContent = false)
+        val group = posted(7).group
+        notifier.withdraw(listOf(7L, 9L))
+        notifier.sweepSummaries(keepSummariesOf = setOf(1L))
         assertEquals(emptyList<ShownMail>(), notifier.shownMail())
-        assertEquals(1, manager.activeNotifications.count { isSummary(it.notification) })
+        val summary = manager.activeNotifications.single { isSummary(it.notification) }
+        assertEquals(group, summary.notification.group)
     }
 
     @Test
@@ -199,6 +215,29 @@ class MailNotifierTest {
         manager.cancel(MailNotifier.notificationId(7))
         notifier.withdraw(emptyList())
         assertEquals(1, manager.activeNotifications.size)
+    }
+
+    @Test
+    fun aSummaryLeftAloneIsSweptAndOneWithAnOldBuildsChildStays() {
+        // Account 1: its only message swiped away. Account 2: a child posted by an older build,
+        // without the message extras, so shownMail() never lists it.
+        notifier.post(listOf(mail(7)), hideContent = false)
+        manager.cancel(MailNotifier.notificationId(7))
+        notifier.post(listOf(mail(9, account = 2)), hideContent = false)
+        val group = posted(9).group
+        val old =
+            NotificationCompat
+                .Builder(context, posted(9).channelId)
+                .setSmallIcon(R.drawable.ic_mc_mail)
+                .setGroup(group)
+                .build()
+        manager.notify(MailNotifier.notificationId(9), old)
+        assertEquals(emptyList<ShownMail>(), notifier.shownMail())
+
+        notifier.sweepSummaries(keepSummariesOf = emptySet())
+
+        val summaries = manager.activeNotifications.filter { isSummary(it.notification) }
+        assertEquals(listOf(group), summaries.map { it.notification.group })
     }
 
     @Test

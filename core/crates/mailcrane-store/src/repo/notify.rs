@@ -216,30 +216,39 @@ impl Store {
         Ok(acked)
     }
 
-    /// Of the messages `ids`, the ones that still look like new mail
-    /// (#1454), with their account and folder, in the order given: unread,
-    /// not flagged `\Deleted`, not hidden by a queued move or delete (#519),
-    /// not a draft, and not snoozed (the same snooze test as
-    /// [`Store::take_new_mail`]). Unknown ids are left out. Which folder
-    /// counts as the inbox is the caller's rule. Read-only.
-    pub fn unread_in_folders(
+    /// Every stored copy of the message `key` names in `account` (#1454,
+    /// #1548), with its folder and whether it still looks like new mail:
+    /// unread, not flagged `\Deleted`, not hidden by a queued move or delete
+    /// (#519), not a draft, and not snoozed (the same snooze test as
+    /// [`Store::take_new_mail`]). `key` is a [`NewMail::key`]: a Message-ID,
+    /// else `uid:<folder>:<uid>`, matched as the take builds it, so a copy
+    /// downloaded again under a new row (a UIDVALIDITY change) is found by
+    /// its Message-ID. Empty when no copy is stored. Which folder counts as
+    /// the inbox is the caller's rule. Read-only.
+    pub fn copies_of_key(
         &self,
-        ids: &[MessageId],
-    ) -> Result<Vec<(MessageId, AccountId, FolderId)>, StoreError> {
+        account: AccountId,
+        key: &str,
+    ) -> Result<Vec<(FolderId, bool)>, StoreError> {
+        // The UID form, for a message without a Message-ID; any other key
+        // only matches a Message-ID.
+        let (folder, uid) = key
+            .strip_prefix("uid:")
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(f, u)| Some((f.parse::<i64>().ok()?, u.parse::<i64>().ok()?)))
+            .map_or((None, None), |(f, u)| (Some(f), Some(u)));
         let mut stmt = self.conn.prepare_cached(
-            "SELECT f.account_id, m.folder_id FROM messages m \
-             JOIN folders f ON f.id = m.folder_id \
-             WHERE m.id = ?1 AND m.seen = 0 AND m.deleted = 0 AND m.hidden = 0 \
-             AND m.draft = 0 \
-             AND NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.local_message_id = m.id)",
+            "SELECT m.folder_id, \
+             (m.seen = 0 AND m.deleted = 0 AND m.hidden = 0 AND m.draft = 0 \
+              AND NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.local_message_id = m.id)) \
+             FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE f.account_id = ?1 AND (m.message_id_header = ?2 \
+               OR (m.message_id_header IS NULL AND m.folder_id = ?3 AND m.uid = ?4)) \
+             ORDER BY m.id",
         )?;
-        let mut out = Vec::new();
-        for id in ids {
-            let mut rows = stmt.query(params![id.0])?;
-            if let Some(row) = rows.next()? {
-                out.push((*id, AccountId(row.get(0)?), FolderId(row.get(1)?)));
-            }
-        }
-        Ok(out)
+        let rows = stmt.query_map(params![account.0, key, folder, uid], |r| {
+            Ok((FolderId(r.get(0)?), r.get::<_, bool>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
     }
 }

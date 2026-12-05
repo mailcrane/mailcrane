@@ -36,6 +36,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 else -> return
             }
         if (messageId <= 0) return
+        // Only this notification: its summary goes on the check the action's change starts, under the
+        // checker's lock, so it never takes along a child being posted now (#1454 review).
         notifier.withdraw(listOf(messageId))
         val pending = goAsync()
         scope.launch {

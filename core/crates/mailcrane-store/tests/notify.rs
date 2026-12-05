@@ -660,10 +660,11 @@ fn a_pending_row_is_pruned_after_ninety_days() -> R {
     Ok(())
 }
 
-/// #1454: which shown notifications still look like new mail. The folder is
-/// returned, not judged: the core decides which one is the inbox.
+/// #1454: each stored copy of a key, and whether it still looks like new
+/// mail. The folder is returned, not judged: the core decides which one is
+/// the inbox.
 #[test]
-fn unread_in_folders_keeps_only_unread_visible_unsnoozed_rows() -> R {
+fn copies_of_key_tell_whether_each_copy_still_looks_new() -> R {
     let f = fixture()?;
     let row = |uid: u32| {
         f.store.upsert_message_header(&mail(
@@ -675,7 +676,7 @@ fn unread_in_folders_keeps_only_unread_visible_unsnoozed_rows() -> R {
         ))
     };
     let flag = |id: MessageId, flags: Flags| f.store.set_flags(id, flags);
-    let unread = row(1)?;
+    row(1)?; // unread
     let read = row(2)?;
     flag(
         read,
@@ -720,21 +721,103 @@ fn unread_in_folders_keeps_only_unread_visible_unsnoozed_rows() -> R {
         role: Some(FolderRole::Archive),
         ..inbox(f.account, Some(1))
     })?;
-    let archived = f.store.upsert_message_header(&mail(
+    f.store.upsert_message_header(&mail(
         archive,
         7,
         Some("<7@example.net>"),
         "bob@example.net",
         NOW - 60,
     ))?;
-    let unknown = MessageId(9_999);
-    let got = f.store.unread_in_folders(&[
-        archived, unknown, read, deleted, hidden, draft, snoozed, unread,
-    ])?;
+    // The same message twice: in the inbox, read, and in the archive, unread.
+    f.store.upsert_message_header(&mail(
+        archive,
+        8,
+        Some("<2@example.net>"),
+        "bob@example.net",
+        NOW - 60,
+    ))?;
+    let copies = |key: &str| f.store.copies_of_key(f.account, key);
+    assert_eq!(copies("<1@example.net>")?, vec![(f.inbox, true)]);
     assert_eq!(
-        got,
-        vec![(archived, f.account, archive), (unread, f.account, f.inbox)]
+        copies("<2@example.net>")?,
+        vec![(f.inbox, false), (archive, true)]
     );
-    assert!(f.store.unread_in_folders(&[])?.is_empty());
+    for gone in 3..=6 {
+        assert_eq!(
+            copies(&format!("<{gone}@example.net>"))?,
+            vec![(f.inbox, false)],
+            "message {gone}"
+        );
+    }
+    assert_eq!(copies("<7@example.net>")?, vec![(archive, true)]);
+    assert!(copies("<unknown@example.net>")?.is_empty());
+
+    // Another account's copy of the same message is never one of these.
+    let other = f.store.insert_account(&NewAccount {
+        email: "carol@example.org".into(),
+        username: "carol".into(),
+        ..account()
+    })?;
+    let other_inbox = f.store.upsert_folder(&inbox(other, Some(1)))?;
+    f.store.upsert_message_header(&mail(
+        other_inbox,
+        1,
+        Some("<1@example.net>"),
+        "bob@example.net",
+        NOW - 60,
+    ))?;
+    assert_eq!(copies("<1@example.net>")?, vec![(f.inbox, true)]);
+    assert_eq!(
+        f.store.copies_of_key(other, "<1@example.net>")?,
+        vec![(other_inbox, true)]
+    );
+    Ok(())
+}
+
+/// #1548: a message without a Message-ID is found by the key the take gave
+/// it, and a folder downloaded again (a new UIDVALIDITY) finds a message
+/// with one under its new row.
+#[test]
+fn copies_of_key_match_the_keys_the_take_gives() -> R {
+    let f = fixture()?;
+    assert!(f.take()?.is_empty()); // the first look
+    f.store
+        .upsert_message_header(&mail(f.inbox, 1, None, "bob@example.net", NOW - 60))?;
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<2@example.net>"),
+        "bob@example.net",
+        NOW - 60,
+    ))?;
+    let taken = f.take()?;
+    assert_eq!(taken.len(), 2);
+    for m in &taken {
+        assert_eq!(
+            f.store.copies_of_key(f.account, &m.key)?,
+            vec![(f.inbox, true)],
+            "{}",
+            m.key
+        );
+    }
+    // A key that only looks like the UID form matches nothing else.
+    assert!(f.store.copies_of_key(f.account, "uid:x:1")?.is_empty());
+
+    // The server renumbered the inbox: every row goes, then comes back new.
+    f.store.reset_folder(f.inbox, 2, 100)?;
+    for m in &taken {
+        assert!(f.store.copies_of_key(f.account, &m.key)?.is_empty());
+    }
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        7,
+        Some("<2@example.net>"),
+        "bob@example.net",
+        NOW - 60,
+    ))?;
+    assert_eq!(
+        f.store.copies_of_key(f.account, "<2@example.net>")?,
+        vec![(f.inbox, true)]
+    );
     Ok(())
 }

@@ -6,6 +6,7 @@ import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.NewMailNotification
 import app.mailcrane.core.NotificationsCore
+import app.mailcrane.core.ShownNotification
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
@@ -23,11 +24,19 @@ import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** A new-mail notification shown now: the message it is about, and its account (#1454). */
+/**
+ * A new-mail notification shown now: the message it is about, its account, and the key the take gave
+ * the message (#1454). The core judges it by account and key, which stay when a folder downloaded
+ * again gives the message a new row (#1548).
+ */
 data class ShownMail(
     val messageId: Long,
     val accountId: Long,
-)
+    val key: String,
+) {
+    /** How the core names it. */
+    fun named() = ShownNotification(accountId, key)
+}
 
 /** The new-mail notifications in the system's shade, as [NewMailChecker] reconciles them (#1454). */
 interface NotificationShade {
@@ -35,13 +44,18 @@ interface NotificationShade {
     fun shownMail(): List<ShownMail>
 
     /**
-     * Takes away the notifications of [messageIds], and the summary of an account they leave empty,
-     * except for the accounts in [keepSummariesOf]. Never throws.
+     * Takes away the notifications of [messageIds], never a summary: a summary cancel takes its
+     * children along, so summaries go only through [sweepSummaries]. Safe from any thread. Never
+     * throws.
      */
-    fun withdraw(
-        messageIds: Collection<Long>,
-        keepSummariesOf: Set<Long> = emptySet(),
-    )
+    fun withdraw(messageIds: Collection<Long>)
+
+    /**
+     * Takes away each account's summary that has no message notification left under it, except the
+     * summaries of [keepSummariesOf] (accounts just posted to, whose new children the system may not
+     * list yet). Call it only where nothing is posting meanwhile. Never throws.
+     */
+    fun sweepSummaries(keepSummariesOf: Set<Long>)
 }
 
 /**
@@ -54,8 +68,8 @@ interface NotificationShade {
  * killed before that comes back on the next take (#1350).
  *
  * After each check, the notifications shown are checked against the store, and the ones whose
- * message is no longer new (read, archived, moved, deleted or snoozed, here or on another device)
- * are withdrawn (#1454).
+ * message is known to be no longer new (read, archived, moved, deleted or snoozed, here or on another
+ * device) are withdrawn (#1454).
  */
 @Singleton
 class NewMailChecker internal constructor(
@@ -95,35 +109,38 @@ class NewMailChecker internal constructor(
      */
     suspend fun checkStored() {
         serial.withLock {
-            var taken = emptyList<NewMailNotification>()
+            var postedTo = emptySet<Long>()
             try {
-                taken = core.takeNewMail()
-                show(taken)
+                postedTo = show(core.takeNewMail())
             } catch (_: SyncFailure) {
                 // The database failed; the next change tries again.
             }
-            reconcile(justPosted = taken.map { it.accountId }.toSet())
+            reconcile(justPosted = postedTo)
         }
     }
 
     /**
-     * Withdraws each shown notification whose message is no longer unread, visible and in its
-     * account's inbox, and the summary of an account left with none (#1454). Asks the core nothing
-     * when nothing is shown, and withdraws nothing when the store can't be read. The summaries of
+     * Withdraws each shown notification whose message is known to be no longer unread, visible and in
+     * its account's inbox (#1454), then every summary left with no notification under it: also one a
+     * notification button or a swipe emptied. A message the store doesn't hold now (its folder being
+     * downloaded again) keeps its notification (#1548). Asks the core nothing when nothing is shown,
+     * and withdraws no message's notification when the store can't be read. The summaries of
      * [justPosted] accounts stay: the system may not list their new children yet, and cancelling a
-     * summary would take those with it.
+     * summary would take those with it. Runs under [serial], so nothing posts meanwhile.
      */
     private suspend fun reconcile(justPosted: Set<Long>) {
-        val shown = shade.shownMail().map { it.messageId }.distinct()
-        if (shown.isEmpty()) return
-        val stillNew =
-            try {
-                core.stillNew(shown).toSet()
-            } catch (_: SyncFailure) {
-                return
-            }
-        val gone = shown.filterNot { it in stillNew }
-        if (gone.isNotEmpty()) shade.withdraw(gone, keepSummariesOf = justPosted)
+        val shown = shade.shownMail()
+        if (shown.isNotEmpty()) {
+            val gone =
+                try {
+                    core.noLongerNew(shown.map { it.named() }.distinct()).toSet()
+                } catch (_: SyncFailure) {
+                    emptySet()
+                }
+            val withdrawn = shown.filter { it.named() in gone }.map { it.messageId }.distinct()
+            if (withdrawn.isNotEmpty()) shade.withdraw(withdrawn)
+        }
+        shade.sweepSummaries(keepSummariesOf = justPosted)
     }
 
     /**
@@ -144,18 +161,17 @@ class NewMailChecker internal constructor(
      * Shows [mail] unless the app is on screen or notifications are off, then acknowledges what was
      * posted or deliberately skipped: mail a revoked permission kept from posting comes back on the
      * next take (#1368). Cancelled before that, nothing is acknowledged and the next take returns it
-     * again.
+     * again. Returns the accounts it posted to: none when the app is on screen or notifications are
+     * off. When the system doesn't allow notifications at all, [post] hands everything back as
+     * skipped, and those accounts count too; the system shows none of them then anyway.
      */
-    suspend fun show(mail: List<NewMailNotification>) {
-        if (mail.isEmpty()) return
+    suspend fun show(mail: List<NewMailNotification>): Set<Long> {
+        if (mail.isEmpty()) return emptySet()
         val gate = settings.notificationGate()
-        val handled =
-            if (gate.enabled && !inForeground()) {
-                post(mail, gate.hideContent)
-            } else {
-                mail
-            }
-        if (handled.isEmpty()) return
+        val posting = gate.enabled && !inForeground()
+        val handled = if (posting) post(mail, gate.hideContent) else mail
+        if (handled.isEmpty()) return emptySet()
+        val postedTo = if (posting) handled.map { it.accountId }.toSet() else emptySet()
         // Only the short ack is non-cancellable: posted (or deliberately skipped) means done.
         withContext(NonCancellable) {
             try {
@@ -164,6 +180,7 @@ class NewMailChecker internal constructor(
                 // The database failed; the mail comes back on a later take, at most twice more.
             }
         }
+        return postedTo
     }
 
     private companion object {

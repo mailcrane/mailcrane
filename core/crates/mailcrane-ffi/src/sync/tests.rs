@@ -1843,10 +1843,11 @@ mod following {
     }
 }
 
-/// #1454: the shown notifications that still deserve one, read from the
-/// local database only; ids past the cap are kept, never withdrawn on a guess.
+/// #1454, #1548: the shown notifications known to be no longer new, by
+/// account and key, read from the local database only; unknown keys and
+/// those past the cap are kept, never withdrawn on a guess.
 #[test]
-fn still_notifiable_keeps_unread_inbox_mail_and_everything_past_the_cap() {
+fn no_longer_new_returns_only_mail_known_read_and_nothing_past_the_cap() {
     let path =
         std::env::temp_dir().join(format!("mailcrane-ffi-still-new-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -1906,31 +1907,47 @@ fn still_notifiable_keeps_unread_inbox_mail_and_everything_past_the_cap() {
             })
             .expect("message")
     };
-    let unread = message(1, false);
-    let read = message(2, true);
+    message(1, false);
+    message(2, true);
     drop(store);
     let engine = SyncEngine::new(
         path.to_string_lossy().into_owned(),
         Arc::new(Collect::default()),
     );
+    let shown = |key: &str| ShownNotification {
+        account_id: account.0,
+        key: key.to_string(),
+    };
+    let (unread, read, unknown) = (
+        shown("<1@example.net>"),
+        shown("<2@example.net>"),
+        shown("<9@example.net>"),
+    );
+    // The read one in another account's name is no copy of it.
+    let elsewhere = ShownNotification {
+        account_id: account.0 + 1,
+        key: read.key.clone(),
+    };
 
     assert_eq!(
-        engine.still_notifiable(vec![read.0, 9_999, unread.0]),
-        Ok(vec![unread.0])
+        engine.no_longer_new(vec![
+            read.clone(),
+            unknown.clone(),
+            unread.clone(),
+            elsewhere
+        ]),
+        Ok(vec![read.clone()])
     );
-    assert_eq!(engine.still_notifiable(vec![]), Ok(vec![]));
+    assert_eq!(engine.no_longer_new(vec![]), Ok(vec![]));
 
     // A hand-built list longer than the cap: the read message sits past it,
-    // so it comes back as still notifiable; the unread one inside it does too.
-    let below_cap = i64::try_from(MAX_STILL_NEW).expect("cap") - 1;
-    let mut ids: Vec<i64> = (0..below_cap).map(|i| 100_000 + i).collect();
-    ids.push(unread.0);
-    ids.push(read.0);
-    ids.push(9_999);
-    assert_eq!(ids.len(), MAX_STILL_NEW + 2);
-    assert_eq!(
-        engine.still_notifiable(ids),
-        Ok(vec![unread.0, read.0, 9_999])
-    );
+    // so it isn't returned.
+    let mut many: Vec<ShownNotification> = (0..MAX_STILL_NEW - 1)
+        .map(|i| shown(&format!("<filler-{i}@example.net>")))
+        .collect();
+    many.push(unread);
+    many.push(read);
+    assert_eq!(many.len(), MAX_STILL_NEW + 1);
+    assert_eq!(engine.no_longer_new(many), Ok(vec![]));
     let _ = std::fs::remove_file(&path);
 }
