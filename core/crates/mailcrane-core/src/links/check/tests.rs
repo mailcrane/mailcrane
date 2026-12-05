@@ -492,6 +492,24 @@ fn another_tenant_of_a_hosting_suffix_is_another_site() {
     assert!(warns("https://login.alice.pages.dev/", Some("alice.pages.dev")).is_empty());
 }
 
+/// #1263: the same for any private suffix of the Public Suffix List.
+#[test]
+fn another_tenant_of_github_io_is_another_site() {
+    assert_eq!(
+        warns("https://mallory.github.io/", Some("alice.github.io")),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "alice.github.io".into()
+        }]
+    );
+    assert!(warns("https://www.alice.github.io/", Some("alice.github.io")).is_empty());
+    assert_eq!(
+        warns("https://b.synology.me/", Some("a.synology.me")),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "a.synology.me".into()
+        }]
+    );
+}
+
 /// #1257: the same for a dynamic-DNS suffix.
 #[test]
 fn another_tenant_of_a_dynamic_dns_suffix_is_another_site() {

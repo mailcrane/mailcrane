@@ -607,6 +607,34 @@ async fn a_flag_update_after_the_full_answer_updates_its_flags() {
     assert_eq!(m.modseq, Some(7));
 }
 
+/// #1441 path 2: BODYSTRUCTURE in a second copy still gives the names, and
+/// a third copy's can't change them.
+#[tokio::test]
+async fn attachment_names_in_a_later_copy_are_merged_in() {
+    let structure = |name: &str| {
+        format!(
+            "* 12 FETCH (UID 42 BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 4 1)\
+             (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 8 NIL \
+             (\"ATTACHMENT\" (\"FILENAME\" \"{name}\")) NIL) \"MIXED\"))\r\n"
+        )
+    };
+    let (mut session, _) = Script::new()
+        .text(FULL_42)
+        .text(&structure("Q3-report.pdf"))
+        .text(&structure("spoof.pdf"))
+        .text("A0001 OK done\r\n")
+        .session();
+    let got = session.uid_fetch_headers(&[42]).await.expect("fetched");
+    let [m] = <[_; 1]>::try_from(got.messages).expect("one message");
+    assert_eq!(m.has_attachment, Some(true));
+    let names = m.attachment_names.expect("names");
+    assert_eq!(names.len(), 1);
+    assert_eq!(
+        names[0].filename,
+        [("filename".to_owned(), b"Q3-report.pdf".to_vec())]
+    );
+}
+
 // ---- #1287: braces at the end of status text ---------------------------
 
 #[tokio::test]

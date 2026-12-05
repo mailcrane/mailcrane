@@ -20,6 +20,7 @@ pub mod limits;
 mod model;
 pub mod org;
 pub mod protected;
+mod psl;
 pub mod richtext;
 mod sanitize;
 mod snippet;

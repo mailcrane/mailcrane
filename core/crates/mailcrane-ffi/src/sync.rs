@@ -1677,6 +1677,8 @@ mod refresh_tests;
 #[cfg(test)]
 mod remove_tests;
 #[cfg(test)]
+mod search_names_tests;
+#[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
 mod tests;

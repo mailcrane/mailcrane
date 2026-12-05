@@ -1,0 +1,34 @@
+Content-Type: multipart/mixed; boundary="mix-b1"
+
+--mix-b1
+Content-Type: multipart/related; boundary="rel-b1"
+
+--rel-b1
+Content-Type: text/html; charset=utf-8
+
+<p>canary-5e2b9d71c04a8f36 <img src="cid:one@example.org"> <img src="cid:two@example.org"> <img src="cid:three@example.org"></p>
+--rel-b1
+Content-Type: image/png
+Content-ID: <one@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==
+--rel-b1
+Content-Type: image/png
+Content-ID: <two@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==
+--rel-b1
+Content-Type: image/png
+Content-ID: <three@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==
+--rel-b1--
+--mix-b1
+Content-Type: text/plain; charset=utf-8; name="notes.txt"
+Content-Disposition: attachment; filename="notes.txt"
+
+Notes for the example meeting.
+--mix-b1--

@@ -41,6 +41,10 @@ pub struct JmapEmail {
     pub cc: Vec<JmapAddress>,
     pub subject: String,
     pub has_attachment: bool,
+    /// The file names in `attachments` (RFC 8621 §4.1.4) whose disposition
+    /// isn't `inline`, for search before the body is downloaded (#1441).
+    /// At most [`MAX_ATTACHMENT_NAMES`], each at most 1,024 characters.
+    pub attachment_names: Vec<String>,
     pub preview: String,
     /// The `X-Priority`, `Importance` and `Priority` header values as text
     /// (`header:…:asText`, RFC 8621 §4.1.2.3), for the sender's priority (#264).
@@ -99,12 +103,87 @@ const LIST_PROPERTIES: &[&str] = &[
     "cc",
     "subject",
     "hasAttachment",
+    // The file names, for search before the body is downloaded (#1441).
+    "attachments",
     "preview",
     // The sender's priority (#264), parsed by the core from these.
     "header:X-Priority:asText",
     "header:Importance:asText",
     "header:Priority:asText",
 ];
+
+/// Most attachment names kept per email (#1441).
+pub const MAX_ATTACHMENT_NAMES: usize = 100;
+
+/// The `EmailBodyPart` properties asked for with `attachments`: only what
+/// [`attachment_names`] reads (RFC 8621 §4.1.4; `bodyProperties`, §4.2).
+const ATTACHMENT_PROPERTIES: &[&str] = &["name", "disposition", "type"];
+
+/// Longest attachment name kept, in characters (#1441). A longer one is
+/// left out, not cut, as IMAP sync leaves out one over 1,024 bytes.
+const MAX_ATTACHMENT_NAME_CHARS: usize = 1024;
+
+/// Whether `part` (an `EmailBodyPart` of `attachments`) is shown in place
+/// rather than filed: its disposition is `inline`, or it has none and is an
+/// image, audio or video (shown in the body). The full parse files those
+/// parts as inline too. A `cid` alone doesn't make a part inline: the full
+/// parse (mail-parser 1.0.2) shows a part with no disposition in place only
+/// inside `multipart/related`, so a pdf with a Content-ID in a `mixed` is
+/// filed. `attachments` doesn't say which multipart a part sits in, so a
+/// non-media part inside a `related` with no disposition is counted as
+/// filed here, where the full parse shows it in place; that is rare.
+fn shown_in_place(part: &Value) -> bool {
+    match part.get("disposition").and_then(Value::as_str) {
+        Some(d) => d.eq_ignore_ascii_case("inline"),
+        None => part
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(|t| t.split('/').next())
+            .is_some_and(|t| {
+                ["image", "audio", "video"]
+                    .iter()
+                    .any(|m| t.eq_ignore_ascii_case(m))
+            }),
+    }
+}
+
+/// Whether `part` (an `EmailBodyPart`) has the media type `want`.
+fn has_type(part: &Value, want: &str) -> bool {
+    part.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case(want))
+}
+
+/// The names of an email's `attachments` (RFC 8621 §4.1.4) that have one,
+/// aren't [shown in place](shown_in_place) and aren't over
+/// [`MAX_ATTACHMENT_NAME_CHARS`], in the server's order: the parts the
+/// full parse files as named attachments (#1441). PGP/MIME protocol parts
+/// are left out, as the full parse leaves them out (#1427): an
+/// `application/pgp-signature` part, and an `application/pgp-encrypted`
+/// control part with the encrypted part after it (RFC 3156 §4 and §5).
+/// `attachments` doesn't say which multipart a part sits in, so this goes
+/// by type and order, not by the `multipart/signed` or `encrypted` parent.
+fn attachment_names(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|parts| {
+            let mut after_control = false;
+            parts
+                .iter()
+                .filter(|p| {
+                    let control = has_type(p, "application/pgp-encrypted");
+                    let encrypted = std::mem::replace(&mut after_control, control);
+                    !(control || encrypted || has_type(p, "application/pgp-signature"))
+                })
+                .filter(|p| !shown_in_place(p))
+                .filter_map(|p| p.get("name").and_then(Value::as_str))
+                .filter(|n| n.chars().nth(MAX_ATTACHMENT_NAME_CHARS).is_none())
+                .map(|n| clean(n, MAX_ATTACHMENT_NAME_CHARS))
+                .filter(|n| !n.trim().is_empty())
+                .take(MAX_ATTACHMENT_NAMES)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 fn clean(text: &str, max: usize) -> String {
     text.chars()
@@ -233,6 +312,7 @@ pub fn parse_emails(args: &Value) -> Result<Vec<JmapEmail>, JmapError> {
                     .get("hasAttachment")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                attachment_names: attachment_names(e.get("attachments")),
                 preview: clean(text("preview").unwrap_or_default(), 256),
                 priority_headers: [
                     text("header:X-Priority:asText").map(|v| clean(v, 64)),
@@ -372,6 +452,7 @@ pub async fn get_emails(
             "accountId": session.mail_account_id,
             "ids": ids,
             "properties": LIST_PROPERTIES,
+            "bodyProperties": ATTACHMENT_PROPERTIES,
         }),
         id: "g0".into(),
     }];
@@ -530,7 +611,82 @@ mod tests {
         assert_eq!(e.from[0].name.as_deref(), Some("Ana"));
         assert_eq!(e.to[0].name, None);
         assert_eq!(e.subject, "Hi  there", "no line breaks");
+        assert!(e.attachment_names.is_empty(), "no attachments property");
         assert_eq!(parse_emails(&json!({})), Err(JmapError::Malformed));
+    }
+
+    /// #1441: the names of the `attachments` that are filed, not shown in
+    /// place, in the server's order, cleaned; a name over 1,024 characters
+    /// is left out.
+    #[test]
+    fn attachment_names_parse() {
+        let fits = "a".repeat(1024);
+        let long = "b".repeat(1025);
+        let args = json!({"list": [{"id": "M1", "attachments": [
+            {"name": "report.pdf", "disposition": "attachment", "type": "application/pdf"},
+            {"name": "logo.png", "disposition": "inline", "type": "image/png"},
+            {"name": "LOGO2.PNG", "disposition": "INLINE", "type": "image/png"},
+            {"name": "cid.png", "disposition": null, "type": "application/octet-stream", "cid": "c@x"},
+            {"name": "shown.gif", "type": "IMAGE/gif"},
+            {"name": "shown.mp4", "disposition": null, "type": "video/mp4", "cid": null},
+            {"name": "photo.jpg", "disposition": "attachment", "type": "image/jpeg", "cid": "p@x"},
+            {"name": null, "disposition": "attachment", "type": "text/plain"},
+            {"name": "   ", "type": "text/plain"},
+            {"name": "no-disposition.txt", "disposition": null, "type": "text/plain"},
+            {"name": "two\r\nlines.txt", "type": "text/plain"},
+            {"name": fits, "type": "text/plain"},
+            {"name": long, "type": "text/plain"},
+            {"type": "text/plain"}
+        ]}, {"id": "M2", "attachments": null}, {"id": "M3", "attachments": [
+            {"name": 5}
+        ]}]});
+        let list = parse_emails(&args).expect("parse");
+        assert_eq!(
+            list[0].attachment_names[..5],
+            [
+                "report.pdf",
+                "cid.png",
+                "photo.jpg",
+                "no-disposition.txt",
+                "two  lines.txt"
+            ],
+            "a cid alone doesn't make a part inline"
+        );
+        assert_eq!(list[0].attachment_names[5], "a".repeat(1024));
+        assert_eq!(
+            list[0].attachment_names.len(),
+            6,
+            "the longer one is left out"
+        );
+        assert!(list[1].attachment_names.is_empty());
+        assert!(list[2].attachment_names.is_empty());
+
+        let many: Vec<Value> = (0..150)
+            .map(|i| json!({"name": format!("f{i}.txt"), "disposition": "attachment"}))
+            .collect();
+        let list =
+            parse_emails(&json!({"list": [{"id": "M1", "attachments": many}]})).expect("parse");
+        assert_eq!(list[0].attachment_names.len(), MAX_ATTACHMENT_NAMES);
+        assert_eq!(list[0].attachment_names[99], "f99.txt");
+    }
+
+    /// #1654 review: PGP/MIME protocol parts aren't indexed, as the full
+    /// parse drops them (#1427); a file next to them still is.
+    #[test]
+    fn attachment_names_leave_out_pgp_protocol_parts() {
+        let args = json!({"list": [{"id": "M1", "attachments": [
+            {"name": "keep.pdf", "disposition": "attachment", "type": "application/pdf"},
+            {"name": "signature.asc", "type": "application/pgp-signature"},
+            {"type": "Application/PGP-Encrypted"},
+            {"name": "encrypted.asc", "disposition": "attachment", "type": "application/octet-stream"},
+            {"name": "msg.asc", "type": "application/octet-stream"},
+            {"name": "after.pdf", "type": "application/pdf"}
+        ]}]});
+        let list = parse_emails(&args).expect("parse");
+        assert_eq!(
+            list[0].attachment_names,
+            ["keep.pdf", "msg.asc", "after.pdf"]
+        );
     }
 
     fn session(entered: &str, api: &str, download: &str, upload: &str) -> Session {

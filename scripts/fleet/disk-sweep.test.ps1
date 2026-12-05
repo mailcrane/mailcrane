@@ -110,6 +110,48 @@ try {
     Assert-Equal 12 (Get-Count (Join-Path $build 'mailcrane-w')) 'at 45 GB the 6-h tier keeps units under 6 h'
     & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-w -Targets none -CargoOnly -Apply -FreeGB 30 | Out-Null
     Assert-Equal 8 (Get-Count (Join-Path $build 'mailcrane-w')) 'under 40 GB: units over 2 h beyond the newest 8 go'
+
+    # A running dev-mail server isn't a build (#1473): `cargo xtask dev-mail`, the xtask.exe it starts,
+    # the `cargo run --bin dev-mail` that one starts, and the server under it. Other cargo and java
+    # processes, and any rustc (a server still compiling writes to its target), still refuse the sweep.
+    $devMail = @(
+        @{ ProcessId = 100; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T07:00:00'; CommandLine = '"C:\Users\u\.cargo\bin\cargo.exe" xtask dev-mail --state C:\tmp\dm' }
+        @{ ProcessId = 101; ParentProcessId = 100; Name = 'xtask.exe'; CreationDate = '2026-12-04T07:00:01'; CommandLine = 'target\debug\xtask.exe dev-mail --state C:\tmp\dm' }
+        @{ ProcessId = 102; ParentProcessId = 101; Name = 'cargo.exe'; CreationDate = '2026-12-04T07:00:02'; CommandLine = 'cargo run --quiet -p mailcrane-testkit --bin dev-mail -- --state C:\tmp\dm' }
+
+        @{ ProcessId = 104; ParentProcessId = 102; Name = 'dev-mail.exe'; CreationDate = '2026-12-04T07:00:09'; CommandLine = 'target\debug\dev-mail.exe --state C:\tmp\dm' }
+        @{ ProcessId = 110; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T07:10:00'; CommandLine = 'cargo run -p mailcrane-testkit --bin dev-mail' }
+        @{ ProcessId = 111; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T07:11:00'; CommandLine = 'cargo run --bin=dev-mail -- --state x' }
+        @{ ProcessId = 50; ParentProcessId = 4; Name = 'powershell.exe'; CreationDate = '2026-12-04T06:00:00'; CommandLine = 'powershell.exe' }
+    )
+    $procFile = Join-Path $fixture 'processes.json'
+    function Test-Processes([string] $What, $Procs, [int] $Code, [string] $Pattern) {
+        ConvertTo-Json -Depth 3 @($Procs) | Set-Content -LiteralPath $procFile -Encoding utf8
+        $out = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-w -Targets none -CargoOnly -Apply -FreeGB 100 -ProcessesFile $procFile *>&1
+        Assert-Equal $Code $LASTEXITCODE "$What (exit)"
+        if ($Pattern) { Assert-Equal $true (($out -join "`n") -match $Pattern) "$What`: output matches '$Pattern' (got: $($out -join ' | '))" }
+    }
+    Test-Processes 'a dev-mail server alone lets the sweep run' $devMail 0 ''
+    Test-Processes 'a dev-mail server still compiling refuses' ($devMail + @(
+            @{ ProcessId = 103; ParentProcessId = 102; Name = 'rustc.exe'; CreationDate = '2026-12-04T07:00:03'; CommandLine = 'rustc --crate-name dev_mail' }
+        )) 1 'a build may be writing: rustc \(103\)\.'
+    Test-Processes 'a test of the dev-mail binary is a build' ($devMail + @(
+            @{ ProcessId = 120; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T08:00:00'; CommandLine = 'cargo test -p mailcrane-testkit --bin dev-mail' }
+        )) 1 'a build may be writing: cargo \(120\)\.'
+    # A shell whose command line starts dev-mail isn't a server: a build it starts beside it still counts.
+    Test-Processes 'a shell that starts dev-mail adopts nothing' ($devMail + @(
+            @{ ProcessId = 130; ParentProcessId = 50; Name = 'bash.exe'; CreationDate = '2026-12-04T08:00:00'; CommandLine = 'bash -c "cargo xtask dev-mail & cargo build"' }
+            @{ ProcessId = 131; ParentProcessId = 130; Name = 'cargo.exe'; CreationDate = '2026-12-04T08:00:01'; CommandLine = 'cargo build' }
+        )) 1 'a build may be writing: cargo \(131\)\.'
+    Test-Processes 'a build beside dev-mail still refuses' ($devMail + @(
+            @{ ProcessId = 200; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T08:00:00'; CommandLine = 'cargo build -p mailcrane-core' }
+            @{ ProcessId = 201; ParentProcessId = 200; Name = 'rustc.exe'; CreationDate = '2026-12-04T08:00:01'; CommandLine = 'rustc --crate-name mailcrane_core' }
+            @{ ProcessId = 300; ParentProcessId = 9; Name = 'java.exe'; CreationDate = '2026-12-04T05:00:00'; CommandLine = 'java GradleDaemon' }
+        )) 1 'a build may be writing: cargo \(200\), rustc \(201\), java \(300\)\.'
+    # A process id reused after the dev-mail root's parent exited: a build older than the id's owner isn't its child.
+    Test-Processes 'an older process under a reused id still refuses' ($devMail + @(
+            @{ ProcessId = 400; ParentProcessId = 100; Name = 'cargo.exe'; CreationDate = '2026-12-04T06:30:00'; CommandLine = 'cargo test -p mailcrane-imap' }
+        )) 1 'a build may be writing: cargo \(400\)\.'
 } finally {
     Remove-Item Env:MAILCRANE_HEAVY -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue

@@ -63,6 +63,7 @@ fn header(
         keywords_json: "[]".into(),
         has_attachments: false,
         snippet: String::new(),
+        attachment_names: None,
     }
 }
 
@@ -133,6 +134,7 @@ fn search(m: &Mailbox, folder: Option<FolderId>, limit: u32) -> Result<Vec<Messa
         account_name: None,
         folder,
         folder_name: None,
+        folder_role: None,
         fts: None,
         unread: false,
         flagged: false,

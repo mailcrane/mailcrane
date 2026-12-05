@@ -86,6 +86,7 @@ pub(super) fn from_row(r: &Row<'_>) -> Result<MessageHeader, StoreError> {
             keywords_json: r.get(20)?,
             has_attachments: flag(r, 21, "has_attachments")?,
             snippet: r.get(22)?,
+            attachment_names: None,
         },
         body_state,
         local_keywords_json: r.get(24)?,
@@ -217,7 +218,9 @@ impl Store {
 
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The
     /// cached-body state is kept. A row still without a body takes the one
-    /// kept for it when its message was moved into the folder (#1457).
+    /// kept for it when its message was moved into the folder (#1457). The
+    /// header's attachment names go to the search index unless the body's
+    /// own attachment list is there (#1441).
     pub fn upsert_message_header(&self, m: &NewMessageHeader) -> Result<MessageId, StoreError> {
         Self::upsert_header_in(&self.conn, m)
     }
@@ -272,6 +275,9 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let id = MessageId(id);
+        if let Some(names) = &m.attachment_names {
+            index_header_attachment_names(conn, id, names)?;
+        }
         if no_body {
             if let Some(header) = m.message_id_header.as_deref().filter(|h| !h.is_empty()) {
                 adopt_moved_body(conn, id, m, header)?;
@@ -289,7 +295,7 @@ impl Store {
         let tx = self.write_tx()?;
         let mut ids = Vec::with_capacity(headers.len());
         for h in headers {
-            ids.push(self.upsert_message_header(h)?);
+            ids.push(Self::upsert_header_in(&tx, h)?);
         }
         tx.commit()?;
         Ok(ids)
@@ -590,7 +596,9 @@ impl Store {
     /// fetches it from the server again (and can find it gone or moved).
     /// Messages of local-only accounts are left alone: there is no server to
     /// fetch them from. The body's words leave the search index; the snippet and
-    /// attachment list stay. Returns how many bodies were forgotten.
+    /// attachment list stay, and so do the attachment names in the index
+    /// (#1438): they describe the message, not the text that was dropped.
+    /// Returns how many bodies were forgotten.
     pub fn forget_downloaded_bodies(&self, folder: Option<FolderId>) -> Result<usize, StoreError> {
         let tx = self.write_tx()?;
         let chosen = "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id              JOIN accounts a ON a.id = f.account_id              WHERE m.body_state = 'fetched' AND a.local_only = 0              AND (?1 IS NULL OR m.folder_id = ?1)";
@@ -647,21 +655,23 @@ impl Store {
 
     /// Like [`Store::store_body`], and in the same transaction sets the
     /// snippet and `has_attachments` and replaces the message's attachment
-    /// metadata. Returns whether the message exists; if not, nothing is
-    /// stored. On error nothing is stored.
+    /// metadata. `attachments` is `None` for a body that couldn't be
+    /// parsed: its attachment list is unknown, so `has_attachments`, the
+    /// list and the searchable names stay as they were. Returns whether the
+    /// message exists; if not, nothing is stored. On error nothing is stored.
     pub fn store_parsed_body(
         &self,
         id: MessageId,
         raw: &[u8],
         fetched_at: i64,
         snippet: &str,
-        attachments: &[NewAttachment],
+        attachments: Option<&[NewAttachment]>,
     ) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
         let n = tx.execute(
-            "UPDATE messages SET body_state = 'fetched', snippet = ?2, has_attachments = ?3 \
-             WHERE id = ?1",
-            params![id.0, snippet, !attachments.is_empty()],
+            "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+             has_attachments = coalesce(?3, has_attachments) WHERE id = ?1",
+            params![id.0, snippet, attachments.map(|a| !a.is_empty())],
         )?;
         if n == 0 {
             return Ok(false);
@@ -684,15 +694,15 @@ impl Store {
         body: &FetchedBody<'_>,
     ) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
-        let has_attachments = !body.attachments.is_empty();
+        let has_attachments = body.attachments.map(|a| !a.is_empty());
         let n = match identity {
             RowIdentity::Imap {
                 folder,
                 uidvalidity,
                 uid,
             } => tx.execute(
-                "UPDATE messages SET body_state = 'fetched', snippet = ?2, has_attachments = ?3 \
-                 WHERE id = ?1 AND folder_id = ?4 AND uid = ?5 AND EXISTS (SELECT 1 FROM folders f \
+                "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+                 has_attachments = coalesce(?3, has_attachments) WHERE id = ?1 AND folder_id = ?4 AND uid = ?5 AND EXISTS (SELECT 1 FROM folders f \
                  WHERE f.id = ?4 AND f.uidvalidity = ?6)",
                 params![
                     id.0,
@@ -704,8 +714,9 @@ impl Store {
                 ],
             )?,
             RowIdentity::Jmap { account, email_id } => tx.execute(
-                "UPDATE messages SET body_state = 'fetched', snippet = ?2, has_attachments = ?3 \
-                 WHERE id = ?1 AND EXISTS (SELECT 1 FROM jmap_emails j \
+                "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+                 has_attachments = coalesce(?3, has_attachments) WHERE id = ?1 \
+                 AND EXISTS (SELECT 1 FROM jmap_emails j \
                  JOIN folders f ON f.id = messages.folder_id \
                  WHERE j.message_id = ?1 AND j.email_id = ?4 AND f.account_id = ?5)",
                 params![id.0, body.snippet, has_attachments, email_id, account.0],
@@ -885,18 +896,79 @@ fn copy_moved_body(
          WHERE rowid = ?1",
         params![id.0, stash],
     )?;
+    index_attachment_names(conn, id)?;
     conn.execute("DELETE FROM moved_bodies WHERE id = ?1", params![stash])?;
     Ok(())
 }
 
+/// Most characters of attachment names in one message's search row
+/// (#1438), so one message with many or long names can't bloat the index.
+pub(crate) const MAX_ATTACHMENT_NAME_CHARS: usize = 65_536;
+
+/// The search text of message `?1`'s attachment names (#1438), from its
+/// attachment list: the non-inline ones with a name that isn't blank,
+/// joined with a space in list order, cut to [`MAX_ATTACHMENT_NAME_CHARS`]
+/// characters. Migration 0054 fills existing rows the same way. The order
+/// is `group_concat`'s own `ORDER BY` (SQLite 3.44): an aggregate needn't
+/// keep a subquery's order.
+const ATTACHMENT_NAMES: &str = "coalesce(substr((SELECT group_concat(filename, ' ' ORDER BY id) \
+     FROM attachments WHERE message_id = ?1 AND is_inline = 0 \
+     AND filename IS NOT NULL AND trim(filename) <> ''), 1, 65536), '')";
+
+/// Indexes row `id`'s attachment names from its attachment list (#1438),
+/// replacing any it had.
+pub(super) fn index_attachment_names(
+    conn: &rusqlite::Connection,
+    id: MessageId,
+) -> Result<(), StoreError> {
+    conn.execute(
+        &format!("UPDATE messages_fts SET attachment_names = {ATTACHMENT_NAMES} WHERE rowid = ?1"),
+        params![id.0],
+    )?;
+    Ok(())
+}
+
+/// Indexes the attachment names the server reported with row `id`'s
+/// header (#1441), replacing the ones an earlier header sync wrote. Not
+/// while the row has a downloaded body or an attachment list: the full
+/// parse's names are the better ones. A full parse that found no
+/// attachments leaves no list, so once such a body is forgotten a later
+/// header sync of the row writes the server's names again (a known UID
+/// isn't fetched again, so this is rare). The names are joined and cut as
+/// [`ATTACHMENT_NAMES`] does.
+pub(super) fn index_header_attachment_names(
+    conn: &rusqlite::Connection,
+    id: MessageId,
+    names: &[String],
+) -> Result<(), StoreError> {
+    let text: String = names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !n.trim_matches(' ').is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_ATTACHMENT_NAME_CHARS)
+        .collect();
+    conn.execute(
+        "UPDATE messages_fts SET attachment_names = ?2 WHERE rowid = ?1 \
+         AND attachment_names IS NOT ?2 \
+         AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND body_state = 'fetched') \
+         AND NOT EXISTS (SELECT 1 FROM attachments WHERE message_id = ?1)",
+        params![id.0, text],
+    )?;
+    Ok(())
+}
+
 /// The raw message and its attachment list, inside `tx`, for a row whose
-/// state was just set.
+/// state was just set. With no list (`None`: the body couldn't be parsed)
+/// the stored list and the searchable names are left as they are.
 fn write_body_parts(
     tx: &rusqlite::Transaction<'_>,
     id: MessageId,
     raw: &[u8],
     fetched_at: i64,
-    attachments: &[NewAttachment],
+    attachments: Option<&[NewAttachment]>,
 ) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO message_bodies (message_id, raw, fetched_at) VALUES (?1,?2,?3) \
@@ -904,6 +976,9 @@ fn write_body_parts(
          fetched_at = excluded.fetched_at",
         params![id.0, raw, fetched_at],
     )?;
+    let Some(attachments) = attachments else {
+        return Ok(());
+    };
     tx.execute(
         "DELETE FROM attachments WHERE message_id = ?1",
         params![id.0],
@@ -923,5 +998,5 @@ fn write_body_parts(
             ],
         )?;
     }
-    Ok(())
+    index_attachment_names(tx, id)
 }
