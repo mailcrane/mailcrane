@@ -117,6 +117,13 @@ function Invoke-Native([string] $Exe, [string[]] $NativeArgs, [switch] $KeepErr)
 function Invoke-Adb([string] $Serial, [string[]] $AdbArgs, [switch] $KeepErr) {
     return (Invoke-Native $adbExe (@('-s', $Serial) + $AdbArgs) -KeepErr:$KeepErr)
 }
+# Whether `adb get-state` says the device is up: any line of its output that is exactly `device` (#1634).
+# A stray line (a daemon or profile note) doesn't hide it; "offline", "unauthorized", "device offline"
+# and no answer stay false.
+function Test-DeviceState([string] $Serial) {
+    $r = Invoke-Adb $Serial @('get-state')
+    return (@($r.Out -split "`n" | Where-Object { $_.Trim() -eq 'device' }).Count -gt 0)
+}
 # gh's stdout as lines, or $null when it failed.
 function Invoke-GhLines([string[]] $GhArgs) {
     $r = Invoke-Native $ghExe $GhArgs
@@ -166,7 +173,7 @@ if ($fallbackNames.Count -gt 0) {
         if ($fallbackNames -notcontains $_.name) { return $true }
         $ser = Get-Serial $_
         if ($_.local -ne $true -and -not $DryRun) { Invoke-Native $adbExe @('connect', $ser) | Out-Null }
-        return ((Invoke-Adb $ser @('get-state')).Out -eq 'device')
+        return (Test-DeviceState $ser)
     })
     if ($emus.Count -eq 0) { Exit-Refused 'no emulator is up: the default one is not reachable.' }
 }
@@ -280,8 +287,8 @@ try {
     foreach ($e in $emus) {
         $serial = Get-Serial $e
         if ($e.local -ne $true) { Invoke-Native $adbExe @('connect', $serial) | Out-Null }
-        $state = (Invoke-Adb $serial @('get-state')).Out
-        if ($state -ne 'device' -and $e.local -eq $true) {
+        $up = Test-DeviceState $serial
+        if (-not $up -and $e.local -eq $true) {
             $avd = if ($e.avd) { $e.avd } else { 'qa-ready' }
             Write-Output "booting $($e.name) ($serial) from the qa-ready snapshot of AVD $avd"
             $procs[$serial] = Start-Process -PassThru -FilePath $emuExe -WindowStyle Hidden -ArgumentList @('-avd', $avd, '-snapshot', 'qa-ready', '-port', "$($e.port)", '-no-snapshot-save', '-memory', '2048', '-cores', '2', '-no-window', '-no-audio')
@@ -290,7 +297,7 @@ try {
             while ((Get-Date) -lt $deadline -and -not (Test-Booted $serial)) { Start-Sleep -Seconds 3 }
             if (-not (Test-Booted $serial)) { Exit-Refused "$($e.name) didn't finish booting in $bootWait s." }
         }
-        elseif ($state -ne 'device') { Exit-Refused "$($e.name) ($serial) isn't reachable: open the tunnel and start the VM first." }
+        elseif (-not $up) { Exit-Refused "$($e.name) ($serial) isn't reachable: open the tunnel and start the VM first." }
         if (-not (Test-IsEmulator $serial)) {
             Exit-Refused "$serial is not an emulator (ro.kernel.qemu / ro.boot.qemu isn't 1). Nothing was installed or changed."
         }
