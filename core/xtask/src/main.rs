@@ -104,8 +104,10 @@ Commands:
   lint      release guard (#289), translated strings keep their placeholders (#69),
             cargo clippy --workspace --all-targets -- -D warnings,
             and clippy on mailcrane-ffi with --features debug-fixtures
-  test      cargo test --workspace --no-fail-fast, then the fixture loader tests
-            (#289), with PROPTEST_RNG_SEED pinned unless it is set (#1311)
+  test      cargo nextest run --workspace --no-fail-fast and the doctests (plain cargo test
+            when cargo-nextest isn't installed), then the fixture loader tests (#289), with
+            PROPTEST_RNG_SEED pinned unless it is set (#1311); NEXTEST_PROFILE picks the
+            profile in core/.config/nextest.toml, local by default (#1541)
   deny      cargo deny check bans licenses sources, then a check that
             android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
   advisories
@@ -580,10 +582,29 @@ fn pinned_seed(current: Option<&OsStr>) -> Option<&'static str> {
     }
 }
 
+/// nextest's own variable for the profile in `core/.config/nextest.toml` (#1541). CI sets it
+/// to `ci`; the test step sets [`NEXTEST_LOCAL_PROFILE`] when it's unset.
+const NEXTEST_PROFILE_VAR: &str = "NEXTEST_PROFILE";
+
+/// The profile a local run gets: four test processes at a time, so it stays within the fleet
+/// machine's memory gate.
+const NEXTEST_LOCAL_PROFILE: &str = "local";
+
+/// The cargo arguments that run tests: `nextest run` when cargo-nextest is installed (a
+/// process per test, binaries side by side, #1541), else `test` (one binary at a time).
+fn test_args<'a>(nextest: bool, rest: &[&'a str]) -> Vec<&'a str> {
+    let runner: &[&'a str] = if nextest {
+        &["nextest", "run"]
+    } else {
+        &["test"]
+    };
+    runner.iter().chain(rest).copied().collect()
+}
+
 fn test(ctx: &Ctx) -> Result<Outcome, Error> {
     let current = env::var_os(PROPTEST_SEED_VAR);
     let seed = pinned_seed(current.as_deref());
-    let env: Vec<(&str, &str)> = seed.map(|s| (PROPTEST_SEED_VAR, s)).into_iter().collect();
+    let mut env: Vec<(&str, &str)> = seed.map(|s| (PROPTEST_SEED_VAR, s)).into_iter().collect();
     match seed {
         Some(s) if current.as_ref().is_some_and(|v| !v.is_empty()) => {
             say(format_args!(
@@ -595,44 +616,49 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         )),
         None => say(format_args!("proptest seed from {PROPTEST_SEED_VAR}")),
     }
+    let nextest = has_tool_args(&cargo(), &["nextest", "--version"]);
+    if nextest {
+        let profile = env::var(NEXTEST_PROFILE_VAR).ok().filter(|p| !p.is_empty());
+        if profile.is_none() {
+            env.push((NEXTEST_PROFILE_VAR, NEXTEST_LOCAL_PROFILE));
+        }
+        say(format_args!(
+            "cargo-nextest, profile {} (#1541)",
+            profile.as_deref().unwrap_or(NEXTEST_LOCAL_PROFILE)
+        ));
+    } else {
+        say(
+            "cargo-nextest isn't installed, so cargo test runs the test binaries one at a time; \
+             `cargo install cargo-nextest --locked` runs them side by side (#1541)",
+        );
+    }
     let run = |dir: &Path, program: &str, args: &[&str]| run_env(dir, program, args, &env);
+    let failed = |args: &[&str]| Outcome::Failed(format!("`cargo {}` failed", args.join(" ")));
     // Every failing test binary, not only the first: the nightly run files
     // them all (#1311).
-    if !run(
-        &ctx.core,
-        &cargo(),
-        &["test", "--workspace", "--no-fail-fast"],
-    )? {
-        return Ok(Outcome::Failed("`cargo test --workspace` failed".into()));
+    let workspace = test_args(nextest, &["--workspace", "--no-fail-fast"]);
+    if !run(&ctx.core, &cargo(), &workspace)? {
+        return Ok(failed(&workspace));
+    }
+    // nextest doesn't run doctests; without it, cargo test above already did.
+    let doc = ["test", "--doc", "--workspace", "--no-fail-fast"];
+    if nextest && !run(&ctx.core, &cargo(), &doc)? {
+        return Ok(failed(&doc));
     }
     // The fixture loader's tests (#289), in the core and through the FFI.
-    let core = [
-        "test",
-        "-p",
-        "mailcrane-core",
-        "--features",
-        "fixtures",
-        "--lib",
-        "fixtures",
-    ];
-    if !run(&ctx.core, &cargo(), &core)? {
-        return Ok(Outcome::Failed(
-            "`cargo test -p mailcrane-core --features fixtures` failed".into(),
-        ));
+    for (krate, feature) in [
+        ("mailcrane-core", "fixtures"),
+        ("mailcrane-ffi", DEBUG_FIXTURES),
+    ] {
+        let args = test_args(
+            nextest,
+            &["-p", krate, "--features", feature, "--lib", "fixtures"],
+        );
+        if !run(&ctx.core, &cargo(), &args)? {
+            return Ok(failed(&args));
+        }
     }
-    let ffi = [
-        "test",
-        "-p",
-        "mailcrane-ffi",
-        "--features",
-        DEBUG_FIXTURES,
-        "--lib",
-        "fixtures",
-    ];
-    Ok(outcome(
-        run(&ctx.core, &cargo(), &ffi)?,
-        "cargo test -p mailcrane-ffi --features debug-fixtures",
-    ))
+    Ok(Outcome::Passed)
 }
 
 // ---------------------------------------------------------- release guard
@@ -1172,6 +1198,28 @@ mod tests {
              debug-fixtures = [\"mailcrane-core/fixtures\"]\n"
                 .to_string(),
         )
+    }
+
+    /// #1541: with cargo-nextest the same arguments go to `nextest run`; without it, to
+    /// `test`, so a machine without nextest still runs every test.
+    #[test]
+    fn the_test_step_runs_nextest_when_installed_and_cargo_test_otherwise() {
+        let rest = ["-p", "mailcrane-core", "--lib", "fixtures"];
+        assert_eq!(
+            test_args(true, &rest),
+            [
+                "nextest",
+                "run",
+                "-p",
+                "mailcrane-core",
+                "--lib",
+                "fixtures"
+            ]
+        );
+        assert_eq!(
+            test_args(false, &rest),
+            ["test", "-p", "mailcrane-core", "--lib", "fixtures"]
+        );
     }
 
     /// #1311: the test step pins the proptest seed, unless the caller set
