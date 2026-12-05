@@ -1229,3 +1229,160 @@ fn a_saved_body_updates_autocrypt_peer_state_with_its_time_of_receipt() {
     );
     assert_eq!(peer.last_seen, Some(received));
 }
+
+/// Sets row `id`'s snippet and search text as a sync before #1244 left
+/// them, and queues it as migration 0051 does (#1246).
+fn stored_before_1244(dir: &tempfile::TempDir, id: MessageId, snippet: &str, body_text: &str) {
+    let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
+    conn.execute(
+        "UPDATE messages SET snippet = ?2 WHERE id = ?1",
+        rusqlite::params![id.0, snippet],
+    )
+    .expect("snippet");
+    conn.execute(
+        "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
+        rusqlite::params![id.0, body_text],
+    )
+    .expect("search text");
+    conn.execute(
+        "INSERT INTO snippet_repairs (message_id) VALUES (?1)",
+        rusqlite::params![id.0],
+    )
+    .expect("queue");
+}
+
+fn repairs_queued(dir: &tempfile::TempDir) -> i64 {
+    let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
+    conn.query_row("SELECT count(*) FROM snippet_repairs", [], |r| r.get(0))
+        .expect("count")
+}
+
+/// How many messages a search for `word` finds.
+fn found(store: &Store, word: &str) -> usize {
+    store
+        .search_messages(&mailcrane_store::SearchFilter {
+            account: None,
+            account_name: None,
+            folder: None,
+            folder_name: None,
+            fts: Some(format!("\"{word}\"")),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            labels: Vec::new(),
+            after: None,
+            before: None,
+            limit: 10,
+        })
+        .expect("search")
+        .len()
+}
+
+fn snippet_of(store: &Store, id: MessageId) -> String {
+    store
+        .get_message_header(id)
+        .expect("get")
+        .expect("header")
+        .details
+        .snippet
+}
+
+/// A plain part holding an HTML document is indexed by its visible text (#1246).
+#[test]
+fn a_plain_part_holding_html_is_indexed_by_its_visible_text() {
+    let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\n\
+<!DOCTYPE html><html><body><p>Parcel delivered</p></body></html>\r\n";
+    let parsed = super::parse_body(MessageId(1), raw);
+    assert_eq!(parsed.body_text, "Parcel delivered");
+    assert_eq!(parsed.snippet, "Parcel delivered");
+}
+
+/// #1246: a queued row with a stored body gets what a sync stores today.
+#[test]
+fn a_repair_rederives_a_stored_bodys_snippet_and_search_text() {
+    let (dir, store, _account, folder) = setup_reusing_unsynced();
+    let id = stored_header(&store, folder, 1);
+    let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\n\
+<HTML> <BODY> Hello Ann, the doctype is fine</BODY></HTML>\r\n";
+    assert!(store.store_parsed_body(id, raw, 1, "", &[]).expect("body"));
+    stored_before_1244(
+        &dir,
+        id,
+        "<HTML> <BODY> Hello Ann",
+        "<HTML> <BODY> Hello Ann, the doctype is fine</BODY></HTML>",
+    );
+    assert_eq!(found(&store, "body"), 1, "the tags are indexed before");
+
+    assert_eq!(super::repair_snippets(&store, 500).expect("repair"), 1);
+    assert_eq!(snippet_of(&store, id), "Hello Ann, the doctype is fine");
+    assert_eq!(found(&store, "body"), 0, "the tags aren't");
+    assert_eq!(found(&store, "doctype"), 1, "the visible text is");
+    assert_eq!(found(&store, "Ann"), 1);
+    assert_eq!(repairs_queued(&dir), 0);
+    assert_eq!(super::repair_snippets(&store, 500).expect("repair"), 0);
+}
+
+/// #1246: without a body (a JMAP preview stored raw), the old snippet's
+/// visible text, kept when it has none or isn't HTML; the search text stays.
+#[test]
+fn a_repair_without_a_body_uses_the_old_snippets_visible_text() {
+    let (dir, store, _account, folder) = setup_reusing_unsynced();
+    let preview = stored_header(&store, folder, 1);
+    stored_before_1244(&dir, preview, "<html><body><p>Hi Bob", "Hi Bob");
+    let style = stored_header(&store, folder, 2);
+    stored_before_1244(&dir, style, "<html><style>p{color:red", "");
+    let address = stored_header(&store, folder, 3);
+    stored_before_1244(&dir, address, "<bodyshop@example.org> wrote:", "");
+
+    assert_eq!(super::repair_snippets(&store, 2).expect("repair"), 2);
+    assert_eq!(repairs_queued(&dir), 1, "the limit holds");
+    assert_eq!(super::repair_snippets(&store, 500).expect("repair"), 1);
+
+    assert_eq!(snippet_of(&store, preview), "Hi Bob");
+    assert_eq!(found(&store, "Bob"), 1, "the search text stays");
+    assert_eq!(
+        snippet_of(&store, style),
+        "<html><style>p{color:red",
+        "no visible text: the old snippet stays rather than an empty one"
+    );
+    assert_eq!(snippet_of(&store, address), "<bodyshop@example.org> wrote:");
+    assert_eq!(repairs_queued(&dir), 0);
+}
+
+/// #1246: a row whose repair fails leaves the queue unchanged, and the rows
+/// after it are still repaired, so one bad row can't stall the queue.
+#[test]
+fn a_row_whose_repair_fails_is_dequeued_and_the_next_is_repaired() {
+    let (dir, store, _account, folder) = setup_reusing_unsynced();
+    let bad = stored_header(&store, folder, 1);
+    let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\nHi\r\n";
+    assert!(store.store_parsed_body(bad, raw, 1, "", &[]).expect("body"));
+    stored_before_1244(&dir, bad, "<html>Bad", "");
+    // A body that isn't a blob: reading it fails.
+    let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
+    conn.execute(
+        "UPDATE message_bodies SET raw = 42 WHERE message_id = ?1",
+        rusqlite::params![bad.0],
+    )
+    .expect("break the body");
+    drop(conn);
+    assert!(store.get_body(bad).is_err(), "the repair of this row fails");
+    let good = stored_header(&store, folder, 2);
+    stored_before_1244(&dir, good, "<html><body><p>Hi Bob", "Hi Bob");
+
+    assert_eq!(super::repair_snippets(&store, 500).expect("repair"), 2);
+    assert_eq!(snippet_of(&store, bad), "<html>Bad", "left as it was");
+    assert_eq!(snippet_of(&store, good), "Hi Bob");
+    assert_eq!(repairs_queued(&dir), 0);
+}
+
+/// #1246: a row deleted after it was queued takes its queue row with it.
+#[test]
+fn a_repair_skips_a_message_deleted_while_queued() {
+    let (dir, store, _account, folder) = setup_reusing_unsynced();
+    let id = stored_header(&store, folder, 1);
+    stored_before_1244(&dir, id, "<html>Gone", "");
+    store.delete_message_row(id).expect("delete");
+    assert_eq!(super::repair_snippets(&store, 500).expect("repair"), 0);
+    assert_eq!(repairs_queued(&dir), 0);
+}

@@ -521,7 +521,11 @@ impl SyncEngine {
     /// server's flags already include them. After a successful sync of an
     /// inbox, its recent bodies are downloaded in the background when the
     /// device conditions allow it (M4-25, see `set_device_conditions`).
+    ///
+    /// First, a batch of snippets synced before #1244 that still hold HTML
+    /// tags is repaired (#1246); its failure never stops the sync.
     pub fn sync_folder(&self, folder_id: i64) -> Result<u32, SyncFailure> {
+        self.repair_snippets();
         let result = self.sync_folder_now(folder_id);
         if result.is_ok() {
             self.prefetch_after_sync(FolderId(folder_id));
@@ -1114,6 +1118,18 @@ impl SyncEngine {
     /// are compared with.
     pub(crate) fn now(&self) -> i64 {
         self.clock().now()
+    }
+
+    /// Repairs up to 500 old HTML snippets (#1246). Never fails: an error
+    /// is logged and the rest waits for the next sync. With nothing queued
+    /// it costs one query.
+    fn repair_snippets(&self) {
+        let Ok(store) = self.open_store() else {
+            return;
+        };
+        if let Err(error) = mailcrane_core::sync::repair_snippets(&store, 500) {
+            tracing::warn!(%error, "snippet repair failed");
+        }
     }
 
     /// [`SyncEngine::sync_folder`] without the background downloads.

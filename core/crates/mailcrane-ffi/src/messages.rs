@@ -670,6 +670,14 @@ fn cid_url(content_id: &str) -> String {
 /// URL or token (`break-word`, so ordinary words stay whole), nested quotes
 /// keep a line and some space but don't eat the width, and images never
 /// exceed it.
+///
+/// A sender's inline style beats those rules, so the ones that keep text
+/// readable are `!important` (#1346): `pre`, `code`, `tt`, `kbd` and `samp`
+/// wrap even under `white-space:pre` (a `pre` breaks a long token anywhere),
+/// and block elements other than tables and their cells are never wider
+/// than the viewport, whatever their `width` or `min-width`. Tables keep
+/// their width, so a fixed 600 or 900 px newsletter still zooms out to fit
+/// as a whole (#342).
 fn html_document(body: &str, allow_remote: bool) -> String {
     let remote = if allow_remote { " https:" } else { "" };
     format!(
@@ -682,6 +690,11 @@ fn html_document(body: &str, allow_remote: bool) -> String {
          <style>body{{margin:16px;overflow-wrap:break-word}}\
          img{{max-width:100%;height:auto}}\
          pre{{white-space:pre-wrap}}\
+         pre,code,tt,kbd,samp{{white-space:pre-wrap !important}}\
+         pre{{overflow-wrap:anywhere}}\
+         div,p,blockquote,section,article,header,footer,main,aside,nav,ul,ol,li,dl,dd,\
+         h1,h2,h3,h4,h5,h6,center,form,figure\
+         {{max-width:100% !important;min-width:0 !important;box-sizing:border-box}}\
          td,th{{overflow-wrap:break-word}}\
          blockquote{{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}}</style>\
          </head><body>{body}</body></html>"
@@ -869,6 +882,11 @@ fn get_message_with(
                 detail.images_allowed = false;
                 detail.image_trust_offer = None;
             }
+            // Before the invite, `to` and `cc` move out of `parsed`; only an unprotected
+            // body uses it.
+            let html = matches!(protected.body, ProtectedBody::Unprotected)
+                .then(|| parsed.html_or_plain_html())
+                .flatten();
             // The card is extra: if it can't be read the message still opens,
             // without it.
             if let Some(invite) = parsed.invite {
@@ -891,7 +909,7 @@ fn get_message_with(
                     // through the same sanitiser and CSP as the one-off load: `https:` only,
                     // trackers still removed.
                     let allow_remote = allow_remote || detail.images_allowed;
-                    render_body(parsed.text_html, parsed.text_plain, allow_remote)
+                    render_body(html, parsed.text_plain, allow_remote)
                 }
                 body => protected_body(body, protected.entity, allow_remote),
             }
@@ -972,7 +990,7 @@ fn protected_body(
 ) -> MessageBody {
     match (body, entity) {
         (ProtectedBody::Entity(_), Some(inner)) => {
-            render_body(inner.text_html, inner.text_plain, allow_remote)
+            render_body(inner.html_or_plain_html(), inner.text_plain, allow_remote)
         }
         (ProtectedBody::Entity(bytes) | ProtectedBody::Text(bytes), _) => MessageBody::Plain {
             text: plain_text(&String::from_utf8_lossy(bytes)),
@@ -984,6 +1002,8 @@ fn protected_body(
 }
 
 /// The body to show from a parsed message's text: HTML, sanitised into a document, else plain.
+/// Callers pass [`mailcrane_mime::ParsedMessage::html_or_plain_html`], so a plain part that
+/// holds an HTML document goes through the same sanitiser as a `text/html` one (#1246).
 fn render_body(
     text_html: Option<mailcrane_mime::UnsanitisedHtml>,
     text_plain: Option<String>,
@@ -1489,8 +1509,30 @@ mod tests {
             "td,th{overflow-wrap:break-word}",
             "blockquote{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}",
             "img{max-width:100%;height:auto}",
+            // #1346: an author's inline style can't undo these.
+            "pre,code,tt,kbd,samp{white-space:pre-wrap !important}",
+            "pre{overflow-wrap:anywhere}",
+            "div,p,blockquote,section,article,header,footer,main,aside,nav,ul,ol,li,dl,dd,\
+             h1,h2,h3,h4,h5,h6,center,form,figure\
+             {max-width:100% !important;min-width:0 !important;box-sizing:border-box}",
         ] {
             assert!(html.contains(rule), "missing {rule}");
+        }
+        // #342: tables keep their width, so a newsletter still zooms out as a whole.
+        let style = html
+            .split("<style>")
+            .nth(1)
+            .and_then(|s| s.split("</style>").next())
+            .unwrap_or_default();
+        for rule in style.split('}') {
+            let (selectors, decls) = rule.split_once('{').unwrap_or_default();
+            let tabular = selectors
+                .split(',')
+                .any(|s| matches!(s.trim(), "table" | "td" | "th"));
+            assert!(
+                !(tabular && decls.contains("width")),
+                "a table width rule: {rule}"
+            );
         }
         assert!(html.contains(
             "content=\"default-src 'none'; img-src mailcrane-cid: data:; \
@@ -2621,6 +2663,154 @@ b@example.net"
             };
             assert!(text.contains(signed), "{name}: {text}");
             assert!(text.contains(unsigned), "{name}: {text}");
+        }
+    }
+
+    /// A message whose only body is `body`, labelled `content_type` (#1246).
+    fn labelled(content_type: &str, body: &str) -> Vec<u8> {
+        format!(
+            "From: Ana <ana@example.org>\r\nTo: Bob <bob@example.com>\r\n\
+             Subject: Hi\r\nMIME-Version: 1.0\r\n\
+             Content-Type: {content_type}; charset=utf-8\r\n\r\n{body}\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// The reader's body for `raw`, stored as message `uid`.
+    fn body_of(path: &str, folder: FolderId, uid: u32, raw: &[u8]) -> MessageBody {
+        let id = with_body(path, folder, uid, raw);
+        get_message(path.to_owned(), id, false)
+            .expect("message")
+            .body
+    }
+
+    #[test]
+    fn a_plain_part_holding_html_is_shown_as_sanitised_html() {
+        let (_dir, path, folder) = setup();
+        let doc = "<html><body><p>Hi <a href=\"https://example.org/x\">there</a></p>\
+                   <img src=\"https://example.org/a.png\"></body></html>";
+        let plain = body_of(&path, folder, 1, &labelled("text/plain", doc));
+        let MessageBody::Html {
+            html,
+            remote_blocked,
+            links,
+            ..
+        } = &plain
+        else {
+            panic!("expected HTML, got {plain:?}");
+        };
+        assert_eq!(
+            links,
+            &vec![LinkText {
+                href: "https://example.org/x".into(),
+                text: "there".into(),
+            }]
+        );
+        assert!(html.contains("<p>Hi <a"), "{html}");
+        assert!(!html.contains("&lt;"), "no visible tags: {html}");
+        assert_eq!(*remote_blocked, 1, "remote images wait for the tap");
+        // The same bytes labelled text/html give exactly the same body.
+        let html_labelled = body_of(&path, folder, 2, &labelled("text/html", doc));
+        assert_eq!(plain, html_labelled);
+    }
+
+    #[test]
+    fn a_plain_part_holding_html_loses_scripts_frames_handlers_and_script_links() {
+        let (_dir, path, folder) = setup();
+        for (uid, doc, gone) in [
+            (1, "<html><body><p>Hi</p><script>alert(1)</script></body></html>", "alert"),
+            (
+                2,
+                "<html><body><p>Hi</p><style>p{color:red}</style></body></html>",
+                "color:red",
+            ),
+            (
+                3,
+                "<html><body><p>Hi</p><iframe src=\"https://example.org/f\"></iframe></body></html>",
+                "iframe",
+            ),
+            (4, "<html><body onload=\"steal()\"><p>Hi</p></body></html>", "steal"),
+            (
+                5,
+                "<html><body><p><a href=\"javascript:steal()\">Hi</a></p></body></html>",
+                "steal",
+            ),
+        ] {
+            let body = body_of(&path, folder, uid, &labelled("text/plain", doc));
+            let (html, _) = html_of_body(&body);
+            assert!(html.contains("Hi"), "{uid}: {html}");
+            assert!(!html.contains(gone), "{uid}: {html}");
+        }
+    }
+
+    #[test]
+    fn a_real_html_part_wins_over_a_plain_one_that_looks_like_html() {
+        let (_dir, path, folder) = setup();
+        let raw = "From: Ana <ana@example.org>\r\nTo: Bob <bob@example.com>\r\n\
+                   Subject: Hi\r\nMIME-Version: 1.0\r\n\
+                   Content-Type: multipart/alternative; boundary=b\r\n\r\n\
+                   --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+                   <html><body>plain copy</body></html>\r\n\
+                   --b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+                   <p>real part</p>\r\n--b--\r\n";
+        let body = body_of(&path, folder, 1, raw.as_bytes());
+        let (html, _) = html_of_body(&body);
+        assert!(html.contains("real part"), "{html}");
+        assert!(!html.contains("plain copy"), "{html}");
+    }
+
+    #[test]
+    fn a_second_plain_part_is_still_shown_after_a_first_that_looks_like_html() {
+        let (_dir, path, folder) = setup();
+        let raw = "From: Ana <ana@example.org>\r\nTo: Bob <bob@example.com>\r\n\
+                   Subject: Hi\r\nMIME-Version: 1.0\r\n\
+                   Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+                   --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+                   <html><body><p>First part</p></body></html>\r\n\
+                   --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+                   Second part\r\n--b--\r\n";
+        let body = body_of(&path, folder, 1, raw.as_bytes());
+        let (html, _) = html_of_body(&body);
+        assert!(html.contains("First part"), "{html}");
+        assert!(html.contains("Second part"), "{html}");
+    }
+
+    #[test]
+    fn plain_text_starting_with_an_address_in_brackets_stays_plain() {
+        let (_dir, path, folder) = setup();
+        let text = "<bodyshop@example.org> wrote:\r\n> See you";
+        let body = body_of(&path, folder, 1, &labelled("text/plain", text));
+        let MessageBody::Plain { text } = &body else {
+            panic!("expected plain text, got {body:?}");
+        };
+        assert!(text.starts_with("<bodyshop@example.org> wrote:"), "{text}");
+    }
+
+    #[test]
+    fn a_decrypted_entity_holding_html_as_plain_text_is_shown_as_html() {
+        // The decrypted entity goes through the same choice (#1246).
+        let inner = labelled(
+            "text/plain",
+            "<html><body><p>Secret <a href=\"https://example.org/y\">plan</a></p></body></html>",
+        );
+        let entity = parse_message(&inner).expect("parses");
+        let body = protected_body(ProtectedBody::Entity(&inner), Some(entity), false);
+        let MessageBody::Html { html, links, .. } = &body else {
+            panic!("expected HTML, got {body:?}");
+        };
+        assert!(html.contains("Secret"), "{html}");
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].href, "https://example.org/y");
+    }
+
+    fn html_of_body(body: &MessageBody) -> (&str, u32) {
+        match body {
+            MessageBody::Html {
+                html,
+                remote_blocked,
+                ..
+            } => (html.as_str(), *remote_blocked),
+            other => panic!("expected HTML, got {other:?}"),
         }
     }
 }

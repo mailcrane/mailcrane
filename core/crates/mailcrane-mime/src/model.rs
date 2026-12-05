@@ -137,3 +137,39 @@ pub struct ParsedMessage {
     /// The calendar invite the message carries, if any (#263).
     pub invite: Option<crate::calendar::Invite>,
 }
+
+impl ParsedMessage {
+    /// The HTML to show: the HTML part, or, when there is none, the plain
+    /// part if it holds an HTML document ([`crate::looks_like_html`],
+    /// #1246). Like any HTML, it must go through the sanitiser. A sender who
+    /// labels an HTML document `text/plain` gets what a `text/html` label
+    /// would give, nothing more. `None` when the body is plain text.
+    ///
+    /// The only sanctioned way to read "the HTML to show": `text_plain`
+    /// itself stays what the sender wrote (a draft reopens as written).
+    #[must_use]
+    pub fn html_or_plain_html(&self) -> Option<UnsanitisedHtml> {
+        match (&self.text_html, &self.text_plain) {
+            (Some(html), _) => Some(html.clone()),
+            (None, Some(plain)) if crate::looks_like_html(plain) => {
+                Some(UnsanitisedHtml::new(plain.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The text to quote or index: `text_plain`, except that a plain part
+    /// holding an HTML document, with no HTML part beside it, gives its
+    /// visible text, one line per block (#1246).
+    ///
+    /// The only sanctioned way to read "the text to quote or index".
+    #[must_use]
+    pub fn readable_text(&self) -> Option<String> {
+        match (&self.text_html, &self.text_plain) {
+            (None, Some(plain)) if crate::looks_like_html(plain) => {
+                Some(crate::snippet::html_to_lines(plain))
+            }
+            (_, plain) => plain.clone(),
+        }
+    }
+}
