@@ -6,6 +6,7 @@ import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ListenableWorker
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -77,6 +78,23 @@ abstract class FolderRefreshModule {
     abstract fun bindFolderRefresher(impl: WorkManagerFolderRefresher): FolderRefresher
 }
 
+/**
+ * Syncs [folderId] through [sync], and succeeds whatever it reports: nothing is lost, as the folder's next sync
+ * removes a stale row anyway. A job still queued for a folder of a removed account finds no folder (the core's
+ * `NotFound`) and ends there, without a retry or a crash (#1439).
+ */
+internal suspend fun refreshFolder(
+    folderId: Long,
+    sync: suspend (Long) -> Unit,
+): ListenableWorker.Result {
+    try {
+        sync(folderId)
+    } catch (_: SyncFailure) {
+        // Nothing to do: see above.
+    }
+    return ListenableWorker.Result.success()
+}
+
 /** Syncs one folder (#1026); see [FolderRefresher]. */
 class FolderRefreshWorker(
     context: Context,
@@ -92,12 +110,7 @@ class FolderRefreshWorker(
         val folderId = inputData.getLong(KEY_FOLDER, -1L)
         if (folderId < 0) return Result.success()
         val deps = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java)
-        try {
-            deps.mailbox().syncFolder(folderId)
-        } catch (_: SyncFailure) {
-            // Nothing lost: the folder's next sync removes the stale row anyway.
-        }
-        return Result.success()
+        return refreshFolder(folderId) { deps.mailbox().syncFolder(it) }
     }
 
     companion object {

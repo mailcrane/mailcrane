@@ -55,4 +55,6 @@
     </plurals>
     <!-- #1462: added below accounts_remove_text when the Outbox couldn't be read, so the count is unknown. -->
     <string name="accounts_remove_unsent_unknown">Messages in its Outbox that haven\'t been sent yet are deleted too and never sent.</string>
+    <!-- #1324: a toast when a notification or widget row of a removed account is tapped. -->
+    <string name="open_request_account_removed">That account was removed from this device.</string>
 </resources>

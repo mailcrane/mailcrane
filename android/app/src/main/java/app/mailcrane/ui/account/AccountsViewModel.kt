@@ -10,8 +10,10 @@ import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.RemoveAccountFailure
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
+import app.mailcrane.notify.AccountChannels
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.StartView
+import app.mailcrane.widget.WidgetRefresh
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -97,6 +99,10 @@ class AccountsViewModel
         private val removal: AccountRemoval,
         // Live updates start for an account added, and stop for one removed, without a relaunch (#1422).
         private val accountsChanged: AccountsChanged,
+        // A removed account's notifications and channel go with it (#1324, #1439)...
+        private val channels: AccountChannels,
+        // ...and so do its rows in the home-screen widget (#1324).
+        private val widgets: WidgetRefresh,
     ) : ViewModel() {
         private val _state = MutableStateFlow(AccountsState())
         val state: StateFlow<AccountsState> = _state.asStateFlow()
@@ -165,17 +171,13 @@ class AccountsViewModel
             listed: List<AccountSummary>? = null,
             startInUnified: Boolean? = null,
             startFolderId: Long? = null,
-            /** An account just removed: never kept on screen, even if the re-read fails (#808 review). */
-            removed: Long? = null,
         ) {
-            // A failed re-read keeps the accounts shown (#792), less one just removed; the next change reads
-            // again.
+            // A failed re-read keeps the accounts shown (#792); the next change reads again.
             val accounts =
                 listed ?: try {
                     core.listAccounts()
                 } catch (_: SyncFailure) {
-                    if (removed == null) return
-                    _state.value.accounts?.filterNot { it.id == removed } ?: return
+                    return
                 }
             val current =
                 accounts.firstOrNull { it.id == preferred }?.id
@@ -239,24 +241,48 @@ class AccountsViewModel
             }
         }
 
-        /** Removes account [id] (the screen has asked first) and shows another one, if any. */
+        /**
+         * Removes account [id] (the screen has asked first) and shows another one, if any. Once it's removed and
+         * shown gone, the notifications and channel of every account not in the re-read list go, and the widget
+         * redraws (#1324, #1439): the whole list, so a new-mail post for [id] made before the re-read is caught
+         * too. One made after the prune stays until the next start's sweep. A failed removal or re-read takes
+         * nothing away.
+         */
         fun remove(id: Long) {
             viewModelScope.launch {
-                try {
-                    removal.remove(id)
-                    accountsChanged.accountsChanged()
-                    _state.update { it.copy(removeFailed = false) }
-                    // The account the app opened on is gone, or the Unified Inbox no longer is offered
-                    // (fewer than two accounts left): "Last used" from now on.
-                    val left = _state.value.accounts?.count { it.id != id } ?: 0
-                    val view = settings.startView.first()
-                    if (view == StartView.Account(id) || (view == StartView.Unified && left < 2)) {
-                        settings.setStartView(StartView.Last)
+                val removed =
+                    try {
+                        removal.remove(id)
+                        accountsChanged.accountsChanged()
+                        _state.update { it.copy(removeFailed = false) }
+                        // The account the app opened on is gone, or the Unified Inbox no longer is offered
+                        // (fewer than two accounts left): "Last used" from now on.
+                        val left = _state.value.accounts?.count { it.id != id } ?: 0
+                        val view = settings.startView.first()
+                        if (view == StartView.Account(id) || (view == StartView.Unified && left < 2)) {
+                            settings.setStartView(StartView.Last)
+                        }
+                        true
+                    } catch (_: RemoveAccountFailure) {
+                        _state.update { it.copy(removeFailed = true) }
+                        false
                     }
-                } catch (_: RemoveAccountFailure) {
-                    _state.update { it.copy(removeFailed = true) }
+                val listed =
+                    try {
+                        core.listAccounts()
+                    } catch (_: SyncFailure) {
+                        null
+                    }
+                // A failed re-read keeps the accounts shown, less the one just removed (#808 review); one whose
+                // removal failed stays.
+                val kept = _state.value.accounts?.filterNot { removed && it.id == id }
+                val shown = listed ?: kept ?: return@launch
+                // Shown gone first, so a notification tap for it meanwhile gets the "removed" toast (#1594 review).
+                reload(preferred = _state.value.currentId?.takeIf { it != id }, listed = shown)
+                if (removed && listed != null) {
+                    channels.prune(listed.map { it.id }.toSet())
+                    widgets.refresh()
                 }
-                reload(preferred = _state.value.currentId?.takeIf { it != id }, removed = id)
             }
         }
     }

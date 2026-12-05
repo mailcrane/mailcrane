@@ -19,6 +19,11 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/** Redraws the home-screen widget now. An interface so view models can be tested with a fake (#1324). */
+fun interface WidgetRefresh {
+    suspend fun refresh()
+}
+
 /** Refreshes the widget after mail changes (M4-11), at most once every couple of seconds. */
 @Singleton
 class WidgetUpdater
@@ -27,7 +32,7 @@ class WidgetUpdater
         @ApplicationContext private val context: Context,
         private val core: MailboxCore,
         private val settings: AppSettings,
-    ) {
+    ) : WidgetRefresh {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
         @OptIn(FlowPreview::class)
@@ -48,7 +53,7 @@ class WidgetUpdater
         }
 
         /** Redraws every inbox widget now. */
-        suspend fun refresh() {
+        override suspend fun refresh() {
             try {
                 InboxWidget().updateAll(context)
             } catch (_: IllegalStateException) {

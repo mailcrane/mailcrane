@@ -11,9 +11,11 @@ import app.mailcrane.core.RemoveAccountFailure
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
+import app.mailcrane.notify.AccountChannels
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.StartView
+import app.mailcrane.widget.WidgetRefresh
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -80,11 +82,31 @@ private class CountChanges : AccountsChanged {
     }
 }
 
+/** Records the live-account sets a removal pruned against (#1324, #1439). */
+private class RecordPrunes : AccountChannels {
+    val pruned = mutableListOf<Set<Long>>()
+
+    override suspend fun prune(liveAccountIds: Set<Long>) {
+        pruned += liveAccountIds
+    }
+}
+
+/** Counts the widget redraws (#1324). */
+private class CountRefreshes : WidgetRefresh {
+    var calls = 0
+
+    override suspend fun refresh() {
+        calls++
+    }
+}
+
 private fun accountsVm(
     core: FakeAccounts,
     settings: AppSettings,
     changes: AccountsChanged = CountChanges(),
-) = AccountsViewModel(core, settings, core.removal, changes)
+    channels: AccountChannels = RecordPrunes(),
+    widgets: WidgetRefresh = CountRefreshes(),
+) = AccountsViewModel(core, settings, core.removal, changes, channels, widgets)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AccountsViewModelTest {
@@ -385,5 +407,79 @@ class AccountsViewModelTest {
             val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             vm.remove(2)
             assertEquals(StartView.Last, settings.start.value)
+        }
+
+    // #1324, #1439: a removal takes the account's notifications, channel and widget rows away.
+
+    @Test
+    fun aRemovalPrunesAgainstTheReReadListAndRedrawsTheWidgetOnce() =
+        runTest {
+            val core = FakeAccounts(mutableListOf(acct(1), acct(2), acct(3)))
+            val channels = RecordPrunes()
+            val widgets = CountRefreshes()
+            val vm = accountsVm(core, FakeAppSettings(), channels = channels, widgets = widgets)
+            assertEquals("nothing at start: the app does that", emptyList<Set<Long>>(), channels.pruned)
+            vm.remove(2)
+            assertEquals(listOf(setOf(1L, 3L)), channels.pruned)
+            assertEquals(core.accounts.map { it.id }.toSet(), channels.pruned.single())
+            assertEquals(1, widgets.calls)
+        }
+
+    @Test
+    fun removingTheLastAccountPrunesEveryAccount() =
+        runTest {
+            val core = FakeAccounts(mutableListOf(acct(4)))
+            val channels = RecordPrunes()
+            val widgets = CountRefreshes()
+            val vm = accountsVm(core, FakeAppSettings(), channels = channels, widgets = widgets)
+            vm.remove(4)
+            assertEquals(listOf(emptySet<Long>()), channels.pruned)
+            assertEquals(1, widgets.calls)
+            assertEquals(null, vm.state.value.currentId)
+        }
+
+    @Test
+    fun aFailedRemovalPrunesNothingAndLeavesTheWidget() =
+        runTest {
+            val core = FakeAccounts(mutableListOf(acct(1), acct(2)))
+            core.failRemove = true
+            val channels = RecordPrunes()
+            val widgets = CountRefreshes()
+            val vm = accountsVm(core, FakeAppSettings(), channels = channels, widgets = widgets)
+            vm.remove(2)
+            assertTrue(vm.state.value.removeFailed)
+            assertEquals(emptyList<Set<Long>>(), channels.pruned)
+            assertEquals(0, widgets.calls)
+        }
+
+    @Test
+    fun aFailedReReadAfterARemovalPrunesNothing() =
+        runTest {
+            // A failed read is not an empty list: pruning against it would take every account's away.
+            val core = FakeAccounts(mutableListOf(acct(1), acct(2)))
+            val channels = RecordPrunes()
+            val widgets = CountRefreshes()
+            val vm = accountsVm(core, FakeAppSettings(), channels = channels, widgets = widgets)
+            core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
+            vm.remove(2)
+            assertEquals(listOf(2L), core.removed)
+            assertEquals(emptyList<Set<Long>>(), channels.pruned)
+            assertEquals(0, widgets.calls)
+            val shown = vm.state.value.accounts
+            assertEquals(listOf(1L), shown?.map { it.id })
+        }
+
+    @Test
+    fun aFailedRemovalWithAFailedReReadKeepsTheAccountShown() =
+        runTest {
+            // #1594 self-review: an account whose removal failed is still on the device.
+            val core = FakeAccounts(mutableListOf(acct(1), acct(2)))
+            val vm = accountsVm(core, FakeAppSettings())
+            core.failRemove = true
+            core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
+            vm.remove(2)
+            assertTrue(vm.state.value.removeFailed)
+            val shown = vm.state.value.accounts
+            assertEquals(listOf(1L, 2L), shown?.map { it.id })
         }
 }

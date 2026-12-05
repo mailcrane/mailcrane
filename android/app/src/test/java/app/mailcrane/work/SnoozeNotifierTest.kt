@@ -9,6 +9,7 @@ import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.WokenMessage
 import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.widget.EXTRA_ACCOUNT_ID
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -138,5 +139,18 @@ class SnoozeNotifierTest {
         assertEquals(0x3fffffff, SnoozeNotifier.notificationId(Long.MAX_VALUE))
         assertEquals(7, SnoozeNotifier.notificationId(7))
         assertEquals(0, SnoozeNotifier.notificationId(0x40000000))
+    }
+
+    @Test
+    fun aNoticeNamesItsAccountAndOnlyARemovedAccountsGo() {
+        // #1324: the account rides on the notice, so a removal can take that account's away and no other.
+        val woken = listOf(WokenMessage(4, null, "A", "Ana", 1), WokenMessage(5, null, "B", "Bo", 2))
+        SnoozeNotifier.notify(context, woken)
+        assertEquals(
+            setOf(4L, 5L),
+            manager.activeNotifications.map { it.notification.extras.getLong(EXTRA_ACCOUNT_ID) }.toSet(),
+        )
+        SnoozeNotifier.withdrawAccountsExcept(context, setOf(4L))
+        assertEquals(listOf(1), manager.activeNotifications.map { it.id })
     }
 }

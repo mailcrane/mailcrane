@@ -1,5 +1,9 @@
 package app.mailcrane.work
 
+import androidx.work.ListenableWorker
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -27,4 +31,18 @@ class FolderRefresherTest {
     fun eachFolderHasItsOwnUniqueWork() {
         assertEquals("refresh-folder-7", FolderRefreshWorker.workName(7))
     }
+
+    @Test
+    fun aJobForARemovedAccountsFolderEndsQuietly() =
+        runTest {
+            // #1439: the folder went with its account, so the core finds none.
+            val asked = mutableListOf<Long>()
+            val result =
+                refreshFolder(42) {
+                    asked += it
+                    throw SyncFailure.Failed(SyncErrorKind.NOT_FOUND)
+                }
+            assertEquals(listOf(42L), asked)
+            assertEquals(ListenableWorker.Result.success(), result)
+        }
 }
