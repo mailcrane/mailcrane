@@ -56,6 +56,7 @@ class ConversationUndoHandOffTest {
                     onBack = { closed = true },
                     onOpenMessage = {},
                     viewModel = vm,
+                    expandedBody = {},
                 )
             }
         }
@@ -84,6 +85,7 @@ class ConversationUndoHandOffTest {
                     onBack = {},
                     onOpenMessage = {},
                     viewModel = vm,
+                    expandedBody = {},
                 )
             }
         }
@@ -112,7 +114,14 @@ class ConversationUndoHandOffTest {
         val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock(), handOff)
         compose.setContent {
             MailcraneTheme {
-                ConversationScreen(threadId = THREAD, title = "Lunch", onBack = {}, onOpenMessage = {}, viewModel = vm)
+                ConversationScreen(
+                    threadId = THREAD,
+                    title = "Lunch",
+                    onBack = {},
+                    onOpenMessage = {},
+                    viewModel = vm,
+                    expandedBody = {},
+                )
             }
         }
         compose.waitForIdle()
@@ -142,6 +151,7 @@ class ConversationUndoHandOffTest {
                         onBack = {},
                         onOpenMessage = {},
                         viewModel = vm,
+                        expandedBody = {},
                     )
                 }
             }
@@ -175,6 +185,7 @@ class ConversationUndoHandOffTest {
                         // A message covers it: the conversation is still open.
                         closing = { false },
                         viewModel = vm,
+                        expandedBody = {},
                     )
                 }
             }
@@ -213,6 +224,7 @@ class ConversationUndoHandOffTest {
                         onBack = {},
                         onOpenMessage = {},
                         viewModel = vm,
+                        expandedBody = {},
                     )
                 }
             }

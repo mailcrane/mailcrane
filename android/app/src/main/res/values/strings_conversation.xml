@@ -21,4 +21,18 @@
     <!-- #1361: what TalkBack says the header toggle's state is. -->
     <string name="message_header_details_expanded">Expanded</string>
     <string name="message_header_details_collapsed">Collapsed</string>
+    <!-- #1383: a run of collapsed messages in a conversation, folded into one row; a tap shows them. -->
+    <plurals name="conversation_earlier_messages">
+        <item quantity="one">%d earlier message</item>
+        <item quantity="other">%d earlier messages</item>
+    </plurals>
+    <!-- #1383: what TalkBack says a tap does on a collapsed message, an expanded one's header, and a fold. -->
+    <string name="conversation_expand">Expand</string>
+    <string name="conversation_collapse">Collapse</string>
+    <string name="conversation_show_earlier">Show</string>
+    <!-- #1383: what TalkBack says a conversation message's state is. -->
+    <string name="conversation_expanded">Expanded</string>
+    <string name="conversation_collapsed">Collapsed</string>
+    <!-- #1383: on an expanded message in a conversation; opens it in the full reader. -->
+    <string name="conversation_open_message">Open message</string>
 </resources>
