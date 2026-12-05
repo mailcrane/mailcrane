@@ -75,7 +75,7 @@ try {
     $lock = Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json
     $record = Get-Content -Raw -ErrorAction SilentlyContinue (Get-HeavyJobRecordPath $env:MAILCRANE_HEAVY_LOCK_FILE ([int]$lock.pid)) | ConvertFrom-Json
     Check ([int]$record.pid -eq [int]$lock.pid -and [long]$record.pidStart -eq [long]$lock.pidStart -and $record.seat -eq 'jobs-test-seat' -and
-        $record.target -eq $env:CARGO_TARGET_DIR -and $null -eq $record.endedTicks -and "$($record.command)" -match 'top\.ps1') `
+        $record.target -eq $env:CARGO_TARGET_DIR -and $null -eq $record.endedTicks -and "$($record.command)" -like 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File *') `
         'a running job has its record: pid, seat, target folder, no end yet' ($record | ConvertTo-Json)
     $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel) -join "`n"
     $code = $LASTEXITCODE
