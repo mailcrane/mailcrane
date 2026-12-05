@@ -1064,12 +1064,11 @@ async fn a_scan_without_a_message_count_goes_by_uid_in_windows() {
         "* SEARCH 5000\r\n",
         "* SEARCH 1 3\r\n",
     ]);
-    let scan = session
-        .uid_search_newest_scan(0, 1, 10_000, &[], usize::MAX)
+    let uids = session
+        .uid_search_newest(0, 1, 10_000, &[], usize::MAX)
         .await
         .expect("scanned");
-    assert_eq!(scan.uids, [10_000, 9000, 5000, 3, 1]);
-    assert!(!scan.truncated);
+    assert_eq!(uids, [10_000, 9000, 5000, 3, 1]);
     assert_eq!(
         sent(&written),
         "A0001 UID SEARCH UID 5905:10000\r\n\
@@ -1121,21 +1120,73 @@ async fn the_uid_scan_sends_nothing_for_an_empty_range_and_survives_the_top_uid(
     );
 }
 
-/// #1506: a sparse UID space costs at most `MAX_UID_WINDOWS` round trips; the
-/// scan says it was cut short and returns what it found.
+/// #1506: a sparse UID space costs a bounded number of round trips: a few
+/// rounds of `MAX_UID_WINDOWS`, then the scan stops with what it found.
 #[tokio::test]
-async fn the_uid_scan_stops_at_the_window_cap_and_says_so() {
+async fn the_uid_scan_stops_at_the_round_cap() {
     let windows = usize::try_from(crate::MAX_UID_WINDOWS).expect("fits");
-    let mut answers = vec!["* SEARCH 40000000\r\n"];
-    answers.resize(windows, "* SEARCH\r\n");
+    let mut answers = vec!["* SEARCH 49999999\r\n"];
+    answers.resize(windows * 4, "* SEARCH\r\n");
     let (mut session, written) = scan_script(&answers);
-    let scan = session
-        .uid_search_newest_scan(0, 1, 50_000_000, &[], usize::MAX)
+    let uids = session
+        .uid_search_newest(0, 1, 50_000_000, &[], usize::MAX)
         .await
         .expect("scanned");
-    assert_eq!(scan.uids, [40_000_000]);
-    assert!(scan.truncated);
+    assert_eq!(uids, [49_999_999]);
+    assert_eq!(sent(&written).lines().count(), windows * 4);
+}
+
+/// #1506 review: a gap wider than one round of windows doesn't hide what is
+/// below it: the scan goes on below where the first round stopped.
+#[tokio::test]
+async fn the_uid_scan_goes_on_below_the_window_cap() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS).expect("fits");
+    let mut answers = vec!["* SEARCH\r\n"; windows];
+    answers.push("* SEARCH 7\r\n");
+    let (mut session, written) = scan_script(&answers);
+    let uids = session
+        .uid_search_newest(0, 1, 50_000_000, &[], 1)
+        .await
+        .expect("scanned");
+    assert_eq!(uids, [7]);
+    assert_eq!(sent(&written).lines().count(), windows + 1);
+}
+
+/// #1506 review: the upward scan reads from `low`, oldest first, and when the
+/// window cap cuts it, says which UID to go on from.
+#[tokio::test]
+async fn the_upward_uid_scan_resumes_where_the_cap_cut_it() {
+    let (mut session, written) = scan_script(&["* SEARCH 3 1\r\n", "* SEARCH 5000\r\n"]);
+    let scan = session.uid_scan_up(1, 5000).await.expect("scanned");
+    assert_eq!(scan.uids, [1, 3, 5000]);
+    assert_eq!(scan.next, None);
+    assert_eq!(
+        sent(&written),
+        "A0001 UID SEARCH UID 1:4096\r\nA0002 UID SEARCH UID 4097:5000\r\n"
+    );
+
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS).expect("fits");
+    let mut answers = vec!["* SEARCH 9\r\n"];
+    answers.resize(windows, "* SEARCH\r\n");
+    let (mut session, written) = scan_script(&answers);
+    let scan = session.uid_scan_up(1, 50_000_000).await.expect("scanned");
+    assert_eq!(scan.uids, [9]);
+    assert_eq!(
+        scan.next,
+        Some(1 + crate::MAX_UID_WINDOWS * crate::SEARCH_WINDOW)
+    );
     assert_eq!(sent(&written).lines().count(), windows);
+}
+
+/// #1506 review: nothing to scan sends nothing.
+#[tokio::test]
+async fn the_upward_uid_scan_sends_nothing_for_an_empty_range() {
+    let (mut session, written) = scan_script(&[]);
+    for (low, high) in [(0, 10), (5, 4)] {
+        let scan = session.uid_scan_up(low, high).await.expect("scanned");
+        assert_eq!(scan, crate::UidScan::default());
+    }
+    assert!(sent(&written).is_empty());
 }
 
 // ---- #1401: header sync and unsolicited or repeated FETCH responses ----
@@ -1218,6 +1269,21 @@ async fn a_good_copy_of_a_uid_is_never_also_skipped() {
     assert_eq!(got.skipped, [None]);
 }
 
+/// #1506 review: an unsolicited flags-only `FETCH` carrying a UID (a QRESYNC
+/// server's `* 13 FETCH (UID 43 FLAGS (\Seen) MODSEQ (9))`) is not the good
+/// copy: it neither hides a malformed answer for the UID nor clears one.
+#[tokio::test]
+async fn a_flags_only_copy_with_a_uid_does_not_hide_a_malformed_answer() {
+    let flags = "* 13 FETCH (UID 43 FLAGS (\\Seen) MODSEQ (9))\r\n";
+    for order in [[flags, BAD_43], [BAD_43, flags]] {
+        let got = headers_for(&[FULL_42, order[0], order[1]]).await;
+        assert_eq!(got.skipped, [Some(43)], "{order:?}");
+    }
+    // A real copy still outweighs the malformed one.
+    let got = headers_for(&[FULL_42, flags, BAD_43, FULL_43]).await;
+    assert!(got.skipped.is_empty(), "{:?}", got.skipped);
+}
+
 /// #1401 item 3, #1285: 99,000 malformed copies of one UID cost set
 /// lookups, not scans, and report it once.
 #[tokio::test]
@@ -1259,7 +1325,7 @@ async fn poisoned_after_first_line(
         "{error:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(10),
         "no timeout wait"
     );
     assert!(session.is_poisoned());

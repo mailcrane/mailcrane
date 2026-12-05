@@ -71,7 +71,16 @@ impl FolderSyncer<'_> {
         // No UID at or above UIDNEXT exists (RFC 9051 §2.3.1.1), so the UID
         // scan for a folder with no usable message count starts below it
         // (#1506). A folder that never held mail sends no command.
-        let high = info.uidnext.saturating_sub(1);
+        // With a count, the search is by sequence number and a match
+        // delivered after SELECT is still wanted, so no bound applies.
+        if info.is_empty() {
+            return Ok(0);
+        }
+        let high = if info.exists_known {
+            u32::MAX
+        } else {
+            info.uidnext.saturating_sub(1)
+        };
         if high == 0 {
             return Ok(0);
         }

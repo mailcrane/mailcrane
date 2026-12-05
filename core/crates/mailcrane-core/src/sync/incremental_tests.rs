@@ -2071,7 +2071,9 @@ async fn uid_searches_after(imap: &FakeImap, skip: usize) -> usize {
 /// and the new mail stayed hidden while `UIDNEXT` moved on.
 #[tokio::test]
 async fn new_mail_is_stored_when_select_gives_no_usable_count() {
-    for exists in [None, Some("0"), Some("4294967296")] {
+    // `* 0 EXISTS` is no longer in the list: it is read as an empty folder
+    // and costs no search (#1506 review).
+    for exists in [None, Some("4294967296")] {
         let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
         let (store, account, folder) = setup();
         let events = Events::default();
@@ -2111,11 +2113,11 @@ async fn a_first_sync_without_a_message_count_stores_the_newest() {
     assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
 
-/// #1506: a truly empty folder (`EXISTS 0`, `UIDNEXT 1`) costs no `UID SEARCH`
-/// at all; one emptied by expunges (`UIDNEXT 11`) costs one window and
-/// stores nothing.
+/// #1506: a folder that says `* 0 EXISTS` costs no `UID SEARCH` at all, however
+/// high its `UIDNEXT` (here 11, after expunges; below, 1,100,001) and on
+/// every sync: the count is the server's word that nothing is there.
 #[tokio::test]
-async fn an_empty_folder_costs_no_search_and_an_emptied_one_costs_one_window() {
+async fn an_empty_folder_costs_no_search_however_high_its_uidnext() {
     let imap = fake(0, Some(Quirk::NoQresync), &[]).await;
     let (store, account, folder) = setup();
     let events = Events::default();
@@ -2134,37 +2136,78 @@ async fn an_empty_folder_costs_no_search_and_an_emptied_one_costs_one_window() {
     let stored = refresh(&store, &mut session, &events, account, folder).await;
     assert_eq!(stored, 0);
     assert_eq!(store_state(&store, folder), []);
-    assert_eq!(uid_searches_after(&imap, before).await, 1, "emptied folder");
+    assert_eq!(uid_searches_after(&imap, before).await, 0, "emptied folder");
+
+    // The same with a `UIDNEXT` in the millions: not 256 windows per sync.
+    imap.mailbox().set_uidnext(INBOX, 1_100_001).await;
+    refresh(&store, &mut session, &events, account, folder).await;
+    refresh(&store, &mut session, &events, account, folder).await;
+    assert_eq!(uid_searches_after(&imap, before).await, 0, "high UIDNEXT");
 }
 
-/// #1506: a UID scan cut short by `MAX_UID_WINDOWS` leaves the stored
-/// `UIDNEXT` below the server's, so the next re-select still shows
-/// `moved_on`. The newest message is stored; the stored `UIDNEXT` is the
-/// highest stored UID before the sync plus one.
+/// #1506 review: a UID scan cut short by `MAX_UID_WINDOWS` stores what it
+/// found and the UID to go on from, and the next sync reads the rest: mail
+/// above the cut is not skipped for good.
 #[tokio::test]
-async fn a_uid_scan_cut_short_keeps_the_old_uidnext() {
+async fn a_uid_scan_cut_short_goes_on_from_the_cut_next_sync() {
     let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
     let (store, account, folder) = setup();
     let events = Events::default();
     let mut session = connect(&imap).await;
     synced(&store, &mut session, &events, account, folder).await;
-    let before = stored_uidnext(&store, folder);
-    assert_eq!(before, Some(11));
-    // A long run of expunged UIDs, over 256 windows of 4,096.
-    imap.mailbox().set_uidnext(INBOX, 1_100_000).await;
+    assert_eq!(stored_uidnext(&store, folder), Some(11));
+    // Mail at UID 20, then one past 256 windows of 4,096 UIDs.
+    imap.mailbox().set_uidnext(INBOX, 20).await;
     imap.mailbox().deliver(INBOX, raw(11)).await;
+    imap.mailbox().set_uidnext(INBOX, 1_100_000).await;
+    imap.mailbox().deliver(INBOX, raw(12)).await;
 
     let liar = lying_about_exists(&imap, None).await;
     let mut session = connect(&liar).await;
     let report = sync_changes(&store, &mut session, &events, account, folder).await;
     assert_eq!(report.new, 1);
+    let uids = store.list_uids(folder).expect("uids");
+    assert!(uids.contains(&20) && !uids.contains(&1_100_000), "{uids:?}");
+    // Not the server's `UIDNEXT`: the first UID the scan didn't reach.
+    assert_eq!(stored_uidnext(&store, folder), Some(1_048_587));
+
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 1);
     assert!(store.list_uids(folder).expect("uids").contains(&1_100_000));
-    assert_eq!(stored_uidnext(&store, folder), before);
-    // The server's `UIDNEXT` differs from the stored one: `moved_on` is true.
-    assert_ne!(
+    assert_eq!(
         stored_uidnext(&store, folder),
         Some(i64::from(imap.mailbox().uidnext(INBOX).await))
     );
+    // Settled: nothing more to scan.
+    let before = imap.received_commands().await.len();
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 0);
+    assert_eq!(uid_searches_after(&imap, before).await, 0);
+}
+
+/// #1506 review: every stored message expunged and a scan cut short leaves
+/// no stored message to carry the cursor: the sync after that stores the
+/// server's `UIDNEXT` once its first-sync path has run, so the folder isn't
+/// re-synced on every IDLE restart.
+#[tokio::test]
+async fn an_emptied_store_after_a_cut_scan_settles_on_the_servers_uidnext() {
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    for uid in 1..=10 {
+        imap.mailbox().expunge(INBOX, uid).await;
+    }
+    imap.mailbox().set_uidnext(INBOX, 1_100_001).await;
+
+    let liar = lying_about_exists(&imap, None).await;
+    let mut session = connect(&liar).await;
+    refresh(&store, &mut session, &events, account, folder).await;
+    assert_eq!(store.list_uids(folder).expect("uids"), Vec::<u32>::new());
+    assert_eq!(stored_uidnext(&store, folder), Some(1_048_587));
+    refresh(&store, &mut session, &events, account, folder).await;
+    assert_eq!(stored_uidnext(&store, folder), Some(1_100_001));
 }
 
 /// #1401 item 1: a message whose answer `header_row` rejects (here an

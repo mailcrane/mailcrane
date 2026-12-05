@@ -14,19 +14,26 @@ use crate::session::{expect_ok, Session};
 /// 44 KiB, under the 64 KiB line limit. Keep it below `max_line / 11`.
 pub const SEARCH_WINDOW: u32 = 4096;
 
-/// The most `UID SEARCH` windows the UID scan of [`Session::uid_search_newest`]
-/// sends when `SELECT` gave no usable message count (#1506): a sparse or
-/// hostile UID space can't cost unbounded round trips.
+/// The most `UID SEARCH` windows one round of a UID scan sends when `SELECT`
+/// gave no usable message count (#1506); [`Session::uid_search_newest`] makes
+/// up to four rounds, so a sparse or hostile UID space can't cost unbounded
+/// round trips.
 pub const MAX_UID_WINDOWS: u32 = 256;
 
-/// The UIDs a newest-first search found, and whether it stopped early.
+/// How many times a newest-first UID scan goes on after [`MAX_UID_WINDOWS`]
+/// windows found fewer than wanted (#1506): at most this many times that many
+/// round trips in one call.
+const MAX_UID_ROUNDS: u32 = 4;
+
+/// What a UID scan found, and where it stopped (#1506).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NewestUids {
-    /// The matching UIDs, newest first.
+pub struct UidScan {
+    /// The UIDs found, in the order of the scan.
     pub uids: Vec<u32>,
-    /// The UID scan ended at [`MAX_UID_WINDOWS`] with older UIDs unread, so
-    /// `uids` may miss some in range (#1506).
-    pub truncated: bool,
+    /// Where the scan was cut short by [`MAX_UID_WINDOWS`], if it was: the
+    /// first UID of the range it didn't reach (an upward scan: the lowest
+    /// unscanned; a downward one: the highest unscanned).
+    pub next: Option<u32>,
 }
 
 /// What `SELECT` told us about a folder (RFC 9051 §6.3.2).
@@ -35,6 +42,9 @@ pub struct NewestUids {
 pub struct SelectInfo {
     /// Number of messages.
     pub exists: u32,
+    /// Whether `SELECT` carried a readable `EXISTS`. Without one `exists` is 0
+    /// and means "unknown"; with one, 0 means the folder is empty (#1506).
+    pub exists_known: bool,
     /// `UIDVALIDITY` (RFC 9051 §2.3.1.1).
     pub uidvalidity: u32,
     /// `UIDNEXT`.
@@ -56,6 +66,12 @@ pub struct SelectInfo {
 }
 
 impl SelectInfo {
+    /// The server said the folder holds no messages (`* 0 EXISTS`), as
+    /// against sending no readable count: nothing to search for (#1506).
+    pub fn is_empty(&self) -> bool {
+        self.exists_known && self.exists == 0
+    }
+
     /// Whether `keyword` is stored for good in this folder: `\*`, or
     /// `PERMANENTFLAGS` lists it (one of the five colour keywords; RFC 9051
     /// keywords are case-insensitive).
@@ -138,13 +154,11 @@ fn has_code(done: &[Untagged], wanted: &str) -> bool {
 /// Reads what a successful `SELECT` reported. Fails if `UIDVALIDITY` or
 /// `UIDNEXT` is missing.
 pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError> {
-    let exists = untagged
-        .iter()
-        .find_map(|u| match u {
-            Untagged::Exists(n) => Some(*n),
-            _ => None,
-        })
-        .unwrap_or(0);
+    let count = untagged.iter().find_map(|u| match u {
+        Untagged::Exists(n) => Some(*n),
+        _ => None,
+    });
+    let exists = count.unwrap_or(0);
     let uidvalidity = code_number(untagged, "UIDVALIDITY").ok_or(ImapError::Protocol)?;
     let uidnext = code_number(untagged, "UIDNEXT").ok_or(ImapError::Protocol)?;
     // RFC 7162 §3.1.2.2: NOMODSEQ wins over anything else; §7 limits a
@@ -175,6 +189,7 @@ pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError
     }
     Ok(SelectInfo {
         exists,
+        exists_known: count.is_some(),
         uidvalidity,
         uidnext,
         highestmodseq,
@@ -297,8 +312,9 @@ impl Session {
     /// line, or one too large to read, gives 0 as well (RFC 9051 §7.4.1). So
     /// with `exists == 0` the range is scanned by UID instead,
     /// `UID SEARCH [CHARSET UTF-8] UID <a:b> [keys]`, [`SEARCH_WINDOW`] UIDs
-    /// per window from `high` down to `low` and at most [`MAX_UID_WINDOWS`]
-    /// windows (RFC 9051 §6.4.4; #1506). Callers pass the highest UID that
+    /// per window from `high` down to `low`, [`MAX_UID_WINDOWS`] windows a
+    /// round and at most four rounds, while fewer than `want` are found
+    /// (RFC 9051 §6.4.4; #1506). Callers pass the highest UID that
     /// can exist (`UIDNEXT` - 1) as `high`.
     pub async fn uid_search_newest(
         &mut self,
@@ -308,25 +324,50 @@ impl Session {
         keys: &[SearchKey],
         want: usize,
     ) -> Result<Vec<u32>, ImapError> {
-        Ok(self
-            .uid_search_newest_scan(exists, low, high, keys, want)
-            .await?
-            .uids)
+        let scan = self
+            .uid_search_newest_once(exists, low, high, keys, want)
+            .await?;
+        if exists != 0 {
+            return Ok(scan.uids);
+        }
+        // A UID scan cut at the window cap goes on below where it stopped, a
+        // few more rounds, while it has found fewer than wanted, so a gap of
+        // millions of UIDs doesn't hide what's below it for good (#1506
+        // review).
+        let mut found = scan.uids;
+        let mut next = scan.next;
+        let mut rounds = 1;
+        while let Some(top) = next {
+            if found.len() >= want {
+                break;
+            }
+            if rounds >= MAX_UID_ROUNDS {
+                tracing::warn!(rounds, "stopped the UID scan at the round cap");
+                break;
+            }
+            let more = self
+                .uid_search_by_uid(low, top, keys, want.saturating_sub(found.len()))
+                .await?;
+            found.extend(more.uids);
+            next = more.next;
+            rounds += 1;
+        }
+        Ok(found)
     }
 
-    /// [`Session::uid_search_newest`], also saying whether the UID scan was
-    /// cut short by [`MAX_UID_WINDOWS`].
-    pub async fn uid_search_newest_scan(
+    /// One pass of [`Session::uid_search_newest`], saying where a UID scan
+    /// was cut short by [`MAX_UID_WINDOWS`].
+    async fn uid_search_newest_once(
         &mut self,
         exists: u32,
         low: u32,
         high: u32,
         keys: &[SearchKey],
         want: usize,
-    ) -> Result<NewestUids, ImapError> {
+    ) -> Result<UidScan, ImapError> {
         let mut found: Vec<u32> = Vec::new();
         if low == 0 || low > high || want == 0 {
-            return Ok(NewestUids::default());
+            return Ok(UidScan::default());
         }
         if exists == 0 {
             return self.uid_search_by_uid(low, high, keys, want).await;
@@ -383,9 +424,9 @@ impl Session {
                 if (low..=high).contains(&uid) && seen.insert(uid) {
                     found.push(uid);
                     if found.len() >= want {
-                        return Ok(NewestUids {
+                        return Ok(UidScan {
                             uids: found,
-                            truncated: false,
+                            next: None,
                         });
                     }
                 }
@@ -402,9 +443,9 @@ impl Session {
             }
         }
         found.sort_unstable_by(|a, b| b.cmp(a));
-        Ok(NewestUids {
+        Ok(UidScan {
             uids: found,
-            truncated: false,
+            next: None,
         })
     }
 
@@ -416,7 +457,7 @@ impl Session {
         high: u32,
         keys: &[SearchKey],
         want: usize,
-    ) -> Result<NewestUids, ImapError> {
+    ) -> Result<UidScan, ImapError> {
         let mut found: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
         let mut top = high;
@@ -448,30 +489,79 @@ impl Session {
                 if (low..=high).contains(&uid) && seen.insert(uid) {
                     found.push(uid);
                     if found.len() >= want {
-                        return Ok(NewestUids {
+                        return Ok(UidScan {
                             uids: found,
-                            truncated: false,
+                            next: None,
                         });
                     }
                 }
             }
             if bottom <= low {
                 found.sort_unstable_by(|a, b| b.cmp(a));
-                return Ok(NewestUids {
+                return Ok(UidScan {
                     uids: found,
-                    truncated: false,
+                    next: None,
                 });
             }
             top = bottom.saturating_sub(1);
         }
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(UidScan {
+            uids: found,
+            next: Some(top),
+        })
+    }
+
+    /// The UIDs in `low..=high`, oldest first, by UID: `UID SEARCH UID <a:b>`,
+    /// [`SEARCH_WINDOW`] UIDs per window from `low` up, at most
+    /// [`MAX_UID_WINDOWS`] windows. When the cap is hit, `next` is the first
+    /// UID not scanned, so a caller that stores what it got can go on from
+    /// there next time, with no gap below it (#1506 review). For a folder
+    /// whose message count is unknown; a known count scans by sequence number.
+    pub async fn uid_scan_up(&mut self, low: u32, high: u32) -> Result<UidScan, ImapError> {
+        let mut found: Vec<u32> = Vec::new();
+        if low == 0 || low > high {
+            return Ok(UidScan::default());
+        }
+        let mut bottom = low;
+        for _ in 0..MAX_UID_WINDOWS {
+            let top = bottom
+                .saturating_add(SEARCH_WINDOW.saturating_sub(1))
+                .min(high);
+            let set = format!("{bottom}:{top}");
+            let args = [Arg::Raw("SEARCH"), Arg::Raw("UID"), Arg::Built(&set)];
+            let done = self.run_command("UID", &args).await?;
+            expect_ok(&done)?;
+            let mut window: Vec<u32> = done
+                .untagged
+                .iter()
+                .filter_map(|u| match u {
+                    Untagged::Search(list) => Some(list.as_slice()),
+                    _ => None,
+                })
+                .flatten()
+                .copied()
+                // A server may answer outside the range we asked for.
+                .filter(|uid| (bottom..=top).contains(uid))
+                .collect();
+            window.sort_unstable();
+            window.dedup();
+            found.extend(window);
+            if top >= high {
+                return Ok(UidScan {
+                    uids: found,
+                    next: None,
+                });
+            }
+            bottom = top.saturating_add(1);
+        }
         tracing::warn!(
             windows = MAX_UID_WINDOWS,
-            "stopped the UID scan at the window cap"
+            "stopped the upward UID scan at the window cap"
         );
-        found.sort_unstable_by(|a, b| b.cmp(a));
-        Ok(NewestUids {
+        Ok(UidScan {
             uids: found,
-            truncated: true,
+            next: Some(bottom),
         })
     }
 
@@ -555,6 +645,8 @@ impl Session {
         let mut taken: HashMap<u32, usize> = HashMap::new();
         // UIDs in `out.skipped`, to drop one when a good copy turns up.
         let mut skipped: HashSet<u32> = HashSet::new();
+        // UIDs that got a copy carrying header items.
+        let mut answered: HashSet<u32> = HashSet::new();
         for untagged in done.untagged {
             match untagged {
                 Untagged::Fetch(data) => match data.uid {
@@ -562,21 +654,31 @@ impl Session {
                     // answer one message in several FETCH responses, such
                     // as a flag change before the full one (RFC 9051
                     // §7.5.2, #1396), so later copies are merged in.
-                    Some(uid) if wanted.contains(&uid) => match taken.get(&uid) {
-                        Some(&at) => {
-                            if let Some(kept) = out.messages.get_mut(at) {
-                                merge_fetch(kept, *data);
+                    Some(uid) if wanted.contains(&uid) => {
+                        // A copy with only flags (a QRESYNC server's
+                        // unsolicited `* 13 FETCH (UID 43 FLAGS ..)`) isn't
+                        // the answer we asked for: it neither clears a
+                        // malformed one nor hides one that follows.
+                        let good = answers_headers(&data);
+                        match taken.get(&uid) {
+                            Some(&at) => {
+                                if let Some(kept) = out.messages.get_mut(at) {
+                                    merge_fetch(kept, *data);
+                                }
+                            }
+                            None => {
+                                taken.insert(uid, out.messages.len());
+                                out.messages.push(*data);
                             }
                         }
-                        None => {
-                            taken.insert(uid, out.messages.len());
-                            out.messages.push(*data);
+                        if good {
+                            answered.insert(uid);
                             // A malformed copy came first: this one is good.
                             if skipped.remove(&uid) {
                                 out.skipped.retain(|s| *s != Some(uid));
                             }
                         }
-                    },
+                    }
                     Some(_) => {}
                     // An unsolicited response without a UID and without any
                     // header item, such as `* 3 FETCH (FLAGS (\Seen))` from
@@ -589,7 +691,7 @@ impl Session {
                 // A good copy of the UID, before or after, outweighs this
                 // one; a UID we didn't ask for isn't reported (#1401).
                 Untagged::FetchMalformed { uid: Some(uid) } => {
-                    if wanted.contains(&uid) && !taken.contains_key(&uid) && skipped.insert(uid) {
+                    if wanted.contains(&uid) && !answered.contains(&uid) && skipped.insert(uid) {
                         out.skipped.push(Some(uid));
                     }
                 }
