@@ -1,6 +1,7 @@
 //! Search for the apps (M4-03): local results at once with
-//! `search_messages`, then `SyncEngine::search_server` to fetch matches that
-//! were never downloaded; after it, search locally again.
+//! `search_messages`, then `SyncEngine::search_server`, which stores
+//! matches that were never downloaded and returns every match the server
+//! found (#1339); after it, search locally again and show both.
 
 use std::collections::HashMap;
 
@@ -10,7 +11,7 @@ use mailcrane_core::events;
 use mailcrane_core::search::{
     format_day, label_key, local_search, local_search_all, parse_query, with_filter, Filter,
 };
-use mailcrane_store::{AccountId, ColourLabel, FolderId, Store};
+use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Store};
 
 /// Most results returned at once.
 const MAX_RESULTS: u32 = 500;
@@ -43,10 +44,19 @@ pub fn search_messages(
 
 #[uniffi::export]
 impl SyncEngine {
-    /// Asks the server for messages in `folder_id` matching `query` and
-    /// stores the headers of any not stored yet (at most 200). Returns how
-    /// many were stored; then call `search_messages` again. Blocking.
-    pub fn search_server(&self, folder_id: i64, query: String) -> Result<u32, SyncFailure> {
+    /// Asks the server for messages in `folder_id` matching `query`,
+    /// stores the headers of any not stored yet (at most 200), and returns
+    /// how many it stored with the rows of the folder's messages the server
+    /// matched (#1339): already stored or just stored, newest first, at
+    /// most 200, filtered as `search_messages` filters. A word only in a
+    /// body that was never downloaded finds its message here, not in
+    /// `search_messages`, so show both. Blocking. Fails like any sync with
+    /// no connection, and for a JMAP account (IMAP only).
+    pub fn search_server(
+        &self,
+        folder_id: i64,
+        query: String,
+    ) -> Result<ServerSearchResult, SyncFailure> {
         let parsed = parse_query(&query);
         let account = self.folder_account(FolderId(folder_id))?;
         // On the reused connection (#294). It stores up to 200 headers, so
@@ -55,7 +65,7 @@ impl SyncEngine {
         let lock = self.account_lock(account);
         let _guard = lock.lock();
         let config = self.config;
-        let stored = self.pooled(
+        let found = self.pooled(
             account,
             crate::sync::Retry::Idempotent,
             |store, session, listener| {
@@ -69,8 +79,48 @@ impl SyncEngine {
                 })
             },
         )?;
-        Ok(u32::try_from(stored).unwrap_or(u32::MAX))
+        // Read again: a sync may have removed a match since.
+        let matches = self
+            .open_store()?
+            .headers_by_ids(account, &found.matches)
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+        Ok(ServerSearchResult {
+            stored: u32::try_from(found.stored).unwrap_or(u32::MAX),
+            matches: matches.into_iter().map(MessageSummary::from).collect(),
+        })
     }
+}
+
+/// What `SyncEngine::search_server` found (#1339).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ServerSearchResult {
+    /// How many headers it stored that weren't stored before.
+    pub stored: u32,
+    /// The folder's messages the server matched, newest first.
+    pub matches: Vec<MessageSummary>,
+}
+
+/// The rows of `message_ids` (the server's matches from
+/// `SyncEngine::search_server`) as they are stored now in `account_id`,
+/// newest first (#1339): a match a sync removed since is left out, and the
+/// others show their current flags. At most 500. Reads only the database.
+#[uniffi::export]
+pub fn search_matches_now(
+    db_path: String,
+    account_id: i64,
+    message_ids: Vec<i64>,
+) -> Result<Vec<MessageSummary>, SyncFailure> {
+    let storage = |_| failed(events::SyncErrorKind::Storage);
+    let store = Store::open(&db_path).map_err(storage)?;
+    let ids: Vec<MessageId> = message_ids
+        .into_iter()
+        .take(usize::try_from(MAX_RESULTS).unwrap_or(usize::MAX))
+        .map(MessageId)
+        .collect();
+    let found = store
+        .headers_by_ids(AccountId(account_id), &ids)
+        .map_err(storage)?;
+    Ok(found.into_iter().map(MessageSummary::from).collect())
 }
 
 /// Searches the stored mail of every account (M4-21) for `query`, which

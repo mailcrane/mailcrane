@@ -6,6 +6,7 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.core.ServerSearchResult
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
@@ -106,7 +107,7 @@ private class FakeFolders(
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ) = 0
+    ) = ServerSearchResult(0u, emptyList())
 
     override suspend fun undoAction(messageId: Long) = false
 

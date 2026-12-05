@@ -5,9 +5,9 @@
 
 use mailcrane_core::events::{CoreEvent, EventListener};
 use mailcrane_core::search::{local_search, parse_query};
-use mailcrane_core::sync::{FolderSyncer, SyncConfig};
+use mailcrane_core::sync::{FolderSyncer, ServerSearch, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
-use mailcrane_store::{AccountId, FolderId, NewAccount, Security, Store};
+use mailcrane_store::{AccountId, BodyState, FolderId, MessageId, NewAccount, Security, Store};
 use mailcrane_testkit::FakeImap;
 use std::time::Duration;
 
@@ -92,6 +92,7 @@ async fn server_search_finds_and_stores_a_message_not_stored_locally() {
             .search_server(inbox, &query)
             .await
             .expect("server search")
+            .stored
     };
     assert_eq!(stored, 1);
     // Its header is stored now; searching again stores nothing new.
@@ -102,6 +103,7 @@ async fn server_search_finds_and_stores_a_message_not_stored_locally() {
             .search_server(inbox, &query)
             .await
             .expect("server search")
+            .stored
     };
     session.logout().await;
     assert_eq!(again, 0, "no duplicates");
@@ -157,6 +159,7 @@ async fn server_search_finds_a_colour_flag_not_stored_locally() {
             .search_server(inbox, &query)
             .await
             .expect("server search")
+            .stored
     };
     session.logout().await;
     assert_eq!(stored, 1);
@@ -235,4 +238,131 @@ async fn server_search_refreshes_the_flags_of_stored_matches() {
         search("label:personal").await.is_empty(),
         "held back for the queued clear"
     );
+}
+
+/// Runs one server search on a fresh connection.
+async fn server_search(
+    imap: &FakeImap,
+    store: &Store,
+    account: AccountId,
+    folder: FolderId,
+    q: &str,
+) -> ServerSearch {
+    let mut session = connect(imap).await;
+    let found = {
+        let mut syncer =
+            FolderSyncer::new(store, &mut session, &Quiet, account, SyncConfig::default());
+        syncer
+            .search_server(folder, &parse_query(q))
+            .await
+            .expect("server search")
+    };
+    session.logout().await;
+    found
+}
+
+/// The row id stored for `uid` in `folder`, looked up apart from the search.
+fn id_of(store: &Store, folder: FolderId, uid: u32) -> MessageId {
+    store
+        .list_messages(folder, 1_000, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.uid == uid)
+        .map(|m| m.id)
+        .expect("stored")
+}
+
+/// #1339: a stored message whose body was never downloaded, found by a
+/// word only in that body, comes back in `matches`; nothing new is stored.
+#[tokio::test]
+async fn server_search_returns_stored_matches_found_by_body_text() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![
+                raw("Lunch", "Noon?"),
+                raw("Trip notes", "We saw a zebrafish"),
+                raw("Report", "Numbers"),
+            ],
+        )
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let trip = id_of(&store, inbox, 2);
+    let header = store.get_message_header(trip).expect("get").expect("row");
+    assert_eq!(header.body_state, BodyState::None, "headers only");
+    assert!(store.get_body(trip).expect("body").is_none());
+    let query = parse_query("zebrafish");
+    assert!(local_search(&store, account, None, &query, 50)
+        .expect("local")
+        .is_empty());
+
+    let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
+    assert_eq!(found.stored, 0);
+    assert_eq!(found.matches, [trip]);
+    // Filters the server can't do still apply here: nothing before 2000.
+    let found = server_search(&imap, &store, account, inbox, "zebrafish before:2000-01-01").await;
+    assert_eq!(found.matches, []);
+    // A query of such filters only asks the server nothing.
+    let found = server_search(&imap, &store, account, inbox, "has:attachment").await;
+    assert_eq!(found, ServerSearch::default());
+}
+
+/// #1339: a message delivered after the last sync, matched by a word in its
+/// body, is stored and returned.
+#[tokio::test]
+async fn a_new_match_found_by_body_text_is_returned() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "Noon?")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    imap.mailbox()
+        .deliver("INBOX", raw("Photos", "From the zebrafish trip"))
+        .await;
+    let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
+    assert_eq!(found.stored, 1);
+    assert_eq!(found.matches, [id_of(&store, inbox, 2)]);
+}
+
+/// #1339: at most 200 matches, newest first, and only from the folder
+/// searched, though another folder holds a match too.
+#[tokio::test]
+async fn server_matches_are_capped_newest_first_and_stay_in_the_folder() {
+    let inbox_mail: Vec<Vec<u8>> = (1..=205)
+        .map(|n| raw(&format!("Note {n}"), "zebrafish"))
+        .collect();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", inbox_mail)
+        .folder("Archive", vec![raw("Old", "zebrafish")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
+    assert_eq!(found.matches.len(), 200);
+    // The newest 200 by UID (uids 1-5 were stored just now, with higher row
+    // ids), in the local search's order: date, then row id, newest first.
+    let mut want: Vec<(i64, MessageId)> = (6..=205)
+        .map(|uid| {
+            let id = id_of(&store, inbox, uid);
+            let date = store.get_message_header(id).expect("get").expect("row");
+            (date.details.date, id)
+        })
+        .collect();
+    want.sort_by(|a, b| (b.0, b.1 .0).cmp(&(a.0, a.1 .0)));
+    let want: Vec<MessageId> = want.into_iter().map(|(_, id)| id).collect();
+    assert_eq!(found.matches, want, "the newest 200, newest first");
+    let headers = store
+        .headers_by_ids(account, &found.matches)
+        .expect("headers");
+    assert!(headers.iter().all(|h| h.details.folder_id == inbox));
 }

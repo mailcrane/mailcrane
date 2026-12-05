@@ -16,6 +16,7 @@ import app.mailcrane.core.RuleRunsOn
 import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
+import app.mailcrane.core.ServerSearchResult
 import app.mailcrane.ui.components.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -159,7 +160,7 @@ private class FakeMailbox : MailboxCore {
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ) = 0
+    ) = ServerSearchResult(0u, emptyList())
 
     override suspend fun searchAllAccounts(
         query: String,

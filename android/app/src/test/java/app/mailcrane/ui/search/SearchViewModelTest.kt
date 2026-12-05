@@ -10,10 +10,12 @@ import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.core.Priority
 import app.mailcrane.core.SearchFilters
 import app.mailcrane.core.SearchFlag
+import app.mailcrane.core.ServerSearchResult
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.FakeAppSettings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -29,19 +31,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-private fun summary(id: Long) =
-    MessageSummary(
-        id,
-        "Ana",
-        "ana@example.org",
-        "Subject $id",
-        "",
-        1_000,
-        false,
-        false,
-        false,
-        priority = Priority.NORMAL,
-    )
+private fun summary(
+    id: Long,
+    date: Long = 1_000,
+) = MessageSummary(
+    id,
+    "Ana",
+    "ana@example.org",
+    "Subject $id",
+    "",
+    date,
+    false,
+    false,
+    false,
+    priority = Priority.NORMAL,
+)
 
 private class FakeSearch : MailboxCore {
     // A buffer, so tryEmit succeeds while the view model collects (#1026).
@@ -65,14 +69,37 @@ private class FakeSearch : MailboxCore {
         return (if (serverDone) afterServer[query] else null) ?: local[query].orEmpty()
     }
 
+    /** The server's matches per query (#1339); without one, the ones it stored ([afterServer]). */
+    var server = mapOf<String, List<MessageSummary>>()
+
+    /** Server matches a sync removed since: no longer stored. */
+    var gone = setOf<Long>()
+
+    /** When set, the server answers only once this completes. */
+    var serverGate: CompletableDeferred<Unit>? = null
+    private val stored = mutableMapOf<Long, MessageSummary>()
+
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ): Int {
+    ): ServerSearchResult {
         serverAsked++
+        serverGate?.await()
         serverFailure?.let { throw SyncFailure.Failed(it) }
         serverDone = true
-        return afterServer[query]?.size ?: 0
+        val matches = server[query] ?: afterServer[query].orEmpty()
+        matches.forEach { stored[it.id] = it }
+        return ServerSearchResult(afterServer[query]?.size?.toUInt() ?: 0u, matches)
+    }
+
+    var matchesReadAgain = 0
+
+    override suspend fun searchMatchesNow(
+        accountId: Long,
+        messageIds: List<Long>,
+    ): List<MessageSummary> {
+        matchesReadAgain++
+        return messageIds.filter { it !in gone }.mapNotNull { stored[it] }
     }
 
     override suspend fun listMessages(
@@ -299,6 +326,108 @@ class SearchViewModelTest {
                 ?.map { it.id },
         )
         assertFalse(vm.state.value.searchingServer)
+        // #1339: never "no matches on the server" when it wasn't asked (offline, refused, a JMAP account).
+        assertFalse(vm.state.value.serverSearched)
+    }
+
+    private fun ids(vm: SearchViewModel) = vm.state.value.results?.map { it.id }
+
+    private fun changed(core: FakeSearch) {
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+    }
+
+    @Test
+    fun aServerMatchFoundByItsBodyIsListedAndStaysAfterAChange() {
+        // #1339: the body was never downloaded, so this device finds nothing; the server's match is listed, and
+        // the refresh after a change event (#1026) keeps it until a sync removes it.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("zebrafish" to emptyList())
+                server = mapOf("zebrafish" to listOf(summary(9)))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.onQueryChange("zebrafish")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(listOf(9L), ids(vm))
+        assertTrue(vm.state.value.serverSearched)
+        changed(core)
+        assertEquals(listOf(9L), ids(vm))
+        assertTrue("read again, not searched again", core.matchesReadAgain > 0)
+        assertEquals(1, core.serverAsked)
+        core.gone = setOf(9L)
+        changed(core)
+        assertEquals(emptyList<Long>(), ids(vm))
+        assertTrue("still asked: no matches anywhere", vm.state.value.serverSearched)
+    }
+
+    @Test
+    fun localAndServerMatchesComeOnceNewestFirst() {
+        val a = summary(1, date = 2_000)
+        val b = summary(2, date = 3_000)
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(a))
+                server = mapOf("lunch" to listOf(a, b))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(listOf(2L, 1L), ids(vm))
+    }
+
+    @Test
+    fun theServerFindingNothingIsSaid() {
+        val core = FakeSearch().apply { local = mapOf("zebrafish" to emptyList()) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("zebrafish")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(emptyList<Long>(), ids(vm))
+        assertFalse("not asked yet", vm.state.value.serverSearched)
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(emptyList<Long>(), ids(vm))
+        assertTrue(vm.state.value.serverSearched)
+        vm.onQueryChange("zebra")
+        assertFalse("a new query isn't asked yet", vm.state.value.serverSearched)
+        assertEquals(emptyList<MessageSummary>(), vm.state.value.serverMatches)
+    }
+
+    @Test
+    fun serverMatchesForAnOldQueryNeverLandOnANewOne() {
+        // #808: the query changed while the server was asked.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            FakeSearch().apply {
+                local = mapOf("zebrafish" to emptyList(), "zebra" to listOf(summary(1)))
+                server = mapOf("zebrafish" to listOf(summary(9)))
+                serverGate = gate
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("zebrafish")
+        vm.submit()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.searchingServer)
+        vm.onQueryChange("zebra")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(1L), ids(vm))
+        assertFalse(vm.state.value.serverSearched)
+        assertFalse(vm.state.value.searchingServer)
+    }
+
+    @Test
+    fun theUnifiedInboxCanNotSearchAServer() {
+        val vm = SearchViewModel(FakeSearch(), FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        assertFalse(vm.state.value.canSearchServer)
+        assertTrue(SearchViewModel(FakeSearch(), FakeAppSettings(), 1, 7).state.value.canSearchServer)
     }
 
     @Test

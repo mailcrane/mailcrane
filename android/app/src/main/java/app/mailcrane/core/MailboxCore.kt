@@ -99,11 +99,24 @@ interface MailboxCore {
         limit: Int,
     ): List<MessageSummary>
 
-    /** Asks the server for matches in the folder that were never downloaded; returns how many were stored. */
+    /**
+     * Asks the server for matches in the folder: stores the ones never downloaded and returns how many it stored,
+     * with every match the server found that is stored now, newest first (#1339). Throws [SyncFailure] offline and
+     * for a JMAP account.
+     */
     suspend fun searchServer(
         folderId: Long,
         query: String,
-    ): Int
+    ): ServerSearchResult
+
+    /**
+     * The rows of [messageIds] (server matches from [searchServer]) as stored now in account [accountId], newest
+     * first (#1339): ones a sync removed are left out. @throws SyncFailure
+     */
+    suspend fun searchMatchesNow(
+        accountId: Long,
+        messageIds: List<Long>,
+    ): List<MessageSummary> = emptyList()
 
     /** Searches the stored mail of every account (M4-21); each row names its account. */
     suspend fun searchAllAccounts(
@@ -561,7 +574,12 @@ class UniffiMailboxCore(
     override suspend fun searchServer(
         folderId: Long,
         query: String,
-    ): Int = withContext(io) { engine.searchServer(folderId, query).toInt() }
+    ): ServerSearchResult = withContext(io) { engine.searchServer(folderId, query) }
+
+    override suspend fun searchMatchesNow(
+        accountId: Long,
+        messageIds: List<Long>,
+    ): List<MessageSummary> = withContext(io) { searchMatchesNow(dbPath, accountId, messageIds) }
 
     override suspend fun searchAllAccounts(
         query: String,

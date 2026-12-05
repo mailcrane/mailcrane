@@ -119,14 +119,20 @@ fun EmptyFolderState(modifier: Modifier = Modifier) {
     )
 }
 
-/** A search that found nothing. For search (M4-03). */
+/** A search that found nothing (M4-03), with what it searched said in [title] and [body] (#1339). */
 @Composable
-fun NoResultsState(modifier: Modifier = Modifier) {
+fun NoResultsState(
+    modifier: Modifier = Modifier,
+    title: String = stringResource(R.string.no_results_title),
+    body: String = stringResource(R.string.no_results_body),
+    action: (@Composable () -> Unit)? = null,
+) {
     EmptyState(
         illustration = R.drawable.illustration_no_results,
-        title = stringResource(R.string.no_results_title),
-        body = stringResource(R.string.no_results_body),
+        title = title,
+        body = body,
         modifier = modifier,
+        action = action,
     )
 }
 

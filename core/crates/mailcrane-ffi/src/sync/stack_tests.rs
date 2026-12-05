@@ -119,10 +119,22 @@ fn pooled_and_sync_calls_run_from_a_small_stack_thread() {
         "not marked while waiting or downloading: {marks:?}"
     );
     // Searching the server: pooled, under the account's writer lock. Both
-    // matches are stored already, so it stores none.
-    on_small_stack(|| {
-        assert_eq!(engine.search_server(inbox, "Lunch".into()), Ok(0));
-    });
+    // matches are stored already, so it stores none and returns both (#1339).
+    let found = on_small_stack(|| engine.search_server(inbox, "Lunch".into()).expect("search"));
+    assert_eq!(found.stored, 0);
+    let mut matched: Vec<i64> = found.matches.iter().map(|m| m.id).collect();
+    matched.sort_unstable();
+    let mut stored = ids.clone();
+    stored.sort_unstable();
+    assert_eq!(matched, stored, "both stored messages");
+    // Read again later, as the app does on a change event: the same rows.
+    let again = crate::search::search_matches_now(
+        path.to_string_lossy().into_owned(),
+        account.0,
+        found.matches.iter().map(|m| m.id).collect(),
+    )
+    .expect("again");
+    assert_eq!(again, found.matches);
     // A folder change on the server (its own connection).
     on_small_stack(|| {
         assert!(engine

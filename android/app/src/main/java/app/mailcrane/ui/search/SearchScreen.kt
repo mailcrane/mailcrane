@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DateRangePicker
 import androidx.compose.material3.DropdownMenu
@@ -135,7 +136,35 @@ data class SearchState(
     val failed: Boolean = false,
     /** The query [results] were found for (#808 review). */
     val resultsQuery: String? = null,
+    /** The server answered a search for this [query] (#1339); a new query starts without it. */
+    val serverSearched: Boolean = false,
+    /** The server's matches for this [query], kept in [results] while change events search again (#1339). */
+    val serverMatches: List<MessageSummary> = emptyList(),
+    /** Search can ask a server: false from the Unified Inbox, which is no one account's folder (#1339). */
+    val canSearchServer: Boolean = true,
 )
+
+/**
+ * [local] and [server] results together, each message once, newest first as the core orders them (#1339).
+ * A row in both comes as [local] has it.
+ */
+internal fun mergeResults(
+    local: List<MessageSummary>,
+    server: List<MessageSummary>,
+): List<MessageSummary> {
+    if (server.isEmpty()) return local
+    val seen = local.mapTo(HashSet()) { it.id }
+    return (local + server.filter { seen.add(it.id) })
+        .sortedWith(compareByDescending<MessageSummary> { it.date }.thenByDescending { it.id })
+}
+
+/** This state with the query set to [query]; a changed query drops the last one's server search (#1339). */
+private fun SearchState.withQuery(query: String): SearchState =
+    if (query.trim() == this.query.trim()) {
+        copy(query = query)
+    } else {
+        copy(query = query, serverSearched = false, serverMatches = emptyList())
+    }
 
 /** How long after the last change event shown results are searched again (#1026). */
 internal const val RESULTS_REFRESH_MS = 500L
@@ -160,7 +189,7 @@ class SearchViewModel
             ): SearchViewModel
         }
 
-        private val _state = MutableStateFlow(SearchState())
+        private val _state = MutableStateFlow(SearchState(canSearchServer = folderId != UNIFIED_FOLDER_ID))
         val state: StateFlow<SearchState> = _state.asStateFlow()
 
         /** The last search opening seen ([claimOpening]); the view model outlives the screen. */
@@ -215,7 +244,7 @@ class SearchViewModel
         /** Searches locally a moment after typing stops. */
         fun onQueryChange(query: String) {
             // A new query starts without the last one's failure (#808 review).
-            _state.update { it.copy(query = query, filters = core.searchFilters(query), failed = false) }
+            _state.update { it.withQuery(query).copy(filters = core.searchFilters(query), failed = false) }
             typing?.cancel()
             typing =
                 viewModelScope.launch {
@@ -224,7 +253,10 @@ class SearchViewModel
                 }
         }
 
-        /** The search key: local results now, then the server's, and remembers the query. */
+        /**
+         * The search key (or Search the server): local results now, then the server's matches added to them
+         * (#1339), and remembers the query.
+         */
         fun submit() {
             val query = _state.value.query.trim()
             if (query.isEmpty()) return
@@ -235,15 +267,34 @@ class SearchViewModel
                 // The Unified Inbox is no one folder to ask the server about.
                 if (everyAccount) return@launch
                 _state.update { it.copy(searchingServer = true) }
-                val stored =
+                val found =
                     try {
                         core.searchServer(folderId, query)
                     } catch (_: SyncFailure) {
-                        // Offline or refused: the local results stand.
-                        0
+                        // Offline, refused or a JMAP account: the local results stand, and the server is still
+                        // not asked as far as the screen says.
+                        null
                     }
-                _state.update { it.copy(searchingServer = false) }
-                if (stored > 0) searchLocal(query)
+                // The just-stored matches are found locally too now; a failed read keeps the results shown.
+                val local = if (found == null) null else findLocal(query)
+                _state.update {
+                    when {
+                        found == null -> it.copy(searchingServer = false)
+                        // Only for the query it was asked for (#808).
+                        it.query.trim() != query -> it.copy(searchingServer = false)
+                        else -> {
+                            val shown = local ?: it.results.orEmpty()
+                            it.copy(
+                                searchingServer = false,
+                                serverSearched = true,
+                                serverMatches = found.matches,
+                                results = mergeResults(shown, found.matches),
+                                resultsQuery = query,
+                                failed = if (local == null) it.failed else false,
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -260,7 +311,7 @@ class SearchViewModel
                     .isEmpty()
             ) {
                 val start = if (query.isBlank() || query.endsWith(" ")) query else "$query "
-                _state.update { it.copy(query = "${start}from:") }
+                _state.update { it.withQuery("${start}from:") }
             } else {
                 onQueryChange(core.searchWithoutFrom(query))
             }
@@ -279,7 +330,7 @@ class SearchViewModel
         fun onLabel(label: ColourFlag?) = onQueryChange(core.searchWithLabel(_state.value.query, label))
 
         fun useRecent(query: String) {
-            _state.update { it.copy(query = query, filters = core.searchFilters(query)) }
+            _state.update { it.withQuery(query).copy(filters = core.searchFilters(query)) }
             submit()
         }
 
@@ -298,34 +349,66 @@ class SearchViewModel
                 _state.update { it.copy(results = null, failed = false) }
                 return
             }
-            val found =
-                try {
-                    if (everyAccount) {
-                        core.searchAllAccounts(query, LIMIT)
-                    } else {
-                        core.searchMessages(accountId, null, query, LIMIT)
+            val found = findLocal(query)
+            if (found == null) {
+                // Said, and the results found before stay, but only results of this same query: another
+                // query's would be listed as if they matched (#808 review).
+                _state.update {
+                    when {
+                        it.query.trim() != query.trim() -> it
+                        it.resultsQuery == query.trim() -> it.copy(failed = true)
+                        else -> it.copy(failed = true, results = null)
                     }
-                } catch (_: SyncFailure) {
-                    // Said, and the results found before stay, but only results of this same query: another
-                    // query's would be listed as if they matched (#808 review).
-                    _state.update {
-                        when {
-                            it.query.trim() != query.trim() -> it
-                            it.resultsQuery == query.trim() -> it.copy(failed = true)
-                            else -> it.copy(failed = true, results = null)
-                        }
+                }
+                return
+            }
+            // The server's matches for this query stay listed (#1339), as stored now: one a sync removed leaves.
+            val asked = _state.value.takeIf { it.query.trim() == query.trim() }?.serverMatches.orEmpty()
+            val matches =
+                if (asked.isEmpty()) {
+                    asked
+                } else {
+                    try {
+                        core.searchMatchesNow(accountId, asked.map { it.id })
+                    } catch (_: SyncFailure) {
+                        asked
                     }
-                    return
                 }
             // Only if the query hasn't changed meanwhile.
             _state.update {
-                if (it.query.trim() == query.trim()) {
-                    it.copy(results = found, failed = false, resultsQuery = query.trim())
-                } else {
-                    it
+                when {
+                    it.query.trim() != query.trim() -> it
+                    // A newer server search answered meanwhile: its matches, not the ones read again.
+                    it.serverMatches !== asked -> {
+                        it.copy(
+                            results = mergeResults(found, it.serverMatches),
+                            failed = false,
+                            resultsQuery = query.trim(),
+                        )
+                    }
+                    else -> {
+                        it.copy(
+                            results = mergeResults(found, matches),
+                            serverMatches = matches,
+                            failed = false,
+                            resultsQuery = query.trim(),
+                        )
+                    }
                 }
             }
         }
+
+        /** This device's results for [query], or null when they couldn't be read. */
+        private suspend fun findLocal(query: String): List<MessageSummary>? =
+            try {
+                if (everyAccount) {
+                    core.searchAllAccounts(query, LIMIT)
+                } else {
+                    core.searchMessages(accountId, null, query, LIMIT)
+                }
+            } catch (_: SyncFailure) {
+                null
+            }
 
         /** Whether search takes what was handed for [accountId]: its own account's, any when it searches all. */
         fun takesFor(accountId: Long): Boolean = takesHandedFor(accountId, this.accountId, everyAccount)
@@ -560,7 +643,19 @@ fun SearchContent(
                 state.query.isBlank() -> RecentSearches(recent, onRecent, onClearRecent)
                 state.failed && results.isNullOrEmpty() -> SearchFailed(onRetry)
                 results == null -> Unit
-                results.isEmpty() && !state.searchingServer -> Box(Modifier.fillMaxSize()) { NoResultsState() }
+                results.isEmpty() && !state.searchingServer -> {
+                    Box(Modifier.fillMaxSize()) {
+                        SearchNoResultsState(
+                            serverSearched = state.serverSearched,
+                            canSearchServer = state.canSearchServer,
+                            onSearchServer = {
+                                onSubmit()
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                            },
+                        )
+                    }
+                }
                 else -> {
                     if (state.failed) SearchFailed(onRetry)
                     Results(results, onOpenMessage)
@@ -845,6 +940,45 @@ private fun SearchFailed(onRetry: () -> Unit) {
     ) {
         Text(stringResource(R.string.search_failed))
         TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+    }
+}
+
+/**
+ * Nothing found (#1339), said honestly: before the server is asked, only downloaded messages were searched by
+ * their text, so it offers to search the server ([onSearchServer]); from the Unified Inbox, which asks no
+ * server, it says to open one account's folder. Only after the server answered is it "no matches", with the
+ * spelling hint.
+ */
+@Composable
+internal fun SearchNoResultsState(
+    serverSearched: Boolean,
+    canSearchServer: Boolean,
+    onSearchServer: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when {
+        serverSearched -> {
+            NoResultsState(
+                title = stringResource(R.string.search_no_matches_anywhere),
+                body = stringResource(R.string.no_results_body),
+                modifier = modifier,
+            )
+        }
+        canSearchServer -> {
+            NoResultsState(
+                title = stringResource(R.string.search_no_results_on_phone),
+                body = stringResource(R.string.search_only_downloaded),
+                modifier = modifier,
+                action = { Button(onClick = onSearchServer) { Text(stringResource(R.string.search_the_server)) } },
+            )
+        }
+        else -> {
+            NoResultsState(
+                title = stringResource(R.string.search_no_results_on_phone),
+                body = stringResource(R.string.search_only_downloaded_every_account),
+                modifier = modifier,
+            )
+        }
     }
 }
 

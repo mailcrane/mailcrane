@@ -1,7 +1,8 @@
 //! Running a search (M4-03). The core builds the FTS5 expression (every
 //! user term quoted) and the filters; this runs them with bound parameters.
 
-use super::messages::{from_row, one_copy_each};
+use super::messages::{from_row, one_copy_each, COLS};
+use super::narrow;
 use crate::{AccountId, ColourLabel, FolderId, MessageHeader, MessageId, Store, StoreError};
 use rusqlite::{params, types::Value};
 
@@ -141,4 +142,66 @@ impl Store {
         )?;
         Ok(n > 0)
     }
+
+    /// The headers of `ids` that belong to `account`, newest first (as
+    /// [`Store::search_messages`] orders them), for the server's search
+    /// matches (#1339). Ids that are gone, hidden, flagged `\Deleted` or in
+    /// another account are left out.
+    pub fn headers_by_ids(
+        &self,
+        account: AccountId,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageHeader>, StoreError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(ID_CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {COLS} FROM messages WHERE id IN ({marks}) \
+                 AND hidden = 0 AND deleted = 0 \
+                 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?)"
+            );
+            let args = chunk
+                .iter()
+                .map(|id| Value::Integer(id.0))
+                .chain(std::iter::once(Value::Integer(account.0)));
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+            while let Some(r) = rows.next()? {
+                out.push(from_row(r)?);
+            }
+        }
+        out.sort_by(|a, b| (b.details.date, b.id.0).cmp(&(a.details.date, a.id.0)));
+        out.dedup_by_key(|h| h.id);
+        Ok(out)
+    }
+
+    /// The row ids of the messages stored in `folder` under `uids`, in the
+    /// order of `uids`; UIDs with no row are left out (#1339).
+    pub fn message_ids_for_uids(
+        &self,
+        folder: FolderId,
+        uids: &[u32],
+    ) -> Result<Vec<(u32, MessageId)>, StoreError> {
+        let mut found = std::collections::HashMap::with_capacity(uids.len());
+        for chunk in uids.chunks(ID_CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql =
+                format!("SELECT uid, id FROM messages WHERE folder_id = ? AND uid IN ({marks})");
+            let args = std::iter::once(Value::Integer(folder.0))
+                .chain(chunk.iter().map(|uid| Value::Integer(i64::from(*uid))));
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+            while let Some(r) = rows.next()? {
+                let uid: u32 = narrow(r.get(0)?, "uid")?;
+                found.insert(uid, MessageId(r.get(1)?));
+            }
+        }
+        Ok(uids
+            .iter()
+            .filter_map(|uid| found.get(uid).map(|id| (*uid, *id)))
+            .collect())
+    }
 }
+
+/// Ids bound per statement, well under SQLite's variable limit.
+const ID_CHUNK: usize = 500;
