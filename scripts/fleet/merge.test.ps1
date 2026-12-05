@@ -136,7 +136,14 @@ try {
             @{ Body = "Closes #50`n<!--`nSelf-review: done (4 findings, 4 fixed)`n-->"; Ok = $false },
             @{ Body = "Closes #50`nSelf-review: done (2 findings, 2 fixed)`n<!-- remarks go below -->"; Ok = $true },
             # #1223: letter case counts in all three readers.
-            @{ Body = "Closes #50`nself-review: done (2 findings, 2 fixed)"; Ok = $false }
+            @{ Body = "Closes #50`nself-review: done (2 findings, 2 fixed)"; Ok = $false },
+            # #1615: an optional /code-review level before the numbers, in either case; the numbers stay required.
+            @{ Body = "Closes #50`nSelf-review: done (high, 8 findings, 6 fixed)"; Ok = $true },
+            @{ Body = "Closes #50`nSelf-review: done (High, 1 finding, 1 fixed)"; Ok = $true },
+            @{ Body = "Closes #50`nSelf-review: done (medium, 0 findings, 0 fixed)"; Ok = $true },
+            @{ Body = "Closes #50`nSelf-review: done (high, <n> findings, <m> fixed)"; Ok = $false },
+            @{ Body = "Closes #50`nSelf-review: done (high 8 findings, 6 fixed)"; Ok = $false },
+            @{ Body = "Closes #50`nSelf-review: done (8 findings, 6 fixed, high)"; Ok = $false }
         )
         $files = Join-Path $dir 'sr-files.txt'
         Set-Content -LiteralPath $files -Value 'core/src/lib.rs' -Encoding ascii

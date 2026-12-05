@@ -1,1 +1,1 @@
-^[ 	]*Self-review:[ 	]*done[ 	]*\([0-9]+ findings?, [0-9]+ fixed\)
+^[ 	]*Self-review:[ 	]*done[ 	]*\(([A-Za-z]+, )?[0-9]+ findings?, [0-9]+ fixed\)
