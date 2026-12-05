@@ -292,6 +292,13 @@ jobs:
           key: proptest
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # The same runner as ci.yml's test job (#1541), so a test that passes there
+      # doesn't fail here only because it runs differently. The nightly profile is
+      # ci's without the per-test stop, so a long shrink still saves its case.
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+
       # The test step keeps a PROPTEST_RNG_SEED that is set. No PROPTEST_CASES:
       # proptest lets it override every test's own count, which would run the
       # async sync tests 100x their budget and the 2000-case ones fewer times.
@@ -305,9 +312,12 @@ jobs:
         timeout-minutes: 45
         env:
           PROPTEST_RNG_SEED: ${{ github.run_id }}
+          NEXTEST_PROFILE: nightly
         run: cargo xtask ci --strict --only test 2>&1 | tee "$RUNNER_TEMP/test.log"
 
-      # The tests that failed, from the libtest summary lines, and the cases
+      # The tests that failed, from nextest's `FAIL [ 1.2s] (  7/412) <binary>
+      # <test>` lines (and TIMEOUT, LEAK-FAIL, SIGSEGV and the like, #1541) and the
+      # doctests' libtest lines, as `src/lib.rs:item`, and the cases
       # proptest saved for them with the file each goes in: a crate's
       # proptest-regressions/ for unit tests, tests/<name>.proptest-regressions
       # for integration tests. awk keeps 20 lines of at most 400 characters
@@ -320,8 +330,13 @@ jobs:
           out="$RUNNER_TEMP/proptest-report"
           mkdir -p "$out"
           touch "$RUNNER_TEMP/test.log"
-          { grep -E '^test .* \.\.\. FAILED$' "$RUNNER_TEMP/test.log" || true; } \
-            | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | awk '{ print $1 }' | sort -u | awk 'NR <= 20' > "$out/failed.txt"
+          plain="$RUNNER_TEMP/test.plain.log"
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/test.log" > "$plain"
+          { grep -E '^test .* \.\.\. FAILED$' "$plain" \
+              | sed -E 's/^test (.*) - ([^ ]*) \(line [0-9]+\) \.\.\. FAILED$/\1:\2/; s/^test (.*) \.\.\. FAILED$/\1/' || true
+            grep -E '^ *(TRY [0-9]+ )?[A-Z]*-?(FAIL|TIMEOUT|ABORT|SIG[A-Z]+) \[[^]]*\]' "$plain" \
+              | sed -E 's/^[^[]*\[[^]]*\] *(\( *[0-9]+\/[0-9]+\) *)?[^ ]+ //' | awk '{ print $1 }' || true; } \
+            | sort -u | awk 'NR <= 20' > "$out/failed.txt"
           regressions=(':(glob)**/proptest-regressions/**' ':(glob)**/*.proptest-regressions')
           git add -N -- "${regressions[@]}" 2> /dev/null || true
           git diff --no-color -U0 -- "${regressions[@]}" \
