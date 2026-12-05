@@ -49,6 +49,7 @@ import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
 import app.mailcrane.ui.theme.Appearance
 import app.mailcrane.ui.theme.FollowSystemBars
+import app.mailcrane.ui.theme.LaunchThemeMirror
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import app.mailcrane.ui.theme.LocalMailboxDensity
@@ -100,6 +101,19 @@ class MainActivity : FragmentActivity() {
         readOpenRequest(intent)
         if (openRequest === before) openRequest = null
     }
+
+    /**
+     * The in-app appearance choice goes to the system, so the next cold start's launch window and splash follow
+     * it (#1178). Done here, in the background, because the call changes the app's configuration and would
+     * recreate a visible activity, cutting off the theme fade (#412). The change in the setting is picked up
+     * at the next [onStop]; the start-up call in onCreate covers a process that died before one.
+     */
+    override fun onStop() {
+        super.onStop()
+        themeModel.appearance.value?.let { launchThemeMirror.mirror(it.mode) }
+    }
+
+    private val launchThemeMirror by lazy { LaunchThemeMirror.forContext(this) }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -159,6 +173,10 @@ class MainActivity : FragmentActivity() {
         // so a timeout never shows a blank frame (#1142 review); the reason goes to the log.
         // The view model is read here so its stored values start loading now.
         val theme = themeModel
+        // Once the stored choice is read, mirror it if it isn't the one mirrored last (#1178).
+        lifecycleScope.launch {
+            theme.appearance.first { it != null }?.let { launchThemeMirror.mirror(it.mode) }
+        }
         val gaveUp = mutableStateOf(false)
         var composed = false
         findViewById<android.view.View>(android.R.id.content).holdFirstFrameUntil(

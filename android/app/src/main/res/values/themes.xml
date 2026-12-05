@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      The window the system draws before any app code runs (#1178). It follows the system night mode on every
+      API level. On API 31+ MainActivity mirrors the in-app Light/Dark choice to the system (LaunchThemeMirror),
+      so it follows that too. Below API 31 nothing can read the app setting before the window is drawn: an
+      in-app choice that differs from the system shows the system colour here, and the app then switches.
+      A more specific qualifier replaces a style whole, so values-v27 and values-v31 repeat the items.
+    -->
+    <style name="Theme.Mailcrane.Launch" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/launch_background</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

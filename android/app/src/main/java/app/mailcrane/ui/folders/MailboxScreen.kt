@@ -167,6 +167,10 @@ fun MailboxScreen(
                 showSearch = false
                 openThread = null
             }
+            // A conversation and the search results keep their scroll position while a message is open over
+            // them (#1312); when they close, that state goes.
+            ForgetClosedState(saved, openThread?.let { "thread-${it.first}" })
+            ForgetClosedState(saved, if (showSearch) SEARCH_KEY else null)
             // Looking up the neighbour to open after a move (#514). Any message opened meanwhile wins over it,
             // even the same one again (#566 review), and so does a tap still being looked up (#1245 review).
             val leaving = rememberCoroutineScope()
@@ -392,27 +396,31 @@ fun MailboxScreen(
             if (layout == MailLayout.ONE_PANE) {
                 if (showSearch && messageId == null) {
                     BackHandler { showSearch = false }
-                    SearchScreen(
-                        accountId = accountId,
-                        folderId = selected.id,
-                        onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
-                        onBack = { showSearch = false },
-                        accounts = accounts,
-                        opening = searchOpenings,
-                    )
+                    saved.SaveableStateProvider(SEARCH_KEY) {
+                        SearchScreen(
+                            accountId = accountId,
+                            folderId = selected.id,
+                            onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
+                            onBack = { showSearch = false },
+                            accounts = accounts,
+                            opening = searchOpenings,
+                        )
+                    }
                     return
                 }
                 val thread = openThread
                 if (thread != null && messageId == null) {
                     BackHandler { openThread = null }
-                    ConversationScreen(
-                        threadId = thread.first,
-                        title = thread.second,
-                        onBack = { openThread = null },
-                        onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
-                        onShownMessages = { threadOrder = it },
-                        closing = { openThread == null || openMessage == null },
-                    )
+                    saved.SaveableStateProvider("thread-${thread.first}") {
+                        ConversationScreen(
+                            threadId = thread.first,
+                            title = thread.second,
+                            onBack = { openThread = null },
+                            onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
+                            onShownMessages = { threadOrder = it },
+                            closing = { openThread == null || openMessage == null },
+                        )
+                    }
                     return
                 }
                 if (messageId != null) {
@@ -497,23 +505,27 @@ fun MailboxScreen(
                 val thread = openThread
                 when {
                     layout != MailLayout.ONE_PANE && showSearch ->
-                        SearchScreen(
-                            accountId = accountId,
-                            folderId = selected.id,
-                            onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
-                            onBack = { showSearch = false },
-                            accounts = accounts,
-                            opening = searchOpenings,
-                        )
+                        saved.SaveableStateProvider(SEARCH_KEY) {
+                            SearchScreen(
+                                accountId = accountId,
+                                folderId = selected.id,
+                                onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
+                                onBack = { showSearch = false },
+                                accounts = accounts,
+                                opening = searchOpenings,
+                            )
+                        }
                     layout != MailLayout.ONE_PANE && thread != null ->
-                        ConversationScreen(
-                            threadId = thread.first,
-                            title = thread.second,
-                            onBack = { openThread = null },
-                            onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
-                            onShownMessages = { threadOrder = it },
-                            closing = { openThread == null || openMessage == null },
-                        )
+                        saved.SaveableStateProvider("thread-${thread.first}") {
+                            ConversationScreen(
+                                threadId = thread.first,
+                                title = thread.second,
+                                onBack = { openThread = null },
+                                onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
+                                onShownMessages = { threadOrder = it },
+                                closing = { openThread == null || openMessage == null },
+                            )
+                        }
                     else ->
                         saved.SaveableStateProvider("folder-${selected.id}") {
                             // Accounts whose sign-in expired (#663): this one, or in All inboxes every one.
@@ -637,3 +649,6 @@ internal fun openRequestFolder(
     if (selected.id == UNIFIED_FOLDER_ID || selected.role == FolderRole.INBOX) return null
     return folders.firstOrNull { it.role == FolderRole.INBOX }?.id
 }
+
+/** The key of the search results' saved state; there is one search at a time (#1312). */
+private const val SEARCH_KEY = "search"
