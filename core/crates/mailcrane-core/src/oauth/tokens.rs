@@ -99,8 +99,11 @@ impl TokenCache {
         let mut inner = self.lock();
         if inner.removed.contains(&key) {
             drop(inner);
-            // Only a token this save wrote: one already stored is the
-            // removal's to delete, and stays if the removal fails.
+            // Only when this save wrote a token: without one, the stored
+            // token is the removal's to delete, and stays if the removal
+            // fails. A rotated token was written over the stored one, so
+            // a removal that then fails leaves the account to sign in
+            // again (#1623 review; Google doesn't rotate).
             if tokens.refresh_token.is_some()
                 && secrets
                     .delete(&SecretKey::oauth_refresh_token(account))
