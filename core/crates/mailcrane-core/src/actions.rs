@@ -10,7 +10,7 @@
 mod replay;
 
 pub use replay::report_moves_dropped;
-pub use replay::{backoff_secs, replay, ReplayReport};
+pub use replay::{backoff_secs, replay, sync_moved_into, ReplayReport};
 pub(crate) use replay::{finish_half_done, report_folder_reset, user_action};
 
 use crate::events::{CoreEvent, EventListener};

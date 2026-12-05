@@ -14,6 +14,17 @@ pub struct Message {
     /// The message's mod-sequence (RFC 7162 §3.1): raised whenever it is
     /// delivered or its flags change.
     pub modseq: u64,
+    /// Its `INTERNALDATE`, in seconds since 1970: when it reached the server.
+    /// A `COPY` keeps it (RFC 3501 §6.4.7), and so does a `MOVE` (RFC 6851).
+    pub internal_date: u64,
+}
+
+/// Now, in seconds since 1970: the internal date of a message delivered now.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[derive(Debug)]
@@ -41,6 +52,7 @@ impl Folder {
                     flags: Vec::new(),
                     corrupt_envelope: false,
                     modseq: u64::from(n),
+                    internal_date: unix_now(),
                 }
             })
             .collect();
@@ -143,6 +155,7 @@ impl Mailbox {
             flags: Vec::new(),
             corrupt_envelope: false,
             modseq,
+            internal_date: unix_now(),
         });
         drop(inner);
         self.notify.notify_waiters();
@@ -729,6 +742,7 @@ impl Mailbox {
             flags,
             corrupt_envelope: false,
             modseq,
+            internal_date: unix_now(),
         });
         drop(inner);
         self.notify.notify_waiters();

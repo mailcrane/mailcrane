@@ -73,3 +73,23 @@ pub(crate) const HAS_QUEUED_OP: &str = "EXISTS (SELECT 1 FROM pending_op_message
      JOIN pending_ops p ON p.id = pm.op_id \
      WHERE pm.message_id = messages.id AND pm.uid = messages.uid \
      AND p.folder_id = messages.folder_id)";
+
+/// SQL (#1448): the unread messages of queued moves whose destination folder
+/// `o.dest_folder_id` meets `dest` (a condition on `o`), counted once each.
+/// Their rows are still the hidden ones in the source, matched as the queue
+/// keys them; nothing is in the destination until it syncs. A message whose
+/// Message-ID already shows in the destination (a half-done move's copy,
+/// synced) is counted there, not again here.
+pub(crate) fn unread_moving_into(dest: &str) -> String {
+    format!(
+        "SELECT count(DISTINCT m.id) FROM pending_ops o \
+         JOIN pending_op_messages pm ON pm.op_id = o.id \
+         JOIN messages m ON m.id = pm.message_id AND m.uid = pm.uid \
+           AND m.folder_id = o.folder_id \
+         WHERE o.kind = 'move' AND ({dest}) \
+           AND m.hidden = 1 AND m.seen = 0 AND m.deleted = 0 \
+           AND NOT (m.message_id_header IS NOT NULL AND EXISTS (SELECT 1 FROM messages d \
+             WHERE d.folder_id = o.dest_folder_id AND d.message_id_header = m.message_id_header \
+             AND d.hidden = 0 AND d.deleted = 0))"
+    )
+}

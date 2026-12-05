@@ -1,4 +1,4 @@
-use super::{narrow, HAS_QUEUED_OP};
+use super::{narrow, unread_moving_into, HAS_QUEUED_OP};
 use crate::{
     BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewAttachment,
     NewMessageHeader, RemoteApplied, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
@@ -216,7 +216,8 @@ impl Store {
     }
 
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The
-    /// cached-body state is kept.
+    /// cached-body state is kept. A row still without a body takes the one
+    /// kept for it when its message was moved into the folder (#1457).
     pub fn upsert_message_header(&self, m: &NewMessageHeader) -> Result<MessageId, StoreError> {
         Self::upsert_header_in(&self.conn, m)
     }
@@ -226,7 +227,7 @@ impl Store {
         conn: &rusqlite::Connection,
         m: &NewMessageHeader,
     ) -> Result<MessageId, StoreError> {
-        let id: i64 = conn.query_row(
+        let (id, no_body): (i64, bool) = conn.query_row(
             "INSERT INTO messages (folder_id, uid, message_id_header, in_reply_to, \
              references_json, thread_id, subject, from_name, from_addr, to_json, cc_json, date, \
              internal_date, size, seen, flagged, answered, draft, deleted, keywords_json, \
@@ -243,7 +244,7 @@ impl Store {
                draft = excluded.draft, deleted = excluded.deleted, \
                keywords_json = excluded.keywords_json, \
                has_attachments = excluded.has_attachments, snippet = excluded.snippet \
-             RETURNING id",
+             RETURNING id, body_state = 'none'",
             params![
                 m.folder_id.0,
                 m.uid,
@@ -268,9 +269,15 @@ impl Store {
                 m.has_attachments,
                 m.snippet
             ],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(MessageId(id))
+        let id = MessageId(id);
+        if no_body {
+            if let Some(header) = m.message_id_header.as_deref().filter(|h| !h.is_empty()) {
+                adopt_moved_body(conn, id, m, header)?;
+            }
+        }
+        Ok(id)
     }
 
     /// Upserts every header in one transaction: either all are saved or, on
@@ -536,10 +543,17 @@ impl Store {
     }
 
     /// Unread messages across every account's inbox (not hidden or flagged
-    /// `\Deleted`, #519).
+    /// `\Deleted`, #519), plus the unread messages a queued move is taking
+    /// into an inbox (#1448), as [`Store::count_unread`] counts them.
     pub fn count_unified_unread(&self) -> Result<u64, StoreError> {
         let n: i64 = self.conn.query_row(
-            "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id              WHERE f.role = 'inbox' AND m.hidden = 0 AND m.deleted = 0 AND m.seen = 0",
+            &format!(
+                "SELECT (SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id \
+                 WHERE f.role = 'inbox' AND m.hidden = 0 AND m.deleted = 0 AND m.seen = 0) + ({})",
+                unread_moving_into(
+                    "o.dest_folder_id IN (SELECT id FROM folders WHERE role = 'inbox')"
+                )
+            ),
             [],
             |r| r.get(0),
         )?;
@@ -593,6 +607,12 @@ impl Store {
         )?;
         let n = tx.execute(
             &format!("UPDATE messages SET body_state = 'none' WHERE id IN ({chosen})"),
+            params![folder],
+        )?;
+        // Bodies kept for moved messages go too (#1457), or a later sync would
+        // bring a forgotten body back.
+        tx.execute(
+            "DELETE FROM moved_bodies WHERE ?1 IS NULL OR dest_folder_id = ?1",
             params![folder],
         )?;
         tx.commit()?;
@@ -780,6 +800,82 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Gives row `id`, just stored without a body, the body stashed when its
+/// message was moved into its folder (#1457), on `conn` or the caller's
+/// transaction: raw message, snippet, attachment list and search text, all
+/// copied in SQL, and the stash row goes. Only on an exact match of folder,
+/// Message-ID, size and internal date: a sender picks the Message-ID, never
+/// the server's internal date, so another message can't take the body. The
+/// copy runs in a savepoint, so it is all done or not at all.
+fn adopt_moved_body(
+    conn: &rusqlite::Connection,
+    id: MessageId,
+    m: &NewMessageHeader,
+    header: &str,
+) -> Result<(), StoreError> {
+    let stash: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM moved_bodies WHERE dest_folder_id = ?1 AND message_id_header = ?2 \
+             AND size = ?3 AND internal_date = ?4 ORDER BY stashed_at DESC, id DESC LIMIT 1",
+            params![m.folder_id.0, header, m.size, m.internal_date],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(stash) = stash else {
+        return Ok(());
+    };
+    conn.execute_batch("SAVEPOINT adopt_moved_body")?;
+    let copied = copy_moved_body(conn, id, stash);
+    if copied.is_err() {
+        conn.execute_batch("ROLLBACK TO adopt_moved_body")?;
+    }
+    conn.execute_batch("RELEASE adopt_moved_body")?;
+    copied
+}
+
+/// The copy of [`adopt_moved_body`]: stash row `stash` into row `id`.
+fn copy_moved_body(
+    conn: &rusqlite::Connection,
+    id: MessageId,
+    stash: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE messages SET body_state = 'fetched', \
+         snippet = (SELECT snippet FROM moved_bodies WHERE id = ?2), \
+         has_attachments = (SELECT has_attachments FROM moved_bodies WHERE id = ?2) \
+         WHERE id = ?1",
+        params![id.0, stash],
+    )?;
+    conn.execute(
+        "INSERT INTO message_bodies (message_id, raw, fetched_at) \
+         SELECT ?1, raw, fetched_at FROM moved_bodies WHERE id = ?2 \
+         ON CONFLICT (message_id) DO UPDATE SET raw = excluded.raw, \
+         fetched_at = excluded.fetched_at",
+        params![id.0, stash],
+    )?;
+    conn.execute(
+        "DELETE FROM attachments WHERE message_id = ?1",
+        params![id.0],
+    )?;
+    conn.execute(
+        "INSERT INTO attachments (message_id, part_id, filename, mime_type, size, content_id, \
+         is_inline) \
+         SELECT ?1, json_extract(j.value, '$.part_id'), json_extract(j.value, '$.filename'), \
+         json_extract(j.value, '$.mime_type'), json_extract(j.value, '$.size'), \
+         json_extract(j.value, '$.content_id'), json_extract(j.value, '$.is_inline') \
+         FROM moved_bodies s, json_each(s.attachments_json) j WHERE s.id = ?2 \
+         ORDER BY j.key",
+        params![id.0, stash],
+    )?;
+    conn.execute(
+        "UPDATE messages_fts SET body_text = (SELECT body_text FROM moved_bodies WHERE id = ?2) \
+         WHERE rowid = ?1",
+        params![id.0, stash],
+    )?;
+    conn.execute("DELETE FROM moved_bodies WHERE id = ?1", params![stash])?;
+    Ok(())
 }
 
 /// The raw message and its attachment list, inside `tx`, for a row whose

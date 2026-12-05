@@ -1,7 +1,7 @@
 //! Carrying queued actions out on the server.
 
 use crate::events::{ActionKind, CoreEvent, EventListener, SyncErrorKind};
-use crate::sync::SyncError;
+use crate::sync::{FolderSyncer, SyncConfig, SyncError};
 use mailcrane_imap::{ChangeError, ImapError, Session, SystemFlag};
 use mailcrane_store::{AccountId, DroppedOp, FolderId, MessageId, OpKind, PendingOp, Store};
 
@@ -30,6 +30,23 @@ pub struct ReplayReport {
     pub failed: usize,
     /// Actions still queued (not due yet, or deferred after a failure).
     pub remaining: usize,
+    /// The destination folders of the moves done, each once, in the order
+    /// first done (#1448): the caller syncs them, so the moved messages show,
+    /// count and are found there before the user opens them.
+    pub moved_into: Vec<FolderId>,
+}
+
+impl ReplayReport {
+    /// Notes that `op` is done: a move's destination joins
+    /// [`ReplayReport::moved_into`].
+    pub fn note_done(&mut self, op: &PendingOp) {
+        self.done = self.done.saturating_add(1);
+        if let (OpKind::Move, Some(dest)) = (op.kind, op.dest_folder_id) {
+            if !self.moved_into.contains(&dest) {
+                self.moved_into.push(dest);
+            }
+        }
+    }
 }
 
 /// How carrying out one action ended.
@@ -85,7 +102,7 @@ pub async fn replay(
         match run(store, session, op).await {
             Ok(Outcome::Done { expunged }) => {
                 store.complete_op(op.id, expunged)?;
-                report.done = report.done.saturating_add(1);
+                report.note_done(op);
             }
             Ok(Outcome::KeptLocal) => {
                 store.complete_op(op.id, false)?;
@@ -171,6 +188,42 @@ pub async fn replay(
         report.remaining = usize::try_from(store.count_pending_ops(account)?).unwrap_or(usize::MAX);
     }
     Ok(report)
+}
+
+/// Syncs each folder of `folders`, the destinations of the moves a replay did
+/// ([`ReplayReport::moved_into`], #1448), with `config`, then tells the apps
+/// it changed: the moved messages are stored there, so they count, list and
+/// are found by search without the user opening the folder (#1456). A
+/// never-synced folder gets its first sync. Best effort, as the sync after a
+/// snooze move: a failure is logged, and the next sync brings the rows. A
+/// failure of that one folder lets the next one sync; any other failure
+/// that may pass ends them, as the connection is likely gone. Only a local
+/// database failure comes back as the error.
+pub async fn sync_moved_into(
+    store: &Store,
+    session: &mut Session,
+    listener: &dyn EventListener,
+    account: AccountId,
+    config: SyncConfig,
+    folders: &[FolderId],
+) -> Result<(), SyncError> {
+    for &folder in folders {
+        let mut syncer = FolderSyncer::new(store, session, listener, account, config);
+        let synced = Box::pin(syncer.sync_changes(folder)).await;
+        // The move's own op is gone: the folder's count changed either way.
+        listener.on_event(CoreEvent::MessagesChanged { folder_id: folder });
+        if let Err(e) = synced {
+            tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a move failed");
+            match e.kind() {
+                SyncErrorKind::Storage => return Err(e),
+                SyncErrorKind::NotFound
+                | SyncErrorKind::MessageGone
+                | SyncErrorKind::FolderReset => {}
+                _ => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Finishes the folder's half-done actions (#541) before its cache is reset:

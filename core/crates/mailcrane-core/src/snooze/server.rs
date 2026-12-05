@@ -128,6 +128,9 @@ pub struct SnoozeReport {
     pub failed: usize,
     /// Still to do (deferred with back-off).
     pub remaining: usize,
+    /// The folders it synced after its moves, or tried to (#1448): a later
+    /// sync of the same run leaves them out.
+    pub synced: Vec<FolderId>,
 }
 
 /// Moves newly snoozed messages of `account` to the Snoozed folder (with the
@@ -158,8 +161,9 @@ pub async fn sync_snoozes(
         .into_iter()
         .filter(|s| s.state != SnoozeState::Snoozed && s.next_attempt_at <= now)
         .collect();
-    let (report, landed) = move_rows(store, session, listener, now, work).await?;
+    let (mut report, landed) = move_rows(store, session, listener, now, work).await?;
     for folder in landed {
+        report.synced.push(folder);
         let mut syncer = FolderSyncer::new(store, session, listener, account, config);
         if let Err(e) = Box::pin(syncer.sync_changes(folder)).await {
             tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a snooze move failed");

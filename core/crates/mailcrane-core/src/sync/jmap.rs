@@ -575,7 +575,7 @@ impl<'a> JmapSyncer<'a> {
                         }
                     }
                     self.store.complete_op(op.id, expunged)?;
-                    report.done = report.done.saturating_add(1);
+                    report.note_done(op);
                 }
                 Err(Some(e)) if transient(&e) => {
                     let attempts = op.attempts.saturating_add(1);
@@ -613,6 +613,31 @@ impl<'a> JmapSyncer<'a> {
                 usize::try_from(self.store.count_pending_ops(self.account)?).unwrap_or(usize::MAX);
         }
         Ok(report)
+    }
+
+    /// Syncs each folder of `folders`, the destinations of the moves a
+    /// replay did ([`crate::actions::ReplayReport::moved_into`], #1448), then
+    /// tells the apps it changed, as [`crate::actions::sync_moved_into`] does
+    /// for IMAP: the moved emails are stored there, so they count, list and
+    /// are found by search without the folder being opened (#1456). Best
+    /// effort: a failure is logged (and sent as a `SyncError`, as any sync's
+    /// is), and the next sync brings the rows. Only a local database failure
+    /// comes back; any other ends the run, as JMAP syncs the whole account's
+    /// changes at once.
+    pub async fn sync_moved_into(&mut self, folders: &[FolderId]) -> Result<(), SyncError> {
+        for &folder in folders {
+            let synced = Box::pin(self.sync_folder(folder)).await;
+            self.listener
+                .on_event(CoreEvent::MessagesChanged { folder_id: folder });
+            if let Err(e) = synced {
+                tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a move failed");
+                match e.kind() {
+                    crate::events::SyncErrorKind::Storage => return Err(e),
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
     }
 
     fn report<T>(&self, result: Result<T, SyncError>) -> Result<T, SyncError> {
