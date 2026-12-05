@@ -6,17 +6,18 @@
 [profile.default]
 # Report every failure, not only the first.
 fail-fast = false
-
-# Local runs: four test processes at a time, so a run stays within the fleet
-# machine's memory gate (docs/fleet.md rule 11).
-[profile.local]
+# Four test processes at a time, so a run stays within the fleet machine's
+# memory gate (docs/fleet.md rule 11), also for a plain `cargo nextest run`.
 test-threads = 4
 
-# CI: a test is named as slow after 60 s and stopped after 10 minutes, so a
-# hung test fails the job by name instead of running into its timeout. No
-# retries: a flaky test should fail, and be fixed.
+# Local runs through xtask: the default's settings, named so xtask can pick it.
+[profile.local]
+
+# CI: one test process per CPU (a runner has nothing else to run). A test is
+# named as slow after 60 s and stopped after 10 minutes, so a hung test fails
+# the job by name instead of running into its timeout. nextest retries
+# nothing by default: a flaky test should fail, and be fixed.
 [profile.ci]
-fail-fast = false
-retries = 0
+test-threads = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 10 }
 failure-output = "immediate-final"

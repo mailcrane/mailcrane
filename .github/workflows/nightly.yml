@@ -307,7 +307,9 @@ jobs:
           PROPTEST_RNG_SEED: ${{ github.run_id }}
         run: cargo xtask ci --strict --only test 2>&1 | tee "$RUNNER_TEMP/test.log"
 
-      # The tests that failed, from the libtest summary lines, and the cases
+      # The tests that failed, from the libtest summary lines (or nextest's
+      # `FAIL [ 1.2s] <binary> <test>` lines, should nextest be on the runner:
+      # xtask switches to it by itself, #1541), and the cases
       # proptest saved for them with the file each goes in: a crate's
       # proptest-regressions/ for unit tests, tests/<name>.proptest-regressions
       # for integration tests. awk keeps 20 lines of at most 400 characters
@@ -320,7 +322,8 @@ jobs:
           out="$RUNNER_TEMP/proptest-report"
           mkdir -p "$out"
           touch "$RUNNER_TEMP/test.log"
-          { grep -E '^test .* \.\.\. FAILED$' "$RUNNER_TEMP/test.log" || true; } \
+          { grep -E '^test .* \.\.\. FAILED$' "$RUNNER_TEMP/test.log" || true
+            grep -E '^ *FAIL \[[^]]*\]' "$RUNNER_TEMP/test.log" | sed -E 's/^ *FAIL \[[^]]*\] *(\([0-9]+\/[0-9]+\) *)?[^ ]+ /test /; s/$/ ... FAILED/' || true; } \
             | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | awk '{ print $1 }' | sort -u | awk 'NR <= 20' > "$out/failed.txt"
           regressions=(':(glob)**/proptest-regressions/**' ':(glob)**/*.proptest-regressions')
           git add -N -- "${regressions[@]}" 2> /dev/null || true

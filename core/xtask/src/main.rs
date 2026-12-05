@@ -617,8 +617,15 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         None => say(format_args!("proptest seed from {PROPTEST_SEED_VAR}")),
     }
     let nextest = has_tool_args(&cargo(), &["nextest", "--version"]);
+    let profile = env::var(NEXTEST_PROFILE_VAR).ok().filter(|p| !p.is_empty());
+    if let (false, Some(asked)) = (nextest, profile.as_deref()) {
+        // CI sets the profile: a missing nextest there would drop the ci
+        // profile's hang guard without anyone noticing, so it's a failure.
+        return Ok(Outcome::Failed(format!(
+            "{NEXTEST_PROFILE_VAR}={asked} is set but cargo-nextest isn't installed"
+        )));
+    }
     if nextest {
-        let profile = env::var(NEXTEST_PROFILE_VAR).ok().filter(|p| !p.is_empty());
         if profile.is_none() {
             env.push((NEXTEST_PROFILE_VAR, NEXTEST_LOCAL_PROFILE));
         }
@@ -637,13 +644,23 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
     // Every failing test binary, not only the first: the nightly run files
     // them all (#1311).
     let workspace = test_args(nextest, &["--workspace", "--no-fail-fast"]);
-    if !run(&ctx.core, &cargo(), &workspace)? {
-        return Ok(failed(&workspace));
-    }
+    let workspace_ok = run(&ctx.core, &cargo(), &workspace)?;
     // nextest doesn't run doctests; without it, cargo test above already did.
+    // They run even when the tests above failed, as they did when one cargo
+    // test ran both, so a broken doctest shows in the same run.
     let doc = ["test", "--doc", "--workspace", "--no-fail-fast"];
-    if nextest && !run(&ctx.core, &cargo(), &doc)? {
-        return Ok(failed(&doc));
+    let doc_ok = !nextest || run(&ctx.core, &cargo(), &doc)?;
+    match (workspace_ok, doc_ok) {
+        (true, true) => {}
+        (false, true) => return Ok(failed(&workspace)),
+        (true, false) => return Ok(failed(&doc)),
+        (false, false) => {
+            return Ok(Outcome::Failed(format!(
+                "`cargo {}` and `cargo {}` failed",
+                workspace.join(" "),
+                doc.join(" ")
+            )))
+        }
     }
     // The fixture loader's tests (#289), in the core and through the FFI.
     for (krate, feature) in [
