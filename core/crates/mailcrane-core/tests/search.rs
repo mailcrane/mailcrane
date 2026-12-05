@@ -5,10 +5,10 @@
 
 use mailcrane_core::events::{CoreEvent, EventListener};
 use mailcrane_core::search::{local_search, parse_query};
-use mailcrane_core::sync::{FolderSyncer, ServerSearch, SyncConfig};
+use mailcrane_core::sync::{drop_other_copies, FolderSyncer, ServerSearch, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, BodyState, FolderId, MessageId, NewAccount, Security, Store};
-use mailcrane_testkit::FakeImap;
+use mailcrane_testkit::{FakeImap, Fault};
 use std::time::Duration;
 
 const USER: &str = "alice@example.org";
@@ -301,16 +301,20 @@ async fn server_search_returns_stored_matches_found_by_body_text() {
         .is_empty());
 
     let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
+    assert!(found.asked);
     assert_eq!(found.stored, 0);
     assert_eq!(found.matches, [trip]);
-    // Filters the server can't do still apply here: nothing before 2000.
+    // Filters the server can't do still apply here: nothing before 2000,
+    // and the server was asked.
     let found = server_search(&imap, &store, account, inbox, "zebrafish before:2000-01-01").await;
+    assert!(found.asked);
     assert_eq!(found.matches, []);
     // A query of such filters only asks the server nothing.
     let found = server_search(&imap, &store, account, inbox, "has:attachment").await;
     assert_eq!(found, ServerSearch::default());
     // `in:` and `account:` aren't sent to the server: a folder or account
-    // they leave out has no matches; one they name keeps its matches.
+    // they leave out isn't asked (so no app may say the server found
+    // nothing); one they name keeps its matches.
     let found = server_search(&imap, &store, account, inbox, "zebrafish in:archive").await;
     assert_eq!(found, ServerSearch::default());
     let found = server_search(&imap, &store, account, inbox, "zebrafish account:nobody").await;
@@ -373,4 +377,125 @@ async fn server_matches_are_capped_newest_first_and_stay_in_the_folder() {
         .headers_by_ids(account, &found.matches)
         .expect("headers");
     assert!(headers.iter().all(|h| h.details.folder_id == inbox));
+}
+
+/// #1339 review: a message stored in two folders is listed once. The local
+/// search keeps the Archive copy (the one with the word downloaded); the
+/// server matches the Inbox copy, which `drop_other_copies` leaves out.
+#[tokio::test]
+async fn a_server_match_whose_other_copy_is_shown_is_listed_once() {
+    let copy = b"From: Bob <bob@example.net>\r\nTo: alice@example.org\r\n\
+        Message-ID: <same-1339@example.net>\r\nDate: Mon, 1 Jun 2026 10:00:00 +0000\r\n\
+        Subject: Trip\r\n\r\nWe saw a zebrafish\r\n"
+        .to_vec();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![copy.clone(), raw("Lunch", "zebrafish too")])
+        .folder("Archive", vec![copy])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let archive = store
+        .list_folders(account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.remote_name == "Archive")
+        .map(|f| f.id)
+        .expect("archive");
+    let found = server_search(&imap, &store, account, archive, "zebrafish").await;
+    assert_eq!(found.matches.len(), 1);
+    let shown = store
+        .headers_by_ids(account, &found.matches)
+        .expect("archive copy");
+    let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
+    assert_eq!(found.matches.len(), 2, "both Inbox messages match");
+    let matches = store
+        .headers_by_ids(account, &found.matches)
+        .expect("inbox matches");
+    let left: Vec<MessageId> = drop_other_copies(matches.clone(), &shown)
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+    assert_eq!(
+        left,
+        [id_of(&store, inbox, 2)],
+        "only Lunch: Trip is shown already"
+    );
+    // With nothing shown, both stay; the shown copy itself stays too.
+    assert_eq!(drop_other_copies(matches.clone(), &[]).len(), 2);
+    assert_eq!(drop_other_copies(shown.clone(), &shown), shown);
+}
+
+/// #1506: a server that gives no `EXISTS` count at SELECT doesn't make the
+/// search find nothing: the scan goes by UID, below `UIDNEXT`, with the keys.
+#[tokio::test]
+async fn server_search_finds_a_message_when_select_gives_no_message_count() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![raw("Lunch", "Noon?"), raw("Report", "Numbers")],
+        )
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    imap.mailbox()
+        .deliver("INBOX", raw("Holiday photos", "From the zebrafish trip"))
+        .await;
+    imap.mailbox()
+        .deliver("INBOX", raw("Other", "Nothing here"))
+        .await;
+    let liar = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .fault(Fault::SelectExistsOnce(None))
+        .start()
+        .await
+        .expect("imap");
+    let mut session = connect(&liar).await;
+    let mut syncer =
+        FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default());
+    let found = syncer
+        .search_server(inbox, &parse_query("zebrafish"))
+        .await
+        .expect("server search");
+    assert_eq!(found.stored, 1);
+    let hits = local_search(&store, account, None, &parse_query("holiday"), 50).expect("local");
+    assert_eq!(hits.len(), 1);
+}
+
+/// #1506: a folder that never held mail (`UIDNEXT 1`) is searched with no
+/// `UID SEARCH` at all.
+#[tokio::test]
+async fn server_search_of_a_never_used_folder_sends_no_search() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", Vec::new())
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let before = imap.received_commands().await.len();
+    let mut session = connect(&imap).await;
+    let mut syncer =
+        FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default());
+    let found = syncer
+        .search_server(inbox, &parse_query("zebrafish"))
+        .await
+        .expect("server search");
+    assert_eq!(found.stored, 0);
+    // The folder was asked about (it is empty on the server), so "no matches
+    // in this folder on the server" is true (#1339).
+    assert!(found.asked);
+    assert!(found.matches.is_empty());
+    let after = imap.received_commands().await;
+    assert!(
+        !after.iter().skip(before).any(|c| c == "UID SEARCH"),
+        "{after:?}"
+    );
 }

@@ -171,6 +171,7 @@ pub fn reply(
     .ok_or(InviteError::Build(SendError::Internal))?;
     let text = one_line(text);
     let draft = ComposeDraft {
+        security: Default::default(),
         account_id: account,
         to: vec![organizer.address.clone()],
         cc: Vec::new(),

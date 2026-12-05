@@ -27,14 +27,15 @@ mod trusted_images;
 pub use autocrypt::{AutocryptPeer, AutocryptSeen, PeerUpdate, MAX_AUTOCRYPT_KEY_BYTES};
 pub use contacts::Correspondent;
 pub use drafts::{
-    Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, ServerCopy,
+    Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, DraftSecurity, ServerCopy,
     MAX_DRAFT_ATTACHMENT_BYTES,
 };
 pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use jmap::{JmapRow, JmapUpserted, Protocol};
 pub use notify::{NewMail, MAX_DELIVERIES as MAX_NOTICE_DELIVERIES};
 pub use outbox::{
-    NewOutboxMessage, OutboxId, OutboxMessage, OutboxState, SaveSentCopy, ScheduleMode, SentCopy,
+    NewOutboxMessage, OutboxBccCopy, OutboxId, OutboxMessage, OutboxState, SaveSentCopy,
+    ScheduleMode, SentCopy,
 };
 pub use pending_ops::{
     CancelReport, ColourLabel, DroppedOp, HalfDoneMessage, HalfDoneOp, KeptCandidate, KeptRow,

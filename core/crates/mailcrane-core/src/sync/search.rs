@@ -19,6 +19,11 @@ const LOOKUP_CHUNK: usize = 500;
 /// What a server search found (#1339).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerSearch {
+    /// Whether the folder was asked at all (#1339 review): false when the
+    /// query has nothing to ask (`has:attachment` alone), when its `in:` or
+    /// `account:` leaves this folder out, or when the folder can't be
+    /// selected. Only then may an app say the server has no matches.
+    pub asked: bool,
     /// How many headers it stored that weren't stored before.
     pub stored: usize,
     /// The newest (at most 200) messages of the folder the server matched
@@ -26,6 +31,16 @@ pub struct ServerSearch {
     /// query's filters the server can't do (dates, attachments) keep.
     /// Newest first, as the local search orders them.
     pub matches: Vec<MessageId>,
+}
+
+impl ServerSearch {
+    /// The folder was asked and nothing matched.
+    fn asked_nothing_found() -> Self {
+        Self {
+            asked: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl FolderSyncer<'_> {
@@ -62,7 +77,7 @@ impl FolderSyncer<'_> {
         // Colour flags the server stores (#262); ones kept on this device only
         // are found by the local search.
         keys.extend(query.labels.iter().map(|l| SearchKey::Keyword(l.keyword())));
-        if keys.is_empty() || !self.in_scope(folder, query)? {
+        if keys.is_empty() {
             return Ok(ServerSearch::default());
         }
         // A colour, unread or flagged state changed elsewhere since the last flag sync: the
@@ -81,7 +96,7 @@ impl FolderSyncer<'_> {
         query: &SearchQuery,
         refresh: bool,
     ) -> Result<ServerSearch, SyncError> {
-        if !self.selectable(folder)? {
+        if !self.in_scope(folder, query)? || !self.selectable(folder)? {
             return Ok(ServerSearch::default());
         }
         let (_, info, _) = self.select(folder).await?;
@@ -90,9 +105,25 @@ impl FolderSyncer<'_> {
         // Among the newest MAX_NEW + known matches there are MAX_NEW not
         // stored yet, if there are that many at all.
         let want = MAX_NEW.saturating_add(known.len());
+        // No UID at or above UIDNEXT exists (RFC 9051 §2.3.1.1), so the UID
+        // scan for a folder with no usable message count starts below it
+        // (#1506). A folder that never held mail sends no command.
+        // With a count, the search is by sequence number and a match
+        // delivered after SELECT is still wanted, so no bound applies.
+        if info.is_empty() {
+            return Ok(ServerSearch::asked_nothing_found());
+        }
+        let high = if info.exists_known {
+            u32::MAX
+        } else {
+            info.uidnext.saturating_sub(1)
+        };
+        if high == 0 {
+            return Ok(ServerSearch::asked_nothing_found());
+        }
         let mut found = self
             .session
-            .uid_search_newest(info.exists, 1, u32::MAX, keys, want)
+            .uid_search_newest(info.exists, 1, high, keys, want)
             .await?;
         // Newest first: higher UIDs are newer.
         found.sort_unstable_by(|a, b| b.cmp(a));
@@ -117,7 +148,11 @@ impl FolderSyncer<'_> {
         missing.truncate(MAX_NEW);
         let stored = self.fetch_batches(folder, &missing).await?;
         let matches = self.stored_matches(folder, &found, query)?;
-        Ok(ServerSearch { stored, matches })
+        Ok(ServerSearch {
+            asked: true,
+            stored,
+            matches,
+        })
     }
 
     /// The newest MAX_NEW of `found` (UIDs, newest first) that have a row
@@ -216,4 +251,40 @@ pub fn server_match_keeps(query: &SearchQuery, header: &MessageHeader) -> bool {
         .labels
         .iter()
         .all(|label| colours & colour_bit(*label) != 0)
+}
+
+/// What the store's `one_copy_each` treats as one message: its Message-ID
+/// with its date and size. A message without a Message-ID is its own.
+fn copy_key(h: &MessageHeader) -> Option<(&str, i64, i64)> {
+    h.details
+        .message_id_header
+        .as_deref()
+        .map(|id| (id, h.details.date, h.details.size))
+}
+
+/// `matches` (the server's, newest first) without another copy of a message
+/// `shown` already lists, nor a second copy among themselves (#1339 review).
+/// The local search keeps one copy per message (`one_copy_each`), which may
+/// be in another folder than the one the server searched (a Gmail label, a
+/// copy in Archive); merging by row id alone would list the message twice.
+pub fn drop_other_copies(
+    matches: Vec<MessageHeader>,
+    shown: &[MessageHeader],
+) -> Vec<MessageHeader> {
+    let mut seen: std::collections::HashMap<(&str, i64, i64), MessageId> = shown
+        .iter()
+        .filter_map(|h| copy_key(h).map(|k| (k, h.id)))
+        .collect();
+    let keep: Vec<bool> = matches
+        .iter()
+        .map(|m| match copy_key(m) {
+            None => true,
+            Some(key) => *seen.entry(key).or_insert(m.id) == m.id,
+        })
+        .collect();
+    matches
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(m, keep)| keep.then_some(m))
+        .collect()
 }

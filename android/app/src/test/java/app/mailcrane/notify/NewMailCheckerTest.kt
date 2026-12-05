@@ -3,6 +3,9 @@ package app.mailcrane.notify
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.NewMailNotification
 import app.mailcrane.core.NotificationsCore
+import app.mailcrane.core.ShownNotification
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.settings.FakeAppSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -37,10 +40,30 @@ private class FakeNotifications : NotificationsCore {
     var syncGate: CompletableDeferred<Unit>? = null
     var syncs = 0
 
+    /** When true, [takeNewMail] fails as a broken database would. */
+    var takeFails = false
+
+    /**
+     * The keys [noLongerNew] finds no longer new; every other key is kept, as the core keeps one it
+     * holds no copy of. Null means it fails as a broken database would.
+     */
+    var goneKeys: Set<String>? = emptySet()
+    val noLongerNewCalls = mutableListOf<List<ShownNotification>>()
+
     override suspend fun takeNewMail(): List<NewMailNotification> {
         gate?.await()
+        if (takeFails) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
         return pending
     }
+
+    override suspend fun noLongerNew(shown: List<ShownNotification>): List<ShownNotification> {
+        noLongerNewCalls += shown
+        val gone = goneKeys ?: throw SyncFailure.Failed(SyncErrorKind.STORAGE)
+        return shown.filter { it.key in gone || it in goneNamed }
+    }
+
+    /** Notifications [noLongerNew] finds no longer new by account and key, besides [goneKeys]. */
+    var goneNamed: Set<ShownNotification> = emptySet()
 
     override suspend fun backgroundSync(deadlineSeconds: Int) {
         syncGate?.await()
@@ -59,11 +82,31 @@ private class FakeNotifications : NotificationsCore {
     ) = Unit
 }
 
+/** The system's shade, in memory: what is shown, and what was withdrawn (#1454). */
+private class FakeShade : NotificationShade {
+    var shown = listOf<ShownMail>()
+    val withdrawn = mutableListOf<List<Long>>()
+    val keptSummaries = mutableListOf<Set<Long>>()
+
+    override fun shownMail(): List<ShownMail> = shown
+
+    override fun withdraw(messageIds: Collection<Long>) {
+        withdrawn += messageIds.toList()
+        shown = shown.filterNot { it.messageId in messageIds }
+    }
+
+    override fun sweepSummaries(keepSummariesOf: Set<Long>) {
+        keptSummaries += keepSummariesOf
+    }
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class NewMailCheckerTest {
     private val core = FakeNotifications()
     private val settings = FakeAppSettings()
+    private val shade = FakeShade()
     private val posts = mutableListOf<List<Long>>()
+    private val hides = mutableListOf<Boolean>()
     private var foreground = false
 
     /** When set, the notifier posts only these message ids, like a permission revoked partway. */
@@ -77,16 +120,192 @@ class NewMailCheckerTest {
             events = emptyFlow(),
             core = core,
             settings = settings,
-            post = { mail, _ ->
+            post = { mail, hide ->
                 val handled = postable?.let { only -> mail.filter { it.messageId in only } } ?: mail
                 posts += handled.map { it.messageId }
+                hides += hide
                 handled
             },
             inForeground = {
                 foregroundGate?.await()
                 foreground
             },
+            shade = shade,
         )
+
+    private fun key(id: Long) = "<$id@example.net>"
+
+    private fun shown(vararg ids: Long) = ids.map { ShownMail(it, 1, key(it)) }
+
+    private fun gone(vararg ids: Long) = ids.map(::key).toSet()
+
+    @Test
+    fun notificationsWhoseMessageIsNoLongerNewAreWithdrawn() =
+        runTest {
+            core.pending = emptyList()
+            shade.shown = shown(7, 8, 9)
+            core.goneKeys = gone(7, 9)
+            checker.checkStored()
+            assertEquals(listOf(shown(7, 8, 9).map { it.named() }), core.noLongerNewCalls)
+            assertEquals(listOf(listOf(7L, 9L)), shade.withdrawn)
+            assertEquals(shown(8), shade.shown)
+        }
+
+    @Test
+    fun theCoreIsAskedByAccountAndKeyNotRow() =
+        runTest {
+            // #1548: a folder downloaded again gives a message another row; its account and key stay.
+            // The same message in two accounts is two notifications, judged apart.
+            core.pending = emptyList()
+            shade.shown = listOf(ShownMail(7, 2, "<a@example.net>"), ShownMail(8, 3, "<a@example.net>"))
+            core.goneKeys = emptySet()
+            core.goneNamed = setOf(ShownNotification(2, "<a@example.net>"))
+            checker.checkStored()
+            assertEquals(
+                listOf(listOf(ShownNotification(2, "<a@example.net>"), ShownNotification(3, "<a@example.net>"))),
+                core.noLongerNewCalls,
+            )
+            assertEquals(listOf(listOf(7L)), shade.withdrawn)
+        }
+
+    @Test
+    fun aMessageTheStoreDoesNotHoldKeepsItsNotification() =
+        runTest {
+            // #1548: while its folder is downloaded again, the core finds no copy and returns nothing.
+            core.pending = emptyList()
+            shade.shown = shown(7, 8)
+            core.goneKeys = emptySet()
+            checker.checkStored()
+            assertEquals(emptyList<List<Long>>(), shade.withdrawn)
+            assertEquals(shown(7, 8), shade.shown)
+        }
+
+    @Test
+    fun anUnreadableStoreWithdrawsNothing() =
+        runTest {
+            core.pending = emptyList()
+            shade.shown = shown(7, 8)
+            core.goneKeys = null
+            checker.checkStored()
+            assertEquals(emptyList<List<Long>>(), shade.withdrawn)
+            assertEquals(shown(7, 8), shade.shown)
+        }
+
+    @Test
+    fun anEmptyShadeAsksTheCoreNothing() =
+        runTest {
+            core.pending = emptyList()
+            checker.checkStored()
+            assertEquals(emptyList<List<ShownNotification>>(), core.noLongerNewCalls)
+            assertEquals(emptyList<List<Long>>(), shade.withdrawn)
+            // A summary a button or a swipe left behind is still swept (#1454 review).
+            assertEquals(listOf(emptySet<Long>()), shade.keptSummaries)
+        }
+
+    @Test
+    fun mailNotPostedKeepsNoSummary() =
+        runTest {
+            // #1454 review: with the app on screen, message 7 is taken but not posted while the user
+            // reads 5. Keeping account 1's summary would leave it alone in the shade for good.
+            foreground = true
+            shade.shown = shown(5)
+            core.goneKeys = gone(5)
+            checker.checkStored()
+            assertEquals(emptyList<List<Long>>(), posts)
+            assertEquals(listOf(listOf(7L)), core.acks)
+            assertEquals(listOf(listOf(5L)), shade.withdrawn)
+            assertEquals(listOf(emptySet<Long>()), shade.keptSummaries)
+        }
+
+    @Test
+    fun mailWithNotificationsOffKeepsNoSummary() =
+        runTest {
+            settings.setNotificationsEnabled(false)
+            checker.checkStored()
+            assertEquals(emptyList<List<Long>>(), posts)
+            assertEquals(listOf(emptySet<Long>()), shade.keptSummaries)
+        }
+
+    @Test
+    fun mailAPermissionStoppedKeepsNoSummary() =
+        runTest {
+            // Nothing could be posted: account 1 gets no new child, so its summary may go.
+            postable = emptySet()
+            checker.checkStored()
+            assertEquals(listOf(emptyList<Long>()), posts)
+            assertEquals(listOf(emptySet<Long>()), shade.keptSummaries)
+        }
+
+    @Test
+    fun anUnreadableStoreStillSweepsSummaries() =
+        runTest {
+            core.pending = emptyList()
+            shade.shown = shown(7)
+            core.goneKeys = null
+            checker.checkStored()
+            assertEquals(emptyList<List<Long>>(), shade.withdrawn)
+            assertEquals(listOf(emptySet<Long>()), shade.keptSummaries)
+        }
+
+    @Test
+    fun theSummaryOfAnAccountJustPostedToStays() =
+        runTest {
+            // Mail 7 of account 1 is posted in the same check that withdraws account 1's message 5:
+            // cancelling the summary then would take 7 with it.
+            shade.shown = shown(5)
+            core.goneKeys = gone(5)
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L)), posts)
+            assertEquals(listOf(listOf(5L)), shade.withdrawn)
+            assertEquals(listOf(setOf(1L)), shade.keptSummaries)
+        }
+
+    @Test
+    fun withNothingPostedNoSummaryIsKept() =
+        runTest {
+            core.pending = emptyList()
+            shade.shown = shown(5)
+            core.goneKeys = gone(5)
+            checker.checkStored()
+            assertEquals(listOf(emptySet<Long>()), shade.keptSummaries)
+        }
+
+    @Test
+    fun aFailedTakeStillReconciles() =
+        runTest {
+            core.takeFails = true
+            shade.shown = shown(7)
+            core.goneKeys = gone(7)
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L)), shade.withdrawn)
+        }
+
+    @Test
+    fun theShadeIsReconciledWithTheAppOnScreenToo() =
+        runTest {
+            // Read in the app: nothing is posted, and the old notification goes.
+            foreground = true
+            core.pending = emptyList()
+            shade.shown = shown(7)
+            core.goneKeys = gone(7)
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L)), shade.withdrawn)
+        }
+
+    @Test
+    fun theAppLockHidesNewMailContent() =
+        runTest {
+            settings.setAppLockEnabled(true)
+            checker.checkStored()
+            assertEquals(listOf(true), hides)
+        }
+
+    @Test
+    fun byDefaultNewMailShowsItsContent() =
+        runTest {
+            checker.checkStored()
+            assertEquals(listOf(false), hides)
+        }
 
     @Test
     fun aTakeCancelledMidCallIsNotAcknowledgedAndTheNextCheckPostsIt() =

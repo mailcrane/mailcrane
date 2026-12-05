@@ -798,3 +798,96 @@ fn a_draft_holds_at_most_what_a_message_may_carry_and_its_files_go_with_it() {
         "deleting a draft (after sending it, too) removes its files"
     );
 }
+
+/// #1254: a saved draft whose From is changed to another account moves to
+/// it: listed and uploaded there, and the first account's server copy is
+/// queued for removal, so it doesn't linger in that Drafts folder.
+#[tokio::test]
+async fn changing_the_sender_moves_the_draft_to_that_account() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let other = store
+        .insert_account(&NewAccount {
+            display_name: "Carol".into(),
+            email: "carol@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 587,
+            smtp_security: Security::Starttls,
+            username: "carol@example.org".into(),
+        })
+        .expect("second account");
+    let id = save_draft(&store, account, None, &fields("First"), NOW).expect("saved");
+    upload(&imap, &store, account, NOW).await;
+    assert_eq!(live_drafts(&imap).await.len(), 1);
+
+    let moved = save_draft(&store, other, Some(id), &fields("Moved"), NOW + 1).expect("saved");
+    let draft = store.get_draft(moved).expect("read").expect("kept");
+    assert_eq!(draft.account_id, other);
+    assert_eq!(draft.fields, fields("Moved"));
+    assert!(draft.dirty, "uploaded to the new account's Drafts");
+    assert!(draft.message_id_header.ends_with("@example.org"));
+    assert!(store.list_drafts(account).expect("list").is_empty());
+    assert_eq!(store.list_drafts(other).expect("list").len(), 1);
+    let ops = store.pending_ops(account).expect("ops");
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].kind, mailcrane_store::OpKind::Expunge);
+
+    let mut session = connect(&imap).await;
+    replay(&store, &mut session, &Events::default(), account, NOW + 2)
+        .await
+        .expect("replay");
+    session.logout().await;
+    assert!(
+        live_drafts(&imap).await.is_empty(),
+        "gone from the first account"
+    );
+
+    // Saved again with the same account, it stays the same draft.
+    let again = save_draft(&store, other, Some(moved), &fields("Again"), NOW + 3).expect("saved");
+    assert_eq!(again, moved);
+}
+
+/// #1554 review: a move whose server-copy Expunge can't be queued changes nothing. The old draft
+/// stays as it was, no copy is made, and the next save tries again. Before, the old row was
+/// already gone and the undo deleted the new one too, losing the draft.
+#[tokio::test]
+async fn a_move_whose_expunge_cant_be_queued_changes_nothing() {
+    let imap = fake(&[], true).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("d.db");
+    let store = Store::open(&path).expect("store");
+    let account = setup(&imap, &store).await;
+    let other = store
+        .insert_account(&NewAccount {
+            display_name: "Carol".into(),
+            email: "carol@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 587,
+            smtp_security: Security::Starttls,
+            username: "carol@example.org".into(),
+        })
+        .expect("second account");
+    let id = save_draft(&store, account, None, &fields("First"), NOW).expect("saved");
+    upload(&imap, &store, account, NOW).await;
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute_batch("CREATE TRIGGER no_ops BEFORE INSERT ON pending_ops BEGIN SELECT RAISE(ABORT, 'no ops'); END;")
+        .expect("trigger");
+
+    assert!(save_draft(&store, other, Some(id), &fields("Moved"), NOW + 1).is_err());
+    let draft = store.get_draft(id).expect("read").expect("the draft stays");
+    assert_eq!(draft.account_id, account);
+    assert_eq!(draft.fields, fields("First"));
+    assert!(
+        store.list_drafts(other).expect("list").is_empty(),
+        "no copy"
+    );
+    assert!(store.pending_ops(account).expect("ops").is_empty());
+}

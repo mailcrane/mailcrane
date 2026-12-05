@@ -22,6 +22,8 @@ import app.mailcrane.R
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.WokenMessage
+import app.mailcrane.notify.notificationGate
+import app.mailcrane.settings.AppSettings
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -44,16 +46,17 @@ import javax.inject.Singleton
 @Singleton
 class SnoozeWaker internal constructor(
     private val core: MailboxCore,
-    private val notify: (List<WokenMessage>) -> List<Long>,
+    private val notify: suspend (List<WokenMessage>) -> List<Long>,
     private val schedule: (Long?) -> Unit,
 ) {
     @Inject
     constructor(
         @ApplicationContext context: Context,
         core: MailboxCore,
+        settings: AppSettings,
     ) : this(
         core,
-        { SnoozeNotifier.notify(context, it) },
+        gatedSnoozeNotices(context, settings),
         { SnoozeWorker.scheduleAt(context, it) },
     )
 
@@ -69,6 +72,20 @@ class SnoozeWaker internal constructor(
 }
 
 /**
+ * Posts "Back from snooze" notices as the user's settings allow when each wake posts them (#1421):
+ * nothing while the in-app notifications switch is off, and no sender or subject while hide-content or
+ * the app lock is on. The settings are read on every call, so a change applies to the next wake.
+ */
+internal fun gatedSnoozeNotices(
+    context: Context,
+    settings: AppSettings,
+): suspend (List<WokenMessage>) -> List<Long> =
+    { woken ->
+        val gate = settings.notificationGate()
+        SnoozeNotifier.notify(context, woken, gate.enabled, gate.hideContent)
+    }
+
+/**
  * One wake, notify and ack at a time in this process: the foreground [SnoozeWaker] and
  * [SnoozeWorker] would otherwise both get the same unacknowledged notices and post them twice.
  */
@@ -77,7 +94,7 @@ private val noticeLock = Mutex()
 /** Wakes with [wake], then [notifyAndAck], under [noticeLock]. Returns the woken notices. */
 internal suspend fun wakeNotifyAndAck(
     wake: suspend () -> List<WokenMessage>,
-    notify: (List<WokenMessage>) -> List<Long>,
+    notify: suspend (List<WokenMessage>) -> List<Long>,
     ack: suspend (List<Long>) -> Unit,
 ): List<WokenMessage> =
     noticeLock.withLock {
@@ -94,7 +111,7 @@ internal suspend fun wakeNotifyAndAck(
  */
 internal suspend fun notifyAndAck(
     woken: List<WokenMessage>,
-    notify: (List<WokenMessage>) -> List<Long>,
+    notify: suspend (List<WokenMessage>) -> List<Long>,
     ack: suspend (List<Long>) -> Unit,
 ) {
     if (woken.isEmpty()) return
@@ -115,7 +132,7 @@ internal suspend fun notifyAndAck(
  */
 internal suspend fun wakeInBackground(
     wake: suspend () -> List<WokenMessage>,
-    notify: (List<WokenMessage>) -> List<Long>,
+    notify: suspend (List<WokenMessage>) -> List<Long>,
     ack: suspend (List<Long>) -> Unit,
     replay: suspend (Long) -> UInt,
 ): UInt {
@@ -135,7 +152,7 @@ internal suspend fun wakeInBackground(
  */
 internal suspend fun snoozeWork(
     core: MailboxCore,
-    notify: (List<WokenMessage>) -> List<Long>,
+    notify: suspend (List<WokenMessage>) -> List<Long>,
     schedule: (Long?) -> Unit,
 ): ListenableWorker.Result =
     try {
@@ -162,14 +179,16 @@ class SnoozeWorker(
     @InstallIn(SingletonComponent::class)
     interface Deps {
         fun mailbox(): MailboxCore
+
+        fun settings(): AppSettings
     }
 
     override suspend fun doWork(): Result =
         withContext(Dispatchers.IO) {
-            val core = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java).mailbox()
+            val deps = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java)
             snoozeWork(
-                core,
-                { SnoozeNotifier.notify(applicationContext, it) },
+                deps.mailbox(),
+                gatedSnoozeNotices(applicationContext, deps.settings()),
                 { scheduleAt(applicationContext, it) },
             )
         }
@@ -200,7 +219,10 @@ class SnoozeWorker(
     }
 }
 
-/** Posts "Back from snooze" notifications, when the user allowed notifications. */
+/**
+ * Posts "Back from snooze" notifications, when the user allowed notifications, in the app (#1421) and
+ * in the system. With hideContent they say "New message" under their title, like new mail does.
+ */
 object SnoozeNotifier {
     private const val CHANNEL = "snoozed"
 
@@ -212,14 +234,17 @@ object SnoozeNotifier {
 
     /**
      * Posts [woken] and returns the notice ids it handled, to acknowledge: all of them when
-     * notifications aren't allowed (deliberately skipped), else the ones posted before a revoked
-     * permission stopped it (#1368).
+     * notifications aren't allowed, by the app's switch ([enabled]) or the system (deliberately
+     * skipped), else the ones posted before a revoked permission stopped it (#1368). With
+     * [hideContent], no sender or subject is shown (#1421).
      */
     fun notify(
         context: Context,
         woken: List<WokenMessage>,
+        enabled: Boolean = true,
+        hideContent: Boolean = false,
     ): List<Long> {
-        if (woken.isEmpty() || !allowed(context)) return woken.map { it.noticeId }
+        if (woken.isEmpty() || !enabled || !allowed(context)) return woken.map { it.noticeId }
         val manager = NotificationManagerCompat.from(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel =
@@ -239,13 +264,19 @@ object SnoozeNotifier {
             )
         val posted = mutableListOf<Long>()
         for (message in woken) {
-            val subject = message.subject.ifBlank { context.getString(R.string.snooze_woken_no_subject) }
+            val text =
+                if (hideContent) {
+                    context.getString(R.string.notify_new_message)
+                } else {
+                    val subject = message.subject.ifBlank { context.getString(R.string.snooze_woken_no_subject) }
+                    if (message.from.isBlank()) subject else "${message.from}: $subject"
+                }
             val notification =
                 NotificationCompat
                     .Builder(context, CHANNEL)
                     .setSmallIcon(R.drawable.ic_mc_snooze)
                     .setContentTitle(context.getString(R.string.snooze_woken_title))
-                    .setContentText(if (message.from.isBlank()) subject else "${message.from}: $subject")
+                    .setContentText(text)
                     .setContentIntent(open)
                     .setAutoCancel(true)
                     // Message text stays off the lock screen.

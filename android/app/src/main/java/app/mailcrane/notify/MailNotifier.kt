@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
+import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -24,17 +26,27 @@ import javax.inject.Singleton
 
 /**
  * Shows new-mail notifications (M4-05): one channel per account, grouped per account, with Archive
- * and Mark read. With [hideContent] (the app lock or "Hide message content outside the app" is on)
+ * and Mark read. With hideContent (the app lock or "Hide message content outside the app" is on)
  * they say "New message" only; on a locked screen they always do.
  *
- * Tapping one opens the message through [MainActivity], so the app lock still applies.
+ * Archive and Mark read change the mailbox, so on Android 12 and up they ask for the device unlock
+ * first when tapped on a locked screen (#1467). Below Android 12 the system can't ask, so a
+ * notification posted with hideContent carries no actions at all: it shows "New message" only, and
+ * the buttons would act on mail nobody saw. A notification posted before the app lock was turned on
+ * keeps its actions there until it's replaced or withdrawn.
+ *
+ * Tapping one opens the message through [MainActivity], so the app lock still applies. Each one
+ * carries its message, account and the message's key in its extras, so [shownMail] can tell which
+ * message it shows and [withdraw] can take it away once the message is no longer new (#1454). The
+ * key, not the row, is what the core checks, as a folder downloaded again gives every row a new id
+ * (#1548).
  */
 @Singleton
 class MailNotifier
     @Inject
     constructor(
         @ApplicationContext private val context: Context,
-    ) {
+    ) : NotificationShade {
         private val manager = NotificationManagerCompat.from(context)
 
         /** Whether notifications can be shown at all (the permission on Android 13+, and not blocked). */
@@ -81,10 +93,79 @@ class MailNotifier
             return posted
         }
 
-        /** Removes the message's notification (after a notification action, or when it's opened). */
-        fun cancel(messageId: Long) {
-            manager.cancel(notificationId(messageId))
+        /**
+         * The new-mail notifications shown now, read back from the system (#1454). Summaries, other
+         * channels' notifications and ones without all three extras (posted by an older build) are
+         * left out, so nothing ever withdraws them by mistake.
+         */
+        override fun shownMail(): List<ShownMail> =
+            activeMail().filterNot(::isSummary).mapNotNull { sbn ->
+                val extras = sbn.notification.extras ?: return@mapNotNull null
+                val key = extras.getString(EXTRA_NOTIFY_KEY)
+                if (key == null || !extras.containsKey(EXTRA_MESSAGE_ID) || !extras.containsKey(EXTRA_ACCOUNT_ID)) {
+                    return@mapNotNull null
+                }
+                ShownMail(extras.getLong(EXTRA_MESSAGE_ID), extras.getLong(EXTRA_ACCOUNT_ID), key)
+            }
+
+        /**
+         * Removes the notifications of [messageIds] (#1454), never a summary: cancelling one takes its
+         * children with it, a child being posted meanwhile among them, so summaries go only through
+         * [sweepSummaries]. A notification id that another message's notification now shows, posted
+         * with the message extras, is left alone; one posted by an older build without them is not
+         * told apart. Needs no permission and never throws.
+         */
+        override fun withdraw(messageIds: Collection<Long>) {
+            if (messageIds.isEmpty()) return
+            try {
+                val before = activeMail()
+                for (messageId in messageIds.toSet()) {
+                    val id = notificationId(messageId)
+                    val shown = before.firstOrNull { !isSummary(it) && it.id == id }?.notification
+                    // Two message ids can share a notification id: never take away another message's.
+                    val other = shown?.extras?.takeIf { it.containsKey(EXTRA_MESSAGE_ID) }?.getLong(EXTRA_MESSAGE_ID)
+                    if (other != null && other != messageId) continue
+                    manager.cancel(id)
+                }
+            } catch (_: RuntimeException) {
+                // The system refused (a SecurityException among them): nothing to undo, and nothing to log.
+            }
         }
+
+        /**
+         * Removes each account's summary with no notification left in its group, except those of
+         * [keepSummariesOf] (#1454): withdrawn children, a notification button's and the user's swipes
+         * all leave one behind. A group with any child left, one from an older build too, keeps its
+         * summary. Called under [NewMailChecker]'s lock, where nothing posts meanwhile. Never throws.
+         */
+        override fun sweepSummaries(keepSummariesOf: Set<Long>) {
+            try {
+                val active = activeMail()
+                val withChildren = active.filterNot(::isSummary).mapNotNull { it.notification.group }.toSet()
+                val kept = keepSummariesOf.map(::groupKey).toSet()
+                for (summary in active.filter(::isSummary)) {
+                    val group = summary.notification.group ?: continue
+                    if (group !in withChildren && group !in kept) manager.cancel(summary.tag, summary.id)
+                }
+            } catch (_: RuntimeException) {
+                // The system refused: the summary stays until the next check, and nothing to log.
+            }
+        }
+
+        /** This app's notifications on a new-mail channel, untagged (snooze notices carry a tag). */
+        private fun activeMail(): List<StatusBarNotification> =
+            try {
+                context
+                    .getSystemService(NotificationManager::class.java)
+                    ?.activeNotifications
+                    .orEmpty()
+                    .filter { it.tag == null && MAIL_CHANNEL.matches(it.notification.channelId.orEmpty()) }
+            } catch (_: RuntimeException) {
+                emptyList()
+            }
+
+        private fun isSummary(sbn: StatusBarNotification): Boolean =
+            (sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) != 0
 
         private fun build(
             m: NewMailNotification,
@@ -111,24 +192,60 @@ class MailNotifier
                     .setContentTitle(generic)
                     .setContentText(m.accountEmail)
                     .build()
-            return NotificationCompat
-                .Builder(context, channel)
-                .setSmallIcon(R.drawable.ic_mc_mail)
-                .setContentTitle(title)
-                .setContentText(text)
-                .setWhen(m.receivedAt * 1_000)
-                .setShowWhen(true)
-                .setCategory(NotificationCompat.CATEGORY_EMAIL)
-                .setGroup(group)
-                .setAutoCancel(true)
-                .setOnlyAlertOnce(true)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPublicVersion(public)
-                .setContentIntent(openIntent(m))
-                .addAction(0, context.getString(R.string.notify_action_archive), actionIntent(m, ACTION_ARCHIVE))
-                .addAction(0, context.getString(R.string.notify_action_mark_read), actionIntent(m, ACTION_MARK_READ))
-                .build()
+            val builder =
+                NotificationCompat
+                    .Builder(context, channel)
+                    .setSmallIcon(R.drawable.ic_mc_mail)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setWhen(m.receivedAt * 1_000)
+                    .setShowWhen(true)
+                    .setCategory(NotificationCompat.CATEGORY_EMAIL)
+                    .setGroup(group)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(public)
+                    .setContentIntent(openIntent(m))
+                    .addExtras(
+                        Bundle().apply {
+                            putLong(EXTRA_MESSAGE_ID, m.messageId)
+                            putLong(EXTRA_ACCOUNT_ID, m.accountId)
+                            putString(EXTRA_NOTIFY_KEY, m.key)
+                        },
+                    )
+            // Below Android 12 an action can't ask for the unlock, so hidden content gets none (#1467).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S || !hideContent) {
+                builder
+                    .addAction(
+                        action(
+                            context.getString(R.string.notify_action_archive),
+                            actionIntent(m, ACTION_ARCHIVE),
+                            NotificationCompat.Action.SEMANTIC_ACTION_ARCHIVE,
+                        ),
+                    ).addAction(
+                        action(
+                            context.getString(R.string.notify_action_mark_read),
+                            actionIntent(m, ACTION_MARK_READ),
+                            NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ,
+                        ),
+                    )
+            }
+            return builder.build()
         }
+
+        /** A button that changes the mailbox: on Android 12 and up it asks for the unlock first (#1467). */
+        private fun action(
+            label: String,
+            intent: PendingIntent,
+            semantic: Int,
+        ): NotificationCompat.Action =
+            NotificationCompat.Action
+                .Builder(0, label, intent)
+                .setAuthenticationRequired(true)
+                .setSemanticAction(semantic)
+                .setShowsUserInterface(false)
+                .build()
 
         private fun summary(
             account: Long,
@@ -229,6 +346,12 @@ class MailNotifier
             const val ACTION_ARCHIVE = "app.mailcrane.notify.ARCHIVE"
             const val ACTION_MARK_READ = "app.mailcrane.notify.MARK_READ"
             private const val GROUP_CHANNELS = "accounts"
+
+            /** The extra holding the key a take gave the notification's message (#1548). */
+            private const val EXTRA_NOTIFY_KEY = "app.mailcrane.notify.KEY"
+
+            /** The channels [channelId] makes: only their notifications are ever withdrawn (#1454). */
+            private val MAIL_CHANNEL = Regex("mail-[0-9]+")
 
             /** The notification channel of [account]'s new mail; the account's settings page opens it (#775). */
             fun channelId(account: Long): String = "mail-$account"

@@ -64,6 +64,7 @@ fn options(s: &Setup) -> core::SendOptions {
 
 fn draft(s: &Setup, subject: &str) -> ComposeDraft {
     ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: s.account,
         to: vec!["Bob <bob@example.net>".into()],
@@ -89,7 +90,8 @@ async fn send_goes_out_at_once_when_it_can() {
         result,
         SendResult {
             rejected: vec![],
-            queued: false
+            queued: false,
+            partly_failed: false
         }
     );
     assert_eq!(s.smtp.sent().await.len(), 1);
@@ -206,6 +208,23 @@ async fn outbox_entries_can_be_edited_or_deleted() {
     assert!(list_outbox(s.db_path.clone(), s.account)
         .expect("list")
         .is_empty());
+}
+
+/// #1462: the Remove account dialog's count is what waits to go, not what
+/// was deleted, and only this account's.
+#[tokio::test]
+async fn the_unsent_count_is_what_removing_the_account_would_lose() {
+    let s = setup(&[]).await;
+    s.smtp.set_down(true);
+    for subject in ["One", "Two", "Deleted"] {
+        send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, subject), &options(&s))
+            .await
+            .expect("queued");
+    }
+    let list = list_outbox(s.db_path.clone(), s.account).expect("list");
+    delete_outbox(s.db_path.clone(), list[2].id).expect("deleted");
+    assert_eq!(outbox_unsent_count(s.db_path.clone(), s.account), Ok(2));
+    assert_eq!(outbox_unsent_count(s.db_path.clone(), s.account + 1), Ok(0));
 }
 
 #[tokio::test]

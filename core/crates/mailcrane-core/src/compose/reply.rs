@@ -133,6 +133,7 @@ fn draft_for(
         ),
     };
     ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id,
         to,

@@ -48,4 +48,11 @@
     <string name="settings_notifications_account_open">open notification sound and vibration</string>
     <!-- #1503: more words Settings search finds each account's sound and vibration rows by, comma-separated like the other search_syn strings. -->
     <string name="search_syn_notification_sound">notification, ringtone, tone</string>
+    <!-- #1462: added below accounts_remove_text in the Remove account dialog when the account's Outbox holds messages that haven't gone yet. -->
+    <plurals name="accounts_remove_unsent">
+        <item quantity="one">%d message in its Outbox hasn\'t been sent yet. It is deleted too and never sent.</item>
+        <item quantity="other">%d messages in its Outbox haven\'t been sent yet. They are deleted too and never sent.</item>
+    </plurals>
+    <!-- #1462: added below accounts_remove_text when the Outbox couldn't be read, so the count is unknown. -->
+    <string name="accounts_remove_unsent_unknown">Messages in its Outbox that haven\'t been sent yet are deleted too and never sent.</string>
 </resources>

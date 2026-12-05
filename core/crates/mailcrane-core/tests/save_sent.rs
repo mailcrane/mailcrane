@@ -97,6 +97,7 @@ async fn connect(imap: &FakeImap) -> mailcrane_imap::Session {
 
 async fn send_one_message(s: &Setup) -> mailcrane_store::OutboxId {
     let draft = ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: s.account,
         to: vec!["bob@example.net".into()],

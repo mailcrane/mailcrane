@@ -20,7 +20,9 @@ pub struct FlagUpdate {
     pub uid: u32,
     /// Its flags, as sent (`\Seen`, keywords).
     pub flags: Vec<String>,
-    /// Its mod-sequence, when the server sent one (RFC 7162 §3.1.4.1).
+    /// Its mod-sequence, when the server sent one (RFC 7162 §3.1.4.1): the
+    /// last copy with FLAGS brings its own (none if it had none), and a later
+    /// copy with only MODSEQ updates it.
     pub modseq: Option<u64>,
 }
 
@@ -59,7 +61,10 @@ pub struct QresyncSelect {
 
 /// The flag updates in `untagged` for the UIDs `wanted` accepts, one per
 /// UID. A server may send one message more than once (RFC 9051 §7.5.2): the
-/// last copy's flags win, kept in the order each UID first appeared.
+/// last copy's flags win, kept in the order each UID first appeared. The
+/// MODSEQ follows [`crate::fetch::next_modseq`] (RFC 7162 §3.1.4): a copy
+/// with FLAGS replaces flags and mod-sequence together, one with only MODSEQ
+/// updates just the mod-sequence.
 fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> FetchedFlags {
     let mut out = FetchedFlags::default();
     // Where each UID's update is in `out.updates`: a lookup, not a scan, since
@@ -82,11 +87,25 @@ fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> Fetch
                         }
                     }
                 }
-                // Outside what we asked for, or a FETCH without FLAGS (for
-                // example an unsolicited one): nothing to apply.
+                // A copy with MODSEQ but no FLAGS only updates the mod-sequence
+                // of flags already kept (the rule of `next_modseq`, #1401). With
+                // none kept it adds nothing.
+                (Some(uid), None) if wanted(uid) => {
+                    if let Some(kept) = index.get(&uid).and_then(|&i| out.updates.get_mut(i)) {
+                        kept.modseq = crate::fetch::next_modseq(kept.modseq, false, data.modseq);
+                    }
+                }
+                // Outside what we asked for: nothing to apply.
                 (Some(_), _) => {}
+                // Unlike header sync (#1401), a UID-less copy here is kept as
+                // a skip: it carries FLAGS just like a real answer missing its
+                // UID, so it can't be told from one, and `compare` relies on
+                // `skipped` holding `None` to delete nothing.
                 (None, _) => out.skipped.push(None),
             },
+            // Kept even when a good copy of the UID exists, unlike header sync
+            // (#1401): the extra skip only owes one more flags re-read, and
+            // ignoring a malformed answer here could hide a lost message.
             Untagged::FetchMalformed { uid } => out.skipped.push(uid),
             _ => {}
         }
@@ -240,6 +259,97 @@ mod tests {
             flags: Some(vec![flag.to_owned()]),
             ..FetchData::default()
         }))
+    }
+
+    /// One copy of a message's FETCH data: `FLAGS` and `MODSEQ` as sent.
+    fn copy(flags: Option<&[&str]>, modseq: Option<u64>) -> FetchData {
+        FetchData {
+            uid: Some(5),
+            flags: flags.map(|f| f.iter().map(|s| (*s).to_owned()).collect()),
+            modseq,
+            ..FetchData::default()
+        }
+    }
+
+    /// One copy as sent: its flags and its mod-sequence.
+    type Step = (Option<&'static [&'static str]>, Option<u64>);
+
+    /// #1401 item 4: header sync and the flags path follow one MODSEQ rule.
+    /// A copy with FLAGS replaces flags and mod-sequence together (none if
+    /// it carries none); a copy with only MODSEQ updates just the
+    /// mod-sequence; one with neither changes nothing. A mod-sequence at the
+    /// 63-bit limit (RFC 7162 §7) is only stored.
+    #[test]
+    fn both_paths_follow_one_modseq_rule() {
+        const MAX: u64 = (1 << 63) - 1;
+        const SEEN: &[&str] = &["\\Seen"];
+        const FLAGGED: &[&str] = &["\\Flagged"];
+        // Copies sent in order, and the (flags, modseq) expected after each.
+        type Want = (&'static [&'static str], Option<u64>);
+        let cases: [(&[Step], &[Want]); 3] = [
+            (
+                &[(Some(SEEN), Some(10)), (None, Some(12)), (Some(&[]), None)],
+                &[(SEEN, Some(10)), (SEEN, Some(12)), (&[], None)],
+            ),
+            (
+                &[(Some(SEEN), Some(MAX)), (None, None), (None, Some(MAX - 1))],
+                &[(SEEN, Some(MAX)), (SEEN, Some(MAX)), (SEEN, Some(MAX - 1))],
+            ),
+            (
+                &[
+                    (Some(SEEN), None),
+                    (None, Some(3)),
+                    (Some(FLAGGED), Some(4)),
+                ],
+                &[(SEEN, None), (SEEN, Some(3)), (FLAGGED, Some(4))],
+            ),
+        ];
+        for (copies, expected) in cases {
+            for end in 1..=copies.len() {
+                let sent = copies.iter().take(end);
+                let want = expected.get(end - 1).expect("expected");
+                // The flags path.
+                let untagged: Vec<Untagged> = sent
+                    .clone()
+                    .map(|(f, m)| Untagged::Fetch(Box::new(copy(*f, *m))))
+                    .collect();
+                let out = collect_flags(untagged, |_| true);
+                let [update] = <[_; 1]>::try_from(out.updates).expect("one update");
+                assert_eq!(update.flags, want.0, "flags path, {end} copies");
+                assert_eq!(update.modseq, want.1, "flags path, {end} copies");
+                // Header sync's merge.
+                let mut kept: Option<FetchData> = None;
+                for (f, m) in sent {
+                    match kept.as_mut() {
+                        Some(k) => crate::fetch::merge_fetch(k, copy(*f, *m)),
+                        None => kept = Some(copy(*f, *m)),
+                    }
+                }
+                let kept = kept.expect("kept");
+                let merged: Option<Vec<&str>> = kept
+                    .flags
+                    .as_ref()
+                    .map(|f| f.iter().map(String::as_str).collect());
+                assert_eq!(merged.as_deref(), Some(want.0), "merge, {end} copies");
+                assert_eq!(kept.modseq, want.1, "merge, {end} copies");
+            }
+        }
+    }
+
+    /// #1401 item 4: a MODSEQ-only copy for a UID with no kept flags adds
+    /// nothing, and one for a UID we didn't ask for is ignored.
+    #[test]
+    fn a_modseq_only_copy_with_no_kept_flags_adds_nothing() {
+        let modseq_only = |uid| {
+            Untagged::Fetch(Box::new(FetchData {
+                uid: Some(uid),
+                modseq: Some(9),
+                ..FetchData::default()
+            }))
+        };
+        let out = collect_flags(vec![modseq_only(5), modseq_only(6)], |uid| uid == 5);
+        assert!(out.updates.is_empty());
+        assert!(out.skipped.is_empty());
     }
 
     /// #1285: 99,999 UIDs each sent twice give one update each, holding the
