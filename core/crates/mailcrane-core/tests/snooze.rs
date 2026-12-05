@@ -1848,9 +1848,18 @@ async fn a_look_alike_sender_wakes_as_its_real_address() {
     let look_alike = b"From: \"security@yourbank.example\" <x@attacker.example>\r\n\
         To: alice@example.org\r\nSubject: Verify\r\nMessage-ID: <verify@x>\r\n\r\nHello\r\n"
         .to_vec();
+    // A no-break space after the name: SQL TRIM, which keeps the notice's
+    // sender, removes only spaces (#1466 self-review).
+    let padded = "From: \"security@yourbank.example\u{a0}\" <y@attacker.example>\r\n\
+        To: alice@example.org\r\nSubject: Padded\r\nMessage-ID: <padded@x>\r\n\r\nHello\r\n"
+        .as_bytes()
+        .to_vec();
     let imap = FakeImap::builder()
         .user(USER, PASSWORD)
-        .folder("INBOX", vec![look_alike, raw("Lunch", "lunch@example.net")])
+        .folder(
+            "INBOX",
+            vec![look_alike, padded, raw("Lunch", "lunch@example.net")],
+        )
         .start()
         .await
         .expect("imap");
@@ -1858,7 +1867,7 @@ async fn a_look_alike_sender_wakes_as_its_real_address() {
     let account = setup(&imap, &store).await;
     let inbox = folder(&store, account, "INBOX");
     snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
-    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 2);
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 3);
     sync_all(&imap, &store, account).await;
 
     let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
@@ -1869,7 +1878,11 @@ async fn a_look_alike_sender_wakes_as_its_real_address() {
     senders.sort_unstable();
     assert_eq!(
         senders,
-        [("Lunch", "Bob"), ("Verify", "x@attacker.example")]
+        [
+            ("Lunch", "Bob"),
+            ("Padded", "y@attacker.example"),
+            ("Verify", "x@attacker.example")
+        ]
     );
 }
 

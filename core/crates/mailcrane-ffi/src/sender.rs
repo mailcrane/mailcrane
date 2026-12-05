@@ -17,10 +17,18 @@ use mailcrane_core::phishing;
 /// than `addr`. Clients then fall back to the address, as they already do for
 /// a blank name.
 pub(crate) fn shown_sender_name(name: &str, addr: &str) -> String {
-    if phishing::display_name_warning(name, &display_line(addr)).is_some() {
+    let shown = display_line(name);
+    let addr = display_line(addr);
+    // The raw name for what bidi controls make it look like (an RLO-reversed
+    // address), and the shown one for what is left once they are gone: a
+    // name padded with thousands of them would hide its address from the
+    // check's 4,096-character cap.
+    if phishing::display_name_warning(name, &addr).is_some()
+        || phishing::display_name_warning(&shown, &addr).is_some()
+    {
         return String::new();
     }
-    display_line(name)
+    shown
 }
 
 /// The one label for a sender: the name if it shows (see

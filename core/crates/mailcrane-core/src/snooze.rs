@@ -247,12 +247,18 @@ fn notice_sender(
     else {
         return Ok(kept);
     };
-    let d = &header.details;
-    let (Some(name), Some(addr)) = (d.from_name.as_deref(), d.from_addr.as_deref()) else {
+    let Some(addr) = header.details.from_addr.as_deref() else {
         return Ok(kept);
     };
-    if kept == name.trim() && crate::phishing::display_name_warning(name, addr).is_some() {
-        return Ok(addr.to_owned());
+    // As the apps' rows check it (`mailcrane-ffi`'s `sender.rs`): the kept
+    // text as stored and with bidi controls removed, against the address
+    // without them. Checking the kept text itself, not the row's name,
+    // keeps a name with other blanks around it (SQL TRIM removes spaces
+    // only) from slipping past.
+    let addr = mailcrane_mime::strip_bidi(addr);
+    let look_alike = |text: &str| crate::phishing::display_name_warning(text, &addr).is_some();
+    if look_alike(&kept) || look_alike(&mailcrane_mime::strip_bidi(&kept)) {
+        return Ok(addr.into_owned());
     }
     Ok(kept)
 }

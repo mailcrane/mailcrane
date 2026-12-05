@@ -76,12 +76,21 @@ fn participants_are_name_and_address_pairs_newest_first() -> R {
         let id = s.upsert_message_header(&header(folder, uid, name, addr))?;
         s.set_message_thread(id, thread, "plan", 0, i64::from(uid))?;
     }
+    // Newer still: the same address under nine other names, which mustn't
+    // push Ana out (one pair per address, the newest name).
+    let names: Vec<String> = (0..9)
+        .map(|i| format!("security{i}@yourbank.example"))
+        .collect();
+    for (uid, name) in (10u32..).zip(&names) {
+        let id = s.upsert_message_header(&header(folder, uid, Some(name), look_alike.1))?;
+        s.set_message_thread(id, thread, "plan", 0, i64::from(uid))?;
+    }
     let rows = s.list_threads(folder, 0, 10)?;
     let pair = |n: &str, a: &str| -> (Option<String>, Option<String>) {
         (Some(n.to_owned()), Some(a.to_owned()))
     };
     let want: Vec<(Option<String>, Option<String>)> = vec![
-        pair("security@yourbank.example", "x@attacker.example"),
+        pair("security8@yourbank.example", "x@attacker.example"),
         pair("Ana", "ana@example.org"),
     ];
     assert_eq!(

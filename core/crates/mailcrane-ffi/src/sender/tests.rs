@@ -62,6 +62,11 @@ fn a_very_long_look_alike_name_is_dropped() {
     assert_eq!(shown_sender_name(&padded, REAL), "");
     let long = "a".repeat(10_000);
     assert!(!shown_sender_name(&long, REAL).is_empty());
+    // Bidi controls past the check's cap, then the look-alike: the shown
+    // text is the look-alike alone, so it is dropped too.
+    let hidden = format!("{}{LOOK_ALIKE}", "\u{2066}".repeat(4_096));
+    assert_eq!(shown_sender_name(&hidden, REAL), "");
+    assert_eq!(sender_label(Some(&hidden), Some(REAL)), REAL);
 }
 
 fn account(store: &Store) -> AccountId {

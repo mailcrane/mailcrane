@@ -7,9 +7,9 @@ use super::narrow;
 use crate::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId};
 use rusqlite::params;
 
-/// Most (name, address) pairs a conversation row carries. More than the 4
-/// labels shown: one person under two names or addresses is two pairs but
-/// can be one label (#1466).
+/// Most (name, address) pairs a conversation row carries, one per address.
+/// More than the 4 labels shown: one name at two addresses is two pairs but
+/// one label (#1466).
 pub const MAX_PARTICIPANT_PAIRS: usize = 8;
 
 /// A message still to be put in a thread, with what threading needs.
@@ -32,8 +32,8 @@ pub struct ThreadSummary {
     pub thread_id: ThreadId,
     /// The subject of the newest message in the folder.
     pub subject: String,
-    /// Senders in the folder as (display name, address), newest first,
-    /// without repeats (at most [`MAX_PARTICIPANT_PAIRS`]). The apps pick
+    /// Senders in the folder as (display name, address), newest first, one
+    /// per address (at most [`MAX_PARTICIPANT_PAIRS`]). The apps pick
     /// the label to show and keep 4 (`mailcrane-ffi`'s `threads.rs`), so a
     /// look-alike name can give way to the address (#1466).
     pub participants: Vec<(Option<String>, Option<String>)>,
@@ -281,12 +281,23 @@ impl Store {
                 let name: Option<String> = r.get(2)?;
                 let addr: Option<String> = r.get(3)?;
                 let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
-                let who = (name, addr);
-                if !(blank(&who.0) && blank(&who.1))
-                    && !participants.contains(&who)
+                // One pair per address (the newest message's name), so a
+                // sender writing under many names can't push the others
+                // out; one per name when there's no address.
+                let same = |(n, a): &(Option<String>, Option<String>)| {
+                    if blank(&addr) {
+                        blank(a) && n == &name
+                    } else {
+                        a.as_deref()
+                            .zip(addr.as_deref())
+                            .is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b.trim()))
+                    }
+                };
+                if !(blank(&name) && blank(&addr))
+                    && !participants.iter().any(same)
                     && participants.len() < MAX_PARTICIPANT_PAIRS
                 {
-                    participants.push(who);
+                    participants.push((name, addr));
                 }
             }
             let Some(newest) = newest else { continue };
