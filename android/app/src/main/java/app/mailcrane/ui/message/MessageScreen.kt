@@ -433,6 +433,8 @@ fun MessageContent(
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
     // rotation; the next message opens compact.
     var expandedFor by rememberSaveable { mutableStateOf<Long?>(null) }
+    // The message whose quoted text is shown (#1376), held here for the same reason (#1603 QA).
+    var quoteShownFor by rememberSaveable { mutableStateOf<Long?>(null) }
     Scaffold(
         modifier =
             Modifier.messageShortcuts(
@@ -506,6 +508,8 @@ fun MessageContent(
                         state,
                         expandedFor == state.message.id,
                         { id -> expandedFor = if (expandedFor == id) null else id },
+                        quoteShownFor == state.message.id,
+                        { id -> quoteShownFor = if (quoteShownFor == id) null else id },
                         onLoadRemoteImages,
                         inlinePart,
                         onOpenLink,
@@ -526,6 +530,8 @@ private fun Message(
     state: MessageState.Ready,
     headerExpanded: Boolean,
     onToggleHeader: (Long) -> Unit,
+    quoteShown: Boolean,
+    onToggleQuote: (Long) -> Unit,
     onLoadRemoteImages: () -> Unit,
     inlinePart: (String) -> InlinePart?,
     onOpenLink: (Uri) -> Unit,
@@ -551,7 +557,9 @@ private fun Message(
         when (val body = message.body) {
             is MessageBody.Plain -> {
                 PlainBody(body.text, onOpenLink)
-                QuotedPart(message.id, body.quoted) { PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN) }
+                QuotedPart(body.quoted, quoteShown, { onToggleQuote(message.id) }) {
+                    PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN)
+                }
             }
             is MessageBody.Html -> {
                 val dark = LocalDarkTheme.current
@@ -579,7 +587,9 @@ private fun Message(
                     }
                 }
                 document(body.html, "message-html")
-                QuotedPart(message.id, body.quotedHtml) { document(it, MESSAGE_QUOTED_HTML) }
+                QuotedPart(body.quotedHtml, quoteShown, { onToggleQuote(message.id) }) {
+                    document(it, MESSAGE_QUOTED_HTML)
+                }
             }
             // The view model downloads the body before showing the message.
             MessageBody.NotDownloaded -> {}
@@ -938,18 +948,19 @@ private fun MeasureScope.bannerLayout(
 
 /**
  * The quoted tail of a reply, folded behind "Show quoted text" (#1376) so the new text comes first. Nothing when
- * there's no [quoted] part. Shown or not is kept per message across a rotation; the next message opens folded.
+ * there's no [quoted] part. The screen holds [shown], so it's kept across a rotation, which reads the message again
+ * through the loading state (#1603 QA); the next message opens folded.
  */
 @Composable
 private fun QuotedPart(
-    messageId: Long,
     quoted: String?,
+    shown: Boolean,
+    onToggle: () -> Unit,
     content: @Composable (String) -> Unit,
 ) {
     if (quoted == null) return
-    var shown by rememberSaveable(messageId) { mutableStateOf(false) }
     TextButton(
-        onClick = { shown = !shown },
+        onClick = onToggle,
         modifier = Modifier.padding(horizontal = 8.dp).heightIn(min = 48.dp).testTag(MESSAGE_QUOTED_TOGGLE),
     ) {
         Text(stringResource(if (shown) R.string.message_hide_quoted else R.string.message_show_quoted))

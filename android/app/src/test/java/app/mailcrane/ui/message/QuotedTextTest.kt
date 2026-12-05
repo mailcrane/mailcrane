@@ -1,6 +1,9 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -81,6 +84,40 @@ class QuotedTextTest {
         compose.onNodeWithTag(MESSAGE_QUOTED_PLAIN).assertExists()
 
         compose.onNodeWithTag(MESSAGE_QUOTED_TOGGLE).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(MESSAGE_QUOTED_PLAIN).assertDoesNotExist()
+    }
+
+    @Test
+    fun aShownQuoteStaysShownWhenTheMessageIsReadAgainAcrossARotation() {
+        // #1603 QA row 3: a rotation or font-scale change reads the message again through the loading state.
+        val restore = StateRestorationTester(compose)
+        var state by mutableStateOf<MessageState>(MessageState.Ready(plainReply, remoteAllowed = false))
+        restore.setContent {
+            MailcraneTheme {
+                MessageContent(
+                    state = state,
+                    onBack = {},
+                    onRetry = {},
+                    onLoadRemoteImages = {},
+                    inlinePart = { null },
+                    onOpenLink = {},
+                )
+            }
+        }
+        compose.onNodeWithTag(MESSAGE_QUOTED_TOGGLE).performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(MESSAGE_QUOTED_PLAIN).assertExists()
+
+        state = MessageState.Loading
+        compose.waitForIdle()
+        restore.emulateSavedInstanceStateRestore()
+        state = MessageState.Ready(plainReply, remoteAllowed = false)
+        compose.waitForIdle()
+        compose.onNodeWithTag(MESSAGE_QUOTED_PLAIN).assertExists()
+
+        // Another message opens folded.
+        state = MessageState.Ready(plainReply.copy(id = 2), remoteAllowed = false)
         compose.waitForIdle()
         compose.onNodeWithTag(MESSAGE_QUOTED_PLAIN).assertDoesNotExist()
     }
