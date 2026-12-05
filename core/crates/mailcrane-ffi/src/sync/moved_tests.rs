@@ -290,8 +290,19 @@ fn search_after_a_failed_destination_sync() {
     assert_eq!(m.on_server("QA46box").len(), 1, "the move was done");
     assert!(m.store().pending_ops(m.account).expect("ops").is_empty());
     assert!(m.search(None, "cafe").is_empty());
-    assert_eq!(m.engine.sync_folder(m.dest.0), Ok(1));
+    // #1448 review: the folder is still owed its sync, kept in the store, so
+    // the next replay syncs it with no move queued.
+    assert_eq!(
+        m.store().moved_into_unsynced(m.account).expect("owed"),
+        [m.dest]
+    );
+    assert_eq!(m.engine.replay_actions(m.account.0), Ok(0));
     assert_eq!(m.search(None, "cafe").len(), 1);
+    assert!(m
+        .store()
+        .moved_into_unsynced(m.account)
+        .expect("owed")
+        .is_empty());
 }
 
 /// #1457: a body downloaded before the move is the destination row's body,

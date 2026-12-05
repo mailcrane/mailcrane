@@ -456,3 +456,121 @@ fn a_local_account_move_stashes_nothing() -> R {
     assert!(store.pending_ops(account)?.is_empty());
     Ok(())
 }
+
+/// #1457 review: a stash row that can't be copied never fails the folder's sync: it goes, and
+/// the row is stored without a body, to download as usual.
+#[test]
+fn a_stash_row_that_cant_be_copied_doesnt_fail_the_sync() -> R {
+    let f = fixture()?;
+    let m = f.fetched(1, "<m1@example.org>", "zebrafinch")?;
+    let op = f.move_to(f.dest, m)?;
+    f.store.complete_op(op, true)?;
+    // An attachment with none of its columns.
+    f.sql("UPDATE moved_bodies SET attachments_json = '[{}]'")?;
+    let id = f.sync_into(header(f.dest, 7, "<m1@example.org>"))?;
+    let row = f.store.get_message_header(id)?.ok_or("row")?;
+    assert_eq!(row.body_state, BodyState::None);
+    assert_eq!(f.store.get_body(id)?, None);
+    assert!(f.store.list_attachments(id)?.is_empty());
+    assert!(f.search("zebrafinch")?.is_empty());
+    assert_eq!(f.stashed()?, 0);
+    Ok(())
+}
+
+/// #1457 review: stash rows left 7 days unadopted go without another move completing.
+#[test]
+fn old_stash_rows_are_pruned_on_their_own() -> R {
+    let f = fixture()?;
+    let a = f.fetched(1, "<m1@example.org>", "zebrafinch")?;
+    let op = f.move_to(f.dest, a)?;
+    f.store.complete_op(op, true)?;
+    f.store.prune_moved_bodies()?;
+    assert_eq!(f.stashed()?, 1, "a fresh one stays");
+    f.sql("UPDATE moved_bodies SET stashed_at = stashed_at - 8 * 86400")?;
+    f.store.prune_moved_bodies()?;
+    assert_eq!(f.stashed()?, 0);
+    Ok(())
+}
+
+/// #1448 review: a completed move leaves its destination owed a sync in the store, not only in
+/// the replay's report, until the sync says it ran; a folder removed goes from the list.
+#[test]
+fn a_completed_move_leaves_its_destination_owed_a_sync() -> R {
+    let f = fixture()?;
+    assert!(f.store.moved_into_unsynced(f.account)?.is_empty());
+    let a = f.fetched(1, "<m1@example.org>", "zebrafinch")?;
+    let op = f.move_to(f.dest, a)?;
+    assert!(f.store.moved_into_unsynced(f.account)?.is_empty(), "queued");
+    f.store.complete_op(op, true)?;
+    let b = f.fetched(2, "<m2@example.org>", "zebrafinch")?;
+    let op = f.move_to(f.other, b)?;
+    // Not yet expunged from the source: still owed.
+    f.store.complete_op(op, false)?;
+    let c = f.fetched(3, "<m3@example.org>", "zebrafinch")?;
+    let op = f.move_to(f.dest, c)?;
+    f.store.complete_op(op, true)?;
+    assert_eq!(f.store.moved_into_unsynced(f.account)?, [f.dest, f.other]);
+    // A reopened store still knows.
+    let reopened = Store::open(&f.path)?;
+    assert_eq!(reopened.moved_into_unsynced(f.account)?, [f.dest, f.other]);
+    f.store.moved_into_synced(f.dest)?;
+    assert_eq!(f.store.moved_into_unsynced(f.account)?, [f.other]);
+    f.sql(&format!(
+        "PRAGMA foreign_keys = ON; DELETE FROM folders WHERE id = {}",
+        f.other.0
+    ))?;
+    assert!(f.store.moved_into_unsynced(f.account)?.is_empty());
+    Ok(())
+}
+
+/// Undo and a refusal owe no sync: nothing reached the destination.
+#[test]
+fn undo_and_failure_owe_no_sync() -> R {
+    let f = fixture()?;
+    let a = f.fetched(1, "<m1@example.org>", "zebrafinch")?;
+    let op = f.move_to(f.dest, a)?;
+    f.store.fail_op(op)?;
+    assert!(f.store.moved_into_unsynced(f.account)?.is_empty());
+    Ok(())
+}
+
+/// #1448 review (#1156): a local account's move carries what its row hid to the destination,
+/// as a server account's does, and the source's hide goes.
+#[test]
+fn a_local_account_move_carries_its_hidden_colours() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path)?;
+    let account = store.insert_local_account(&account())?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX"))?;
+    let dest = store.upsert_folder(&folder(account, "D"))?;
+    let id = store.upsert_message_header(&header(inbox, 1, "<m1@example.org>"))?;
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute(
+        "INSERT INTO local_colour_hidden (account_id, folder_id, message_id_header, label) \
+         VALUES (?1, ?2, '<m1@example.org>', '$label1')",
+        rusqlite::params![account.0, inbox.0],
+    )?;
+    let op = store
+        .queue_op(
+            account,
+            OpKind::Move,
+            inbox,
+            Some(dest),
+            &[OpMessage {
+                message_id: id,
+                uid: 1,
+            }],
+            0,
+        )?
+        .ok_or("queued")?;
+    assert!(store.complete_local_move(op)?);
+    let hides: Vec<(i64, Option<i64>)> = conn
+        .prepare("SELECT folder_id, orphaned_at FROM local_colour_hidden")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(hides, [(dest.0, None)]);
+    // A local account has no sync to owe.
+    assert!(store.moved_into_unsynced(account)?.is_empty());
+    Ok(())
+}

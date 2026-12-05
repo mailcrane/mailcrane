@@ -2499,6 +2499,10 @@ async fn a_moved_message_is_synced_into_its_destination_with_its_body() {
     let report = j.replay_actions(0).await.expect("replay");
     assert_eq!(report.done, 1);
     assert_eq!(report.moved_into, vec![trash]);
+    assert_eq!(
+        s.store.moved_into_unsynced(s.account).expect("owed"),
+        vec![trash]
+    );
     let downloads =
         |paths: Vec<String>| paths.iter().filter(|p| p.starts_with("/download/")).count();
     let before = downloads(
@@ -2509,7 +2513,12 @@ async fn a_moved_message_is_synced_into_its_destination_with_its_body() {
             .map(|r| r.path)
             .collect(),
     );
-    j.sync_moved_into(&report.moved_into).await.expect("sync");
+    j.sync_moved_into().await.expect("sync");
+    assert!(s
+        .store
+        .moved_into_unsynced(s.account)
+        .expect("owed")
+        .is_empty());
 
     let rows = s.store.list_messages(trash, 10, 0).expect("list");
     assert_eq!(rows.len(), 1);

@@ -128,8 +128,8 @@ pub struct SnoozeReport {
     pub failed: usize,
     /// Still to do (deferred with back-off).
     pub remaining: usize,
-    /// The folders it synced after its moves, or tried to (#1448): a later
-    /// sync of the same run leaves them out.
+    /// The folders it synced after its moves (#1448): a later sync of the
+    /// same run leaves them out. Not one whose sync failed.
     pub synced: Vec<FolderId>,
 }
 
@@ -163,9 +163,12 @@ pub async fn sync_snoozes(
         .collect();
     let (mut report, landed) = move_rows(store, session, listener, now, work).await?;
     for folder in landed {
-        report.synced.push(folder);
         let mut syncer = FolderSyncer::new(store, session, listener, account, config);
-        if let Err(e) = Box::pin(syncer.sync_changes(folder)).await {
+        let result = Box::pin(syncer.sync_changes(folder)).await;
+        if result.is_ok() {
+            report.synced.push(folder);
+        }
+        if let Err(e) = result {
             tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a snooze move failed");
             match e.kind() {
                 SyncErrorKind::Storage => return Err(e),

@@ -499,7 +499,10 @@ impl SyncEngine {
                 .count();
             let ops = store.count_pending_ops(account).map_err(storage)?
                 + store.count_pending_sent_copies(account).map_err(storage)?
-                + u64::try_from(snoozes).unwrap_or(u64::MAX);
+                + u64::try_from(snoozes).unwrap_or(u64::MAX)
+                // A folder a move went to still owes its sync (#1448 review).
+                + u64::try_from(store.moved_into_unsynced(account).map_err(storage)?.len())
+                    .unwrap_or(u64::MAX);
             let drafts = store
                 .list_drafts(account)
                 .map_err(storage)?
@@ -521,7 +524,7 @@ impl SyncEngine {
         if let Some(r) = self.run_jmap(account, |s| {
             Box::pin(async move {
                 let replayed = s.replay_actions(clock.now()).await?;
-                s.sync_moved_into(&replayed.moved_into).await?;
+                s.sync_moved_into().await?;
                 Ok(replayed.remaining)
             })
         }) {
@@ -563,19 +566,13 @@ impl SyncEngine {
                 // The folders moves went to, so their counts, lists and
                 // search have the moved messages (#1448, #1456); one the
                 // snooze sync just synced isn't synced again.
-                let moved_into: Vec<_> = replayed
-                    .moved_into
-                    .iter()
-                    .copied()
-                    .filter(|f| !snoozes.synced.contains(f))
-                    .collect();
                 Box::pin(actions::sync_moved_into(
                     store,
                     session,
                     listener,
                     account,
                     config,
-                    &moved_into,
+                    &snoozes.synced,
                 ))
                 .await?;
                 Ok(replayed

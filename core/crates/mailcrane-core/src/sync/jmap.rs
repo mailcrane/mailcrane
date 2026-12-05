@@ -615,26 +615,35 @@ impl<'a> JmapSyncer<'a> {
         Ok(report)
     }
 
-    /// Syncs each folder of `folders`, the destinations of the moves a
-    /// replay did ([`crate::actions::ReplayReport::moved_into`], #1448), then
+    /// Syncs each folder of the account that a completed move went to and
+    /// that hasn't synced since ([`Store::moved_into_unsynced`], #1448), then
     /// tells the apps it changed, as [`crate::actions::sync_moved_into`] does
     /// for IMAP: the moved emails are stored there, so they count, list and
-    /// are found by search without the folder being opened (#1456). Best
-    /// effort: a failure is logged (and sent as a `SyncError`, as any sync's
-    /// is), and the next sync brings the rows. Only a local database failure
-    /// comes back; any other ends the run, as JMAP syncs the whole account's
-    /// changes at once.
-    pub async fn sync_moved_into(&mut self, folders: &[FolderId]) -> Result<(), SyncError> {
-        for &folder in folders {
-            let synced = Box::pin(self.sync_folder(folder)).await;
+    /// are found by search without the folder being opened (#1456). The list
+    /// is kept in the store, so a folder whose sync failed or never ran is
+    /// synced on the next replay. Stashed bodies left 7 days unadopted are
+    /// pruned first (#1457). Best effort: a failure is logged (and sent as a
+    /// `SyncError`, as any sync's is) and the folder stays owed. A failure of
+    /// that one folder lets the next one sync, as in IMAP (a folder gone from
+    /// the server is no longer owed); only a local database failure comes
+    /// back, and any other ends the run, as the connection is likely gone.
+    pub async fn sync_moved_into(&mut self) -> Result<(), SyncError> {
+        self.store.prune_moved_bodies()?;
+        for folder in self.store.moved_into_unsynced(self.account)? {
+            let result = Box::pin(self.sync_folder(folder)).await;
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
-            if let Err(e) = synced {
-                tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a move failed");
-                match e.kind() {
-                    crate::events::SyncErrorKind::Storage => return Err(e),
-                    _ => break,
-                }
+            let Err(e) = result else {
+                self.store.moved_into_synced(folder)?;
+                continue;
+            };
+            tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a move failed");
+            match e.kind() {
+                crate::events::SyncErrorKind::Storage => return Err(e),
+                crate::events::SyncErrorKind::NotFound => self.store.moved_into_synced(folder)?,
+                crate::events::SyncErrorKind::MessageGone
+                | crate::events::SyncErrorKind::FolderReset => {}
+                _ => break,
             }
         }
         Ok(())

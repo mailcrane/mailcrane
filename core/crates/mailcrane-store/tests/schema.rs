@@ -57,6 +57,8 @@ fn every_table_and_index_exists() -> R {
             "messages_fts_idx",
             // A moved message's body until its new folder syncs (#1457).
             "moved_bodies",
+            // A folder a move went to, until its next sync (#1448).
+            "moved_into_unsynced",
             // New-mail notifications (M4-05).
             "notified",
             "notify_accounts",

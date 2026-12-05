@@ -22,3 +22,11 @@ CREATE TABLE moved_bodies (
 );
 
 CREATE INDEX idx_moved_bodies_dest ON moved_bodies (dest_folder_id, message_id_header);
+
+-- A folder a completed move went to whose sync hasn't run since (#1448 review). The queued op
+-- that counted the moved messages there is gone, so until that sync the folder's count and
+-- search miss them. Kept here rather than in memory, so that after a dropped connection or a
+-- restart between the move and the sync, the next replay still syncs the folder.
+CREATE TABLE moved_into_unsynced (
+    folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE
+);

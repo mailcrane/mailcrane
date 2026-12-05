@@ -79,7 +79,9 @@ pub(crate) const HAS_QUEUED_OP: &str = "EXISTS (SELECT 1 FROM pending_op_message
 /// Their rows are still the hidden ones in the source, matched as the queue
 /// keys them; nothing is in the destination until it syncs. A message whose
 /// Message-ID already shows in the destination (a half-done move's copy,
-/// synced) is counted there, not again here.
+/// synced) is counted there, not again here. One with no Message-ID can't be
+/// matched, so in that short window it counts twice: a known overcount, gone
+/// once the move completes (#1448 review).
 pub(crate) fn unread_moving_into(dest: &str) -> String {
     format!(
         "SELECT count(DISTINCT m.id) FROM pending_ops o \

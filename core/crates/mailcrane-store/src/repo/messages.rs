@@ -808,7 +808,10 @@ impl Store {
 /// copied in SQL, and the stash row goes. Only on an exact match of folder,
 /// Message-ID, size and internal date: a sender picks the Message-ID, never
 /// the server's internal date, so another message can't take the body. The
-/// copy runs in a savepoint, so it is all done or not at all.
+/// copy runs in a savepoint, so it is all done or not at all. It is best
+/// effort (#1457 review): a stash row that can't be copied is dropped, and the
+/// row stays without a body to download as usual, so one bad row never stops
+/// the folder's headers being stored.
 fn adopt_moved_body(
     conn: &rusqlite::Connection,
     id: MessageId,
@@ -827,12 +830,20 @@ fn adopt_moved_body(
         return Ok(());
     };
     conn.execute_batch("SAVEPOINT adopt_moved_body")?;
-    let copied = copy_moved_body(conn, id, stash);
-    if copied.is_err() {
-        conn.execute_batch("ROLLBACK TO adopt_moved_body")?;
+    match copy_moved_body(conn, id, stash) {
+        Ok(()) => {}
+        // A full disk or a busy database is no fault of the row: the caller retries.
+        Err(e) if e.is_disk_full() || e.is_busy() => {
+            conn.execute_batch("ROLLBACK TO adopt_moved_body; RELEASE adopt_moved_body")?;
+            return Err(e);
+        }
+        Err(_) => {
+            conn.execute_batch("ROLLBACK TO adopt_moved_body")?;
+            conn.execute("DELETE FROM moved_bodies WHERE id = ?1", params![stash])?;
+        }
     }
     conn.execute_batch("RELEASE adopt_moved_body")?;
-    copied
+    Ok(())
 }
 
 /// The copy of [`adopt_moved_body`]: stash row `stash` into row `id`.

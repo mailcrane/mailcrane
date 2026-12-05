@@ -190,37 +190,48 @@ pub async fn replay(
     Ok(report)
 }
 
-/// Syncs each folder of `folders`, the destinations of the moves a replay did
-/// ([`ReplayReport::moved_into`], #1448), with `config`, then tells the apps
-/// it changed: the moved messages are stored there, so they count, list and
-/// are found by search without the user opening the folder (#1456). A
-/// never-synced folder gets its first sync. Best effort, as the sync after a
-/// snooze move: a failure is logged, and the next sync brings the rows. A
-/// failure of that one folder lets the next one sync; any other failure
-/// that may pass ends them, as the connection is likely gone. Only a local
-/// database failure comes back as the error.
+/// Syncs each folder of `account` that a completed move went to and that
+/// hasn't synced since ([`Store::moved_into_unsynced`], #1448), with `config`,
+/// then tells the apps it changed: the moved messages are stored there, so
+/// they count, list and are found by search without the user opening the
+/// folder (#1456). A never-synced folder gets its first sync. The list is kept
+/// in the store, so a folder whose sync failed, or never ran because the app
+/// stopped, is synced on the next replay (#1448 review). `synced` are folders
+/// this run already synced after the moves (the snooze sync's): they are only
+/// marked done. Stashed bodies left 7 days unadopted are pruned first (#1457).
+///
+/// Best effort, as the sync after a snooze move: a failure is logged, and the
+/// folder stays owed. A failure of that one folder lets the next one sync (a
+/// folder gone from the server is no longer owed); any other failure that may
+/// pass ends them, as the connection is likely gone. Only a local database
+/// failure comes back as the error.
 pub async fn sync_moved_into(
     store: &Store,
     session: &mut Session,
     listener: &dyn EventListener,
     account: AccountId,
     config: SyncConfig,
-    folders: &[FolderId],
+    synced: &[FolderId],
 ) -> Result<(), SyncError> {
-    for &folder in folders {
+    store.prune_moved_bodies()?;
+    for &folder in synced {
+        store.moved_into_synced(folder)?;
+    }
+    for folder in store.moved_into_unsynced(account)? {
         let mut syncer = FolderSyncer::new(store, session, listener, account, config);
-        let synced = Box::pin(syncer.sync_changes(folder)).await;
+        let result = Box::pin(syncer.sync_changes(folder)).await;
         // The move's own op is gone: the folder's count changed either way.
         listener.on_event(CoreEvent::MessagesChanged { folder_id: folder });
-        if let Err(e) = synced {
-            tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a move failed");
-            match e.kind() {
-                SyncErrorKind::Storage => return Err(e),
-                SyncErrorKind::NotFound
-                | SyncErrorKind::MessageGone
-                | SyncErrorKind::FolderReset => {}
-                _ => break,
-            }
+        let Err(e) = result else {
+            store.moved_into_synced(folder)?;
+            continue;
+        };
+        tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a move failed");
+        match e.kind() {
+            SyncErrorKind::Storage => return Err(e),
+            SyncErrorKind::NotFound => store.moved_into_synced(folder)?,
+            SyncErrorKind::MessageGone | SyncErrorKind::FolderReset => {}
+            _ => break,
         }
     }
     Ok(())
