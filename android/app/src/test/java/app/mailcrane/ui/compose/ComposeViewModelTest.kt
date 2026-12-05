@@ -83,7 +83,8 @@ class ComposeViewModelTest {
                     RecipientEntry(
                         text = it,
                         name = "",
-                        email = if (ok) it else "",
+                        // The address inside <...>, as the core gives it.
+                        email = if (ok) it.substringAfter('<').substringBefore('>') else "",
                         problem = if (ok) null else RecipientProblem.MISSING_AT,
                     )
                 }
@@ -362,6 +363,47 @@ class ComposeViewModelTest {
         vm.send()
         assertNull(core.sent)
         assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
+    }
+
+    @Test
+    fun theInvalidAddressBannerGoesOnceEveryAddressIsValid() {
+        // #1461: it stayed until dismissed or the next Send.
+        val core = FakeCore()
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net, nope,")
+        vm.onRecipientInput(RecipientField.CC, "carol@")
+        vm.send()
+        assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
+        // One bad chip left in Cc: it stays.
+        vm.removeRecipient(RecipientField.TO, 1)
+        assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
+        // Backspace puts it back as text; finished as a valid address, the banner goes.
+        vm.editLastRecipient(RecipientField.CC)
+        assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
+        vm.onRecipientInput(RecipientField.CC, "carol@example.com")
+        assertNull(vm.state.value.error)
+    }
+
+    @Test
+    fun anAddressIsAddedToAFieldOnce() {
+        // #1445: typed twice, twice in one paste, typed then picked, and in another case.
+        val core = FakeCore()
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net, bob@example.net,")
+        vm.onRecipientInput(RecipientField.TO, "Bob@Example.NET,")
+        vm.pickSuggestion(RecipientField.TO, RecipientSuggestion("Bob", "bob@example.net"))
+        vm.onRecipientInput(RecipientField.TO, "carol@example.com")
+        vm.commitRecipient(RecipientField.TO)
+        assertEquals(
+            listOf("bob@example.net", "carol@example.com"),
+            vm.state.value.to.chips
+                .map { it.email },
+        )
+        // Another field may still carry it.
+        vm.onRecipientInput(RecipientField.CC, "bob@example.net,")
+        assertEquals(1, vm.state.value.cc.chips.size)
+        vm.send()
+        assertEquals(listOf("bob@example.net", "carol@example.com"), core.sent?.to)
     }
 
     @Test
@@ -1902,6 +1944,31 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun theSameFilePickedTwiceIsAttachedOnceAndTheNoticeSaysSo() {
+        // #1442: two chips, and the file sent twice.
+        val core = FakeCore()
+        val vm = started(core)
+        val notes = ComposeAttachment("notes.txt", "text/plain", "23 bytes of test content".toByteArray())
+        vm.addAttachments(picked(notes))
+        vm.addAttachments(picked(notes.copy(bytes = notes.bytes.copyOf())))
+        assertEquals(1, vm.state.value.attachments.size)
+        assertEquals(
+            listOf(RefusedFile("notes.txt", RefusedReason.ALREADY_ATTACHED, notes.bytes.size.toLong())),
+            vm.state.value.attachNotice,
+        )
+        // Twice in one pick too; a different file still attaches.
+        vm.addAttachments(picked(file("a.bin", 3), file("a.bin", 3), file("b.bin", 4)))
+        assertEquals(
+            listOf("notes.txt", "a.bin", "b.bin"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net,")
+        vm.send()
+        assertEquals(3, core.sent?.attachments?.size)
+    }
+
+    @Test
     fun overTwentyFiveMegabytesWarns() {
         val vm = started()
         vm.addAttachments(picked(file("big.bin", 26 * MB)))
@@ -1917,7 +1984,12 @@ class ComposeViewModelTest {
     private fun file(
         name: String,
         bytes: Int,
-    ) = ComposeAttachment(name, "application/octet-stream", ByteArray(bytes))
+    ) = ComposeAttachment(
+        name,
+        "application/octet-stream",
+        // Contents from the name: same name, same file (#1442); other names, other files.
+        ByteArray(bytes) { (name.hashCode() + it).toByte() },
+    )
 
     @Test
     fun aFileThatWouldTakeTheTotalOverTheLimitIsRefusedAndTheAttachedOneStays() {

@@ -280,6 +280,36 @@ fn forwarding_takes_the_attachments_along_and_sending_includes_new_ones() {
     let _ = account;
 }
 
+/// #1444: a forwarded file the user attached again (saved from the original, here under
+/// another name) goes once, with the name the user gave it; the original's other files still go.
+#[test]
+fn forwarding_a_file_the_draft_already_carries_sends_it_once() {
+    let (store, _, folder) = setup();
+    let id = received(
+        &store,
+        folder,
+        &[
+            ("plan.pdf", &b"%PDF-1.7 fake"[..]),
+            ("map.png", &b"\x89PNG map"[..]),
+        ],
+    );
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    draft.to = vec!["carol@example.com".into()];
+    draft.attachments.push(OutgoingAttachment {
+        filename: "plan (1).pdf".into(),
+        mime_type: "application/pdf".into(),
+        bytes: b"%PDF-1.7 fake".to_vec(),
+    });
+    let built = build_for_sending(&store, &draft).expect("build");
+    let names: Vec<Option<String>> = parse_message(&built.raw)
+        .expect("parse")
+        .attachments
+        .iter()
+        .map(|a| a.filename.clone())
+        .collect();
+    assert_eq!(names, [Some("plan (1).pdf".into()), Some("map.png".into())]);
+}
+
 #[test]
 fn a_forwarded_attachment_name_loses_its_direction_tricks() {
     // #711: the sender's raw name went out as is, so `invoice<RLO>fdp.exe` reached the next recipient,
