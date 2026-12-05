@@ -490,6 +490,7 @@ internal fun outboxStatus(entry: OutboxEntry): Int =
                 "app_password_required" -> R.string.outbox_failed_app_password
                 "recipients_rejected" -> R.string.outbox_failed_recipients
                 "too_large" -> R.string.outbox_failed_too_large
+                "invalid_sender" -> R.string.outbox_failed_sender
                 else -> R.string.outbox_failed
             }
     }

@@ -21,6 +21,10 @@
     <string name="compose_error_no_server">This account is kept on this device only and has no mail server, so it can’t send. Send from one of your mail accounts instead.</string>
     <!-- Compose: From is the only account, kept on this device only ("Load test mail"), so Send is off and there is no other account to pick (#1493). -->
     <string name="compose_no_server_add_account">This account is kept on this device only and has no mail server, so it can’t send. Add a mail account to send.</string>
+    <!-- Compose: the server account doesn't let this message's From address send; it isn't one of the account's identities, for example one removed in the provider's settings (#1661). -->
+    <string name="compose_error_sender_not_identity">This From address isn’t one of this account’s identities, so it can’t send. Choose another From address.</string>
+    <!-- Outbox row: not sent because the account can't send from the message's From address (#1661). -->
+    <string name="outbox_failed_sender">Not sent: this account can’t send from the message’s From address. Edit it to choose another From address.</string>
     <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
     <string name="compose_title_reply">Reply</string>
     <string name="compose_title_reply_all">Reply all</string>

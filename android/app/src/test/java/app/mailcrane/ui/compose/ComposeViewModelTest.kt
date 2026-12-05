@@ -2293,6 +2293,26 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aFromThatIsNotAnIdentitySaysSo() {
+        // #1661: the core refuses a From no identity of the account covers; the user is told that, in plain words.
+        val core = identityCore().apply { outcome = { throw SendFailure.InvalidSender() } }
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeError.SENDER_NOT_IDENTITY, vm.state.value.error)
+        assertEquals(R.string.compose_error_sender_not_identity, errorText(ComposeError.SENDER_NOT_IDENTITY))
+    }
+
+    @Test
+    fun anInvalidSenderWithoutAnIdentityKeepsTheAccountText() {
+        val core = FakeCore().apply { outcome = { throw SendFailure.InvalidSender() } }
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeError.INVALID_SENDER, vm.state.value.error)
+    }
+
+    @Test
     fun switchingIdentitySwapsAnUneditedSignatureAndItsBcc() {
         val vm = started(identityCore())
         vm.onRecipientInput(RecipientField.BCC, "me@example.net,")

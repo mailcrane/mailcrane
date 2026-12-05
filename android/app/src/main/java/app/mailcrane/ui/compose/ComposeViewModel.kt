@@ -79,6 +79,9 @@ enum class ComposeError {
     TOO_LARGE,
     ACCOUNT_NOT_FOUND,
     INVALID_SENDER,
+
+    /** The From address is no identity of the account, so the core won't send from it (#1661). */
+    SENDER_NOT_IDENTITY,
     MISSING_CREDENTIALS,
 
     /** The account is kept on this device only and has no mail server to send through (#1493). */
@@ -1401,6 +1404,11 @@ class ComposeViewModel
                 is SendFailure.Refused ->
                     base.copy(
                         error = if (e.temporary) ComposeError.REFUSED_TEMPORARY else ComposeError.REFUSED_PERMANENT,
+                    )
+                // With an identity chosen, the refused From is that identity's address, not the account's (#1661).
+                is SendFailure.InvalidSender ->
+                    base.copy(
+                        error = if (identity != null) ComposeError.SENDER_NOT_IDENTITY else ComposeError.INVALID_SENDER,
                     )
                 else -> base.copy(error = e.toComposeError())
             }
