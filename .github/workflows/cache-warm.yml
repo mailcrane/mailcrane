@@ -1,0 +1,251 @@
+# Keeps ci.yml's Rust caches fresh, and the Actions cache under GitHub's 10 GB (#1540).
+#
+# ci.yml saves its caches only on main, and since #752 a push to main that came through the merge
+# queue builds only android-apk, so the test, lint, windows, android-lint and android-test caches were
+# never saved again: GitHub evicted them (the cache sat above 10 GB) and windows compiled every crate
+# from scratch on every pull request. Every 6 hours, and by hand, this workflow builds what those jobs
+# build, on main only, so pull requests restore a full cache. The Rust jobs only build (no tests run);
+# the Android ones run their job's command, since Gradle drives their builds.
+#
+# Each job here has the same job id, toolchain, workflow-level env and cache key as its ci.yml
+# twin: Swatinem/rust-cache builds its key from those (key, GITHUB_JOB, the runner, rustc and the
+# CARGO*/RUST* variables, Cargo.lock), so a change to one side must change the other. rust-cache saves
+# only when its key changed (a new Cargo.lock or toolchain), so a run with nothing new writes nothing.
+#
+# prune then deletes main's superseded cache entries: every push to main saves a new Gradle User
+# Home entry per Android job, and older Rust entries stay after a Cargo.lock change, until GitHub's
+# eviction. It keeps the newest Gradle User Home entry per job and the newest Rust entry per job,
+# runner and toolchain. The Gradle entries only an old home entry used are then restored by nobody,
+# so GitHub's least-recently-used eviction takes them before anything warmed here. It never touches
+# another branch's caches or another kind of key.
+#
+# What it trusts (rule 96): only this repository's own events and cache list. A pull request can't
+# write a cache main reads: its caches belong to its own ref, and this workflow runs only on main.
+#
+# Third-party actions are pinned to a commit SHA; the comment gives the version it was taken from.
+name: Cache warm-up
+
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-warm
+  # A run saves only when its jobs end, so a second run queues rather than throw a cold build away.
+  cancel-in-progress: false
+
+# The same as ci.yml's: rust-cache hashes the CARGO* variables into its key.
+env:
+  CARGO_TERM_COLOR: always
+  # Same as ndkVersion in android/app/build.gradle.kts, and ci.yml's.
+  NDK_VERSION: "30.0.16248370"
+
+jobs:
+  # ci.yml's test job: the workspace's tests and the fixture loader's (xtask's test step), built only.
+  # test, lint and windows copy their cargo commands from core/xtask/src/main.rs (its test and clippy
+  # steps): a feature or flag changed there must change here too, or these warm a different build.
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # rust-cache skips the save when a step fails; what built is still worth keeping.
+          cache-on-failure: true
+
+      - name: Build what the test job builds
+        working-directory: core
+        run: |
+          set -eu
+          cargo build --package xtask
+          cargo test --workspace --no-run
+          cargo test -p mailcrane-core --features fixtures --lib --no-run
+          cargo test -p mailcrane-ffi --features debug-fixtures --lib --no-run
+
+  # ci.yml's lint job: xtask's two clippy runs.
+  lint:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # rust-cache skips the save when a step fails; what built is still worth keeping.
+          cache-on-failure: true
+
+      # rust-cache keeps what lands in ~/.cargo/bin, so the cache holds ci.yml's tools too.
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny,cargo-about@0.9.3
+
+      - name: Build what the lint job builds
+        working-directory: core
+        run: |
+          set -eu
+          cargo build --package xtask
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p mailcrane-ffi --all-targets --features debug-fixtures -- -D warnings
+
+  # ci.yml's windows job: the lint job's clippy and the test job's builds, on Windows.
+  windows:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # rust-cache skips the save when a step fails; what built is still worth keeping.
+          cache-on-failure: true
+
+      - name: Build what the windows job builds
+        working-directory: core
+        run: |
+          set -eu
+          cargo build --package xtask
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p mailcrane-ffi --all-targets --features debug-fixtures -- -D warnings
+          cargo test --workspace --no-run
+          cargo test -p mailcrane-core --features fixtures --lib --no-run
+          cargo test -p mailcrane-ffi --features debug-fixtures --lib --no-run
+
+  # ci.yml's android-lint and android-test jobs, whose caches were evicted the same way (rule 72).
+  # Their Rust and Gradle builds come from Gradle's own tasks, so each runs its job's command itself.
+  android-lint:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: android-lint
+
+      - run: cargo xtask ci --strict --only android-lint
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+
+  android-test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: android-test
+
+      - run: cargo xtask ci --strict --only android-test
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+
+  # After the builds above saved their caches (rust-cache saves in its post step, at each job's end).
+  prune:
+    needs: [test, lint, windows, android-lint, android-test]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # Only to delete cache entries; nothing here checks out or runs repository code.
+      actions: write
+    steps:
+      - name: Delete main's superseded cache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          usage() { gh api "repos/$REPO/actions/cache/usage" --jq '"\(.active_caches_count) entries, \(.active_caches_size_in_bytes / 1048576 | floor) MB"'; }
+          echo "before: $(usage)"
+          gh api --paginate --slurp "repos/$REPO/actions/caches?ref=refs/heads/main&per_page=100" > "$t/caches.json"
+          # Keep the newest per group, by when it was created; return the rest. Gradle User Home
+          # entries group by job (the key minus its "[instance]" and commit SHA, so entries saved
+          # before android-setup fixed the instance go too); Rust entries by job, runner and
+          # toolchain (the key minus its Cargo.lock hash), so open pull requests still on the old
+          # toolchain keep theirs. setup-gradle's other entries (dependencies, transforms, build
+          # cache) are shared between home entries, and the list can't say which a kept one needs,
+          # so they're left to GitHub's least-recently-used eviction.
+          # shellcheck disable=SC2016
+          jq -r '
+            def superseded(group): group_by(group) | map(sort_by(.created_at) | .[:-1][]);
+            [.[].actions_caches[]] as $all
+            | ($all | map(select(.key | startswith("gradle-home-v2|")))
+                    | superseded(.key | sub("\\[[^]]*\\]-[0-9a-f]{40}$"; ""))) as $home
+            | ($all | map(select(.key | startswith("v0-rust-")))
+                    | superseded(.key | sub("-[0-9a-f]{8}$"; ""))) as $rust
+            | ($home + $rust) | sort_by(.created_at) | .[]
+            | "\(.id)\t\(.size_in_bytes / 1048576 | floor)\t\(.key)"
+          ' "$t/caches.json" > "$t/delete.tsv"
+          echo "$(wc -l < "$t/delete.tsv") superseded entries"
+          # Paced (rule 128): one delete a second, at most 100 a run; the next run takes the rest.
+          n=0
+          while IFS=$'\t' read -r id mb key; do
+            [ "$n" -ge 100 ] && { echo "100 deleted: the next run takes the rest"; break; }
+            if gh api -X DELETE "repos/$REPO/actions/caches/$id" > /dev/null; then
+              echo "deleted ($mb MB) $key"
+            else
+              echo "::warning::couldn't delete cache $id ($key); it may be gone already"
+            fi
+            n=$((n + 1))
+            sleep 1
+          done < "$t/delete.tsv"
+          echo "after: $(usage)"
