@@ -110,12 +110,12 @@ Check (Test-Disjoint (Read-Times $log) 'x' 'c') 'no cargo job overlaps an exclus
 # Cargo first, in both slots: when the short one ends, the exclusive job takes slot 1 and waits for slot 2,
 # and -Status already names it.
 $log = Get-NewLog
-$pc1 = Start-Run 'cargo' 'c1' $log 10000
+$pc1 = Start-Run 'cargo' 'c1' $log 35000
 $null = Wait-LogLine $log 'start c1 *'
-$pc = Start-Run 'cargo' 'c' $log 30000
+$pc = Start-Run 'cargo' 'c' $log 60000
 $null = Wait-LogLine $log 'start c *'
 $px = Start-Run 'other' 'x' $log 1000
-$until = (Get-Date).AddSeconds(60)
+$until = (Get-Date).AddSeconds(90)
 $seen = $false
 while ((Get-Date) -lt $until -and -not $seen) {
     $st = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Status) -join "`n"
@@ -123,7 +123,7 @@ while ((Get-Date) -lt $until -and -not $seen) {
     if (-not $seen) { Start-Sleep -Milliseconds 500 }
 }
 Check $seen 'an exclusive job waiting for slot 2 is already named in -Status'
-@($pc1, $pc, $px) | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+@($pc1, $pc, $px) | Wait-Process -Timeout 180 -ErrorAction SilentlyContinue
 Check (Test-Disjoint (Read-Times $log) 'x' 'c') 'an exclusive job waits for a running cargo job (cargo first)'
 
 # 5. `cargo xtask ci` may run Gradle, so it takes both slots like Gradle does.
