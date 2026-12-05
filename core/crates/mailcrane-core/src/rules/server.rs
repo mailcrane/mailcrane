@@ -328,7 +328,7 @@ fn needs_check(state: Option<&ServerRules>, script_hash: Option<&str>, now: i64)
 /// list (`imap.example.fr`, `mail.tenant.herokuapp.com`, `a.run.app`)
 /// trusts only itself. That fails closed on purpose: the fallback to the
 /// IMAP host on port 4190 in [`endpoints`] still finds a server that lives
-/// there. The lists' gaps close only with the Public Suffix List (#1263).
+/// there. The bundled Public Suffix List (#1263) isn't read here yet (#1651).
 fn trusted_target(target: &str, login: &SieveLogin) -> bool {
     let norm = |name: &str| {
         let n = name.to_ascii_lowercase();

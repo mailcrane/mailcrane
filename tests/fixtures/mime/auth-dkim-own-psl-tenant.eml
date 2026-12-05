@@ -1,0 +1,15 @@
+Authentication-Results: mx1.example.org;
+	spf=none smtp.mailfrom=mail.example-alice.github.io;
+	dkim=pass header.d=example-alice.github.io
+Received: from out.example-alice.github.io (out.example-alice.github.io [192.0.2.10])
+	by mx2.example.org (Postfix) with ESMTPS id 4F8; Sat, 05 Dec 2026 08:00:00 +0000
+From: Alice Pages <alerts@mail.example-alice.github.io>
+To: Bob <bob@example.org>
+Subject: Auth: DKIM from the sender's own github.io site
+Date: Sat, 05 Dec 2026 08:03:00 +0000
+Message-ID: <auth-dkim-own-psl-tenant@example-alice.github.io>
+
+Expected: a "Verified" chip (#1263). There is no DMARC result, and the
+DKIM signature that passed is from example-alice.github.io, the sender's
+own site: mail.example-alice.github.io sits under it, and the tenant of
+the private suffix github.io is its organisation.

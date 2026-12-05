@@ -295,3 +295,17 @@ fn another_dynamic_dns_tenants_signature_offers_no_one_click() {
         assert!(o.one_click.is_some(), "{s}");
     }
 }
+
+/// #1263: the same for any private suffix of the Public Suffix List.
+#[test]
+fn another_private_suffix_tenants_signature_offers_no_one_click() {
+    for s in ["github.io", "synology.me"] {
+        let from = format!("news@alice.{s}");
+        let other = format!("mx.example.org; dkim=pass header.d=mallory.{s}");
+        let o = options_from_raw(&raw(Some(other.as_str()), &from, LIST, POST)).expect("options");
+        assert_eq!(o.one_click, None, "{s}");
+        let own = format!("mx.example.org; dkim=pass header.d=alice.{s}");
+        let o = options_from_raw(&raw(Some(own.as_str()), &from, LIST, POST)).expect("options");
+        assert!(o.one_click.is_some(), "{s}");
+    }
+}

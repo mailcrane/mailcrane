@@ -1,0 +1,16 @@
+Authentication-Results: mx1.example.org;
+	spf=none smtp.mailfrom=example-mallory.github.io;
+	dkim=pass header.d=example-mallory.github.io
+Received: from out.example-mallory.github.io (out.example-mallory.github.io [192.0.2.10])
+	by mx2.example.org (Postfix) with ESMTPS id 4F7; Sat, 05 Dec 2026 08:00:00 +0000
+From: Alice Pages <alerts@example-alice.github.io>
+To: Bob <bob@example.org>
+Subject: Auth: DKIM from another tenant of the private suffix github.io
+Date: Sat, 05 Dec 2026 08:03:00 +0000
+Message-ID: <auth-dkim-other-psl-tenant@example-mallory.github.io>
+
+Expected: no "Verified" chip (#1263). There is no DMARC result, and the
+DKIM signature that passed is from example-mallory.github.io, another
+tenant of github.io, not from the sender (example-alice.github.io).
+github.io is in the Public Suffix List's private section but in none of
+the hand lists, so only the vendored list keeps the two apart.
