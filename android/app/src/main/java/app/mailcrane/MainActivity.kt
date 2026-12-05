@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -198,11 +199,14 @@ class MainActivity : FragmentActivity() {
             // The stored values, or the defaults after the timeout: either way a whole tree, so the draw can go.
             SideEffect { composed = true }
             val appearance = stored ?: Appearance()
+            // Picking System lifts an earlier Light or Dark override at once, so System follows the device and
+            // not the old choice (#1178); the recreate it causes happens as the theme changes anyway.
+            LaunchedEffect(appearance.mode) { launchThemeMirror.mirrorSystemChoiceNow(appearance.mode) }
             val density = storedDensity ?: MailboxDensity.COMFORTABLE
             val contactPhotos = storedPhotos ?: NoContactPhotos
             val dark =
                 when (appearance.mode) {
-                    ThemeMode.SYSTEM -> LaunchThemeMirror.deviceIsDark()
+                    ThemeMode.SYSTEM -> isSystemInDarkTheme()
                     ThemeMode.LIGHT -> false
                     ThemeMode.DARK -> true
                 }

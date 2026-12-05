@@ -50,15 +50,36 @@ class LaunchThemeMirrorTest {
     }
 
     @Test
-    fun theDeviceIsLightByDefault() {
-        assertEquals(false, LaunchThemeMirror.deviceIsDark())
+    fun pickingSystemAfterAnOverrideIsMirroredAtOnce() {
+        // A stored mirror of YES (Dark) with System now chosen: the app's configuration still carries the
+        // override, so the override must go now, not at the next onStop.
+        val fake = Fake()
+        fake.mirror.mirror(ThemeMode.DARK)
+        fake.mirror.mirrorSystemChoiceNow(ThemeMode.SYSTEM)
+        assertEquals(listOf(2, 0), fake.calls)
+        assertEquals(0, fake.last)
+        // Chosen again: nothing more to clear.
+        fake.mirror.mirrorSystemChoiceNow(ThemeMode.SYSTEM)
+        assertEquals(listOf(2, 0), fake.calls)
     }
 
     @Test
-    @Config(sdk = [35], qualifiers = "night", application = Application::class)
-    fun theDeviceIsDarkAtNight() {
-        // Reads the system's resources, which the app's own override (setApplicationNightMode) doesn't change.
-        assertEquals(true, LaunchThemeMirror.deviceIsDark())
+    fun pickingSystemAfterLightIsMirroredAtOnce() {
+        val fake = Fake()
+        fake.last = 1
+        fake.mirror.mirrorSystemChoiceNow(ThemeMode.SYSTEM)
+        assertEquals(listOf(0), fake.calls)
+    }
+
+    @Test
+    fun theImmediateCallLeavesOtherCasesToOnStop() {
+        val fake = Fake()
+        // Nothing mirrored yet (first start after the update): System needs no call.
+        fake.mirror.mirrorSystemChoiceNow(ThemeMode.SYSTEM)
+        // A Light or Dark choice isn't mirrored while the activity is visible.
+        fake.last = 2
+        fake.mirror.mirrorSystemChoiceNow(ThemeMode.LIGHT)
+        assertEquals(emptyList<Int>(), fake.calls)
     }
 
     @Test

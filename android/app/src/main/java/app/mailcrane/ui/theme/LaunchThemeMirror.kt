@@ -2,8 +2,6 @@ package app.mailcrane.ui.theme
 
 import android.app.UiModeManager
 import android.content.Context
-import android.content.res.Configuration
-import android.content.res.Resources
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
@@ -38,6 +36,25 @@ class LaunchThemeMirror(
         }
     }
 
+    /**
+     * Clears a Light or Dark override at once when the user picks System. On API 31+ the app's configuration,
+     * which `isSystemInDarkTheme()` and the process's resources read, carries the override until it is lifted,
+     * so System would keep showing the old theme until the next onStop. This is the one mirror done while the
+     * activity is visible: the pick changes the theme anyway, so the recreate costs nothing. Does nothing when
+     * nothing was mirrored, or the last mirror was already System, so a first start isn't recreated.
+     */
+    fun mirrorSystemChoiceNow(mode: ThemeMode) {
+        if (mode != ThemeMode.SYSTEM) return
+        val last =
+            try {
+                lastMirrored()
+            } catch (e: Exception) {
+                Log.w(TAG, "could not read the last mirrored mode", e)
+                null
+            }
+        if (last == UiModeManager.MODE_NIGHT_YES || last == UiModeManager.MODE_NIGHT_NO) mirror(mode)
+    }
+
     companion object {
         private const val TAG = "LaunchThemeMirror"
         private const val PREFS = "launch_theme_mirror"
@@ -50,14 +67,6 @@ class LaunchThemeMirror(
                 ThemeMode.LIGHT -> UiModeManager.MODE_NIGHT_NO
                 ThemeMode.DARK -> UiModeManager.MODE_NIGHT_YES
             }
-
-        /**
-         * Whether the device itself is in night mode. The app's own configuration is overridden by the mirror on
-         * API 31+, so System must read the system's, or choosing System after Dark would stay dark (#1178).
-         */
-        fun deviceIsDark(): Boolean =
-            Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-                Configuration.UI_MODE_NIGHT_YES
 
         /** The mirror for the real system; a no-op below API 31. */
         fun forContext(context: Context): LaunchThemeMirror {
