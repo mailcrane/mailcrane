@@ -590,6 +590,7 @@ impl Harness {
                  ALTER TABLE notified DROP COLUMN acked;
                  ALTER TABLE notified DROP COLUMN deliveries;
                  DROP INDEX idx_local_colour_hidden_folder;
+                 ALTER TABLE folders DROP COLUMN first_sync_failures;
                  ALTER TABLE folders DROP COLUMN synced_at;
                  ALTER TABLE local_colour_hidden RENAME TO hidden_kept_aside;
                  PRAGMA user_version = 37;",

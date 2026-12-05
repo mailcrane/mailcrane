@@ -1512,6 +1512,7 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              DROP INDEX idx_notified_pending;
              ALTER TABLE notified DROP COLUMN acked;
              ALTER TABLE notified DROP COLUMN deliveries;
+             ALTER TABLE folders DROP COLUMN first_sync_failures;
              ALTER TABLE folders DROP COLUMN synced_at;
              ALTER TABLE outbox DROP COLUMN draft_message_id;
              ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
