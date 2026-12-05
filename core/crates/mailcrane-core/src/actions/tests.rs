@@ -2234,8 +2234,23 @@ async fn flagged_move_into_a_deleted_folder(
     s: &Setup,
     events: &Events,
 ) -> MessageId {
+    flagged_move_at_step_into_a_deleted_folder(imap, s, events, 2).await
+}
+
+/// [`flagged_move_into_a_deleted_folder`] with the op left at `step`: at 1,
+/// the server set `\Deleted` but the connection dropped before its OK, so
+/// the replay never saved step 2 (#1567 review).
+async fn flagged_move_at_step_into_a_deleted_folder(
+    imap: &FakeImap,
+    s: &Setup,
+    events: &Events,
+    step: u8,
+) -> MessageId {
     let work = s.folder("Work");
-    let id = half_done(imap, s, events, Action::Move { to: work }, 2).await;
+    let id = half_done(imap, s, events, Action::Move { to: work }, step).await;
+    if step < 2 {
+        imap.mailbox().add_flag("INBOX", 1, "\\Deleted").await;
+    }
     assert!(deleted(&server_flags(imap, "INBOX", 1).await));
     assert_eq!(server_uids(imap, "Work").await.len(), 1, "copied");
 
@@ -2251,19 +2266,27 @@ async fn flagged_move_into_a_deleted_folder(
 #[tokio::test]
 async fn a_flagged_move_into_a_deleted_folder_is_undeleted_on_the_server() {
     // #1435: the only copy left is the flagged original; the next expunge
-    // would destroy it.
+    // would destroy it. At step 1 too: the STORE's OK was lost (#1567 review).
+    for step in [2, 1] {
+        flagged_move_into_a_deleted_folder_is_undeleted_at(step).await;
+    }
+}
+
+async fn flagged_move_into_a_deleted_folder_is_undeleted_at(step: u8) {
     let imap = fake(&[Quirk::NoMove], &[]).await;
     let s = setup(&imap, Store::open_in_memory().expect("store")).await;
     let events = Events::default();
-    let id = flagged_move_into_a_deleted_folder(&imap, &s, &events).await;
+    let id = flagged_move_at_step_into_a_deleted_folder(&imap, &s, &events, step).await;
     assert!(events
         .all()
         .contains(&CoreEvent::MessagesChanged { folder_id: s.inbox }));
+    // The copy went with Work and the source is undeleted: the message is
+    // only where it was, so not "unfinished" (#1567 review).
     assert!(events.all().contains(&CoreEvent::ActionFailed {
         account_id: s.account,
         action: ActionKind::Move,
         message_ids: vec![id],
-        reason: SyncErrorKind::FolderResetUnfinished,
+        reason: SyncErrorKind::NotFound,
     }));
     let ops = s.store.pending_ops(s.account).expect("ops");
     assert_eq!(ops.len(), 1);

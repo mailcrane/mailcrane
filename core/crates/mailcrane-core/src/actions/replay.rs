@@ -354,9 +354,10 @@ pub(crate) fn report_folder_reset(
 
 /// Tells the app that moves queued into a folder that was removed (deleted
 /// here, or gone from the server's folder list) were undone and dropped
-/// (#1430): per move, its messages show again in their own folder. A move
-/// that was partly done on the server is reported as unfinished
-/// (`FolderResetUnfinished`), any other as `NotFound`. Only moves come
+/// (#1430): per move, its messages show again in their own folder. Every
+/// move is reported as `NotFound`, even one partly done on the server: its
+/// copy went with the folder, and a flagged source gets an undelete
+/// (#1435), so the message is only where it was. Only moves come
 /// here; anything else (an [`OpKind::Undelete`] in the removed folder
 /// itself cascades away, not through this) isn't reported.
 pub fn report_moves_dropped(
@@ -371,11 +372,6 @@ pub fn report_moves_dropped(
         if op.message_ids.is_empty() {
             continue;
         }
-        let reason = if op.half_done() {
-            SyncErrorKind::FolderResetUnfinished
-        } else {
-            SyncErrorKind::NotFound
-        };
         tracing::warn!(
             folder = op.folder_id.0,
             kind = ?op.kind,
@@ -389,7 +385,7 @@ pub fn report_moves_dropped(
             account_id: account,
             action,
             message_ids: op.message_ids,
-            reason,
+            reason: SyncErrorKind::NotFound,
         });
     }
 }

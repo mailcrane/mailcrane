@@ -35,8 +35,8 @@ pub enum SyncErrorKind {
     Storage,
     /// The folder, or the account, does not exist (any more). For
     /// [`CoreEvent::ActionFailed`] of a move: the move's destination folder
-    /// was deleted, here or on the server, before the move was sent; its
-    /// messages show again where they were (#1430).
+    /// was deleted, here or on the server, before the move was finished;
+    /// its messages show again where they were, and only there (#1430).
     NotFound,
     /// The message is gone: moved or deleted on the server, or no longer
     /// stored here (#748). Not a folder problem.
@@ -50,10 +50,9 @@ pub enum SyncErrorKind {
     /// queued there was dropped.
     FolderReset,
     /// For [`CoreEvent::ActionFailed`] only (#541): a move or delete was
-    /// partly done on the server when its folder was refreshed, or the
-    /// move's destination folder was deleted (#1430), and it couldn't be
-    /// finished. A move may have left the message in both folders, or
-    /// flagged for deletion in the old one (#1436); nothing is lost.
+    /// partly done on the server when its folder was refreshed, and couldn't
+    /// be finished. A moved message may now be in both folders, or a deleted
+    /// one only marked deleted.
     FolderResetUnfinished,
     /// Another sync was writing to the local database and kept it busy.
     /// Local and passing: nothing is wrong with the server or the account,

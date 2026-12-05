@@ -231,3 +231,85 @@ async fn the_copy_uid_is_kept_when_the_step_write_after_a_move_loses() {
         "the wake finished"
     );
 }
+
+/// Every event it heard.
+#[derive(Default)]
+struct Heard(std::sync::Mutex<Vec<CoreEvent>>);
+
+impl EventListener for Heard {
+    fn on_event(&self, event: CoreEvent) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event);
+    }
+}
+
+/// #1430, #1567 review: creating Snoozed lists the folders again. A move
+/// queued into a folder deleted on the server meanwhile is undone there, and
+/// the app is told, as after a refresh: the message shows again and the
+/// user hears the move didn't happen.
+#[tokio::test]
+async fn creating_snoozed_reports_a_move_its_folder_list_undid() {
+    let raw = b"From: Bob <bob@example.net>\r\nTo: alice@example.org\r\nSubject: Lunch\r\n\
+        Message-ID: <lunch@example.net>\r\n\r\nHello\r\n"
+        .to_vec();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw])
+        .folder("Work", Vec::new())
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: USER.into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: USER.into(),
+        })
+        .expect("account");
+    Box::pin(sync_all(&imap, &store, account)).await;
+    let inbox = folder(&store, account, "INBOX");
+    let work = folder(&store, account, "Work");
+    let id = shown(&store, inbox)[0];
+    crate::actions::apply_action(
+        &store,
+        &[id],
+        crate::actions::Action::Move { to: work },
+        NOW,
+        &Quiet,
+    )
+    .expect("applies")
+    .expect("queued");
+    assert!(shown(&store, inbox).is_empty(), "moved locally");
+    imap.mailbox().delete_folder("Work").await;
+
+    let heard = Heard::default();
+    let mut session = connect(&imap).await;
+    ensure_snoozed_folder(&store, &mut session, &heard, account)
+        .await
+        .expect("snoozed");
+    session.logout().await;
+
+    assert_eq!(shown(&store, inbox), vec![id]);
+    let events = heard
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(events.contains(&CoreEvent::MessagesChanged { folder_id: inbox }));
+    assert!(events.contains(&CoreEvent::ActionFailed {
+        account_id: account,
+        action: crate::events::ActionKind::Move,
+        message_ids: vec![id],
+        reason: crate::events::SyncErrorKind::NotFound,
+    }));
+    assert!(store.pending_ops(account).expect("ops").is_empty());
+}

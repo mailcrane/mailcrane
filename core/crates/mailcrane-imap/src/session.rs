@@ -979,7 +979,9 @@ pub struct SavedFolders {
 /// raw names. Sync state already stored (UIDVALIDITY, UIDNEXT,
 /// HIGHESTMODSEQ, subscription) is kept. Returns the folder ids in the same
 /// order as `folders`. On error nothing is saved. Folders the server no
-/// longer lists are removed (see [`save_folder_list`]).
+/// longer lists are removed (see [`save_folder_list`]). It drops what
+/// [`SavedFolders::dropped`] would report: the app's paths call
+/// [`save_folder_list`] and report it (#1430).
 pub fn save_folders(
     store: &Store,
     account: AccountId,

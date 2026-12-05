@@ -1412,9 +1412,10 @@ pub(crate) fn take_folder_ops(
     Ok(dropped)
 }
 
-/// The step of a move without `MOVE` (and of an expunge) once `\Deleted`
-/// is set on the source (the replay's `STEP_FLAGGED_DELETED`).
-const STEP_FLAGGED_DELETED: u8 = 2;
+/// The step of a move without `MOVE` once its copy is made (the replay's
+/// `STEP_COPIED`): from here on, `\Deleted` may be set on the source, even
+/// if the replay never saw the server's OK for it and so never saved step 2.
+const STEP_COPIED: u8 = 1;
 
 /// Removes every queued move *into* `folder`, inside `tx`, before the folder
 /// itself goes (#1430): each is undone as [`Store::fail_op`] undoes a
@@ -1422,11 +1423,13 @@ const STEP_FLAGGED_DELETED: u8 = 2;
 /// returned, oldest first, so the user can be told. Without this the
 /// `dest_folder_id` cascade would drop it with its messages left hidden.
 ///
-/// A move that had already set `\Deleted` on its source (no `MOVE`, step
-/// 2) also queues an [`OpKind::Undelete`] of the messages shown again, in
+/// A move that had already copied its messages (no `MOVE`, step 1 or 2)
+/// also queues an [`OpKind::Undelete`] of the messages shown again, in
 /// their folder, so no later expunge destroys the only copy left: the copy
-/// went with the destination (#1435). A move that only copied needs
-/// nothing: the copy went with the folder.
+/// went with the destination (#1435). From step 1, not 2: the `\Deleted`
+/// STORE may have reached the server with its OK lost, which leaves the op
+/// at step 1, and `-FLAGS (\Deleted)` on a message without the flag does no
+/// harm. A move that hadn't copied yet needs nothing.
 pub(crate) fn take_ops_into(
     tx: &Transaction<'_>,
     folder: FolderId,
@@ -1454,7 +1457,7 @@ pub(crate) fn take_ops_into(
             }
         }
         delete_op(tx, OpId(id))?;
-        if kind == OpKind::Move && step >= STEP_FLAGGED_DELETED && !shown.is_empty() {
+        if kind == OpKind::Move && step >= STEP_COPIED && !shown.is_empty() {
             apply_and_queue_in_tx(
                 tx,
                 AccountId(account),

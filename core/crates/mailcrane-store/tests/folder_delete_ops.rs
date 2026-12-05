@@ -1,6 +1,6 @@
 //! Removing a folder undoes the moves queued into it (#1430) and, for a
-//! move that had already flagged its source `\Deleted`, queues the server
-//! action that clears it (#1435).
+//! move that had already copied its message (and so may have flagged its
+//! source `\Deleted`), queues the server action that clears it (#1435).
 
 use mailcrane_store::*;
 
@@ -243,36 +243,25 @@ fn only_the_rows_still_there_are_shown_and_listed() -> R {
 }
 
 #[test]
-fn a_copied_move_is_reported_half_done_and_queues_nothing() -> R {
-    let f = fixture()?;
-    let op = f.move_to(f.x, &[f.m[0]])?;
-    f.store.set_op_step(op, 1)?;
-    let dropped = f.store.delete_folder_reporting(f.x)?.ok_or("folder")?;
-    assert_eq!(dropped.len(), 1);
-    assert_eq!(dropped[0].step, 1);
-    assert!(dropped[0].half_done());
-    // The source was never flagged: nothing to clear on the server.
-    assert_eq!(f.store.count_pending_ops(f.account)?, 0);
-    assert_eq!(f.shown()?, [7, 8, 9]);
-    Ok(())
-}
-
-#[test]
-fn a_move_that_flagged_its_source_queues_an_undelete() -> R {
-    let f = fixture()?;
-    let op = f.move_to(f.x, &[f.m[0]])?;
-    f.store.set_op_step(op, 2)?;
-    let dropped = f.store.delete_folder_reporting(f.x)?.ok_or("folder")?;
-    assert_eq!(dropped.len(), 1);
-    assert!(dropped[0].half_done());
-    let ops = f.store.pending_ops(f.account)?;
-    assert_eq!(ops.len(), 1);
-    assert_eq!(ops[0].kind, OpKind::Undelete);
-    assert_eq!(ops[0].folder_id, f.inbox);
-    assert_eq!(ops[0].dest_folder_id, None);
-    assert_eq!(ops[0].step, 0);
-    assert_eq!(ops[0].messages, [f.m[0]]);
-    assert_eq!(f.shown()?, [7, 8, 9]);
+fn a_move_that_copied_queues_an_undelete_whatever_step_it_saved() -> R {
+    // Step 1 too (#1567 review): the `\Deleted` STORE may have reached the
+    // server with its OK lost, which leaves the op at step 1.
+    for step in [1, 2] {
+        let f = fixture()?;
+        let op = f.move_to(f.x, &[f.m[0]])?;
+        f.store.set_op_step(op, step)?;
+        let dropped = f.store.delete_folder_reporting(f.x)?.ok_or("folder")?;
+        assert_eq!(dropped.len(), 1, "step {step}");
+        assert_eq!(dropped[0].step, step, "step {step}");
+        let ops = f.store.pending_ops(f.account)?;
+        assert_eq!(ops.len(), 1, "step {step}");
+        assert_eq!(ops[0].kind, OpKind::Undelete, "step {step}");
+        assert_eq!(ops[0].folder_id, f.inbox, "step {step}");
+        assert_eq!(ops[0].dest_folder_id, None, "step {step}");
+        assert_eq!(ops[0].step, 0, "step {step}");
+        assert_eq!(ops[0].messages, [f.m[0]], "step {step}");
+        assert_eq!(f.shown()?, [7, 8, 9], "step {step}");
+    }
     Ok(())
 }
 

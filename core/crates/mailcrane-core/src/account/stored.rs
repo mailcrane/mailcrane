@@ -6,7 +6,9 @@
 
 use std::time::Duration;
 
-use mailcrane_imap::{save_folder_list, ImapAuth, ImapConfig, ImapSecurity, Secret, Session};
+use mailcrane_imap::{
+    save_folder_list, FolderList, ImapAuth, ImapConfig, ImapError, ImapSecurity, Secret, Session,
+};
 use mailcrane_store::{AccountId, FolderId, Security, Store, StoreError};
 
 use crate::account::credentials::{
@@ -417,16 +419,31 @@ pub async fn refresh_folders(
         log_failure("list folders", &e, command);
         e
     })?;
-    let saved = save_folder_list(store, account, &folders).map_err(|e| {
+    save_listed_folders(store, account, &folders, listener).map_err(|e| {
         let e = SyncError::from(e);
         log_failure("save folders", &e, None);
         e
     })?;
+    Ok(())
+}
+
+/// Saves a complete `LIST` with [`save_folder_list`] and tells `listener`
+/// what it changed: a `FolderChanged` for each removed folder, and the moves
+/// queued into them that were undone (#1430). Every path that saves a
+/// folder list goes through here, so none undoes a move silently (#1567
+/// review). Returns the listed folders' ids, in order.
+pub(crate) fn save_listed_folders(
+    store: &Store,
+    account: AccountId,
+    folders: &FolderList,
+    listener: &dyn EventListener,
+) -> Result<Vec<FolderId>, ImapError> {
+    let saved = save_folder_list(store, account, folders)?;
     for folder in saved.removed {
         listener.on_event(CoreEvent::FolderChanged { folder_id: folder });
     }
     crate::actions::report_moves_dropped(listener, account, saved.dropped);
-    Ok(())
+    Ok(saved.ids)
 }
 
 /// The account's inbox: the folder with the inbox role, otherwise the one

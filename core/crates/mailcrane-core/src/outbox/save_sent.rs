@@ -11,7 +11,7 @@
 //! itself), that folder is synced on the same session, so the copy's row is
 //! stored and an open Sent list is told (#1417).
 
-use mailcrane_imap::{save_folders, AppendFlags, ImapError, ServerQuirk, Session};
+use mailcrane_imap::{AppendFlags, ImapError, ServerQuirk, Session};
 use mailcrane_store::{
     AccountId, FolderId, FolderRole, OutboxMessage, SaveSentCopy, SentCopy, Store,
 };
@@ -46,10 +46,11 @@ fn find_sent(store: &Store, account: AccountId) -> Result<Option<(FolderId, Stri
 }
 
 /// The Sent folder's row id and server name, creating `Sent` if the account
-/// has none.
+/// has none. Listing again tells `listener` of moves it undid (#1430).
 async fn sent_folder(
     store: &Store,
     session: &mut Session,
+    listener: &dyn EventListener,
     account: AccountId,
 ) -> Result<Option<(FolderId, String)>, SyncError> {
     if let Some(found) = find_sent(store, account)? {
@@ -60,7 +61,7 @@ async fn sent_folder(
     }
     // List again so the new folder is saved, with its role from its name.
     let listed = session.list_folders().await?;
-    save_folders(store, account, &listed)?;
+    crate::account::stored::save_listed_folders(store, account, &listed, listener)?;
     find_sent(store, account)
 }
 
@@ -84,7 +85,7 @@ pub async fn save_sent_copies(
     now: i64,
     config: SyncConfig,
 ) -> Result<SaveReport, SyncError> {
-    let (report, sent) = upload(store, session, account, now).await?;
+    let (report, sent) = upload(store, session, listener, account, now).await?;
     if let Some(folder) = sent {
         let mut syncer = FolderSyncer::new(store, session, listener, account, config);
         if let Err(e) = Box::pin(syncer.sync_changes(folder)).await {
@@ -102,6 +103,7 @@ pub async fn save_sent_copies(
 async fn upload(
     store: &Store,
     session: &mut Session,
+    listener: &dyn EventListener,
     account: AccountId,
     now: i64,
 ) -> Result<(SaveReport, Option<FolderId>), SyncError> {
@@ -131,7 +133,7 @@ async fn upload(
         };
         return Ok((report, sent));
     }
-    let Some((folder_id, folder)) = sent_folder(store, session, account).await? else {
+    let Some((folder_id, folder)) = sent_folder(store, session, listener, account).await? else {
         defer_all(store, &pending, now)?;
         report.remaining = pending.len();
         return Ok((report, None));
