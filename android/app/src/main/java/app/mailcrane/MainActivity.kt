@@ -24,6 +24,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -49,9 +50,12 @@ import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
 import app.mailcrane.ui.theme.Appearance
 import app.mailcrane.ui.theme.FollowSystemBars
+import app.mailcrane.ui.theme.LaunchThemeMirror
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import app.mailcrane.ui.theme.LocalMailboxDensity
+import app.mailcrane.ui.theme.MailcraneDarkColors
+import app.mailcrane.ui.theme.MailcraneLightColors
 import app.mailcrane.ui.theme.MailcraneTheme
 import app.mailcrane.ui.theme.ThemeViewModel
 import app.mailcrane.ui.theme.applySystemBarStyle
@@ -100,6 +104,21 @@ class MainActivity : FragmentActivity() {
         readOpenRequest(intent)
         if (openRequest === before) openRequest = null
     }
+
+    /**
+     * The in-app appearance choice goes to the system, so the next cold start's launch window and splash follow
+     * it (#1178). Done here, in the background, because the call changes the app's configuration and would
+     * recreate a visible activity, cutting off the theme fade (#412). A setting changed and then a process death
+     * before the next [onStop] is mirrored at the following one, so the launch window lags by one start at worst.
+     * The configuration change recreates this stopped activity on the first return after a change, like a rotation
+     * does, so state kept only in `remember` (the J/K order) is lost once.
+     */
+    override fun onStop() {
+        super.onStop()
+        themeModel.appearance.value?.let { launchThemeMirror.mirror(it.mode) }
+    }
+
+    private val launchThemeMirror by lazy { LaunchThemeMirror.forContext(this) }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -180,6 +199,9 @@ class MainActivity : FragmentActivity() {
             // The stored values, or the defaults after the timeout: either way a whole tree, so the draw can go.
             SideEffect { composed = true }
             val appearance = stored ?: Appearance()
+            // Picking System lifts an earlier Light or Dark override at once, so System follows the device and
+            // not the old choice (#1178); the recreate it causes happens as the theme changes anyway.
+            LaunchedEffect(appearance.mode) { launchThemeMirror.mirrorSystemChoiceNow(appearance.mode) }
             val density = storedDensity ?: MailboxDensity.COMFORTABLE
             val contactPhotos = storedPhotos ?: NoContactPhotos
             val dark =
@@ -188,6 +210,12 @@ class MainActivity : FragmentActivity() {
                     ThemeMode.LIGHT -> false
                     ThemeMode.DARK -> true
                 }
+            // The window behind the UI follows the shown theme, not the launch theme's system-driven colour: below
+            // API 31 an in-app Dark on a light phone would otherwise show white in keyboard animations (#1178).
+            SideEffect {
+                val background = if (dark) MailcraneDarkColors.background else MailcraneLightColors.background
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(background.toArgb()))
+            }
             // Status and navigation bar icons readable on the theme actually shown, including the in-app
             // Light/Dark choice (#412).
             FollowSystemBars(dark)

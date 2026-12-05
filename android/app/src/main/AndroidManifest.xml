@@ -23,7 +23,7 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/Theme.Mailcrane.Launch">
         <!-- No Safe Browsing in any WebView (#617): its lookups send URL hash
              prefixes to Google, a connection ADR 0006 and the privacy policy
              don't allow. lockDown in SafeWebView.kt turns it off too. -->

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Must match BrandColors.kt background (dark). -->
+    <color name="launch_background">#0F1424</color>
+</resources>
