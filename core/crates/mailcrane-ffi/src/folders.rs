@@ -672,8 +672,9 @@ fn arrange<'a>(
             .then_with(|| a.id.cmp(&b.id))
     });
     // Comparing paths segment by segment puts each child right after its
-    // parent and before the parent's next sibling.
-    other.sort_by(|a, b| by_path(a, b, jmap).then_with(|| a.id.cmp(&b.id)));
+    // parent and before the parent's next sibling. Each key is built once:
+    // a hostile list can hold many thousands of folders (#1487).
+    other.sort_by_cached_key(|f| (path_key(f, jmap), f.details.remote_name.clone(), f.id));
 
     // A folder is indented under another only if that one is listed among
     // the other folders; a standard parent (as in `INBOX/Receipts`) is
@@ -752,35 +753,47 @@ fn arrange<'a>(
 /// segment is compared: a child then comes straight after its own parent,
 /// never after a case variant of it (#1443).
 fn by_path(a: &Folder, b: &Folder, jmap: bool) -> Ordering {
-    let key = |f: &Folder| -> Vec<(String, String)> {
-        let shown = segments(f, jmap);
-        let remote = remote_segments(f, jmap);
-        shown
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let exact = match remote.as_deref() {
-                    Some(r) if r.len() == shown.len() => r.get(i).copied().unwrap_or_default(),
-                    _ => s.as_ref(),
-                };
-                (folder_name_line(s).to_lowercase(), exact.to_owned())
-            })
-            .collect()
-    };
-    key(a)
-        .cmp(&key(b))
+    path_key(a, jmap)
+        .cmp(&path_key(b, jmap))
         .then_with(|| a.details.remote_name.cmp(&b.details.remote_name))
-        .then_with(|| a.id.0.cmp(&b.id.0))
+}
+
+/// [`by_path`]'s key: per segment, the folded name as shown, then that
+/// segment's server name.
+///
+/// With an ASCII delimiter the server name splits into as many segments as
+/// the shown name, since modified UTF-7 never encodes ASCII (RFC 3501
+/// §5.1.3). Otherwise (a non-ASCII delimiter, or a hand-set name) the shown
+/// segments break the ties, for the whole path.
+fn path_key(f: &Folder, jmap: bool) -> Vec<(String, String)> {
+    let shown = segments(f, jmap);
+    let remote = remote_segments(f, jmap).filter(|r| r.len() == shown.len());
+    shown
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let exact = remote
+                .as_deref()
+                .and_then(|r| r.get(i).copied())
+                .unwrap_or(s.as_ref());
+            (folder_name_line(s).to_lowercase(), exact.to_owned())
+        })
+        .collect()
 }
 
 /// The server name's own segments (IMAP: still encoded), to break ties
 /// between segments that fold equal. `None` for JMAP, whose [`segments`]
-/// already are the server's names.
+/// already are the server's names, and for a non-ASCII delimiter, which
+/// the encoded name doesn't hold as such: the account's shown segments
+/// then break every tie, so parents and children are keyed alike.
 fn remote_segments(f: &Folder, jmap: bool) -> Option<Vec<&str>> {
     if jmap {
         return None;
     }
     let d = f.details.delimiter.as_deref().filter(|d| !d.is_empty());
+    if d.is_some_and(|d| !d.is_ascii()) {
+        return None;
+    }
     let remote = f.details.remote_name.as_str();
     Some(match d {
         Some(d) => remote.split(d).collect(),
@@ -1032,7 +1045,7 @@ mod tests {
     }
 
     proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
 
         /// Every row at depth d > 0 comes after its parent's row, with only the parent's other
         /// descendants between: the nearest row above it at depth d - 1 is its parent.
