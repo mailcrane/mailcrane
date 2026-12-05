@@ -93,10 +93,9 @@ pub fn default_identity(
 pub(crate) struct Sender {
     /// The message's From; its address is the envelope's too.
     pub(crate) from: Address,
-    /// The identity's Reply-To, if any.
+    /// The identity's Reply-To, if any. Its Bcc isn't here: compose puts it
+    /// in the field, and the field is what is sent (#1675 review).
     pub(crate) reply_to: Vec<Address>,
-    /// The identity's Bcc, added to the message's.
-    pub(crate) bcc: Vec<Address>,
     /// The identity to submit with, when one was chosen and still exists.
     pub(crate) identity_id: Option<String>,
 }
@@ -159,7 +158,6 @@ pub(crate) fn sender(
             email: email.to_owned(),
         },
         reply_to: Vec::new(),
-        bcc: Vec::new(),
         identity_id: None,
     };
     let Some(choice) = choice else {
@@ -186,7 +184,9 @@ pub(crate) fn sender(
                 name: account_name,
                 email: choice.email.clone(),
             },
-            identity_id: Some(choice.identity_id.clone()),
+            // A draft's From kept without an identity (#1675 review) has no
+            // id: the server picks by address.
+            identity_id: Some(choice.identity_id.clone()).filter(|id| !id.is_empty()),
             ..own
         });
     }
@@ -212,7 +212,6 @@ pub(crate) fn sender(
             email: choice.email.clone(),
         },
         reply_to: addresses(&found.reply_to),
-        bcc: addresses(&found.bcc),
         identity_id: Some(found.identity_id.clone()),
     })
 }

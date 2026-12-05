@@ -46,8 +46,8 @@ pub struct IdentitySummary {
     pub email: String,
     pub is_wildcard: bool,
     /// The identity's Bcc as entries for the Bcc field (`Name <email>`):
-    /// shown there when the identity is chosen, so no copy goes out unseen.
-    /// The send adds them anyway.
+    /// put there when the identity is chosen, so no copy goes out unseen.
+    /// The send takes the field as it is: one taken out gets no copy.
     pub bcc: Vec<String>,
     /// The identity's Reply-To as entries, to show; the send writes it.
     pub reply_to: Vec<String>,

@@ -1488,7 +1488,6 @@ impl<'a> JmapSyncer<'a> {
     }
 }
 
-/// The sender's priority from a JMAP email's header values (#264).
 /// An identity as the store keeps it.
 fn stored_identity(i: mailcrane_jmap::Identity) -> mailcrane_store::StoredIdentity {
     let address = |a: mailcrane_jmap::JmapAddress| mailcrane_store::IdentityAddress {
@@ -1507,6 +1506,7 @@ fn stored_identity(i: mailcrane_jmap::Identity) -> mailcrane_store::StoredIdenti
     }
 }
 
+/// The sender's priority from a JMAP email's header values (#264).
 fn jmap_priority(e: &JmapEmail) -> mailcrane_store::Priority {
     let [x, importance, priority] = &e.priority_headers;
     crate::convert_priority(mailcrane_mime::priority_of(

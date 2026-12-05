@@ -160,10 +160,24 @@ fn prepare(
     // Sent as the identity the original was sent to (#1661): its To and Cc,
     // and every Delivered-To, which an alias or forwarding address leaves
     // out of them. The sender wrote those, but they only choose among the
-    // user's own identities.
-    let identities = store
-        .jmap_identities(folder.details.account_id)
-        .map_err(|_| ReplyError::Storage)?;
+    // user's own identities. Only a JMAP account has them; one that can't
+    // be read never stops a reply, which then starts with none and is sent
+    // from the account's address (#1675 review).
+    let is_jmap = store
+        .account_protocol(folder.details.account_id)
+        .ok()
+        .flatten()
+        .is_some_and(|p| matches!(p, mailcrane_store::Protocol::Jmap { .. }));
+    let identities = if is_jmap {
+        store
+            .jmap_identities(folder.details.account_id)
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "identities unreadable; reply starts with none");
+                Vec::new()
+            })
+    } else {
+        Vec::new()
+    };
     if !identities.is_empty() {
         let mut original_recipients: Vec<String> = parsed
             .to

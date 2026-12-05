@@ -512,13 +512,13 @@ fn public_of(seat: &Seat) -> Vec<u8> {
 fn the_outgoing_header_round_trips() {
     let (s, a) = ann();
     assert_eq!(
-        outgoing_header(&s, a, now()).unwrap(),
+        outgoing_header(&s, a, "ann@example.org", now()).unwrap(),
         None,
         "no key, no header"
     );
 
     let alice = seat("alice@example.org");
-    let field = outgoing_header(&alice.store, alice.account, now())
+    let field = outgoing_header(&alice.store, alice.account, "alice@example.org", now())
         .unwrap()
         .unwrap();
     assert!(field.starts_with("Autocrypt: addr=alice@example.org; keydata="));
@@ -531,12 +531,18 @@ fn the_outgoing_header_round_trips() {
         fingerprint(&public_of(&alice))
     );
     assert!(mailcrane_pgp::can_encrypt_to(&parsed.keydata, now()));
+    // #1675 review: an alias From with no key of its own gets none, never the
+    // account's address.
+    assert_eq!(
+        outgoing_header(&alice.store, alice.account, "admin@example.org", now()).unwrap(),
+        None
+    );
 
     alice
         .store
         .set_autocrypt_prefer_encrypt(alice.account, true)
         .unwrap();
-    let field = outgoing_header(&alice.store, alice.account, now())
+    let field = outgoing_header(&alice.store, alice.account, "alice@example.org", now())
         .unwrap()
         .unwrap();
     let parsed = parse_autocrypt(HeaderKind::Autocrypt, field.split_once(':').unwrap().1).unwrap();
@@ -547,7 +553,7 @@ fn the_outgoing_header_round_trips() {
 #[test]
 fn a_built_message_carries_the_header_once() {
     let alice = seat("alice@example.org");
-    let field = outgoing_header(&alice.store, alice.account, now()).unwrap();
+    let field = outgoing_header(&alice.store, alice.account, "alice@example.org", now()).unwrap();
     let raw = mailcrane_mime::build_message(&OutgoingMessage {
         from: addr("alice@example.org"),
         to: vec![addr("bob@example.org")],
@@ -937,7 +943,7 @@ fn an_autocrypt_key_encrypts_when_none_is_on_file() {
         pgp::protect(&alice.store, &alice.kw, alice.account, &d, security, now()),
         Err(pgp::ProtectError::MissingKeys { .. })
     ));
-    let header = outgoing_header(&bob.store, bob.account, now())
+    let header = outgoing_header(&bob.store, bob.account, "bob@example.org", now())
         .unwrap()
         .unwrap();
     let mut raw = header.into_bytes();
