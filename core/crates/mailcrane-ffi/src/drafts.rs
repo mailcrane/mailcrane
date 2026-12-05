@@ -185,6 +185,7 @@ mod tests {
             attachments: Vec::new(),
             forward_attachments_of: None,
             rich: None,
+            identity: None,
         }
     }
 

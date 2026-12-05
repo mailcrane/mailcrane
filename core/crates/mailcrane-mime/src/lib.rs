@@ -511,9 +511,71 @@ pub fn attachments_of(raw: &[u8]) -> Result<Vec<AttachmentData>, MimeError> {
     Ok(out)
 }
 
+/// At most this many `Delivered-To` addresses are read from one message.
+const MAX_DELIVERED_TO: usize = 16;
+
+/// An HTML signature (a JMAP identity's, #1661) as plain text for the
+/// compose body: sanitised first, with remote content off so no image is
+/// ever loaded, then one line per block. Scripts, styles and images leave
+/// no text.
+#[must_use]
+pub fn html_signature_text(html: &str) -> String {
+    let safe = sanitize::sanitize_html(
+        &UnsanitisedHtml::new(html.to_owned()),
+        &SanitizeOptions {
+            allow_remote_content: false,
+            // No scheme: every `cid:` image is dropped.
+            cid_url: |_| String::new(),
+        },
+    );
+    snippet::html_to_lines(&safe.html)
+}
+
+/// Every `Delivered-To` address in `raw`'s top-level header, in order
+/// (#1661): where the message was delivered, which a forwarding or alias
+/// address leaves out of To and Cc. Only the header block is parsed; a value
+/// that isn't an address is skipped. Delivered-To is a trace field some
+/// servers add (RFC 9228); a message may carry several, one per hop.
+pub fn delivered_to(raw: &[u8]) -> Result<Vec<String>, MimeError> {
+    let message = parse_limited(autocrypt::header_block(raw))?;
+    let root = message.root();
+    Ok(root
+        .headers()
+        .iter()
+        .filter(|h| h.name().as_str().eq_ignore_ascii_case("Delivered-To"))
+        .filter_map(|h| headers::raw_value(h.raw_value()))
+        .filter_map(|v| parse_address_list(&v).ok())
+        .flatten()
+        .map(|a| a.email)
+        .take(MAX_DELIVERED_TO)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_html_signature_becomes_safe_text() {
+        let html = "<div>Ana <b>Example</b></div><script>alert(1)</script>\
+                    <style>p{}</style><img src=\"https://example.com/t.png\">\
+                    <p>Sales</p>";
+        assert_eq!(html_signature_text(html), "Ana Example\nSales");
+        assert_eq!(html_signature_text(""), "");
+    }
+
+    #[test]
+    fn every_delivered_to_is_read_and_junk_skipped() -> Result<(), MimeError> {
+        let raw = b"Delivered-To: Admin@Example.org\r\nDelivered-To: not an address\r\n\
+            Delivered-To: <alice@example.org>\r\nTo: bob@example.net\r\n\r\n\
+            Delivered-To: body@example.org\r\n";
+        assert_eq!(
+            delivered_to(raw)?,
+            ["Admin@Example.org", "alice@example.org"]
+        );
+        assert!(delivered_to(b"To: bob@example.net\r\n\r\nHi\r\n")?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn attachments_round_trip() -> Result<(), Box<dyn std::error::Error>> {

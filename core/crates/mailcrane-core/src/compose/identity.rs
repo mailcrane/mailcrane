@@ -1,0 +1,350 @@
+//! Which JMAP identity (RFC 8621 §6) a message is sent as (#1661): the
+//! default for a new message or a reply, and the From, Reply-To and Bcc a
+//! chosen identity gives the message.
+//!
+//! An IMAP account has no identities: everything here leaves it as it was,
+//! sent from the account's own address.
+
+use mailcrane_mime::Address;
+use mailcrane_store::{AccountId, Store, StoredIdentity};
+
+use super::reply::ReplyKind;
+use super::SendError;
+
+/// The identity a message is sent as: its server id, and the address sent
+/// from (the identity's own, or the matched address under `*@domain`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposeIdentity {
+    pub identity_id: String,
+    pub email: String,
+}
+
+/// Whether identity address `pattern` is `*@domain` and `address` is at
+/// that domain, with a local part.
+pub(crate) fn wildcard_matches(pattern: &str, address: &str) -> bool {
+    let Some(domain) = pattern.strip_prefix("*@") else {
+        return false;
+    };
+    address
+        .rsplit_once('@')
+        .is_some_and(|(local, d)| !local.is_empty() && d.eq_ignore_ascii_case(domain))
+}
+
+/// Whether `identity` may send from `address`: the same address (ignoring
+/// case), or one under its `*@domain`.
+pub(crate) fn identity_covers(identity_email: &str, address: &str) -> bool {
+    identity_email.eq_ignore_ascii_case(address) || wildcard_matches(identity_email, address)
+}
+
+fn is_wildcard(i: &StoredIdentity) -> bool {
+    i.email.starts_with("*@")
+}
+
+/// The identity a new message or a reply starts with (#1661).
+///
+/// - A reply, reply all or forward (`kind` set): the identity the original
+///   was sent to, matched against `original_recipients` (its To, Cc and
+///   every Delivered-To) ignoring case. An exact match wins over a wildcard
+///   one; under a wildcard the matched address is sent from, with the
+///   wildcard's id. Of two identities with the same address, the first.
+/// - Otherwise, and when nothing matches: the identity whose address is the
+///   account's, else the first that isn't a wildcard.
+///
+/// `None` when there is no identity to choose (an IMAP account, or none
+/// loaded yet): the message is sent from the account's address.
+pub fn default_identity(
+    identities: &[StoredIdentity],
+    account_address: &str,
+    kind: Option<ReplyKind>,
+    original_recipients: &[String],
+) -> Option<ComposeIdentity> {
+    let choice = |i: &StoredIdentity, email: &str| ComposeIdentity {
+        identity_id: i.identity_id.clone(),
+        email: email.to_owned(),
+    };
+    if kind.is_some() {
+        let exact = original_recipients.iter().find_map(|r| {
+            identities
+                .iter()
+                .find(|i| !is_wildcard(i) && i.email.eq_ignore_ascii_case(r))
+        });
+        if let Some(i) = exact {
+            return Some(choice(i, &i.email));
+        }
+        let wild = original_recipients.iter().find_map(|r| {
+            identities
+                .iter()
+                .find(|i| wildcard_matches(&i.email, r))
+                .map(|i| (i, r))
+        });
+        if let Some((i, address)) = wild {
+            return Some(choice(i, address));
+        }
+    }
+    identities
+        .iter()
+        .find(|i| !is_wildcard(i) && i.email.eq_ignore_ascii_case(account_address))
+        .or_else(|| identities.iter().find(|i| !is_wildcard(i)))
+        .map(|i| choice(i, &i.email))
+}
+
+/// What the chosen identity gives the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sender {
+    /// The message's From; its address is the envelope's too.
+    pub(crate) from: Address,
+    /// The identity's Reply-To, if any.
+    pub(crate) reply_to: Vec<Address>,
+    /// The identity's Bcc, added to the message's.
+    pub(crate) bcc: Vec<Address>,
+    /// The identity to submit with, when one was chosen and still exists.
+    pub(crate) identity_id: Option<String>,
+}
+
+/// The identity's signature for the compose body (#1661): its text
+/// signature, else its HTML one as safe text
+/// ([`mailcrane_mime::html_signature_text`]), else empty, when the
+/// account's own signature is used.
+#[must_use]
+pub fn identity_signature(identity: &StoredIdentity) -> String {
+    if !identity.text_signature.trim().is_empty() {
+        return identity.text_signature.clone();
+    }
+    if identity.html_signature.trim().is_empty() {
+        return String::new();
+    }
+    mailcrane_mime::html_signature_text(&identity.html_signature)
+}
+
+/// `list` as recipient entries for a compose field (`Name <email>`), as a
+/// reply writes them: an identity's Bcc, shown before Send (#1661).
+#[must_use]
+pub fn identity_entries(list: &[mailcrane_store::IdentityAddress]) -> Vec<String> {
+    addresses(list)
+        .iter()
+        .map(super::reply::format_entry)
+        .collect()
+}
+
+fn addresses(list: &[mailcrane_store::IdentityAddress]) -> Vec<Address> {
+    list.iter()
+        .map(|a| Address {
+            name: a.name.clone(),
+            email: a.email.clone(),
+        })
+        .collect()
+}
+
+/// The sender for a message of `account` (whose details are `name` and
+/// `email`) sent as `choice` (#1661).
+///
+/// No choice, or an IMAP account: the account's own name and address, as
+/// before. Otherwise the stored identity with the chosen id, if it still
+/// covers the chosen address, else one that covers it (RFC 8621 §7.5: the
+/// server refuses a From the identity can't send as). None stored yet: the
+/// chosen address as is, which the send checks against the server's list.
+/// A choice no stored identity covers is [`SendError::InvalidSender`],
+/// never a message from an address the account can't send as.
+pub(crate) fn sender(
+    store: &Store,
+    account: AccountId,
+    name: &str,
+    email: &str,
+    choice: Option<&ComposeIdentity>,
+) -> Result<Sender, SendError> {
+    let account_name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
+    let own = Sender {
+        from: Address {
+            name: account_name.clone(),
+            email: email.to_owned(),
+        },
+        reply_to: Vec::new(),
+        bcc: Vec::new(),
+        identity_id: None,
+    };
+    let Some(choice) = choice else {
+        return Ok(own);
+    };
+    // `*@domain` names the addresses a wildcard identity covers, never one
+    // to send from (RFC 8621 §6).
+    if choice.email.trim_start().starts_with('*') {
+        return Err(SendError::InvalidSender);
+    }
+    let protocol = store
+        .account_protocol(account)
+        .map_err(|_| SendError::Storage)?
+        .ok_or(SendError::AccountNotFound)?;
+    if !matches!(protocol, mailcrane_store::Protocol::Jmap { .. }) {
+        return Ok(own);
+    }
+    let stored = store
+        .jmap_identities(account)
+        .map_err(|_| SendError::Storage)?;
+    if stored.is_empty() {
+        return Ok(Sender {
+            from: Address {
+                name: account_name,
+                email: choice.email.clone(),
+            },
+            identity_id: Some(choice.identity_id.clone()),
+            ..own
+        });
+    }
+    let found = stored
+        .iter()
+        .find(|i| i.identity_id == choice.identity_id && identity_covers(&i.email, &choice.email))
+        .or_else(|| {
+            stored
+                .iter()
+                .find(|i| i.email.eq_ignore_ascii_case(&choice.email))
+        })
+        .or_else(|| {
+            stored
+                .iter()
+                .find(|i| wildcard_matches(&i.email, &choice.email))
+        })
+        .ok_or(SendError::InvalidSender)?;
+    Ok(Sender {
+        from: Address {
+            name: Some(found.name.trim().to_owned())
+                .filter(|n| !n.is_empty())
+                .or(account_name),
+            email: choice.email.clone(),
+        },
+        reply_to: addresses(&found.reply_to),
+        bcc: addresses(&found.bcc),
+        identity_id: Some(found.identity_id.clone()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(id: &str, email: &str) -> StoredIdentity {
+        StoredIdentity {
+            identity_id: id.into(),
+            name: id.into(),
+            email: email.into(),
+            ..StoredIdentity::default()
+        }
+    }
+
+    fn list() -> Vec<StoredIdentity> {
+        vec![
+            identity("id-1", "alice@example.org"),
+            identity("id-admin", "admin@example.org"),
+            identity("id-admin-2", "Admin@example.org"),
+            identity("id-any", "*@example.com"),
+        ]
+    }
+
+    fn chosen(id: &str, email: &str) -> Option<ComposeIdentity> {
+        Some(ComposeIdentity {
+            identity_id: id.into(),
+            email: email.into(),
+        })
+    }
+
+    fn recipients(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// Criterion 4, red before #1661: a reply to a message sent to admin@
+    /// is sent as admin@, from To, Cc or Delivered-To, in any case, for
+    /// reply, reply all and forward. Of two with that address, the first.
+    #[test]
+    fn a_reply_defaults_to_the_identity_it_was_sent_to() {
+        for kind in [ReplyKind::Reply, ReplyKind::ReplyAll, ReplyKind::Forward] {
+            for to in [
+                recipients(&["bob@example.net", "ADMIN@example.org"]),
+                recipients(&["admin@EXAMPLE.org"]),
+            ] {
+                assert_eq!(
+                    default_identity(&list(), "alice@example.org", Some(kind), &to),
+                    chosen("id-admin", "admin@example.org"),
+                    "{kind:?} {to:?}"
+                );
+            }
+        }
+    }
+
+    /// Criterion 3, and 4 with no match: the account's address, else the
+    /// first; a wildcard is never the default as a literal address.
+    #[test]
+    fn a_new_message_or_unmatched_reply_uses_the_account_address() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            default_identity(&list(), "Alice@Example.org", None, &none),
+            chosen("id-1", "alice@example.org")
+        );
+        // A new message ignores the recipients.
+        assert_eq!(
+            default_identity(
+                &list(),
+                "alice@example.org",
+                None,
+                &recipients(&["admin@example.org"])
+            ),
+            chosen("id-1", "alice@example.org")
+        );
+        let to = recipients(&["bob@example.net"]);
+        assert_eq!(
+            default_identity(&list(), "alice@example.org", Some(ReplyKind::Reply), &to),
+            chosen("id-1", "alice@example.org")
+        );
+        let mut other_first = list();
+        other_first.rotate_left(3);
+        assert_eq!(
+            default_identity(&other_first, "carol@example.net", None, &none),
+            chosen("id-1", "alice@example.org"),
+            "the first that isn't a wildcard"
+        );
+        assert_eq!(
+            default_identity(&[], "alice@example.org", None, &none),
+            None
+        );
+    }
+
+    #[test]
+    fn the_signature_is_the_text_one_else_the_html_one_as_text() {
+        let mut i = identity("id-1", "alice@example.org");
+        assert_eq!(identity_signature(&i), "");
+        i.html_signature = "<p>Alice</p><script>x()</script>".into();
+        assert_eq!(identity_signature(&i), "Alice");
+        i.text_signature = "-- \nAlice A.".into();
+        assert_eq!(identity_signature(&i), "-- \nAlice A.");
+        let bcc = [mailcrane_store::IdentityAddress {
+            name: Some("Doe, J".into()),
+            email: "j@example.org".into(),
+        }];
+        assert_eq!(identity_entries(&bcc), vec!["\"Doe, J\" <j@example.org>"]);
+    }
+
+    /// Tricky input: under a wildcard, From is the matched address with
+    /// the wildcard's id; an exact identity beats it.
+    #[test]
+    fn a_wildcard_sends_from_the_matched_address() {
+        let to = recipients(&["Sales@Example.com"]);
+        assert_eq!(
+            default_identity(&list(), "alice@example.org", Some(ReplyKind::Reply), &to),
+            chosen("id-any", "Sales@Example.com")
+        );
+        let to = recipients(&["Sales@Example.com", "admin@example.org"]);
+        assert_eq!(
+            default_identity(&list(), "alice@example.org", Some(ReplyKind::Reply), &to),
+            chosen("id-admin", "admin@example.org"),
+            "an exact match anywhere wins over a wildcard"
+        );
+        let mut exact = list();
+        exact.push(identity("id-sales", "sales@example.com"));
+        let to = recipients(&["Sales@Example.com"]);
+        assert_eq!(
+            default_identity(&exact, "alice@example.org", Some(ReplyKind::Reply), &to),
+            chosen("id-sales", "sales@example.com"),
+            "an identity with the address itself wins over the wildcard"
+        );
+        assert!(!wildcard_matches("*@example.com", "@example.com"));
+        assert!(!wildcard_matches("admin@example.com", "admin@example.com"));
+    }
+}

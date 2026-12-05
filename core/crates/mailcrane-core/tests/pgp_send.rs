@@ -400,18 +400,39 @@ fn without_an_own_key_for_the_sender_nothing_is_sent() {
     let w = world(&["Grace Example <grace@example.org>"]);
     let mut d = draft(&["grace@example.org"], &[]);
     d.from = addr("someone-else@example.org");
-    assert!(matches!(protect(&w, &d, BOTH), Err(ProtectError::NoOwnKey)));
+    // No account to fall back to either (#1661): no own key at all.
+    let unknown = AccountId(w.account.0 + 1000);
+    let protect = |security| pgp::protect(&w.store, &w.kw, unknown, &d, security, NOW);
+    assert!(matches!(protect(BOTH), Err(ProtectError::NoOwnKey)));
     assert!(matches!(
-        protect(
-            &w,
-            &d,
-            Security {
-                sign: false,
-                encrypt: true
-            }
-        ),
+        protect(Security {
+            sign: false,
+            encrypt: true
+        }),
         Err(ProtectError::NoOwnKey)
     ));
+    assert!(matches!(
+        pgp::encrypt_to_self(&w.store, unknown, &d, NOW),
+        Err(ProtectError::NoOwnKey)
+    ));
+}
+
+/// #1661 review: sent from an identity alias with no key of its own, the
+/// message is signed with, and encrypted to, the account's key, so an
+/// encrypted reply that defaults to the alias can still be sent and saved.
+#[test]
+fn an_identity_alias_without_a_key_uses_the_accounts() {
+    let w = world(&["Grace Example <grace@example.org>"]);
+    let mut d = draft(&["grace@example.org"], &[]);
+    d.from = addr("admin@example.org");
+    let p = protect(&w, &d, BOTH).unwrap();
+    for reader in [dup(&w.others[0]), alice_secret()] {
+        let opened = open_as(&p.main, reader);
+        assert_eq!(opened.status.encryption, Encryption::Decrypted);
+    }
+    let copy = pgp::encrypt_to_self(&w.store, w.account, &d, NOW).unwrap();
+    let opened = open_as(&copy, alice_secret());
+    assert_eq!(opened.status.encryption, Encryption::Decrypted);
 }
 
 /// A v4 Ed25519 key with a Cv25519 encryption subkey, both made at `created` (Unix seconds),

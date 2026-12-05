@@ -157,6 +157,42 @@ fn prepare(
     if kind == ReplyKind::Forward && has_attachments {
         draft.forward_attachments_of = Some(message);
     }
+    // Sent as the identity the original was sent to (#1661): its To and Cc,
+    // and every Delivered-To, which an alias or forwarding address leaves
+    // out of them. The sender wrote those, but they only choose among the
+    // user's own identities.
+    let identities = store
+        .jmap_identities(folder.details.account_id)
+        .map_err(|_| ReplyError::Storage)?;
+    if !identities.is_empty() {
+        let mut original_recipients: Vec<String> = parsed
+            .to
+            .iter()
+            .chain(&parsed.cc)
+            .map(|a| a.email.clone())
+            .collect();
+        original_recipients.extend(mailcrane_mime::delivered_to(&raw).unwrap_or_default());
+        draft.identity = super::identity::default_identity(
+            &identities,
+            &account.details.email,
+            Some(kind),
+            &original_recipients,
+        );
+        if let (ReplyKind::ReplyAll, Some(chosen)) = (kind, &draft.identity) {
+            // Reply all leaves the address it is sent from out, as it does
+            // the account's own; a plain reply keeps To as `recipients`
+            // made it (a note to self goes back to self).
+            let not_own = |entry: &String| {
+                mailcrane_mime::parse_address_list(entry).map_or(true, |list| {
+                    !list
+                        .iter()
+                        .all(|a| a.email.eq_ignore_ascii_case(&chosen.email))
+                })
+            };
+            draft.to.retain(not_own);
+            draft.cc.retain(not_own);
+        }
+    }
     if encrypted {
         // A reply to an encrypted message is encrypted by default (#527).
         draft.security.encrypt = true;
@@ -224,6 +260,7 @@ fn draft_for(
         attachments: Vec::new(),
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     }
 }
 

@@ -398,6 +398,7 @@ async fn a_refused_upload_fails_that_send_not_the_account() {
         attachments: Vec::new(),
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     };
     let options = SendOptions {
         timeout: HANG_GUARD,
@@ -473,6 +474,7 @@ async fn sending_submits_and_files_the_message_in_sent() {
         attachments: Vec::new(),
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     };
     let options = SendOptions {
         timeout: HANG_GUARD,
@@ -546,6 +548,7 @@ async fn a_sender_without_an_identity_is_refused_clearly() {
         attachments: Vec::new(),
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     };
     let options = SendOptions {
         timeout: HANG_GUARD,
@@ -708,6 +711,7 @@ impl Sender {
             attachments: Vec::new(),
             forward_attachments_of: None,
             rich: None,
+            identity: None,
         }
     }
     fn options(&self) -> mailcrane_core::compose::SendOptions {

@@ -128,6 +128,9 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         attachments: attachments_in(raw),
         // A plain copy: encryption stays off, as it was when it was saved.
         security: Default::default(),
+        // Which identity isn't in the copy: compose picks the default.
+        identity_id: None,
+        identity_email: None,
     }
 }
 
@@ -333,12 +336,32 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         .ok_or(ChangeError::Refused { transient: false })?
         .details;
     let f = &draft.fields;
+    // The chosen identity's From and Reply-To (#1661), so changing it in
+    // compose rewrites the copy on the next save. One the account can no
+    // longer send as falls back to the account's address: the copy is
+    // still saved, and sending it checks again.
+    let choice = fields::identity_of_fields(f);
+    let sender = crate::compose::identity::sender(
+        store,
+        draft.account_id,
+        &account.display_name,
+        &account.email,
+        choice.as_ref(),
+    )
+    .or_else(|_| {
+        crate::compose::identity::sender(
+            store,
+            draft.account_id,
+            &account.display_name,
+            &account.email,
+            None,
+        )
+    })
+    .map_err(|_| ChangeError::Refused { transient: true })?;
     let message = OutgoingMessage {
         priority: crate::mime_priority(f.priority),
-        from: Address {
-            name: Some(account.display_name.trim().to_owned()).filter(|n| !n.is_empty()),
-            email: account.email,
-        },
+        from: sender.from,
+        reply_to: sender.reply_to,
         to: addresses(&f.to),
         cc: addresses(&f.cc),
         // Never written into the message (the builder leaves Bcc out); the
@@ -363,15 +386,17 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         autocrypt: None,
     };
     if f.security.encrypt {
-        return crate::pgp::encrypt_to_self(store, &message, now).map_err(|e| match e {
-            ProtectError::Pgp(crate::pgp::PgpError::Store(e)) => store_error(e),
-            // The key store couldn't be read: it may next time.
-            ProtectError::Pgp(_) => ChangeError::Refused { transient: true },
-            // Tried again with the backoff, so a key imported later uploads
-            // it without an edit.
-            ProtectError::NoOwnKey => ChangeError::Refused { transient: true },
-            // Too large or unbuildable: it waits for a change.
-            _ => ChangeError::Refused { transient: false },
+        return crate::pgp::encrypt_to_self(store, draft.account_id, &message, now).map_err(|e| {
+            match e {
+                ProtectError::Pgp(crate::pgp::PgpError::Store(e)) => store_error(e),
+                // The key store couldn't be read: it may next time.
+                ProtectError::Pgp(_) => ChangeError::Refused { transient: true },
+                // Tried again with the backoff, so a key imported later uploads
+                // it without an edit.
+                ProtectError::NoOwnKey => ChangeError::Refused { transient: true },
+                // Too large or unbuildable: it waits for a change.
+                _ => ChangeError::Refused { transient: false },
+            }
         });
     }
     // Too large or unbuildable: no retry will help.

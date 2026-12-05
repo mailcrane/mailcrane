@@ -183,6 +183,15 @@ fn insert(
     // Every compose field but the attachments, which are in `raw` with a
     // forward's original ones (#975). Encrypted: no plaintext at rest.
     let mut fields = crate::drafts::text_fields_of_compose(draft);
+    // The identity it is sent as (#1661): the one the build settled on,
+    // which a send checks against the server's list again.
+    if built.identity_id.is_none() {
+        fields.identity_id = None;
+        fields.identity_email = None;
+    } else {
+        fields.identity_id = built.identity_id.clone();
+        fields.identity_email = Some(built.envelope.from.clone());
+    }
     if encrypted {
         fields.body = String::new();
         fields.rich_json = None;
@@ -278,7 +287,8 @@ pub fn prepare(
                 },
                 message.raw,
             )
-            .with_bcc(bcc, before),
+            .with_bcc(bcc, before)
+            .with_identity(message.fields.identity_id),
         )),
         // Recorded as a send that failed this way: a sign-out (#766) keeps it
         // queued with the reason, not as an attempt; a temporary error (no

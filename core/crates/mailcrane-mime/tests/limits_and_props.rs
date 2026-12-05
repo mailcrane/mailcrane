@@ -118,6 +118,11 @@ proptest! {
     fn arbitrary_bytes_never_panic_and_are_fast(bytes in proptest::collection::vec(any::<u8>(), 0..65536)) {
         let start = Instant::now();
         let _ = parse_message(&bytes);
+        // #1661: Delivered-To is read from the same untrusted header.
+        if let Ok(list) = mailcrane_mime::delivered_to(&bytes) {
+            prop_assert!(list.len() <= 16);
+            prop_assert!(list.iter().all(|a| !a.chars().any(char::is_control)));
+        }
         // A hang guard per case; the linear-growth tests are the oracle (#673).
         prop_assert!(start.elapsed() < Duration::from_secs(10));
     }

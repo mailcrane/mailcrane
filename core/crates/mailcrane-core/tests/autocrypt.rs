@@ -965,6 +965,7 @@ fn a_sent_message_carries_the_header_when_the_account_has_a_key() {
         forward_attachments_of: None,
         rich: None,
         priority: mailcrane_mime::Priority::Normal,
+        identity: None,
     };
     let alice = seat("alice@example.org");
     let built =

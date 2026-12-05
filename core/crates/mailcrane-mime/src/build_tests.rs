@@ -16,6 +16,7 @@ fn draft() -> OutgoingMessage {
         to: vec![addr(None, "bob@example.net")],
         cc: vec![],
         bcc: vec![],
+        reply_to: vec![],
         subject: "Lunch".into(),
         body_text: "Hello Bob,\nsee you at noon.\n".into(),
         encoding: TransferEncoding::QuotedPrintable,
@@ -794,4 +795,23 @@ fn pgp_wrappers_match_golden_fixtures() {
         let want = std::fs::read(&path).expect("fixture exists");
         assert_eq!(text(&built), text(&want), "{name}");
     }
+}
+
+/// RFC 5322 §3.6.2: an identity's Reply-To (#1661) is written; an address
+/// that isn't an addr-spec is left out, and none writes nothing.
+#[test]
+fn reply_to_is_written_and_bad_addresses_left_out() {
+    let mut d = draft();
+    d.reply_to = vec![
+        addr(Some("Desk"), "desk@example.org"),
+        addr(None, "not an address"),
+        addr(None, "a@b\r\nBcc: x@example.net"),
+    ];
+    let head = header_block(&build(&d));
+    assert!(
+        head.contains("\r\nReply-To: Desk <desk@example.org>\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains("not an address") && !head.contains("x@example.net"));
+    assert!(!text(&build(&draft())).contains("Reply-To"));
 }

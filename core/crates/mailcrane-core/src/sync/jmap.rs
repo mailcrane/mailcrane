@@ -68,6 +68,9 @@ pub struct JmapSyncer<'a> {
     auth: Auth,
     config: ClientConfig,
     sync: SyncConfig,
+    /// The identities were refreshed in this syncer's job: one
+    /// `Identity/changes` per sync, not one per step (#1661).
+    identities_refreshed: bool,
 }
 
 impl<'a> JmapSyncer<'a> {
@@ -90,6 +93,7 @@ impl<'a> JmapSyncer<'a> {
             auth,
             config,
             sync,
+            identities_refreshed: false,
         })
     }
 
@@ -203,10 +207,56 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// Lists the account's mailboxes and saves them as folders, keeping each
-    /// folder's sync state. Returns the inbox, if there is one.
+    /// folder's sync state, then brings the identities up to date (#1661).
+    /// Returns the inbox, if there is one.
     pub async fn refresh_mailboxes(&mut self) -> Result<Option<FolderId>, SyncError> {
         let result = self.refresh_inner().await;
-        self.report(result)
+        let result = self.report(result)?;
+        // Never fails mail sync: compose keeps the identities it has.
+        if let Err(error) = self.refresh_identities().await {
+            tracing::warn!(kind = ?error.kind(), "JMAP identities not refreshed");
+        }
+        Ok(result)
+    }
+
+    /// Brings the stored identities (RFC 8621 §6) up to date (#1661): the
+    /// changes since the stored state (RFC 8620 §5.2), or the whole list
+    /// when there is none or the server can't say. A push naming `Identity`
+    /// leads here through the inbox sync it wakes. A session without the
+    /// submission capability can't send, so the account keeps none.
+    pub async fn refresh_identities(&mut self) -> Result<(), SyncError> {
+        self.identities_refreshed = true;
+        if !self.session.submission {
+            self.store.clear_jmap_identities(self.account)?;
+            return Ok(());
+        }
+        let since = self.store.jmap_identity_state(self.account)?;
+        let update = mailcrane_jmap::refresh_identities(
+            &self.session,
+            &self.auth,
+            &self.config,
+            since.as_deref(),
+        )
+        .await?;
+        let state = update.state().to_owned();
+        if since.as_deref() == Some(state.as_str()) {
+            return Ok(());
+        }
+        let change = match update {
+            mailcrane_jmap::IdentityUpdate::Full(list) => mailcrane_store::IdentityChange::Full(
+                list.list.into_iter().map(stored_identity).collect(),
+            ),
+            mailcrane_jmap::IdentityUpdate::Changes {
+                changed, destroyed, ..
+            } => mailcrane_store::IdentityChange::Changes {
+                changed: changed.into_iter().map(stored_identity).collect(),
+                destroyed,
+            },
+        };
+        // False for an account removed meanwhile: nothing was written.
+        self.store
+            .apply_jmap_identities(self.account, &change, &state)?;
+        Ok(())
     }
 
     /// Brings the folder up to date: the account's changes since the last
@@ -214,7 +264,22 @@ impl<'a> JmapSyncer<'a> {
     /// how many rows were stored or changed.
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         let result = self.sync_inner(folder).await;
-        self.report(result)
+        let stored = self.report(result)?;
+        // A push (an `Identity` change among them) and the periodic check
+        // sync the inbox, so its sync follows the identities too (#1661):
+        // one `Identity/changes` call. Never fails mail sync.
+        let is_inbox = self
+            .store
+            .get_folder(folder)
+            .ok()
+            .flatten()
+            .is_some_and(|f| f.details.role == Some(FolderRole::Inbox));
+        if is_inbox && !self.identities_refreshed {
+            if let Err(error) = self.refresh_identities().await {
+                tracing::warn!(kind = ?error.kind(), "JMAP identities not refreshed");
+            }
+        }
+        Ok(stored)
     }
 
     /// Stores up to `count` emails older than the ones the folder has.
@@ -1424,6 +1489,24 @@ impl<'a> JmapSyncer<'a> {
 }
 
 /// The sender's priority from a JMAP email's header values (#264).
+/// An identity as the store keeps it.
+fn stored_identity(i: mailcrane_jmap::Identity) -> mailcrane_store::StoredIdentity {
+    let address = |a: mailcrane_jmap::JmapAddress| mailcrane_store::IdentityAddress {
+        name: a.name,
+        email: a.email,
+    };
+    mailcrane_store::StoredIdentity {
+        identity_id: i.id,
+        name: i.name,
+        email: i.email,
+        reply_to: i.reply_to.into_iter().map(address).collect(),
+        bcc: i.bcc.into_iter().map(address).collect(),
+        text_signature: i.text_signature,
+        html_signature: i.html_signature,
+        may_delete: i.may_delete,
+    }
+}
+
 fn jmap_priority(e: &JmapEmail) -> mailcrane_store::Priority {
     let [x, importance, priority] = &e.priority_headers;
     crate::convert_priority(mailcrane_mime::priority_of(

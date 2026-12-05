@@ -225,9 +225,16 @@ pub fn protect(
         return Ok(None);
     }
     let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
+    // The key for From; for an identity address with none of its own (an
+    // alias, #1661), the account's.
+    let account_own = super::autocrypt::own_address(store, account).ok().flatten();
     let own_for = |test: fn(&Usable) -> bool| {
         let fit: Vec<&Usable> = rows.iter().filter(|u| test(u)).collect();
-        newest_for(&fit, &draft.from.email, true)
+        newest_for(&fit, &draft.from.email, true).or_else(|| {
+            account_own
+                .as_deref()
+                .and_then(|own| newest_for(&fit, own, true))
+        })
     };
     // Unwraps the signing key, which may ask for the screen lock: only once everything else
     // that can refuse the send has been checked.
@@ -408,12 +415,21 @@ pub fn protect(
 /// the draft on the device rather than upload it in the clear.
 pub fn encrypt_to_self(
     store: &Store,
+    account: AccountId,
     draft: &OutgoingMessage,
     now: i64,
 ) -> Result<Vec<u8>, ProtectError> {
     let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
     let fit: Vec<&Usable> = rows.iter().filter(|u| u.encrypt).collect();
-    let own = newest_for(&fit, &draft.from.email, true).ok_or(ProtectError::NoOwnKey)?;
+    // From's own key, else the account's (an identity alias, #1661).
+    let own = newest_for(&fit, &draft.from.email, true)
+        .or_else(|| {
+            super::autocrypt::own_address(store, account)
+                .ok()
+                .flatten()
+                .and_then(|own| newest_for(&fit, &own, true))
+        })
+        .ok_or(ProtectError::NoOwnKey)?;
     let mut parts = build_parts(draft)?;
     protect_subject(&mut parts);
     if parts.entity.len() > MAX_ENCRYPT_BYTES {
