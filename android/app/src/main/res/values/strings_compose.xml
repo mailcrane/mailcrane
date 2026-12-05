@@ -19,6 +19,8 @@
     <string name="outbox_failed_no_server">Not sent: this account is kept on this device only and has no mail server.</string>
     <!-- Compose: From is an account kept on this device only ("Load test mail"), so Send is off; also the error if sending from it was tried (#1493). -->
     <string name="compose_error_no_server">This account is kept on this device only and has no mail server, so it can’t send. Send from one of your mail accounts instead.</string>
+    <!-- Compose: From is the only account, kept on this device only ("Load test mail"), so Send is off and there is no other account to pick (#1493). -->
+    <string name="compose_no_server_add_account">This account is kept on this device only and has no mail server, so it can’t send. Add a mail account to send.</string>
     <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
     <string name="compose_title_reply">Reply</string>
     <string name="compose_title_reply_all">Reply all</string>

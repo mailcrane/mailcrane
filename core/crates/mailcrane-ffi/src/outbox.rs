@@ -227,9 +227,19 @@ pub(crate) async fn send_via_outbox_with(
             })
         }
         Err(NotPrepared::Recorded(outcome)) => outcome,
-        Err(NotPrepared::Error(e)) => {
-            delete_quietly(db_path, id);
-            return Err(e.into());
+        Err(NotPrepared::Error(e)) if delete_quietly(db_path, id) => return Err(e.into()),
+        Err(NotPrepared::Unrecorded(_)) if delete_quietly(db_path, id) => {
+            return Err(core::SendError::Storage.into())
+        }
+        // Still in the outbox (it couldn't be taken back): the background
+        // sender tries it, so compose must not keep a copy to send again
+        // (#1493 review).
+        Err(NotPrepared::Error(_) | NotPrepared::Unrecorded(_)) => {
+            return Ok(SendResult {
+                rejected: Vec::new(),
+                queued: true,
+                partly_failed: false,
+            })
         }
     };
     match outcome {
@@ -438,6 +448,8 @@ pub(crate) async fn send_outbox_with(
             // an OAuth token could be had (#1493). The rest would wait the
             // same way.
             Err(NotPrepared::Recorded(SendOutcome::Queued { .. })) => break,
+            // Claimed, but the store couldn't record why (#1493 review).
+            Err(NotPrepared::Unrecorded(_)) => return Err(failed(events::SyncErrorKind::Storage)),
             // Claimed elsewhere, or failed for good (recorded already).
             Ok(None) | Err(_) => continue,
         };

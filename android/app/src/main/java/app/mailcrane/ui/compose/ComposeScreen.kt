@@ -268,7 +268,13 @@ fun ComposeContent(
             // Why Send is off: From has no server (#1493). Not dismissable; it holds while From is that account.
             if (state.fromHasNoServer) {
                 Text(
-                    stringResource(R.string.compose_error_no_server),
+                    stringResource(
+                        if (state.sendableAccounts.isEmpty()) {
+                            R.string.compose_no_server_add_account
+                        } else {
+                            R.string.compose_error_no_server
+                        },
+                    ),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier =

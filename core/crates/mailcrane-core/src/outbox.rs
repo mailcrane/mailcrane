@@ -220,16 +220,18 @@ pub enum SendOutcome {
 }
 
 /// Why [`prepare`] gave nothing to send.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum NotPrepared {
-    /// It failed before it could record anything (the store); the message
-    /// is as it was, or left for [`recover_interrupted`] if it was claimed.
+    /// The store failed before the claim; the message is as it was.
     Error(SendError),
     /// The account's server or credentials couldn't be had once it was
     /// claimed. [`record`] took that like a failed send: temporary errors
     /// (offline before an OAuth token could be had) keep it queued with
     /// back-off, the rest fail it, a sign-out keeps it waiting (#766, #1493).
     Recorded(SendOutcome),
+    /// Claimed, but recording why it couldn't be sent failed: it stays
+    /// `sending` until [`recover_interrupted`] (#1493 review).
+    Unrecorded(StoreError),
 }
 
 /// Claims queued message `id` and gets it ready to send. `Ok(None)` if it
@@ -284,7 +286,7 @@ pub fn prepare(
         // failing it for good (#1493); the rest fail it.
         Err(error) => Err(match record(store, id, Err(error), now) {
             Ok(outcome) => NotPrepared::Recorded(outcome),
-            Err(_) => NotPrepared::Error(SendError::Storage),
+            Err(e) => NotPrepared::Unrecorded(e),
         }),
     }
 }
@@ -425,6 +427,7 @@ pub async fn send_one(
         Ok(None) => return Ok(None),
         Err(NotPrepared::Recorded(outcome)) => return Ok(Some(outcome)),
         Err(NotPrepared::Error(error)) => return Ok(Some(SendOutcome::Failed { error })),
+        Err(NotPrepared::Unrecorded(e)) => return Err(e),
     };
     let attempt = send_prepared_attempt(prepared, |position, delivered| {
         mark_copy_done(store, id, position, delivered)
