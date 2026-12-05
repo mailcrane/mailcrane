@@ -915,8 +915,9 @@ fn android_release(ctx: &Ctx) -> Result<Outcome, Error> {
 
 /// Each APK must package its own core: a debug APK built after a release
 /// build once shipped the release core and crashed at launch (#71 review).
-/// Release, then debug again, in that order, so the debug APK CI uploads is
-/// the one checked.
+/// Release, then debug again, in that order: a debug build that follows a
+/// release build must still package the debug core, and only that order
+/// checks it, so keep the second debug build.
 fn apk_checks(dir: &Path, wrapper: &str) -> Result<Outcome, Error> {
     for task in ["assembleRelease", "assembleDebug"] {
         if let Some(failed) = gradle_run(dir, wrapper, &[task])? {
