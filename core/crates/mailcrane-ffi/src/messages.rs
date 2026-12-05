@@ -2504,7 +2504,7 @@ b@example.net"
             .into_iter()
             .map(|m| (m.id, m.snippet))
             .collect::<Vec<_>>();
-        found.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        found.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
         let found: Vec<_> = found.into_iter().map(|(_, s)| s).collect();
         assert_eq!(found, want, "search_messages");
     }
