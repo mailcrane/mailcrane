@@ -156,7 +156,12 @@ impl<'a> JmapSyncer<'a> {
     pub async fn delete_folder(&mut self, folder: &Folder) -> Result<(), FolderAdminError> {
         let mailbox = self.mailbox_of(folder.id)?;
         mailcrane_jmap::destroy_mailbox(&self.session, &self.auth, &self.config, &mailbox).await?;
-        self.store.delete_folder(folder.id)?;
+        let dropped = self
+            .store
+            .delete_folder_reporting(folder.id)?
+            .unwrap_or_default();
+        // Moves queued into it are undone and reported (#1430).
+        crate::actions::report_moves_dropped(self.listener, self.account, dropped);
         Ok(())
     }
 
@@ -328,6 +333,12 @@ impl<'a> JmapSyncer<'a> {
                     on: false,
                 }),
                 OpKind::Expunge => Some(EmailAction::Destroy),
+                // Queued only for an IMAP move's steps (#1435): a JMAP move
+                // is one `Email/set`. Dropped below, unreported.
+                OpKind::Undelete => {
+                    tracing::warn!(op = op.id.0, "undelete queued on a JMAP account; dropped");
+                    None
+                }
                 OpKind::Move => {
                     let from = self.store.jmap_mailbox(op.folder_id)?;
                     let to = match op.dest_folder_id {
@@ -511,12 +522,14 @@ impl<'a> JmapSyncer<'a> {
                                 );
                                 report.failed = report.failed.saturating_add(1);
                                 counted_failed = true;
-                                self.listener.on_event(CoreEvent::ActionFailed {
-                                    account_id: self.account,
-                                    action: crate::actions::action_kind(op.kind),
-                                    message_ids: not_applied,
-                                    reason: crate::events::SyncErrorKind::Protocol,
-                                });
+                                if let Some(action) = crate::actions::user_action(op.kind) {
+                                    self.listener.on_event(CoreEvent::ActionFailed {
+                                        account_id: self.account,
+                                        action,
+                                        message_ids: not_applied,
+                                        reason: crate::events::SyncErrorKind::Protocol,
+                                    });
+                                }
                             }
                         }
                         refused.retain(|m| !unconfirmed.contains(m));
@@ -533,12 +546,14 @@ impl<'a> JmapSyncer<'a> {
                         self.listener.on_event(CoreEvent::MessagesChanged {
                             folder_id: op.folder_id,
                         });
-                        self.listener.on_event(CoreEvent::ActionFailed {
-                            account_id: self.account,
-                            action: crate::actions::action_kind(op.kind),
-                            message_ids: undone,
-                            reason: crate::events::SyncErrorKind::Protocol,
-                        });
+                        if let Some(action) = crate::actions::user_action(op.kind) {
+                            self.listener.on_event(CoreEvent::ActionFailed {
+                                account_id: self.account,
+                                action,
+                                message_ids: undone,
+                                reason: crate::events::SyncErrorKind::Protocol,
+                            });
+                        }
                     }
                     self.store.complete_op(op.id, expunged)?;
                     report.done = report.done.saturating_add(1);
@@ -552,6 +567,9 @@ impl<'a> JmapSyncer<'a> {
                 }
                 Err(e) => {
                     let reverted = self.store.fail_op(op.id)?;
+                    let Some(action) = crate::actions::user_action(op.kind) else {
+                        continue;
+                    };
                     tracing::warn!(kind = ?op.kind, "JMAP server refused a message action; undone");
                     report.failed = report.failed.saturating_add(1);
                     self.listener.on_event(CoreEvent::MessagesChanged {
@@ -559,7 +577,7 @@ impl<'a> JmapSyncer<'a> {
                     });
                     self.listener.on_event(CoreEvent::ActionFailed {
                         account_id: self.account,
-                        action: crate::actions::action_kind(op.kind),
+                        action,
                         message_ids: reverted,
                         reason: e.map_or(crate::events::SyncErrorKind::Protocol, |e| {
                             SyncError::from(e).kind()
@@ -1109,6 +1127,9 @@ impl<'a> JmapSyncer<'a> {
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
             // Its queued changes were keyed by the rows just forgotten (#517).
             for op in dropped {
+                let Some(action) = crate::actions::user_action(op.kind) else {
+                    continue;
+                };
                 tracing::warn!(
                     folder = folder.0,
                     kind = ?op.kind,
@@ -1116,7 +1137,7 @@ impl<'a> JmapSyncer<'a> {
                 );
                 self.listener.on_event(CoreEvent::ActionFailed {
                     account_id: self.account,
-                    action: crate::actions::action_kind(op.kind),
+                    action,
                     message_ids: op.message_ids,
                     reason: crate::events::SyncErrorKind::FolderReset,
                 });

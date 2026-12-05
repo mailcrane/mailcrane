@@ -126,7 +126,8 @@ pub async fn replay(
                     )?
                     .unwrap_or_default();
                 reset.push(op.folder_id);
-                report.failed = report.failed.saturating_add(dropped.len());
+                let reported = dropped.iter().filter(|op| user_action(op.kind).is_some());
+                report.failed = report.failed.saturating_add(reported.count());
                 report_folder_reset(listener, account, op.folder_id, dropped);
             }
             Err(error) if error.is_transient() => {
@@ -139,6 +140,16 @@ pub async fn replay(
             }
             Err(error) => {
                 let reverted = store.fail_op(op.id)?;
+                // Queued by the store, not the user (#1435): dropped with a
+                // log line only, and the message stays as the server has it (#1565).
+                let Some(action) = user_action(op.kind) else {
+                    tracing::warn!(
+                        op = op.id.0,
+                        code = error_code(&error),
+                        "undelete refused by the server; dropped"
+                    );
+                    continue;
+                };
                 tracing::warn!(kind = ?op.kind, "message action refused by the server; undone");
                 report.failed = report.failed.saturating_add(1);
                 listener.on_event(CoreEvent::MessagesChanged {
@@ -146,7 +157,7 @@ pub async fn replay(
                 });
                 listener.on_event(CoreEvent::ActionFailed {
                     account_id: account,
-                    action: action_kind(op.kind),
+                    action,
                     message_ids: reverted,
                     reason: reason(&error),
                 });
@@ -180,6 +191,17 @@ pub async fn replay(
 /// queued and the folder not reset, so the next replay or sync tries again;
 /// a local database error is returned as `ImapError::Store`. Returns how
 /// many actions were finished.
+///
+/// What an unfinished message is left as on the server, pinned by tests
+/// (#1436); nothing is expunged in any of them:
+/// - a move that only copied (step 1): in both folders, unflagged, and
+///   listed in both here;
+/// - a move or delete that already flagged its source (step 2): flagged
+///   `\Deleted` in the old folder, hidden there here; a move's copy is
+///   listed in its new folder. Another client's expunge removes the flagged
+///   original; for a move the copy remains, for a delete that was the
+///   user's intent;
+/// - several flagged matches: every one stays flagged, none is expunged.
 pub(crate) async fn finish_half_done(
     store: &Store,
     session: &mut Session,
@@ -297,6 +319,15 @@ pub(crate) fn report_folder_reset(
 ) {
     listener.on_event(CoreEvent::FolderChanged { folder_id: folder });
     for op in dropped {
+        // An undelete queued by the store goes with its stale UIDs (#1435);
+        // the message may stay flagged deleted on the server (#1565).
+        let Some(action) = user_action(op.kind) else {
+            tracing::warn!(
+                folder = folder.0,
+                "undelete dropped: the folder was refreshed from the server"
+            );
+            continue;
+        };
         let reason = if op.half_done() {
             tracing::warn!(
                 folder = folder.0,
@@ -314,15 +345,60 @@ pub(crate) fn report_folder_reset(
         };
         listener.on_event(CoreEvent::ActionFailed {
             account_id: account,
-            action: action_kind(op.kind),
+            action,
             message_ids: op.message_ids,
             reason,
         });
     }
 }
 
-pub(crate) fn action_kind(kind: OpKind) -> ActionKind {
-    match kind {
+/// Tells the app that moves queued into a folder that was removed (deleted
+/// here, or gone from the server's folder list) were undone and dropped
+/// (#1430): per move, its messages show again in their own folder. A move
+/// that was partly done on the server is reported as unfinished
+/// (`FolderResetUnfinished`), any other as `NotFound`. Only moves come
+/// here; anything else (an [`OpKind::Undelete`] in the removed folder
+/// itself cascades away, not through this) isn't reported.
+pub fn report_moves_dropped(
+    listener: &dyn EventListener,
+    account: AccountId,
+    dropped: Vec<DroppedOp>,
+) {
+    for op in dropped {
+        let Some(action) = user_action(op.kind) else {
+            continue;
+        };
+        if op.message_ids.is_empty() {
+            continue;
+        }
+        let reason = if op.half_done() {
+            SyncErrorKind::FolderResetUnfinished
+        } else {
+            SyncErrorKind::NotFound
+        };
+        tracing::warn!(
+            folder = op.folder_id.0,
+            kind = ?op.kind,
+            step = op.step,
+            "queued move dropped: its destination folder was removed"
+        );
+        listener.on_event(CoreEvent::MessagesChanged {
+            folder_id: op.folder_id,
+        });
+        listener.on_event(CoreEvent::ActionFailed {
+            account_id: account,
+            action,
+            message_ids: op.message_ids,
+            reason,
+        });
+    }
+}
+
+/// The user's action an op carries out; `None` for an
+/// [`OpKind::Undelete`], which the store queues itself (#1435) and is
+/// never reported.
+pub(crate) fn user_action(kind: OpKind) -> Option<ActionKind> {
+    Some(match kind {
         OpKind::MarkRead => ActionKind::MarkRead,
         OpKind::MarkUnread => ActionKind::MarkUnread,
         OpKind::Flag => ActionKind::Flag,
@@ -330,7 +406,8 @@ pub(crate) fn action_kind(kind: OpKind) -> ActionKind {
         OpKind::Move => ActionKind::Move,
         OpKind::Expunge => ActionKind::Delete,
         OpKind::AddKeyword(_) | OpKind::RemoveKeyword(_) => ActionKind::ColourFlag,
-    }
+        OpKind::Undelete => return None,
+    })
 }
 
 fn reason(error: &ChangeError) -> SyncErrorKind {
@@ -424,6 +501,15 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
             delete_for_good(store, session, op, &uids).await
         }
         OpKind::Expunge => delete_for_good(store, session, op, &uids).await,
+        // A half-done move into a folder since removed (#1435): `UID STORE
+        // -FLAGS.SILENT (\Deleted)` (RFC 9051 §6.4.6), so no expunge
+        // destroys the only copy left. UIDs gone already are no error.
+        OpKind::Undelete => {
+            session
+                .uid_store_flag(&uids, SystemFlag::Deleted, false)
+                .await?;
+            Ok(Outcome::Done { expunged: false })
+        }
         // `UID STORE +FLAGS ($labelN)` / `-FLAGS` (#262; RFC 9051 §6.4.6 STORE,
         // §2.3.2 keywords): only the five fixed atoms, so no keyword text from
         // outside reaches the command. `+FLAGS` is always sent (#1039): on a

@@ -30,6 +30,10 @@ pub enum OpKind {
     AddKeyword(ColourLabel),
     /// Clear a colour flag's keyword (#262).
     RemoveKeyword(ColourLabel),
+    /// Clear `\Deleted` on messages a half-done move had flagged, when the
+    /// move's destination folder was removed (#1435). Queued by the store
+    /// only, never by the user: no Undo, no report.
+    Undelete,
 }
 
 /// A colour flag (#262): Thunderbird's tag keywords `$label1` to `$label5`
@@ -87,6 +91,7 @@ impl OpKind {
             Self::Expunge => "expunge",
             Self::AddKeyword(_) => "keyword_add",
             Self::RemoveKeyword(_) => "keyword_remove",
+            Self::Undelete => "undelete",
         }
     }
 
@@ -113,6 +118,7 @@ impl OpKind {
                 "unflag" => Self::Unflag,
                 "move" => Self::Move,
                 "expunge" => Self::Expunge,
+                "undelete" => Self::Undelete,
                 _ => return Err(corrupt()),
             },
         })
@@ -127,7 +133,7 @@ impl OpKind {
             Self::Unflag => Some(Self::Flag),
             Self::AddKeyword(l) => Some(Self::RemoveKeyword(l)),
             Self::RemoveKeyword(l) => Some(Self::AddKeyword(l)),
-            Self::Move | Self::Expunge => None,
+            Self::Move | Self::Expunge | Self::Undelete => None,
         }
     }
 }
@@ -362,7 +368,8 @@ fn apply_and_queue_in_tx(
 fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<FolderId>, StoreError> {
     // Only an action queued for the message the row holds now: row ids are
     // reused, so an older action may name an id that is another message
-    // now (#503).
+    // now (#503). Never an undelete: the store queued it, not the user
+    // (#1435), and undoing it would leave `\Deleted` on the server.
     let latest: Option<(i64, String, i64, u32)> = tx
         .query_row(
             &format!(
@@ -370,7 +377,8 @@ fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<Folde
                  JOIN pending_op_messages pm ON pm.op_id = o.id \
                  JOIN messages m ON m.id = pm.message_id \
                    AND m.folder_id = o.folder_id AND m.uid = pm.uid \
-                 WHERE pm.message_id = ?1 ORDER BY o.id DESC LIMIT 1"
+                 WHERE pm.message_id = ?1 AND o.kind <> 'undelete' \
+                 ORDER BY o.id DESC LIMIT 1"
             ),
             params![message.0],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -1061,6 +1069,9 @@ fn apply_local(
         OpKind::Flag => "flagged = 1",
         OpKind::Unflag => "flagged = 0",
         OpKind::Move | OpKind::Expunge => "hidden = 1",
+        // The server's `\Deleted` goes too once replayed; until then a queued
+        // op holds back the server's flags (#632).
+        OpKind::Undelete => "deleted = 0",
         OpKind::AddKeyword(label) | OpKind::RemoveKeyword(label) => {
             let add = matches!(kind, OpKind::AddKeyword(_));
             let n = tx.execute(
@@ -1277,6 +1288,13 @@ fn revert_local(
     }
     match kind.opposite() {
         Some(opposite) => apply_local(tx, opposite, folder, m),
+        // Nothing to undo here: the row keeps `deleted = 0`, and the server's
+        // flags come back with the next sync once the op is gone (#1435).
+        None if kind == OpKind::Undelete => Ok(tx.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM messages {SAME_MESSAGE})"),
+            params![m.message_id.0, folder.0, m.uid],
+            |r| r.get(0),
+        )?),
         None => {
             let n = tx.execute(
                 &format!("UPDATE messages SET hidden = 0 {SAME_MESSAGE}"),
@@ -1300,15 +1318,24 @@ fn op_folder(tx: &Transaction<'_>, op: OpId) -> Result<Option<(OpKind, FolderId)
         .transpose()
 }
 
-/// A queued action dropped because its folder was refreshed from the server
-/// (#517, #541): its `UIDVALIDITY` changed, or a JMAP server couldn't say
-/// what changed. Its UIDs or rows may name other messages now, so it can't
-/// be applied as it is.
+/// A queued action dropped without being carried out, so the user can be
+/// told:
+/// - its folder was refreshed from the server (#517, #541): its
+///   `UIDVALIDITY` changed, or a JMAP server couldn't say what changed. Its
+///   UIDs or rows may name other messages now, so it can't be applied as it
+///   is;
+/// - or it moved mail into a folder that was removed (#1430): deleted here,
+///   or gone from the server's folder list. Its messages show again in
+///   their own folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DroppedOp {
     /// What the action was.
     pub kind: OpKind,
-    /// The local rows it was applied to (gone with the folder's reset).
+    /// The folder its messages are in (the source of a move).
+    pub folder_id: FolderId,
+    /// The local rows it was applied to: for a folder refresh, gone with the
+    /// reset; for a removed destination, the rows shown again (not a row
+    /// that holds another message now, #503).
     pub message_ids: Vec<MessageId>,
     /// How far a multi-command action had got on the server (see
     /// [`PendingOp::step`]); 0 if it hadn't started.
@@ -1377,8 +1404,73 @@ pub(crate) fn take_folder_ops(
         delete_op(tx, OpId(id))?;
         dropped.push(DroppedOp {
             kind,
+            folder_id: folder,
             message_ids,
             step: narrow(step, "step")?,
+        });
+    }
+    Ok(dropped)
+}
+
+/// The step of a move without `MOVE` (and of an expunge) once `\Deleted`
+/// is set on the source (the replay's `STEP_FLAGGED_DELETED`).
+const STEP_FLAGGED_DELETED: u8 = 2;
+
+/// Removes every queued move *into* `folder`, inside `tx`, before the folder
+/// itself goes (#1430): each is undone as [`Store::fail_op`] undoes a
+/// refused one (its messages show again in their own folder), dropped, and
+/// returned, oldest first, so the user can be told. Without this the
+/// `dest_folder_id` cascade would drop it with its messages left hidden.
+///
+/// A move that had already set `\Deleted` on its source (no `MOVE`, step
+/// 2) also queues an [`OpKind::Undelete`] of the messages shown again, in
+/// their folder, so no later expunge destroys the only copy left: the copy
+/// went with the destination (#1435). A move that only copied needs
+/// nothing: the copy went with the folder.
+pub(crate) fn take_ops_into(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+) -> Result<Vec<DroppedOp>, StoreError> {
+    let now = unix_now();
+    let ops: Vec<(i64, i64, String, i64, i64)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id, account_id, {KIND}, folder_id, step FROM pending_ops \
+             WHERE dest_folder_id = ?1 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(params![folder.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mut dropped = Vec::with_capacity(ops.len());
+    for (id, account, kind, source, step) in ops {
+        let kind = OpKind::parse(&kind)?;
+        let source = FolderId(source);
+        let step: u8 = narrow(step, "step")?;
+        let mut shown = Vec::new();
+        for m in load_messages(tx, OpId(id))? {
+            if revert_local(tx, id, kind, source, m)? {
+                shown.push(m);
+            }
+        }
+        delete_op(tx, OpId(id))?;
+        if kind == OpKind::Move && step >= STEP_FLAGGED_DELETED && !shown.is_empty() {
+            apply_and_queue_in_tx(
+                tx,
+                AccountId(account),
+                OpKind::Undelete,
+                source,
+                None,
+                &shown,
+                now,
+                now,
+            )?;
+        }
+        dropped.push(DroppedOp {
+            kind,
+            folder_id: source,
+            message_ids: shown.iter().map(|m| m.message_id).collect(),
+            step,
         });
     }
     Ok(dropped)

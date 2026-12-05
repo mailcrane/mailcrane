@@ -400,7 +400,8 @@ mod bare_tests {
 
 /// Lists the account's folders on `session` and saves them, keeping each
 /// folder's sync state. Sends `FolderChanged` for each folder gone from the
-/// server (#323), so the apps re-read the list and leave it if it was open.
+/// server (#323), so the apps re-read the list and leave it if it was open,
+/// then reports the moves queued into those folders, undone (#1430).
 /// On failure the saved folders are unchanged. The caller logs out, and
 /// finds the inbox with [`inbox_of`].
 pub async fn refresh_folders(
@@ -424,6 +425,7 @@ pub async fn refresh_folders(
     for folder in saved.removed {
         listener.on_event(CoreEvent::FolderChanged { folder_id: folder });
     }
+    crate::actions::report_moves_dropped(listener, account, saved.dropped);
     Ok(())
 }
 
