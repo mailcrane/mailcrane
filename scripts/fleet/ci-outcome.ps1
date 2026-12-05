@@ -15,23 +15,32 @@ upper case); the comparisons ignore case. With no jobs given, the run's own conc
 #>
 
 $CiFailedConclusions = @('failure', 'timed_out', 'startup_failure')
-# ci.yml's jobs that aren't builds: ci-ok repeats the others' result; the labeller (#960), auto-ready and the
-# cancel-on-<job> jobs (#1108; fast-fail before them, kept for older runs) can fail without the code being
-# wrong, so their failure never makes a run a CI failure, and their cancel is never a cancelled build.
-$CiHelperJobs = @('ci-ok', 'label', 'fast-fail', 'auto-ready')
+# ci.yml's jobs that aren't builds: ci-ok repeats the others' result, and ready-gate (#1616) all but the
+# Windows jobs'; the labeller (#960), auto-ready and the cancel-on-<job> jobs (#1108; fast-fail before them,
+# kept for older runs) can fail without the code being wrong, so their failure never makes a run a CI
+# failure, and their cancel is never a cancelled build.
+$CiHelperJobs = @('ci-ok', 'ready-gate', 'label', 'fast-fail', 'auto-ready')
+# The summary jobs: they fail whenever a build job does, so that failure is never a flake of their own. A
+# ready-gate failing with no build failed or cancelled (a runner fault, its timeout) is one: it keeps a green
+# draft a draft, so -IncludeHelpers counts it then (#1616 self-review).
+$CiSummaryJobs = @('ci-ok', 'ready-gate')
 function Test-CiHelperJob([string] $Name) { return $Name -in $CiHelperJobs -or $Name -like 'cancel-on-*' }
 
 # The build jobs that failed (not the helper jobs above). When none did, ci-ok if it failed alone (it fails
 # when a job it needs failed or was cancelled), so a cause is still shown; never a helper job's failure alone
-# (review, #1125). -IncludeHelpers adds the failed helper jobs (not ci-ok), for retro's flake count (#960).
+# (review, #1125). -IncludeHelpers adds the failed helper jobs (not ci-ok, nor ready-gate unless it failed with
+# no build failed or cancelled), for retro's flake count (#960).
 function Select-CiFailedJobs([string] $RunConclusion, $Jobs, [switch] $IncludeHelpers) {
     $jobs = @($Jobs | Where-Object { $_ })
     $real = @($jobs | Where-Object { -not (Test-CiHelperJob "$($_.name)") -and "$($_.conclusion)" -in $CiFailedConclusions })
-    $helpers = @($jobs | Where-Object { (Test-CiHelperJob "$($_.name)") -and "$($_.name)" -ne 'ci-ok' -and "$($_.conclusion)" -in $CiFailedConclusions })
+    $helpers = @($jobs | Where-Object { (Test-CiHelperJob "$($_.name)") -and "$($_.name)" -notin $CiSummaryJobs -and "$($_.conclusion)" -in $CiFailedConclusions })
     if ($real.Count -gt 0) { if ($IncludeHelpers) { return , @($real + $helpers) } else { return , $real } }
     $ciOk = @($jobs | Where-Object { "$($_.name)" -eq 'ci-ok' -and "$($_.conclusion)" -in $CiFailedConclusions })
     # ci-ok failing because its jobs were cancelled is a cancel, not a failure: only count it when nothing was.
     $cancelled = @($jobs | Where-Object { -not (Test-CiHelperJob "$($_.name)") -and "$($_.conclusion)" -eq 'cancelled' })
+    if ($cancelled.Count -eq 0) {
+        $helpers += @($jobs | Where-Object { "$($_.name)" -eq 'ready-gate' -and "$($_.conclusion)" -in $CiFailedConclusions })
+    }
     if ($ciOk.Count -gt 0 -and $cancelled.Count -eq 0) { if ($IncludeHelpers) { return , @($ciOk + $helpers) } else { return , $ciOk } }
     if ($IncludeHelpers) { return , $helpers }
     return , @()
