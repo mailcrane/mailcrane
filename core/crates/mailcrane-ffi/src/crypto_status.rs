@@ -16,25 +16,43 @@ use mailcrane_core::secret_at_rest::KeyWrap;
 use mailcrane_mime::protected::{self, Protection};
 use mailcrane_store::Store;
 
-/// Opens the stored message `raw` sent by `from`: `None` if it has no OpenPGP protection or it
-/// couldn't be worked out. Protection is extra, so the message opens either way. Plain mail never
-/// reads `pgp_keys`.
-///
-/// `kw` is the app's key wrap (`None` before [`crate::key_wrap::install_key_wrap`]). Secret keys
-/// are unwrapped only when the message is encrypted, so a signed message never raises a
-/// screen-lock prompt. Unwrapping may block: call this off the main thread and async workers.
+/// Whether `raw` has OpenPGP protection that [`open_message`] opens: not for plain mail, nor for
+/// a message whose structure can't be read.
+pub(crate) fn is_protected(raw: &[u8]) -> bool {
+    !matches!(
+        protected::protection(raw),
+        Ok(Protection::None) | Err(protected::ProtectionError::Mime(_))
+    )
+}
+
+/// [`open_protected`] if `raw` has OpenPGP protection, for tests: the app's reads go through
+/// [`crate::opened_cache`], which checks protection itself.
+#[cfg(test)]
 pub(crate) fn open_message(
     store: &Store,
     kw: Option<&Arc<dyn KeyWrap>>,
     raw: &[u8],
     from: &str,
 ) -> Option<pgp::Opened> {
-    if matches!(
-        protected::protection(raw),
-        Ok(Protection::None) | Err(protected::ProtectionError::Mime(_))
-    ) {
+    if !is_protected(raw) {
         return None;
     }
+    open_protected(store, kw, raw, from)
+}
+
+/// Opens the stored message `raw` sent by `from`, which [`is_protected`] already said yes to (so
+/// it isn't parsed for that again, #1514 review): `None` if its protection couldn't be worked
+/// out. Protection is extra, so the message opens either way.
+///
+/// `kw` is the app's key wrap (`None` before [`crate::key_wrap::install_key_wrap`]). Secret keys
+/// are unwrapped only when the message is encrypted, so a signed message never raises a
+/// screen-lock prompt. Unwrapping may block: call this off the main thread and async workers.
+pub(crate) fn open_protected(
+    store: &Store,
+    kw: Option<&Arc<dyn KeyWrap>>,
+    raw: &[u8],
+    from: &str,
+) -> Option<pgp::Opened> {
     let opened = match kw {
         Some(kw) => pgp::open_stored(store, kw.as_ref(), raw, from),
         None => open_without_secrets(store, raw, from),

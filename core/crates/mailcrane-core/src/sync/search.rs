@@ -7,7 +7,7 @@ use mailcrane_imap::SearchKey;
 use mailcrane_store::{colour_bit, colour_mask, FolderId, MessageHeader, MessageId};
 
 use super::initial::{FolderSyncer, SyncError};
-use crate::search::SearchQuery;
+use crate::search::{role_for_keyword, SearchQuery};
 
 /// At most this many new messages are fetched, and this many matches
 /// returned, per server search.
@@ -197,15 +197,16 @@ impl FolderSyncer<'_> {
 impl FolderSyncer<'_> {
     /// Whether `folder` is one `query`'s `in:` and `account:` filters keep,
     /// as the local search narrows by them (store `search_messages`: the
-    /// value anywhere in the name, ignoring case). The server isn't told
-    /// about them, so a folder they leave out has no matches (#1339 review).
+    /// value anywhere in the name, ignoring case, or a role keyword naming
+    /// the folder's role, #1404). The server isn't told about them, so a
+    /// folder they leave out has no matches (#1339 review).
     fn in_scope(&self, folder: FolderId, query: &SearchQuery) -> Result<bool, SyncError> {
         let has = |text: &str, part: &str| text.to_lowercase().contains(&part.to_lowercase());
         if let Some(name) = &query.folder {
-            let named = self
-                .store
-                .get_folder(folder)?
-                .is_some_and(|f| has(&f.details.display_name, name));
+            let role = role_for_keyword(name);
+            let named = self.store.get_folder(folder)?.is_some_and(|f| {
+                has(&f.details.display_name, name) || (role.is_some() && f.details.role == role)
+            });
             if !named {
                 return Ok(false);
             }

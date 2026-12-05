@@ -1774,6 +1774,7 @@ dependencies = [
  "ammonia",
  "getrandom 0.4.3",
  "html5ever",
+ "idna",
  "mail-parser",
  "mailcrane-pgp",
  "proptest",

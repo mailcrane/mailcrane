@@ -2543,6 +2543,7 @@ async fn a_moved_message_is_synced_into_its_destination_with_its_body() {
             account_name: None,
             folder: None,
             folder_name: None,
+            folder_role: None,
             fts: Some("\"m2\"".into()),
             unread: false,
             flagged: false,

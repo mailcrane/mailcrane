@@ -3,7 +3,9 @@
 
 use super::messages::{from_row, one_copy_each, COLS};
 use super::narrow;
-use crate::{AccountId, ColourLabel, FolderId, MessageHeader, MessageId, Store, StoreError};
+use crate::{
+    AccountId, ColourLabel, FolderId, FolderRole, MessageHeader, MessageId, Store, StoreError,
+};
 use rusqlite::{params, types::Value};
 
 /// What to search for. Every field narrows the results; an empty filter
@@ -19,6 +21,10 @@ pub struct SearchFilter {
     pub folder: Option<FolderId>,
     /// Only folders whose name contains this (case-insensitive), for `in:`.
     pub folder_name: Option<String>,
+    /// With `folder_name`: folders with this role match too (#1404), so
+    /// `in:spam` finds the folder the drawer calls Spam whatever the server
+    /// names it. Ignored without `folder_name`.
+    pub folder_role: Option<FolderRole>,
     /// An FTS5 `MATCH` expression built from quoted terms only.
     pub fts: Option<String>,
     pub unread: bool,
@@ -68,9 +74,17 @@ impl Store {
         if let Some(name) = &filter.folder_name {
             bind(
                 &mut sql,
-                " AND lower(f.display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\'",
+                " AND (lower(f.display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\'",
                 Value::Text(like_literal(name)),
             );
+            if let Some(role) = filter.folder_role {
+                bind(
+                    &mut sql,
+                    " OR f.role = ?",
+                    Value::Text(role.as_str().into()),
+                );
+            }
+            sql.push(')');
         }
         if let Some(fts) = &filter.fts {
             bind(

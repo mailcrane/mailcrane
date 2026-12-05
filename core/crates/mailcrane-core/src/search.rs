@@ -10,5 +10,6 @@ mod query;
 
 pub use local::{fts_expression, local_search, local_search_all};
 pub use query::{
-    format_day, label_key, label_named, parse_query, with_filter, Filter, SearchQuery,
+    format_day, label_key, label_named, parse_query, role_for_keyword, with_filter, Filter,
+    SearchQuery, MAX_UNREADABLE_DATES, MAX_UNREADABLE_DATE_CHARS,
 };

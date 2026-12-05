@@ -10,10 +10,10 @@
 //!   servers the user's password goes to (#1181). The common dynamic-DNS
 //!   and free-subdomain suffixes (`duckdns.org`, `ddns.net`, `myshopify.com`,
 //!   `uk.net`) are listed too (#1257). Known gap: a private suffix of the
-//!   Public Suffix List that we don't list, under a listed TLD
-//!   (`pythonanywhere.com`), counts as one registrant, so
-//!   `autoconfig.<that suffix>` can still be fetched. Closing it needs the
-//!   Public Suffix List (#1263); a shared domain the list doesn't name
+//!   Public Suffix List that we don't list (`pythonanywhere.com`,
+//!   `github.io`) counts as one registrant, so `autoconfig.<that suffix>`
+//!   can still be fetched. The list is bundled since #1263 but this gate
+//!   doesn't read it yet (#1651); a shared domain the list doesn't name
 //!   either (FreeDNS's `mooo.com`) stays open even then;
 //! - the **ISPDB domain**, looked up in the bundled ISPDB only
 //!   ([`ispdb_domain`]), a best guess that still finds providers under
@@ -35,8 +35,8 @@ use super::{
 /// ([`auth::is_multi_part_suffix`], `info.pl`, `com.de`), or a name below a
 /// nested hosting suffix ([`org::under_nested_hosting`], `a.run.app`), where
 /// a tenant may start at any depth. Suffixes we don't list (`waw.pl`,
-/// `pythonanywhere.com`) aren't caught: that gap closes only with the Public
-/// Suffix List (see `mailcrane_mime::org`, #1263).
+/// `pythonanywhere.com`, `github.io`) aren't caught: the bundled Public
+/// Suffix List (`auth::is_public_suffix`, #1263) isn't read here yet (#1651).
 pub(crate) fn is_suffix(d: &str) -> bool {
     let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
     org::is_listed_suffix(&d) || auth::is_multi_part_suffix(&d) || org::under_nested_hosting(&d)
@@ -132,6 +132,8 @@ mod tests {
         assert_eq!(i("mxs.mail.ru").as_deref(), Some("mail.ru"));
         assert_eq!(i("aspmx.l.google.com").as_deref(), Some("google.com"));
         assert_eq!(i("mx.example.info.pl").as_deref(), Some("example.info.pl"));
+        // #1263: a tenant of a private suffix, for the offline lookup only.
+        assert_eq!(i("mx.alice.github.io").as_deref(), Some("alice.github.io"));
         for none in [
             "info.pl",
             "herokuapp.com",

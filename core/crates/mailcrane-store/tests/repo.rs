@@ -781,6 +781,7 @@ fn downloaded_bodies_can_be_forgotten_except_local_ones() -> R {
             account_name: None,
             folder: None,
             folder_name: None,
+            folder_role: None,
             fts: Some("zebracrossing".into()),
             unread: false,
             flagged: false,

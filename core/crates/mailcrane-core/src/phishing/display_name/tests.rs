@@ -252,6 +252,19 @@ fn another_tenant_of_a_hosting_suffix_warns() {
     assert_eq!(claimed("alice.web.app", "x@mail.alice.web.app"), None);
 }
 
+/// #1263: the same for any private suffix of the Public Suffix List.
+#[test]
+fn another_tenant_of_github_io_warns() {
+    assert_eq!(
+        claimed("alice.github.io", "noreply@mallory.github.io").as_deref(),
+        Some("alice.github.io")
+    );
+    assert_eq!(
+        claimed("alice.github.io", "noreply@mail.alice.github.io"),
+        None
+    );
+}
+
 /// #1257: a From name naming one tenant of a dynamic-DNS suffix on another
 /// tenant's address warns; on the tenant's own subdomain it doesn't.
 #[test]

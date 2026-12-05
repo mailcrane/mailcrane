@@ -882,29 +882,197 @@ mod org_props {
             prop_assume!(crate::org::hosting_suffix_of(&da).is_none());
             prop_assume!(crate::org::hosting_suffix_of(&db).is_none());
             let host = format!("{}.{}", sub, da);
+            // A deeper rule of the Public Suffix List (`*.sch.uk`) splits
+            // lower still (#1263).
+            prop_assume!(crate::psl::public_suffix_len(&host).is_some_and(|k| k <= 2));
             prop_assert_eq!(org_domain(&host), da.clone());
             prop_assert!(!dkim_aligned(&da, &db));
             prop_assert!(!dkim_aligned(&s, &da));
             prop_assert!(dkim_aligned(&host, &da));
         }
 
-        /// The new function is the old one, or the old one with one more
-        /// label: it only ever splits an organisation, never merges two.
+        /// The new function is the old one, or the old one with labels
+        /// added on the left: it only ever splits an organisation.
         #[test]
-        fn only_ever_finer_than_the_old_heuristic(host in "[a-z0-9]{1,6}([.][a-z0-9]{1,4}){0,4}") {
+        fn only_ever_finer_than_the_old_heuristic(host in host()) {
             // An IP address is whole now (#1169), not "3.4".
             prop_assume!(host.parse::<std::net::IpAddr>().is_err());
-            // Hosting suffixes split differently on purpose (#1191).
-            prop_assume!(crate::org::hosting_suffix_of(&host).is_none());
             let (old, new) = (old_org_domain(&host), org_domain(&host));
             if old != new {
                 let dotted = format!(".{}", old);
                 prop_assert!(new.ends_with(&dotted), "{} vs {}", new, old);
-                prop_assert_eq!(new.matches('.').count(), old.matches('.').count() + 1);
-                prop_assert!(crate::auth::is_multi_part_suffix(&old));
+            }
+        }
+
+        /// #1263: monotone, failing closed. Two hosts the old heuristic
+        /// keeps apart stay apart, whatever the Public Suffix List says.
+        #[test]
+        fn never_merges_what_the_old_heuristic_kept_apart(a in host(), b in host()) {
+            prop_assume!(a.parse::<std::net::IpAddr>().is_err());
+            prop_assume!(b.parse::<std::net::IpAddr>().is_err());
+            if old_org_domain(&a) != old_org_domain(&b) {
+                prop_assert_ne!(org_domain(&a), org_domain(&b), "{} {}", a, b);
             }
         }
     }
+
+    /// Hosts of up to five labels, often under a suffix of the Public
+    /// Suffix List or of the hand lists, so the rules meet.
+    fn host() -> impl Strategy<Value = String> {
+        let tail = prop_oneof![
+            "[a-z0-9]{1,4}",
+            proptest::sample::select(vec![
+                "github.io",
+                "synology.me",
+                "ck",
+                "www.ck",
+                "kawasaki.jp",
+                "city.kawasaki.jp",
+                "co.uk",
+                "com.pl",
+                "herokuapp.com",
+                "duckdns.org",
+                "pythonanywhere.com",
+                "blogspot.com",
+                "k12.ak.us",
+                "xn--55qx5d.cn",
+                "run.app",
+                "s3.amazonaws.com",
+                "com",
+                "io",
+                "me",
+                "jp",
+            ])
+            .prop_map(str::to_owned),
+        ];
+        (proptest::collection::vec("[a-z0-9]{1,4}", 0..4), tail).prop_map(|(mut l, t)| {
+            l.push(t);
+            l.join(".")
+        })
+    }
+}
+
+// --- #1263: the Public Suffix List's private suffixes -----------------------
+
+#[test]
+fn tenants_of_a_private_suffix_are_separate_organisations() {
+    for s in [
+        "github.io",
+        "synology.me",
+        "blogspot.com",
+        "pythonanywhere.com",
+    ] {
+        assert_eq!(org_domain(&format!("alice.{s}")), format!("alice.{s}"));
+        assert_eq!(org_domain(&format!("www.alice.{s}")), format!("alice.{s}"));
+        assert_eq!(
+            org_domain(&format!("a.b.c.d.alice.{s}")),
+            format!("alice.{s}")
+        );
+        assert_eq!(org_domain(s), s);
+        assert!(!dkim_aligned(
+            &format!("mallory.{s}"),
+            &format!("alice.{s}")
+        ));
+        assert!(dkim_aligned(
+            &format!("mail.alice.{s}"),
+            &format!("alice.{s}")
+        ));
+    }
+    assert_eq!(org_domain("Alice.GitHub.IO."), "alice.github.io");
+    // The bare suffix never aligns, with a tenant or with itself.
+    assert!(!dkim_aligned("github.io", "alice.github.io"));
+    assert!(!dkim_aligned("github.io", "github.io"));
+    assert!(is_public_suffix("github.io"));
+    assert!(!is_public_suffix("alice.github.io"));
+    // Blogger's country domains left the list (#1252): one organisation.
+    assert_eq!(org_domain("alice.blogspot.de"), "blogspot.de");
+}
+
+#[test]
+fn wildcard_exception_and_idn_rules() {
+    assert_eq!(org_domain("www.ck"), "www.ck");
+    assert_eq!(org_domain("a.www.ck"), "www.ck");
+    assert_eq!(org_domain("a.b.ck"), "a.b.ck");
+    assert_eq!(org_domain("x.a.b.ck"), "a.b.ck");
+    assert_eq!(org_domain("a.b.kawasaki.jp"), "a.b.kawasaki.jp");
+    assert_eq!(org_domain("www.city.kawasaki.jp"), "city.kawasaki.jp");
+    assert_eq!(org_domain("xn--55qx5d.cn"), "xn--55qx5d.cn");
+    assert_eq!(org_domain("a.xn--55qx5d.cn"), "a.xn--55qx5d.cn");
+    assert_eq!(org_domain("b.a.xn--55qx5d.cn"), "a.xn--55qx5d.cn");
+    // ICANN suffixes the hand lists missed.
+    assert_eq!(org_domain("a.b.waw.pl"), "b.waw.pl");
+    assert_eq!(org_domain("x.school.lea.sch.uk"), "school.lea.sch.uk");
+}
+
+/// The suffixes the hand lists know but the list handles differently keep
+/// today's answer, and malformed names are whole.
+#[test]
+fn hand_list_answers_and_malformed_names_stay() {
+    assert_eq!(
+        org_domain("bucket.s3.amazonaws.com"),
+        "bucket.s3.amazonaws.com"
+    );
+    assert_eq!(org_domain("x.y.run.app"), "x.y.run.app");
+    assert_eq!(org_domain("a.com.zz"), "a.com.zz");
+    assert_eq!(org_domain("co.uk"), "co.uk");
+    assert_eq!(org_domain("[::1]"), "[::1]");
+    assert_eq!(org_domain("192.0.2.1"), "192.0.2.1");
+    for whole in ["a..github.io", ".github.io"] {
+        assert_eq!(org_domain(whole), whole);
+        assert!(is_public_suffix(whole), "{whole}");
+    }
+    // An empty label left of the organisation changes nothing.
+    assert_eq!(org_domain("a..example.com"), "example.com");
+    assert_ne!(org_domain("a..github.io"), org_domain("b..github.io"));
+    assert_eq!(org_domain(""), "");
+    assert_eq!(org_domain("."), "");
+    let long = format!("{}alice.github.io", "a.".repeat(10_000));
+    assert_eq!(org_domain(&long), "alice.github.io");
+}
+
+/// `known_registrable_domain` doesn't read the list: its answers stay.
+#[test]
+fn the_credentials_gate_keeps_its_hand_lists() {
+    use crate::org::known_registrable_domain as k;
+    assert_eq!(k("alice.github.io"), None);
+    assert_eq!(k("alice.synology.me"), None);
+    assert_eq!(
+        k("mail.alice.pythonanywhere.com").as_deref(),
+        Some("pythonanywhere.com")
+    );
+    assert_eq!(k("mail.example.com").as_deref(), Some("example.com"));
+}
+
+/// The sender check: a signature from another tenant isn't aligned, so
+/// without DMARC it can't make the message Verified; the tenant's own is.
+#[test]
+fn a_signature_from_another_tenant_of_github_io_never_aligns() {
+    let s = summarize(
+        "mx.example.org; dkim=pass header.d=mallory.github.io; dmarc=none",
+        "alice.github.io",
+    );
+    assert_eq!(s.dkim, AuthResult::Pass);
+    assert!(!s.dkim_aligned);
+    let s = summarize(
+        "mx.example.org; dkim=pass header.d=alice.github.io; dmarc=none",
+        "alice.github.io",
+    );
+    assert!(s.dkim_aligned);
+}
+
+/// The trusted-provider walk: another tenant's host isn't the provider's.
+#[test]
+fn another_tenant_of_github_io_is_not_the_provider() {
+    let handoff = "from out.example.net (out.example.net [192.0.2.1]) by mx.alice.github.io";
+    let own = "mx2.alice.github.io; dmarc=pass header.from=example.net";
+    let other = "mx.mallory.github.io; dmarc=pass header.from=example.net";
+    assert_eq!(trusted_results(&[ar(own), rcv(handoff)]), Some(own));
+    assert_eq!(trusted_results(&[ar(other), rcv(handoff)]), None);
+    let bare = "from out.example.net (out.example.net [192.0.2.1]) by github.io";
+    assert_eq!(
+        trusted_results(&[ar("github.io; dmarc=pass"), rcv(bare)]),
+        None
+    );
 }
 
 /// #1167: the suffixes the sender check splits under, and registrants it
