@@ -195,13 +195,15 @@ mod tests {
         assert!(LIST.contains("// ===BEGIN PRIVATE DOMAINS==="));
     }
 
+    /// A loose bound, for a debug build sharing the machine with the rest
+    /// of the suite: it catches a quadratic parse, not a slow machine.
     #[test]
     fn building_the_rules_is_fast() {
         let start = std::time::Instant::now();
         let r = parse(LIST);
         let took = start.elapsed();
         assert!(r.plain.len() > 5_000, "{}", r.plain.len());
-        assert!(took < std::time::Duration::from_millis(50), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
@@ -249,8 +251,13 @@ mod tests {
     #[test]
     fn a_very_long_host_is_quick() {
         let host = format!("{}github.io", "a.".repeat(10_000));
+        // Build the rules first, so only the lookup is timed.
+        assert_eq!(public_suffix_len("github.io"), Some(2));
         let start = std::time::Instant::now();
-        assert_eq!(public_suffix_len(&host), Some(2));
-        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+        for _ in 0..100 {
+            assert_eq!(public_suffix_len(&host), Some(2));
+        }
+        // A quadratic walk would take minutes; a linear one, milliseconds.
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

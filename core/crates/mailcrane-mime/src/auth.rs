@@ -402,7 +402,12 @@ pub fn org_domain(domain: &str) -> String {
     // the TLD.
     let hand = match crate::org::hosting_suffix_of(&d) {
         Some(s) => s.split('.').count(),
-        None if n >= 2 && is_multi_part_suffix(&labels[n - 2..].join(".")) => 2,
+        None if labels
+            .get(n.saturating_sub(2)..)
+            .is_some_and(|l| l.len() == 2 && is_multi_part_suffix(&l.join("."))) =>
+        {
+            2
+        }
         None => 1,
     };
     // The Public Suffix List's, read on the labels after the last empty
@@ -411,8 +416,10 @@ pub fn org_domain(domain: &str) -> String {
     let tail = d.rsplit_once("..").map_or(d.as_str(), |(_, t)| t);
     let listed = crate::psl::public_suffix_len(tail.trim_start_matches('.')).unwrap_or(0);
     let take = hand.max(listed).saturating_add(1).min(n);
-    let org = &labels[n - take..];
     // A malformed name (`a..github.io`) is its own organisation, whole.
+    let Some(org) = labels.get(n.saturating_sub(take)..) else {
+        return d;
+    };
     if org.iter().any(|l| l.is_empty()) {
         return d;
     }
