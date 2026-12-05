@@ -1,17 +1,20 @@
 package app.mailcrane.ui.search
 
 import android.app.Application
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.core.Priority
 import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -28,9 +31,13 @@ class SearchDateNoteTest {
 
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
 
-    private fun note(date: String) = context.getString(R.string.search_date_not_understood, date)
+    // The date between U+2068 and U+2069 (bidi isolates), as the note shows it.
+    private fun note(date: String) = context.getString(R.string.search_date_not_understood, "⁨$date⁩")
 
-    private fun show(state: SearchState) {
+    private fun show(
+        state: SearchState,
+        onSearchServer: () -> Unit = {},
+    ) {
         compose.setContent {
             MailcraneTheme {
                 SearchContent(
@@ -38,6 +45,7 @@ class SearchDateNoteTest {
                     recent = emptyList(),
                     onQueryChange = {},
                     onSubmit = {},
+                    onSearchServer = onSearchServer,
                     onRecent = {},
                     onClearRecent = {},
                     onOpenMessage = {},
@@ -75,21 +83,44 @@ class SearchDateNoteTest {
 
     @Test
     fun anUnreadableDateWithNothingFoundSaysSoInPlaceOfNoResults() {
-        show(searched("before:abc", listOf("abc")))
+        var serverSearches = 0
+        show(searched("before:abc", listOf("abc")), onSearchServer = { serverSearches++ })
         compose.onNodeWithText(note("abc")).assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.search_no_results_on_phone)).assertDoesNotExist()
-        compose.onNodeWithText(context.getString(R.string.search_the_server)).assertDoesNotExist()
-        // Plain text, not a button: TalkBack reads it as it shows.
+        // Plain text, not a button, in a polite live region: TalkBack says it when it appears.
         compose
             .onNodeWithText(note("abc"))
             .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Role))
+        compose
+            .onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+            .assertExists()
+        // The rest of the query can still go to the server.
+        compose.onNodeWithText(context.getString(R.string.search_the_server)).performClick()
+        compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun afterTheServerWasAskedTheNoteStaysWithoutTheButton() {
+        show(searched("before:abc", listOf("abc")).copy(serverSearched = true))
+        compose.onNodeWithText(note("abc")).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.search_the_server)).assertDoesNotExist()
     }
 
     @Test
     fun anUnreadableDateWithResultsShowsAboveThem() {
         show(searched("lunch after:abc", listOf("abc"), listOf(lunch)))
-        val noteTop = compose.onNodeWithText(note("abc")).assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
-        val rowTop = compose.onNodeWithText("Lunch on Friday").assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val noteTop =
+            compose
+                .onNodeWithText(note("abc"))
+                .assertIsDisplayed()
+                .fetchSemanticsNode()
+                .boundsInRoot.top
+        val rowTop =
+            compose
+                .onNodeWithText("Lunch on Friday")
+                .assertIsDisplayed()
+                .fetchSemanticsNode()
+                .boundsInRoot.top
         assertTrue("note at $noteTop, row at $rowTop", noteTop < rowTop)
     }
 

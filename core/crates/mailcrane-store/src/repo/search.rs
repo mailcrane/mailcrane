@@ -78,7 +78,11 @@ impl Store {
                 Value::Text(name.clone()),
             );
             if let Some(role) = filter.folder_role {
-                bind(&mut sql, " OR f.role = ?", Value::Text(role.as_str().into()));
+                bind(
+                    &mut sql,
+                    " OR f.role = ?",
+                    Value::Text(role.as_str().into()),
+                );
             }
             sql.push(')');
         }

@@ -21,8 +21,9 @@ const MAX_RESULTS: u32 = 500;
 /// (words, `"phrases"`, `from:`, `to:`, `subject:`, `has:attachment`,
 /// `is:unread`, `is:flagged`, `before:`/`after:YYYY-MM-DD`, `in:folder`).
 /// `in:` matches a folder whose name contains the value, or whose role it
-/// names (`in:spam`, `in:junk`, `in:trash`, `in:archive`, `in:sent`,
-/// `in:drafts`, `in:inbox`, `in:all`; #1404), so the drawer's English name
+/// names (the whole value, any case: `inbox`, `drafts`/`draft`, `sent`,
+/// `archive`, `spam`/`junk`, `trash`/`bin`/`deleted`, `all`/`all mail`/
+/// `allmail`; core `role_for_keyword`, #1404), so the drawer's English name
 /// for a standard folder works whatever the server calls it. A translated
 /// drawer name matches only by the folder's name.
 /// Newest first, at most `limit` (capped at 500). Works offline; reads only

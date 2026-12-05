@@ -65,8 +65,9 @@ pub fn role_for_keyword(value: &str) -> Option<FolderRole> {
 }
 
 /// `value` as [`SearchQuery::unreadable_dates`] lists it: without control or
-/// invisible characters (bidi controls among them, so the note showing it
-/// can't be reordered), cut to [`MAX_UNREADABLE_DATE_CHARS`].
+/// invisible characters (bidi controls among them, so the value can't
+/// reorder the note around it; the app isolates what is left), cut to
+/// [`MAX_UNREADABLE_DATE_CHARS`].
 fn shown_date(value: &str) -> String {
     value
         .chars()
@@ -580,7 +581,17 @@ mod tests {
 
     #[test]
     fn role_for_keyword_takes_only_a_whole_keyword() {
-        for word in ["", " ", "spa", "sp", "Spam folder", "work", "[Gmail]/Spam", "spam!", "ｓｐａｍ"] {
+        for word in [
+            "",
+            " ",
+            "spa",
+            "sp",
+            "Spam folder",
+            "work",
+            "[Gmail]/Spam",
+            "spam!",
+            "ｓｐａｍ",
+        ] {
             assert_eq!(role_for_keyword(word), None, "{word:?}");
         }
     }
@@ -604,7 +615,13 @@ mod tests {
         ] {
             assert_eq!(parse_query(text).unreadable_dates, [value], "{text}");
         }
-        for text in ["after:2026-11-01", "before:2026-1-5", "before:", "before:\"\"", "lunch"] {
+        for text in [
+            "after:2026-11-01",
+            "before:2026-1-5",
+            "before:",
+            "before:\"\"",
+            "lunch",
+        ] {
             assert!(parse_query(text).unreadable_dates.is_empty(), "{text}");
         }
     }

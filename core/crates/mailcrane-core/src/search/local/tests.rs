@@ -295,8 +295,18 @@ fn folder_with_role(
 fn in_matches_folder_roles() {
     let f = fixture();
     let junk = folder_with_role(&f.store, f.account, "Junk", Some(FolderRole::Spam));
-    let deleted = folder_with_role(&f.store, f.account, "Deleted Items", Some(FolderRole::Trash));
-    let all_mail = folder_with_role(&f.store, f.account, "[Gmail]/All Mail", Some(FolderRole::All));
+    let deleted = folder_with_role(
+        &f.store,
+        f.account,
+        "Deleted Items",
+        Some(FolderRole::Trash),
+    );
+    let all_mail = folder_with_role(
+        &f.store,
+        f.account,
+        "[Gmail]/All Mail",
+        Some(FolderRole::All),
+    );
     let mine = folder_with_role(&f.store, f.account, "Spam reports", None);
     add(&f, f.inbox, 1, "in the inbox", "x@example.org", 100);
     add(&f, junk, 1, "in junk", "x@example.org", 200);
@@ -315,7 +325,11 @@ fn in_matches_folder_roles() {
 
     // By role, any case; a user folder named "Spam ..." matches by its name too.
     for query in ["in:spam", "in:Spam", "in:SPAM"] {
-        assert_eq!(subjects(&f, query), ["in my spam folder", "in junk"], "{query}");
+        assert_eq!(
+            subjects(&f, query),
+            ["in my spam folder", "in junk"],
+            "{query}"
+        );
     }
     assert_eq!(subjects(&f, "in:junk"), ["in junk"]);
     assert_eq!(subjects(&f, "in:trash"), ["in the bin"]);
@@ -328,8 +342,14 @@ fn in_matches_folder_roles() {
     assert_eq!(subjects(&f, "in:jun"), ["in junk"]);
     assert_eq!(subjects(&f, "in:sp"), ["in my spam folder"]);
     // With a folder-scoped search, both apply.
-    let scoped = local_search(&f.store, f.account, Some(f.inbox), &parse_query("in:spam"), 10)
-        .expect("search");
+    let scoped = local_search(
+        &f.store,
+        f.account,
+        Some(f.inbox),
+        &parse_query("in:spam"),
+        10,
+    )
+    .expect("search");
     assert!(scoped.is_empty());
 }
 
