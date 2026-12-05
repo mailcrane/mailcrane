@@ -34,7 +34,7 @@ class SearchDateNoteTest {
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
 
     // The date between U+2068 and U+2069 (bidi isolates), as the note shows it.
-    private fun note(date: String) = context.getString(R.string.search_date_not_understood, "⁨$date⁩")
+    private fun note(date: String) = context.getString(R.string.search_date_not_understood, "\u2068$date\u2069")
 
     private fun show(
         state: SearchState,

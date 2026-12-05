@@ -1019,8 +1019,9 @@ private fun SearchFailed(onRetry: () -> Unit) {
     }
 }
 
-/** [text] between FIRST STRONG ISOLATE and POP DIRECTIONAL ISOLATE (Unicode UAX #9), its direction its own. */
-internal fun isolated(text: String): String = "⁨$text⁩"
+/** [text] between FIRST STRONG ISOLATE and POP DIRECTIONAL ISOLATE (Unicode UAX #9), its direction its own.
+ * Escaped, as lint's BidiSpoofing rejects the raw characters in source. */
+internal fun isolated(text: String): String = "\u2068$text\u2069"
 
 /**
  * One line for each `after:` or `before:` date the core couldn't read (#1406), so the search for it as a word isn't
