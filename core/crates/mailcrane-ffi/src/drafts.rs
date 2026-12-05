@@ -19,6 +19,10 @@ pub enum DraftFailure {
     /// The local database failed, or something else inside the app.
     #[error("storage failure")]
     Storage,
+    /// The draft is encrypted (#527) and couldn't be decrypted: the screen
+    /// lock is needed, or the user's own key isn't on this device.
+    #[error("the encrypted draft couldn't be opened")]
+    Locked,
 }
 
 impl From<DraftError> for DraftFailure {
@@ -26,6 +30,7 @@ impl From<DraftError> for DraftFailure {
         match error {
             DraftError::NotFound => Self::NotFound,
             DraftError::BodyNotDownloaded => Self::BodyNotDownloaded,
+            DraftError::Locked => Self::Locked,
             DraftError::Internal | DraftError::Store(_) => Self::Storage,
         }
     }
@@ -92,10 +97,16 @@ pub fn get_draft(db_path: String, draft_id: i64) -> Result<ComposeDraft, DraftFa
 
 /// Opens a message from the Drafts folder for editing. Returns the draft's
 /// id: the one already linked to the message, or a new one made from it.
+/// An encrypted one (#527) is decrypted with the installed key wrap.
 #[uniffi::export]
 pub fn open_draft(db_path: String, message_id: i64) -> Result<i64, DraftFailure> {
     let store = open(&db_path)?;
-    Ok(drafts::open_draft(&store, MessageId(message_id), now())?.0)
+    let message = MessageId(message_id);
+    let id = match crate::key_wrap::key_wrap() {
+        Ok(kw) => drafts::open_draft_protected(&store, kw.as_ref(), message, now())?,
+        Err(_) => drafts::open_draft(&store, message, now())?,
+    };
+    Ok(id.0)
 }
 
 /// Deletes a draft (after it was sent, or when discarded), here at once and

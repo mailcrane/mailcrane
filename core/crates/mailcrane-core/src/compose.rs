@@ -25,7 +25,7 @@ use crate::secrets::{SecretKey, SecretStore};
 pub(crate) mod reply;
 pub mod signature;
 
-pub use reply::{prepare_reply, ReplyError, ReplyKind};
+pub use reply::{prepare_reply, prepare_reply_protected, ReplyError, ReplyKind};
 
 /// A message the user is writing. Each recipient entry is one chip or field
 /// value as typed, such as `Ann <ann@example.org>`; an entry may also hold

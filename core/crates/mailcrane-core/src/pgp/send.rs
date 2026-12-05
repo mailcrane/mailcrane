@@ -398,6 +398,33 @@ pub fn protect(
     Ok(Some(Protected { main, bcc }))
 }
 
+/// A draft's server copy (#527, decision 1): `draft` encrypted to the sender's own key only, as
+/// PGP/MIME, so the server's Drafts folder never holds its text in the clear while the user's
+/// other devices can still open it. It isn't signed and takes only the public key, so it runs in
+/// a background sync with no screen lock (ADR 0010). No Autocrypt header: a draft isn't sent
+/// (#528). The Subject and the other outer headers stay readable, as on the sent message.
+///
+/// [`ProtectError::NoOwnKey`] when no own key for `draft.from` can encrypt: the caller keeps
+/// the draft on the device rather than upload it in the clear.
+pub fn encrypt_to_self(
+    store: &Store,
+    draft: &OutgoingMessage,
+    now: i64,
+) -> Result<Vec<u8>, ProtectError> {
+    let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
+    let fit: Vec<&Usable> = rows.iter().filter(|u| u.encrypt).collect();
+    let own = newest_for(&fit, &draft.from.email, true).ok_or(ProtectError::NoOwnKey)?;
+    let parts = build_parts(draft)?;
+    if parts.entity.len() > MAX_ENCRYPT_BYTES {
+        return Err(ComposeError::TooLarge {
+            max: MAX_ENCRYPT_BYTES,
+        }
+        .into());
+    }
+    let armored = mailcrane_pgp::encrypt(&parts.entity, &[&own.public_key], None, now)?;
+    Ok(pgp_encrypted_message(&parts, &armored))
+}
+
 /// A stored key with what it says about itself at `now`.
 pub(super) struct Usable {
     row: PgpKeyRow,
