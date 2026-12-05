@@ -647,6 +647,9 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
                     .text_plain
                     .as_deref()
                     .is_some_and(|t| t.contains(ARMOR_MESSAGE));
+            // A plain part holding an HTML document is indexed by its
+            // visible text, not its tags (#1246).
+            let readable = parsed.readable_text();
             ParsedBody {
                 // An encrypted message's parts are its outer, encrypted ones.
                 attachments: parsed
@@ -669,7 +672,7 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
                 body_text: if encrypted {
                     String::new()
                 } else {
-                    parsed.text_plain.unwrap_or_default()
+                    readable.unwrap_or_default()
                 },
             }
         }
@@ -682,6 +685,40 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
             }
         }
     }
+}
+
+/// Repairs up to `limit` snippets left as an HTML document's tags by syncs
+/// before #1244 (#1246; queued by store migration 0051). A row with a stored
+/// body gets the snippet and search text a sync would store today. A row
+/// without one (a JMAP preview stored raw) gets the old snippet's visible
+/// text, if it is HTML and has any, and keeps its search text. Each row
+/// leaves the queue either way. Returns how many rows were taken.
+pub fn repair_snippets(store: &Store, limit: u32) -> Result<usize, SyncError> {
+    let batch = store.snippet_repair_batch(limit)?;
+    for &id in &batch {
+        let (snippet, body_text) = match store.get_body(id)? {
+            Some(raw) => {
+                let parsed = parse_body(id, &raw);
+                (Some(parsed.snippet), Some(parsed.body_text))
+            }
+            None => {
+                let old = store
+                    .get_message_header(id)?
+                    .map(|h| h.details.snippet)
+                    .unwrap_or_default();
+                let snippet = Some(old)
+                    .filter(|s| mailcrane_mime::looks_like_html(s))
+                    .map(|s| mailcrane_mime::html_snippet(&s))
+                    .filter(|s| !s.is_empty());
+                (snippet, None)
+            }
+        };
+        store.finish_snippet_repair(id, snippet.as_deref(), body_text.as_deref())?;
+    }
+    if !batch.is_empty() {
+        tracing::info!(count = batch.len(), "snippets repaired");
+    }
+    Ok(batch.len())
 }
 
 /// The armor header of an OpenPGP message (RFC 9580 §6.2).

@@ -210,3 +210,24 @@ fn reply_and_forward_subjects_have_no_bidi_controls() {
     o.subject = Some("\u{202d}Re: Lunch\u{202c}".into());
     assert_eq!(draft(&o, ReplyKind::Reply).subject, "Re: Lunch");
 }
+
+/// #1246: a plain part holding an HTML document is quoted and forwarded as
+/// its visible text; plain text that only starts with `<` stays as it is.
+#[test]
+fn a_plain_part_holding_html_is_quoted_as_its_visible_text() {
+    let mut o = original();
+    o.text_plain = Some("<html><body><p>Hi all,</p><p>noon?</p></body></html>".into());
+    let reply = draft(&o, ReplyKind::Reply).body_text;
+    assert!(reply.contains("> Hi all,\n> noon?"), "{reply}");
+    assert!(!reply.contains("<p>"), "{reply}");
+    let forward = draft(&o, ReplyKind::Forward).body_text;
+    assert!(forward.contains("Hi all,\nnoon?"), "{forward}");
+    assert!(!forward.contains("<body>"), "{forward}");
+
+    o.text_plain = Some("<bodyshop@example.org> wrote:\nnoon?".into());
+    let reply = draft(&o, ReplyKind::Reply).body_text;
+    assert!(
+        reply.contains("> <bodyshop@example.org> wrote:\n> noon?"),
+        "{reply}"
+    );
+}

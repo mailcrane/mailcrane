@@ -58,3 +58,42 @@ fn a_refresh_drops_a_message_moved_away_elsewhere() {
         assert!(!stored.contains(&3), "{quirk:?}");
     }
 }
+
+/// #1246: a refresh first repairs a snippet a sync before #1244 left as an
+/// HTML document's tags, and still syncs.
+#[test]
+fn a_refresh_repairs_an_old_html_snippet() {
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", raws(2))
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, path, inbox) = imap_engine(&dir, &imap);
+    assert_eq!(engine.sync_folder(inbox.0), Ok(2));
+    let store = Store::open(&path).expect("store");
+    let id = store.list_messages(inbox, 10, 0).expect("list")[0].id;
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.execute(
+        "UPDATE messages SET snippet = '<HTML> <BODY> Hello Ann' WHERE id = ?1",
+        [id.0],
+    )
+    .expect("snippet");
+    conn.execute(
+        "INSERT INTO snippet_repairs (message_id) VALUES (?1)",
+        [id.0],
+    )
+    .expect("queue");
+
+    assert_eq!(engine.sync_folder(inbox.0), Ok(0));
+    let header = store.get_message_header(id).expect("read").expect("header");
+    assert_eq!(header.details.snippet, "Hello Ann");
+    let left: i64 = conn
+        .query_row("SELECT count(*) FROM snippet_repairs", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(left, 0);
+}

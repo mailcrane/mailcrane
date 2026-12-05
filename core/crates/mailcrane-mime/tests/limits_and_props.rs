@@ -2,7 +2,7 @@
 
 use mailcrane_mime::{
     attachment_part, attachments_of, inline_part, inline_parts, inline_parts_where, limits,
-    looks_like_html, parse_message, Disposition, MimeError,
+    looks_like_html, parse_message, Disposition, MimeError, ParsedMessage,
 };
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
@@ -242,6 +242,32 @@ fn four_mebibytes_of_tags_under_deep_nesting_parse_in_linear_time() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// #1246: plain text that doesn't look like HTML is quoted and indexed
+    /// exactly as written, and never shown as HTML.
+    #[test]
+    fn readable_text_of_plain_text_is_the_text(
+        text in "(\\PC|\\s|<|>|<html|<body){0,200}",
+        with_html in any::<bool>(),
+    ) {
+        prop_assume!(!looks_like_html(&text));
+        let m = ParsedMessage {
+            text_plain: Some(text.clone()),
+            ..ParsedMessage::default()
+        };
+        prop_assert_eq!(m.readable_text(), Some(text));
+        prop_assert!(m.html_or_plain_html().is_none());
+        if with_html {
+            let both = parse_message(
+                b"Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\n\
+                  Content-Type: text/html\r\n\r\n<p>x</p>\r\n--b--\r\n",
+            );
+            if let Ok(mut both) = both {
+                both.text_plain = m.text_plain.clone();
+                prop_assert_eq!(both.readable_text(), m.text_plain.clone());
+            }
+        }
+    }
 
     /// #391: HTML-only bodies made of tag-like fragments go through the
     /// block-spacing pass before `html_to_text`. It never panics, stays

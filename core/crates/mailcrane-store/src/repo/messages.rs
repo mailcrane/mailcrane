@@ -737,6 +737,49 @@ impl Store {
             )
             .optional()?)
     }
+
+    /// Up to `limit` messages whose snippet still needs repairing (#1246):
+    /// rows synced before #1244 whose snippet is an HTML document's tags,
+    /// queued by migration 0051. Oldest queued first.
+    pub fn snippet_repair_batch(&self, limit: u32) -> Result<Vec<MessageId>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT message_id FROM snippet_repairs ORDER BY message_id LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit], |r| r.get(0).map(MessageId))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Ends the snippet repair of `id` (#1246): writes `snippet` and the
+    /// search text `body_text`, each only when given, and takes `id` off the
+    /// queue, in one transaction. A message deleted meanwhile changes
+    /// nothing (its queue row went with it), and the search text is left
+    /// alone once the body it came from was forgotten.
+    pub fn finish_snippet_repair(
+        &self,
+        id: MessageId,
+        snippet: Option<&str>,
+        body_text: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        if let Some(snippet) = snippet {
+            tx.execute(
+                "UPDATE messages SET snippet = ?2 WHERE id = ?1",
+                params![id.0, snippet],
+            )?;
+        }
+        if let Some(text) = body_text {
+            tx.execute(
+                "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1                  AND EXISTS (SELECT 1 FROM message_bodies WHERE message_id = ?1)",
+                params![id.0, text],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM snippet_repairs WHERE message_id = ?1",
+            params![id.0],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// The raw message and its attachment list, inside `tx`, for a row whose

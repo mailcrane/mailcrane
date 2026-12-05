@@ -116,7 +116,9 @@ fn draft_for(
     // the compose field or go out in the reply's Subject (#333).
     let subject = mailcrane_mime::strip_bidi(original.subject.as_deref().unwrap_or(""));
     let subject = subject.trim();
-    let text = original.text_plain.as_deref().unwrap_or("");
+    // A plain part holding an HTML document is quoted as its visible text (#1246).
+    let readable = original.readable_text();
+    let text = readable.as_deref().unwrap_or("");
     let (in_reply_to, references, subject, body_text) = match kind {
         ReplyKind::Reply | ReplyKind::ReplyAll => (
             original.message_id.clone(),

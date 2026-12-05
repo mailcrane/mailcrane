@@ -434,6 +434,56 @@ fn plain_part_holding_html_previews_as_text() -> R {
     Ok(())
 }
 
+/// #1246: that part is the HTML to show (through the sanitiser), and its
+/// visible text is what a reply quotes and search indexes. `text_plain`
+/// itself is unchanged.
+#[test]
+fn plain_part_holding_html_is_shown_as_html_and_quoted_as_text() -> R {
+    let m = load("plain-is-html.eml")?;
+    assert!(m.text_html.is_none());
+    let shown = m.html_or_plain_html().ok_or("html to show")?;
+    assert_eq!(shown.as_unsanitised_str(), plain(&m));
+    assert_eq!(
+        m.readable_text().as_deref(),
+        Some("Your parcel was delivered\nat 08:41 to your door.")
+    );
+    assert!(plain(&m).contains("<p>Your parcel was delivered</p>"));
+    Ok(())
+}
+
+fn message(content_type: &str, body: &str) -> Result<ParsedMessage, mailcrane_mime::MimeError> {
+    parse_message(
+        format!(
+            "From: a@example.org\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+             Content-Type: {content_type}\r\n\r\n{body}\r\n"
+        )
+        .as_bytes(),
+    )
+}
+
+/// #1246: a real HTML part wins over a plain part that looks like HTML,
+/// and plain text that only starts with an address in brackets stays plain.
+#[test]
+fn html_or_plain_html_prefers_the_html_part_and_leaves_plain_text_alone() -> R {
+    let both = message(
+        "multipart/alternative; boundary=\"b\"",
+        "--b\r\nContent-Type: text/plain\r\n\r\n<html><body>Plain</body></html>\r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n<p>Real</p>\r\n--b--",
+    )?;
+    let shown = both.html_or_plain_html().ok_or("html")?;
+    assert!(shown.as_unsanitised_str().contains("<p>Real</p>"));
+    assert_eq!(both.readable_text(), both.text_plain);
+
+    let quote = "<bodyshop@example.org> wrote:\r\n> Hi";
+    let plain_text = message("text/plain", quote)?;
+    assert!(plain_text.html_or_plain_html().is_none());
+    assert_eq!(plain_text.readable_text(), plain_text.text_plain);
+
+    let html_only = message("text/html", "<p>Only</p>")?;
+    assert_eq!(html_only.readable_text(), html_only.text_plain);
+    Ok(())
+}
+
 /// #1232: an HTML body followed by a PDF attachment previews as text.
 #[test]
 fn html_body_with_an_attachment_previews_as_text() -> R {

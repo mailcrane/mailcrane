@@ -54,6 +54,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0046_outbox_deleted.sql"),
     include_str!("../migrations/0047_autocrypt_peers.sql"),
     include_str!("../migrations/0048_outbox_protected.sql"),
+    include_str!("../migrations/0051_snippet_repairs.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -1100,6 +1101,41 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(twice.contains("a duplicate number: 0002"), "{twice}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_snippet_repair_queue_holds_only_html_snippets() -> R {
+        // #1246: rows whose snippet is still an HTML document's tags are
+        // queued (any case, after leading spaces); any other row isn't.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("CREATE TABLE snippet_repairs")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','imap.example.org',993,'tls','smtp.example.org',465,'tls','a'); \
+             INSERT INTO folders (account_id, remote_name, display_name, role, uidvalidity) \
+             VALUES (1, 'INBOX', 'Inbox', 'inbox', 42); \
+             INSERT INTO messages (folder_id, uid, subject, date, internal_date, size, snippet) \
+             VALUES (1, 1, 's', 1, 1, 1, '<HTML> <BODY> Hello Ann'), \
+                    (1, 2, 's', 1, 1, 1, 'Hello Bob'), \
+                    (1, 3, 's', 1, 1, 1, ' <!DOCTYPE html><p>Hi'), \
+                    (1, 4, 's', 1, 1, 1, '<body>x'), \
+                    (1, 5, 's', 1, 1, 1, '<bodyshop@example.org> wrote:'), \
+                    (1, 6, 's', 1, 1, 1, 'see <html> here');",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        let queued: Vec<i64> = conn
+            .prepare("SELECT message_id FROM snippet_repairs ORDER BY message_id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        // Row 5 starts with `<body` too, so it's queued; the repair keeps
+        // its snippet, as it isn't HTML by `looks_like_html`.
+        assert_eq!(queued, [1, 3, 4, 5]);
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        conn.execute("DELETE FROM messages WHERE id = 1", [])?;
+        let left: i64 = conn.query_row("SELECT count(*) FROM snippet_repairs", [], |r| r.get(0))?;
+        assert_eq!(left, 3, "a deleted message takes its queue row");
         Ok(())
     }
 }
