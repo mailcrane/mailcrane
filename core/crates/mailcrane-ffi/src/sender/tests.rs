@@ -67,6 +67,10 @@ fn a_very_long_look_alike_name_is_dropped() {
     let hidden = format!("{}{LOOK_ALIKE}", "\u{2066}".repeat(4_096));
     assert_eq!(shown_sender_name(&hidden, REAL), "");
     assert_eq!(sender_label(Some(&hidden), Some(REAL)), REAL);
+    // The same with soft hyphens, which the shown name keeps (#1466
+    // self-review): the check itself skips them before its cap.
+    let hidden = format!("{}{LOOK_ALIKE}", "\u{AD}".repeat(5_000));
+    assert_eq!(shown_sender_name(&hidden, REAL), "");
 }
 
 fn account(store: &Store) -> AccountId {
@@ -185,6 +189,10 @@ fn notifications_show_the_real_address() {
     let n = NewMailNotification::from_store(mail("Ana", "ana@example.org"), &account);
     assert_eq!(n.sender, "Ana");
     let n = NewMailNotification::from_store(mail(" ", REAL), &account);
+    assert_eq!(n.sender, REAL);
+    // Invisible characters hide nothing (#1466 review).
+    let n =
+        NewMailNotification::from_store(mail("security@your\u{AD}bank.example", REAL), &account);
     assert_eq!(n.sender, REAL);
 }
 

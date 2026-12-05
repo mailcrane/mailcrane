@@ -14,8 +14,10 @@ use rusqlite::params;
 /// (#1466).
 pub const MAX_PARTICIPANT_PAIRS: usize = 64;
 
-/// Most pairs one address contributes to a conversation row (#1466 review).
-pub const PAIRS_PER_ADDRESS: usize = 4;
+/// Most pairs one address contributes to a conversation row (#1466 review):
+/// enough for a few people behind one notification or list address, and
+/// fewer than the 4 labels shown, so one address can't take them all.
+pub const PAIRS_PER_ADDRESS: usize = 3;
 
 /// A message still to be put in a thread, with what threading needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,7 +299,7 @@ impl Store {
                 // address (`"Ana" <notifications@…>`, `"Bob" <…>`) each
                 // stay, and at most PAIRS_PER_ADDRESS per address, so one
                 // sender writing under many names can't crowd the others out.
-                let key_name = name.as_deref().map_or("", str::trim).to_owned();
+                let key_name = name.as_deref().map_or("", str::trim).to_lowercase();
                 let key_addr = addr.as_deref().map_or("", str::trim).to_ascii_lowercase();
                 if key_name.is_empty() && key_addr.is_empty() {
                     continue;

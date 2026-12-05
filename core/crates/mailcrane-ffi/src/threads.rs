@@ -348,6 +348,14 @@ mod tests {
                 "security@yourbank.example",
                 "x@attacker.example",
             ),
+            // A soft hyphen in the domain hides nothing (#1466 review).
+            (
+                4,
+                "d@x",
+                "[\"a@x\",\"b@x\",\"c@x\"]",
+                "security@your\u{AD}bank.example",
+                "y@attacker.example",
+            ),
         ] {
             let m = from(header(folder, uid, id, refs, "Plan"), name, addr);
             store.upsert_message_header(&m).expect("m");
@@ -355,7 +363,10 @@ mod tests {
         drop(store);
         let threads = list_threads(path, folder.0, 0, 50).expect("threads");
         assert_eq!(threads.len(), 1);
-        assert_eq!(threads[0].participants, ["x@attacker.example", "Ana"]);
+        assert_eq!(
+            threads[0].participants,
+            ["y@attacker.example", "x@attacker.example", "Ana"]
+        );
     }
 
     #[test]

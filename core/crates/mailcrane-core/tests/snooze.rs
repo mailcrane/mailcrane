@@ -1865,6 +1865,11 @@ async fn a_look_alike_sender_without_a_row_wakes_as_its_real_address() {
                     "\"security\u{FF20}yourbank\u{3002}example\" <y@attacker.example>",
                     "Wide",
                 ),
+                // A soft hyphen in the domain (#1466 review).
+                message(
+                    "\"security@your\u{AD}bank.example\" <z@attacker.example>",
+                    "Hyphen",
+                ),
                 raw("Lunch", "lunch@example.net"),
             ],
         )
@@ -1880,7 +1885,7 @@ async fn a_look_alike_sender_without_a_row_wakes_as_its_real_address() {
         vec![Fault::DropAfterCommandOnce("BODYSTRUCTURE".into())],
     )
     .await;
-    assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 3);
+    assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 4);
     let snoozed = folder(&store, account, "Snoozed");
     assert!(visible(&store, snoozed).is_empty(), "Snoozed never synced");
 
@@ -1894,6 +1899,7 @@ async fn a_look_alike_sender_without_a_row_wakes_as_its_real_address() {
     assert_eq!(
         senders,
         [
+            ("Hyphen", "z@attacker.example"),
             ("Lunch", "Bob"),
             ("Verify", "x@attacker.example"),
             ("Wide", "y@attacker.example")

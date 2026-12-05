@@ -60,11 +60,35 @@ fn fullwidth_and_zero_width_tricks_still_warn() {
         "ceo@ex\u{3164}ample.com",
         "ceo@example\u{FE0F}.com",
         "ceo@exa\u{E0100}mple.com",
+        "ceo@exa\u{180B}mple.com",
+        "ceo@exam\u{17B4}ple.com",
     ] {
         assert_eq!(
             claimed(name, "x@example.net").as_deref(),
             Some("ceo@example.com"),
             "{name:?}"
+        );
+    }
+}
+
+/// #1466 self-review: padding made of characters that show as nothing
+/// doesn't count toward the 4,096 characters looked at, in the name as
+/// stored or as an RLO displays it.
+#[test]
+fn invisible_padding_cannot_push_the_address_out() {
+    for pad in ['\u{AD}', '\u{200B}', '\u{2066}', '\u{FE0F}'] {
+        let padding = pad.to_string().repeat(5_000);
+        let name = format!("{padding}ceo@example.com");
+        assert_eq!(
+            claimed(&name, "x@example.net").as_deref(),
+            Some("ceo@example.com"),
+            "{pad:?}"
+        );
+        let reversed = format!("{padding}\u{202E}moc.elpmaxe@oec");
+        assert_eq!(
+            claimed(&reversed, "x@example.net").as_deref(),
+            Some("ceo@example.com"),
+            "RLO after {pad:?}"
         );
     }
 }

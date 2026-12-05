@@ -117,12 +117,11 @@ fn participants_are_name_and_address_pairs_newest_first() -> R {
         (Some("security8@yourbank.example"), attacker),
         (Some("security7@yourbank.example"), attacker),
         (Some("security6@yourbank.example"), attacker),
-        (Some("security5@yourbank.example"), attacker),
         (Some("Ana"), "ana@example.org"),
     ]);
     assert_eq!(
         rows[0].participants, want,
-        "repeats once, blank senders left out, 4 per address"
+        "repeats once, blank senders left out, 3 per address"
     );
     Ok(())
 }
@@ -135,6 +134,8 @@ fn people_who_share_an_address_each_stay() -> R {
     let (s, folder, thread) = setup()?;
     let hub = Some("notifications@github.example");
     let mut senders = vec![
+        // The oldest: Bob again, in other case, so not a new pair.
+        (Some("bob"), Some("BOB@example.org")),
         (Some("Cy"), Some("cy@example.org")),
         (Some("Bob"), Some("bob@example.org")),
     ];

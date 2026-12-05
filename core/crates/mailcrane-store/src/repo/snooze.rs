@@ -60,8 +60,9 @@ pub struct SnoozeNotice {
     /// The subject the snooze kept when it was made (#1386), else the
     /// Snoozed folder row's when it woke; empty if neither was known.
     pub subject: String,
-    /// The sender (display name if not blank, else address), by the same
-    /// rule as [`SnoozeNotice::subject`].
+    /// The sender as `kept_sender_sql` picks it (the display name, or the
+    /// address when the name is blank or could claim an address or domain,
+    /// #1466), by the same rule as [`SnoozeNotice::subject`].
     pub sender: String,
     /// When it woke, unix seconds UTC.
     pub woken_at: i64,
@@ -125,7 +126,9 @@ pub struct Snooze {
     /// The message's subject when it was snoozed
     /// (`migrations/0045_snooze_snapshot.sql`, #1386); empty if unknown.
     pub subject: String,
-    /// Its sender then: display name if not blank, else address.
+    /// Its sender then, as `kept_sender_sql` picks it: the display name, or
+    /// the address when the name is blank or could claim an address or
+    /// domain (#1466).
     pub sender: String,
 }
 

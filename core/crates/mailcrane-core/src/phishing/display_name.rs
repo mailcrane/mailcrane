@@ -81,7 +81,10 @@ fn displayed_order(name: &str) -> Option<String> {
         }
         run.clear();
     };
-    for c in name.chars().take(MAX_NAME_CHARS) {
+    // Only shown characters count toward the cap, as in `normalise`, so
+    // controls and invisible padding can't push the address out of it.
+    let mut shown = 0usize;
+    for c in name.chars() {
         let rtl = overrides.last() == Some(&true);
         match c {
             RLO | LRO => {
@@ -92,8 +95,14 @@ fn displayed_order(name: &str) -> Option<String> {
                 flush(&mut run, &mut out, rtl);
                 overrides.pop();
             }
-            c if mailcrane_mime::is_bidi_control(c) => {}
-            c => run.push(c),
+            c if shows_as_nothing(c) => {}
+            c => {
+                if shown >= MAX_NAME_CHARS {
+                    break;
+                }
+                shown = shown.saturating_add(1);
+                run.push(c);
+            }
         }
     }
     let rtl = overrides.last() == Some(&true);
@@ -108,14 +117,13 @@ fn displayed_order(name: &str) -> Option<String> {
 ///
 /// Keep the dot forms in step with `kept_sender_sql` in `mailcrane-store`'s
 /// `repo/snooze.rs`, which relies on no other character becoming a dot.
+///
+/// They are removed before the [`MAX_NAME_CHARS`] cap, so padding made of
+/// them can't push an address out of what is looked at.
 fn normalise(name: &str) -> String {
     name.chars()
+        .filter(|&c| !shows_as_nothing(c))
         .take(MAX_NAME_CHARS)
-        .filter(|&c| {
-            !(mailcrane_mime::is_invisible(c)
-                || mailcrane_mime::is_bidi_control(c)
-                || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'))
-        })
         .map(|c| match c {
             '\u{FF20}' | '\u{FE6B}' => '@',
             '\u{FF0E}' | '\u{FE52}' | '\u{3002}' => '.',
@@ -123,6 +131,23 @@ fn normalise(name: &str) -> String {
         })
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// A character that renders as nothing, so it can split an address without
+/// showing: [`mailcrane_mime::is_invisible`] (format characters, bidi
+/// controls, fillers), the bidi controls, the variation selectors
+/// (U+FE00–U+FE0F, U+E0100–U+E01EF), the Mongolian free variation selectors
+/// (U+180B–U+180F) and the Khmer inherent vowels (U+17B4, U+17B5).
+fn shows_as_nothing(c: char) -> bool {
+    mailcrane_mime::is_invisible(c)
+        || mailcrane_mime::is_bidi_control(c)
+        || matches!(
+            c,
+            '\u{FE00}'..='\u{FE0F}'
+                | '\u{E0100}'..='\u{E01EF}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{17B4}'..='\u{17B5}'
+        )
 }
 
 fn is_local_char(c: char) -> bool {
