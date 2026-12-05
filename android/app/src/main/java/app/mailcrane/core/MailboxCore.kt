@@ -228,6 +228,12 @@ interface MailboxCore {
      * which retries itself (#1387).
      */
     suspend fun replayActionsNow(accountId: Long): UInt = 0u
+
+    /**
+     * Sends [accountId]'s local changes (queued actions and saved drafts) to the server soon, retrying with
+     * back-off while some are left, as after an action. Returns at once. For a draft saved on close (#1471).
+     */
+    fun pushLocalChangesSoon(accountId: Long) {}
 }
 
 /** The folder id the apps use for the Unified Inbox, every account's inbox together (M4-01). */
@@ -602,6 +608,8 @@ class UniffiMailboxCore(
      * Sends the account's queued actions to the server now, then again with back-off while some are
      * left (offline, or the server busy). One loop per account; a newer action restarts it.
      */
+    override fun pushLocalChangesSoon(accountId: Long) = replaySoon(accountId)
+
     private fun replaySoon(
         accountId: Long,
         firstDelayMs: Long = 0,

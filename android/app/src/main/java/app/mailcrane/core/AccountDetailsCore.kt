@@ -11,6 +11,13 @@ interface AccountDetailsCore {
      * secret. @throws SyncFailure
      */
     suspend fun accountDetails(accountId: Long): AccountDetails?
+
+    /**
+     * How many of the account's Outbox messages haven't gone yet (queued, being sent or failed), which removing
+     * the account deletes with it (#1462). A message the mail server already holds for later isn't counted: it
+     * goes anyway. @throws OutboxFailure
+     */
+    suspend fun unsentCount(accountId: Long): Int
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -20,4 +27,10 @@ class UniffiAccountDetailsCore(
 ) : AccountDetailsCore {
     override suspend fun accountDetails(accountId: Long): AccountDetails? =
         withContext(io) { accountDetails(dbPath, accountId) }
+
+    override suspend fun unsentCount(accountId: Long): Int =
+        withContext(io) { listOutbox(dbPath, accountId).count { it.state in UNSENT } }
 }
+
+/** The Outbox states whose message is lost with its account (#1462). */
+private val UNSENT = setOf(OutboxEntryState.QUEUED, OutboxEntryState.SENDING, OutboxEntryState.FAILED)

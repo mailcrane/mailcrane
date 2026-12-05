@@ -66,6 +66,11 @@ pub(crate) fn fresh_message_id(store: &Store, account: AccountId) -> Result<Stri
 /// Saves what the user typed: a new draft for `account` when `id` is
 /// `None`, otherwise a new version of draft `id`. Local and instant; the
 /// upload happens later. Returns the draft's id.
+///
+/// A draft saved with another account than the one it was made for (the
+/// user changed From) moves to it (#1254): a new draft on `account`, and the
+/// old one is deleted as a discard is, its server copy removed through the
+/// action queue. The new id is returned.
 pub fn save_draft(
     store: &Store,
     account: AccountId,
@@ -74,6 +79,13 @@ pub fn save_draft(
     now: i64,
 ) -> Result<DraftId, DraftError> {
     match id {
+        Some(id) if store.draft_account(id)?.is_some_and(|a| a != account) => {
+            // Made first, so a failed delete leaves two drafts, never none.
+            let message_id = fresh_message_id(store, account)?;
+            let moved = store.create_draft(account, fields, &message_id, now)?;
+            delete_draft(store, id, now)?;
+            Ok(moved)
+        }
         Some(id) => {
             if store.update_draft(id, fields, now)? {
                 Ok(id)

@@ -6,6 +6,7 @@ import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.AccountSettingsCore
 import app.mailcrane.core.AccountSignature
 import app.mailcrane.core.ConnectionSecurity
+import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
@@ -22,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -222,6 +224,28 @@ class AccountSettingsViewModelTest {
         assertFalse(vm.state.value.detailsFailed)
         assertEquals(1, vm.state.value.ruleCount)
     }
+
+    @Test
+    fun theAccountPageCountsTheOutboxMessagesRemovingItWouldLose() =
+        runTest {
+            // #1462: read with the page, and again as the Remove dialog opens.
+            val details = PageDetails(IMAP_DETAILS, unsent = 2)
+            val vm = AccountPageViewModel(details, PageRules(emptyList()), 7)
+            vm.refresh()
+            assertEquals(2, vm.state.value.unsent)
+            assertFalse(vm.state.value.unsentUnknown)
+
+            details.unsent = 3
+            vm.countUnsent()
+            assertEquals(3, vm.state.value.unsent)
+            assertEquals(listOf(7L, 7L), details.unsentAskedFor)
+
+            // Unreadable: the dialog says they may be lost, rather than nothing.
+            details.outboxFails = true
+            vm.countUnsent()
+            assertNull(vm.state.value.unsent)
+            assertTrue(vm.state.value.unsentUnknown)
+        }
 }
 
 internal val IMAP_DETAILS =
@@ -252,10 +276,20 @@ private fun rule(
 private class PageDetails(
     var details: AccountDetails?,
     var failing: Boolean = false,
+    var unsent: Int = 0,
+    var outboxFails: Boolean = false,
 ) : AccountDetailsCore {
+    val unsentAskedFor = mutableListOf<Long>()
+
     override suspend fun accountDetails(accountId: Long): AccountDetails? {
         if (failing) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
         return details
+    }
+
+    override suspend fun unsentCount(accountId: Long): Int {
+        unsentAskedFor += accountId
+        if (outboxFails) throw OutboxFailure.Storage()
+        return unsent
     }
 }
 

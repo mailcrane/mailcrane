@@ -38,6 +38,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -51,6 +52,7 @@ import app.mailcrane.core.AccountDetails
 import app.mailcrane.core.AccountDetailsCore
 import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.SignInKind
@@ -105,6 +107,8 @@ internal fun AccountSettingsPage(
      */
     highlight: String? = null,
     sections: @Composable AccountPageScope.(Long) -> Unit = { _ -> AccountRows(account, onChanged) },
+    /** The Remove dialog's warning about the account's unsent Outbox messages (#1462), or null for none. */
+    removeWarning: @Composable (Long) -> String? = { id -> unsentWarning(id) },
 ) {
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
     val openRules = highlight == RULES_KEY
@@ -190,23 +194,37 @@ internal fun AccountSettingsPage(
                 }
             }
         }
-    }
-    if (confirmRemove) {
-        AlertDialog(
-            onDismissRequest = { confirmRemove = false },
-            title = { Text(stringResource(R.string.accounts_remove_title, account.email)) },
-            text = { Text(stringResource(R.string.accounts_remove_text)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmRemove = false
-                    onRemove(account.id)
-                    onBack()
-                }) { Text(stringResource(R.string.accounts_remove)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.accounts_cancel)) }
-            },
-        )
+        // Inside the page's view models, so the warning reads the page's own state (#1462).
+        if (confirmRemove) {
+            val lost = removeWarning(account.id)
+            AlertDialog(
+                onDismissRequest = { confirmRemove = false },
+                title = { Text(stringResource(R.string.accounts_remove_title, account.email)) },
+                text = {
+                    Column {
+                        Text(stringResource(R.string.accounts_remove_text))
+                        // What's still waiting to go is lost with the account (#1462).
+                        if (lost != null) {
+                            Text(
+                                lost,
+                                modifier = Modifier.padding(top = 8.dp).testTag("account-remove-unsent"),
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmRemove = false
+                        onRemove(account.id)
+                        onBack()
+                    }) { Text(stringResource(R.string.accounts_remove)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.accounts_cancel)) }
+                },
+            )
+        }
     }
 }
 
@@ -230,6 +248,23 @@ internal fun PageViewModels(
     key(accountId) {
         val owner = rememberViewModelStoreOwner()
         CompositionLocalProvider(LocalViewModelStoreOwner provides owner) { content() }
+    }
+}
+
+/**
+ * What removing the account loses from its Outbox (#1462): counted again as the dialog opens, as a message may
+ * have failed since the page showed. Null when nothing is waiting.
+ */
+@Composable
+private fun unsentWarning(accountId: Long): String? {
+    val page = accountPageViewModel(accountId)
+    LaunchedEffect(page) { page.countUnsent() }
+    val read by page.state.collectAsStateWithLifecycle()
+    val unsent = read.unsent
+    return when {
+        read.unsentUnknown -> stringResource(R.string.accounts_remove_unsent_unknown)
+        unsent != null && unsent > 0 -> pluralStringResource(R.plurals.accounts_remove_unsent, unsent, unsent)
+        else -> null
     }
 }
 
@@ -465,6 +500,10 @@ data class AccountPageState(
     val detailsFailed: Boolean = false,
     /** How many rules this account's Rules page lists, or null when they couldn't be read. */
     val ruleCount: Int? = null,
+    /** How many Outbox messages removing the account would delete unsent (#1462), or null before it's read. */
+    val unsent: Int? = null,
+    /** The Outbox couldn't be read, so how many would be lost is unknown (#1462). */
+    val unsentUnknown: Boolean = false,
 )
 
 /** An account's connection details and rule count, for its page (#775). */
@@ -512,7 +551,22 @@ class AccountPageViewModel
                             ruleCount = count ?: it.ruleCount,
                         )
                     }
+                    countUnsent()
                 }
+        }
+
+        /**
+         * Counts the Outbox messages removing the account would lose (#1462); the Remove dialog calls it as it
+         * opens, as one may have failed since the page showed. A failed read says it's unknown.
+         */
+        suspend fun countUnsent() {
+            val unsent =
+                try {
+                    core.unsentCount(accountId)
+                } catch (_: OutboxFailure) {
+                    null
+                }
+            _state.update { it.copy(unsent = unsent, unsentUnknown = unsent == null) }
         }
     }
 

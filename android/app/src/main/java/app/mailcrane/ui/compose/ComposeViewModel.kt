@@ -613,6 +613,8 @@ class ComposeViewModel
             val before = _state.value.fromAccountId
             _state.update { it.copy(fromAccountId = accountId, error = null) }
             if (before == accountId) return
+            // Saved like any edit (#1254): the draft moves to the new account.
+            scheduleSave()
             lookUpSignature(accountId)
         }
 
@@ -687,10 +689,13 @@ class ComposeViewModel
         fun addAttachments(files: List<ComposeAttachment>) {
             if (files.isEmpty()) return
             _state.update { it.copy(attachments = it.attachments + files) }
+            // Kept by autosave too, not only on close (#1414).
+            scheduleSave()
         }
 
         fun removeAttachment(index: Int) {
             _state.update { s -> s.copy(attachments = s.attachments.filterIndexed { i, _ -> i != index }) }
+            scheduleSave()
         }
 
         /** The contacts question was answered (either way); it isn't asked again. */
@@ -983,6 +988,10 @@ class ComposeViewModel
                             else -> it.copy(confirmingDiscard = true)
                         }
                     }
+                    // On the server soon, not at some later sync (#1471); autosaves wait for this, so each
+                    // pause in typing doesn't upload a version.
+                    val closed = _state.value
+                    if (closed.result == ComposeResult.SavedDraft) closed.fromAccountId?.let(core::uploadDraftsSoon)
                 } else {
                     // The draftId a save still running stores, read after it (#1352).
                     saveLock.withLock {
