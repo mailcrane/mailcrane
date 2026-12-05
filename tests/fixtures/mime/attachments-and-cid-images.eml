@@ -1,0 +1,54 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Report with logos
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <many-parts@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix"
+
+--mix
+Content-Type: multipart/related; boundary="rel"
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<p><img src="cid:logo@example.org"> <img src="cid:dot@example.org"> <img src="cid:missing@example.org"></p>
+--rel
+Content-Type: image/png; name="logo.png"
+Content-Disposition: inline; filename="logo.png"
+Content-ID: <logo@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgo=
+--rel
+Content-Type: image/png; name="logo-again.png"
+Content-Disposition: inline; filename="logo-again.png"
+Content-ID: <logo@example.org>
+Content-Transfer-Encoding: base64
+
+AAAA
+--rel
+Content-Type: image/gif
+Content-ID: <dot@example.org>
+Content-Transfer-Encoding: base64
+
+R0lGODlh
+--rel--
+--mix
+Content-Type: application/pdf; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0=
+--mix
+Content-Type: application/zip
+Content-Disposition: attachment
+Content-Transfer-Encoding: base64
+
+UEsDBA==
+--mix
+Content-Type: text/plain; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+
+same name, other part
+--mix--

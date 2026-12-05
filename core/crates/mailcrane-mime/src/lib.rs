@@ -338,10 +338,35 @@ pub fn inline_part(raw: &[u8], content_id: &str) -> Result<Option<InlinePart>, M
         .root()
         .attachments()
         .find(|part| headers::clean_opt(part.content_id()).as_deref() == Some(content_id));
-    Ok(found.map(|part| InlinePart {
-        mime_type: mime_type_of(&part),
+    Ok(found.map(|part| inline_data_of(&part)))
+}
+
+/// Every attached or inline part that has a Content-ID, decoded, keyed by
+/// that id (without angle brackets, as [`inline_part`] takes it), in
+/// message order. When two parts share an id only the first is kept, as
+/// [`inline_part`] finds it. One parse for all the `cid:` images of a
+/// message (#1377). Enforces the same limits as [`parse_message`].
+pub fn inline_parts(raw: &[u8]) -> Result<Vec<(String, InlinePart)>, MimeError> {
+    let message = parse_limited(raw)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for part in message.root().attachments() {
+        let Some(id) = headers::clean_opt(part.content_id()) else {
+            continue;
+        };
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        out.push((id, inline_data_of(&part)));
+    }
+    Ok(out)
+}
+
+fn inline_data_of(part: &mail_parser::MessagePart<'_>) -> InlinePart {
+    InlinePart {
+        mime_type: mime_type_of(part),
         bytes: part.decoded().into_owned(),
-    }))
+    }
 }
 
 /// One attached part, decoded, with its file name (as sent; not safe to
@@ -370,27 +395,29 @@ pub fn attachment_part(raw: &[u8], part_id: &str) -> Result<Option<AttachmentDat
         .root()
         .attachments()
         .find(|part| part.id().to_string() == part_id);
-    Ok(found.map(|part| AttachmentData {
+    Ok(found.map(|part| data_of(&part)))
+}
+
+fn data_of(part: &mail_parser::MessagePart<'_>) -> AttachmentData {
+    AttachmentData {
         filename: headers::clean_opt(part.attachment_name()),
-        mime_type: mime_type_of(&part),
+        mime_type: mime_type_of(part),
         bytes: part.decoded().into_owned(),
-    }))
+    }
 }
 
 /// Every attached (not inline) part, decoded, in order: for forwarding a
-/// message with its attachments.
+/// message with its attachments. One parse for all of them (#1372), with
+/// the same not-inline test [`parse_message`] uses for
+/// [`Disposition::Attachment`].
 pub fn attachments_of(raw: &[u8]) -> Result<Vec<AttachmentData>, MimeError> {
-    let parsed = parse_message(raw)?;
-    let mut out = Vec::new();
-    for info in parsed
-        .attachments
-        .iter()
-        .filter(|a| a.disposition == Disposition::Attachment)
-    {
-        if let Some(a) = attachment_part(raw, &info.part_id)? {
-            out.push(a);
-        }
-    }
+    let message = parse_limited(raw)?;
+    let out = message
+        .root()
+        .attachments()
+        .filter(|part| !part.is_inline())
+        .map(|part| data_of(&part))
+        .collect();
     Ok(out)
 }
 
