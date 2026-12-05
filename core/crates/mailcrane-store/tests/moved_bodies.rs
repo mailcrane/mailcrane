@@ -154,6 +154,7 @@ impl Fixture {
             account_name: None,
             folder: None,
             folder_name: None,
+            folder_role: None,
             fts: Some(format!("\"{term}\"")),
             unread: false,
             flagged: false,
