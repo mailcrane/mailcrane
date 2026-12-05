@@ -319,13 +319,16 @@ pub async fn identity_changes(
     }
     wanted.truncate(MAX_IDENTITIES);
     let mut destroyed = ids("destroyed");
-    let changed = if wanted.is_empty() {
-        Vec::new()
-    } else {
-        identity_get(session, auth, config, Some(&wanted))
-            .await?
-            .list
-    };
+    // No more ids per get than the server takes (RFC 8620 §5.1,
+    // maxObjectsInGet; #1675 review).
+    let per_get = session
+        .max_objects_in_get
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_IDENTITIES);
+    let mut changed = Vec::new();
+    for chunk in wanted.chunks(per_get) {
+        changed.extend(identity_get(session, auth, config, Some(chunk)).await?.list);
+    }
     // One the get didn't return (destroyed since /changes, in `notFound`)
     // or that this client refuses (a bad address) mustn't stay stored as
     // it was: it goes, as a destroyed one does.

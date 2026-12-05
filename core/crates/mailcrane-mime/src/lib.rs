@@ -532,17 +532,31 @@ pub fn html_signature_text(html: &str) -> String {
     snippet::html_to_lines(&safe.html)
 }
 
-/// Every `Delivered-To` address in `raw`'s top-level header, in order
-/// (#1661): where the message was delivered, which a forwarding or alias
-/// address leaves out of To and Cc. Only the header block is parsed; a value
-/// that isn't an address is skipped. Delivered-To is a trace field some
-/// servers add (RFC 9228); a message may carry several, one per hop.
+/// The `Delivered-To` addresses the receiving servers added to `raw`'s
+/// top-level header (#1661): where the message was delivered, which a
+/// forwarding or alias address leaves out of To and Cc. Earliest hop first:
+/// each server prepends its trace fields (RFC 5321 §4.4), so the lowest is
+/// the address the message was first delivered to, before a forward.
+///
+/// Only the fields above the last `Received` count: the ones below it are in
+/// the header the sender wrote, before any server took the message (#1675
+/// review). Not above the first `Received`: a forward through an alias adds
+/// one between its Delivered-To fields. With no `Received`, none count.
+/// Only the header block is parsed; a value that isn't an address is
+/// skipped. Delivered-To is a trace field some servers add (RFC 9228).
 pub fn delivered_to(raw: &[u8]) -> Result<Vec<String>, MimeError> {
     let message = parse_limited(autocrypt::header_block(raw))?;
-    let root = message.root();
-    Ok(root
-        .headers()
+    let fields = message.root().headers();
+    let Some(last_received) = fields
         .iter()
+        .rposition(|h| h.name().as_str().eq_ignore_ascii_case("Received"))
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(fields
+        .iter()
+        .take(last_received)
+        .rev()
         .filter(|h| h.name().as_str().eq_ignore_ascii_case("Delivered-To"))
         .filter_map(|h| headers::raw_value(h.raw_value()))
         .filter_map(|v| parse_address_list(&v).ok())
@@ -568,13 +582,29 @@ mod tests {
     #[test]
     fn every_delivered_to_is_read_and_junk_skipped() -> Result<(), MimeError> {
         let raw = b"Delivered-To: Admin@Example.org\r\nDelivered-To: not an address\r\n\
-            Delivered-To: <alice@example.org>\r\nTo: bob@example.net\r\n\r\n\
+            Delivered-To: <alice@example.org>\r\nReceived: from mx.example.net\r\n\
+            To: bob@example.net\r\n\r\n\
             Delivered-To: body@example.org\r\n";
         assert_eq!(
             delivered_to(raw)?,
-            ["Admin@Example.org", "alice@example.org"]
+            ["alice@example.org", "Admin@Example.org"]
         );
         assert!(delivered_to(b"To: bob@example.net\r\n\r\nHi\r\n")?.is_empty());
+        Ok(())
+    }
+
+    /// #1675 review: a Delivered-To the sender wrote, below every Received,
+    /// doesn't count; nor does one with no Received at all.
+    #[test]
+    fn a_delivered_to_below_the_last_received_is_left_out() -> Result<(), MimeError> {
+        let raw = b"Delivered-To: alice@example.org\r\nReceived: from a.example.net\r\n\
+            Delivered-To: admin@example.org\r\nReceived: from b.example.net\r\n\
+            Delivered-To: forged@example.org\r\nTo: bob@example.net\r\n\r\nHi\r\n";
+        assert_eq!(
+            delivered_to(raw)?,
+            ["admin@example.org", "alice@example.org"]
+        );
+        assert!(delivered_to(b"Delivered-To: forged@example.org\r\n\r\nHi\r\n")?.is_empty());
         Ok(())
     }
 

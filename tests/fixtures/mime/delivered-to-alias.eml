@@ -1,7 +1,9 @@
 Delivered-To: alice@example.org
-Received: from mx.example.net by mx.example.org; Thu, 19 Nov 2026 08:00:00 +0000
+Received: from mx.example.org by mail.example.org; Thu, 19 Nov 2026 08:00:01 +0000
 Delivered-To: Admin Desk <ADMIN@example.org>
 Delivered-To: not an address
+Received: from mx.example.net by mx.example.org; Thu, 19 Nov 2026 08:00:00 +0000
+Delivered-To: forged@example.org
 From: Bob <bob@example.net>
 To: team@example.com
 Reply-To: Desk <desk@example.com>

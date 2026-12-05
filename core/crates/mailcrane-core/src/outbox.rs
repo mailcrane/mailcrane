@@ -88,6 +88,7 @@ pub fn error_code(error: &SendError) -> &'static str {
         SendError::RecipientsRejected { .. } => "recipients_rejected",
         SendError::MissingKeys { .. } => "missing_keys",
         SendError::NoOwnKey => "no_own_key",
+        SendError::NoKeyForAlias => "no_key_for_alias",
         SendError::KeyUnavailable => "key_unavailable",
         SendError::Refused { temporary: true } => "refused_temporary",
         SendError::Refused { temporary: false } => "refused",

@@ -612,6 +612,11 @@ pub enum SendFailure {
     /// key wrap isn't installed yet).
     #[error("the key is unavailable")]
     KeyUnavailable,
+    /// Signing was asked for a From that is an identity alias with no
+    /// signing key of its own (#1677 decision): send it unsigned, or from the
+    /// account's address.
+    #[error("no signing key for this From address")]
+    NoKeyForAlias,
 }
 
 impl From<core::SendError> for SendFailure {
@@ -641,6 +646,7 @@ impl From<core::SendError> for SendFailure {
             E::Internal => Self::Internal,
             E::MissingKeys { addresses } => Self::MissingKeys { addresses },
             E::NoOwnKey => Self::NoOwnKey,
+            E::NoKeyForAlias => Self::NoKeyForAlias,
             E::KeyUnavailable => Self::KeyUnavailable,
         }
     }

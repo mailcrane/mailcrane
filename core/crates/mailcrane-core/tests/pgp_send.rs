@@ -417,15 +417,44 @@ fn without_an_own_key_for_the_sender_nothing_is_sent() {
     ));
 }
 
-/// #1661 review: sent from an identity alias with no key of its own, the
-/// message is signed with, and encrypted to, the account's key, so an
-/// encrypted reply that defaults to the alias can still be sent and saved.
+/// #1677 decision (#1675 review, finding 2): signing as an identity alias
+/// with no key of its own is refused with its own error, signed only or
+/// signed and encrypted: the account's signature would tie the alias to the
+/// account's address. The account's own address, in any case, still signs.
 #[test]
-fn an_identity_alias_without_a_key_uses_the_accounts() {
+fn signing_as_an_alias_without_a_key_is_refused() {
+    let w = world(&["Grace Example <grace@example.org>"]);
+    let mut d = draft(&["grace@example.org"], &[]);
+    d.from = addr("Admin@Example.org");
+    let sign = Security {
+        sign: true,
+        encrypt: false,
+    };
+    for security in [sign, BOTH] {
+        match protect(&w, &d, security) {
+            Err(ProtectError::NoKeyForAlias) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut own = draft(&["grace@example.org"], &[]);
+    own.from = addr("ALICE@example.org");
+    protect(&w, &own, sign).unwrap();
+}
+
+/// #1661 review: sent from an identity alias with no key of its own, the
+/// message is encrypted to the account's key too (#1677: encryption is
+/// unchanged), so an encrypted reply that defaults to the alias can still be
+/// sent unsigned and its Sent copy read.
+#[test]
+fn an_identity_alias_without_a_key_encrypts_to_the_accounts() {
     let w = world(&["Grace Example <grace@example.org>"]);
     let mut d = draft(&["grace@example.org"], &[]);
     d.from = addr("admin@example.org");
-    let p = protect(&w, &d, BOTH).unwrap();
+    let encrypt = Security {
+        sign: false,
+        encrypt: true,
+    };
+    let p = protect(&w, &d, encrypt).unwrap();
     for reader in [dup(&w.others[0]), alice_secret()] {
         let opened = open_as(&p.main, reader);
         assert_eq!(opened.status.encryption, Encryption::Decrypted);

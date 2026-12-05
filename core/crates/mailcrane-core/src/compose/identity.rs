@@ -43,10 +43,13 @@ fn is_wildcard(i: &StoredIdentity) -> bool {
 /// The identity a new message or a reply starts with (#1661).
 ///
 /// - A reply, reply all or forward (`kind` set): the identity the original
-///   was sent to, matched against `original_recipients` (its To, Cc and
-///   every Delivered-To) ignoring case. An exact match wins over a wildcard
-///   one; under a wildcard the matched address is sent from, with the
-///   wildcard's id. Of two identities with the same address, the first.
+///   came from, when it is the user's own message (`original_from`, an
+///   exact address only: under a wildcard it may be a colleague's), else
+///   the one it was sent to, matched against `original_recipients` (its To
+///   and Cc, then its Delivered-To fields, earliest hop first) ignoring case.
+///   An exact match wins over a wildcard one; under a wildcard the matched
+///   address is sent from, with the wildcard's id. Of two identities with
+///   the same address, the first.
 /// - Otherwise, and when nothing matches: the identity whose address is the
 ///   account's, else the first that isn't a wildcard.
 ///
@@ -56,6 +59,7 @@ pub fn default_identity(
     identities: &[StoredIdentity],
     account_address: &str,
     kind: Option<ReplyKind>,
+    original_from: Option<&str>,
     original_recipients: &[String],
 ) -> Option<ComposeIdentity> {
     let choice = |i: &StoredIdentity, email: &str| ComposeIdentity {
@@ -63,11 +67,14 @@ pub fn default_identity(
         email: email.to_owned(),
     };
     if kind.is_some() {
-        let exact = original_recipients.iter().find_map(|r| {
-            identities
-                .iter()
-                .find(|i| !is_wildcard(i) && i.email.eq_ignore_ascii_case(r))
-        });
+        let exact = original_from
+            .into_iter()
+            .chain(original_recipients.iter().map(String::as_str))
+            .find_map(|r| {
+                identities
+                    .iter()
+                    .find(|i| !is_wildcard(i) && i.email.eq_ignore_ascii_case(r))
+            });
         if let Some(i) = exact {
             return Some(choice(i, &i.email));
         }
@@ -260,7 +267,7 @@ mod tests {
                 recipients(&["admin@EXAMPLE.org"]),
             ] {
                 assert_eq!(
-                    default_identity(&list(), "alice@example.org", Some(kind), &to),
+                    default_identity(&list(), "alice@example.org", Some(kind), None, &to),
                     chosen("id-admin", "admin@example.org"),
                     "{kind:?} {to:?}"
                 );
@@ -274,7 +281,7 @@ mod tests {
     fn a_new_message_or_unmatched_reply_uses_the_account_address() {
         let none: Vec<String> = Vec::new();
         assert_eq!(
-            default_identity(&list(), "Alice@Example.org", None, &none),
+            default_identity(&list(), "Alice@Example.org", None, None, &none),
             chosen("id-1", "alice@example.org")
         );
         // A new message ignores the recipients.
@@ -283,24 +290,31 @@ mod tests {
                 &list(),
                 "alice@example.org",
                 None,
+                Some("admin@example.org"),
                 &recipients(&["admin@example.org"])
             ),
             chosen("id-1", "alice@example.org")
         );
         let to = recipients(&["bob@example.net"]);
         assert_eq!(
-            default_identity(&list(), "alice@example.org", Some(ReplyKind::Reply), &to),
+            default_identity(
+                &list(),
+                "alice@example.org",
+                Some(ReplyKind::Reply),
+                None,
+                &to
+            ),
             chosen("id-1", "alice@example.org")
         );
         let mut other_first = list();
         other_first.rotate_left(3);
         assert_eq!(
-            default_identity(&other_first, "carol@example.net", None, &none),
+            default_identity(&other_first, "carol@example.net", None, None, &none),
             chosen("id-1", "alice@example.org"),
             "the first that isn't a wildcard"
         );
         assert_eq!(
-            default_identity(&[], "alice@example.org", None, &none),
+            default_identity(&[], "alice@example.org", None, None, &none),
             None
         );
     }
@@ -326,12 +340,24 @@ mod tests {
     fn a_wildcard_sends_from_the_matched_address() {
         let to = recipients(&["Sales@Example.com"]);
         assert_eq!(
-            default_identity(&list(), "alice@example.org", Some(ReplyKind::Reply), &to),
+            default_identity(
+                &list(),
+                "alice@example.org",
+                Some(ReplyKind::Reply),
+                None,
+                &to
+            ),
             chosen("id-any", "Sales@Example.com")
         );
         let to = recipients(&["Sales@Example.com", "admin@example.org"]);
         assert_eq!(
-            default_identity(&list(), "alice@example.org", Some(ReplyKind::Reply), &to),
+            default_identity(
+                &list(),
+                "alice@example.org",
+                Some(ReplyKind::Reply),
+                None,
+                &to
+            ),
             chosen("id-admin", "admin@example.org"),
             "an exact match anywhere wins over a wildcard"
         );
@@ -339,11 +365,58 @@ mod tests {
         exact.push(identity("id-sales", "sales@example.com"));
         let to = recipients(&["Sales@Example.com"]);
         assert_eq!(
-            default_identity(&exact, "alice@example.org", Some(ReplyKind::Reply), &to),
+            default_identity(
+                &exact,
+                "alice@example.org",
+                Some(ReplyKind::Reply),
+                None,
+                &to
+            ),
             chosen("id-sales", "sales@example.com"),
             "an identity with the address itself wins over the wildcard"
         );
         assert!(!wildcard_matches("*@example.com", "@example.com"));
         assert!(!wildcard_matches("admin@example.com", "admin@example.com"));
+    }
+
+    /// #1675 review, finding 5: a reply to the user's own message starts as
+    /// the identity it came from, ahead of the recipients. A From only a
+    /// wildcard covers may be a colleague's: it isn't taken.
+    #[test]
+    fn a_reply_to_an_own_message_uses_its_from() {
+        let reply = Some(ReplyKind::Reply);
+        let to = recipients(&["bob@example.net", "alice@example.org"]);
+        assert_eq!(
+            default_identity(
+                &list(),
+                "alice@example.org",
+                reply,
+                Some("ADMIN@example.org"),
+                &to
+            ),
+            chosen("id-admin", "admin@example.org")
+        );
+        assert_eq!(
+            default_identity(
+                &list(),
+                "alice@example.org",
+                reply,
+                Some("carol@example.com"),
+                &to
+            ),
+            chosen("id-1", "alice@example.org")
+        );
+        let to = recipients(&["bob@example.net"]);
+        assert_eq!(
+            default_identity(
+                &list(),
+                "alice@example.org",
+                reply,
+                Some("carol@example.com"),
+                &to
+            ),
+            chosen("id-1", "alice@example.org"),
+            "not the wildcard's matched address"
+        );
     }
 }

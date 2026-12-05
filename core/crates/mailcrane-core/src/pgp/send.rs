@@ -81,6 +81,11 @@ pub enum ProtectError {
     /// (revoked, expired, or it can't sign or encrypt as asked).
     #[error("no usable OpenPGP key of your own for the sender's address")]
     NoOwnKey,
+    /// Signing was asked for a From that is an identity alias with no
+    /// signing key of its own. The account's key isn't used: its signature
+    /// would tie the alias to the account's address (#1677 decision).
+    #[error("the sender's address has no OpenPGP signing key of its own")]
+    NoKeyForAlias,
     /// The stored keys couldn't be read or unwrapped.
     #[error(transparent)]
     Pgp(#[from] PgpError),
@@ -226,7 +231,8 @@ pub fn protect(
     }
     let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
     // The key for From; for an identity address with none of its own (an
-    // alias, #1661), the account's.
+    // alias, #1661), the account's. Encrypting only: signing doesn't fall
+    // back (below).
     let account_own = super::autocrypt::own_address(store, account).ok().flatten();
     let own_for = |test: fn(&Usable) -> bool| {
         let fit: Vec<&Usable> = rows.iter().filter(|u| test(u)).collect();
@@ -250,8 +256,21 @@ pub fn protect(
             None => Ok(None),
         }
     };
+    // Signing takes From's own key only, never the account's under an alias
+    // (#1677 decision): that is refused with its own error. Encrypting to
+    // self above may still use the account's key.
     let sign_row = if security.sign {
-        Some(own_for(|u| u.sign).ok_or(ProtectError::NoOwnKey)?)
+        let fit: Vec<&Usable> = rows.iter().filter(|u| u.sign).collect();
+        match newest_for(&fit, &draft.from.email, true) {
+            Some(row) => Some(row),
+            None if account_own
+                .as_deref()
+                .is_some_and(|own| !same_address(own, &draft.from.email)) =>
+            {
+                return Err(ProtectError::NoKeyForAlias);
+            }
+            None => return Err(ProtectError::NoOwnKey),
+        }
     } else {
         None
     };
