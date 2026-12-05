@@ -884,8 +884,11 @@ jobs:
 
       # Each test in its own process with a 5-minute limit, and the run ends by 13 minutes, inside the job's
       # 15 (#1128): a hang ends there, names itself and
-      # fails, and the job still finishes with its log (#1122's hang left none).
+      # fails, and the job still finishes with its log (#1122's hang left none). Each test's output is
+      # printed as it's written, and the step has its own 14-minute limit (#1668): if the runner itself
+      # stalls, GitHub stops the step before the job's timeout and keeps what was logged.
       - name: Fleet script tests
+        timeout-minutes: 14
         shell: powershell
         env:
           SHARD: ${{ matrix.shard }}
