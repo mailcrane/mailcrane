@@ -7,10 +7,12 @@ import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ComposeAttachment
 import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ComposeDraft
+import app.mailcrane.core.ComposeIdentity
 import app.mailcrane.core.ContactSuggestion
 import app.mailcrane.core.DraftFailure
 import app.mailcrane.core.DraftKind
 import app.mailcrane.core.DraftSummary
+import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.OutboxEntry
 import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientEntry
@@ -221,6 +223,19 @@ class ComposeViewModelTest {
             return signatures[accountId]
         }
 
+        /** Each account's identities (#1661), as the core's list gives them. */
+        var identities = mapOf<Long, List<IdentitySummary>>()
+
+        /** The identity a new message from each account starts with (#1661). */
+        var defaultIdentities = mapOf<Long, ComposeIdentity>()
+
+        /** The identity a reply starts as (#1661), as the core picks it from the original's recipients. */
+        var replyIdentity: ComposeIdentity? = null
+
+        override suspend fun listIdentities(accountId: Long): List<IdentitySummary> = identities[accountId].orEmpty()
+
+        override suspend fun defaultIdentity(accountId: Long): ComposeIdentity? = defaultIdentities[accountId]
+
         // Simple stand-ins for the core's rules (tested in Rust).
         override fun applySignature(
             body: String,
@@ -268,6 +283,7 @@ class ComposeViewModelTest {
                 bodyText = "\n\n$quoteHeader\n> Noon?\n",
                 inReplyTo = "m2@example.net",
                 references = listOf("m1@example.net", "m2@example.net"),
+                identity = replyIdentity,
             )
         }
     }
@@ -2206,6 +2222,200 @@ class ComposeViewModelTest {
         val draft = ComposeViewModel(FakeCore(), FakeAppSettings())
         draft.start(1, draft = DraftRequest(draftId = 50))
         assertEquals(R.string.compose_title_draft, composeTitle(draft.state.value))
+    }
+
+    // JMAP identities (#1661).
+
+    private val annId = ComposeIdentity("i-ann", "ann@example.org")
+    private val adminId = ComposeIdentity("i-admin", "admin@example.org")
+
+    private fun identity(
+        id: ComposeIdentity,
+        name: String,
+        signature: String = "",
+        bcc: List<String> = emptyList(),
+        wildcard: Boolean = false,
+    ) = IdentitySummary(
+        identityId = id.identityId,
+        name = name,
+        email = id.email,
+        isWildcard = wildcard,
+        bcc = bcc,
+        replyTo = emptyList(),
+        signature = signature,
+    )
+
+    /** An account with two identities and a wildcard; the admin one sends a copy to the log. */
+    private fun identityCore(account: Long = 1) =
+        FakeCore().apply {
+            identities =
+                mapOf(
+                    account to
+                        listOf(
+                            identity(annId, "Ann", signature = "Ann"),
+                            identity(adminId, "Admin", signature = "Admin desk", bcc = listOf("log@example.org")),
+                            identity(ComposeIdentity("i-any", "*@example.org"), "", wildcard = true),
+                        ),
+                )
+            defaultIdentities = mapOf(account to annId)
+        }
+
+    @Test
+    fun theFromPickerListsEachIdentityButNeverAWildcard() {
+        val vm = started(identityCore())
+        val s = vm.state.value
+        assertEquals(listOf("Ann <ann@example.org>", "Admin <admin@example.org>"), s.fromChoices.map { it.label })
+        assertTrue("one account, two identities", s.showFromPicker)
+        assertEquals("a new message starts as the default identity", annId, s.identity)
+        assertEquals("Ann <ann@example.org>", s.selectedFrom?.label)
+        assertEquals("its signature", "\n\n-- \nAnn", s.body)
+    }
+
+    @Test
+    fun oneIdentityHidesTheFromPicker() {
+        val core =
+            FakeCore().apply {
+                identities = mapOf(1L to listOf(identity(annId, "Ann")))
+                defaultIdentities = mapOf(1L to annId)
+            }
+        val s = started(core).state.value
+        assertEquals(1, s.fromChoices.size)
+        assertFalse(s.showFromPicker)
+        assertEquals(annId, s.identity)
+    }
+
+    @Test
+    fun anAccountWithoutIdentitiesIsOneChoice() {
+        val s = started().state.value
+        assertEquals(listOf(FromChoice(1, null, "Ann <ann@example.org>", "Ann <ann@example.org>")), s.fromChoices)
+        assertNull(s.identity)
+        assertFalse(s.showFromPicker)
+    }
+
+    @Test
+    fun switchingIdentitySwapsAnUneditedSignatureAndItsBcc() {
+        val vm = started(identityCore())
+        vm.onRecipientInput(RecipientField.BCC, "me@example.net,")
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        var s = vm.state.value
+        assertEquals(adminId, s.identity)
+        assertEquals("\n\n-- \nAdmin desk", s.body)
+        assertEquals("the user's own Bcc stays", listOf("me@example.net", "log@example.org"), s.bcc.chips.map { it.text })
+        assertTrue("the Bcc is shown", s.showCcBcc)
+
+        vm.onFromChoice(s.fromChoices[0])
+        s = vm.state.value
+        assertEquals(annId, s.identity)
+        assertEquals("\n\n-- \nAnn", s.body)
+        assertEquals("the admin copy goes with it", listOf("me@example.net"), s.bcc.chips.map { it.text })
+    }
+
+    @Test
+    fun anEditedSignatureStaysWhenTheIdentityChanges() {
+        val vm = started(identityCore())
+        vm.onBodyChange("Hi\n\n-- \nAnn, by hand")
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        assertEquals("Hi\n\n-- \nAnn, by hand", vm.state.value.body)
+        assertEquals(adminId, vm.state.value.identity)
+    }
+
+    @Test
+    fun aReplyToTheAdminAddressStartsAsAdminWithItsBcc() {
+        val core =
+            identityCore(account = 2).apply {
+                accounts = listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
+                replyIdentity = adminId
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertEquals(adminId, s.identity)
+        assertEquals("Admin <admin@example.org>", s.selectedFrom?.label)
+        assertTrue("its signature, above the quote: ${s.body}", s.body.startsWith("\n\n-- \nAdmin desk\n"))
+        assertEquals(listOf("log@example.org"), s.bcc.chips.map { it.text })
+        // Two accounts: the identities are offered under their account.
+        assertEquals(
+            listOf("Ann <ann@example.org>", "Ann <ann@example.org>", "Admin <admin@example.org>"),
+            s.fromChoices.map { it.label },
+        )
+        assertEquals(listOf(1L, 2L, 2L), s.fromChoices.map { it.accountId })
+        assertEquals("Bo <bo@example.net>", s.fromChoices[2].group)
+    }
+
+    @Test
+    fun anAddressMatchedUnderAWildcardIsOfferedAsThatAddress() {
+        val sales = ComposeIdentity("i-any", "sales@example.org")
+        val core =
+            identityCore(account = 2).apply {
+                accounts = listOf(AccountSummary(2, "bo@example.net", "Bo"))
+                replyIdentity = sales
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(2, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        val s = vm.state.value
+        assertEquals(sales, s.identity)
+        assertEquals("sales@example.org", s.selectedFrom?.label)
+        assertEquals(
+            listOf("sales@example.org", "Ann <ann@example.org>", "Admin <admin@example.org>"),
+            s.fromChoices.map { it.label },
+        )
+        assertTrue(s.fromChoices.none { it.label.startsWith("*") })
+        // Still offered after a switch away, so the reply can go back to the address it was written to.
+        vm.onFromChoice(s.fromChoices[2])
+        assertEquals(adminId, vm.state.value.identity)
+        assertEquals("sales@example.org", vm.state.value.fromChoices[0].label)
+        vm.onFromChoice(vm.state.value.fromChoices[0])
+        assertEquals(sales, vm.state.value.identity)
+    }
+
+    @Test
+    fun anAddressTheUserTypedStaysWhenTheIdentityWithTheSameBccIsLeft() {
+        val vm = started(identityCore())
+        vm.onRecipientInput(RecipientField.BCC, "log@example.org,")
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        assertEquals("not added twice", listOf("log@example.org"), vm.state.value.bcc.chips.map { it.text })
+        vm.onFromChoice(vm.state.value.fromChoices[0])
+        assertEquals("the user's own", listOf("log@example.org"), vm.state.value.bcc.chips.map { it.text })
+    }
+
+    @Test
+    fun aDraftKeepsItsIdentityAndSendCarriesIt() {
+        val core = identityCore()
+        val vm = started(core)
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.requestClose()
+        val id = core.drafts.keys.single()
+        assertEquals(adminId, core.drafts[id]?.identity)
+
+        val reopened = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val s = reopened.state.value
+        assertEquals(adminId, s.identity)
+        assertEquals("the Bcc is the draft's, once", listOf("log@example.org"), s.bcc.chips.map { it.text })
+        assertEquals("\n\n-- \nAdmin desk", s.body)
+        // Its identity's Bcc is still known as the identity's: a switch takes it out.
+        reopened.onFromChoice(s.fromChoices[0])
+        assertTrue(reopened.state.value.bcc.chips.isEmpty())
+        reopened.onFromChoice(reopened.state.value.fromChoices[1])
+        reopened.send()
+        assertEquals(adminId, core.sent?.identity)
+    }
+
+    @Test
+    fun changingAccountDropsTheOldIdentityAndItsBcc() {
+        val core =
+            identityCore().apply {
+                accounts = listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
+            }
+        val vm = started(core)
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        assertEquals(listOf("log@example.org"), vm.state.value.bcc.chips.map { it.text })
+        vm.onFromChoice(vm.state.value.fromChoices.single { it.accountId == 2L })
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertNull(s.identity)
+        assertTrue(s.bcc.chips.isEmpty())
     }
 }
 

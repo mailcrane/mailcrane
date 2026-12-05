@@ -66,7 +66,6 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.contacts.RecipientSuggestion
-import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.ui.components.MailcraneTopBar
@@ -108,7 +107,7 @@ fun ComposeScreen(
         state = state,
         actions =
             ComposeActions(
-                onFromChange = viewModel::onFromChange,
+                onFromChoice = viewModel::onFromChoice,
                 onRecipientInput = viewModel::onRecipientInput,
                 onCommitRecipient = viewModel::commitRecipient,
                 onRemoveRecipient = viewModel::removeRecipient,
@@ -144,7 +143,7 @@ fun ComposeScreen(
 
 /** What the compose screen can ask its view model to do. */
 data class ComposeActions(
-    val onFromChange: (Long) -> Unit = {},
+    val onFromChoice: (FromChoice) -> Unit = {},
     val onRecipientInput: (RecipientField, String) -> Unit = { _, _ -> },
     val onCommitRecipient: (RecipientField) -> Unit = {},
     val onRemoveRecipient: (RecipientField, Int) -> Unit = { _, _ -> },
@@ -258,10 +257,10 @@ fun ComposeContent(
             val editable = !state.sending && !state.loadingContent
             if (state.showFromPicker) {
                 FromPicker(
-                    state.sendableAccounts,
-                    state.accounts.firstOrNull { it.id == state.fromAccountId },
+                    state.fromChoices,
+                    state.selectedFrom,
                     editable,
-                    actions.onFromChange,
+                    actions.onFromChoice,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
@@ -462,18 +461,20 @@ private fun Recipient(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FromPicker(
-    accounts: List<AccountSummary>,
-    selected: AccountSummary?,
+    choices: List<FromChoice>,
+    selected: FromChoice?,
     enabled: Boolean,
-    onSelect: (Long) -> Unit,
+    onSelect: (FromChoice) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    // Identities sit under their account's name when there is more than one account to tell apart (#1661).
+    val grouped = choices.distinctBy { it.accountId }.size > 1 && choices.any { it.identity != null }
     ExposedDropdownMenuBox(
         expanded = expanded,
         onExpandedChange = { if (enabled) expanded = it },
     ) {
         TextField(
-            value = selected?.let(::accountLabel).orEmpty(),
+            value = selected?.label.orEmpty(),
             onValueChange = {},
             readOnly = true,
             enabled = enabled,
@@ -485,11 +486,20 @@ private fun FromPicker(
             modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled),
         )
         ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            accounts.forEach { account ->
+            choices.forEachIndexed { i, choice ->
+                val heads = grouped && choice.identity != null && choices.getOrNull(i - 1)?.accountId != choice.accountId
+                if (heads) {
+                    Text(
+                        choice.group,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).semantics { heading() },
+                    )
+                }
                 DropdownMenuItem(
-                    text = { Text(accountLabel(account)) },
+                    text = { Text(choice.label) },
                     onClick = {
-                        onSelect(account.id)
+                        onSelect(choice)
                         expanded = false
                     },
                 )
@@ -497,9 +507,6 @@ private fun FromPicker(
         }
     }
 }
-
-private fun accountLabel(account: AccountSummary): String =
-    if (account.displayName.isBlank()) account.email else "${account.displayName} <${account.email}>"
 
 @Composable
 private fun ErrorBanner(

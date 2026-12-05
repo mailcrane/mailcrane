@@ -44,6 +44,15 @@ interface ComposeCore {
     /** The account's signature for a new draft: its text when turned on and not empty, else null. */
     suspend fun signatureFor(accountId: Long): String?
 
+    /**
+     * A JMAP account's identities as the last sync stored them, in the server's order (#1661, RFC 8621 §6); empty
+     * for an IMAP account or one not synced yet. @throws SyncFailure when the database can't be read.
+     */
+    suspend fun listIdentities(accountId: Long): List<IdentitySummary> = emptyList()
+
+    /** The identity a new message from [accountId] starts with; null sends from the account's address (#1661). */
+    suspend fun defaultIdentity(accountId: Long): ComposeIdentity? = null
+
     /** Adds [signature] to [body] where [kind] of draft needs it; null or empty adds nothing. */
     fun applySignature(
         body: String,
@@ -191,6 +200,12 @@ class UniffiComposeCore(
 
     override suspend fun signatureFor(accountId: Long): String? =
         withContext(io) { signatureForDraft(dbPath, accountId) }
+
+    override suspend fun listIdentities(accountId: Long): List<IdentitySummary> =
+        withContext(io) { app.mailcrane.core.listIdentities(dbPath, accountId) }
+
+    override suspend fun defaultIdentity(accountId: Long): ComposeIdentity? =
+        withContext(io) { app.mailcrane.core.defaultIdentity(dbPath, accountId) }
 
     override fun applySignature(
         body: String,
