@@ -10,6 +10,7 @@ use mailcrane_store::{AccountId, Folder, FolderRole as StoreRole, NewFolder, Sto
 use crate::messages::one_line;
 use crate::sync::{SyncErrorKind, SyncFailure};
 use mailcrane_core::folder_admin;
+use mailcrane_core::lookalike::{has_latin_lookalike, latin_skeleton};
 use mailcrane_mime::joiner::ZWJ;
 
 mod role_names {
@@ -222,8 +223,9 @@ struct Look {
     /// standard Inbox.
     key: String,
     /// The row's raw name in modified UTF-7, when cleaning changed the name
-    /// shown ([`folder_name_line`]); `None` when it didn't, or when nothing
-    /// was left and the row already shows the server name.
+    /// shown ([`folder_name_line`]) or it holds a letter that looks like a
+    /// Latin one ([`has_latin_lookalike`], #1446); `None` when neither, or
+    /// when nothing was left and the row already shows the server name.
     encoded: Option<String>,
 }
 
@@ -232,7 +234,10 @@ impl Look {
         let shown = folder_name_line(&place.name);
         // Any character cleaning removes or turns into a space, CR, LF and
         // NUL included (#1399 review).
-        let changed = !shown.trim().is_empty() && place.name.chars().any(cleaned_away);
+        // A look-alike letter counts as a change too (#1446): `QAаf9`, with
+        // a Cyrillic а, would read as a plain `QAaf9`.
+        let changed = !shown.trim().is_empty()
+            && (place.name.chars().any(cleaned_away) || has_latin_lookalike(&place.name));
         let key = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
             "inbox".to_owned()
         } else {
@@ -247,12 +252,18 @@ impl Look {
 }
 
 /// What two shown names are compared by (#1399, #1408): blanks at the ends
-/// or in a run look like none or one, so they go; case is folded; and a
-/// zero-width joiner [`folder_name_line`] kept is dropped, since `👨‍👩` can
-/// look like `👨👩` (#1411). Rows and role names go through this same
-/// function, so a translation's own case or blanks don't matter.
+/// or in a run look like none or one, so they go; a letter that looks like
+/// a Latin one reads as that letter ([`latin_skeleton`], #1446), before
+/// case is folded, since `В` looks like `B` but `в` doesn't look like `b`;
+/// case is folded; and a zero-width joiner [`folder_name_line`] kept is
+/// dropped, since `👨‍👩` can look like `👨👩` (#1411). Rows and role names
+/// go through this same function, so a translation's own case or blanks
+/// don't matter.
 fn look_key(shown: &str) -> String {
-    let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
+    let unjoined: String = latin_skeleton(shown)
+        .chars()
+        .filter(|&c| c != ZWJ)
+        .collect();
     unjoined
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -262,6 +273,8 @@ fn look_key(shown: &str) -> String {
 
 /// Whether [`folder_name_line`] removes `c` or shows it as a space. A
 /// joiner it keeps counts too: the row reads differently from its raw name.
+/// A row with a look-alike letter counts as changed as well, though nothing
+/// is cleaned away ([`Look::of`], #1446).
 fn cleaned_away(c: char) -> bool {
     mailcrane_mime::is_bidi_control(c)
         || mailcrane_mime::is_invisible(c)
@@ -270,10 +283,12 @@ fn cleaned_away(c: char) -> bool {
 }
 
 /// Folders that look the same once cleaned are told apart (#1399): a row
-/// whose name cleaning changed, and that matches a sibling's name ignoring
-/// case, shows its raw name in modified UTF-7 instead (RFC 3501 §5.1.3,
-/// printable ASCII: `Rec&IA4-eipts`). A row cleaning didn't change keeps its
-/// name, so a server can't make the real folder show an encoded one, and the
+/// whose name cleaning changed, or that holds a letter looking like a Latin
+/// one (#1446, `QA&BDA-f9` with a Cyrillic а), and that matches a sibling's
+/// name ignoring case and reading look-alikes as Latin ([`look_key`]), shows
+/// its raw name in modified UTF-7 instead (RFC 3501 §5.1.3, printable ASCII:
+/// `Rec&IA4-eipts`). Any other row keeps its name, so a server can't make
+/// the real folder show an encoded one, and the
 /// outcome doesn't depend on the order or the row ids. Siblings share the
 /// nearest listed ancestor, or are both at the top level.
 ///
@@ -1032,6 +1047,147 @@ mod tests {
     }
 
     #[test]
+    fn a_latin_look_alike_folder_shows_its_encoded_name() {
+        // #1446: `QA&BDA-f9` is `QA`, Cyrillic а (U+0430), `f9`.
+        let (_dir, path, account, ids) = setup_remote(&[
+            ("QAaf9", "QAaf9", None),
+            ("QA\u{0430}f9", "QA&BDA-f9", None),
+            ("Notes", "Notes", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["Notes", "QA&BDA-f9", "QAaf9"]);
+        // The move picker reuses the rows.
+        let notes = ids.get(2).expect("notes").0;
+        let mut targets: Vec<String> = move_targets(path, notes)
+            .expect("targets")
+            .folders
+            .into_iter()
+            .map(|r| r.display_name)
+            .collect();
+        targets.sort();
+        assert_eq!(targets, ["QA&BDA-f9", "QAaf9"]);
+    }
+
+    #[test]
+    fn upper_case_and_greek_look_alikes_are_encoded() {
+        let (_dir, path, account, _) = setup(&[
+            // Cyrillic Т, Е, Latin S, Cyrillic Т.
+            ("TEST", None),
+            ("\u{0422}\u{0415}S\u{0422}", None),
+            // Greek Ο and ρ.
+            ("Open", None),
+            ("\u{039F}\u{03C1}en", None),
+            // Case is folded too: `qaaf9` next to `QA` Cyrillic а `f9`.
+            ("qaaf9", None),
+            ("QA\u{0430}f9", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "&A58DwQ-en",
+                "&BCIEFQ-S&BCI-",
+                "Open",
+                "QA&BDA-f9",
+                "TEST",
+                "qaaf9"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_look_alike_with_a_hidden_character_is_encoded_once_in_full() {
+        // Cyrillic а then U+200B: `QA&BDAgCw-f9`.
+        let (_dir, path, account, _) = setup(&[("QAaf9", None), ("QA\u{0430}\u{200B}f9", None)]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["QA&BDAgCw-f9", "QAaf9"]);
+    }
+
+    #[test]
+    fn real_cyrillic_and_greek_names_keep_their_names() {
+        // Nothing Latin reads the same, so none is encoded, though they
+        // hold look-alike letters and sit next to each other.
+        let (_dir, path, account, _) = setup(&[
+            ("\u{041F}\u{043E}\u{0447}\u{0442}\u{0430}", None),
+            ("\u{0420}\u{0430}\u{0431}\u{043E}\u{0442}\u{0430}", None),
+            ("\u{0391}\u{03C1}\u{03C7}\u{03B5}\u{03AF}\u{03BF}", None),
+            ("Work", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["Work", "Αρχείο", "Почта", "Работа"]);
+    }
+
+    #[test]
+    fn look_alikes_of_each_other_are_all_encoded() {
+        // Cyrillic а and Greek α, with no Latin `QAaf9`: both are marked.
+        let (_dir, path, account, _) = setup(&[("QA\u{0430}f9", None), ("QA\u{03B1}f9", None)]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["QA&A7E-f9", "QA&BDA-f9"]);
+        // An all-Cyrillic `сосо` next to a Latin `coco`: only it is marked.
+        let (_dir, path, account, _) =
+            setup(&[("coco", None), ("\u{0441}\u{043E}\u{0441}\u{043E}", None)]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["&BEEEPgRBBD4-", "coco"]);
+        // `Работа-Work` next to `Работа-Wоrk` (Cyrillic о): both hold
+        // look-alikes and read the same, so neither is the plain one.
+        let (_dir, path, account, _) = setup(&[
+            (
+                "\u{0420}\u{0430}\u{0431}\u{043E}\u{0442}\u{0430}-Work",
+                None,
+            ),
+            (
+                "\u{0420}\u{0430}\u{0431}\u{043E}\u{0442}\u{0430}-W\u{043E}rk",
+                None,
+            ),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            ["&BCAEMAQxBD4EQgQw--W&BD4-rk", "&BCAEMAQxBD4EQgQw--Work"]
+        );
+    }
+
+    #[test]
+    fn a_latin_look_alike_inbox_or_under_another_parent() {
+        // A top-level `Inbох` (Cyrillic о) next to the Inbox.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+            ("Inb\u{043E}x", "Inb&BD4-x", None),
+        ]);
+        assert_eq!(shown_names(&path, account), ["INBOX", "Inb&BD4-x"]);
+        // Only siblings count.
+        let (_dir, path, account, _) = setup(&[
+            ("Home", None),
+            ("Home/QA\u{0430}f9", None),
+            ("Work", None),
+            ("Work/QAaf9", None),
+        ]);
+        assert_eq!(
+            shown_names(&path, account),
+            ["Home", "QA\u{0430}f9", "Work", "QAaf9"]
+        );
+        // Under the namespace, only its own level is shown.
+        let (_dir, path, account, _) = setup_with(
+            &[
+                ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+                ("INBOX.QAaf9", "INBOX.QAaf9", None),
+                ("INBOX.QA\u{0430}f9", "INBOX.QA&BDA-f9", None),
+            ],
+            ".",
+        );
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["INBOX", "QA&BDA-f9", "QAaf9"]);
+    }
+
+    #[test]
     fn a_hidden_inbox_next_to_the_inbox_is_encoded() {
         let (_dir, path, account, _) = setup_remote(&[
             ("INBOX", "INBOX", Some(StoreRole::Inbox)),
@@ -1066,7 +1222,7 @@ mod tests {
 
     #[test]
     fn every_changed_look_alike_is_encoded() {
-        let (_dir, path, account, _) = setup(&[
+        let folders = [
             ("Receipts", None),
             ("Rec\u{200E}eipts", None),
             ("R\u{200B}eceipts", None),
@@ -1077,24 +1233,41 @@ mod tests {
             ("\u{2028}Receipts", None),
             ("Work Mail", None),
             ("Work\nMail", None),
-        ]);
-        let mut names = shown_names(&path, account);
-        names.sort();
-        assert_eq!(
-            names,
-            [
-                "&ICg-Receipts",
-                "A&IAs-B",
-                "A&IAw-B",
-                "R&IAs-eceipts",
-                "Rec&IA4-eipts",
-                "Receipts",
-                "Receipts&AKA-",
-                "Work Mail",
-                "Work&AAo-Mail",
-                "rec&IA4-eipts",
-            ]
-        );
+            // Look-alike letters (#1446): Cyrillic е, Greek ϲ, Cyrillic Е.
+            ("R\u{0435}ceipts", None),
+            ("Re\u{03F2}eipts", None),
+            ("R\u{0415}CEIPTS", None),
+            ("Notes", None),
+            ("N\u{043E}tes", None),
+        ];
+        // The outcome depends on neither the order nor the row ids.
+        let mut reversed = folders;
+        reversed.reverse();
+        for list in [folders, reversed] {
+            let (_dir, path, account, _) = setup(&list);
+            let mut names = shown_names(&path, account);
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "&ICg-Receipts",
+                    "A&IAs-B",
+                    "A&IAw-B",
+                    "N&BD4-tes",
+                    "Notes",
+                    "R&BBU-CEIPTS",
+                    "R&BDU-ceipts",
+                    "R&IAs-eceipts",
+                    "Re&A,I-eipts",
+                    "Rec&IA4-eipts",
+                    "Receipts",
+                    "Receipts&AKA-",
+                    "Work Mail",
+                    "Work&AAo-Mail",
+                    "rec&IA4-eipts",
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1139,12 +1312,18 @@ mod tests {
             .upsert_folders(&[
                 folder(account, "Receipts", None),
                 folder(account, "Rec\u{200E}eipts", None),
+                // And a look-alike letter, Cyrillic о (#1446).
+                folder(account, "Invoices", None),
+                folder(account, "Inv\u{043E}ices", None),
             ])
             .expect("folders");
         drop(store);
         let mut names = shown_names(&path, account);
         names.sort();
-        assert_eq!(names, ["Rec&IA4-eipts", "Receipts"]);
+        assert_eq!(
+            names,
+            ["Inv&BD4-ices", "Invoices", "Rec&IA4-eipts", "Receipts"]
+        );
     }
 
     #[test]
