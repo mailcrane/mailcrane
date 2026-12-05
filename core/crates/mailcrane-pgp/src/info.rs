@@ -44,8 +44,9 @@ pub struct KeyInfo {
     /// binding whose flags allow encryption. Expired and revoked subkeys are
     /// listed too: they no longer encrypt, but they still decrypt mail sent
     /// to them before. So is a key with no valid self-signature left (every
-    /// user id revoked): its bound subkeys, and its primary if the algorithm
-    /// can encrypt, since its flags are then unknown.
+    /// user id revoked): its bound subkeys, and its primary if its last known
+    /// flags (from a certification revoked since) allow encryption, or carry
+    /// none and the algorithm can encrypt.
     pub decryption_ids: Vec<KeyRef>,
 }
 
@@ -157,9 +158,14 @@ impl KeyInfo {
         let mut can_encrypt =
             self_signed && allows(primary_flags.as_ref(), Use::Encrypt) && algorithm.can_encrypt();
         let mut decryption_ids = Vec::new();
-        // Without a self-signature the primary's flags are unknown: it may still be the key old
-        // mail was encrypted to (#1621 review), so for decryption its algorithm decides.
-        if can_encrypt || (!self_signed && algorithm.can_encrypt()) {
+        // Without a live self-signature the primary may still be the key old mail was encrypted
+        // to (#1621 review). Its last known flags decide: the newest verified certification, even
+        // of a user id revoked since, so a revocation never adds a decryption key. Only with no
+        // flags on any signature does the algorithm decide.
+        let encrypted_to_before = !self_signed
+            && algorithm.can_encrypt()
+            && allows(last_known_flags(key).as_ref(), Use::Encrypt);
+        if can_encrypt || encrypted_to_before {
             decryption_ids.push(KeyRef {
                 key_id: hex_upper(primary.legacy_key_id().as_ref()),
                 fingerprint: format!("{:X}", primary.fingerprint()),
@@ -245,6 +251,27 @@ impl KeyInfo {
 pub(crate) enum Use {
     Sign,
     Encrypt,
+}
+
+/// The primary key's flags from its newest verified self-certification of any
+/// user id (0x10 to 0x13), revoked since or not; `None` if none has flags.
+fn last_known_flags(key: &SignedPublicKey) -> Option<KeyFlags> {
+    let primary = &key.primary_key;
+    key.details
+        .users
+        .iter()
+        .flat_map(|user| {
+            user.signatures.iter().filter(move |sig| {
+                sig.is_certification()
+                    && sig.typ() != Some(SignatureType::CertRevocation)
+                    && sig
+                        .verify_certification(primary, Tag::UserId, &user.id)
+                        .is_ok()
+            })
+        })
+        .filter_map(|sig| key_flags(sig).map(|flags| (created(sig), flags)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, flags)| flags)
 }
 
 /// The key flags subpacket in a signature's hashed area, if it has one. Not

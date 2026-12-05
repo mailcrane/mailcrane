@@ -593,6 +593,39 @@ pub(crate) fn revocation(key: &SignedSecretKey) -> pgp::packet::Signature {
         .unwrap()
 }
 
+/// Revokes every user id of `public` with a certification revocation (0x30)
+/// made by `secret`, its own key, as `gpg --edit-key revuid` does.
+fn revoke_user_ids(public: &mut SignedPublicKey, secret: &SignedSecretKey, password: &Password) {
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    for user in &mut public.details.users {
+        let mut config = SignatureConfig::v4(
+            SignatureType::CertRevocation,
+            secret.primary_key.algorithm(),
+            HashAlgorithm::Sha256,
+        );
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(
+                pgp::types::Timestamp::now(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        let sig = config
+            .sign_certification(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                password,
+                pgp::types::Tag::UserId,
+                &user.id,
+            )
+            .unwrap();
+        user.signatures.push(sig);
+    }
+}
+
 #[test]
 fn every_user_id_packet_is_listed_signed_or_not() {
     let flooded = flooded_alice();
@@ -630,13 +663,15 @@ fn decryption_ids_list_the_encryption_subkey_not_a_signing_primary() {
 
 #[test]
 fn a_key_with_no_self_signature_left_still_lists_its_decryption_keys() {
-    // #1621 review: every user id gone (as when each one's newest certification is a revocation)
-    // and no direct-key signature. It can't be used to encrypt or sign, but mail already sent to
-    // its subkey still opens with it.
+    // #1621 review: every user id revoked by the key itself, and no direct-key signature. It
+    // can't be used to encrypt or sign, but mail already sent to its subkey still opens with it.
+    let (alice_secret, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(fixture("alice.sec.asc"))).unwrap();
     let mut alice = public_fixture("alice.pub.asc");
-    alice.details.users.clear();
     assert!(alice.details.direct_signatures.is_empty());
+    revoke_user_ids(&mut alice, &alice_secret, &Password::empty());
     let info = KeyInfo::from_public(&alice).unwrap();
+    assert!(info.user_ids.is_empty(), "the revocations verify");
     assert!(!info.can_encrypt && !info.can_sign);
     assert_eq!(
         info.decryption_ids,
@@ -648,21 +683,31 @@ fn a_key_with_no_self_signature_left_still_lists_its_decryption_keys() {
     // Alice's primary is EdDSA, which can't encrypt: not listed. A sign-only key stays out.
     let mut carol = public_fixture("carol-sign-only.pub.asc");
     carol.details.users.clear();
-    assert!(KeyInfo::from_public(&carol)
-        .unwrap()
-        .decryption_ids
-        .is_empty());
-    // Bob's RSA primary is [SC] by its flags, so not listed while they can be read; with them
-    // gone, the algorithm decides and RSA can encrypt.
+    carol.details.direct_signatures.clear();
+    let carol = KeyInfo::from_public(&carol).unwrap();
+    assert!(!carol.can_sign, "no self-signature left");
+    assert!(carol.decryption_ids.is_empty());
+    // Bob's RSA primary is [SC]. Revoking his user id doesn't make it a decryption key: its
+    // last known flags, from the certification revoked since, still say it doesn't encrypt.
+    let (bob_secret, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(fixture("bob-rsa.sec-protected.asc")))
+            .unwrap();
+    let bob_password = Password::from(std::str::from_utf8(BOB_PASSPHRASE).unwrap());
     let bob = public_fixture("bob-rsa.pub.asc");
     let signed = KeyInfo::from_public(&bob).unwrap();
+    let mut revoked = bob.clone();
+    assert!(revoked.details.direct_signatures.is_empty());
+    revoke_user_ids(&mut revoked, &bob_secret, &bob_password);
+    let revoked = KeyInfo::from_public(&revoked).unwrap();
+    assert!(revoked.user_ids.is_empty(), "the revocation verifies");
+    assert_eq!(revoked.decryption_ids, signed.decryption_ids);
     assert!(!signed
         .decryption_ids
         .iter()
         .any(|r| r.fingerprint == signed.fingerprint));
+    // With no signature carrying flags at all, the algorithm decides, and RSA can encrypt.
     let mut bob = bob;
     bob.details.users.clear();
-    bob.details.direct_signatures.clear();
     let unsigned = KeyInfo::from_public(&bob).unwrap();
     assert!(unsigned
         .decryption_ids
