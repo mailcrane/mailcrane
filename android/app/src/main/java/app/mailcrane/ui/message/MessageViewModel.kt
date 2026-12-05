@@ -238,6 +238,7 @@ class MessageViewModel
         private val kindKey = "follow-$openedId-kind"
         private val movedToKey = "follow-$openedId-movedTo"
         private val atKey = "follow-$openedId-at"
+        private val quoteKey = "quote-shown-$openedId"
 
         /** Forgets where it went: the message opened, or a follow said something new. */
         private fun forgetWhereItWent() {
@@ -295,6 +296,18 @@ class MessageViewModel
         @AssistedFactory
         interface Factory {
             fun create(messageId: Long): MessageViewModel
+        }
+
+        /**
+         * The message whose quoted text is shown (#1376), or null. Held here and not in the composition: in
+         * landscape the two-pane layout composes the reader beside the list, in another place, where remembered
+         * state starts afresh (#1603 QA). Saved, so it outlives the process too.
+         */
+        val quoteShownFor: StateFlow<Long?> = saved.getStateFlow<Long?>(quoteKey, null)
+
+        /** Shows the quoted text of message [id], or folds it again if shown. */
+        fun toggleQuote(id: Long) {
+            saved[quoteKey] = if (saved.get<Long>(quoteKey) == id) null else id
         }
 
         private val _state = MutableStateFlow<MessageState>(MessageState.Loading)

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -363,9 +364,12 @@ fun MessageScreen(
             onDismiss = { snoozing = false },
         )
     }
+    val quoteShownFor by viewModel.quoteShownFor.collectAsStateWithLifecycle()
     MessageContent(
         state = state,
         onBack = onBack,
+        quoteShownFor = quoteShownFor,
+        onToggleQuote = viewModel::toggleQuote,
         onUnsnooze = viewModel::unsnooze,
         onOpenAttachment = openChecked,
         onSaveAttachment = { a ->
@@ -432,11 +436,22 @@ fun MessageContent(
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
     /** Opens the folder the message was found to have moved to (#979). */
     onOpenFolder: (Long) -> Unit = {},
+    /**
+     * The message whose quoted text is shown, and its toggle (#1376). The screen passes its view model's, which
+     * outlives the move into or out of the two-pane layout (#1603 QA). Without a toggle, it's held here.
+     */
+    quoteShownFor: Long? = null,
+    onToggleQuote: ((Long) -> Unit)? = null,
 ) {
     // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
     // rotation; the next message opens compact.
     var expandedFor by rememberSaveable { mutableStateOf<Long?>(null) }
+    // The message whose quoted text is shown (#1376), when the caller doesn't hold it: here for the same reason.
+    var localQuoteShownFor by rememberSaveable { mutableStateOf<Long?>(null) }
+    val shownQuoteFor = if (onToggleQuote != null) quoteShownFor else localQuoteShownFor
+    val toggleQuote: (Long) -> Unit =
+        onToggleQuote ?: { id -> localQuoteShownFor = if (localQuoteShownFor == id) null else id }
     Scaffold(
         modifier =
             Modifier.messageShortcuts(
@@ -510,6 +525,8 @@ fun MessageContent(
                         state,
                         expandedFor == state.message.id,
                         { id -> expandedFor = if (expandedFor == id) null else id },
+                        shownQuoteFor == state.message.id,
+                        toggleQuote,
                         onLoadRemoteImages,
                         inlinePart,
                         onOpenLink,
@@ -530,6 +547,8 @@ private fun Message(
     state: MessageState.Ready,
     headerExpanded: Boolean,
     onToggleHeader: (Long) -> Unit,
+    quoteShown: Boolean,
+    onToggleQuote: (Long) -> Unit,
     onLoadRemoteImages: () -> Unit,
     inlinePart: (String) -> InlinePart?,
     onOpenLink: (Uri) -> Unit,
@@ -553,29 +572,40 @@ private fun Message(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         if (state.showRemoteBanner) RemoteImagesBanner(onLoadRemoteImages)
         when (val body = message.body) {
-            is MessageBody.Plain -> PlainBody(body.text, onOpenLink)
+            is MessageBody.Plain -> {
+                PlainBody(body.text, onOpenLink)
+                QuotedPart(body.quoted, quoteShown, { onToggleQuote(message.id) }) {
+                    PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN)
+                }
+            }
             is MessageBody.Html -> {
                 val dark = LocalDarkTheme.current
                 val darken = darkenMessageBody()
-                val webView = @Composable { m: Modifier ->
+                val webView = @Composable { html: String, tag: String, m: Modifier ->
                     SafeWebView(
-                        html = body.html,
+                        html = html,
                         allowRemote = state.remoteAllowed,
                         inlinePart = inlinePart,
                         onOpenLink = onOpenLink,
-                        modifier = m.fillMaxWidth().testTag("message-html"),
+                        modifier = m.fillMaxWidth().testTag(tag),
                         darken = darken,
                     )
                 }
-                if (dark && !darken) {
-                    // Most HTML mail assumes a white page: show it on a light "paper" card in dark mode.
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = androidx.compose.ui.graphics.Color.White,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    ) { webView(Modifier.padding(4.dp)) }
-                } else {
-                    webView(Modifier)
+                val document = @Composable { html: String, tag: String ->
+                    if (dark && !darken) {
+                        // Most HTML mail assumes a white page: show it on a light "paper" card in dark mode.
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = androidx.compose.ui.graphics.Color.White,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        ) { webView(html, tag, Modifier.padding(4.dp)) }
+                    } else {
+                        webView(html, tag, Modifier)
+                    }
+                }
+                document(body.html, "message-html")
+                QuotedPart(body.quotedHtml, quoteShown, { onToggleQuote(message.id) }) {
+                    document(it, MESSAGE_QUOTED_HTML)
                 }
             }
             // The view model downloads the body before showing the message.
@@ -933,10 +963,38 @@ private fun MeasureScope.bannerLayout(
     }
 }
 
+/**
+ * The quoted tail of a reply, folded behind "Show quoted text" (#1376) so the new text comes first. Nothing when
+ * there's no [quoted] part. The screen holds [shown], so it's kept across a rotation, which reads the message again
+ * through the loading state (#1603 QA); the next message opens folded.
+ */
+@Composable
+private fun QuotedPart(
+    quoted: String?,
+    shown: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable (String) -> Unit,
+) {
+    if (quoted == null) return
+    TextButton(
+        onClick = onToggle,
+        modifier = Modifier.padding(horizontal = 8.dp).heightIn(min = 48.dp).testTag(MESSAGE_QUOTED_TOGGLE),
+    ) {
+        Text(stringResource(if (shown) R.string.message_hide_quoted else R.string.message_show_quoted))
+    }
+    if (shown) content(quoted)
+}
+
+/** Test tags of the quoted part (#1376). */
+internal const val MESSAGE_QUOTED_TOGGLE = "message-quoted-toggle"
+internal const val MESSAGE_QUOTED_PLAIN = "message-quoted-plain"
+internal const val MESSAGE_QUOTED_HTML = "message-quoted-html"
+
 @Composable
 private fun PlainBody(
     text: String,
     onOpenLink: (Uri) -> Unit,
+    tag: String = "message-plain",
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val annotated =
@@ -949,7 +1007,7 @@ private fun PlainBody(
         Text(
             text = annotated,
             style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.padding(16.dp).testTag("message-plain"),
+            modifier = Modifier.padding(16.dp).testTag(tag),
         )
     }
 }
