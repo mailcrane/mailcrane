@@ -30,6 +30,7 @@ pub mod links;
 pub mod logging;
 pub mod messages;
 pub mod oauth;
+pub mod opened_cache;
 pub mod outbox;
 pub mod rules;
 pub mod search;

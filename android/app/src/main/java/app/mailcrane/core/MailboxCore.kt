@@ -726,6 +726,8 @@ class UniffiMailboxCore(
         contentId: String,
     ): InlinePart? = getInlinePart(dbPath, messageId, contentId)
 
+    override fun closeMessage(messageId: Long) = closeMessage(dbPath, messageId)
+
     override suspend fun listFolders(accountId: Long): List<FolderSummary> =
         withContext(io) { listFolders(dbPath, accountId) }
 

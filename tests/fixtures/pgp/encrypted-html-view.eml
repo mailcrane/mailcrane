@@ -1,0 +1,38 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Sat, 05 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Encrypted HTML with three images
+Message-ID: <encrypted-html-view@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
+ boundary="enc-b1"
+
+This is an OpenPGP/MIME encrypted message (RFC 3156).
+--enc-b1
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--enc-b1
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DNEMTGLicjloSAQdATnIb3cr0qXv8jWh9VbXdHpppLH0YiEC4Su8It7LW1i4w
+ZVw/XAbnsDFjxyGlBmgK7wXfU9V6bAlp2HLkJi3HTckW4Sqj8lGekSFOzppRtYQ1
+0sEMAfLpIDndscjdOKsP7szVq0qCWNp03cnn/MY+MYW9EYxgw2GLqlfk3/3Tk+Xr
+PHxLNjFPtgzZpAVTtbPhsVJmHYeQqLQhbA1GiUk4JhPdg41VmNs7qPItt5xksU+i
+WPr9pZ5dmJ/g5IFdRJtovlv91oaNe2pQiasev3egDvVcTgnW5emL/zfW4h8HemAq
+Ojimv+TI4Em9EgYIFduh/mRfSW7aeL29AQlMX+vGBtbNxpC2Wy7oKgJV6G7azzAy
+9Vfc2WIzkdpM9fEszIGVUCLCd7sJ/CVBof5xtFr3Z/xi5KUEIlHxkhc/AHVUHYUD
+oZ6NDr9IAIwUswGCQujDkjrXhm++0fzUPl9DY7UOShCe4WN7SfTVAt0btZMHNKXm
+8OiL5f4YNc8As44YYUuhDiu3MnBTvDM4Bf5wNO3VZ9SVESKmCH0MO4cLnIaRyKRz
+WEr86qNHLavSr0HtAeH+kem7OpnISkcZCAk7IZMEx6LrWniN1vEqLnzce/oaNonz
+E8NeE+BU94DavaeRya+yNtaSrsdwAKsUWBdHmRN0yirJlrnJbJAMRaiFvB0BKEoB
+zQeNUGDeYcwG38VypxVuWNMWftJk2QsmzYd88UlV6w==
+=wZUT
+-----END PGP MESSAGE-----
+
+--enc-b1--

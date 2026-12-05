@@ -19,7 +19,9 @@ They are shared by the `mailcrane-pgp` and `mailcrane-mime` tests and the
     The key ids GnuPG wrote, the tests' oracle, are in its header.
 - `*.eml`: whole messages in RFC 3156 PGP/MIME or with inline armor, from
   `make-mime.sh` (GnuPG 2.4, see `gpg-version.txt`), and the layered ones
-  from `make-mime-layers.sh`, which reuses `make-mime.sh`'s output. Each `X.inner.eml` (or
+  from `make-mime-layers.sh`, which reuses `make-mime.sh`'s output;
+  `encrypted-html-view.eml` from `make-view.sh` (#1514), which adds it without
+  rewriting the rest. Each `X.inner.eml` (or
   `.inner.txt`) is what `X.eml` holds encrypted, the test oracle: the
   decrypted bytes must equal it exactly.
 
@@ -40,6 +42,7 @@ it too fails if a new `.eml` has no row.
 |---|---|---|
 | `encrypted.eml` | Encrypted | decrypts to `encrypted.inner.eml` |
 | `encrypted-html-cid.eml` | Encrypted | decrypts to an HTML part with a `cid:` image and a remote image (spec tricky input 8) |
+| `encrypted-html-view.eml` | Encrypted | decrypts to an HTML part with three `cid:` images and a `notes.txt` attachment (#1514, from `make-view.sh`) |
 | `encrypted-other-key.eml` | Encrypted | `NoKey`: encrypted to another key |
 | `encrypted-bomb.eml` | Encrypted | `PlaintextTooLarge`: 40 MiB compressed to 56 KB (tricky input 7) |
 | `encrypted-no-mdc.eml` | Encrypted | `Integrity`: SED without an MDC, EFAIL's malleable kind |
