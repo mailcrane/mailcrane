@@ -49,7 +49,7 @@ Open a **feature request** first and wait for a maintainer to label it `accepted
 
 Every pull request, merge queue group and push to `main` runs [`ci.yml`](.github/workflows/ci.yml). Each job only installs tools and runs `cargo xtask ci`.
 
-A pull request runs only the jobs its files need (the `changes` job decides, #530): a docs-only change (`docs/`, `website/`, top-level `*.md`) skips every job, and an `android/`-only change skips `windows`. Every other change and every push to `main` run them all. The Linux jobs are `cargo xtask ci --strict` split with `--only` so they run side by side (#604); a job that fails cancels the rest, so `ci-ok` fails within minutes. `ci-ok` passes when every needed job passed.
+A pull request runs only the jobs its files need (the `changes` job decides, #530): a docs-only change (`docs/`, `website/`, top-level `*.md`) skips every job, and an `android/`-only change skips the Windows jobs. Every other change and every push to `main` run them all. The Linux jobs are `cargo xtask ci --strict` split with `--only` so they run side by side (#604); a job that fails cancels the rest, so `ci-ok` fails within minutes. `ci-ok` passes when every needed job passed.
 
 | Job | Runs on | Checks |
 |---|---|---|
@@ -58,9 +58,11 @@ A pull request runs only the jobs its files need (the `changes` job decides, #53
 | `android-lint` | Ubuntu | ktlint, then Android lint. |
 | `android-test` | Ubuntu | The app's unit tests. |
 | `android-apk` | Ubuntu | The debug build (the core cross-compiled for arm64-v8a and x86_64), the free-dependencies check, and a check that the APK packages the debug core. In the merge queue, on `main` and in a run started by hand, also the release build and a check that each APK packages its own core (`--only android-release`, #1542): a pull request skips it, so a release-only failure (an R8 rule, say) first shows in the queue. To check one earlier, run `cargo xtask ci --only android-release` locally, or `gh workflow run ci.yml --ref <branch>` if you can start workflows on the repository. The debug APK is uploaded as the `android-debug-apk` artifact for 7 days, so you can install it with `adb install` without building. |
-| `windows` | Windows | fmt, clippy and tests of the core (`--strict --only fmt,lint,test`), so it stays portable. |
+| `windows-lint` | Windows | fmt and clippy of the core (`--strict --only fmt,lint`), so it stays portable. |
+| `windows (1/2)`, `windows (2/2)` | Windows | The core's tests in two shards (`--strict --only test` with `MAILCRANE_TEST_PARTITION=m/2`, nextest's `--partition hash:m/2`); the first also runs the doctests and the fixture tests (#1617). |
 | `changes` | Ubuntu | Which jobs the change needs, from its files. |
-| `ci-ok` | Ubuntu | Passes only if every job the change needs passed. Look here first. |
+| `ready-gate` | Ubuntu | The same check as `ci-ok` without the Windows jobs. A fleet draft is marked ready once it passes; it is not a merge condition (#1616). |
+| `ci-ok` | Ubuntu | Passes only if every job the change needs passed. Look here first. It is what merges. |
 
 The roadmap sync PRs (`bot/roadmap-sync`, from [`roadmap-sync.yml`](.github/workflows/roadmap-sync.yml)) are opened with a small GitHub App's token, so CI runs on them like on any other PR. Without the app's `ROADMAP_APP_ID` variable and `ROADMAP_APP_PRIVATE_KEY` secret, they fall back to the built-in token, and a maintainer approves their CI run by hand (#599).
 

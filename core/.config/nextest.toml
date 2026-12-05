@@ -15,8 +15,8 @@ test-threads = 4
 
 # CI: one test process per CPU (a runner has nothing else to run). A test is
 # named as slow after 60 s and stopped after 6 minutes, so a hung test fails
-# the job by name instead of running into its timeout: the windows job fits
-# fmt, clippy, the build and every test into 30 minutes (about 15 used), and
+# the job by name instead of running into its timeout: each windows test
+# shard fits the build and its half of the tests into 30 minutes (#1617), and
 # the slowest test (a colour-flags property test) takes 3 to 4 minutes there.
 # nextest retries nothing by default: a flaky test should fail, and be fixed.
 [profile.ci]

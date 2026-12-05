@@ -56,7 +56,29 @@ Check ($yaml -notmatch 'while :; do') 'no job loops polling'
 # Auto-ready is its own job, so ci-ok, which runs pr_checks.py on PR data in merge groups, holds no write
 # scope (#1121 review).
 $autoReady = Get-Job 'auto-ready'
-Check ($null -ne $autoReady -and $autoReady -match '(?m)^    needs: ci-ok\s*$') 'auto-ready is a job of its own after ci-ok'
+Check ($null -ne $autoReady -and $autoReady -match '(?m)^    needs: ready-gate\s*$') 'auto-ready is a job of its own after ready-gate'
+Check ("$autoReady" -match "needs\.ready-gate\.result == 'success'") 'auto-ready acts only on a passed ready-gate'
+# #1616: ready-gate is ci-ok's check on ci-ok's needs without the Windows jobs, through the same step
+# (one anchor), and needs no job that waits on review, QA or ready; ci-ok still needs Windows.
+$windowsJobs = @('windows', 'windows-lint')
+$readyGate = Get-Job 'ready-gate'
+Check ($null -ne $readyGate) 'ci.yml has a ready-gate job'
+$gateNeeds = [regex]::Match("$readyGate", '(?m)^    needs: \[([^\]]+)\]')
+Check $gateNeeds.Success "ready-gate's needs is one [a, b] line"
+$gateJobs = @($gateNeeds.Groups[1].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$ciOkJobs = @($needs.Groups[1].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($w in $windowsJobs) {
+    Check ($w -in $ciOkJobs) "ci-ok still needs $w"
+    Check ($w -notin $gateJobs) "ready-gate doesn't wait for $w"
+}
+$expected = @($ciOkJobs | Where-Object { $_ -notin $windowsJobs })
+Check (($gateJobs -join ',') -eq ($expected -join ',')) "ready-gate needs ci-ok's jobs but Windows (got $($gateJobs -join ', '), expected $($expected -join ', '))"
+Check ("$readyGate" -match '(?m)^    if: always\(\)\s*$') 'ready-gate runs whatever its jobs did, as ci-ok does'
+Check ("$ciOk" -match '(?m)^      - &every-needed-job-passed\s*$') "ci-ok's check step is the shared anchor"
+Check ("$readyGate" -match '(?m)^      - \*every-needed-job-passed\s*$') 'ready-gate runs the same step (the alias), not a copy'
+foreach ($job in $windowsJobs + $expected) {
+    Check ($job -eq 'changes' -or "$ciOk" -match "(?m)^\s+(\S+ \| )*$([regex]::Escape($job))( \| \S+)*\) echo [a-z]+ ;;") "the shared step knows which output of changes decides $job"
+}
 Check ("$autoReady" -match '- name: Mark a green fleet draft ready') 'the auto-ready job has its step'
 $ciOkPerms = [regex]::Match("$ciOk", '(?ms)^    permissions:\n(.*?)^    steps:')
 Check ($ciOkPerms.Success -and $ciOkPerms.Groups[1].Value -notmatch '(?m)^      (contents|pull-requests): write') "ci-ok holds no contents or pull-requests write"

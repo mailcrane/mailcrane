@@ -100,6 +100,20 @@ $prs += (New-Pr 1204 -Checks @(
         @{ name = 'label'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/80/job/1' },
         @{ name = 'lint'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/80/job/4' },
         @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/80/job/2' }))
+# #1616: auto-ready marked it ready on a green ready-gate, then a Windows shard failed: ci-ok is red and the
+# flag names the Windows job, never ready-gate. Then ready-gate failed too (listed first): still the build job.
+$prs += (New-Pr 1616 -Checks @(
+        @{ name = 'ready-gate'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/81/job/1' },
+        @{ name = 'auto-ready'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/81/job/2' },
+        @{ name = 'windows (1/2)'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/81/job/3' },
+        @{ name = 'windows (2/2)'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/81/job/4' },
+        @{ name = 'test'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/81/job/5' },
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/81/job/6' }))
+$prs += (New-Pr 1617 -Checks @(
+        @{ name = 'ready-gate'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/82/job/1' },
+        @{ name = 'windows-lint'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/82/job/2' },
+        @{ name = 'test'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/82/job/3' },
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/82/job/4' }))
 $data = @{ data = @{ repository = @{ pullRequests = @{ nodes = $prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
 $rows = Get-SweepRows $data $now { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 }
 function Row([int] $N) { $rows | Where-Object { $_.PR -eq $N } }
@@ -111,6 +125,8 @@ Check ((Row 1201).CI -eq 'red' -and (Row 1201).Flags -match 'CI-FAIL \(android-t
 Check ((Row 1202).CI -eq 'cancelled' -and (Row 1202).Flags -match 'CI-CANCELLED' -and (Row 1202).Flags -notmatch 'CI-FAIL' -and (Row 1202).Waiting -eq 'owner') "#1119: a run cancelled with no failed job is CI-CANCELLED, not CI-FAIL (got CI '$((Row 1202).CI)', flags '$((Row 1202).Flags)')"
 Check ("$((Row 1203).Flags)" -match 'CI-FAIL \(android-test\)' -and "$((Row 1203).Flags)" -notmatch 'lint') "#1119: with two failed jobs the flag names one, not both run together (got '$((Row 1203).Flags)')"
 Check ((Row 1204).CI -eq 'cancelled' -and "$((Row 1204).Flags)" -notmatch 'CI-FAIL') "#1119: a failed helper job (the labeller) in a cancelled run isn't a CI failure (got CI '$((Row 1204).CI)', flags '$((Row 1204).Flags)')"
+Check ((Row 1616).CI -eq 'red' -and "$((Row 1616).Flags)" -match 'CI-FAIL \(windows \(1/2\)\)') "#1616: a Windows shard failing after auto-ready is CI-FAIL naming it (got CI '$((Row 1616).CI)', flags '$((Row 1616).Flags)')"
+Check ((Row 1617).CI -eq 'red' -and "$((Row 1617).Flags)" -match 'CI-FAIL \(windows-lint\)' -and "$((Row 1617).Flags)" -notmatch 'ready-gate') "#1616: a failed ready-gate is a summary, not the cause; the flag names windows-lint (got '$((Row 1617).Flags)')"
 Check ((Row 572).Flags -match 'CONFLICT' -and (Row 572).Waiting -eq 'owner') 'a conflict is flagged, waiting on its owner'
 Check ((Row 543).Flags -match 'NO-CI') 'a head with no CI for 20 minutes is NO-CI'
 Check ((Row 671).Flags -match 'READY-TO-QUEUE' -and (Row 671).Waiting -eq 'lead') "a comment clearance at the head, green, makes #671 READY-TO-QUEUE (got '$((Row 671).Flags)')"

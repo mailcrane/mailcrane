@@ -12,17 +12,31 @@
 #   android-apk   the debug build and its checks; uploads the debug APK
 #                 (android-debug-apk, which QA installs); the release build too,
 #                 in the merge queue, on pushes to main and by hand (#1542)
-#   windows       fmt, clippy and tests of the core, to keep it portable
+#   windows-lint  fmt and clippy of the core on Windows, to keep it portable
+#   windows       the core's tests on Windows, in two parallel shards (#1617)
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
 #   actionlint    actionlint and shellcheck on every workflow file, when a workflow, an
 #                 action, actionlint's config or its canary changed (#1201)
 #   cancel-on-*   one per build job: runs only when that job failed, and
 #                 cancels the rest of the run (#842, #1108); skipped otherwise
 #   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
-#   ci-ok         passes only if every job above passed or was rightly skipped
-#   auto-ready    marks a green fleet draft ready for review, unless it has the
-#                 wip label (#639) or lacks its self-review line (#981) or its
-#                 issue (#1075)
+#   ready-gate    ci-ok's check without the two Windows jobs (#1616): passes once
+#                 every other build job passed or was rightly skipped
+#   ci-ok         passes only if every job above passed or was rightly skipped;
+#                 the merge condition (merge.ps1, auto-queue, the merge queue)
+#   auto-ready    marks a fleet draft ready for review once ready-gate passes,
+#                 unless it has the wip label (#639) or lacks its self-review
+#                 line (#981) or its issue (#1075)
+#
+# Why auto-ready waits on ready-gate, not ci-ok (#1616): the Windows jobs were
+# the slowest on 23 of 30 PR runs (17.4 min median, the next 8.9) and failed on
+# 2 of 464 runs, so review started 7-8 min after every Linux check had passed.
+# Now review starts when the Linux jobs (and fleet, actionlint) pass, while
+# Windows still runs. Nothing merges sooner: ci-ok, which needs both Windows
+# jobs, is still the merge condition, and a Windows failure after the PR went
+# ready turns ci-ok red and cancels the run as before, so merge.ps1 refuses it
+# and pr-sweep names the Windows job in its CI-FAIL flag. QA still starts on a
+# green ci-ok.
 #
 # Whether QA passed a PR's head is the qa-gate status, set by qa-gate.yml
 # (#823), not a job here: merge.ps1 and auto-queue check QA's pass themselves.
@@ -50,6 +64,7 @@
 #   scripts/fleet/fixtures/actionlint/** (actionlint's canary)   actionlint only
 #   anything else (core/**, any other path, a new top-level file)
 #            every job but fleet
+# `windows` decides both Windows jobs (windows-lint and windows).
 # It fails closed: windows is skipped only when every changed file is docs,
 # fleet or android/**, and android-apk only when every file is docs or fleet.
 # Every push to main and every hand-started run checks everything, so what a
@@ -755,11 +770,19 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
 
-  windows:
+  # The core on Windows, in three parallel jobs (#1617): one job ran fmt, clippy, the test build
+  # and the tests one after another in 17 to 18 minutes, the slowest job of most runs and so the
+  # merge queue's pace; the tests alone took 11. So clippy has its own job and the tests run in
+  # two shards, each one nextest hash partition of the workspace tests (MAILCRANE_TEST_PARTITION,
+  # read by xtask's test step; the doctests and the fixture loader tests run in shard 1 only), so
+  # every test still runs exactly once. A third shard would pay its own setup, cache restore and
+  # test build (about 4 minutes) to save less than 2. Each job builds for itself: one shared
+  # build (nextest's archive) would run before the shards, not beside them.
+  windows-lint:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -774,11 +797,52 @@ jobs:
           toolchain: "1.100.0"
           components: rustfmt, clippy
 
+      # Its own key: clippy's artifacts aren't the test build's, and two jobs saving one key on
+      # main would race.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: windows-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo xtask ci --strict --only fmt,lint
+
+
+  # The tests, in two shards; needs.windows.result is failure if either failed. Fail fast, unlike
+  # fleet: cancel-on-windows waits for the whole matrix, so a failed shard cancels the other and
+  # the run is cancelled at once, not when the other shard ends. ci-ok still names the failed
+  # step: the failed shard keeps "failure". The job keeps its id, so its cache (key and job id)
+  # is the one main already saved.
+  windows:
+    name: windows (${{ matrix.shard }}/2)
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config: build code shouldn't reach it.
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          # Same version as rust-toolchain.toml.
+          toolchain: "1.100.0"
+
+      # Both shards build the same thing, so they share the key and only shard 1 saves it: two
+      # shards saving one key on main would race.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
           key: windows
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
 
       # The test step runs cargo-nextest when it's installed: a process per test, binaries side by
       # side (#1541). The ci profile is in core/.config/nextest.toml. release.yml and nightly.yml's
@@ -786,9 +850,10 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo xtask ci --strict --only fmt,lint,test
+      - run: cargo xtask ci --strict --only test
         env:
           NEXTEST_PROFILE: ci
+          MAILCRANE_TEST_PARTITION: ${{ matrix.shard }}/2
 
 
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
@@ -935,7 +1000,7 @@ jobs:
           # Nothing to save when no other build is still running: a cancel would only turn a failed run
           # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
           left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
           if [ "$left" = 0 ]; then echo "lint failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: lint::lint failed; cancelling the rest of the run to save time"
@@ -960,7 +1025,7 @@ jobs:
           # Nothing to save when no other build is still running: a cancel would only turn a failed run
           # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
           left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
           if [ "$left" = 0 ]; then echo "test failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: test::test failed; cancelling the rest of the run to save time"
@@ -985,7 +1050,7 @@ jobs:
           # Nothing to save when no other build is still running: a cancel would only turn a failed run
           # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
           left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
           if [ "$left" = 0 ]; then echo "android-lint failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: android-lint::android-lint failed; cancelling the rest of the run to save time"
@@ -1010,7 +1075,7 @@ jobs:
           # Nothing to save when no other build is still running: a cancel would only turn a failed run
           # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
           left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
           if [ "$left" = 0 ]; then echo "android-test failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: android-test::android-test failed; cancelling the rest of the run to save time"
@@ -1035,7 +1100,7 @@ jobs:
           # Nothing to save when no other build is still running: a cancel would only turn a failed run
           # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
           left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
           if [ "$left" = 0 ]; then echo "android-apk failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: android-apk::android-apk failed; cancelling the rest of the run to save time"
@@ -1060,10 +1125,35 @@ jobs:
           # Nothing to save when no other build is still running: a cancel would only turn a failed run
           # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
           left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
           if [ "$left" = 0 ]; then echo "windows failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: windows::windows failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
+
+  cancel-on-windows-lint:
+    needs: windows-lint
+    # Its own job's failure only: a failed `changes` mustn't start them all.
+    if: failure() && needs.windows-lint.result == 'failure' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "windows-lint failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: windows-lint::windows-lint failed; cancelling the rest of the run to save time"
           gh run cancel "$RUN" --repo "$REPO" ||
             echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
@@ -1085,7 +1175,7 @@ jobs:
           # Nothing to save when no other build is still running: a cancel would only turn a failed run
           # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
           left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
           if [ "$left" = 0 ]; then echo "fleet failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: fleet::fleet failed; cancelling the rest of the run to save time"
@@ -1110,7 +1200,7 @@ jobs:
           # Nothing to save when no other build is still running: a cancel would only turn a failed run
           # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
           left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|ready-gate|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
           if [ "$left" = 0 ]; then echo "actionlint failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: actionlint::actionlint failed; cancelling the rest of the run to save time"
@@ -1120,14 +1210,15 @@ jobs:
   ci-ok:
     if: always()
     # Not qa-gate: ci-ok is the code's result. QA is a merge-time requirement
-    # (merge.ps1 and auto-queue check QA's pass on the head), or auto-ready
-    # (ci-ok's last step), which waits on ci-ok, and QA, which waits on ready,
-    # would wait on each other.
+    # (merge.ps1 and auto-queue check QA's pass on the head), or QA, which
+    # waits on ready, and ci-ok would wait on each other.
     # Not label either (#960, rule 121): labels aren't a merge condition, and
     # merge.ps1 and auto-queue decide QA from the diff's android/ files, so a
     # GitHub 5xx in the labeller no longer turns ci-ok red. It still runs and
     # shows its own result on the PR.
-    needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet, actionlint]
+    # Not ready-gate (#1616): ci-ok judges the build jobs itself, both Windows
+    # jobs included, so nothing merges without a green Windows run.
+    needs: [changes, lint, test, android-lint, android-test, android-apk, windows-lint, windows, fleet, actionlint]
     runs-on: ubuntu-latest
     # The queue gate's API calls, with their retries, fit (#1115 review).
     timeout-minutes: 10
@@ -1236,48 +1327,43 @@ jobs:
 
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
-      - name: Every needed job passed
+      # One step for ci-ok and ready-gate (#1616), a YAML anchor that
+      # ready-gate repeats: each judges the jobs in its own needs, read from
+      # toJSON(needs), so ready-gate's verdict is ci-ok's without Windows. A
+      # build job missing from the list below fails closed.
+      - &every-needed-job-passed
+        name: Every needed job passed
         env:
-          CHANGES: ${{ needs.changes.result }}
-          LINT: ${{ needs.lint.result }}
-          TEST: ${{ needs.test.result }}
-          ANDROID_LINT: ${{ needs.android-lint.result }}
-          ANDROID_TEST: ${{ needs.android-test.result }}
-          ANDROID_APK: ${{ needs.android-apk.result }}
-          WINDOWS: ${{ needs.windows.result }}
-          FLEET: ${{ needs.fleet.result }}
-          ACTIONLINT: ${{ needs.actionlint.result }}
-          NEED_LINT: ${{ needs.changes.outputs.lint }}
-          NEED_LINUX: ${{ needs.changes.outputs.linux }}
-          NEED_APK: ${{ needs.changes.outputs.apk }}
-          NEED_WINDOWS: ${{ needs.changes.outputs.windows }}
-          NEED_FLEET: ${{ needs.changes.outputs.fleet }}
-          NEED_ACTIONLINT: ${{ needs.changes.outputs.actionlint }}
-          PRIOR: ${{ needs.changes.outputs.prior }}
-          EVENT: ${{ github.event_name }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "changes=$CHANGES; lint ($NEED_LINT): $LINT;" \
-            "linux ($NEED_LINUX): test=$TEST android-lint=$ANDROID_LINT android-test=$ANDROID_TEST;" \
-            "android-apk ($NEED_APK): $ANDROID_APK; windows ($NEED_WINDOWS): $WINDOWS;" \
-            "fleet ($NEED_FLEET): $FLEET; actionlint ($NEED_ACTIONLINT): $ACTIONLINT"
-          echo "prior=$PRIOR"
-          [ "$CHANGES" = success ] || exit 1
-          # check <needed> <result>
-          check() {
-            case "$2" in
-              success) ;;
-              skipped) [ "$1" = false ] || exit 1 ;;
-              *) exit 1 ;;
+          set -euo pipefail
+          # The output of `changes` that says whether this change needs the job.
+          output_of() {
+            case "$1" in
+              lint) echo lint ;;
+              test | android-lint | android-test) echo linux ;;
+              android-apk) echo apk ;;
+              windows | windows-lint) echo windows ;;
+              fleet) echo fleet ;;
+              actionlint) echo actionlint ;;
+              *) echo unknown ;;
             esac
           }
-          check "$NEED_LINT" "$LINT"
-          for result in "$TEST" "$ANDROID_LINT" "$ANDROID_TEST"; do
-            check "$NEED_LINUX" "$result"
-          done
-          check "$NEED_APK" "$ANDROID_APK"
-          check "$NEED_WINDOWS" "$WINDOWS"
-          check "$NEED_FLEET" "$FLEET"
-          check "$NEED_ACTIONLINT" "$ACTIONLINT"
+          changes=$(jq -r '.changes.result // "missing"' <<< "$NEEDS")
+          echo "changes=$changes; prior=$(jq -r '.changes.outputs.prior // ""' <<< "$NEEDS")"
+          [ "$changes" = success ] || exit 1
+          failed=0
+          while IFS=$'\t' read -r job result; do
+            output=$(output_of "$job")
+            needed=$(jq -r --arg c "$output" '.changes.outputs[$c] // "unknown"' <<< "$NEEDS")
+            echo "$job ($output: $needed): $result"
+            case "$result" in
+              success) ;;
+              skipped) [ "$needed" = false ] || failed=1 ;;
+              *) failed=1 ;;
+            esac
+          done < <(jq -r 'to_entries[] | select(.key != "changes") | [.key, .value.result] | @tsv' <<< "$NEEDS")
+          exit "$failed"
 
       # A failed job's cancel-on-<job> sibling cancels the rest of the run
       # (#842, #1108), so the other results above say "cancelled". This names
@@ -1337,19 +1423,35 @@ jobs:
               || echo "::warning::Couldn't set ci-ok's check title."
           fi
 
-  # Marks a fleet draft ready for review as soon as ci-ok passes on its head
-  # (#639), so a green draft doesn't wait for someone to notice it. Only for
-  # pull requests from this repository (a fork's token can't, and its PRs aren't
-  # the fleet's), only with the `fleet` label, and never with `wip` (a dev who is
-  # still pushing adds it). It reads the PR's current state with gh and checks
-  # out nothing. Its own job, not a step of ci-ok (#1121 review): the write
-  # scopes the mutation needs stay off ci-ok, which runs pr_checks.py on PR data
-  # in merge groups. Its failure is its own check, never ci-ok's.
+  # ci-ok's verdict without the two Windows jobs (#1616), for auto-ready only:
+  # the same step on the same needs, Windows left out. It waits only on build
+  # jobs, never on review, QA or ready, so no wait goes round in a circle. Not a
+  # merge condition: whatever it says, ci-ok still needs Windows.
+  ready-gate:
+    if: always()
+    needs: [changes, lint, test, android-lint, android-test, android-apk, fleet, actionlint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - *every-needed-job-passed
+
+  # Marks a fleet draft ready for review as soon as ready-gate passes on its
+  # head (#639, #1616), so a green draft doesn't wait for someone to notice it,
+  # nor for the Windows jobs: ci-ok, which needs them, still gates the merge.
+  # Only for pull requests from this repository (a fork's token can't, and its
+  # PRs aren't the fleet's), only with the `fleet` label, and never with `wip`
+  # (a dev who is still pushing adds it). It reads the PR's current state with
+  # gh and checks out nothing. Its own job, not a step of ci-ok (#1121 review):
+  # the write scopes the mutation needs stay off ci-ok, which runs pr_checks.py
+  # on PR data in merge groups. Its failure is its own check, never ci-ok's.
+  # A Windows failure that cancels the run before ready-gate ends skips it
+  # (!cancelled()), so the draft stays a draft.
   auto-ready:
-    needs: ci-ok
+    needs: ready-gate
     if: >-
       !cancelled() &&
-      needs.ci-ok.result == 'success' &&
+      needs.ready-gate.result == 'success' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -1435,7 +1537,7 @@ jobs:
             fi
           fi
           gh pr ready "$PR" --repo "$REPO"
-          echo "Marked #$PR ready: ci-ok passed on $TESTED."
+          echo "Marked #$PR ready: every check but windows passed on $TESTED; ci-ok still gates the merge."
 
       # A failed auto-ready leaves ci-ok green (above), so it says so here, where
       # the run's annotations show it, rather than leave a green draft unseen.
