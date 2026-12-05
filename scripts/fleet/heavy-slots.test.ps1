@@ -78,7 +78,9 @@ $log = Get-NewLog
 $p = @((Start-Run 'cargo' 'a' $log 12000), (Start-Run 'cargo' 'b' $log 12000))
 $p | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
 $t = Read-Times $log
-Check ($t.Count -eq 4 -and $t['start a'] -lt $t['end b'] -and $t['start b'] -lt $t['end a']) 'two cargo jobs overlap when 4 GB is available'
+$ok = ($t.Count -eq 4 -and $t['start a'] -lt $t['end b'] -and $t['start b'] -lt $t['end a'])
+if (-not $ok) { Write-Host ("log: " + ((Get-Content $log -ErrorAction SilentlyContinue) -join ' | ') + "; exit codes: " + (($p | ForEach-Object { $_.ExitCode }) -join ',')) }
+Check $ok 'two cargo jobs overlap when 4 GB is available'
 
 # 2. With 3000 MB (over the 1.5 GB floor, under 4 GB) the second waits for the first, in either order.
 Set-Free 3000
