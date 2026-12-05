@@ -149,6 +149,20 @@ impl Fixture {
     }
 }
 
+/// #1638 review: a local-only account's move (#289) completes without a
+/// server, and its draft goes with the moved copy too.
+#[test]
+fn a_local_move_retires_its_draft_too() -> R {
+    let f = fixture()?;
+    let (gone, _) = f.opened(1, "a@example.org")?;
+    let (_kept, kept_draft) = f.opened(2, "b@example.org")?;
+    let op = f.to_trash(&[(gone, 1)])?;
+    assert!(f.store.complete_local_move(op)?);
+    assert_eq!(f.ids()?, vec![kept_draft]);
+    assert!(f.store.retiring_drafts(f.account)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn a_completed_move_takes_only_the_drafts_owning_its_copies() -> R {
     let f = fixture()?;

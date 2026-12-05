@@ -1792,6 +1792,9 @@ impl Store {
         let Some(dest) = dest else {
             return Ok(false);
         };
+        // #1476, as in `complete_op`: the drafts that go with the moved copies,
+        // before the rows move (#1638 review).
+        super::drafts::retire_in_tx(&tx, op.0)?;
         // #1156, as in `complete_op`: what the rows hid goes with them (#1448 review).
         let headers = headers_of(
             &tx,

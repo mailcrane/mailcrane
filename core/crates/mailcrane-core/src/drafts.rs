@@ -553,11 +553,13 @@ async fn upload_one(
             .max(),
     };
 
-    // Its copy deleted or moved away while this ran (#1476): the draft goes
-    // with that copy once the op is done, so the copy just added goes now,
-    // and the old one is left to the op.
+    // Its copy deleted or moved away while this ran (#1476): the copy just
+    // added goes now, and the old one is left to the op. A draft that goes
+    // with that copy goes once the op is done; one edited since (no longer
+    // marked, but still held) stays dirty and uploads once the op is done or
+    // undone, as before the APPEND (#1638 review).
     if store
-        .retiring_drafts(draft.account_id)
+        .held_drafts(draft.account_id)
         .map_err(store_error)?
         .contains(&draft.id)
     {
