@@ -360,6 +360,13 @@ fn all_attachments(
             .map_err(|_| SendError::Storage)?
             .ok_or(SendError::Storage)?;
         for a in mailcrane_mime::attachments_of(&raw).map_err(|_| SendError::Storage)? {
+            // A file the user attached as well (saved from the original, say) goes once
+            // (#1444): the forwarded files show only as a line in compose, not as chips the
+            // user could see it among. Same bytes is the same file, whatever its name.
+            // An empty file is no proof of anything, so it always goes.
+            if !a.bytes.is_empty() && draft.attachments.iter().any(|own| own.bytes == a.bytes) {
+                continue;
+            }
             out.push(mailcrane_mime::OutgoingAttachment {
                 // The sender's raw name: building cleans it like every outgoing name, bidi controls
                 // and paths included (`clean_filename`, #711).

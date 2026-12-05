@@ -64,6 +64,9 @@ data class RecipientFieldState(
 ) {
     val hasValid: Boolean get() = inputValid || chips.any { it.isValid }
     val isEmpty: Boolean get() = chips.isEmpty() && input.isBlank()
+
+    /** No chip with a problem, and nothing typed that would become one. */
+    val allValid: Boolean get() = chips.all { it.isValid } && (input.isBlank() || inputValid)
 }
 
 /** Why sending failed. The message stays on screen in every case. */
@@ -643,8 +646,8 @@ class ComposeViewModel
         }
 
         private fun chipsOf(entries: List<String>): RecipientFieldState =
-            RecipientFieldState(
-                chips = entries.flatMap { entry -> parse(entry, whole = true)?.entries?.map { it.toChip() }.orEmpty() },
+            RecipientFieldState().withChips(
+                entries.flatMap { entry -> parse(entry, whole = true)?.entries?.map { it.toChip() }.orEmpty() },
             )
 
         /** Picks the sender, swapping in its signature if the old one wasn't edited. */
@@ -667,8 +670,7 @@ class ComposeViewModel
             editField(which) { field ->
                 val parsed = parse(text, whole = false) ?: return@editField field.copy(input = text, inputValid = false)
                 val rest = parsed.rest
-                field.copy(
-                    chips = field.chips + parsed.entries.map { it.toChip() },
+                field.withChips(parsed.entries.map { it.toChip() }).copy(
                     input = rest,
                     inputValid = isValidInput(rest),
                 )
@@ -721,7 +723,7 @@ class ComposeViewModel
             val text = if (name.isEmpty()) suggestion.email else "\"$name\" <${suggestion.email}>"
             editField(which) { field ->
                 val chips = parse(text, whole = true)?.entries?.map { it.toChip() }.orEmpty()
-                field.copy(chips = field.chips + chips, input = "", inputValid = false)
+                field.withChips(chips).copy(input = "", inputValid = false)
             }
             clearSuggestions()
         }
@@ -730,8 +732,9 @@ class ComposeViewModel
          * Adds the picked files to the message (M2-04), and names in [ComposeUiState.attachNotice] each one that
          * wasn't attached (#1315): those [picked] refused already, and any that would take the attachments over
          * [MAX_ATTACHMENT_BYTES] together, so the person learns it now rather than at Send. A forward's attachments
-         * are added by the core at send time and their size isn't known here, so they don't count. A pick replaces
-         * the last notice; a cancelled one (nothing picked) changes nothing.
+         * are added by the core at send time and their size isn't known here, so they don't count. A file with the
+         * same (non-empty) contents as one already attached isn't attached again (#1442). A pick replaces the last notice; a
+         * cancelled one (nothing picked) changes nothing.
          */
         fun addAttachments(picked: PickedFiles) {
             if (picked.files.isEmpty() && picked.refused.isEmpty()) return
@@ -742,7 +745,10 @@ class ComposeViewModel
                 val refused = picked.refused.toMutableList()
                 for (file in picked.files) {
                     val size = file.bytes.size.toLong()
-                    if (total + size > MAX_ATTACHMENT_BYTES) {
+                    if (size > 0 && (s.attachments + added).any { it.bytes.contentEquals(file.bytes) }) {
+                        // The same file again (#1442): one copy goes, and the notice says why there's no second.
+                        refused += RefusedFile(file.filename, RefusedReason.ALREADY_ATTACHED, size)
+                    } else if (total + size > MAX_ATTACHMENT_BYTES) {
                         refused += RefusedFile(file.filename, RefusedReason.TOO_LARGE, size)
                     } else {
                         added += file
@@ -892,11 +898,22 @@ class ComposeViewModel
 
         fun setPlainTextOnly(plain: Boolean) = _state.update { it.copy(plainTextOnly = plain) }
 
-        fun dismissError() = _state.update { it.copy(error = null, errorAddresses = emptyList()) }
+        fun dismissError() {
+            bannerHadMarks = false
+            _state.update { it.copy(error = null, errorAddresses = emptyList()) }
+        }
+
+        /**
+         * Whether the "some addresses aren't valid" banner has shown a marked chip (#1461 review): only then can edits
+         * fix it. A server's banner that marked none (an entry it named that the field doesn't have) stays until
+         * dismissed or the next Send, however the person types.
+         */
+        private var bannerHadMarks = false
 
         fun send() {
             val current = _state.value
             if (!current.canSend) return
+            bannerHadMarks = false
             val committed =
                 current.copy(
                     to = current.to.committed(),
@@ -1203,20 +1220,44 @@ class ComposeViewModel
             which: RecipientField,
             change: (RecipientFieldState) -> RecipientFieldState,
         ) {
+            val before = _state.value
+            if (before.error == ComposeError.INVALID_RECIPIENTS && before.hasMarkedChip()) bannerHadMarks = true
             _state.update { s ->
-                when (which) {
-                    RecipientField.TO -> s.copy(to = change(s.to))
-                    RecipientField.CC -> s.copy(cc = change(s.cc))
-                    RecipientField.BCC -> s.copy(bcc = change(s.bcc))
+                val edited =
+                    when (which) {
+                        RecipientField.TO -> s.copy(to = change(s.to))
+                        RecipientField.CC -> s.copy(cc = change(s.cc))
+                        RecipientField.BCC -> s.copy(bcc = change(s.bcc))
+                    }
+                // The "some addresses aren't valid" banner goes once every address is valid (#1461), rather than at
+                // the next Send: chips and anything typed, so a bad chip put back as text keeps it until fixed.
+                if (edited.error == ComposeError.INVALID_RECIPIENTS && bannerHadMarks && edited.allAddressesValid()) {
+                    edited.copy(error = null, errorAddresses = emptyList())
+                } else {
+                    edited
                 }
             }
+            if (_state.value.error != ComposeError.INVALID_RECIPIENTS) bannerHadMarks = false
             scheduleSave()
         }
 
         private fun RecipientFieldState.committed(): RecipientFieldState {
             if (input.isBlank()) return copy(input = "", inputValid = false)
             val parsed = parse(input, whole = true) ?: return this
-            return copy(chips = chips + parsed.entries.map { it.toChip() }, input = "", inputValid = false)
+            return withChips(parsed.entries.map { it.toChip() }).copy(input = "", inputValid = false)
+        }
+
+        /**
+         * [added] after the chips already here, without an address the field already has (#1445): typed twice,
+         * typed then picked, or twice in one paste. Addresses compare ignoring case, local part included: RFC 5321
+         * §2.4 lets a server tell them apart, but in practice none does, and a re-typed capital is far likelier than
+         * two mailboxes that differ only by case. A chip with a problem is always kept, so the person sees what
+         * they typed.
+         */
+        private fun RecipientFieldState.withChips(added: List<RecipientChip>): RecipientFieldState {
+            val seen = chips.filter { it.isValid }.mapTo(mutableSetOf()) { it.email.lowercase() }
+            val kept = added.filter { !it.isValid || it.email.isBlank() || seen.add(it.email.lowercase()) }
+            return copy(chips = chips + kept)
         }
 
         private fun isValidInput(text: String): Boolean {
@@ -1339,3 +1380,9 @@ internal fun rebaseEdit(
     }
     return null
 }
+
+/** Every recipient field holds only valid addresses (#1461). */
+private fun ComposeUiState.allAddressesValid(): Boolean = to.allValid && cc.allValid && bcc.allValid
+
+/** Some chip shows a problem, so the banner points at something to fix. */
+private fun ComposeUiState.hasMarkedChip(): Boolean = (to.chips + cc.chips + bcc.chips).any { !it.isValid }

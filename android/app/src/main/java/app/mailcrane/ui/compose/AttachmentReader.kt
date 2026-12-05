@@ -27,6 +27,9 @@ enum class RefusedReason {
 
     /** The providing app didn't give its contents. */
     UNREADABLE,
+
+    /** The same contents as a file already attached (#1442). */
+    ALREADY_ATTACHED,
 }
 
 /** A picked file that wasn't attached: its [name] as the providing app gave it, and its [size] when known. */
