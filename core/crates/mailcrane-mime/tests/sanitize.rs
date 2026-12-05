@@ -267,7 +267,7 @@ fn sanitize_deep_nesting_behind_ignored_closers_falls_back() -> R {
     Ok(())
 }
 
-/// #1530: a thousand levels, then tens of thousands of cheap end tags, each
+/// #1530: a thousand levels, then a hundred thousand cheap end tags, each
 /// a walk of the whole stack in html5ever: past the work budget, the
 /// sanitiser falls back to plain text, with no links.
 #[test]

@@ -2255,8 +2255,15 @@ mod tests {
         bodies.push(("layout fixtures to 1 MB".to_owned(), big));
         let budget = super::super::MAX_NESTING_WORK;
         for (name, html) in &bodies {
-            if too_deep(html, super::super::MAX_NESTING) || name.contains("costly-") {
-                // Deep or costly on purpose (deep-*.html, costly-*.html).
+            if name.contains("costly-") {
+                // Costly on purpose: clearly over the budget, so the fallback
+                // test still tests the budget if it's tuned.
+                let work = work(html);
+                assert!(work > budget * 2, "{name}: {work}");
+                continue;
+            }
+            if too_deep(html, super::super::MAX_NESTING) {
+                // Deep on purpose (deep-*.html and the like).
                 continue;
             }
             let work = work(html);

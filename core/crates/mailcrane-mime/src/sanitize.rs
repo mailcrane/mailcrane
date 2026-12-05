@@ -43,9 +43,11 @@ const MAX_NESTING: usize = 1024;
 /// Real mail is far below it: no fixture passes 13,000, the layout fixtures
 /// repeated to 1 MB come to about 160,000, and a newsletter of 40,000 tags
 /// at an average depth of 25 would be 1,000,000. 1,000 levels stay HTML for
-/// about 30,000 tags after them. At the budget the sanitiser takes about
-/// 0.1 s in a release build on a desktop, less than a flat 4 MB of `<br>`,
-/// which is no work at all here.
+/// about 30,000 tags after them. Just under the budget (1,000 levels, then
+/// 29,000 of one tag), the sanitiser takes up to about 0.25 s in a release
+/// build on a desktop, measured with `</p>`, `<li>`, `<table>` and `<hr>`
+/// (0.1 to 0.26 s), and several times that on a phone. That is in the range
+/// of a flat 4 MB of `<br>` (0.64 s), which is no work at all here.
 const MAX_NESTING_WORK: usize = 30_000_000;
 
 use std::borrow::Cow;
