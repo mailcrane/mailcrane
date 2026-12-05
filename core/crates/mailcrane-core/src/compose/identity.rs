@@ -43,13 +43,15 @@ fn is_wildcard(i: &StoredIdentity) -> bool {
 /// The identity a new message or a reply starts with (#1661).
 ///
 /// - A reply, reply all or forward (`kind` set): the identity the original
-///   came from, when it is the user's own message (`original_from`, an
-///   exact address only: under a wildcard it may be a colleague's), else
-///   the one it was sent to, matched against `original_recipients` (its To
-///   and Cc, then its Delivered-To fields, earliest hop first) ignoring case.
-///   An exact match wins over a wildcard one; under a wildcard the matched
-///   address is sent from, with the wildcard's id. Of two identities with
-///   the same address, the first.
+///   was sent to, matched against `original_recipients` (its To and Cc,
+///   then its Delivered-To fields, earliest hop first) ignoring case; else,
+///   for the user's own message, the one it came from (`original_from`).
+///   From comes last because the sender writes it: a forged From naming an
+///   alias doesn't beat the address the message reached. It is matched
+///   exactly only: under a wildcard it may be a colleague's. An exact match
+///   wins over a wildcard one; under a wildcard the matched address is sent
+///   from, with the wildcard's id. Of two identities with the same address,
+///   the first.
 /// - Otherwise, and when nothing matches: the identity whose address is the
 ///   account's, else the first that isn't a wildcard.
 ///
@@ -67,9 +69,10 @@ pub fn default_identity(
         email: email.to_owned(),
     };
     if kind.is_some() {
-        let exact = original_from
-            .into_iter()
-            .chain(original_recipients.iter().map(String::as_str))
+        let exact = original_recipients
+            .iter()
+            .map(String::as_str)
+            .chain(original_from)
             .find_map(|r| {
                 identities
                     .iter()
@@ -380,12 +383,13 @@ mod tests {
     }
 
     /// #1675 review, finding 5: a reply to the user's own message starts as
-    /// the identity it came from, ahead of the recipients. A From only a
-    /// wildcard covers may be a colleague's: it isn't taken.
+    /// the identity it came from. A recipient that is an identity comes
+    /// first (the sender writes From), and a From only a wildcard covers may
+    /// be a colleague's: it isn't taken.
     #[test]
     fn a_reply_to_an_own_message_uses_its_from() {
         let reply = Some(ReplyKind::Reply);
-        let to = recipients(&["bob@example.net", "alice@example.org"]);
+        let to = recipients(&["bob@example.net"]);
         assert_eq!(
             default_identity(
                 &list(),
@@ -396,15 +400,17 @@ mod tests {
             ),
             chosen("id-admin", "admin@example.org")
         );
+        let to = recipients(&["bob@example.net", "alice@example.org"]);
         assert_eq!(
             default_identity(
                 &list(),
                 "alice@example.org",
                 reply,
-                Some("carol@example.com"),
+                Some("admin@example.org"),
                 &to
             ),
-            chosen("id-1", "alice@example.org")
+            chosen("id-1", "alice@example.org"),
+            "a forged From doesn't beat the address it reached"
         );
         let to = recipients(&["bob@example.net"]);
         assert_eq!(

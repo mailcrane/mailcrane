@@ -263,10 +263,10 @@ pub fn protect(
         let fit: Vec<&Usable> = rows.iter().filter(|u| u.sign).collect();
         match newest_for(&fit, &draft.from.email, true) {
             Some(row) => Some(row),
-            None if account_own
-                .as_deref()
-                .is_some_and(|own| !same_address(own, &draft.from.email)) =>
-            {
+            // Only an identity the server lists, other than the account's
+            // own address, is an alias (#1675 self-review): any other From
+            // simply has no key.
+            None if is_alias(store, account, account_own.as_deref(), &draft.from.email) => {
                 return Err(ProtectError::NoKeyForAlias);
             }
             None => return Err(ProtectError::NoOwnKey),
@@ -554,4 +554,17 @@ pub(super) fn newest_for<'r>(
 
 fn same_address(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Whether `from` is one of `account`'s identity aliases (#1661): an
+/// address a stored JMAP identity covers, other than the account's own.
+/// An unreadable list counts as none.
+fn is_alias(store: &Store, account: AccountId, account_own: Option<&str>, from: &str) -> bool {
+    if account_own.is_some_and(|own| same_address(own, from)) {
+        return false;
+    }
+    store.jmap_identities(account).is_ok_and(|list| {
+        list.iter()
+            .any(|i| crate::compose::identity::identity_covers(&i.email, from.trim()))
+    })
 }

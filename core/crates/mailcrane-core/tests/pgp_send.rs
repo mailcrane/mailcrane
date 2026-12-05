@@ -430,6 +430,29 @@ fn signing_as_an_alias_without_a_key_is_refused() {
         sign: true,
         encrypt: false,
     };
+    // Not an identity the server lists: simply no key (#1675 self-review).
+    for security in [sign, BOTH] {
+        match protect(&w, &d, security) {
+            Err(ProtectError::NoOwnKey) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let identity = |id: &str, email: &str| mailcrane_store::StoredIdentity {
+        identity_id: id.into(),
+        email: email.into(),
+        ..Default::default()
+    };
+    let list = vec![
+        identity("id-1", "alice@example.org"),
+        identity("id-admin", "admin@example.org"),
+    ];
+    w.store
+        .apply_jmap_identities(
+            w.account,
+            &mailcrane_store::IdentityChange::Full(list),
+            "s1",
+        )
+        .unwrap();
     for security in [sign, BOTH] {
         match protect(&w, &d, security) {
             Err(ProtectError::NoKeyForAlias) => {}

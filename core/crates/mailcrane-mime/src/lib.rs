@@ -541,7 +541,10 @@ pub fn html_signature_text(html: &str) -> String {
 /// Only the fields above the last `Received` count: the ones below it are in
 /// the header the sender wrote, before any server took the message (#1675
 /// review). Not above the first `Received`: a forward through an alias adds
-/// one between its Delivered-To fields. With no `Received`, none count.
+/// one between its Delivered-To fields. With no `Received`, none count: a
+/// server that delivers a message adds one (RFC 5321 §4.4), so a header
+/// without any was never received. Of more than [`MAX_DELIVERED_TO`], the
+/// topmost are kept: the ones the user's own server added last.
 /// Only the header block is parsed; a value that isn't an address is
 /// skipped. Delivered-To is a trace field some servers add (RFC 9228).
 pub fn delivered_to(raw: &[u8]) -> Result<Vec<String>, MimeError> {
@@ -553,17 +556,18 @@ pub fn delivered_to(raw: &[u8]) -> Result<Vec<String>, MimeError> {
     else {
         return Ok(Vec::new());
     };
-    Ok(fields
+    let mut out: Vec<String> = fields
         .iter()
         .take(last_received)
-        .rev()
         .filter(|h| h.name().as_str().eq_ignore_ascii_case("Delivered-To"))
         .filter_map(|h| headers::raw_value(h.raw_value()))
         .filter_map(|v| parse_address_list(&v).ok())
         .flatten()
         .map(|a| a.email)
         .take(MAX_DELIVERED_TO)
-        .collect())
+        .collect();
+    out.reverse();
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -605,6 +609,21 @@ mod tests {
             ["admin@example.org", "alice@example.org"]
         );
         assert!(delivered_to(b"Delivered-To: forged@example.org\r\n\r\nHi\r\n")?.is_empty());
+        Ok(())
+    }
+
+    /// #1675 self-review: past the cap, the topmost fields are kept, so
+    /// many lower ones can't crowd out what the user's server added.
+    #[test]
+    fn past_the_cap_the_topmost_delivered_to_fields_are_kept() -> Result<(), MimeError> {
+        let mut raw = String::from("Delivered-To: alice@example.org\r\n");
+        for i in 0..MAX_DELIVERED_TO {
+            raw.push_str(&format!("Delivered-To: n{i}@example.org\r\n"));
+        }
+        raw.push_str("Received: from a.example.net\r\nTo: bob@example.net\r\n\r\nHi\r\n");
+        let found = delivered_to(raw.as_bytes())?;
+        assert_eq!(found.len(), MAX_DELIVERED_TO);
+        assert_eq!(found.last().map(String::as_str), Some("alice@example.org"));
         Ok(())
     }
 
