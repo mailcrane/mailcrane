@@ -2110,6 +2110,29 @@ impl Depth {
         (live >= 8 || (all && !unsure)).then_some(live)
     }
 
+    /// An adoption stopped after 8 rounds: each round took what isn't
+    /// special between the formatting element and that round's furthest
+    /// block off html5ever's stack (#1645 self-review: a later `</span>`
+    /// found such a `<span>` live and closed a `<sub>` html5ever kept). So
+    /// what isn't special in `open[from..]`, up to the 8th special
+    /// element, stays counted but inert. The specials stay live.
+    fn inert_up_to_eighth_special(&mut self, from: usize) {
+        let mut specials = [0usize; 8];
+        let mut found = 0;
+        if let Some(stack) = self.class.get(SPECIAL) {
+            let first = stack.partition_point(|&j| j < from);
+            for (slot, &j) in specials.iter_mut().zip(stack.iter().skip(first)) {
+                *slot = j;
+                found += 1;
+            }
+        }
+        let mut lo = from;
+        for &j in specials.iter().take(found) {
+            self.make_inert(lo, j);
+            lo = j.saturating_add(1);
+        }
+    }
+
     /// Where the copy of a pending element popped at `popped` is: just
     /// under `open[r]`, the first place reopened since the pop (a later
     /// place holds only copies of what was popped after it), if the
@@ -2188,7 +2211,10 @@ impl Depth {
                     }
                     let unsure = scope.is_some() || self.is_inert(top);
                     match self.live_specials_from(r) {
-                        Some(n) if n >= 8 && !unsure => return Adoption::Cloned,
+                        Some(n) if n >= 8 && !unsure => {
+                            self.inert_up_to_eighth_special(r);
+                            return Adoption::Cloned;
+                        }
                         Some(_) if !unsure => {
                             self.make_inert(r, top);
                             self.popped_inert(top.saturating_add(1));
@@ -2239,6 +2265,7 @@ impl Depth {
                 self.popped_inert(top.saturating_add(1));
                 return Adoption::Done;
             }
+            self.inert_up_to_eighth_special(index.saturating_add(1));
             return Adoption::Cloned;
         }
         // Off the list, so not pending.
@@ -4309,6 +4336,37 @@ mod tests {
         }
     }
 
+    /// #1645 self-review: an adoption 8 specials stop. html5ever took the
+    /// `<span>` between the `<b>` and the first `<div>` off its stack,
+    /// so the `</span>` after it is ignored and each `<sub>` stays open.
+    #[test]
+    fn an_adoption_stopped_after_8_rounds_leaves_what_it_took_inert() {
+        let divs = "<div>".repeat(9);
+        let closes = "</div>".repeat(9);
+        for (unit, repeats, want) in [
+            (
+                format!("<p><b></p><span>{divs}</b>{closes}<sub></span>"),
+                5,
+                18,
+            ),
+            (
+                format!("<p><b></p><span>{divs}</b>{closes}<sub></span>"),
+                30,
+                68,
+            ),
+            (format!("<b><span>{divs}</b>{closes}<sub></span>"), 30, 68),
+        ] {
+            let html = format!("{}{}", unit.repeat(repeats), "<div>".repeat(8));
+            let real = oracle(&html);
+            assert_eq!(real, want, "{unit} x{repeats}");
+            assert!(
+                estimate(&html) >= real,
+                "{unit} x{repeats}: estimate {} < {real}",
+                estimate(&html)
+            );
+        }
+    }
+
     /// #1645 review: an inert special (one an earlier adoption may have
     /// popped) above the copy, as the scope boundary or the last special.
     /// The model can't tell where html5ever's last special is, so it keeps
@@ -4385,7 +4443,8 @@ mod tests {
 
     /// #1645 self-review: an adopted copy out of scope behind a table, a
     /// second closer after the copy went off the list, and a `<nobr>` start
-    /// tag finding a copy opened again: each bounds the real depth.
+    /// tag after a copy opened again (the scan doesn't adopt it there,
+    /// #1685): each bounds the real depth.
     #[test]
     fn adopted_copies_under_special_elements_bound_the_depth() {
         let divs = "<div>".repeat(8);
