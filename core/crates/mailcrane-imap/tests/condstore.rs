@@ -218,14 +218,11 @@ mod condstore {
     async fn select_qresync_ignores_the_old_folders_answers() {
         let imap = two_folders(A_PENDING).await;
         let mailbox = imap.mailbox();
+        let modseq = mailbox.highest_modseq("B").await.expect("modseq");
         let mut session = connect(&imap).await;
-        let modseq = session
-            .select("B")
-            .await
-            .expect("select B")
-            .highestmodseq
-            .expect("modseq");
         assert!(session.enable_qresync().await.expect("enable"));
+        // The first SELECT closes nothing, so the fault waits for the
+        // QRESYNC one below.
         session.select("A").await.expect("select A");
         // B's own changes, reported after `[CLOSED]`.
         mailbox.add_flag("B", 2, "\\Flagged").await;
