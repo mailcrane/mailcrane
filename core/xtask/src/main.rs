@@ -112,7 +112,8 @@ Commands:
   test      cargo nextest run --workspace --no-fail-fast and the doctests (plain cargo test
             when cargo-nextest isn't installed), then the fixture loader tests (#289), with
             PROPTEST_RNG_SEED pinned unless it is set (#1311); NEXTEST_PROFILE picks the
-            profile in core/.config/nextest.toml, local by default (#1541)
+            profile in core/.config/nextest.toml, local by default (#1541);
+            MAILCRANE_TEST_PARTITION=m/n runs part m of n (#1617)
   deny      cargo deny check bans licenses sources, then a check that
             android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
   advisories
@@ -643,6 +644,52 @@ fn test_runner(nextest: bool, profile: Option<&str>) -> Result<TestRunner<'_>, S
     }
 }
 
+/// Runs one part of the tests (#1617), so CI's windows job can spread them over parallel
+/// runners: `m/n` runs nextest's `--partition hash:m/n` of the workspace tests, and the
+/// doctests and the fixture loader tests only in the last part, so every test runs in exactly
+/// one part. The last, because the slowest test (colour_flags_hold_their_invariants, 4 to 5
+/// minutes on Windows) hashes to part 1 of 2: the extras there made it the longest job by
+/// about 1.5 minutes. Unset or empty runs every test.
+const TEST_PARTITION_VAR: &str = "MAILCRANE_TEST_PARTITION";
+
+/// Part `part` of `of` (both from 1), from [`TEST_PARTITION_VAR`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Partition {
+    part: u32,
+    of: u32,
+}
+
+/// Whether this run also runs the doctests and the fixture loader tests: every run but a
+/// partitioned one's earlier parts, so they run exactly once, in the last part (#1617).
+fn runs_extras(partition: Option<Partition>) -> bool {
+    partition.is_none_or(|p| p.part == p.of)
+}
+
+/// The partition [`TEST_PARTITION_VAR`] asks for, or `None` for every test. Anything but
+/// `m/n` with 1 <= m <= n is an error, and so is a partition without nextest: plain cargo
+/// test can't split, and running every test in each part would hide nothing but waste the
+/// split.
+fn test_partition(value: Option<&str>, nextest: bool) -> Result<Option<Partition>, String> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = value
+        .split_once('/')
+        .and_then(|(m, n)| Some((m.trim().parse::<u32>().ok()?, n.trim().parse::<u32>().ok()?)))
+        .filter(|&(m, n)| m >= 1 && m <= n);
+    let Some((part, of)) = parsed else {
+        return Err(format!(
+            "{TEST_PARTITION_VAR}={value} isn't m/n with 1 <= m <= n"
+        ));
+    };
+    if !nextest {
+        return Err(format!(
+            "{TEST_PARTITION_VAR}={value} is set but cargo-nextest isn't installed"
+        ));
+    }
+    Ok(Some(Partition { part, of }))
+}
+
 /// The doctests' cargo arguments: nextest doesn't run doctests, so they run through
 /// `cargo test --doc`. Outside CI's profiles they get the same four threads as the
 /// nextest processes of `default` and `local` (`core/.config/nextest.toml`).
@@ -701,14 +748,36 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
              `cargo install cargo-nextest --locked` runs them side by side (#1541)",
         ),
     }
+    let partition = match test_partition(env::var(TEST_PARTITION_VAR).ok().as_deref(), nextest) {
+        Ok(partition) => partition,
+        Err(why) => return Ok(Outcome::Failed(why)),
+    };
+    let hash = partition.map(|p| format!("hash:{}/{}", p.part, p.of));
+    let extras = runs_extras(partition);
+    if let Some(p) = partition {
+        say(format_args!(
+            "{TEST_PARTITION_VAR}: part {} of {} of the workspace tests{} (#1617)",
+            p.part,
+            p.of,
+            if extras {
+                ", then the doctests and the fixture loader tests"
+            } else {
+                "; the doctests and the fixture loader tests run in the last part"
+            }
+        ));
+    }
     let run = |dir: &Path, program: &str, args: &[&str]| run_env(dir, program, args, &env);
     // Every failing test binary, not only the first: the nightly run files
     // them all (#1311).
-    let workspace = test_args(nextest, &["--workspace", "--no-fail-fast"]);
+    let mut rest = vec!["--workspace", "--no-fail-fast"];
+    if let Some(hash) = &hash {
+        rest.extend(["--partition", hash.as_str()]);
+    }
+    let workspace = test_args(nextest, &rest);
     // nextest doesn't run doctests; without it, cargo test above already did.
     let doc = match runner {
-        TestRunner::Nextest { profile, .. } => Some(doc_test_args(profile)),
-        TestRunner::CargoTest => None,
+        TestRunner::Nextest { profile, .. } if extras => Some(doc_test_args(profile)),
+        TestRunner::Nextest { .. } | TestRunner::CargoTest => None,
     };
     // The fixture loader's tests (#289), in the core and through the FFI.
     let fixtures = [
@@ -725,9 +794,10 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
     // when one cargo test ran them all, and the step names every one that
     // failed, so one run shows every broken test.
     let mut results: Vec<(&[&str], bool)> = Vec::new();
+    let fixtures: &[Vec<&str>] = if extras { &fixtures } else { &[] };
     for args in std::iter::once(&workspace)
         .chain(doc.as_ref())
-        .chain(&fixtures)
+        .chain(fixtures)
     {
         results.push((args.as_slice(), run(&ctx.core, &cargo(), args)?));
     }
@@ -1311,6 +1381,43 @@ mod tests {
             test_args(false, &rest),
             ["test", "-p", "mailcrane-core", "--lib", "fixtures"]
         );
+    }
+
+    /// #1617: the doctests and the fixture loader tests run in exactly one part, the last.
+    #[test]
+    fn the_extras_run_once_in_the_last_part() {
+        assert!(runs_extras(None));
+        for of in 1..=4 {
+            let parts: Vec<bool> = (1..=of)
+                .map(|part| runs_extras(Some(Partition { part, of })))
+                .collect();
+            assert_eq!(parts.iter().filter(|&&x| x).count(), 1, "{of} parts");
+            assert!(parts[parts.len() - 1], "the last of {of} parts");
+        }
+    }
+
+    /// #1617: `m/n` is a partition, unset or blank is every test, and anything else, or a
+    /// partition without nextest, fails instead of running every test in each part.
+    #[test]
+    fn the_test_partition_is_m_of_n_and_needs_nextest() {
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(test_partition(unset, true), Ok(None));
+            assert_eq!(test_partition(unset, false), Ok(None));
+        }
+        assert_eq!(
+            test_partition(Some("1/2"), true),
+            Ok(Some(Partition { part: 1, of: 2 }))
+        );
+        assert_eq!(
+            test_partition(Some(" 2 / 2 "), true),
+            Ok(Some(Partition { part: 2, of: 2 }))
+        );
+        for bad in ["0/2", "3/2", "1/0", "2", "a/b", "1/2/3", "-1/2", "1/"] {
+            let why = test_partition(Some(bad), true).unwrap_err();
+            assert!(why.contains(TEST_PARTITION_VAR), "{bad}: {why}");
+        }
+        let why = test_partition(Some("1/2"), false).unwrap_err();
+        assert!(why.contains("cargo-nextest"), "{why}");
     }
 
     /// #1541: a set profile is kept, an unset one becomes `local` (set by the step), and a

@@ -12,7 +12,8 @@
 )]
 
 use mailcrane_mime::protected::{
-    protection, Coverage, Inline, InlineKind, Protection, ProtectionError, Signed,
+    protection, protocol_part_ids, Coverage, Inline, InlineKind, Protection, ProtectionError,
+    Signed,
 };
 use mailcrane_pgp::{
     decrypt, parse_keys, unlock, verify_cleartext, verify_detached_signature, MessageError,
@@ -97,6 +98,7 @@ fn table() -> Vec<(&'static str, Want)> {
     vec![
         ("encrypted.eml", Want::Encrypted),
         ("encrypted-html-cid.eml", Want::Encrypted),
+        ("encrypted-html-view.eml", Want::Encrypted),
         ("encrypted-other-key.eml", Want::Encrypted),
         ("encrypted-bomb.eml", Want::Encrypted),
         ("encrypted-no-mdc.eml", Want::Encrypted),
@@ -224,6 +226,7 @@ fn the_ciphertext_decrypts_to_the_committed_entity() {
     for (eml, inner) in [
         ("encrypted.eml", "encrypted.inner.eml"),
         ("encrypted-html-cid.eml", "encrypted-html-cid.inner.eml"),
+        ("encrypted-html-view.eml", "encrypted-html-view.inner.eml"),
         ("encrypted-in-mixed-sole.eml", "encrypted.inner.eml"),
         (
             "signed-encrypted-combined.eml",
@@ -449,4 +452,74 @@ proptest! {
         }
         let _ = protection(&bytes);
     }
+}
+
+/// #1427: the protocol parts PGP/MIME adds, by the part ids `parse_message` gives its
+/// attachments, listed by hand from each fixture's structure.
+#[test]
+fn protocol_parts_are_found_by_part_id() {
+    for (name, expected) in [
+        // multipart/encrypted (0): the control part (1) and the ciphertext (2).
+        ("encrypted.eml", &["1", "2"][..]),
+        ("encrypted-swapped.eml", &["1", "2"]),
+        ("encrypted-bad-version.eml", &["1", "2"]),
+        ("signed-encrypted-combined.eml", &["1", "2"]),
+        // multipart/signed (0): the signed text (1), the signature (2).
+        ("signed.eml", &["2"]),
+        // multipart/mixed (0) around multipart/encrypted (1) and its two children (2, 3).
+        ("encrypted-in-mixed-sole.eml", &["2", "3"]),
+        // An attached message's own encryption is the attached file's business.
+        ("forwarded-ciphertext.eml", &[]),
+    ] {
+        let mut ids = protocol_part_ids(&fixture(name));
+        ids.sort();
+        assert_eq!(ids, expected, "{name}");
+    }
+    // The text around EFAIL's ciphertext stays: only the encryption's two parts are protocol.
+    let efail = protocol_part_ids(&fixture("encrypted-in-mixed-efail.eml"));
+    assert_eq!(efail.len(), 2, "{efail:?}");
+    assert!(protocol_part_ids(b"not a message").is_empty());
+}
+
+/// Content types and parameter values are case-insensitive (RFC 2045 §5.1).
+#[test]
+fn an_upper_case_protocol_is_still_found() {
+    let raw = String::from_utf8(fixture("encrypted.eml"))
+        .unwrap()
+        .replacen(
+            "multipart/encrypted; protocol=\"application/pgp-encrypted\"",
+            "Multipart/Encrypted; protocol=\"Application/PGP-Encrypted\"",
+            1,
+        );
+    assert!(raw.contains("Application/PGP-Encrypted"));
+    assert_eq!(protocol_part_ids(raw.as_bytes()), ["1", "2"]);
+}
+
+/// A part that only looks like one: no protocol parameter, or another one.
+#[test]
+fn a_multipart_without_the_pgp_protocol_has_no_protocol_parts() {
+    let raw = String::from_utf8(fixture("encrypted.eml")).unwrap();
+    for protocol in ["", "; protocol=\"application/pkcs7-mime\""] {
+        let changed = raw.replacen("; protocol=\"application/pgp-encrypted\"", protocol, 1);
+        assert_ne!(changed, raw);
+        assert!(
+            protocol_part_ids(changed.as_bytes()).is_empty(),
+            "{protocol:?}"
+        );
+    }
+}
+
+/// A third child isn't RFC 3156 §4's: it stays a file (#1427 self-review).
+#[test]
+fn a_third_child_of_multipart_encrypted_is_not_a_protocol_part() {
+    let raw = String::from_utf8(fixture("encrypted.eml")).unwrap();
+    let close = "--enc-b1--";
+    assert!(raw.contains(close));
+    let changed = raw.replacen(
+        close,
+        "--enc-b1\r\nContent-Type: application/pdf\r\n\
+         Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n\r\n%PDF-1.4\r\n--enc-b1--",
+        1,
+    );
+    assert_eq!(protocol_part_ids(changed.as_bytes()), ["1", "2"]);
 }

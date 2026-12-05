@@ -5,6 +5,8 @@ use mailcrane_mime::auth::org_domain;
 use mailcrane_mime::{blank_in_link_text, invisible_in_link_text, LINK_TEXT_PARTS};
 use url::{Host, Url};
 
+use crate::lookalike::latin_for;
+
 /// Longest link examined in full (bytes).
 const MAX_LINK_BYTES: usize = 2048;
 
@@ -384,19 +386,9 @@ fn script_of(c: char) -> Script {
     }
 }
 
-/// Cyrillic and Greek letters that look like a Latin letter, after IDNA
-/// lowercasing: Cyrillic а е о р с у х ѕ і ј ӏ ԁ һ ԛ ԝ ѵ ү, Greek α ι κ ν ο
-/// ρ υ χ ϲ ϳ. Deliberately short: letters that only resemble Latin in some
-/// fonts (п, г, м) are left out, so real words such as `пример` still show.
-const LATIN_LOOKALIKES: &[char] = &[
-    '\u{0430}', '\u{0435}', '\u{043E}', '\u{0440}', '\u{0441}', '\u{0443}', '\u{0445}', '\u{0455}',
-    '\u{0456}', '\u{0458}', '\u{04CF}', '\u{0501}', '\u{04BB}', '\u{051B}', '\u{051D}', '\u{0475}',
-    '\u{04AF}', '\u{03B1}', '\u{03B9}', '\u{03BA}', '\u{03BD}', '\u{03BF}', '\u{03C1}', '\u{03C5}',
-    '\u{03C7}', '\u{03F2}', '\u{03F3}',
-];
-
 /// Whether `host` (Unicode form) has a label that imitates a Latin word:
-/// non-ASCII, and made only of [`LATIN_LOOKALIKES`] (plus digits and `-`),
+/// non-ASCII, and made only of lower-case look-alike letters
+/// ([`crate::lookalike`], as IDNA lowercases first; plus digits and `-`),
 /// under an ASCII top-level domain. A host under its own script's domain
 /// (`пример.рф`) or in a script without Latin lookalikes (`例え.jp`) is not
 /// one.
@@ -413,7 +405,7 @@ fn imitates_latin(host: &str) -> bool {
             && label
                 .chars()
                 .filter(|c| !c.is_ascii_digit() && *c != '-')
-                .all(|c| LATIN_LOOKALIKES.contains(&c))
+                .all(|c| latin_for(c).is_some_and(|l| l.is_ascii_lowercase()))
     })
 }
 

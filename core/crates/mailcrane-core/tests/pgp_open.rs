@@ -137,6 +137,11 @@ fn every_fixture_gets_its_status() {
             Shows::Entity(fixture("encrypted-html-cid.inner.eml")),
         ),
         (
+            "encrypted-html-view.eml",
+            status(Decrypted, Signature::None, Whole),
+            Shows::Entity(fixture("encrypted-html-view.inner.eml")),
+        ),
+        (
             "encrypted-other-key.eml",
             status(Cannot(CannotDecrypt::NoSecretKey), Signature::None, Whole),
             Shows::Nothing,

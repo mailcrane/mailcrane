@@ -13,9 +13,13 @@ workspace = true
 [dependencies]
 ammonia = "4.2.5"
 getrandom = "0.4.3"
+idna = "1.1.0"
 mail-parser = { version = "1.0.2", features = ["full_encoding"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+# The version ammonia parses with, so the nesting oracle builds the same tree
+# and Cargo.lock keeps one copy (#1336).
+html5ever = "0.40.1"
 mailcrane-pgp = { path = "../mailcrane-pgp" }
 proptest = "1.12.0"

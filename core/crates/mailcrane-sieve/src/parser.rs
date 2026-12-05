@@ -21,6 +21,15 @@ pub struct Limits {
     pub max_lines: usize,
     /// Largest whole response. Default 4 MiB.
     pub max_response: usize,
+    /// Most tokens (atoms, strings, literals and parentheses) in one whole
+    /// response, data lines and status line together. Default 50 000.
+    /// Bytes alone don't bound memory: a 4 MiB answer of `"a" "a" ...` is
+    /// about 1M tokens, each an owned `String` (#1513). The largest real
+    /// answer is a `LISTSCRIPTS` of `max_lines` lines of `"name" ACTIVE`,
+    /// 20 000 tokens; a `CAPABILITY` greeting is a few dozen. Raising
+    /// `max_lines` past 25 000 needs this raised too (2 per line). The
+    /// status line counts, so 0 refuses even a bare `OK`.
+    pub max_tokens: usize,
 }
 
 impl Default for Limits {
@@ -30,6 +39,7 @@ impl Default for Limits {
             max_literal: 1024 * 1024,
             max_lines: 10_000,
             max_response: 4 * 1024 * 1024,
+            max_tokens: 50_000,
         }
     }
 }
@@ -43,7 +53,8 @@ pub enum ParseError {
     /// A line is longer than [`Limits::max_line`].
     #[error("response line too long")]
     LineTooLong,
-    /// A literal, the line count or the whole response is over its limit.
+    /// A literal, the line count, the token count or the whole response is
+    /// over its limit.
     #[error("response too large")]
     TooLarge,
     /// Not valid ManageSieve.
@@ -113,11 +124,12 @@ pub fn parse_response(buf: &[u8]) -> Result<(Response, usize), ParseError> {
 pub fn parse_response_with(buf: &[u8], limits: &Limits) -> Result<(Response, usize), ParseError> {
     let mut at = 0usize;
     let mut data = Vec::new();
+    let mut tokens_left = limits.max_tokens;
     loop {
         if at > limits.max_response {
             return Err(ParseError::TooLarge);
         }
-        let (line, next) = parse_line(buf, at, limits)?;
+        let (line, next) = parse_line(buf, at, limits, &mut tokens_left)?;
         if next > limits.max_response {
             return Err(ParseError::TooLarge);
         }
@@ -178,12 +190,23 @@ fn is_atom_char(b: u8) -> bool {
     (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'(' | b')' | b'{' | b'}' | b'\\')
 }
 
+/// Keeps `token` if the response may hold one more (`left` of
+/// [`Limits::max_tokens`]); otherwise the response is too large (#1513).
+fn push(tokens: &mut Vec<Token>, token: Token, left: &mut usize) -> Result<(), ParseError> {
+    *left = left.checked_sub(1).ok_or(ParseError::TooLarge)?;
+    tokens.push(token);
+    Ok(())
+}
+
 /// Parses one line starting at `start`; returns its tokens and where the
-/// next line starts.
+/// next line starts. `left` is how many more tokens the response may hold;
+/// each token kept takes one, so the cap fires as soon as it is passed,
+/// even on a line that hasn't ended yet.
 fn parse_line(
     buf: &[u8],
     start: usize,
     limits: &Limits,
+    left: &mut usize,
 ) -> Result<(Vec<Token>, usize), ParseError> {
     let mut tokens = Vec::new();
     let mut at = start;
@@ -229,14 +252,14 @@ fn parse_line(
                 continue;
             }
             b')' => {
-                tokens.push(Token::Close);
+                push(&mut tokens, Token::Close, left)?;
                 at = at.saturating_add(1);
                 line_len = line_len.saturating_add(1);
                 need_sep = true;
             }
             _ if need_sep => return Err(ParseError::Invalid),
             b'(' => {
-                tokens.push(Token::Open);
+                push(&mut tokens, Token::Open, left)?;
                 at = at.saturating_add(1);
                 line_len = line_len.saturating_add(1);
                 // `(CODE` has no space after the parenthesis.
@@ -247,7 +270,7 @@ fn parse_line(
                 let (s, next) = quoted(buf, at, line_len, limits)?;
                 line_len = line_len.saturating_add(next.saturating_sub(at));
                 at = next;
-                tokens.push(Token::Str(s));
+                push(&mut tokens, Token::Str(s), left)?;
                 need_sep = true;
             }
             b'{' => {
@@ -258,7 +281,7 @@ fn parse_line(
                 }
                 line_len = line_len.saturating_add(header_len);
                 at = next;
-                tokens.push(Token::Str(s));
+                push(&mut tokens, Token::Str(s), left)?;
                 need_sep = true;
             }
             _ if is_atom_char(b) => {
@@ -273,7 +296,7 @@ fn parse_line(
                 line_len = line_len.saturating_add(word.len());
                 // Atom characters are ASCII, so this never fails.
                 let word = std::str::from_utf8(word).map_err(|_| ParseError::Invalid)?;
-                tokens.push(Token::Atom(word.to_owned()));
+                push(&mut tokens, Token::Atom(word.to_owned()), left)?;
                 need_sep = true;
             }
             _ => return Err(ParseError::Invalid),
@@ -487,6 +510,7 @@ mod tests {
             max_literal: 8,
             max_lines: 2,
             max_response: 64,
+            ..Limits::default()
         };
         let long = format!("\"{}\"\r\nOK\r\n", "a".repeat(40));
         assert_eq!(
@@ -519,6 +543,69 @@ mod tests {
         };
         let lit = format!("{{40}}\r\n{}\r\nOK\r\n", "b".repeat(40));
         assert!(parse_response_with(lit.as_bytes(), &limits).is_ok());
+    }
+
+    /// #1513: tokens are capped per whole response.
+    #[test]
+    fn tokens_are_capped_per_response() {
+        let limits = Limits {
+            max_tokens: 10,
+            ..Limits::default()
+        };
+        // `n` tokens: n - 1 strings on one data line, then the `OK`.
+        let one_line = |n: usize| format!("{}\r\nOK\r\n", vec!["\"a\""; n - 1].join(" "));
+        let at_cap = one_line(10);
+        let (r, _) = parse_response_with(at_cap.as_bytes(), &limits).expect("at the cap");
+        assert_eq!((r.data[0].len(), r.status), (9, Status::Ok));
+        assert_eq!(
+            parse_response_with(one_line(11).as_bytes(), &limits).err(),
+            Some(ParseError::TooLarge)
+        );
+        // 6 lines of 2 tokens: no line is near the cap, the response is.
+        let spread = "\"a\" \"b\"\r\n".repeat(6) + "OK\r\n";
+        assert_eq!(
+            parse_response_with(spread.as_bytes(), &limits).err(),
+            Some(ParseError::TooLarge)
+        );
+        // The status line and its response code count: 8 + `OK ( A B )` = 13.
+        let code = format!("{}\r\nOK (A B)\r\n", ["\"a\""; 8].join(" "));
+        assert_eq!(
+            parse_response_with(code.as_bytes(), &limits).err(),
+            Some(ParseError::TooLarge)
+        );
+        // Literals count one each.
+        let literals = "{1}\r\na ".repeat(10) + "{1}\r\na\r\nOK\r\n";
+        assert_eq!(
+            parse_response_with(literals.as_bytes(), &limits).err(),
+            Some(ParseError::TooLarge)
+        );
+        // An unfinished response already over the cap is refused at once,
+        // not read to the byte limit first.
+        let unfinished = "\"a\" ".repeat(11);
+        assert_eq!(
+            parse_response_with(unfinished.as_bytes(), &limits).err(),
+            Some(ParseError::TooLarge)
+        );
+        let under = "\"a\" ".repeat(9);
+        assert_eq!(
+            parse_response_with(under.as_bytes(), &limits).err(),
+            Some(ParseError::Incomplete)
+        );
+        // Each response starts again from zero.
+        let two = format!("{at_cap}{at_cap}");
+        let (_, used) = parse_response_with(two.as_bytes(), &limits).expect("first");
+        assert!(parse_response_with(&two.as_bytes()[used..], &limits).is_ok());
+    }
+
+    /// #1513: the largest real answer, `LISTSCRIPTS` at `max_lines` lines,
+    /// fits the default cap (RFC 5804 §2.7).
+    #[test]
+    fn the_longest_script_list_fits_the_default_cap() {
+        let mut wire: String = (0..9_999).map(|i| format!("\"script-{i}\"\r\n")).collect();
+        wire.push_str("\"script-active\" ACTIVE\r\nOK\r\n");
+        let (r, _) = parse_response(wire.as_bytes()).expect("fits");
+        assert_eq!(r.data.len(), 10_000);
+        assert_eq!(r.data[9_999].len(), 2);
     }
 
     #[test]

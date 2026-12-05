@@ -1,4 +1,4 @@
-use super::narrow;
+use super::{narrow, unread_moving_into};
 use crate::{AccountId, Folder, FolderId, FolderRole, NewFolder, Store, StoreError, VirtualRole};
 use rusqlite::{params, Row};
 
@@ -118,7 +118,7 @@ impl Store {
     /// folder's name (`rules.missing_folder`); the action itself goes with
     /// the folder, as a move needs a folder. `None` if there was no such
     /// folder.
-    fn remove_folder(
+    pub(crate) fn remove_folder(
         &self,
         tx: &rusqlite::Transaction<'_>,
         id: FolderId,
@@ -277,10 +277,16 @@ impl Store {
     }
 
     /// Counts messages in the folder that are not `\Seen`, leaving out
-    /// hidden ones and ones flagged `\Deleted` (#519).
+    /// hidden ones and ones flagged `\Deleted` (#519), plus the unread
+    /// messages a queued move is taking into it (#1448): they count here at
+    /// once, not only once the folder syncs.
     pub fn count_unread(&self, folder: FolderId) -> Result<u64, StoreError> {
         let n: i64 = self.conn.query_row(
-            "SELECT count(*) FROM messages WHERE folder_id = ?1 AND seen = 0 AND hidden = 0 AND deleted = 0",
+            &format!(
+                "SELECT (SELECT count(*) FROM messages WHERE folder_id = ?1 AND seen = 0 \
+                 AND hidden = 0 AND deleted = 0) + ({})",
+                unread_moving_into("o.dest_folder_id = ?1")
+            ),
             params![folder.0],
             |r| r.get(0),
         )?;

@@ -58,7 +58,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -692,10 +695,28 @@ fun SearchContent(
             )
             if (state.searchingServer) LinearProgressIndicator(Modifier.fillMaxWidth())
             val results = state.results
+            // Only for the query the results are for, so a date still being typed isn't called unreadable (#1406).
+            val forTheseResults = state.resultsQuery == state.query.trim()
+            val badDates = if (forTheseResults) state.filters.unreadableDates else emptyList()
             when {
                 state.query.isBlank() -> RecentSearches(recent, onRecent, onClearRecent)
                 state.failed && results.isNullOrEmpty() -> SearchFailed(onRetry)
                 results == null -> Unit
+                // Nothing found because a date wasn't read: say that, not "No results" (#1406).
+                // The server can still be asked about the rest of the query.
+                results.isEmpty() && !state.searchingServer && badDates.isNotEmpty() -> {
+                    DateNotUnderstood(badDates)
+                    if (state.canSearchServer && !state.serverSearched) {
+                        Button(
+                            onClick = {
+                                onSearchServer()
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                            },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) { Text(stringResource(R.string.search_the_server)) }
+                    }
+                }
                 results.isEmpty() && !state.searchingServer -> {
                     Box(Modifier.fillMaxSize()) {
                         SearchNoResultsState(
@@ -712,6 +733,7 @@ fun SearchContent(
                 }
                 else -> {
                     if (state.failed) SearchFailed(onRetry)
+                    DateNotUnderstood(badDates)
                     Results(results, onOpenMessage)
                 }
             }
@@ -994,6 +1016,35 @@ private fun SearchFailed(onRetry: () -> Unit) {
     ) {
         Text(stringResource(R.string.search_failed))
         TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+    }
+}
+
+/** [text] between FIRST STRONG ISOLATE and POP DIRECTIONAL ISOLATE (Unicode UAX #9), its direction its own.
+ * Escaped, as lint's BidiSpoofing rejects the raw characters in source. */
+internal fun isolated(text: String): String = "\u2068$text\u2069"
+
+/**
+ * One line for each `after:` or `before:` date the core couldn't read (#1406), so the search for it as a word isn't
+ * mistaken for a date filter. Plain text in a polite live region, so TalkBack says it when it appears after the
+ * typing pause. Each date is bidi-isolated, so right-to-left letters in it can't reorder the sentence. Nothing for
+ * no [dates].
+ */
+@Composable
+internal fun DateNotUnderstood(dates: List<String>) {
+    if (dates.isEmpty()) return
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    ) {
+        for (date in dates) {
+            Text(
+                stringResource(R.string.search_date_not_understood, isolated(date)),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

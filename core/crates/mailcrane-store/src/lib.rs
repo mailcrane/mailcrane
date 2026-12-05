@@ -69,7 +69,7 @@ pub use repo::{
     SnoozeState, Snoozing,
 };
 pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
-pub use repo::{JmapRow, JmapUpserted, Protocol};
+pub use repo::{JmapMailboxesApplied, JmapRow, JmapUpserted, Protocol};
 pub use repo::{NewMail, MAX_NOTICE_DELIVERIES};
 pub use repo::{PgpKeyRow, WrappedPrivate};
 pub use repo::{ServerRules, ServerRulesState};

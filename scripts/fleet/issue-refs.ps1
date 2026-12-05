@@ -53,6 +53,42 @@ function Get-PartRefs([string] $Body, [string] $Repo) {
     return , $refs
 }
 
+# The issues a PR body closes, in order, each once, as close-merged.ps1 closes them: this repository's only,
+# outside HTML comments and code blocks, the keyword and issue on one line, anywhere in the body.
+function Get-ClosedIssues([string] $Body, [string] $Repo) {
+    $pattern = "(?im)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]*:?[ \t]+$(Get-IssueRefPattern $Repo)"
+    $seen = @()
+    foreach ($m in [regex]::Matches((Remove-BodyNoise $Body), $pattern)) {
+        $n = [int]$m.Groups[1].Value
+        if ($seen -notcontains $n) { $seen += $n }
+    }
+    return , $seen
+}
+
+# The issues named on a closing line of the body's opening section (#1516), as "#n" for this repository
+# and "owner/name#n" for another. The opening section is the lines before the first heading (# or a setext
+# underline) or thematic break. A closing line starts (after an optional list marker) with a run of
+# "Closes #n" pairs (Fixes, Resolves; any tense or case; an optional colon), joined by a comma, ";", "&",
+# "and" or ", and"; what follows the run is prose and names nothing ("Closes #527 (the last parts)" names
+# #527, "Closes #1497; it needs its own fix: #1510" only #1497). A closing keyword anywhere in the body
+# closes its issue ("its own fix: #1510" closed #1510), so merge.ps1 checks every issue the merge would
+# close is named here.
+function Get-ClosingLineIssues([string] $Body, [string] $Repo) {
+    $pair = '(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]*:?[ \t]+([\w.-]+/[\w.-]+)?#(\d+)\b'
+    $run = "(?i)^[ \t]*(?:[-*+][ \t]+)?$pair(?:[ \t]*(?:,[ \t]*(?:and\b|&)?|;|&|\band\b)[ \t]*$pair)*"
+    $out = @()
+    foreach ($l in ((Remove-BodyNoise $Body) -split '\r?\n')) {
+        if ($l -match '^[ \t]{0,3}(?:#{1,6}(?:[ \t]|$)|=+[ \t]*$|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$)') { break }
+        $m = [regex]::Match($l, $run)
+        if (-not $m.Success) { continue }
+        foreach ($p in [regex]::Matches($m.Value, "(?i)$pair")) {
+            $where = $p.Groups[1].Value
+            $out += if (-not $where -or $where -eq $Repo) { "#$($p.Groups[2].Value)" } else { "$where#$($p.Groups[2].Value)" }
+        }
+    }
+    return , @($out | Select-Object -Unique)
+}
+
 # Why this body names no issue, or $null when it does.
 function Test-IssueRefs([string] $Body, [string] $Repo) {
     $b = Remove-BodyNoise $Body

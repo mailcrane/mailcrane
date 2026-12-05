@@ -120,4 +120,11 @@ interface MessageCore {
         messageId: Long,
         contentId: String,
     ): InlinePart?
+
+    /**
+     * The message left the screen (#1514): the core drops the decrypted copy it keeps while an encrypted
+     * message is read, so its images and attachments aren't each decrypted again. Blocking but short;
+     * harmless for a message that isn't kept.
+     */
+    fun closeMessage(messageId: Long) {}
 }

@@ -20,6 +20,12 @@ const MAX_RESULTS: u32 = 500;
 /// Searches the stored mail of `account_id` (or of one folder) for `query`
 /// (words, `"phrases"`, `from:`, `to:`, `subject:`, `has:attachment`,
 /// `is:unread`, `is:flagged`, `before:`/`after:YYYY-MM-DD`, `in:folder`).
+/// `in:` matches a folder whose name contains the value, or whose role it
+/// names (the whole value, any case: `inbox`, `drafts`/`draft`, `sent`,
+/// `archive`, `spam`/`junk`, `trash`/`bin`/`deleted`, `all`/`all mail`/
+/// `allmail`; core `role_for_keyword`, #1404), so the drawer's English name
+/// for a standard folder works whatever the server calls it. A translated
+/// drawer name matches only by the folder's name.
 /// Newest first, at most `limit` (capped at 500). Works offline; reads only
 /// the database.
 #[uniffi::export]
@@ -238,6 +244,11 @@ pub struct SearchFilters {
     /// count for more than one, and picking from its menu replaces them all.
     #[uniffi(default = 0)]
     pub label_count: u32,
+    /// The `after:`/`before:` values that aren't a readable date (#1406), at
+    /// most 3, each cut to 40 characters and without control or invisible
+    /// characters, so the search can say the date wasn't understood.
+    #[uniffi(default = [])]
+    pub unreadable_dates: Vec<String>,
 }
 
 /// The filters `query` uses. Never fails.
@@ -258,6 +269,7 @@ pub fn search_filters(query: String) -> SearchFilters {
             .copied()
             .map(crate::actions::ColourFlag::from),
         label_count: u32::try_from(q.labels.len()).unwrap_or(u32::MAX),
+        unreadable_dates: q.unreadable_dates,
     }
 }
 
@@ -343,6 +355,7 @@ mod tests {
                 account: Some("ann@example.net".into()),
                 label: None,
                 label_count: 0,
+                unreadable_dates: vec![],
             }
         );
         let q = search_with_flag(q, SearchFlag::Unread, false);
@@ -390,5 +403,15 @@ mod tests {
             search_with_label("lunch label:".into(), Some(ColourFlag::Work)),
             "lunch label:work"
         );
+    }
+
+    #[test]
+    fn an_unreadable_date_reaches_the_app() {
+        // #1406: the search still looks for the word, and the app learns the date was bad.
+        let f = search_filters("lunch before:abc".into());
+        assert_eq!(f.unreadable_dates, vec!["abc".to_owned()]);
+        assert_eq!(f.before_day, None);
+        let f = search_filters("lunch before:2026-12-01".into());
+        assert!(f.unreadable_dates.is_empty());
     }
 }

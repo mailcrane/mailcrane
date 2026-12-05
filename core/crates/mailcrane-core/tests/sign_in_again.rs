@@ -133,6 +133,7 @@ async fn a_refused_refresh_is_a_permanent_login_error_not_offline() {
         scopes: vec!["mail".into()],
         redirect_uri: REDIRECT.into(),
         extra_auth_params: vec![],
+        revocation_endpoint: None,
     };
     let roots = [server.root_cert_der().to_vec()];
     let (request, pending) = begin(&provider, None).expect("begin");

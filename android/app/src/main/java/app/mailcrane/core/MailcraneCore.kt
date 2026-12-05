@@ -31,6 +31,13 @@ interface MailcraneCore {
      */
     suspend fun discoverSettings(email: String): List<DiscoveredSettings> = throw DiscoverException.NotFound()
 
+    /**
+     * Looks for a JMAP server for [email]'s domain (#1652): its `/.well-known/jmap`, asked without
+     * credentials, and its `_jmap._tcp` SRV record, within 20 seconds. Null when there is none. Setup runs it next to
+     * [discoverSettings] and offers JMAP first. The address is never sent anywhere.
+     */
+    suspend fun discoverJmap(email: String): DiscoveredJmapSettings? = null
+
     /** Whether [email] is a gmail.com or googlemail.com address, so setup offers Sign in with Google (M3-02). */
     fun isGmailAddress(email: String): Boolean = false
 
@@ -118,6 +125,9 @@ class UniffiMailcraneCore(
 
     override suspend fun discoverSettings(email: String): List<DiscoveredSettings> =
         app.mailcrane.core.discoverSettings(email, dns)
+
+    override suspend fun discoverJmap(email: String): DiscoveredJmapSettings? =
+        app.mailcrane.core.discoverJmap(email, dns)
 
     override fun isGmailAddress(email: String): Boolean = app.mailcrane.core.isGmailAddress(email)
 

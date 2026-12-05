@@ -20,6 +20,7 @@ pub mod limits;
 mod model;
 pub mod org;
 pub mod protected;
+mod psl;
 pub mod richtext;
 mod sanitize;
 mod snippet;
@@ -140,20 +141,59 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
 
     let root = message.root();
 
+    // RFC 8621 §4.1.4: each body list holds, in reading order, the parts
+    // of its own kind, parts of the other kind standing in for a missing
+    // version, and inline media (the media are files, below). Every text
+    // part is read (#1610), one after the other with a break between
+    // them, as the CRLF before a boundary belongs to the boundary
+    // (RFC 2046 §5.1.1, #1611).
     let mut text_plain: Option<String> = None;
-    let mut html: Option<String> = None;
     for part in root.text_body() {
-        if matches!(part.kind(), PartKind::Text) {
-            // Invalid charsets fall back to lossy UTF-8 inside `text()`.
-            if let Some(t) = part.text() {
-                text_plain.get_or_insert_with(String::new).push_str(&t);
+        // Invalid charsets fall back to lossy UTF-8 inside `text()`.
+        let text = match part.kind() {
+            PartKind::Text => part.text().map(|t| t.into_owned()),
+            PartKind::Html => part.html_utf8().map(|h| snippet::html_to_lines(&h)),
+            _ => None,
+        };
+        // An empty text/plain part is still an (empty) text body, as before
+        // #1611; an empty HTML part adds nothing to the text.
+        let keep = |t: &String| !t.is_empty() || matches!(part.kind(), PartKind::Text);
+        if let Some(t) = text.filter(keep) {
+            let all = text_plain.get_or_insert_with(String::new);
+            if !all.is_empty() && !t.is_empty() && !all.ends_with('\n') {
+                all.push('\n');
             }
+            all.push_str(&t);
         }
     }
-    for part in root.html_body() {
-        if matches!(part.kind(), PartKind::Html) {
-            if let Some(t) = part.html_utf8() {
-                html.get_or_insert_with(String::new).push_str(&t);
+    // A plain-only message stays plain: its text part is in the HTML list
+    // too, standing in for the HTML it doesn't have.
+    let has_html_part = root
+        .html_body()
+        .any(|part| matches!(part.kind(), PartKind::Html));
+    let mut html: Option<String> = None;
+    if has_html_part {
+        for part in root.html_body() {
+            let piece = match part.kind() {
+                PartKind::Html => part.html_utf8().map(|h| h.into_owned()),
+                // Escaped: a text part never becomes markup, even when it
+                // holds some (a list footer, a second note: #1610). No
+                // html/body wrapper: it follows another part's markup.
+                PartKind::Text => part.text().map(|t| {
+                    let mut out = String::with_capacity(t.len());
+                    richtext::escape(&t, &mut out);
+                    out
+                }),
+                _ => None,
+            };
+            // An empty HTML part is still an (empty) HTML body, as before
+            // #1610; only the separator skips it.
+            if let Some(p) = piece {
+                let all = html.get_or_insert_with(String::new);
+                if !all.is_empty() && !p.is_empty() {
+                    all.push_str("<br>");
+                }
+                all.push_str(&p);
             }
         }
     }
@@ -180,11 +220,11 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         text_plain = html_lines;
     }
 
-    let attachments = root
-        .attachments()
-        .map(|part| {
+    let attachments = file_parts(&root)
+        .into_iter()
+        .map(|FilePart { part, inline }| {
             let mime_type = mime_type_of(&part);
-            let disposition = if part.is_inline() {
+            let disposition = if inline {
                 Disposition::Inline
             } else {
                 Disposition::Attachment
@@ -262,6 +302,41 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
     })
 }
 
+/// One file of a message: an attached or inline part.
+struct FilePart<'m> {
+    part: mail_parser::MessagePart<'m>,
+    /// Shown in the body rather than offered only as a file.
+    inline: bool,
+}
+
+/// The message's files, each once, in message order (#1609): the parts of
+/// RFC 8621 `attachments`, and the media of the two body lists. While a
+/// `multipart/mixed` still needs both bodies, an inline image, audio or
+/// video part outside `alternative` and `related` goes into both body
+/// lists and not into `attachments` (RFC 8621 §4.1.4). Such a part is
+/// inline, whatever its Content-Disposition says (an `attachment` one
+/// never reaches a body list). Every file API reads this list, so a part
+/// `parse_message` lists can be found, shown and saved.
+fn file_parts<'m>(root: &mail_parser::MessageRef<'m>) -> Vec<FilePart<'m>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<FilePart<'m>> = Vec::new();
+    // Body lists first: a part in a body list is inline even when it is in
+    // `attachments` too (an image in a `mixed` under `alternative`).
+    for part in root.text_body().chain(root.html_body()) {
+        if !part.is_text() && seen.insert(part.id()) {
+            out.push(FilePart { part, inline: true });
+        }
+    }
+    for part in root.attachments() {
+        if seen.insert(part.id()) {
+            let inline = part.is_inline();
+            out.push(FilePart { part, inline });
+        }
+    }
+    out.sort_by_key(|f| f.part.id());
+    out
+}
+
 /// Is this part a calendar object: `text/calendar`, `application/ics`, or
 /// a file named `*.ics`?
 fn is_calendar_part(part: &mail_parser::MessagePart<'_>) -> bool {
@@ -334,11 +409,10 @@ pub fn inline_part(raw: &[u8], content_id: &str) -> Result<Option<InlinePart>, M
         return Ok(None);
     }
     let message = parse_limited(raw)?;
-    let found = message
-        .root()
-        .attachments()
-        .find(|part| headers::clean_opt(part.content_id()).as_deref() == Some(content_id));
-    Ok(found.map(|part| inline_data_of(&part)))
+    let found = file_parts(&message.root())
+        .into_iter()
+        .find(|f| headers::clean_opt(f.part.content_id()).as_deref() == Some(content_id));
+    Ok(found.map(|f| inline_data_of(&f.part)))
 }
 
 /// Every attached or inline part that has a Content-ID, decoded, keyed by
@@ -364,7 +438,7 @@ pub fn inline_parts_where(
     let message = parse_limited(raw)?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for part in message.root().attachments() {
+    for FilePart { part, .. } in file_parts(&message.root()) {
         let Some(id) = headers::clean_opt(part.content_id()) else {
             continue;
         };
@@ -410,11 +484,10 @@ impl std::fmt::Debug for AttachmentData {
 /// [`AttachmentInfo::part_id`]), decoded. `None` if there is none.
 pub fn attachment_part(raw: &[u8], part_id: &str) -> Result<Option<AttachmentData>, MimeError> {
     let message = parse_limited(raw)?;
-    let found = message
-        .root()
-        .attachments()
-        .find(|part| part.id().to_string() == part_id);
-    Ok(found.map(|part| data_of(&part)))
+    let found = file_parts(&message.root())
+        .into_iter()
+        .find(|f| f.part.id().to_string() == part_id);
+    Ok(found.map(|f| data_of(&f.part)))
 }
 
 fn data_of(part: &mail_parser::MessagePart<'_>) -> AttachmentData {
@@ -431,11 +504,10 @@ fn data_of(part: &mail_parser::MessagePart<'_>) -> AttachmentData {
 /// [`Disposition::Attachment`].
 pub fn attachments_of(raw: &[u8]) -> Result<Vec<AttachmentData>, MimeError> {
     let message = parse_limited(raw)?;
-    let out = message
-        .root()
-        .attachments()
-        .filter(|part| !part.is_inline())
-        .map(|part| data_of(&part))
+    let out = file_parts(&message.root())
+        .into_iter()
+        .filter(|f| !f.inline)
+        .map(|f| data_of(&f.part))
         .collect();
     Ok(out)
 }

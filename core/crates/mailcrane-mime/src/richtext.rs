@@ -31,7 +31,7 @@ pub struct RichDoc {
 }
 
 /// Escapes text for HTML element content and attribute values.
-fn escape(text: &str, out: &mut String) {
+pub(crate) fn escape(text: &str, out: &mut String) {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),

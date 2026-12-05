@@ -1,0 +1,25 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: List post
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <footer@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mx"
+
+--mx
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=utf-8
+
+Hello list
+--alt
+Content-Type: text/html; charset=utf-8
+
+<p>Hello list</p>
+--alt--
+--mx
+Content-Type: text/plain; charset=utf-8
+
+To unsubscribe, write to lists@example.org <b>not bold</b>
+--mx--

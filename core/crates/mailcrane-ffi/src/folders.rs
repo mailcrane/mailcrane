@@ -2,6 +2,7 @@
 //! returns an account's folders already in display order, with their depth
 //! and unread counts.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -10,6 +11,7 @@ use mailcrane_store::{AccountId, Folder, FolderRole as StoreRole, NewFolder, Sto
 use crate::messages::one_line;
 use crate::sync::{SyncErrorKind, SyncFailure};
 use mailcrane_core::folder_admin;
+use mailcrane_core::lookalike::{has_latin_lookalike, latin_skeleton};
 use mailcrane_mime::joiner::ZWJ;
 
 mod role_names {
@@ -193,15 +195,20 @@ fn list_folders_with(
     let mut rows = Vec::with_capacity(folders.len());
     // Shown without the personal namespace prefix (#325), as the folder
     // list suggests it; nothing is asked of the server here.
-    let namespace = imap_namespace(&store, &folders);
-    let arranged = arrange(&folders, namespace.as_deref());
+    let jmap = is_jmap(&store, AccountId(account_id));
+    let namespace = if jmap {
+        None
+    } else {
+        folder_admin::derive_namespace(&folders)
+    };
+    let arranged = arrange(&folders, namespace.as_deref(), jmap);
     let mut looks = Vec::with_capacity(arranged.len());
     for (folder, place) in arranged {
         let unread = store.count_unread(folder.id).map_err(|_| storage())?;
         looks.push(Look::of(folder, &place));
         rows.push(FolderSummary {
             id: folder.id.0,
-            display_name: shown_name(folder, &place.name),
+            display_name: shown_name(&place),
             role: FolderRole::of(&folder.details),
             can_take_moves: folder.details.virtual_role.is_none(),
             depth: place.depth,
@@ -221,37 +228,63 @@ struct Look {
     /// The row's name as compared ([`look_key`]); `inbox` for every
     /// standard Inbox.
     key: String,
+    /// The row's name as compared, but with look-alike letters left as they
+    /// are ([`spelling_key`]); `inbox` for every standard Inbox.
+    spelled: String,
+    /// Whether cleaning changed the name shown ([`folder_name_line`]).
+    cleaned: bool,
     /// The row's raw name in modified UTF-7, when cleaning changed the name
-    /// shown ([`folder_name_line`]); `None` when it didn't, or when nothing
-    /// was left and the row already shows the server name.
+    /// shown or it holds a letter that looks like a Latin one
+    /// ([`has_latin_lookalike`], #1446); `None` when neither, or when
+    /// nothing was left and the row already shows the server name.
     encoded: Option<String>,
 }
 
 impl Look {
     fn of(folder: &Folder, place: &Place) -> Self {
         let shown = folder_name_line(&place.name);
+        let shows = !shown.trim().is_empty();
         // Any character cleaning removes or turns into a space, CR, LF and
         // NUL included (#1399 review).
-        let changed = !shown.trim().is_empty() && place.name.chars().any(cleaned_away);
-        let key = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
-            "inbox".to_owned()
+        let cleaned = shows && place.name.chars().any(cleaned_away);
+        // A look-alike letter counts as a change too (#1446): `QAаf9`, with
+        // a Cyrillic а, would read as a plain `QAaf9`.
+        let changed = cleaned || (shows && has_latin_lookalike(&place.name));
+        let (key, spelled) = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
+            ("inbox".to_owned(), "inbox".to_owned())
         } else {
-            look_key(&shown_name(folder, &place.name))
+            let name = shown_name(place);
+            (look_key(&name), spelling_key(&name))
         };
         Self {
             parent: place.parent.clone(),
             key,
+            spelled,
+            cleaned,
             encoded: changed.then(|| one_line(&mailcrane_imap::mutf7::encode(&place.name))),
         }
     }
 }
 
 /// What two shown names are compared by (#1399, #1408): blanks at the ends
-/// or in a run look like none or one, so they go; case is folded; and a
-/// zero-width joiner [`folder_name_line`] kept is dropped, since `👨‍👩` can
-/// look like `👨👩` (#1411). Rows and role names go through this same
-/// function, so a translation's own case or blanks don't matter.
+/// or in a run look like none or one, so they go; a letter that looks like
+/// a Latin one reads as that letter ([`latin_skeleton`], #1446), before
+/// case is folded, since `В` looks like `B` but `в` doesn't look like `b`;
+/// case is folded; and a zero-width joiner [`folder_name_line`] kept is
+/// dropped, since `👨‍👩` can look like `👨👩` (#1411). Rows and role names
+/// go through this same function, so a translation's own case or blanks
+/// don't matter.
 fn look_key(shown: &str) -> String {
+    if shown.is_ascii() {
+        // Nothing to map; the common case, and every encoded name.
+        return spelling_key(shown);
+    }
+    spelling_key(&latin_skeleton(shown))
+}
+
+/// [`look_key`] with look-alike letters left as they are: `qaаf9` (Cyrillic
+/// а) and `qaaf9` are spelled differently, `почта` and `ПОЧТА` aren't.
+fn spelling_key(shown: &str) -> String {
     let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
     unjoined
         .split_whitespace()
@@ -271,17 +304,24 @@ fn cleaned_away(c: char) -> bool {
 
 /// Folders that look the same once cleaned are told apart (#1399): a row
 /// whose name cleaning changed, and that matches a sibling's name ignoring
-/// case, shows its raw name in modified UTF-7 instead (RFC 3501 §5.1.3,
-/// printable ASCII: `Rec&IA4-eipts`). A row cleaning didn't change keeps its
-/// name, so a server can't make the real folder show an encoded one, and the
-/// outcome doesn't depend on the order or the row ids. Siblings share the
-/// nearest listed ancestor, or are both at the top level.
+/// case and reading look-alike letters as Latin ([`look_key`]), shows its
+/// raw name in modified UTF-7 instead (RFC 3501 §5.1.3, printable ASCII:
+/// `Rec&IA4-eipts`). So does a row cleaning didn't change but that holds a
+/// look-alike letter (#1446, `QA&BDA-f9` with a Cyrillic а), when it matches
+/// a sibling spelled differently ([`spelling_key`]): `Почта` next to
+/// `ПОЧТА` is only a case variant, as `Work` next to `WORK` is. Any other
+/// row keeps its name, so a server can't make the real folder show an
+/// encoded one, and the outcome doesn't depend on the order or the row ids.
+/// Siblings share the nearest listed ancestor, or are both at the top level.
 ///
 /// The apps show standard folders by a translated name (#1408), so at the
 /// top level, where standard folders are shown, a changed row that matches
 /// any of `role_names` (every shipped language's, [`ROLE_NAMES`]) is
 /// encoded too, whether or not the account has that standard folder:
 /// `Tr&IAs-ash` must not read "Trash" next to a Trash named `Deleted Items`.
+/// A row changed only by look-alike letters counts when it's spelled
+/// differently from that role name: `Trаsh` does, a translation's own
+/// `Корзина` doesn't.
 ///
 /// Then an encoded name that matches an unchanged sibling, or at the top
 /// level a role name, is encoded again (`Rec&IA4-eipts` to `Rec&-IA4-eipts`)
@@ -305,14 +345,37 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
         .map(|n| look_key(&folder_name_line(n)))
         .filter(|k| !k.is_empty())
         .collect();
+    let role_spellings: HashSet<String> = role_names
+        .iter()
+        .map(|n| spelling_key(&folder_name_line(n)))
+        .collect();
     let is_role = |parent: &[String], key: &str| parent.is_empty() && roles.contains(key);
     let mut seen: HashMap<(&[String], &str), usize> = HashMap::new();
+    // How each key is spelled in each sibling group: the first spelling,
+    // and whether any other differs.
+    let mut spellings: HashMap<(&[String], &str), (&str, bool)> = HashMap::new();
     for look in looks {
-        let n = seen
-            .entry((look.parent.as_slice(), look.key.as_str()))
-            .or_default();
+        let group = (look.parent.as_slice(), look.key.as_str());
+        let n = seen.entry(group).or_default();
         *n = n.saturating_add(1);
+        let spelled = spellings
+            .entry(group)
+            .or_insert((look.spelled.as_str(), false));
+        spelled.1 |= spelled.0 != look.spelled;
     }
+    // Whether `look` reads like a sibling or, at the top level, a role
+    // name: by key alone for a cleaned row, and only when spelled
+    // differently for a row with nothing but look-alike letters.
+    let matches = |look: &Look| {
+        let parent = look.parent.as_slice();
+        let key = look.key.as_str();
+        if look.cleaned {
+            seen.get(&(parent, key)).copied().unwrap_or(0) > 1 || is_role(parent, key)
+        } else {
+            spellings.get(&(parent, key)).is_some_and(|s| s.1)
+                || (is_role(parent, key) && !role_spellings.contains(&look.spelled))
+        }
+    };
     let plain: HashSet<(&[String], &str)> = looks
         .iter()
         .filter(|l| l.encoded.is_none())
@@ -333,9 +396,7 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
             continue;
         };
         let parent = look.parent.as_slice();
-        if seen.get(&(parent, look.key.as_str())).copied().unwrap_or(0) > 1
-            || is_role(parent, &look.key)
-        {
+        if matches(look) {
             row.display_name = walk.final_name(parent, encoded, &taken);
             finals.push((parent, look_key(&row.display_name)));
         } else {
@@ -444,13 +505,13 @@ fn with_dashes(name: &str, rounds: usize) -> String {
     out
 }
 
-/// The name `list_folders` shows for `folder` at its place: `name`
-/// cleaned ([`folder_name_line`]), or, when nothing is left of it, the
-/// server's encoded name, which is printable ASCII, so the row isn't blank.
-fn shown_name(folder: &Folder, name: &str) -> String {
-    let shown = folder_name_line(name);
+/// The name `list_folders` shows for a folder at `place`: its name
+/// cleaned ([`folder_name_line`]), or, when nothing is left of it,
+/// [`Place::fallback`], so the row isn't blank.
+fn shown_name(place: &Place) -> String {
+    let shown = folder_name_line(&place.name);
     if shown.trim().is_empty() {
-        folder_name_line(&folder.details.remote_name)
+        folder_name_line(&place.fallback)
     } else {
         shown
     }
@@ -545,10 +606,39 @@ struct Place {
     depth: u32,
     name: String,
     parent: Vec<String>,
+    /// Shown when nothing is left of `name` once cleaned: the server's
+    /// encoded name, printable ASCII for IMAP; for JMAP, the folder's own
+    /// escaped segment, not its whole path (#1434 review).
+    fallback: String,
 }
 
-/// The folder's decoded path split at its delimiter.
-fn segments(folder: &Folder) -> Vec<&str> {
+/// The fallback name of `folder` ([`Place::fallback`]).
+fn fallback_name(folder: &Folder, jmap: bool) -> String {
+    let remote = folder.details.remote_name.as_str();
+    if jmap {
+        if let Some(leaf) = remote.rsplit('/').next().filter(|l| !l.is_empty()) {
+            return leaf.to_owned();
+        }
+    }
+    remote.to_owned()
+}
+
+/// Whether `account` is a JMAP one. An unreadable protocol counts as not,
+/// as [`imap_namespace`] reads it, so the list still shows.
+fn is_jmap(store: &Store, account: AccountId) -> bool {
+    matches!(
+        store.account_protocol(account),
+        Ok(Some(mailcrane_store::Protocol::Jmap { .. }))
+    )
+}
+
+/// The folder's decoded path split at its delimiter. A JMAP folder shows
+/// only its own name, so its path is its mailbox names, read from the
+/// escaped remote name: a name holding `/` stays one segment (#1434).
+fn segments(folder: &Folder, jmap: bool) -> Vec<Cow<'_, str>> {
+    if jmap {
+        return mailcrane_core::sync::jmap_path_names(&folder.details.remote_name);
+    }
     let name = folder.details.display_name.as_str();
     match folder
         .details
@@ -556,15 +646,20 @@ fn segments(folder: &Folder) -> Vec<&str> {
         .as_deref()
         .filter(|d| !d.is_empty())
     {
-        Some(d) => name.split(d).collect(),
-        None => vec![name],
+        Some(d) => name.split(d).map(Cow::Borrowed).collect(),
+        None => vec![Cow::Borrowed(name)],
     }
 }
 
 /// Sorts the folders into display order and works out each one's place.
 /// `namespace` is the account's personal namespace prefix (#325, such as
-/// `INBOX.`): folders under it are labelled without it.
-fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folder, Place)> {
+/// `INBOX.`): folders under it are labelled without it. `jmap`: the
+/// folders are a JMAP account's ([`segments`]).
+fn arrange<'a>(
+    folders: &'a [Folder],
+    namespace: Option<&str>,
+    jmap: bool,
+) -> Vec<(&'a Folder, Place)> {
     let (mut standard, mut other): (Vec<&Folder>, Vec<&Folder>) = folders
         .iter()
         .partition(|f| FolderRole::of(&f.details).is_some());
@@ -573,35 +668,36 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
         let rank = |f: &Folder| FolderRole::of(&f.details).map(FolderRole::rank);
         rank(a)
             .cmp(&rank(b))
-            .then_with(|| by_path(a, b))
+            .then_with(|| by_path(a, b, jmap))
             .then_with(|| a.id.cmp(&b.id))
     });
     // Comparing paths segment by segment puts each child right after its
     // parent and before the parent's next sibling.
-    other.sort_by(|a, b| by_path(a, b).then_with(|| a.id.cmp(&b.id)));
+    other.sort_by(|a, b| by_path(a, b, jmap).then_with(|| a.id.cmp(&b.id)));
 
     // A folder is indented under another only if that one is listed among
     // the other folders; a standard parent (as in `INBOX/Receipts`) is
     // shown at the top, so its children are not indented under it.
-    let shown: HashSet<Vec<&str>> = other.iter().map(|f| segments(f)).collect();
+    let shown: HashSet<Vec<Cow<'_, str>>> = other.iter().map(|f| segments(f, jmap)).collect();
 
     let mut out = Vec::with_capacity(folders.len());
     for f in standard {
-        let name = segments(f)
+        let name = segments(f, jmap)
             .last()
             .filter(|s| !s.is_empty())
-            .map_or_else(|| f.details.display_name.clone(), |s| (*s).to_owned());
+            .map_or_else(|| f.details.display_name.clone(), |s| s.to_string());
         out.push((
             f,
             Place {
                 depth: 0,
                 name,
                 parent: Vec::new(),
+                fallback: fallback_name(f, jmap),
             },
         ));
     }
     for f in other {
-        let path = segments(f);
+        let path = segments(f, jmap);
         let ancestors: Vec<usize> = (1..path.len())
             .filter(|&n| path.get(..n).is_some_and(|p| shown.contains(p)))
             .collect();
@@ -616,15 +712,23 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
             .copied()
             .unwrap_or(0)
             .max(namespace_levels(f, namespace));
-        let delimiter = f.details.delimiter.as_deref().unwrap_or_default();
-        let name = path.get(start..).map(|rest| rest.join(delimiter));
+        // A JMAP folder is labelled by its own name only: its path is
+        // mailbox names joined with `/`, and a name can hold `/` itself, so
+        // a joined label (`Inbox/a/b` under a standard Inbox) would be as
+        // ambiguous as the paths before #1434.
+        let name = if jmap {
+            None
+        } else {
+            let delimiter = f.details.delimiter.as_deref().unwrap_or_default();
+            path.get(start..).map(|rest| rest.join(delimiter))
+        };
         let name = name
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| f.details.display_name.clone());
         let parent = ancestors
             .last()
             .and_then(|&n| path.get(..n))
-            .map(|p| p.iter().map(|s| (*s).to_owned()).collect())
+            .map(|p| p.iter().map(|s| s.to_string()).collect())
             .unwrap_or_default();
         out.push((
             f,
@@ -632,6 +736,7 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
                 depth,
                 name,
                 parent,
+                fallback: fallback_name(f, jmap),
             },
         ));
     }
@@ -641,9 +746,9 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
 /// Orders folders by their path as shown ([`folder_name_line`]), segment
 /// by segment, ignoring case; the exact server name breaks ties so the
 /// order is stable.
-fn by_path(a: &Folder, b: &Folder) -> Ordering {
+fn by_path(a: &Folder, b: &Folder, jmap: bool) -> Ordering {
     let key = |f: &Folder| -> Vec<String> {
-        segments(f)
+        segments(f, jmap)
             .iter()
             .map(|s| folder_name_line(s).to_lowercase())
             .collect()
@@ -657,9 +762,10 @@ fn by_path(a: &Folder, b: &Folder) -> Ordering {
 /// local accounts. JMAP has none (its Inbox is stored as `Inbox`).
 fn imap_namespace(store: &Store, folders: &[Folder]) -> Option<String> {
     let account = folders.first()?.details.account_id;
-    match store.account_protocol(account) {
-        Ok(Some(mailcrane_store::Protocol::Jmap { .. })) => None,
-        _ => folder_admin::derive_namespace(folders),
+    if is_jmap(store, account) {
+        None
+    } else {
+        folder_admin::derive_namespace(folders)
     }
 }
 
@@ -1032,6 +1138,180 @@ mod tests {
     }
 
     #[test]
+    fn a_latin_look_alike_folder_shows_its_encoded_name() {
+        // #1446: `QA&BDA-f9` is `QA`, Cyrillic а (U+0430), `f9`.
+        let (_dir, path, account, ids) = setup_remote(&[
+            ("QAaf9", "QAaf9", None),
+            ("QA\u{0430}f9", "QA&BDA-f9", None),
+            ("Notes", "Notes", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["Notes", "QA&BDA-f9", "QAaf9"]);
+        // The move picker reuses the rows.
+        let notes = ids.get(2).expect("notes").0;
+        let mut targets: Vec<String> = move_targets(path, notes)
+            .expect("targets")
+            .folders
+            .into_iter()
+            .map(|r| r.display_name)
+            .collect();
+        targets.sort();
+        assert_eq!(targets, ["QA&BDA-f9", "QAaf9"]);
+    }
+
+    #[test]
+    fn upper_case_and_greek_look_alikes_are_encoded() {
+        let (_dir, path, account, _) = setup(&[
+            // Cyrillic Т, Е, Latin S, Cyrillic Т.
+            ("TEST", None),
+            ("\u{0422}\u{0415}S\u{0422}", None),
+            // Greek Ο and ρ.
+            ("Open", None),
+            ("\u{039F}\u{03C1}en", None),
+            // Case is folded too: `qaaf9` next to `QA` Cyrillic а `f9`.
+            ("qaaf9", None),
+            ("QA\u{0430}f9", None),
+            // A capital with no small Latin look-alike: Cyrillic Ԛ, U+051A.
+            ("\u{051A}Aaf9", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "&A58DwQ-en",
+                "&BCIEFQ-S&BCI-",
+                "&BRo-Aaf9",
+                "Open",
+                "QA&BDA-f9",
+                "TEST",
+                "qaaf9"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_look_alike_with_a_hidden_character_is_encoded_once_in_full() {
+        // Cyrillic а then U+200B: `QA&BDAgCw-f9`.
+        let (_dir, path, account, _) = setup(&[("QAaf9", None), ("QA\u{0430}\u{200B}f9", None)]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["QA&BDAgCw-f9", "QAaf9"]);
+    }
+
+    #[test]
+    fn real_cyrillic_and_greek_names_keep_their_names() {
+        // Nothing Latin reads the same, so none is encoded, though they
+        // hold look-alike letters and sit next to each other.
+        let (_dir, path, account, _) = setup(&[
+            ("\u{041F}\u{043E}\u{0447}\u{0442}\u{0430}", None),
+            ("\u{0420}\u{0430}\u{0431}\u{043E}\u{0442}\u{0430}", None),
+            ("\u{0391}\u{03C1}\u{03C7}\u{03B5}\u{03AF}\u{03BF}", None),
+            ("Work", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["Work", "Αρχείο", "Почта", "Работа"]);
+        // Case variants are spelled the same, as `Work` and `WORK` are.
+        let (_dir, path, account, _) = setup(&[
+            ("\u{041F}\u{043E}\u{0447}\u{0442}\u{0430}", None),
+            ("\u{041F}\u{041E}\u{0427}\u{0422}\u{0410}", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["ПОЧТА", "Почта"]);
+    }
+
+    #[test]
+    fn a_look_alike_of_a_role_name_is_encoded_but_not_the_role_name_itself() {
+        // `Tr&BDA-sh` (Cyrillic а) reads as "Trash"; a folder spelled as a
+        // translation's own `Корзина` is the #1408 case, not this one.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+            ("Tr\u{0430}sh", "Tr&BDA-sh", None),
+            (
+                "\u{041A}\u{043E}\u{0440}\u{0437}\u{0438}\u{043D}\u{0430}",
+                "&BBoEPgRABDcEOAQ9BDA-",
+                None,
+            ),
+        ]);
+        let mut names: Vec<String> = list_folders_with(path, account.0, &["Trash", "Корзина"])
+            .expect("list")
+            .into_iter()
+            .map(|r| r.display_name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["INBOX", "Tr&BDA-sh", "Корзина"]);
+    }
+
+    #[test]
+    fn look_alikes_of_each_other_are_all_encoded() {
+        // Cyrillic а and Greek α, with no Latin `QAaf9`: both are marked.
+        let (_dir, path, account, _) = setup(&[("QA\u{0430}f9", None), ("QA\u{03B1}f9", None)]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["QA&A7E-f9", "QA&BDA-f9"]);
+        // An all-Cyrillic `сосо` next to a Latin `coco`: only it is marked.
+        let (_dir, path, account, _) =
+            setup(&[("coco", None), ("\u{0441}\u{043E}\u{0441}\u{043E}", None)]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["&BEEEPgRBBD4-", "coco"]);
+        // `Работа-Work` next to `Работа-Wоrk` (Cyrillic о): both hold
+        // look-alikes and read the same, so neither is the plain one.
+        let (_dir, path, account, _) = setup(&[
+            (
+                "\u{0420}\u{0430}\u{0431}\u{043E}\u{0442}\u{0430}-Work",
+                None,
+            ),
+            (
+                "\u{0420}\u{0430}\u{0431}\u{043E}\u{0442}\u{0430}-W\u{043E}rk",
+                None,
+            ),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            ["&BCAEMAQxBD4EQgQw--W&BD4-rk", "&BCAEMAQxBD4EQgQw--Work"]
+        );
+    }
+
+    #[test]
+    fn a_latin_look_alike_inbox_or_under_another_parent() {
+        // A top-level `Inbох` (Cyrillic о) next to the Inbox.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+            ("Inb\u{043E}x", "Inb&BD4-x", None),
+        ]);
+        assert_eq!(shown_names(&path, account), ["INBOX", "Inb&BD4-x"]);
+        // Only siblings count.
+        let (_dir, path, account, _) = setup(&[
+            ("Home", None),
+            ("Home/QA\u{0430}f9", None),
+            ("Work", None),
+            ("Work/QAaf9", None),
+        ]);
+        assert_eq!(
+            shown_names(&path, account),
+            ["Home", "QA\u{0430}f9", "Work", "QAaf9"]
+        );
+        // Under the namespace, only its own level is shown.
+        let (_dir, path, account, _) = setup_with(
+            &[
+                ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+                ("INBOX.QAaf9", "INBOX.QAaf9", None),
+                ("INBOX.QA\u{0430}f9", "INBOX.QA&BDA-f9", None),
+            ],
+            ".",
+        );
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["INBOX", "QA&BDA-f9", "QAaf9"]);
+    }
+
+    #[test]
     fn a_hidden_inbox_next_to_the_inbox_is_encoded() {
         let (_dir, path, account, _) = setup_remote(&[
             ("INBOX", "INBOX", Some(StoreRole::Inbox)),
@@ -1066,7 +1346,7 @@ mod tests {
 
     #[test]
     fn every_changed_look_alike_is_encoded() {
-        let (_dir, path, account, _) = setup(&[
+        let folders = [
             ("Receipts", None),
             ("Rec\u{200E}eipts", None),
             ("R\u{200B}eceipts", None),
@@ -1077,24 +1357,41 @@ mod tests {
             ("\u{2028}Receipts", None),
             ("Work Mail", None),
             ("Work\nMail", None),
-        ]);
-        let mut names = shown_names(&path, account);
-        names.sort();
-        assert_eq!(
-            names,
-            [
-                "&ICg-Receipts",
-                "A&IAs-B",
-                "A&IAw-B",
-                "R&IAs-eceipts",
-                "Rec&IA4-eipts",
-                "Receipts",
-                "Receipts&AKA-",
-                "Work Mail",
-                "Work&AAo-Mail",
-                "rec&IA4-eipts",
-            ]
-        );
+            // Look-alike letters (#1446): Cyrillic е, Greek ϲ, Cyrillic Е.
+            ("R\u{0435}ceipts", None),
+            ("Re\u{03F2}eipts", None),
+            ("R\u{0415}CEIPTS", None),
+            ("Notes", None),
+            ("N\u{043E}tes", None),
+        ];
+        // The outcome depends on neither the order nor the row ids.
+        let mut reversed = folders;
+        reversed.reverse();
+        for list in [folders, reversed] {
+            let (_dir, path, account, _) = setup(&list);
+            let mut names = shown_names(&path, account);
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "&ICg-Receipts",
+                    "A&IAs-B",
+                    "A&IAw-B",
+                    "N&BD4-tes",
+                    "Notes",
+                    "R&BBU-CEIPTS",
+                    "R&BDU-ceipts",
+                    "R&IAs-eceipts",
+                    "Re&A,I-eipts",
+                    "Rec&IA4-eipts",
+                    "Receipts",
+                    "Receipts&AKA-",
+                    "Work Mail",
+                    "Work&AAo-Mail",
+                    "rec&IA4-eipts",
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1110,6 +1407,65 @@ mod tests {
         assert_eq!(
             shown_names(&path, account),
             ["INBOX", "Rec&IA4-eipts", "Receipts"]
+        );
+    }
+
+    #[test]
+    fn a_jmap_name_with_a_slash_is_one_folder_at_its_own_place() {
+        // #1434: JMAP stores each mailbox's own name to show and the
+        // escaped path; "a/b" at the top is not a child of "a".
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        let mut child = folder(account, "a/b", None);
+        child.display_name = "b".into();
+        let mut slashed = folder(account, "a%2Fb", None);
+        slashed.display_name = "a/b".into();
+        // Children of the standard Inbox, which isn't indented over them,
+        // show their own names, not "Inbox/..." (#1434 review).
+        let mut receipts = folder(account, "Inbox/Receipts", None);
+        receipts.display_name = "Receipts".into();
+        let mut under_inbox = folder(account, "Inbox/x%2Fy", None);
+        under_inbox.display_name = "x/y".into();
+        store
+            .upsert_folders(&[
+                folder(account, "Inbox", Some(StoreRole::Inbox)),
+                folder(account, "a", None),
+                child,
+                slashed,
+                receipts,
+                under_inbox,
+            ])
+            .expect("folders");
+        drop(store);
+
+        let rows = list_folders(path, account.0).expect("list");
+        assert_eq!(
+            names_and_depths(&rows),
+            [
+                ("Inbox".to_string(), 0),
+                ("a".to_string(), 0),
+                ("b".to_string(), 1),
+                ("a/b".to_string(), 0),
+                ("Receipts".to_string(), 0),
+                ("x/y".to_string(), 0)
+            ]
         );
     }
 
@@ -1139,12 +1495,18 @@ mod tests {
             .upsert_folders(&[
                 folder(account, "Receipts", None),
                 folder(account, "Rec\u{200E}eipts", None),
+                // And a look-alike letter, Cyrillic о (#1446).
+                folder(account, "Invoices", None),
+                folder(account, "Inv\u{043E}ices", None),
             ])
             .expect("folders");
         drop(store);
         let mut names = shown_names(&path, account);
         names.sort();
-        assert_eq!(names, ["Rec&IA4-eipts", "Receipts"]);
+        assert_eq!(
+            names,
+            ["Inv&BD4-ices", "Invoices", "Rec&IA4-eipts", "Receipts"]
+        );
     }
 
     #[test]
@@ -1579,6 +1941,8 @@ mod tests {
             looks.push(Look {
                 parent: Vec::new(),
                 key: base.to_owned(),
+                spelled: base.to_owned(),
+                cleaned: true,
                 encoded: Some(shown),
             });
         }
@@ -1588,6 +1952,8 @@ mod tests {
             looks.push(Look {
                 parent: Vec::new(),
                 key: look_key(&name),
+                spelled: look_key(&name),
+                cleaned: false,
                 encoded: None,
             });
         }

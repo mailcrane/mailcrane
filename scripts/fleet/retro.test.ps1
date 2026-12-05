@@ -44,6 +44,15 @@ $withFlake = Select-CiFailedJobs 'failure' @([pscustomobject]@{ name = 'android-
 Check ((@($withFlake | ForEach-Object { $_.name }) -join ',') -eq 'android-test,label') "retro still counts the labeller's flake next to a build failure (#960)"
 $alone = Select-CiFailedJobs 'failure' @([pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'failure' })
 Check ((@($alone | ForEach-Object { $_.name }) -join ',') -eq 'ci-ok') 'ci-ok failing alone is still read, as before'
+# #1616: ready-gate failing because a build did is a summary, never a flake; failing with every build green
+# (a runner fault) is one, and isn't a CI failure.
+$gateAfterBuild = Select-CiFailedJobs 'failure' @([pscustomobject]@{ name = 'test'; conclusion = 'failure' }, [pscustomobject]@{ name = 'ready-gate'; conclusion = 'failure' }) -IncludeHelpers
+Check ((@($gateAfterBuild | ForEach-Object { $_.name }) -join ',') -eq 'test') "#1616: a ready-gate failing after a build isn't counted as a flake (got $(@($gateAfterBuild | ForEach-Object { $_.name }) -join ','))"
+$gateAfterCancel = Select-CiFailedJobs 'cancelled' @([pscustomobject]@{ name = 'test'; conclusion = 'cancelled' }, [pscustomobject]@{ name = 'ready-gate'; conclusion = 'failure' }) -IncludeHelpers
+Check (@($gateAfterCancel).Count -eq 0) '#1616: a ready-gate failing after a cancel is no flake'
+$gateAlone = @([pscustomobject]@{ name = 'test'; conclusion = 'success' }, [pscustomobject]@{ name = 'ready-gate'; conclusion = 'timed_out' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'success' })
+Check ((@((Select-CiFailedJobs 'failure' $gateAlone -IncludeHelpers)) | ForEach-Object { $_.name }) -join ',' -eq 'ready-gate') '#1616: a ready-gate failing alone is a flake retro counts'
+Check (@((Select-CiFailedJobs 'failure' $gateAlone)).Count -eq 0 -and (Get-CiRunOutcome 'failure' $gateAlone) -eq 'success') '#1616: a ready-gate failing alone is no CI failure'
 
 foreach ($c in $cases) {
     Check ((Test-ReviewAsk $c.body $c.login $f) -eq $c.ask) $c.what

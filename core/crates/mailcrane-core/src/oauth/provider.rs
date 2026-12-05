@@ -19,13 +19,20 @@ pub struct OAuthProvider {
     pub redirect_uri: String,
     /// Provider-specific authorization parameters (`prompt`, `access_type`…).
     pub extra_auth_params: Vec<(String, String)>,
+    /// Where a refresh token is revoked when its account is removed
+    /// (RFC 7009 §2, #1508). `None` unless the provider's documentation
+    /// publishes an RFC 7009 endpoint: never a guessed one.
+    pub revocation_endpoint: Option<url::Url>,
 }
 
 impl OAuthProvider {
-    /// Both endpoints must be `https:`; tokens never cross plain HTTP.
+    /// Every endpoint must be `https:`; tokens never cross plain HTTP.
     pub(crate) fn check(&self) -> Result<(), OAuthError> {
         let https = |u: &url::Url| u.scheme() == "https" && u.host_str().is_some();
         if !https(&self.authorization_endpoint) || !https(&self.token_endpoint) {
+            return Err(OAuthError::InvalidProvider);
+        }
+        if self.revocation_endpoint.as_ref().is_some_and(|u| !https(u)) {
             return Err(OAuthError::InvalidProvider);
         }
         if self.client_id.is_empty() || self.redirect_uri.is_empty() {

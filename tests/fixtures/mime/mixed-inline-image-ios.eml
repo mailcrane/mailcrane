@@ -1,0 +1,26 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Photo
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <ios@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mx"
+
+--mx
+Content-Type: text/plain; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+Here you go
+--mx
+Content-Type: image/jpeg; name="IMG_1234.jpg"
+Content-Disposition: inline; filename="IMG_1234.jpg"
+Content-Id: <img1@example.org>
+Content-Transfer-Encoding: base64
+
+MDEyMzQ1Njc4OWFiY2RlZg==
+--mx
+Content-Type: text/plain; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+Sent from my iPhone
+--mx--

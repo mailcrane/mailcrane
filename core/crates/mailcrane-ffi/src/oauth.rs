@@ -1,8 +1,10 @@
 //! OAuth sign-in for the apps (M3-01). The apps open the URL from
 //! [`oauth_begin`] in the system browser (Custom Tabs on Android,
 //! `ASWebAuthenticationSession` on iOS; never an in-app web view), pass the
-//! redirect to [`oauth_complete`], and once the account exists call
-//! [`oauth_attach`].
+//! redirect to [`oauth_complete`], then pass the sign-in id to
+//! `add_account_google` (a new account) or `sign_in_again` (an existing
+//! one), which check the token before they keep it. A finished sign-in is
+//! never attached to an account without that check (#1453).
 //!
 //! Verifiers, `state` and tokens stay in the core's memory; the apps only
 //! hold an opaque sign-in id. Refresh tokens go to the platform's secure
@@ -13,8 +15,6 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use mailcrane_core::oauth::{self as core, OAuthProvider, PendingAuth, TokenCache, Tokens};
-
-use crate::secrets;
 
 /// A started sign-in is forgotten after this long.
 const PENDING_FOR: Duration = Duration::from_secs(10 * 60);
@@ -104,6 +104,9 @@ impl TryFrom<OAuthProviderConfig> for OAuthProvider {
                 .into_iter()
                 .map(|p| (p.name, p.value))
                 .collect(),
+            // Removal revokes only through a provider Mailcrane knows
+            // (`providers::by_id`, #1508), never through one an app passes.
+            revocation_endpoint: None,
         })
     }
 }
@@ -155,7 +158,8 @@ pub fn oauth_begin(
 }
 
 /// Finishes a sign-in from the URL the browser redirected to. Returns an
-/// opaque sign-in id for [`oauth_attach`]; the tokens stay in the core.
+/// opaque sign-in id for `add_account_google` (a new account) or
+/// `sign_in_again` (an existing one); the tokens stay in the core.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn oauth_complete(redirect_url: String) -> Result<String, OAuthFailure> {
     complete_with(redirect_url, Vec::new()).await
@@ -191,26 +195,11 @@ pub(crate) async fn complete_with(
     .unwrap_or(Err(OAuthFailure::Network))
 }
 
-/// Keeps a finished sign-in's tokens for `account_id` in the database at
-/// `db_path`: the refresh token in secure storage, the access token in
-/// memory. The sign-in id is then used up.
-#[uniffi::export]
-pub fn oauth_attach(
-    db_path: String,
-    sign_in_id: String,
-    account_id: i64,
-) -> Result<(), OAuthFailure> {
-    let secrets = secrets::secret_store().map_err(|_| OAuthFailure::Storage)?;
-    attach_with(
-        secrets.as_ref(),
-        &mailcrane_store::Store::scope_of(&db_path),
-        &sign_in_id,
-        account_id,
-    )
-}
-
-/// [`oauth_attach`] with the secret store given, and the database named by
-/// its `Store::cache_scope`.
+/// Keeps a finished sign-in's tokens for `account_id` in the database named
+/// by its `Store::cache_scope`: the refresh token in secure storage, the
+/// access token in memory. The sign-in id is then used up. Not exported
+/// (#1453): only `add_account_google` and `sign_in_again` call it, after
+/// they check the token logs in to the account.
 pub(crate) fn attach_with(
     secrets: &dyn mailcrane_core::secrets::SecretStore,
     scope: &str,
