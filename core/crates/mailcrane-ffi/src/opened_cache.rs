@@ -8,9 +8,11 @@
 //! An entry is keyed by the database ([`Store::cache_scope`], #434) and the message, and is used
 //! only while what it was opened from is unchanged: the body (its length and a keyed hash) and
 //! every stored OpenPGP key. Backstops for a close that never comes: at most [`PER_DATABASE`]
-//! entries per database, the least recently used dropped first, and none unused for [`TTL`].
-//! A read that reaches the cache just after its view closed (an image read still on its way)
-//! is answered but not kept, for [`AFTER_CLOSE`].
+//! entries per database, the least recently used dropped first (never one still being opened),
+//! and none unused for [`TTL`]. The TTL is checked whenever the cache is read or a view closes,
+//! not on a timer.
+//! A read that started before its message's view closed (an image read still on its way) is
+//! answered but not kept; a view opened after the close keeps its copy as usual.
 //! The decrypted bytes are `Zeroizing`: they're zeroed when the last reader drops them.
 
 use std::collections::hash_map::RandomState;
@@ -31,11 +33,6 @@ const PER_DATABASE: usize = 4;
 /// a caller that never closes). Each read starts it again, so a view being read keeps its copy.
 const TTL: Duration = Duration::from_secs(10 * 60);
 
-/// How long after a close a message's openings aren't kept: reads of the closed view still on
-/// their way (a WebView image, an FFI call the app can't cancel) mustn't keep the plaintext once
-/// the view is gone.
-const AFTER_CLOSE: Duration = Duration::from_secs(3);
-
 /// Drops message `message_id`'s opened copy, if any: the app calls it when the message's view
 /// closes. The next read opens the message again. Two views of one message (a tablet's two
 /// panes) share the copy, so closing one makes the other open it again on its next read. Never
@@ -55,8 +52,13 @@ pub(crate) fn open(
     raw: &[u8],
     from: &str,
 ) -> Option<Arc<pgp::Opened>> {
-    let open_now = || crate::crypto_status::open_message(store, kw, raw, from);
-    if kw.is_none() || !crate::crypto_status::is_protected(raw) {
+    // Before anything is read, so a close from here on is one this read started before.
+    let started = cache().closes_so_far();
+    if !crate::crypto_status::is_protected(raw) {
+        return None;
+    }
+    let open_now = || crate::crypto_status::open_protected(store, kw, raw, from);
+    if kw.is_none() {
         return open_now().map(Arc::new);
     }
     // Without the keys there's nothing to check an entry against: open it now.
@@ -69,7 +71,7 @@ pub(crate) fn open(
         keys,
     };
     let key = (store.cache_scope().to_owned(), id.0);
-    cache().get_or_open(key, source, Instant::now(), open_now)
+    cache().get_or_open(key, source, Instant::now(), started, open_now)
 }
 
 /// Drops every opened message of the database `scope` (its account was removed).
@@ -120,8 +122,12 @@ struct Entry {
 struct Inner {
     /// Per database scope, per message id.
     entries: HashMap<String, HashMap<i64, Entry>>,
-    /// Messages closed within [`AFTER_CLOSE`], per database scope and message id: when.
-    closed: HashMap<(String, i64), Instant>,
+    /// Messages closed in the last [`TTL`], per database scope and message id: the
+    /// [`Inner::closes`] count just after their last close, and when it was. A read still under
+    /// way that long after its view closed is not expected.
+    closed: HashMap<(String, i64), (u64, Instant)>,
+    /// Closes so far.
+    closes: u64,
     tick: u64,
 }
 
@@ -153,13 +159,20 @@ impl Cache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// How many closes there have been: a read takes it when it starts.
+    fn closes_so_far(&self) -> u64 {
+        self.lock().closes
+    }
+
     /// The opened message for `key`, opened with `open` unless an entry from the same `source`
-    /// is kept. `None` and transient results are returned but not kept, and take no room.
+    /// is kept. `None` and transient results are returned but not kept, and take no room; so is
+    /// the opening of a read that `started` (a [`Cache::closes_so_far`]) before `key` was closed.
     fn get_or_open(
         &self,
         (scope, id): (String, i64),
         source: Source,
         now: Instant,
+        started: u64,
         open: impl FnOnce() -> Option<pgp::Opened>,
     ) -> Option<Arc<pgp::Opened>> {
         let slot = {
@@ -204,8 +217,11 @@ impl Cache {
             // Closed (or dropped) while it was opened: nothing is kept.
             return fresh;
         }
-        let closed_lately = inner.closed.contains_key(&(scope.clone(), id));
-        match fresh.as_ref().filter(|o| keeps(o) && !closed_lately) {
+        let closed_since = inner
+            .closed
+            .get(&(scope.clone(), id))
+            .is_some_and(|(at, _)| *at > started);
+        match fresh.as_ref().filter(|o| keeps(o) && !closed_since) {
             Some(fresh) => {
                 *opened = Some(Arc::clone(fresh));
                 inner.make_room(&scope, id);
@@ -224,7 +240,9 @@ impl Cache {
         if let Some(messages) = inner.entries.get_mut(scope) {
             messages.remove(&id);
         }
-        inner.closed.insert((scope.to_owned(), id), now);
+        inner.closes += 1;
+        let at = inner.closes;
+        inner.closed.insert((scope.to_owned(), id), (at, now));
         inner.expire(now);
     }
 
@@ -236,19 +254,20 @@ impl Cache {
 }
 
 impl Inner {
-    /// Drops entries unused for [`TTL`], in every database, databases left with none, and closes
-    /// older than [`AFTER_CLOSE`].
+    /// Drops entries unused for [`TTL`], in every database, databases left with none, and
+    /// closes older than [`TTL`].
     fn expire(&mut self, now: Instant) {
         for messages in self.entries.values_mut() {
             messages.retain(|_, e| now.saturating_duration_since(e.touched) < TTL);
         }
         self.entries.retain(|_, messages| !messages.is_empty());
         self.closed
-            .retain(|_, at| now.saturating_duration_since(*at) < AFTER_CLOSE);
+            .retain(|_, (_, when)| now.saturating_duration_since(*when) < TTL);
     }
 
     /// Drops the least recently used entries of database `scope` but `keep` while it holds more
-    /// than [`PER_DATABASE`]. Run when an opening is kept, so one that isn't takes no room.
+    /// than [`PER_DATABASE`]. Run when an opening is kept, so one that isn't takes no room. An
+    /// entry still being opened (its slot busy or empty) isn't dropped: its opening would be lost.
     fn make_room(&mut self, scope: &str, keep: i64) {
         let Some(messages) = self.entries.get_mut(scope) else {
             return;
@@ -257,6 +276,7 @@ impl Inner {
             let Some(oldest) = messages
                 .iter()
                 .filter(|(id, _)| **id != keep)
+                .filter(|(_, e)| e.slot.try_lock().is_ok_and(|opened| opened.is_some()))
                 .min_by_key(|(_, e)| e.used)
                 .map(|(id, _)| *id)
             else {
@@ -325,7 +345,7 @@ mod tests {
         now: Instant,
         count: &AtomicUsize,
     ) -> Option<Arc<pgp::Opened>> {
-        cache.get_or_open(("a".into(), id), src, now, || {
+        cache.get_or_open(("a".into(), id), src, now, cache.closes_so_far(), || {
             count.fetch_add(1, Ordering::SeqCst);
             Some(opened(pgp::Encryption::Decrypted, b"inner"))
         })
@@ -354,11 +374,17 @@ mod tests {
             .map(|_| {
                 let (cache, count) = (Arc::clone(&cache), Arc::clone(&count));
                 std::thread::spawn(move || {
-                    cache.get_or_open(("a".into(), 1), source(7), now, || {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(50));
-                        Some(opened(pgp::Encryption::Decrypted, b"inner"))
-                    })
+                    cache.get_or_open(
+                        ("a".into(), 1),
+                        source(7),
+                        now,
+                        cache.closes_so_far(),
+                        || {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(50));
+                            Some(opened(pgp::Encryption::Decrypted, b"inner"))
+                        },
+                    )
                 })
             })
             .collect();
@@ -395,9 +421,13 @@ mod tests {
         let now = Instant::now();
         read(&cache, 1, source(7), now, &count);
         for id in 1..=4 {
-            cache.get_or_open(("b".into(), id), source(7), now, || {
-                Some(opened(pgp::Encryption::Decrypted, b"other"))
-            });
+            cache.get_or_open(
+                ("b".into(), id),
+                source(7),
+                now,
+                cache.closes_so_far(),
+                || Some(opened(pgp::Encryption::Decrypted, b"other")),
+            );
         }
         let kept = read(&cache, 1, source(7), now, &count).expect("opened");
         assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -426,36 +456,122 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
-    /// #1514 review: a read of the closed view that arrives after the close, or is opening when
-    /// it comes, gets its answer, but the plaintext isn't kept.
+    /// #1514 review: a read of the closed view that started before the close, or is opening when
+    /// it comes, gets its answer, but the plaintext isn't kept. A view opened after the close,
+    /// at once (#1648 review), keeps it.
     #[test]
-    fn a_read_just_after_or_during_a_close_is_not_kept() {
+    fn only_a_read_started_before_the_close_is_not_kept() {
         let cache = Cache::default();
         let count = AtomicUsize::new(0);
         let now = Instant::now();
-        read(&cache, 1, source(7), now, &count);
+        let open_1 = |started| {
+            cache.get_or_open(("a".into(), 1), source(7), now, started, || {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(opened(pgp::Encryption::Decrypted, b"inner"))
+            })
+        };
+        let before = cache.closes_so_far();
+        open_1(before);
         cache.close("a", 1, now);
-        let soon = now + Duration::from_secs(1);
-        assert!(read(&cache, 1, source(7), soon, &count).is_some());
-        read(&cache, 1, source(7), soon, &count);
-        assert_eq!(count.load(Ordering::SeqCst), 3, "not kept after the close");
-        let then = now + AFTER_CLOSE;
-        read(&cache, 1, source(7), then, &count);
-        read(&cache, 1, source(7), then, &count);
-        assert_eq!(count.load(Ordering::SeqCst), 4, "a new view keeps it");
+        // An image read of the closed view, started before the close.
+        assert!(open_1(before).is_some());
+        assert!(open_1(before).is_some());
+        assert_eq!(count.load(Ordering::SeqCst), 3, "not kept");
+        // The message opened again straight away: the new view keeps it.
+        let after = cache.closes_so_far();
+        open_1(after);
+        open_1(after);
+        assert_eq!(count.load(Ordering::SeqCst), 4, "kept");
+        // Another message's close changes nothing for it.
+        cache.close("a", 9, now);
+        open_1(after);
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+
         // Closed while it's being opened.
-        let later = then + AFTER_CLOSE + AFTER_CLOSE;
-        let opened_meanwhile = cache.get_or_open(("a".into(), 2), source(7), later, || {
-            count.fetch_add(1, Ordering::SeqCst);
-            cache.close("a", 2, later);
-            Some(opened(pgp::Encryption::Decrypted, b"inner"))
-        });
+        let opened_meanwhile = cache.get_or_open(
+            ("a".into(), 2),
+            source(7),
+            now,
+            cache.closes_so_far(),
+            || {
+                cache.close("a", 2, now);
+                Some(opened(pgp::Encryption::Decrypted, b"inner"))
+            },
+        );
         assert!(opened_meanwhile.is_some());
         assert!(!cache
             .lock()
             .entries
             .get("a")
             .is_some_and(|m| m.contains_key(&2)));
+    }
+
+    /// #1648 self-review: closes are remembered for [`TTL`], however many come meanwhile, so a
+    /// slow opening still sees its view's close; then they're dropped.
+    #[test]
+    fn closes_are_remembered_for_the_ttl() {
+        let cache = Cache::default();
+        let count = AtomicUsize::new(0);
+        let now = Instant::now();
+        let before = cache.closes_so_far();
+        cache.close("a", 1, now);
+        for id in 2..200 {
+            cache.close("a", id, now);
+        }
+        cache.get_or_open(("a".into(), 1), source(7), now, before, || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Some(opened(pgp::Encryption::Decrypted, b"inner"))
+        });
+        assert!(!cache
+            .lock()
+            .entries
+            .get("a")
+            .is_some_and(|m| m.contains_key(&1)));
+        cache.close("a", 500, now + TTL);
+        let inner = cache.lock();
+        assert_eq!(inner.closed.len(), 1);
+        assert!(inner.closed.contains_key(&("a".to_string(), 500)));
+    }
+
+    /// #1648 self-review: a message still being opened isn't dropped to make room, so its
+    /// opening is kept.
+    #[test]
+    fn a_message_being_opened_is_not_dropped_for_room() {
+        let cache = Arc::new(Cache::default());
+        let count = Arc::new(AtomicUsize::new(0));
+        let now = Instant::now();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let slow = {
+            let (cache, count) = (Arc::clone(&cache), Arc::clone(&count));
+            std::thread::spawn(move || {
+                read(&cache, 1, source(7), now, &count);
+                // Opened while 1 was: started first, so the least recently used.
+                cache.get_or_open(
+                    ("a".into(), 9),
+                    source(7),
+                    now,
+                    cache.closes_so_far(),
+                    || {
+                        let _ = started_tx.send(());
+                        let _ = go_rx.recv();
+                        Some(opened(pgp::Encryption::Decrypted, b"slow"))
+                    },
+                );
+            })
+        };
+        started_rx.recv().expect("opening");
+        for id in 2..=5 {
+            read(&cache, id, source(7), now, &count);
+        }
+        go_tx.send(()).expect("go");
+        slow.join().expect("thread");
+        let opened_9 = cache.get_or_open(("a".into(), 9), source(7), now, 0, || {
+            count.fetch_add(100, Ordering::SeqCst);
+            None
+        });
+        assert!(opened_9.is_some(), "9 was kept");
+        assert!(count.load(Ordering::SeqCst) < 100);
     }
 
     /// #1514 review: a read whose result isn't kept doesn't push a kept one out.
@@ -468,12 +584,18 @@ mod tests {
             read(&cache, id, source(7), now, &count);
         }
         for id in 5..=8 {
-            cache.get_or_open(("a".into(), id), source(7), now, || {
-                Some(opened(
-                    pgp::Encryption::CannotDecrypt(pgp::CannotDecrypt::AuthenticationRequired),
-                    b"",
-                ))
-            });
+            cache.get_or_open(
+                ("a".into(), id),
+                source(7),
+                now,
+                cache.closes_so_far(),
+                || {
+                    Some(opened(
+                        pgp::Encryption::CannotDecrypt(pgp::CannotDecrypt::AuthenticationRequired),
+                        b"",
+                    ))
+                },
+            );
         }
         for id in 1..=4 {
             read(&cache, id, source(7), now, &count);
@@ -507,15 +629,27 @@ mod tests {
                 b"",
             ))
         };
-        cache.get_or_open(("a".into(), 1), source(7), now, needs_unlock);
-        cache.get_or_open(("a".into(), 1), source(7), now, needs_unlock);
+        cache.get_or_open(
+            ("a".into(), 1),
+            source(7),
+            now,
+            cache.closes_so_far(),
+            needs_unlock,
+        );
+        cache.get_or_open(
+            ("a".into(), 1),
+            source(7),
+            now,
+            cache.closes_so_far(),
+            needs_unlock,
+        );
         assert_eq!(count.load(Ordering::SeqCst), 2);
         let none = || {
             count.fetch_add(1, Ordering::SeqCst);
             None
         };
-        cache.get_or_open(("a".into(), 2), source(7), now, none);
-        cache.get_or_open(("a".into(), 2), source(7), now, none);
+        cache.get_or_open(("a".into(), 2), source(7), now, cache.closes_so_far(), none);
+        cache.get_or_open(("a".into(), 2), source(7), now, cache.closes_so_far(), none);
         assert_eq!(count.load(Ordering::SeqCst), 4);
         // A failure the user can't fix by unlocking is kept for the view.
         let other_key = || {
@@ -525,8 +659,20 @@ mod tests {
                 b"",
             ))
         };
-        cache.get_or_open(("a".into(), 3), source(7), now, other_key);
-        cache.get_or_open(("a".into(), 3), source(7), now, other_key);
+        cache.get_or_open(
+            ("a".into(), 3),
+            source(7),
+            now,
+            cache.closes_so_far(),
+            other_key,
+        );
+        cache.get_or_open(
+            ("a".into(), 3),
+            source(7),
+            now,
+            cache.closes_so_far(),
+            other_key,
+        );
         assert_eq!(count.load(Ordering::SeqCst), 5);
     }
 }
