@@ -346,6 +346,56 @@ fn structure_names_leave_out_pgp_protocol_parts() {
     assert_eq!(plain_names(encrypted), ["third.pdf"]);
 }
 
+/// The paperclip (`has_attachment`) of `structure`.
+fn paperclip(structure: &str) -> Option<bool> {
+    let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {structure})\r\n");
+    let Untagged::Fetch(d) = fetch(&line) else {
+        panic!("expected FETCH: {structure}");
+    };
+    d.has_attachment
+}
+
+/// #1681: the paperclip comes from a part's disposition at its RFC 9051 §9
+/// place. A language, location or extension list, or an attached
+/// message's envelope, that starts with `ATTACHMENT` is not it.
+#[test]
+fn paperclip_is_read_from_the_disposition_at_its_place() {
+    let body = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)";
+    let mixed = |part: &str| format!("({body}{part} \"MIXED\")");
+    let none = [
+        // 1: disposition NIL, the language list looks like one.
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL NIL (\"ATTACHMENT\") NIL)",
+        // 2: a body-extension after a NIL or INLINE disposition.
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL NIL NIL NIL (\"ATTACHMENT\" NIL))",
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"INLINE\" NIL) NIL NIL (\"ATTACHMENT\" NIL))",
+        // 3: an attached message whose envelope starts with the atom.
+        "(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (ATTACHMENT NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) 1 NIL (\"INLINE\" NIL) NIL)",
+        "(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (ATTACHMENT NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) 1)",
+        // No extension data at all.
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4)",
+    ];
+    let some = [
+        // 4: an ordinary disposition on a basic, a TEXT and a MESSAGE/RFC822 part.
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL)",
+        "(\"TEXT\" \"CSV\" NIL NIL NIL \"7BIT\" 1 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.csv\")) NIL)",
+        "(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.eml\")) NIL)",
+        // Any case.
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"attachment\" NIL) NIL)",
+    ];
+    // Every case is checked before failing, so a failure lists them all.
+    let wrong: Vec<String> = none
+        .iter()
+        .map(|p| (p, false))
+        .chain(some.iter().map(|p| (p, true)))
+        .flat_map(|(p, want)| [(p.to_string(), want), (mixed(p), want)])
+        .filter_map(|(s, want)| {
+            let got = paperclip(&s);
+            (got != Some(want)).then(|| format!("{s}: got {got:?}, want {want}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn malformed_envelope_or_structure_is_flagged_with_its_uid() {
     for bad in [

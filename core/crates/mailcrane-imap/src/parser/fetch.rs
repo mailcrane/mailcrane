@@ -184,6 +184,18 @@ enum Disposition {
     Other,
 }
 
+impl Disposition {
+    /// The type of a `body-fld-dsp` read at its place, if there is one.
+    fn of(disposition: Option<&[Value]>) -> Self {
+        match disposition.and_then(|d| d.first()) {
+            None => Self::None,
+            Some(k) if k.text_is("INLINE") => Self::Inline,
+            Some(k) if k.text_is("ATTACHMENT") => Self::Attachment,
+            Some(_) => Self::Other,
+        }
+    }
+}
+
 /// Whether the full parse files a part as a non-inline attachment, the
 /// parts whose names it indexes (#1441). This is mail-parser 1.0.2's rule
 /// (`parser/classify.rs`: `Container::rfc8621_lists` picks the attachments,
@@ -228,12 +240,7 @@ impl Found {
         if self.names.len() >= MAX_ATTACHMENT_NAMES || place.protocol {
             return;
         }
-        let kind = match disposition.and_then(|d| d.first()) {
-            None => Disposition::None,
-            Some(k) if k.text_is("INLINE") => Disposition::Inline,
-            Some(k) if k.text_is("ATTACHMENT") => Disposition::Attachment,
-            Some(_) => Disposition::Other,
-        };
+        let kind = Disposition::of(disposition);
         let filename = named_params(disposition.and_then(|d| d.get(1)), "filename");
         let name = named_params(items.get(2), "name");
         // As the full parse: the disposition's filename when it has one,
@@ -368,10 +375,6 @@ fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Re
         if !matches!(items.get(1), Some(Value::Text(_))) {
             return Err(());
         }
-        found.attached |= items.iter().skip(7).any(|item| match item {
-            Value::List(d) => d.first().is_some_and(|k| k.text_is("ATTACHMENT")),
-            _ => false,
-        });
         // The disposition (`body-fld-dsp`, RFC 9051 §9, `body-ext-1part`)
         // at its place: after the seven basic fields, the type's own ones
         // (TEXT's lines; MESSAGE/RFC822's envelope, body and lines) and the
@@ -393,6 +396,9 @@ fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Re
             }
             _ => None,
         };
+        // The paperclip: a part marked `ATTACHMENT` there (#1681), whatever
+        // the full parse files.
+        found.attached |= Disposition::of(disposition) == Disposition::Attachment;
         found.keep_name(items, disposition, place);
         Ok(())
     }
