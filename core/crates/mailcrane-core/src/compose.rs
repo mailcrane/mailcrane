@@ -364,7 +364,8 @@ fn all_attachments(
             // A file the user attached as well (saved from the original, say) goes once
             // (#1444): the forwarded files show only as a line in compose, not as chips the
             // user could see it among. Same bytes is the same file, whatever its name.
-            if out[..picked].iter().any(|own| own.bytes == a.bytes) {
+            // An empty file is no proof of anything, so it always goes.
+            if !a.bytes.is_empty() && out[..picked].iter().any(|own| own.bytes == a.bytes) {
                 continue;
             }
             out.push(mailcrane_mime::OutgoingAttachment {

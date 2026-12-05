@@ -1963,9 +1963,31 @@ class ComposeViewModelTest {
             vm.state.value.attachments
                 .map { it.filename },
         )
+        // Two empty files are two files.
+        vm.addAttachments(picked(file("empty.txt", 0), file("placeholder.log", 0)))
+        assertEquals(5, vm.state.value.attachments.size)
+        assertNull(vm.state.value.attachNotice)
         vm.onRecipientInput(RecipientField.TO, "bob@example.net,")
         vm.send()
-        assertEquals(3, core.sent?.attachments?.size)
+        assertEquals(5, core.sent?.attachments?.size)
+    }
+
+    @Test
+    fun aBannerThatMarkedNoAddressStaysThroughOtherEdits() {
+        // #1461 review: only an edit that fixes the last bad address clears it.
+        val core = FakeCore()
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net, carol@example.com,")
+        core.outcome =
+            {
+                throw SendFailure.InvalidRecipients(
+                    listOf(RecipientError(RecipientField.TO, 9u, RecipientProblem.INVALID_DOMAIN)),
+                )
+            }
+        vm.send()
+        assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
+        vm.removeRecipient(RecipientField.TO, 1)
+        assertEquals(ComposeError.INVALID_RECIPIENTS, vm.state.value.error)
     }
 
     @Test

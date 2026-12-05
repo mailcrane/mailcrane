@@ -646,8 +646,8 @@ class ComposeViewModel
         }
 
         private fun chipsOf(entries: List<String>): RecipientFieldState =
-            RecipientFieldState(
-                chips = entries.flatMap { entry -> parse(entry, whole = true)?.entries?.map { it.toChip() }.orEmpty() },
+            RecipientFieldState().withChips(
+                entries.flatMap { entry -> parse(entry, whole = true)?.entries?.map { it.toChip() }.orEmpty() },
             )
 
         /** Picks the sender, swapping in its signature if the old one wasn't edited. */
@@ -733,7 +733,7 @@ class ComposeViewModel
          * wasn't attached (#1315): those [picked] refused already, and any that would take the attachments over
          * [MAX_ATTACHMENT_BYTES] together, so the person learns it now rather than at Send. A forward's attachments
          * are added by the core at send time and their size isn't known here, so they don't count. A file with the
-         * same contents as one already attached isn't attached again (#1442). A pick replaces the last notice; a
+         * same (non-empty) contents as one already attached isn't attached again (#1442). A pick replaces the last notice; a
          * cancelled one (nothing picked) changes nothing.
          */
         fun addAttachments(picked: PickedFiles) {
@@ -745,7 +745,7 @@ class ComposeViewModel
                 val refused = picked.refused.toMutableList()
                 for (file in picked.files) {
                     val size = file.bytes.size.toLong()
-                    if ((s.attachments + added).any { it.bytes.contentEquals(file.bytes) }) {
+                    if (size > 0 && (s.attachments + added).any { it.bytes.contentEquals(file.bytes) }) {
                         // The same file again (#1442): one copy goes, and the notice says why there's no second.
                         refused += RefusedFile(file.filename, RefusedReason.ALREADY_ATTACHED, size)
                     } else if (total + size > MAX_ATTACHMENT_BYTES) {
@@ -1216,9 +1216,13 @@ class ComposeViewModel
                         RecipientField.CC -> s.copy(cc = change(s.cc))
                         RecipientField.BCC -> s.copy(bcc = change(s.bcc))
                     }
-                // The "some addresses aren't valid" banner goes once none is left (#1461), rather than at the next Send.
-                if (edited.error == ComposeError.INVALID_RECIPIENTS && edited.allAddressesValid()) {
-                    edited.copy(error = null)
+                // The "some addresses aren't valid" banner goes once the bad ones are fixed (#1461), rather than at the
+                // next Send. Only when this edit fixed the last: a server's banner that marked no chip stays.
+                if (edited.error == ComposeError.INVALID_RECIPIENTS &&
+                    !s.allAddressesValid() &&
+                    edited.allAddressesValid()
+                ) {
+                    edited.copy(error = null, errorAddresses = emptyList())
                 } else {
                     edited
                 }
@@ -1234,8 +1238,10 @@ class ComposeViewModel
 
         /**
          * [added] after the chips already here, without an address the field already has (#1445): typed twice,
-         * typed then picked, or twice in one paste. Addresses compare ignoring case. A chip with a problem is
-         * always kept, so the person sees what they typed.
+         * typed then picked, or twice in one paste. Addresses compare ignoring case, local part included: RFC 5321
+         * §2.4 lets a server tell them apart, but in practice none does, and a re-typed capital is far likelier than
+         * two mailboxes that differ only by case. A chip with a problem is always kept, so the person sees what
+         * they typed.
          */
         private fun RecipientFieldState.withChips(added: List<RecipientChip>): RecipientFieldState {
             val seen = chips.filter { it.isValid }.mapTo(mutableSetOf()) { it.email.lowercase() }
