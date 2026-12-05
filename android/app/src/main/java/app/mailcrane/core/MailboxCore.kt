@@ -375,6 +375,11 @@ class UniffiMailboxCore(
 
     override suspend fun ackNewMail(mail: List<NewMailNotification>) = withContext(io) { engine.ackNewMail(mail) }
 
+    override suspend fun noLongerNew(shown: List<ShownNotification>): List<ShownNotification> =
+        withContext(io) {
+            engine.noLongerNew(shown)
+        }
+
     override suspend fun applyAction(
         messageId: Long,
         action: MessageAction,

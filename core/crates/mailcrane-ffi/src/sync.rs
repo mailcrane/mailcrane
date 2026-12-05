@@ -164,6 +164,20 @@ const SERVER_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 /// How many stored copies [`SyncEngine::fetch_body_following`] tries.
 const MAX_FOLLOW_TRIES: usize = 5;
 
+/// How many shown notifications [`SyncEngine::no_longer_new`] looks at
+/// (#1454): Android shows about 50 per app, so this is never reached in
+/// practice. Those past it are kept, never withdrawn on a guess.
+const MAX_STILL_NEW: usize = 500;
+
+/// A new-mail notification the app shows, named by its account and the key
+/// [`NewMailNotification::key`] gave it (#1454, #1548): stable when the
+/// message's row changes, as it does when its folder is downloaded again.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ShownNotification {
+    pub account_id: i64,
+    pub key: String,
+}
+
 /// What [`SyncEngine::fetch_body_following`] opened (#986).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FollowedBody {
@@ -972,6 +986,31 @@ impl SyncEngine {
                 .map(|m| (mailcrane_store::AccountId(m.account_id), m.key.as_str())),
         )
         .map_err(|_| failed(events::SyncErrorKind::Storage))
+    }
+
+    /// Of the new-mail notifications the app shows, the ones whose message
+    /// is known to be no longer new (#1454), in the order given: every stored
+    /// copy in its account is read, deleted, hidden, a draft, snoozed or out
+    /// of the inbox. The app withdraws these. A key with no stored copy is
+    /// never returned (#1548: its folder may be downloaded again), and only
+    /// the first [`MAX_STILL_NEW`] are looked at, so nothing is withdrawn on
+    /// a guess. Reads only the local database.
+    pub fn no_longer_new(
+        &self,
+        shown: Vec<ShownNotification>,
+    ) -> Result<Vec<ShownNotification>, SyncFailure> {
+        let looked: Vec<&ShownNotification> = shown.iter().take(MAX_STILL_NEW).collect();
+        let keys: Vec<(mailcrane_store::AccountId, &str)> = looked
+            .iter()
+            .map(|n| (mailcrane_store::AccountId(n.account_id), n.key.as_str()))
+            .collect();
+        let store = self.open_store()?;
+        let gone = mailcrane_core::notify::no_longer_new(&store, &keys)
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+        Ok(gone
+            .into_iter()
+            .filter_map(|i| looked.get(i).map(|n| (*n).clone()))
+            .collect())
     }
 
     /// Syncs every account's inbox, stopping before `deadline_seconds` have
