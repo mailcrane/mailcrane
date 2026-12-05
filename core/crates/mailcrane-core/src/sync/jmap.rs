@@ -711,7 +711,16 @@ impl<'a> JmapSyncer<'a> {
         // A mailbox keeps its id through a rename or a move, and a deleted
         // one's id is never listed again (RFC 8621 §2): the folders follow
         // the ids, not the paths (#1431).
+        let before: HashMap<FolderId, String> = self
+            .store
+            .list_folders(self.account)?
+            .into_iter()
+            .map(|f| (f.id, f.details.remote_name))
+            .collect();
         let applied = self.store.apply_jmap_mailboxes(self.account, &rows)?;
+        for folder in merged_by_a_slash(&rows, &applied.ids, &before) {
+            self.forget_and_report(folder)?;
+        }
         // Only once the list is saved: a failure asks for it again.
         self.store.set_jmap_state(self.account, MAILBOX, &state)?;
         for folder in applied.removed.iter().chain(&applied.renamed) {
@@ -1324,28 +1333,35 @@ impl<'a> JmapSyncer<'a> {
         // Everything is read again: nothing is held back any more (#841 review).
         self.store.clear_held_syncs(&self.held_scope())?;
         for (folder, _) in self.store.jmap_mailboxes(self.account)? {
-            let dropped = self.store.forget_folder(folder)?;
-            self.listener
-                .on_event(CoreEvent::MessagesChanged { folder_id: folder });
-            // Its queued changes were keyed by the rows just forgotten (#517).
-            for op in dropped {
-                let Some(action) = crate::actions::user_action(op.kind) else {
-                    continue;
-                };
-                tracing::warn!(
-                    folder = folder.0,
-                    kind = ?op.kind,
-                    "queued action dropped: the folder was refreshed from the server"
-                );
-                self.listener.on_event(CoreEvent::ActionFailed {
-                    account_id: self.account,
-                    action,
-                    message_ids: op.message_ids,
-                    reason: crate::events::SyncErrorKind::FolderReset,
-                });
-            }
+            self.forget_and_report(folder)?;
         }
         self.store.clear_jmap_state(self.account, EMAIL)?;
+        Ok(())
+    }
+
+    /// Forgets `folder`'s emails, so it fills again on its next sync, and
+    /// tells the user of the queued actions that went with them.
+    fn forget_and_report(&self, folder: FolderId) -> Result<(), SyncError> {
+        let dropped = self.store.forget_folder(folder)?;
+        self.listener
+            .on_event(CoreEvent::MessagesChanged { folder_id: folder });
+        // Its queued changes were keyed by the rows just forgotten (#517).
+        for op in dropped {
+            let Some(action) = crate::actions::user_action(op.kind) else {
+                continue;
+            };
+            tracing::warn!(
+                folder = folder.0,
+                kind = ?op.kind,
+                "queued action dropped: the folder was refreshed from the server"
+            );
+            self.listener.on_event(CoreEvent::ActionFailed {
+                account_id: self.account,
+                action,
+                message_ids: op.message_ids,
+                reason: crate::events::SyncErrorKind::FolderReset,
+            });
+        }
         Ok(())
     }
 
@@ -1451,13 +1467,60 @@ fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The folders that may hold two mailboxes' mail since before #1434, when
+/// paths joined raw names: a mailbox named `a/b` and the child `b` of `a`
+/// shared one `a/b` folder. That happens on the first refresh after the
+/// upgrade, when such a mailbox's folder is new or leaves the unescaped
+/// path, while another listed mailbox is at that path: both folders that
+/// existed `before` (folder → path) are returned, to fill again from the
+/// server.
+fn merged_by_a_slash(
+    rows: &[(String, NewFolder)],
+    ids: &[(String, FolderId)],
+    before: &HashMap<FolderId, String>,
+) -> BTreeSet<FolderId> {
+    let folder_of: HashMap<&str, FolderId> = ids.iter().map(|(id, f)| (id.as_str(), *f)).collect();
+    let at_path: HashMap<&str, FolderId> = rows
+        .iter()
+        .filter_map(|(id, f)| Some((f.remote_name.as_str(), *folder_of.get(id.as_str())?)))
+        .collect();
+    let mut merged = BTreeSet::new();
+    for (id, f) in rows {
+        let Some(&folder) = folder_of.get(id.as_str()) else {
+            continue;
+        };
+        let raw = jmap_path_names(&f.remote_name).join("/");
+        if raw == f.remote_name {
+            continue;
+        }
+        if before.get(&folder).is_some_and(|old| *old != raw) {
+            continue;
+        }
+        let Some(&other) = at_path.get(raw.as_str()) else {
+            continue;
+        };
+        for found in [folder, other] {
+            if before.contains_key(&found) {
+                merged.insert(found);
+            }
+        }
+    }
+    merged
+}
+
 /// A mailbox name as one segment of a folder path (#1434): `%` becomes
 /// `%25`, then `/` becomes `%2F`, so a name holding `/` never reads as a
-/// parent and child. A JMAP name may hold any character (RFC 8621 §2); the
-/// path is ours, so the name shown stays the server's.
+/// parent and child, and NUL becomes `%00`, so no path holds one: the store
+/// uses such paths while it renames folders. A JMAP name may hold any
+/// character (RFC 8621 §2); the path is ours, so the name shown stays the
+/// server's.
 fn escape_segment(name: &str) -> Cow<'_, str> {
-    if name.contains(['%', '/']) {
-        Cow::Owned(name.replace('%', "%25").replace('/', "%2F"))
+    if name.contains(['%', '/', '\0']) {
+        Cow::Owned(
+            name.replace('%', "%25")
+                .replace('/', "%2F")
+                .replace('\0', "%00"),
+        )
     } else {
         Cow::Borrowed(name)
     }
@@ -1470,7 +1533,7 @@ pub fn jmap_path_names(path: &str) -> Vec<Cow<'_, str>> {
 }
 
 /// The mailbox name of one path segment: [`escape_segment`] undone. A `%`
-/// that doesn't start `%25` or `%2F` stays as it is.
+/// that doesn't start `%25`, `%2F` or `%00` stays as it is.
 fn unescape_segment(segment: &str) -> Cow<'_, str> {
     if !segment.contains('%') {
         return Cow::Borrowed(segment);
@@ -1484,6 +1547,9 @@ fn unescape_segment(segment: &str) -> Cow<'_, str> {
             rest = after;
         } else if let Some(after) = tail.strip_prefix("2F") {
             out.push('/');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("00") {
+            out.push('\0');
             rest = after;
         } else {
             out.push('%');
@@ -1509,6 +1575,7 @@ mod path_tests {
             ("//", "%2F%2F"),
             ("/a/", "%2Fa%2F"),
             ("%2F", "%252F"),
+            ("\0jmap-rename-7", "%00jmap-rename-7"),
             ("Work", "Work"),
             ("Ünïcode", "Ünïcode"),
         ] {
@@ -1520,9 +1587,9 @@ mod path_tests {
 
     proptest! {
         #[test]
-        fn escaping_round_trips_and_never_holds_a_slash(s in "[/%2F5éж]{0,12}") {
+        fn escaping_round_trips_and_never_holds_a_slash(s in "[/%2F05éж\0]{0,12}") {
             let escaped = escape_segment(&s);
-            prop_assert!(!escaped.contains('/'));
+            prop_assert!(!escaped.contains(['/', '\0']));
             prop_assert_eq!(unescape_segment(&escaped), s.as_str());
         }
     }

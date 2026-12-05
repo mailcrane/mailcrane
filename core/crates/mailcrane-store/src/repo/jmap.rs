@@ -143,8 +143,12 @@ impl Store {
     /// new path and name; a mapped folder whose id isn't listed any more is
     /// removed as [`Store::delete_folder`] does. A listed id with no folder
     /// yet takes the folder at its path, if that one has no mailbox, or a new
-    /// one. A folder with no mailbox that isn't listed is left alone. Only
-    /// the first row of a mailbox id or of a path counts.
+    /// one. A folder with no mailbox that isn't listed is left alone, unless
+    /// a mailbox is renamed to its path: then it goes, as the renamed
+    /// folder holds the mailbox's mail. Only the first row of a mailbox id
+    /// counts, and of a path; a mailbox whose path an earlier row took keeps
+    /// its folder as it is. A row whose path holds a NUL is skipped: the
+    /// renames use such paths.
     ///
     /// The removals come first, so a mailbox re-created under a deleted one's
     /// name gets a fresh folder, then the renames, in two steps, so mailboxes
@@ -156,14 +160,18 @@ impl Store {
         rows: &[(String, NewFolder)],
     ) -> Result<JmapMailboxesApplied, StoreError> {
         let tx = self.write_tx()?;
-        // Only the first row of a mailbox id or a path counts.
+        // Only the first row of a mailbox id counts. Every listed id keeps
+        // its folder; only the first row of a path is saved.
         let mut seen_ids = HashSet::new();
-        let mut seen_paths = HashSet::new();
-        let rows: Vec<&(String, NewFolder)> = rows
+        let listed: Vec<&(String, NewFolder)> = rows
             .iter()
-            .filter(|(id, f)| {
-                seen_ids.insert(id.as_str()) && seen_paths.insert(f.remote_name.as_str())
-            })
+            .filter(|(id, f)| !f.remote_name.contains('\0') && seen_ids.insert(id.as_str()))
+            .collect();
+        let mut seen_paths = HashSet::new();
+        let rows: Vec<&(String, NewFolder)> = listed
+            .iter()
+            .copied()
+            .filter(|(_, f)| seen_paths.insert(f.remote_name.as_str()))
             .collect();
         // The mapped folders: (folder, mailbox id, path), oldest first.
         let mapped: Vec<(FolderId, String, String)> = {
@@ -176,22 +184,18 @@ impl Store {
             })?;
             found.collect::<Result<_, _>>()?
         };
-        // Each listed id keeps one folder: the one already at its new path,
-        // else the oldest. Any other folder of that id (left by a rename
-        // before #1431) and every folder of an id gone from the list go.
+        // Each listed id keeps its oldest folder: the user's rules, queued
+        // moves and sync history point at it. Any other folder of that id
+        // (left by a rename before #1431) and every folder of an id gone
+        // from the list go.
         let mut keep: HashMap<&str, FolderId> = HashMap::new();
-        for (id, f) in &rows {
-            let mut mine = mapped.iter().filter(|(_, m, _)| m == id).peekable();
-            let first = mine.peek().map(|(folder, _, _)| *folder);
-            let at_path = mine
-                .find(|(_, _, p)| *p == f.remote_name)
-                .map(|(folder, _, _)| *folder);
-            if let Some(folder) = at_path.or(first) {
-                keep.insert(id.as_str(), folder);
+        for (id, _) in &listed {
+            if let Some((folder, _, _)) = mapped.iter().find(|(_, m, _)| m == id) {
+                keep.insert(id.as_str(), *folder);
             }
         }
         let kept: HashSet<FolderId> = keep.values().copied().collect();
-        let removed: Vec<FolderId> = mapped
+        let mut removed: Vec<FolderId> = mapped
             .iter()
             .map(|(folder, _, _)| *folder)
             .filter(|folder| !kept.contains(folder))
@@ -200,10 +204,8 @@ impl Store {
         for folder in &removed {
             dropped.extend(self.remove_folder(&tx, *folder)?.unwrap_or_default());
         }
-        // A move whose own folder went too has no messages left to show.
-        dropped.retain(|op| !removed.contains(&op.folder_id));
-        // Renames: every moving folder first steps aside to a path no
-        // mailbox can have (it holds a NUL), then takes its new one below.
+        // Renames: every moving folder first steps aside to a path no row
+        // has (it holds a NUL), then takes its new one below.
         let mut renamed = Vec::new();
         for (id, f) in &rows {
             let Some(folder) = keep.get(id.as_str()) else {
@@ -220,6 +222,31 @@ impl Store {
                 renamed.push(*folder);
             }
         }
+        // A folder still at a renamed one's new path is no listed mailbox's
+        // (one with no mailbox, or one whose path an earlier row took): the
+        // renamed folder holds that mailbox's mail, so it goes, rather than
+        // failing every refresh on the path (#1431 review).
+        for (id, f) in &rows {
+            let Some(folder) = keep.get(id.as_str()) else {
+                continue;
+            };
+            if !renamed.contains(folder) {
+                continue;
+            }
+            let in_the_way: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM folders WHERE account_id = ?1 AND remote_name = ?2",
+                    params![account.0, f.remote_name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(other) = in_the_way.map(FolderId) {
+                dropped.extend(self.remove_folder(&tx, other)?.unwrap_or_default());
+                removed.push(other);
+            }
+        }
+        // A move whose own folder went too has no messages left to show.
+        dropped.retain(|op| !removed.contains(&op.folder_id));
         let mut ids = Vec::with_capacity(rows.len());
         for (id, f) in &rows {
             let folder = match keep.get(id.as_str()) {

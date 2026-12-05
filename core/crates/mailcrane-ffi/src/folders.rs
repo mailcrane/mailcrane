@@ -195,13 +195,12 @@ fn list_folders_with(
     let mut rows = Vec::with_capacity(folders.len());
     // Shown without the personal namespace prefix (#325), as the folder
     // list suggests it; nothing is asked of the server here.
-    let namespace = imap_namespace(&store, &folders);
-    let jmap = matches!(
-        store
-            .account_protocol(AccountId(account_id))
-            .map_err(|_| storage())?,
-        Some(mailcrane_store::Protocol::Jmap { .. })
-    );
+    let jmap = is_jmap(&store, AccountId(account_id));
+    let namespace = if jmap {
+        None
+    } else {
+        folder_admin::derive_namespace(&folders)
+    };
     let arranged = arrange(&folders, namespace.as_deref(), jmap);
     let mut looks = Vec::with_capacity(arranged.len());
     for (folder, place) in arranged {
@@ -209,7 +208,7 @@ fn list_folders_with(
         looks.push(Look::of(folder, &place));
         rows.push(FolderSummary {
             id: folder.id.0,
-            display_name: shown_name(folder, &place.name),
+            display_name: shown_name(&place),
             role: FolderRole::of(&folder.details),
             can_take_moves: folder.details.virtual_role.is_none(),
             depth: place.depth,
@@ -254,7 +253,7 @@ impl Look {
         let (key, spelled) = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
             ("inbox".to_owned(), "inbox".to_owned())
         } else {
-            let name = shown_name(folder, &place.name);
+            let name = shown_name(place);
             (look_key(&name), spelling_key(&name))
         };
         Self {
@@ -506,13 +505,13 @@ fn with_dashes(name: &str, rounds: usize) -> String {
     out
 }
 
-/// The name `list_folders` shows for `folder` at its place: `name`
-/// cleaned ([`folder_name_line`]), or, when nothing is left of it, the
-/// server's encoded name, which is printable ASCII, so the row isn't blank.
-fn shown_name(folder: &Folder, name: &str) -> String {
-    let shown = folder_name_line(name);
+/// The name `list_folders` shows for a folder at `place`: its name
+/// cleaned ([`folder_name_line`]), or, when nothing is left of it,
+/// [`Place::fallback`], so the row isn't blank.
+fn shown_name(place: &Place) -> String {
+    let shown = folder_name_line(&place.name);
     if shown.trim().is_empty() {
-        folder_name_line(&folder.details.remote_name)
+        folder_name_line(&place.fallback)
     } else {
         shown
     }
@@ -607,6 +606,30 @@ struct Place {
     depth: u32,
     name: String,
     parent: Vec<String>,
+    /// Shown when nothing is left of `name` once cleaned: the server's
+    /// encoded name, printable ASCII for IMAP; for JMAP, the folder's own
+    /// escaped segment, not its whole path (#1434 review).
+    fallback: String,
+}
+
+/// The fallback name of `folder` ([`Place::fallback`]).
+fn fallback_name(folder: &Folder, jmap: bool) -> String {
+    let remote = folder.details.remote_name.as_str();
+    if jmap {
+        if let Some(leaf) = remote.rsplit('/').next().filter(|l| !l.is_empty()) {
+            return leaf.to_owned();
+        }
+    }
+    remote.to_owned()
+}
+
+/// Whether `account` is a JMAP one. An unreadable protocol counts as not,
+/// as [`imap_namespace`] reads it, so the list still shows.
+fn is_jmap(store: &Store, account: AccountId) -> bool {
+    matches!(
+        store.account_protocol(account),
+        Ok(Some(mailcrane_store::Protocol::Jmap { .. }))
+    )
 }
 
 /// The folder's decoded path split at its delimiter. A JMAP folder shows
@@ -669,6 +692,7 @@ fn arrange<'a>(
                 depth: 0,
                 name,
                 parent: Vec::new(),
+                fallback: fallback_name(f, jmap),
             },
         ));
     }
@@ -688,8 +712,16 @@ fn arrange<'a>(
             .copied()
             .unwrap_or(0)
             .max(namespace_levels(f, namespace));
-        let delimiter = f.details.delimiter.as_deref().unwrap_or_default();
-        let name = path.get(start..).map(|rest| rest.join(delimiter));
+        // A JMAP folder is labelled by its own name only: its path is
+        // mailbox names joined with `/`, and a name can hold `/` itself, so
+        // a joined label (`Inbox/a/b` under a standard Inbox) would be as
+        // ambiguous as the paths before #1434.
+        let name = if jmap {
+            None
+        } else {
+            let delimiter = f.details.delimiter.as_deref().unwrap_or_default();
+            path.get(start..).map(|rest| rest.join(delimiter))
+        };
         let name = name
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| f.details.display_name.clone());
@@ -704,6 +736,7 @@ fn arrange<'a>(
                 depth,
                 name,
                 parent,
+                fallback: fallback_name(f, jmap),
             },
         ));
     }
@@ -729,9 +762,10 @@ fn by_path(a: &Folder, b: &Folder, jmap: bool) -> Ordering {
 /// local accounts. JMAP has none (its Inbox is stored as `Inbox`).
 fn imap_namespace(store: &Store, folders: &[Folder]) -> Option<String> {
     let account = folders.first()?.details.account_id;
-    match store.account_protocol(account) {
-        Ok(Some(mailcrane_store::Protocol::Jmap { .. })) => None,
-        _ => folder_admin::derive_namespace(folders),
+    if is_jmap(store, account) {
+        None
+    } else {
+        folder_admin::derive_namespace(folders)
     }
 }
 
@@ -1403,8 +1437,21 @@ mod tests {
         child.display_name = "b".into();
         let mut slashed = folder(account, "a%2Fb", None);
         slashed.display_name = "a/b".into();
+        // Children of the standard Inbox, which isn't indented over them,
+        // show their own names, not "Inbox/..." (#1434 review).
+        let mut receipts = folder(account, "Inbox/Receipts", None);
+        receipts.display_name = "Receipts".into();
+        let mut under_inbox = folder(account, "Inbox/x%2Fy", None);
+        under_inbox.display_name = "x/y".into();
         store
-            .upsert_folders(&[folder(account, "a", None), child, slashed])
+            .upsert_folders(&[
+                folder(account, "Inbox", Some(StoreRole::Inbox)),
+                folder(account, "a", None),
+                child,
+                slashed,
+                receipts,
+                under_inbox,
+            ])
             .expect("folders");
         drop(store);
 
@@ -1412,9 +1459,12 @@ mod tests {
         assert_eq!(
             names_and_depths(&rows),
             [
+                ("Inbox".to_string(), 0),
                 ("a".to_string(), 0),
                 ("b".to_string(), 1),
-                ("a/b".to_string(), 0)
+                ("a/b".to_string(), 0),
+                ("Receipts".to_string(), 0),
+                ("x/y".to_string(), 0)
             ]
         );
     }
