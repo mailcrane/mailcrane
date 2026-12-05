@@ -148,13 +148,9 @@ fn prepare(
         folder.details.account_id,
         header.details.date,
     );
-    // A forward takes the original's attachments along (M2-04); they are
-    // read from its stored body when sending.
-    let has_attachments = parsed
-        .attachments
-        .iter()
-        .any(|a| a.disposition == mailcrane_mime::Disposition::Attachment);
-    if kind == ReplyKind::Forward && has_attachments {
+    // A forward takes the original's attachments along (M2-04): the files the
+    // reader lists (#1405), read from its stored body when sending.
+    if kind == ReplyKind::Forward && !mailcrane_mime::listed_part_ids(&raw, &parsed).is_empty() {
         draft.forward_attachments_of = Some(message);
     }
     if encrypted {
@@ -163,7 +159,7 @@ fn prepare(
         // Its files are only readable decrypted: a forward carries them in
         // the draft, never read from the stored ciphertext when it's sent.
         if let (ReplyKind::Forward, Some(inner)) = (kind, inner) {
-            draft.attachments = mailcrane_mime::attachments_of(inner)
+            draft.attachments = mailcrane_mime::listed_attachments_of(inner)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|a| mailcrane_mime::OutgoingAttachment {

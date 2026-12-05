@@ -387,3 +387,72 @@ fn a_plain_draft_has_no_attachments() {
         .is_empty());
     assert!(!String::from_utf8_lossy(&built.raw).contains("multipart"));
 }
+
+/// #1405: a forward takes the files the reader lists. An inline PDF is listed, so it goes; an
+/// image the HTML shows is not, nor is a signature, so a message with only those has nothing to
+/// forward.
+#[test]
+fn forwarding_takes_what_the_reader_lists() {
+    let (store, _, folder) = setup();
+    let inline_pdf = [
+        "From: bob@example.net",
+        "To: alice@example.org",
+        "Subject: Files",
+        "MIME-Version: 1.0",
+        "Content-Type: multipart/related; boundary=\"b\"",
+        "",
+        "--b",
+        "Content-Type: text/html",
+        "",
+        "<p><img src=\"cid:logo@example.net\"> The plan is attached.</p>",
+        "--b",
+        "Content-Type: image/png",
+        "Content-ID: <logo@example.net>",
+        "Content-Disposition: inline; filename=logo.png",
+        "",
+        "PNG",
+        "--b",
+        "Content-Type: application/pdf",
+        "Content-ID: <plan@example.net>",
+        "Content-Disposition: inline; filename=plan.pdf",
+        "",
+        "%PDF-1.7 fake",
+        "--b--",
+        "",
+    ]
+    .join("\r\n");
+    let id = stored(&store, folder, inline_pdf.as_bytes());
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    assert_eq!(draft.forward_attachments_of, Some(id));
+    draft.to = vec!["carol@example.com".into()];
+    let built = build_for_sending(&store, &draft).expect("build");
+    let names: Vec<Option<String>> = parse_message(&built.raw)
+        .expect("parse")
+        .attachments
+        .into_iter()
+        .map(|a| a.filename)
+        .collect();
+    assert_eq!(names, [Some("plan.pdf".into())]);
+
+    let only_logo = std::fs::read(format!(
+        "{}/../../../tests/fixtures/mime/inline-cid-only.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
+    let id = stored(&store, folder, &only_logo);
+    let draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    assert_eq!(draft.forward_attachments_of, None);
+
+    // A signature is PGP/MIME's own part (#1427), never listed, so never forwarded.
+    let signed = std::fs::read(format!(
+        "{}/../../../tests/fixtures/mime/composed-pgp-signed.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
+    let id = stored(&store, folder, &signed);
+    let draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    assert_eq!(
+        draft.forward_attachments_of, None,
+        "signature.asc stays behind"
+    );
+}
