@@ -2306,10 +2306,8 @@ class ComposeViewModelTest {
     @Test
     fun aPrefilledMessageStartsAsTheDefaultIdentityWithoutASignature() {
         // #1680 review: an unsubscribe mail (a prefill) is a new message too, so it starts as the default identity.
-        val vm =
-            ComposeViewModel(identityCore(), FakeAppSettings()).apply {
-                start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe"))
-            }
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe"))
         val s = vm.state.value
         assertEquals(annId, s.identity)
         assertEquals("", s.body)
@@ -2319,7 +2317,8 @@ class ComposeViewModelTest {
     fun theChosenIdentityInAnotherCaseIsStillTheSameLine() {
         // #1680 review: the picker matches an identity ignoring the address's case, and so does choosing it.
         val vm = started(identityCore())
-        val line = vm.state.value.fromChoices.first { it.identity == annId }
+        val choices = vm.state.value.fromChoices
+        val line = choices.first { it.identity == annId }
         vm.onFromChoice(line.copy(identity = annId.copy(email = "ANN@example.org")))
         assertEquals(annId, vm.state.value.identity)
     }
