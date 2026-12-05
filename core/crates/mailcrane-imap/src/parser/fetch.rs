@@ -383,7 +383,12 @@ fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Re
         let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
         let at = if is(0, "TEXT") {
             9
-        } else if is(0, "MESSAGE") && (is(1, "RFC822") || is(1, "GLOBAL")) {
+        } else if is(0, "MESSAGE")
+            && (is(1, "RFC822") || is(1, "GLOBAL"))
+            && matches!(items.get(7..9), Some([Value::List(_), Value::List(_)]))
+        {
+            // The envelope and body are there: an IMAP4rev1 server
+            // (RFC 3501) sends MESSAGE/GLOBAL as a basic type, without them.
             11
         } else {
             8

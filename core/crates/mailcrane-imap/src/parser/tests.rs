@@ -346,53 +346,37 @@ fn structure_names_leave_out_pgp_protocol_parts() {
     assert_eq!(plain_names(encrypted), ["third.pdf"]);
 }
 
-/// The paperclip (`has_attachment`) of `structure`.
-fn paperclip(structure: &str) -> Option<bool> {
-    let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {structure})\r\n");
-    let Untagged::Fetch(d) = fetch(&line) else {
-        panic!("expected FETCH: {structure}");
-    };
-    d.has_attachment
-}
-
-/// #1681: the paperclip comes from a part's disposition at its RFC 9051 §9
-/// place. A language, location or extension list, or an attached
-/// message's envelope, that starts with `ATTACHMENT` is not it.
+/// #1681: the paperclip (`has_attachment`) comes from a part's disposition
+/// at its RFC 9051 §9 place. A language, location or extension list, or an
+/// attached message's envelope, that starts with `ATTACHMENT` is not it.
+/// In the fixture, UIDs under 100 have no paperclip and the others have one:
+/// - 1 to 2: disposition NIL, the language list looks like one;
+/// - 3 to 4: a body-extension after a NIL or INLINE disposition;
+/// - 5 to 6: an attached message whose envelope starts with the atom;
+/// - 7: no extension data at all;
+/// - 8: MESSAGE/GLOBAL as IMAP4rev1 sends it (a basic type), with an
+///   extension where rev2's disposition would be;
+/// - 101 to 103: a disposition on a basic, a TEXT and a MESSAGE/RFC822 part;
+/// - 104: in lower case; 105 to 106: MESSAGE/GLOBAL in rev1 and rev2 shape;
+/// - 107: a one-part message.
 #[test]
 fn paperclip_is_read_from_the_disposition_at_its_place() {
-    let body = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)";
-    let mixed = |part: &str| format!("({body}{part} \"MIXED\")");
-    let none = [
-        // 1: disposition NIL, the language list looks like one.
-        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL NIL (\"ATTACHMENT\") NIL)",
-        // 2: a body-extension after a NIL or INLINE disposition.
-        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL NIL NIL NIL (\"ATTACHMENT\" NIL))",
-        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"INLINE\" NIL) NIL NIL (\"ATTACHMENT\" NIL))",
-        // 3: an attached message whose envelope starts with the atom.
-        "(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (ATTACHMENT NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) 1 NIL (\"INLINE\" NIL) NIL)",
-        "(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (ATTACHMENT NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) 1)",
-        // No extension data at all.
-        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4)",
-    ];
-    let some = [
-        // 4: an ordinary disposition on a basic, a TEXT and a MESSAGE/RFC822 part.
-        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL)",
-        "(\"TEXT\" \"CSV\" NIL NIL NIL \"7BIT\" 1 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.csv\")) NIL)",
-        "(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.eml\")) NIL)",
-        // Any case.
-        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"attachment\" NIL) NIL)",
-    ];
-    // Every case is checked before failing, so a failure lists them all.
-    let wrong: Vec<String> = none
-        .iter()
-        .map(|p| (p, false))
-        .chain(some.iter().map(|p| (p, true)))
-        .flat_map(|(p, want)| [(p.to_string(), want), (mixed(p), want)])
-        .filter_map(|(s, want)| {
-            let got = paperclip(&s);
-            (got != Some(want)).then(|| format!("{s}: got {got:?}, want {want}"))
-        })
-        .collect();
+    let raw = include_str!("../../../../../tests/fixtures/imap/fetch-bodystructure-paperclip.imap");
+    // Every line is checked before failing, so a failure lists them all.
+    let mut wrong = Vec::new();
+    for line in raw.split_inclusive("\r\n") {
+        let Untagged::Fetch(d) = fetch(line) else {
+            panic!("expected FETCH: {line}");
+        };
+        let want = d.uid.is_some_and(|uid| uid > 100);
+        if d.has_attachment != Some(want) {
+            wrong.push(format!(
+                "UID {:?}: got {:?}, want {want}",
+                d.uid, d.has_attachment
+            ));
+        }
+    }
+    assert_eq!(raw.lines().count(), 15, "every case was read");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
