@@ -590,6 +590,10 @@ const NEXTEST_PROFILE_VAR: &str = "NEXTEST_PROFILE";
 /// machine's memory gate.
 const NEXTEST_LOCAL_PROFILE: &str = "local";
 
+/// The profiles CI runs (`ci` in ci.yml and release.yml, `nightly` in nightly.yml's proptest
+/// job): a runner has nothing else to run, so they use every CPU.
+const NEXTEST_CI_PROFILES: [&str; 2] = ["ci", "nightly"];
+
 /// The cargo arguments that run tests: `nextest run` when cargo-nextest is installed (a
 /// process per test, binaries side by side, #1541), else `test` (one binary at a time).
 fn test_args<'a>(nextest: bool, rest: &[&'a str]) -> Vec<&'a str> {
@@ -615,7 +619,7 @@ enum TestRunner<'a> {
 /// A profile set without nextest is an error: CI sets it, and falling back there would drop
 /// the ci profile's hang guard without anyone noticing.
 fn test_runner(nextest: bool, profile: Option<&str>) -> Result<TestRunner<'_>, String> {
-    let profile = profile.filter(|p| !p.is_empty());
+    let profile = profile.map(str::trim).filter(|p| !p.is_empty());
     match (nextest, profile) {
         (true, Some(profile)) => Ok(TestRunner::Nextest {
             profile,
@@ -633,11 +637,11 @@ fn test_runner(nextest: bool, profile: Option<&str>) -> Result<TestRunner<'_>, S
 }
 
 /// The doctests' cargo arguments: nextest doesn't run doctests, so they run through
-/// `cargo test --doc`. The local profile caps them at the same four threads as its
-/// nextest processes (`core/.config/nextest.toml`).
+/// `cargo test --doc`. Outside CI's profiles they get the same four threads as the
+/// nextest processes of `default` and `local` (`core/.config/nextest.toml`).
 fn doc_test_args(profile: &str) -> Vec<&'static str> {
     let mut args = vec!["test", "--doc", "--workspace", "--no-fail-fast"];
-    if profile == NEXTEST_LOCAL_PROFILE {
+    if !NEXTEST_CI_PROFILES.contains(&profile) {
         args.extend(["--", "--test-threads=4"]);
     }
     args
@@ -691,37 +695,36 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         ),
     }
     let run = |dir: &Path, program: &str, args: &[&str]| run_env(dir, program, args, &env);
-    let failed = |args: &[&str]| Outcome::Failed(format!("`cargo {}` failed", args.join(" ")));
     // Every failing test binary, not only the first: the nightly run files
     // them all (#1311).
     let workspace = test_args(nextest, &["--workspace", "--no-fail-fast"]);
-    let workspace_ok = run(&ctx.core, &cargo(), &workspace)?;
     // nextest doesn't run doctests; without it, cargo test above already did.
-    // They run even when the tests above failed, as they did when one cargo
-    // test ran both, so a broken doctest shows in the same run.
-    let doc;
-    let mut results: Vec<(&[&str], bool)> = vec![(workspace.as_slice(), workspace_ok)];
-    if let TestRunner::Nextest { profile, .. } = runner {
-        doc = doc_test_args(profile);
-        results.push((doc.as_slice(), run(&ctx.core, &cargo(), &doc)?));
-    }
-    if let Some(why) = failed_commands(&results) {
-        return Ok(Outcome::Failed(why));
-    }
+    let doc = match runner {
+        TestRunner::Nextest { profile, .. } => Some(doc_test_args(profile)),
+        TestRunner::CargoTest => None,
+    };
     // The fixture loader's tests (#289), in the core and through the FFI.
-    for (krate, feature) in [
+    let fixtures = [
         ("mailcrane-core", "fixtures"),
         ("mailcrane-ffi", DEBUG_FIXTURES),
-    ] {
-        let args = test_args(
+    ]
+    .map(|(krate, feature)| {
+        test_args(
             nextest,
             &["-p", krate, "--features", feature, "--lib", "fixtures"],
-        );
-        if !run(&ctx.core, &cargo(), &args)? {
-            return Ok(failed(&args));
-        }
+        )
+    });
+    // Each command runs even when one before it failed, as the doctests did
+    // when one cargo test ran them all, and the step names every one that
+    // failed, so one run shows every broken test.
+    let mut results: Vec<(&[&str], bool)> = Vec::new();
+    for args in std::iter::once(&workspace)
+        .chain(doc.as_ref())
+        .chain(&fixtures)
+    {
+        results.push((args.as_slice(), run(&ctx.core, &cargo(), args)?));
     }
-    Ok(Outcome::Passed)
+    Ok(failed_commands(&results).map_or(Outcome::Passed, Outcome::Failed))
 }
 
 // ---------------------------------------------------------- release guard
@@ -1296,7 +1299,7 @@ mod tests {
                 set: false
             })
         );
-        for unset in [None, Some("")] {
+        for unset in [None, Some(""), Some(" ")] {
             assert_eq!(
                 test_runner(true, unset),
                 Ok(TestRunner::Nextest {
@@ -1310,8 +1313,8 @@ mod tests {
         assert!(missing.contains("NEXTEST_PROFILE=ci"), "{missing}");
     }
 
-    /// #1541: the local profile caps the doctests at four threads, like its nextest
-    /// processes; CI's doesn't.
+    /// #1541: outside CI's profiles the doctests get four threads, like nextest's
+    /// processes there; CI's profiles use every CPU.
     #[test]
     fn local_doctests_run_four_at_a_time() {
         assert_eq!(
@@ -1326,9 +1329,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            doc_test_args("ci"),
-            ["test", "--doc", "--workspace", "--no-fail-fast"]
+            doc_test_args("default"),
+            doc_test_args(NEXTEST_LOCAL_PROFILE)
         );
+        for ci in NEXTEST_CI_PROFILES {
+            assert_eq!(
+                doc_test_args(ci),
+                ["test", "--doc", "--workspace", "--no-fail-fast"]
+            );
+        }
     }
 
     /// #1541: the doctests run after failed tests, and the step names every command that
