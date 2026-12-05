@@ -625,7 +625,8 @@ pub(crate) fn save_opened_body(
 /// A downloaded message parsed for storing.
 pub(crate) struct ParsedBody {
     snippet: String,
-    attachments: Vec<NewAttachment>,
+    /// `None` if the message couldn't be parsed: its list is unknown.
+    attachments: Option<Vec<NewAttachment>>,
     /// Plain text, or text derived from the HTML: indexed for search.
     body_text: String,
 }
@@ -660,19 +661,21 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
                 Vec::new()
             };
             ParsedBody {
-                attachments: parsed
-                    .attachments
-                    .into_iter()
-                    .filter(|a| !protocol.contains(&a.part_id))
-                    .map(|a| NewAttachment {
-                        part_id: a.part_id,
-                        filename: a.filename,
-                        mime_type: a.mime_type,
-                        size: i64::try_from(a.size).unwrap_or(i64::MAX),
-                        content_id: a.content_id,
-                        is_inline: a.disposition == Disposition::Inline,
-                    })
-                    .collect(),
+                attachments: Some(
+                    parsed
+                        .attachments
+                        .into_iter()
+                        .filter(|a| !protocol.contains(&a.part_id))
+                        .map(|a| NewAttachment {
+                            part_id: a.part_id,
+                            filename: a.filename,
+                            mime_type: a.mime_type,
+                            size: i64::try_from(a.size).unwrap_or(i64::MAX),
+                            content_id: a.content_id,
+                            is_inline: a.disposition == Disposition::Inline,
+                        })
+                        .collect(),
+                ),
                 snippet: if encrypted {
                     String::new()
                 } else {
@@ -689,7 +692,7 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
             tracing::warn!(message = message.0, %error, "message could not be parsed");
             ParsedBody {
                 snippet: String::new(),
-                attachments: Vec::new(),
+                attachments: None,
                 body_text: String::new(),
             }
         }
@@ -793,7 +796,7 @@ fn store_body_parts(
                 raw,
                 fetched_at,
                 &parsed.snippet,
-                &parsed.attachments,
+                parsed.attachments.as_deref(),
             )? && store.index_body_text(message, &parsed.body_text)?
         }
         // One transaction, so the search text can't land on another
@@ -805,7 +808,7 @@ fn store_body_parts(
                 raw,
                 fetched_at,
                 snippet: &parsed.snippet,
-                attachments: &parsed.attachments,
+                attachments: parsed.attachments.as_deref(),
                 body_text: &parsed.body_text,
             },
         )?,

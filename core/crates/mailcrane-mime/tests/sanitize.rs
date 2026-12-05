@@ -438,6 +438,22 @@ fn sanitize_misnested_a_under_eight_divs_falls_back() -> R {
     Ok(())
 }
 
+/// #1645: a `<nobr>` copy opened again under a `<button>` and closed takes
+/// the `<svg>` above it off the stack; one level past the limit, it falls
+/// back.
+#[test]
+fn sanitize_deep_adopted_nobr_copy_falls_back() -> R {
+    let html = read_fixture("deep-adopted-nobr-copy.html")?;
+    let out = run(&html, false);
+    assert!(
+        out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("deep text"));
+    Ok(())
+}
+
 /// #1354: options after a paragraph left in a `<font>` stay siblings, so a
 /// long list keeps its HTML.
 #[test]
@@ -1677,5 +1693,25 @@ fn the_hidden_preheader_fixture_shows_only_its_main_table() -> R {
     // Only the chart in the main table is blocked; the hidden pixel is gone, not counted.
     assert_eq!(out.remote_resources_blocked, 1);
     assert_eq!(out.trackers_removed, 0);
+    Ok(())
+}
+
+/// #1376: the quote split off a reply is sanitised on its own, as safely as a
+/// whole message: no script, handler, `javascript:` link or frame survives.
+#[test]
+fn a_split_off_quote_is_sanitised_on_its_own() -> R {
+    let body = layout_fixture("quote-html-script-in-quote.eml")?;
+    let (rest, quote) = mailcrane_mime::split_html_quote(&unsanitised(&body));
+    let quote = quote.ok_or("the quote is split off")?;
+    let new_text = sanitize_html(&rest, &opts(false));
+    let quoted = sanitize_html(&quote, &opts(false));
+    assert_safe("quote-html-script-in-quote: new text", &new_text);
+    assert_safe("quote-html-script-in-quote: quote", &quoted);
+    assert!(new_text.html.contains("Thanks!"), "{}", new_text.html);
+    assert!(!new_text.html.contains("line 1"), "{}", new_text.html);
+    assert!(quoted.html.contains("line 1"), "{}", quoted.html);
+    for gone in ["alert", "steal", "onclick", "<iframe"] {
+        assert!(!quoted.html.contains(gone), "{gone}: {}", quoted.html);
+    }
     Ok(())
 }

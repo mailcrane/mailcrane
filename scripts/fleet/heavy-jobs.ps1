@@ -1,0 +1,238 @@
+<#
+.SYNOPSIS
+Shared by heavy.ps1, pr-sweep.ps1 and disk-sweep.ps1 (#1673): heavy jobs' records, and the Windows job
+object each heavy run's processes live in. Dot-source it; it defines functions, and runs nothing.
+
+.DESCRIPTION
+Job records. Each heavy.ps1 run writes <lock file>.job-<pid>.json beside the lock file
+(%LOCALAPPDATA%\mailcrane\heavy.lock by default, MAILCRANE_HEAVY_LOCK_FILE in the tests) as soon as it
+starts, waiting included: pid and start time, seat, worktree, command, cargo target folder, since when.
+When the run ends it adds when and with which exit code; a run stopped from outside gets 'cancelled',
+'released', 'stopped' (its caller went away) or 'killed' instead. A seat that waits on a background heavy
+job can then be checked: a record whose process is gone means the result has come, or never will
+(pr-sweep's STALLED WAIT). Records over 24 hours old whose process has ended are deleted by the next run.
+
+Job objects. A heavy run puts itself in a job object named after its pid and start time, so everything it
+starts (cargo, rustc, Gradle, their children) is in it, whatever happens to the parents in between.
+Stop-HeavyJob ends them. It replaces `taskkill /T`, which follows parent ids: Windows reuses those, so it
+missed a child whose parent had exited and could stop an unrelated process that got a reused id (#1668).
+Machine-wide daemons a run may start (the adb server, an sccache server that restarted mid-run) are
+shared by every seat, so they are left running: each process is checked to be in the job before it's
+stopped, and those are skipped by name.
+
+The job type is compiled (Add-Type) only when a function needs it, never for the records alone, and a
+failed compile means no job: the callers fall back to stopping by process id.
+#>
+
+# Shared by every seat; never stopped with a run's job.
+$script:HeavyJobSharedDaemons = @('adb', 'sccache')
+
+# Compiles the FleetJob type on first use. $false when it can't be (csc blocked, TEMP unwritable).
+function Initialize-FleetJob {
+    if ('FleetJob' -as [type]) { return $true }
+    if ($script:FleetJobFailed) { return $false }
+    try {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+// A named Windows job object (#1673). Create puts the calling process in it, so every process it starts
+// afterwards is in it too; Open finds it from another process by name.
+public sealed class FleetJob : IDisposable {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out BasicAccounting info, int length, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder name, ref int size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateProcess(IntPtr process, uint exitCode);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicAccounting {
+        public long userTime, kernelTime, periodUserTime, periodKernelTime;
+        public uint pageFaults, totalProcesses, activeProcesses, totalTerminated;
+    }
+
+    // JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE.
+    const uint Access = 0x0004 | 0x0008;
+    // PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION.
+    const uint ProcessAccess = 0x0001 | 0x1000;
+    IntPtr job;
+    FleetJob(IntPtr handle) { job = handle; }
+
+    // A new job with this name, holding the calling process. Throws when Windows refuses either step.
+    public static FleetJob Create(string name) {
+        IntPtr handle = CreateJobObject(IntPtr.Zero, name);
+        if (handle == IntPtr.Zero) throw new Win32Exception();
+        if (!AssignProcessToJobObject(handle, GetCurrentProcess())) {
+            var error = new Win32Exception();
+            CloseHandle(handle);
+            throw error;
+        }
+        return new FleetJob(handle);
+    }
+
+    // The job with this name, or null when there's none (no handle to it is open any more, or it never
+    // existed).
+    public static FleetJob Open(string name) {
+        IntPtr handle = OpenJobObject(Access, false, name);
+        return handle == IntPtr.Zero ? null : new FleetJob(handle);
+    }
+
+    // How many processes are still in the job, -1 when it can't be read.
+    public int Running {
+        get {
+            BasicAccounting info;
+            if (!QueryInformationJobObject(job, 1, out info, Marshal.SizeOf(typeof(BasicAccounting)), IntPtr.Zero)) return -1;
+            return (int)info.activeProcesses;
+        }
+    }
+
+    // The ids of the processes in the job now.
+    int[] Ids() {
+        int slots = 1024;
+        int size = 8 + slots * IntPtr.Size;
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try {
+            if (!QueryInformationJobObject(job, 3, buffer, size, IntPtr.Zero)) return new int[0];
+            int count = Marshal.ReadInt32(buffer, 4);
+            var ids = new int[count];
+            for (int i = 0; i < count; i++) ids[i] = (int)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64();
+            return ids;
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    // Stops every process in the job but the ones named in keep (an image name without .exe), until none
+    // is left or 5 s have passed; each is checked to be in the job through its own handle, so a reused id
+    // is never stopped. Returns how many it couldn't stop.
+    public int StopAllBut(string[] keep) {
+        var spare = new HashSet<string>(keep, StringComparer.OrdinalIgnoreCase);
+        int left = 0;
+        for (int round = 0; round < 50; round++) {
+            left = 0;
+            foreach (int id in Ids()) {
+                IntPtr p = OpenProcess(ProcessAccess, false, id);
+                if (p == IntPtr.Zero) continue;
+                try {
+                    bool inJob;
+                    if (!IsProcessInJob(p, job, out inJob) || !inJob) continue;
+                    var name = new StringBuilder(1024);
+                    int length = name.Capacity;
+                    string image = QueryFullProcessImageName(p, 0, name, ref length) ? Path.GetFileNameWithoutExtension(name.ToString()) : "";
+                    if (spare.Contains(image)) continue;
+                    TerminateProcess(p, 1);
+                    left++;
+                } finally { CloseHandle(p); }
+            }
+            if (left == 0) return 0;
+            Thread.Sleep(100);
+        }
+        return left;
+    }
+
+    public void Dispose() {
+        if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; }
+    }
+}
+'@
+        return $true
+    } catch {
+        $script:FleetJobFailed = $true
+        return $false
+    }
+}
+
+# The job object's name for a run: its pid and start time, so a reused pid never names another run's job.
+# Local\: the seats all run in the one logged-on session.
+function Get-HeavyJobName([int] $Id, [long] $StartTicks) { return "Local\mailcrane-heavy-$Id-$StartTicks" }
+
+# A new job object for this process, named for it; $null (with the reason in $Why) when there can't be one.
+function New-HeavyJob([int] $Id, [long] $StartTicks, [ref] $Why) {
+    if (-not (Initialize-FleetJob)) { $Why.Value = "the job type couldn't be compiled"; return $null }
+    try { return [FleetJob]::Create((Get-HeavyJobName $Id $StartTicks)) }
+    catch { $Why.Value = $_.Exception.Message; return $null }
+}
+
+# The run's job object, or $null when there's none (or no job type).
+function Open-HeavyJob([int] $Id, [long] $StartTicks) {
+    if (-not (Initialize-FleetJob)) { return $null }
+    return [FleetJob]::Open((Get-HeavyJobName $Id $StartTicks))
+}
+
+# Stops every process in a job, shared daemons aside. $true when none is left.
+function Stop-HeavyJobProcesses($Job) {
+    return ($Job.StopAllBut([string[]]$script:HeavyJobSharedDaemons) -eq 0)
+}
+
+# Stops every process in a run's job object, shared daemons aside. $true when none is left, $false when
+# there's no such job (the run has ended, or it was started by a heavy.ps1 from before #1673) or some
+# couldn't be stopped. Never walks parent ids.
+function Stop-HeavyJob([int] $Id, [long] $StartTicks) {
+    $job = Open-HeavyJob $Id $StartTicks
+    if (-not $job) { return $false }
+    try { return (Stop-HeavyJobProcesses $job) } finally { $job.Dispose() }
+}
+
+# Whether a recorded process is still the one recorded (ids are reused): its id is running and started
+# within 1 ms of the recorded start (WMI and Process.StartTime differ by a few ticks). A running id whose
+# start can't be read (an elevated process seen from a normal shell) counts as alive: disk-sweep keeps its
+# folder, pr-sweep doesn't flag it.
+function Test-HeavyJobAlive([int] $Id, [long] $StartTicks) {
+    if ($Id -le 0 -or $StartTicks -le 0) { return $false }
+    $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if (-not $p) { return $false }
+    try { $start = [long]$p.StartTime.ToUniversalTime().Ticks } catch { return $true }
+    return ([Math]::Abs($start - $StartTicks) -lt 10000)
+}
+
+function Get-HeavyJobRecordPath([string] $LockPath, [int] $Id) { return "$LockPath.job-$Id.json" }
+
+# Every job record beside this lock file, each with its Path. Unreadable ones are skipped.
+function Get-HeavyJobRecords([string] $LockPath) {
+    $dir = Split-Path -Parent $LockPath
+    $leaf = (Split-Path -Leaf $LockPath) + '.job-*.json'
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter $leaf -File -ErrorAction SilentlyContinue)) {
+        $r = $null
+        try { $r = Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json } catch { $r = $null }
+        if ($r) {
+            $r | Add-Member -NotePropertyName Path -NotePropertyValue $f.FullName -Force
+            $r
+        }
+    }
+}
+
+# Gives a stopped run's record its end, when the run couldn't write it itself (-Cancel, -Release or the
+# watchdog stopped it): only a record of that very run (pid and start time), and only once, except that
+# the seat's own 'cancelled' replaces the watchdog's 'killed' (they race: the watchdog sees the run gone
+# first while -Cancel is still stopping Gradle's daemons).
+function Complete-HeavyJobRecord([string] $LockPath, [int] $Id, [long] $StartTicks, [string] $How) {
+    $path = Get-HeavyJobRecordPath $LockPath $Id
+    try {
+        $r = Get-Content -Raw -LiteralPath $path -ErrorAction Stop | ConvertFrom-Json
+        if ([long]$r.pidStart -ne $StartTicks) { return }
+        if ($null -ne $r.endedTicks -and -not ($How -eq 'cancelled' -and "$($r.exit)" -eq 'killed')) { return }
+        if ($null -eq $r.endedTicks) { $r.endedTicks = [DateTime]::UtcNow.Ticks }
+        $r.exit = $How
+        $r | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $path -ErrorAction Stop
+    } catch {}
+}

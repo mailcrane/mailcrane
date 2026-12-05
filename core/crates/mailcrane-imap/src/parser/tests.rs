@@ -162,6 +162,222 @@ fn fetch_headers_are_read() {
     assert_eq!(env.from.len(), 1);
     assert_eq!(env.to.first().and_then(|a| a.name.clone()), None);
     assert_eq!(env.message_id.as_deref(), Some(&b"<1@example.org>"[..]));
+    let names = d.attachment_names.expect("names");
+    assert_eq!(names.len(), 1);
+    assert_eq!(
+        names[0].filename,
+        [("filename".to_string(), b"a.pdf".to_vec())]
+    );
+    assert!(names[0].name.is_empty());
+}
+
+fn names_of(structure: &str) -> Vec<RawAttachmentName> {
+    let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {structure})\r\n");
+    let Untagged::Fetch(d) = fetch(&line) else {
+        panic!("expected FETCH: {structure}");
+    };
+    d.attachment_names.expect("names")
+}
+
+fn piece(k: &str, v: &str) -> (String, Vec<u8>) {
+    (k.to_owned(), v.as_bytes().to_vec())
+}
+
+/// #1441: the parameters that carry each attachment's file name, as sent,
+/// from parts the full parse files as attachments.
+#[test]
+fn structure_attachment_names_are_collected() {
+    let s = "((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\" \"NAME\" \"body.txt\") NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL)\
+        ((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 1 1)\
+         (\"IMAGE\" \"PNG\" (\"NAME\" \"logo.png\") \"<logo@x>\" NIL \"BASE64\" 4 NIL (\"INLINE\" (\"FILENAME\" \"logo.png\")) NIL) \"RELATED\")\
+        (\"APPLICATION\" \"PDF\" (\"NAME\" \"type.pdf\") NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME*0*\" \"UTF-8''R%C3%A9\" \"Filename*1*\" \"sum%C3%A9.pdf\" \"SIZE\" \"4\")) NIL)\
+        (\"APPLICATION\" \"OCTET-STREAM\" (\"name\" \"=?UTF-8?Q?a?=\") NIL NIL \"BASE64\" 4)\
+        (\"IMAGE\" \"JPEG\" (\"NAME\" \"cid.jpg\") \"<c@x>\" NIL \"BASE64\" 4)\
+        (\"TEXT\" \"CSV\" (\"NAME\" \"no-disposition.csv\") NIL NIL \"7BIT\" 1 1)\
+        (\"IMAGE\" \"GIF\" (\"NAME\" \"shown.gif\") NIL NIL \"BASE64\" 4)\
+        (\"VIDEO\" \"MP4\" (\"NAME\" \"shown.mp4\") NIL NIL \"BASE64\" 4 NIL NIL NIL)\
+        (\"APPLICATION\" \"ZIP\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" NIL) NIL)\
+        (\"APPLICATION\" \"X-ODD\" (\"NAMES\" \"not-a-name\") NIL NIL \"BASE64\" 4 NIL (\"X-UNKNOWN\" (\"FILENAME\" \"odd.bin\")) NIL)\
+        (\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"inner.pdf\")) NIL) 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"fwd.eml\")) NIL) \
+        \"MIXED\")";
+    let names = names_of(s);
+    assert_eq!(
+        names,
+        [
+            RawAttachmentName {
+                filename: vec![
+                    piece("filename*0*", "UTF-8''R%C3%A9"),
+                    piece("filename*1*", "sum%C3%A9.pdf"),
+                ],
+                name: vec![piece("name", "type.pdf")],
+            },
+            RawAttachmentName {
+                filename: Vec::new(),
+                name: vec![piece("name", "=?UTF-8?Q?a?=")],
+            },
+            RawAttachmentName {
+                filename: Vec::new(),
+                name: vec![piece("name", "no-disposition.csv")],
+            },
+            RawAttachmentName {
+                filename: vec![piece("filename", "odd.bin")],
+                name: Vec::new(),
+            },
+            RawAttachmentName {
+                filename: vec![piece("filename", "fwd.eml")],
+                name: Vec::new(),
+            },
+        ],
+        "not a body, not an inline part, not media with no disposition, \
+         not inside an attached message; text other than plain or html is a file"
+    );
+    assert!(names_of("(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)").is_empty());
+}
+
+/// The file names of `structure` as plain text: `filename`, else `name`.
+fn plain_names(structure: &str) -> Vec<String> {
+    names_of(structure)
+        .into_iter()
+        .map(|n| {
+            let pick = if n.filename.is_empty() {
+                n.name
+            } else {
+                n.filename
+            };
+            pick.into_iter()
+                .map(|(_, v)| String::from_utf8_lossy(&v).into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// #1441 review: a part with no disposition is filed as the full parse
+/// (mail-parser 1.0.2's classifier) files it. Named text after a
+/// container's first part is a file, unnamed text is a body; a Content-ID
+/// makes nothing inline outside `multipart/related`, where every part but
+/// the first is shown in place; media in an `alternative` is a file.
+#[test]
+fn structure_names_follow_the_full_parse_without_a_disposition() {
+    let s = "((\"TEXT\" \"PLAIN\" (\"NAME\" \"first.txt\") NIL NIL \"7BIT\" 1 1)\
+        (\"TEXT\" \"PLAIN\" (\"NAME\" \"later.txt\") NIL NIL \"7BIT\" 1 1)\
+        (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+        (\"TEXT\" \"HTML\" (\"NAME\" \"page.html\") NIL NIL \"7BIT\" 1 1)\
+        (\"APPLICATION\" \"PDF\" (\"NAME\" \"cid.pdf\") \"<p@x>\" NIL \"BASE64\" 4)\
+        ((\"TEXT\" \"HTML\" (\"NAME\" \"root.html\") NIL NIL \"7BIT\" 1 1)\
+         (\"TEXT\" \"PLAIN\" (\"NAME\" \"related.txt\") NIL NIL \"7BIT\" 1 1)\
+         (\"APPLICATION\" \"PDF\" (\"NAME\" \"related.pdf\") \"<r@x>\" NIL \"BASE64\" 4)\
+         (\"APPLICATION\" \"PDF\" (\"NAME\" \"filed.pdf\") NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" NIL)) \"RELATED\")\
+        ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+         (\"IMAGE\" \"PNG\" (\"NAME\" \"alt.png\") NIL NIL \"BASE64\" 4) \"ALTERNATIVE\") \
+        \"MIXED\")";
+    assert_eq!(
+        plain_names(s),
+        ["later.txt", "page.html", "cid.pdf", "filed.pdf", "alt.png"]
+    );
+    // A one-part message's named text is its body; other text is a file.
+    assert!(
+        plain_names("(\"TEXT\" \"PLAIN\" (\"NAME\" \"a.txt\") NIL NIL \"7BIT\" 1 1)").is_empty()
+    );
+    assert_eq!(
+        plain_names("(\"TEXT\" \"CSV\" (\"NAME\" \"a.csv\") NIL NIL \"7BIT\" 1 1)"),
+        ["a.csv"]
+    );
+}
+
+/// #1441 review: the disposition is read at its RFC 9051 §9 place. With
+/// `body-fld-dsp` NIL, a later `body-extension` shaped like one is not it.
+#[test]
+fn structure_disposition_is_read_at_its_place() {
+    let s = "((\"TEXT\" \"PLAIN\" (\"NAME\" \"x.txt\") NIL NIL \"7BIT\" 1 1 NIL NIL NIL NIL (\"ATTACHMENT\" (\"FILENAME\" \"fake.txt\")))\
+        (\"APPLICATION\" \"PDF\" (\"NAME\" \"ext.pdf\") NIL NIL \"BASE64\" 4 NIL NIL NIL NIL (\"INLINE\" NIL))\
+        (\"APPLICATION\" \"PDF\" (\"NAME\" \"shown.pdf\") NIL NIL \"BASE64\" 4 NIL (\"INLINE\" NIL) NIL NIL (\"ATTACHMENT\" NIL))\
+        (\"MESSAGE\" \"RFC822\" (\"NAME\" \"fwd.eml\") NIL NIL \"7BIT\" 9 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) 1 NIL (\"INLINE\" NIL)) \
+        \"MIXED\")";
+    assert_eq!(plain_names(s), ["ext.pdf"]);
+}
+
+/// #1441: at most 100 names, and a name longer than 1,024 bytes as sent is
+/// left out, not cut, so a cut encoded word never reaches the decoder.
+#[test]
+fn structure_attachment_names_are_capped() {
+    let part = |i: usize| {
+        format!("(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"f{i}.pdf\")) NIL)")
+    };
+    let many: String = (0..150).map(part).collect();
+    let names = names_of(&format!("({many} \"MIXED\")"));
+    assert_eq!(names.len(), MAX_ATTACHMENT_NAMES);
+    assert_eq!(names[99].filename, [piece("filename", "f99.pdf")]);
+
+    let fits = "a".repeat(MAX_ATTACHMENT_NAME_BYTES - 4);
+    let over = "b".repeat(MAX_ATTACHMENT_NAME_BYTES - 3);
+    let s = format!(
+        "((\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"{fits}.pdf\")) NIL)\
+         (\"APPLICATION\" \"PDF\" (\"NAME\" \"short.pdf\") NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME*0\" \"{over}\" \"FILENAME*1\" \".pdf\")) NIL)\
+         (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"{over}x.pdf\")) NIL) \"MIXED\")"
+    );
+    let names = names_of(&s);
+    // The second's filename, the name the full parse picks, is too long, so
+    // the part is left out rather than indexed by its other name.
+    assert_eq!(names.len(), 1, "only the first fits");
+    assert_eq!(names[0].filename[0].1.len(), MAX_ATTACHMENT_NAME_BYTES);
+}
+
+/// #1654 review: PGP/MIME protocol parts aren't indexed, as the full parse
+/// drops them (#1427): the signature of a `multipart/signed`, the control
+/// and encrypted parts of a `multipart/encrypted`. Without the protocol
+/// parameter they are ordinary files.
+#[test]
+fn structure_names_leave_out_pgp_protocol_parts() {
+    let signed = "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+        (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signed.pdf\")) NIL)\
+        \"MIXED\")";
+    let s = format!(
+        "({signed}(\"APPLICATION\" \"PGP-SIGNATURE\" (\"NAME\" \"signature.asc\") NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signature.asc\")) NIL) \
+         \"SIGNED\" (\"MICALG\" \"pgp-sha256\" \"PROTOCOL\" \"application/pgp-signature\"))"
+    );
+    assert_eq!(plain_names(&s), ["signed.pdf"]);
+    let s = s.replace("\"PROTOCOL\" \"application/pgp-signature\"", "\"X\" \"y\"");
+    assert_eq!(plain_names(&s), ["signed.pdf", "signature.asc"]);
+
+    let encrypted = "((\"APPLICATION\" \"PGP-ENCRYPTED\" (\"NAME\" \"control\") NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" NIL) NIL)\
+        (\"APPLICATION\" \"OCTET-STREAM\" (\"NAME\" \"encrypted.asc\") NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"encrypted.asc\")) NIL)\
+        (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"third.pdf\")) NIL)\
+        \"ENCRYPTED\" (\"PROTOCOL\" \"Application/PGP-Encrypted\"))";
+    assert_eq!(plain_names(encrypted), ["third.pdf"]);
+}
+
+/// #1681: the paperclip (`has_attachment`) comes from a part's disposition
+/// at its RFC 9051 §9 place. A language, location or extension list, or an
+/// attached message's envelope, that starts with `ATTACHMENT` is not it.
+/// In the fixture, UIDs under 100 have no paperclip and the others have one:
+/// - 1 to 2: disposition NIL, the language list looks like one;
+/// - 3 to 4: a body-extension after a NIL or INLINE disposition;
+/// - 5 to 6: an attached message whose envelope starts with the atom;
+/// - 7: no extension data at all;
+/// - 8: MESSAGE/GLOBAL as IMAP4rev1 sends it (a basic type), with an
+///   extension where rev2's disposition would be;
+/// - 101 to 103: a disposition on a basic, a TEXT and a MESSAGE/RFC822 part;
+/// - 104: in lower case; 105 to 106: MESSAGE/GLOBAL in rev1 and rev2 shape;
+/// - 107: a one-part message.
+#[test]
+fn paperclip_is_read_from_the_disposition_at_its_place() {
+    let raw = include_str!("../../../../../tests/fixtures/imap/fetch-bodystructure-paperclip.imap");
+    // Every line is checked before failing, so a failure lists them all.
+    let mut wrong = Vec::new();
+    for line in raw.split_inclusive("\r\n") {
+        let Untagged::Fetch(d) = fetch(line) else {
+            panic!("expected FETCH: {line}");
+        };
+        let want = d.uid.is_some_and(|uid| uid > 100);
+        if d.has_attachment != Some(want) {
+            wrong.push(format!(
+                "UID {:?}: got {:?}, want {want}",
+                d.uid, d.has_attachment
+            ));
+        }
+    }
+    assert_eq!(raw.lines().count(), 15, "every case was read");
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

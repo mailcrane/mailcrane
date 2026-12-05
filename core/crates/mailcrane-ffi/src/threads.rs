@@ -169,6 +169,7 @@ mod tests {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: None,
         }
     }
 

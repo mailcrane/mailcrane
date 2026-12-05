@@ -25,6 +25,10 @@ runs, #721). It also refuses while a cargo, rustc or Java process is running, ex
 (`cargo xtask dev-mail`) and what it runs, which serve all day outside the heavy slot (#1473). It never deletes outside
 .worktrees/, and never a worktree, a branch or a source file.
 
+It never touches the target folder of a live heavy job (#1673), checked against heavy.ps1's job records
+first, dry run or not: every run's process that is still alive, apart from the sweep's own. Each kept
+folder is named in the report.
+
 .EXAMPLE
 scripts/fleet/disk-sweep.ps1
 What would go, in GB per category.
@@ -58,7 +62,10 @@ param(
     [switch] $CargoOnly,
     # For the tests: a JSON list of processes (ProcessId, ParentProcessId, Name, CommandLine) to check
     # instead of this machine's; with it, -Apply checks them even with -CargoOnly.
-    [string] $ProcessesFile
+    [string] $ProcessesFile,
+    # For the tests: the heavy lock file whose job records name the live jobs' target folders (#1673).
+    # Default: MAILCRANE_HEAVY_LOCK_FILE, else heavy.ps1's own.
+    [string] $HeavyLockFile
 )
 
 # Not 'Stop': in Windows PowerShell that turns any stderr line from a native
@@ -235,7 +242,26 @@ function Remove-Swept([string] $Category, $Items) {
 
 # --- 1. Cargo ------------------------------------------------------------------
 
+# The target folders live heavy jobs build in (#1673): never swept, whatever their age. The sweep's own
+# run (it runs inside heavy.ps1) is left out, by its command.
+. (Join-Path $PSScriptRoot 'heavy-jobs.ps1')
+if (-not $HeavyLockFile) {
+    $HeavyLockFile = if ($env:MAILCRANE_HEAVY_LOCK_FILE) { $env:MAILCRANE_HEAVY_LOCK_FILE } else { Join-Path $env:LOCALAPPDATA 'mailcrane\heavy.lock' }
+}
+$liveTargets = @{}
+foreach ($r in @(Get-HeavyJobRecords $HeavyLockFile)) {
+    if (-not $r.target -or "$($r.command)" -match 'disk-sweep\.ps1') { continue }
+    if (-not (Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart))) { continue }
+    $liveTargets[([IO.Path]::GetFullPath("$($r.target)").TrimEnd('\'))] = "$($r.seat) (pid $($r.pid))"
+}
+$kept = @()
+
 $profiles = foreach ($target in (Get-ChildItem -LiteralPath $worktrees -Directory -Filter 'target-*' -ErrorAction SilentlyContinue)) {
+    $user = $null
+    foreach ($k in $liveTargets.Keys) {
+        if ([string]::Equals($k, $target.FullName.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { $user = $liveTargets[$k] }
+    }
+    if ($user) { $kept += "$($target.Name): a live heavy job uses it, $user"; continue }
     foreach ($p in 'debug', 'release') {
         $direct = Join-Path $target.FullName $p
         if (Test-Path -LiteralPath $direct) { $direct }
@@ -301,6 +327,7 @@ foreach ($k in $report.Keys) {
     $total += $report[$k].bytes
 }
 if ($report.Count -eq 0) { Write-Output '  nothing' }
+foreach ($k in $kept) { Write-Output "  kept $k" }
 Write-Output ('  {0,-24} {1,10}' -f 'total', (Format-GB $total))
 if ($Apply -and $failures -gt 0) { Write-Output "  $failures item(s) couldn't be deleted (in use?); run again later." }
 

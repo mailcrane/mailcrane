@@ -728,6 +728,7 @@ fn stored_header(store: &Store, folder: FolderId, uid: u32) -> MessageId {
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: None,
         })
         .expect("header")
 }
@@ -1305,7 +1306,9 @@ fn a_repair_rederives_a_stored_bodys_snippet_and_search_text() {
     let id = stored_header(&store, folder, 1);
     let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\n\
 <HTML> <BODY> Hello Ann, the doctype is fine</BODY></HTML>\r\n";
-    assert!(store.store_parsed_body(id, raw, 1, "", &[]).expect("body"));
+    assert!(store
+        .store_parsed_body(id, raw, 1, "", Some(&[]))
+        .expect("body"));
     stored_before_1244(
         &dir,
         id,
@@ -1357,7 +1360,9 @@ fn a_row_whose_repair_fails_is_dequeued_and_the_next_is_repaired() {
     let (dir, store, _account, folder) = setup_reusing_unsynced();
     let bad = stored_header(&store, folder, 1);
     let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\nHi\r\n";
-    assert!(store.store_parsed_body(bad, raw, 1, "", &[]).expect("body"));
+    assert!(store
+        .store_parsed_body(bad, raw, 1, "", Some(&[]))
+        .expect("body"));
     stored_before_1244(&dir, bad, "<html>Bad", "");
     // A body that isn't a blob: reading it fails.
     let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
@@ -1417,23 +1422,22 @@ Version: 1
     ]
     .map(|name| (name, pgp_fixture(name)));
     for (name, raw) in fixtures.into_iter().chain([("one child", one_child)]) {
-        let parsed = super::parse_body(MessageId(1), &raw);
-        let names: Vec<_> = parsed.attachments.iter().map(|a| &a.filename).collect();
-        assert!(parsed.attachments.is_empty(), "{name}: {names:?}");
+        let files = super::parse_body(MessageId(1), &raw)
+            .attachments
+            .expect("parsed");
+        let names: Vec<_> = files.iter().map(|a| &a.filename).collect();
+        assert!(files.is_empty(), "{name}: {names:?}");
     }
     // EFAIL's HTML around the ciphertext is the message's own: only the encryption's parts go.
-    let efail = super::parse_body(MessageId(1), &pgp_fixture("encrypted-in-mixed-efail.eml"));
+    let efail = super::parse_body(MessageId(1), &pgp_fixture("encrypted-in-mixed-efail.eml"))
+        .attachments
+        .expect("parsed");
     assert!(
         efail
-            .attachments
             .iter()
             .all(|a| a.filename.as_deref() != Some("encrypted.asc")),
         "{:?}",
-        efail
-            .attachments
-            .iter()
-            .map(|a| &a.filename)
-            .collect::<Vec<_>>()
+        efail.iter().map(|a| &a.filename).collect::<Vec<_>>()
     );
 }
 
@@ -1467,6 +1471,7 @@ Content-Disposition: attachment; filename=\"signature.asc\"\r\n\r\nsig\r\n--b--\
     let names: Vec<_> = parsed
         .attachments
         .iter()
+        .flatten()
         .filter_map(|a| a.filename.as_deref())
         .collect();
     assert_eq!(names, ["encrypted.asc", "signature.asc"]);
@@ -1502,10 +1507,57 @@ Content-Disposition: attachment; filename=\"{name}\"\r\n\r\ndata\r\n"
             .collect();
         let got: Vec<String> = super::parse_body(MessageId(1), raw.as_bytes())
             .attachments
+            .unwrap_or_default()
             .into_iter()
             .map(|a| a.part_id)
             .collect();
         proptest::prop_assert_eq!(got.len(), names.len());
         proptest::prop_assert_eq!(got, expected);
     }
+}
+
+/// #1654 review: for one message, the names header sync indexes from the
+/// server's `BODYSTRUCTURE` are the names the full parse indexes once the
+/// body is downloaded: the non-inline files with a name, in part order.
+/// The fixture has a file with no disposition (`text/csv`, a named
+/// `text/plain` after the body), an RFC 2231 `filename*`, an inline image
+/// with a Content-ID in a `related`, a pdf with a Content-ID in the `mixed`
+/// and an inline jpeg.
+#[test]
+fn header_sync_names_match_the_full_parse() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/fixtures");
+    let raw = std::fs::read(format!("{dir}/mime/attachment-names-header-sync.eml")).expect("eml");
+    let fetch = std::fs::read(format!(
+        "{dir}/imap/fetch-bodystructure-attachment-names.imap"
+    ))
+    .expect("imap");
+
+    let full: Vec<String> = super::parse_body(MessageId(1), &raw)
+        .attachments
+        .expect("parsed")
+        .into_iter()
+        .filter(|a| !a.is_inline)
+        .filter_map(|a| a.filename)
+        .filter(|n| !n.trim().is_empty())
+        .collect();
+
+    let (response, _) = mailcrane_imap::parse_response(&fetch).expect("response");
+    let mailcrane_imap::parser::Response::Untagged(mailcrane_imap::parser::Untagged::Fetch(d)) =
+        response
+    else {
+        panic!("not a FETCH");
+    };
+    let header = crate::sync::attachment_names::decode_names(&d.attachment_names.expect("names"));
+
+    assert_eq!(
+        full,
+        [
+            "cid-in-mixed.pdf",
+            "budget.csv",
+            "notes.txt",
+            "R\u{e9}sum\u{e9}.pdf"
+        ],
+        "the full parse"
+    );
+    assert_eq!(header, full, "header sync");
 }

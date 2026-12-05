@@ -261,6 +261,13 @@ pub struct NewMessageHeader {
     pub has_attachments: bool,
     /// Short preview text.
     pub snippet: String,
+    /// The attachment file names the server reported with the header (IMAP
+    /// `BODYSTRUCTURE`, JMAP `attachments`; #1441), for search. Written to
+    /// the search index only while the message has no downloaded body: the
+    /// body's own attachment list wins over what the server said. `None`
+    /// when the server didn't say (no `BODYSTRUCTURE` in its answer): the
+    /// names already indexed stay.
+    pub attachment_names: Option<Vec<String>>,
 }
 
 /// The flags the server now reports for a stored message, keyed by
@@ -377,7 +384,9 @@ pub struct FetchedBody<'a> {
     /// Unix seconds.
     pub fetched_at: i64,
     pub snippet: &'a str,
-    pub attachments: &'a [NewAttachment],
+    /// `None` for a body that couldn't be parsed: the stored attachment
+    /// list and the searchable names stay (#1438).
+    pub attachments: Option<&'a [NewAttachment]>,
     /// Text indexed for search.
     pub body_text: &'a str,
 }

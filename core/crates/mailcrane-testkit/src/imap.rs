@@ -1889,8 +1889,17 @@ fn envelope(raw: &[u8], folder: &str, uid: u32) -> Vec<u8> {
 
 fn body_structure(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
-    if text.contains("Content-Disposition: attachment") {
-        "BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 4 1)(\"APPLICATION\" \"PDF\" (\"NAME\" \"a.pdf\") NIL NIL \"BASE64\" 8 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL) \"MIXED\")".to_string()
+    if let Some((_, after)) = text.split_once("Content-Disposition: attachment") {
+        // The attachment's own quoted `filename`, as a server reports it
+        // (#1441); `a.pdf` when it has none.
+        let name = after
+            .split_once("filename=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map_or("a.pdf", |(name, _)| name);
+        format!(
+            "BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 4 1)(\"APPLICATION\" \"PDF\" (\"NAME\" \"{0}\") NIL NIL \"BASE64\" 8 NIL (\"ATTACHMENT\" (\"FILENAME\" \"{0}\")) NIL) \"MIXED\")",
+            quoted(name)
+        )
     } else {
         // The message's own charset and transfer encoding, as a real server
         // reports them (#902): 8-bit Latin-1 mail is `ISO-8859-1`, `8BIT`.

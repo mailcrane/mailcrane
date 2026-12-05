@@ -13,8 +13,11 @@
 //! `auth::org_domain` and `auth::is_public_suffix` read it, and so does
 //! `mailcrane-jmap`'s credentials gate (`http::sends_credentials`, #1678),
 //! which includes this file by `#[path]` as it does `org.rs`.
-//! `org::known_registrable_domain` keeps its own hand lists (#1263 spec);
-//! that gate reads both.
+//! `org::known_registrable_domain` keeps its own hand lists (#1263 spec),
+//! and the jmap gate reads both. Since #1651 `mailcrane-core`'s autoconfig
+//! and Sieve SRV trust gates read the list through those two functions too,
+//! so a refresh changes which hosts may receive a password: review it as a
+//! security change.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;

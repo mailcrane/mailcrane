@@ -1,0 +1,11 @@
+From: Ann Example <ann@example.org>
+To: Ben <ben@example.org>
+Subject: Re: Lunch
+Date: Tue, 01 Dec 2026 10:00:00 +0000
+Message-ID: <quote-html-gmail@example.org>
+In-Reply-To: <ben-1@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<div dir="ltr">Thanks! <a href="https://example.com/new">new link</a><img src="https://track.example.com/open.gif" width="1" height="1"></div><br>
+<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Tue, 1 Dec 2026, Ben &lt;ben@example.org&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex">line 1 <a href="https://example.net/old">old link</a><img src="https://track.example.net/open.gif" width="1" height="1"><img src="https://img.example.net/photo.png"></blockquote></div>

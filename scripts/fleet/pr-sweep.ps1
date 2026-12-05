@@ -110,7 +110,18 @@ and for how long, and a HEAVY-STUCK row (pid and seat) when one job has held it 
 fails the sweep.
 
 .PARAMETER HeavyLockFile
-For the tests: the heavy lock file heavy.ps1 -Status reads. Giving it runs the heavy check with -Json too.
+For the tests: the heavy lock file heavy.ps1 -Status reads. Giving it runs the heavy check with -Json too,
+and the STALLED WAIT check reads the job records beside it.
+
+.PARAMETER SeatStatusFile
+The seats' bus statuses, as the lead reads them with dev_sync_status, saved as JSON: an object of seat to
+status text ({"mailbot.dev1": "waiting for clippy retry result"}), or a list of {seat, status}. With it,
+STALLED WAIT (#1673) flags a seat whose status says it's waiting while its newest heavy job (heavy.ps1's
+job record, one per seat and worktree) has no process any more: its result has come and was missed, or
+never will. The status must name the job: a word of its command (clippy, test, gradlew) or "heavy", so
+"waiting for CI" after a prepush clippy is no stall. Without it, a newest job that didn't end by itself (it died, or was stopped, killed or
+released, but not cancelled by its seat), in the last 6 hours, is flagged instead. A table sweep on this machine runs the check; -HeavyLockFile or -SeatStatusFile runs
+it anywhere. Any row fails the sweep.
 
 .PARAMETER NoBoardSync
 Don't run schedule-kick.ps1 (#1166). It skips all three checks (board-sync, advisories and the nightly), not only board-sync. Without it, a table sweep on this machine dispatches board-sync.yml,
@@ -143,6 +154,8 @@ param(
     # Skip the heavy slot check (heavy.ps1 -Status, #1210). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoHeavy,
     [string] $HeavyLockFile = '',
+    # The seats' bus statuses, for STALLED WAIT (#1673).
+    [string] $SeatStatusFile = '',
     # Skip the schedule kick (schedule-kick.ps1, #1166). It's skipped anyway with -Json, -Out json, -Report and in CI.
     [switch] $NoBoardSync,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'review', 'qa'),
@@ -659,6 +672,68 @@ function Get-StaleSeatTasks($Data, [string[]] $Expected, [string[]] $Running) {
         if ($working) { $rows += [pscustomobject]@{ Seat = $seat; Item = "#$($it.content.number)"; Status = $status } }
     }
     return , $rows
+}
+
+# STALLED WAIT (#1673): a seat waiting on a background heavy job that has died. On 5 Dec dev1's status read
+# "waiting for clippy retry result" for about 6 hours after its job had gone, and its PR sat red. From
+# heavy.ps1's job records, the newest per seat and worktree (dev1's sub-agents share its seat): its
+# process gone (by pid and start time, so a reused id doesn't count) while the seat's status says it's
+# waiting on it (the status names a word of its command, or "heavy"). With no statuses, a job that didn't
+# end by itself (no end recorded, or stopped, killed or released rather than cancelled by its seat), in
+# the last 6 hours, is flagged instead. $IsAlive takes a record and says whether its process is still the
+# recorded one.
+function Get-StalledWaits($Records, $Statuses, [datetime] $At, [scriptblock] $IsAlive) {
+    $rows = @()
+    $newest = @{}
+    foreach ($r in @($Records)) {
+        if (-not $r -or -not $r.seat) { continue }
+        $key = "$($r.seat)|$($r.dir)"
+        if (-not $newest.ContainsKey($key) -or [long]$r.sinceTicks -gt [long]$newest[$key].sinceTicks) { $newest[$key] = $r }
+    }
+    foreach ($r in @($newest.Values | Sort-Object { [long]$_.sinceTicks })) {
+        if (& $IsAlive $r) { continue }
+        $since = [DateTime]::new([long]$r.sinceTicks, [DateTimeKind]::Utc)
+        $minutes = [int][Math]::Floor(($At - $since).TotalMinutes)
+        $exit = "$($r.exit)"
+        $died = ($null -eq $r.endedTicks) -or $exit -in 'stopped', 'killed', 'released'
+        $how = if ($null -eq $r.endedTicks) { 'died before it ended' }
+        elseif ($exit -match '^-?\d+$') { "ended (exit $exit)" }
+        else { "was $exit" }
+        $status = $null
+        if ($null -ne $Statuses) {
+            $short = "$($r.seat)" -replace '^mailbot\.', ''
+            foreach ($k in @("$($r.seat)", "mailbot.$short", $short)) {
+                if ($Statuses.ContainsKey($k)) { $status = "$($Statuses[$k])"; break }
+            }
+            # Waiting, and on this job: its status names a word of the command (clippy, test, gradlew),
+            # or the heavy job itself. "Waiting for CI" after a prepush clippy that ended is no stall.
+            if ($status -notmatch '(?i)\bwait') { continue }
+            $words = @([regex]::Matches("$($r.command)", '[A-Za-z][A-Za-z-]{3,}') | ForEach-Object { $_.Value } |
+                    Where-Object { $_ -notmatch '^(?i)(powershell|bypass|noprofile|executionpolicy|command|file|cargo|exe|workspace|targets|features|release|locked)$' }) + @('heavy')
+            $named = $false
+            foreach ($w in $words) { if ($status -match ('(?i)\b' + [regex]::Escape($w))) { $named = $true; break } }
+            if (-not $named) { continue }
+        } elseif (-not $died -or $minutes -gt 360) { continue }
+        $rows += [pscustomobject]@{
+            Seat = "$($r.seat)"; Pid = [int]$r.pid; Command = "$($r.command)"; Dir = "$($r.dir)"; Minutes = $minutes
+            How = $how; Status = $status
+        }
+    }
+    return , $rows
+}
+
+# The seats' statuses from -SeatStatusFile: seat -> text. An object of seat to status, or a list of
+# {seat, status}; $null with no file.
+function Read-SeatStatuses([string] $Path) {
+    if (-not $Path) { return $null }
+    $raw = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
+    $map = @{}
+    if ($raw -is [array]) {
+        foreach ($e in $raw) { if ($e.seat) { $map["$($e.seat)"] = "$($e.status)" } }
+    } else {
+        foreach ($p in $raw.PSObject.Properties) { $map[$p.Name] = "$($p.Value)" }
+    }
+    return $map
 }
 
 # BOARD-GAP (interim, until the board is set automatically): an open fleet PR whose linked issue (its
@@ -1244,6 +1319,27 @@ if (-not $NoHeavy -and ($HeavyLockFile -or (-not $Json -and $Out -eq 'table' -an
     if ($heavyCode -eq 10) { $heavyStuck = $true }
     elseif ($heavyCode -ne 0) { Write-Output "HEAVY CHECK ERROR: heavy.ps1 -Status exited $heavyCode; run it by hand to see why."; $heavyError = $true }
 }
+# STALLED WAIT (#1673): a seat waiting on a heavy job whose process is gone. -HeavyLockFile or
+# -SeatStatusFile (the tests, or the lead with the bus statuses) runs it anywhere; otherwise only a table
+# sweep on this machine.
+$stalled = @()
+$stalledError = $false
+if (-not $NoHeavy -and ($HeavyLockFile -or $SeatStatusFile -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
+    . (Join-Path $PSScriptRoot 'heavy-jobs.ps1')
+    $jobLock = if ($HeavyLockFile) { $HeavyLockFile } elseif ($env:MAILCRANE_HEAVY_LOCK_FILE) { $env:MAILCRANE_HEAVY_LOCK_FILE } else { Join-Path $env:LOCALAPPDATA 'mailcrane\heavy.lock' }
+    try {
+        $stalled = Get-StalledWaits @(Get-HeavyJobRecords $jobLock) (Read-SeatStatuses $SeatStatusFile) $Now.ToUniversalTime() {
+            param($r) Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart)
+        }
+    } catch {
+        $stalledError = $true
+        Write-Output "STALLED WAIT CHECK ERROR: $($_.Exception.Message)"
+    }
+    foreach ($w in $stalled) {
+        $what = if ($w.Status) { "its status still says '$($w.Status)'" } else { 'no status given' }
+        Write-Output "STALLED WAIT: $($w.Seat) in $($w.Dir): its heavy job (pid $($w.Pid), $($w.Command)) started $($w.Minutes) min ago and $($w.How), and $what. dev_wake the seat: the result it waits for has come and was missed, or never will."
+    }
+}
 # Dropped schedules (#1166): board-sync, advisories or the nightly dispatched when GitHub skipped their cron.
 # Only a table sweep on this machine; a warning row doesn't fail the sweep, a FAILING, STUCK or MISSED row does.
 $kickFlag = $false
@@ -1256,6 +1352,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0
