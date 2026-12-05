@@ -1634,6 +1634,32 @@ mod tests {
     }
 
     #[test]
+    fn html_too_deep_to_sanitise_is_shown_whole_with_no_quote() {
+        // #1376 path table: past the sanitiser's nesting limit the reply is
+        // shown as text whole, its quote included, never split.
+        let (_dir, path, folder) = setup();
+        let raw = format!(
+            "Subject: t
+Content-Type: text/html
+
+<p>Thanks!</p><blockquote>{}deep{}</blockquote>
+",
+            "<div>".repeat(1100),
+            "</div>".repeat(1100)
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let m = get_message(path, id, false).expect("message");
+        let MessageBody::Html {
+            html, quoted_html, ..
+        } = &m.body
+        else {
+            panic!("expected HTML, got {:?}", m.body);
+        };
+        assert_eq!(*quoted_html, None);
+        assert!(html.contains("Thanks!") && html.contains("deep"));
+    }
+
+    #[test]
     fn plain_text_message() {
         let (_dir, path, folder) = setup();
         let id = with_body(&path, folder, 1, &fixture("mime", "plain-ascii.eml"));

@@ -8,11 +8,14 @@
 //! unsanitised: each goes through [`crate::sanitize_html`] on its own, and
 //! nothing is spliced after sanitising.
 
+use std::collections::HashMap;
+
 use crate::UnsanitisedHtml;
 
 /// Splits plain text into the new text and its trailing quote, if any.
 ///
-/// The quote is the last run of lines, each blank or starting with `>`, that
+/// The quote is the last run of lines, each blank or starting with `>` (the
+/// quote mark of RFC 3676 §4.5, which format=flowed text also uses), that
 /// reaches the end of the text, together with the line just before it when
 /// that line ends with `:` (an attribution such as "On Tue, Ben wrote:", in
 /// any language). Text after the quote, a `-- ` signature included, means
@@ -63,10 +66,11 @@ pub fn split_plain_quote(text: &str) -> (String, Option<String>) {
     (new_text.to_owned(), Some(quote.trim_end().to_owned()))
 }
 
-/// Whether a quote starts as a forwarded message does: Gmail's "----------
+/// Whether a quote looks like a forwarded message: Gmail's "----------
 /// Forwarded message ---------" (dashed in every language), Apple Mail's
-/// "Begin forwarded message:" and its common translations. Only the start is
-/// read, so a long quote costs nothing more.
+/// "Begin forwarded message:" and its common translations, anywhere in its
+/// first 2 KB, so a long quote costs nothing more. Character references
+/// aren't decoded. Either way it errs towards not folding.
 fn is_forward(quote: &str) -> bool {
     let mut n = quote.len().min(2048);
     while !quote.is_char_boundary(n) {
@@ -116,8 +120,7 @@ pub fn split_html_quote(html: &UnsanitisedHtml) -> (UnsanitisedHtml, Option<Unsa
     if crate::sanitize::too_costly(src) {
         return (html.clone(), None);
     }
-    let tree = Tree::parse(src);
-    let Some(found) = tree.trailing_quote() else {
+    let Some(found) = Tree::parse(src).and_then(|tree| tree.trailing_quote()) else {
         return (html.clone(), None);
     };
     let (Some(before), Some(quote), Some(after)) = (
@@ -183,6 +186,9 @@ struct Node {
     last_char: Option<char>,
     /// An image the sanitiser takes for a tracker (tiny or hidden): not content.
     tracker: bool,
+    /// Inside `<svg>` or `<math>` (or one itself), where `<style>` and the
+    /// like are ordinary elements, not raw text.
+    foreign: bool,
 }
 
 /// A trailing quote found in the tree.
@@ -283,8 +289,23 @@ struct Tag {
     next: usize,
 }
 
+/// Most elements open at once that the split reads, the sanitiser's own
+/// nesting limit. A run of elements nothing closes here (`<li>`, which
+/// html5ever closes and so the sanitiser's budget doesn't count) can open
+/// more: such HTML is not split (#1603 review).
+const MAX_OPEN: usize = 1024;
+
+/// One fewer element named `name` is open.
+fn closed_one(open: &mut HashMap<String, usize>, name: &str) {
+    if let Some(count) = open.get_mut(name) {
+        *count = count.saturating_sub(1);
+    }
+}
+
 impl Tree {
-    fn parse(src: &str) -> Self {
+    /// The element tree of `src`, or `None` when more than [`MAX_OPEN`]
+    /// elements are open at once.
+    fn parse(src: &str) -> Option<Self> {
         let bytes = src.as_bytes();
         let lower = src.to_ascii_lowercase();
         let mut tree = Tree {
@@ -292,6 +313,10 @@ impl Tree {
             root: Vec::new(),
         };
         let mut stack: Vec<usize> = Vec::new();
+        // How many of each element are open, so an end tag with none open
+        // costs nothing and one with some costs only what it closes: linear
+        // overall (#1603 review).
+        let mut open: HashMap<String, usize> = HashMap::new();
         let mut i = 0;
         let mut text_from = 0;
         while let Some(&b) = bytes.get(i) {
@@ -330,12 +355,16 @@ impl Tree {
                     while let Some(n) = stack.pop() {
                         tree.close(n, markup);
                     }
+                    open.clear();
                     continue;
                 }
-                if let Some(at) = stack.iter().rposition(|&n| tree.nodes[n].name == tag.name) {
-                    while stack.len() > at {
-                        if let Some(n) = stack.pop() {
-                            tree.close(n, if stack.len() == at { i } else { markup });
+                if open.get(&tag.name).is_some_and(|&count| count > 0) {
+                    if let Some(at) = stack.iter().rposition(|&n| tree.nodes[n].name == tag.name) {
+                        while stack.len() > at {
+                            if let Some(n) = stack.pop() {
+                                closed_one(&mut open, &tree.nodes[n].name);
+                                tree.close(n, if stack.len() == at { i } else { markup });
+                            }
                         }
                     }
                 }
@@ -349,6 +378,7 @@ impl Tree {
                         if let [n] = stack[..] {
                             if tree.nodes[n].name == "head" {
                                 stack.pop();
+                                closed_one(&mut open, "head");
                                 tree.close(n, markup);
                             }
                         }
@@ -359,13 +389,17 @@ impl Tree {
                     if let Some(&top) = stack.last() {
                         if tree.nodes[top].name == "p" {
                             stack.pop();
+                            closed_one(&mut open, "p");
                             tree.close(top, markup);
                         }
                     }
                 }
                 _ => {}
             }
+            let foreign = stack.last().is_some_and(|&s| tree.nodes[s].foreign);
             let n = tree.open(tag.name, tag.class, markup, &stack);
+            tree.nodes[n].foreign =
+                foreign || matches!(tree.nodes[n].name.as_str(), "svg" | "math");
             if tree.nodes[n].name == "img" {
                 let attrs: Vec<(&str, &str)> = tag
                     .sizing
@@ -374,12 +408,9 @@ impl Tree {
                     .collect();
                 tree.nodes[n].tracker = crate::sanitize::is_tracker_sized(&attrs);
             }
-            let foreign = stack
-                .iter()
-                .any(|&s| matches!(tree.nodes[s].name.as_str(), "svg" | "math"));
             if VOID.contains(&tree.nodes[n].name.as_str()) || (tag.self_closing && foreign) {
                 tree.close(n, i);
-            } else if RAW_TEXT.contains(&tree.nodes[n].name.as_str()) {
+            } else if !foreign && RAW_TEXT.contains(&tree.nodes[n].name.as_str()) {
                 let name = tree.nodes[n].name.clone();
                 let content_end = raw_text_end(&lower, i, &name);
                 if SHOWN_RAW_TEXT.contains(&name.as_str()) {
@@ -395,13 +426,17 @@ impl Tree {
                 text_from = after;
             } else {
                 stack.push(n);
+                *open.entry(tree.nodes[n].name.clone()).or_default() += 1;
+                if stack.len() > MAX_OPEN {
+                    return None;
+                }
             }
         }
         tree.text(src, text_from, bytes.len(), &stack);
         while let Some(n) = stack.pop() {
             tree.close(n, bytes.len());
         }
-        tree
+        Some(tree)
     }
 
     fn open(&mut self, name: String, class: String, start: usize, stack: &[usize]) -> usize {
@@ -415,6 +450,7 @@ impl Tree {
             visible: false,
             last_char: None,
             tracker: false,
+            foreign: false,
         });
         match stack.last() {
             Some(&parent) => self.nodes[parent].children.push(n),
@@ -446,7 +482,7 @@ impl Tree {
         if start >= end {
             return;
         }
-        let Some(last_char) = last_visible_char(&src[start..end]) else {
+        let Some(last_char) = src.get(start..end).and_then(last_visible_char) else {
             return;
         };
         let n = self.nodes.len();
@@ -459,6 +495,7 @@ impl Tree {
             visible: true,
             last_char: Some(last_char),
             tracker: false,
+            foreign: false,
         });
         match stack.last() {
             Some(&parent) => self.nodes[parent].children.push(n),
@@ -542,20 +579,29 @@ fn find_or_end(lower: &str, from: usize, pat: &str, len: usize) -> usize {
 
 /// Past the end of the comment that starts at `at` (`<!--`), as the HTML
 /// tokenizer reads it: `<!-->` and `<!--->` end at once, and `--!>` ends one
-/// as `-->` does. Unclosed, it runs to the end of the source.
+/// as `-->` does. Unclosed, it runs to the end of the source. One forward
+/// scan that stops at the first end, so many comments stay linear (#1603
+/// review, as #1273 for the nesting scan).
 fn comment_end(lower: &str, at: usize) -> usize {
-    let close = lower
-        .get(at + 2..)
-        .and_then(|r| r.find("-->"))
-        .map(|p| at + 2 + p + 3);
-    let bang = lower
-        .get(at + 4..)
-        .and_then(|r| r.find("--!>"))
-        .map(|p| at + 4 + p + 4);
-    match (close, bang) {
-        (Some(a), Some(b)) => a.min(b),
-        (a, b) => a.or(b).unwrap_or(lower.len()),
+    let bytes = lower.as_bytes();
+    match bytes.get(at + 4) {
+        Some(b'>') => return at + 5,
+        Some(b'-') if bytes.get(at + 5) == Some(&b'>') => return at + 6,
+        _ => {}
     }
+    let mut from = at + 4;
+    while let Some(dashes) = lower
+        .get(from..)
+        .and_then(|r| r.find("--"))
+        .map(|p| from + p)
+    {
+        match bytes.get(dashes + 2) {
+            Some(b'>') => return dashes + 3,
+            Some(b'!') if bytes.get(dashes + 3) == Some(&b'>') => return dashes + 4,
+            _ => from = dashes + 1,
+        }
+    }
+    lower.len()
 }
 
 /// Where the content of raw-text element `name` that starts at `from` ends:
@@ -566,7 +612,7 @@ fn raw_text_end(lower: &str, from: usize, name: &str) -> usize {
     }
     let close = format!("</{name}");
     let mut at = from;
-    while let Some(found) = lower[at..].find(&close) {
+    while let Some(found) = lower.get(at..).and_then(|r| r.find(&close)) {
         let pos = at + found;
         let after = lower.as_bytes().get(pos + close.len());
         if matches!(
@@ -600,7 +646,7 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
     {
         i += 1;
     }
-    let name = lower[name_start..i].to_owned();
+    let name = lower.get(name_start..i)?.to_owned();
     let mut class = String::new();
     let mut sizing = Vec::new();
     let mut self_closing = false;
@@ -633,7 +679,7 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
         {
             i += 1;
         }
-        let attr = &lower[attr_start..i];
+        let attr = lower.get(attr_start..i).unwrap_or_default();
         let mut j = i;
         while j < bytes.len() && matches!(bytes[j], b'\t' | b'\n' | b'\x0c' | b'\r' | b' ') {
             j += 1;
@@ -648,8 +694,9 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
         let (value_start, value_end) = match bytes.get(i) {
             Some(&q @ (b'"' | b'\'')) => {
                 let from = i + 1;
-                let to = lower[from..]
-                    .find(q as char)
+                let to = lower
+                    .get(from..)
+                    .and_then(|r| r.find(q as char))
                     .map_or(lower.len(), |at| from + at);
                 i = (to + 1).min(lower.len());
                 (from, to)
@@ -978,6 +1025,63 @@ mod tests {
         assert_eq!(quote.as_deref(), Some("<blockquote>q</blockquote>"));
         // A real image after the quote is content: not split.
         let src = r#"<p>Thanks</p><blockquote>q</blockquote><img src="cid:a" width="300">"#;
+        assert_eq!(html(src), (src.to_owned(), None));
+    }
+
+    fn quick(started: std::time::Instant) {
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    /// #1603 review: elements nothing closes (`<li>` here) used to cost a
+    /// scan of every open one per tag. Past [`MAX_OPEN`] the split gives up.
+    /// (Each `</li>` is never reached; the next test has end tags.)
+    #[test]
+    fn many_unclosed_elements_scan_quickly_and_dont_split() {
+        let mut src = String::from("<p>New</p><blockquote>q");
+        src.push_str(&"<li>".repeat(100_000));
+        src.push_str(&"</li>".repeat(100_000));
+        src.push_str("</blockquote>");
+        let started = std::time::Instant::now();
+        let (rest, quote) = html(&src);
+        quick(started);
+        assert_eq!((rest, quote), (src, None));
+    }
+
+    /// End tags with nothing open by that name, under elements just short of
+    /// [`MAX_OPEN`], cost nothing each (#1603 review).
+    #[test]
+    fn many_unmatched_end_tags_scan_quickly() {
+        let mut src = String::from("<p>New</p><blockquote>");
+        src.push_str(&"<li>".repeat(MAX_OPEN - 2));
+        src.push_str(&"</x>".repeat(250_000));
+        src.push_str("q</blockquote>");
+        let started = std::time::Instant::now();
+        let (rest, quote) = html(&src);
+        quick(started);
+        assert_eq!(rest, "<p>New</p>");
+        assert!(quote.is_some());
+    }
+
+    /// #1603 review: each comment used to search the rest of the input for a
+    /// `--!>` that wasn't there.
+    #[test]
+    fn many_short_comments_scan_quickly() {
+        let mut src = String::from("<p>New</p>");
+        src.push_str(&"<!--x-->".repeat(128 * 1024));
+        src.push_str("<blockquote>q</blockquote>");
+        let started = std::time::Instant::now();
+        let (rest, quote) = html(&src);
+        quick(started);
+        assert!(rest.starts_with("<p>New</p>") && !rest.contains("<blockquote>"));
+        assert!(quote.is_some_and(|q| q.ends_with("<blockquote>q</blockquote>")));
+    }
+
+    /// Under `<svg>`, `<style>` is an ordinary element: its text shows, so
+    /// it's new text after the quote, not hidden raw text (#1603 review).
+    #[test]
+    fn html_style_inside_svg_is_not_raw_text() {
+        let src = "<p>New</p><blockquote>q</blockquote><svg><style>reply</style></svg>";
         assert_eq!(html(src), (src.to_owned(), None));
     }
 
