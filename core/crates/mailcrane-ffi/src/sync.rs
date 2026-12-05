@@ -324,17 +324,17 @@ pub struct NewMailNotification {
 }
 
 impl NewMailNotification {
-    fn from_store(m: mailcrane_store::NewMail, account: &mailcrane_store::Account) -> Self {
-        let sender = m
-            .from_name
-            .filter(|n| !n.trim().is_empty())
-            .or(m.from_addr)
-            .unwrap_or_default();
+    pub(crate) fn from_store(
+        m: mailcrane_store::NewMail,
+        account: &mailcrane_store::Account,
+    ) -> Self {
+        // A look-alike name shows as the real address (#1466).
+        let sender = crate::sender::sender_label(m.from_name.as_deref(), m.from_addr.as_deref());
         Self {
             message_id: m.message_id.0,
             account_id: account.id.0,
             account_email: account.details.email.clone(),
-            sender: crate::messages::display_line(&sender),
+            sender,
             subject: crate::messages::display_line(&m.subject),
             received_at: m.internal_date,
             key: m.key,

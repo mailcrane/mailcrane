@@ -7,6 +7,11 @@ use super::narrow;
 use crate::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId};
 use rusqlite::params;
 
+/// Most (name, address) pairs a conversation row carries. More than the 4
+/// labels shown: one person under two names or addresses is two pairs but
+/// can be one label (#1466).
+pub const MAX_PARTICIPANT_PAIRS: usize = 8;
+
 /// A message still to be put in a thread, with what threading needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnthreadedMessage {
@@ -27,8 +32,11 @@ pub struct ThreadSummary {
     pub thread_id: ThreadId,
     /// The subject of the newest message in the folder.
     pub subject: String,
-    /// Senders in the folder, newest first, without repeats (at most 4).
-    pub participants: Vec<String>,
+    /// Senders in the folder as (display name, address), newest first,
+    /// without repeats (at most [`MAX_PARTICIPANT_PAIRS`]). The apps pick
+    /// the label to show and keep 4 (`mailcrane-ffi`'s `threads.rs`), so a
+    /// look-alike name can give way to the address (#1466).
+    pub participants: Vec<(Option<String>, Option<String>)>,
     /// Messages of the thread in this folder.
     pub message_count: u32,
     pub unread_count: u32,
@@ -258,7 +266,7 @@ impl Store {
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for (thread, count, unread, last, attach, flagged) in rows {
-            let mut participants: Vec<String> = Vec::new();
+            let mut participants: Vec<(Option<String>, Option<String>)> = Vec::new();
             let mut subject = String::new();
             let mut newest = None;
             let mut keywords_json = Vec::new();
@@ -272,11 +280,12 @@ impl Store {
                 }
                 let name: Option<String> = r.get(2)?;
                 let addr: Option<String> = r.get(3)?;
-                let who = name
-                    .filter(|n| !n.trim().is_empty())
-                    .or(addr)
-                    .unwrap_or_default();
-                if !who.is_empty() && !participants.contains(&who) && participants.len() < 4 {
+                let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
+                let who = (name, addr);
+                if !(blank(&who.0) && blank(&who.1))
+                    && !participants.contains(&who)
+                    && participants.len() < MAX_PARTICIPANT_PAIRS
+                {
                     participants.push(who);
                 }
             }

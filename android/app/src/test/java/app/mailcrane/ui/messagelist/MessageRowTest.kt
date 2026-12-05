@@ -110,6 +110,16 @@ class MessageRowTest {
             .assertExists()
     }
 
+    // #1466: the core empties a From name that claims another organisation's address
+    // ("security@yourbank.example" <x@attacker.example>), so the row names the real address.
+    @Test
+    fun lookAlikeSenderShowsTheRealAddress() {
+        show(lunch.copy(fromName = "", fromAddr = "x@attacker.example"))
+        compose
+            .onNodeWithContentDescription("Unread. From x@attacker.example. Subject: Lunch. 10:42. Has attachment.")
+            .assertExists()
+    }
+
     @Test
     fun hostileDateStillRenders() {
         show(lunch.copy(date = Long.MIN_VALUE))

@@ -1839,6 +1839,40 @@ async fn a_wake_without_a_synced_snoozed_row_keeps_subject_and_sender() {
     assert_eq!(woken[0].message_id, None);
 }
 
+/// #1466: a message whose From name claims another organisation's address
+/// (`"security@yourbank.example" <x@attacker.example>`) comes back from
+/// snooze naming its real address, as the list and new-mail notifications
+/// do. An honest name stays.
+#[tokio::test]
+async fn a_look_alike_sender_wakes_as_its_real_address() {
+    let look_alike = b"From: \"security@yourbank.example\" <x@attacker.example>\r\n\
+        To: alice@example.org\r\nSubject: Verify\r\nMessage-ID: <verify@x>\r\n\r\nHello\r\n"
+        .to_vec();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![look_alike, raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 2);
+    sync_all(&imap, &store, account).await;
+
+    let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
+    let mut senders: Vec<(&str, &str)> = woken
+        .iter()
+        .map(|w| (w.subject.as_str(), w.from.as_str()))
+        .collect();
+    senders.sort_unstable();
+    assert_eq!(
+        senders,
+        [("Lunch", "Bob"), ("Verify", "x@attacker.example")]
+    );
+}
+
 /// #1417 review: the sync of the first folder a wake landed in fails with
 /// an error that may pass but isn't a dropped connection (the server
 /// refuses the header fetch): the syncs after it aren't tried either. On

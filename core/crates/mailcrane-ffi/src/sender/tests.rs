@@ -1,0 +1,201 @@
+use super::*;
+use crate::messages::{list_messages, MessageSummary};
+use crate::sync::NewMailNotification;
+use mailcrane_store::{
+    AccountId, Flags, FolderId, FolderRole, MessageId, NewAccount, NewFolder, NewMail,
+    NewMessageHeader, Security, Store,
+};
+
+const LOOK_ALIKE: &str = "security@yourbank.example";
+const REAL: &str = "x@attacker.example";
+
+#[test]
+fn a_look_alike_name_is_dropped() {
+    // (name, address, name shown)
+    let table: &[(&str, &str, &str)] = &[
+        (LOOK_ALIKE, REAL, ""),
+        ("yourbank.example", REAL, ""),
+        ("SECURITY@YourBank.Example", REAL, ""),
+        ("security＠yourbank。example", REAL, ""),
+        ("security@your\u{200B}bank.example", REAL, ""),
+        ("\"security@yourbank.example\"", REAL, ""),
+        ("<security@yourbank.example>", REAL, ""),
+        ("\u{202E}moc.elpmaxe@oec", "x@example.net", ""),
+        ("Ana Example", "ana@example.org", "Ana Example"),
+        // The same organisation: no warning, the name stays.
+        ("ana@example.org", "ana@example.org", "ana@example.org"),
+        (
+            "billing@example.org",
+            "noreply@mail.example.org",
+            "billing@example.org",
+        ),
+        // No usable address: nothing to compare with, the name stays.
+        (LOOK_ALIKE, "", LOOK_ALIKE),
+        (LOOK_ALIKE, "no-at-sign", LOOK_ALIKE),
+        ("", REAL, ""),
+    ];
+    for &(name, addr, want) in table {
+        assert_eq!(shown_sender_name(name, addr), want, "{name:?} <{addr}>");
+    }
+}
+
+#[test]
+fn the_label_falls_back_to_the_address() {
+    assert_eq!(sender_label(Some(LOOK_ALIKE), Some(REAL)), REAL);
+    assert_eq!(sender_label(Some("Ana"), Some("ana@example.org")), "Ana");
+    assert_eq!(sender_label(Some("  "), Some(REAL)), REAL);
+    assert_eq!(sender_label(None, Some(REAL)), REAL);
+    assert_eq!(sender_label(None, None), "");
+    // Bidi controls never reach the label, name or address.
+    assert_eq!(
+        sender_label(
+            Some("\u{202E}moc.elpmaxe@oec"),
+            Some("x\u{2066}@example.net")
+        ),
+        "x@example.net"
+    );
+}
+
+#[test]
+fn a_very_long_look_alike_name_is_dropped() {
+    let padded = format!("{LOOK_ALIKE}{}", " ".repeat(5_000));
+    assert_eq!(shown_sender_name(&padded, REAL), "");
+    let long = "a".repeat(10_000);
+    assert!(!shown_sender_name(&long, REAL).is_empty());
+}
+
+fn account(store: &Store) -> AccountId {
+    store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: "alice@example.org".into(),
+            imap_host: "imap.example.org".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "smtp.example.org".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "alice@example.org".into(),
+        })
+        .expect("account")
+}
+
+fn inbox(store: &Store, account: AccountId) -> FolderId {
+    store
+        .upsert_folder(&NewFolder {
+            account_id: account,
+            remote_name: "INBOX".into(),
+            display_name: "Inbox".into(),
+            delimiter: None,
+            role: Some(FolderRole::Inbox),
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        })
+        .expect("folder")
+}
+
+fn header(folder: FolderId, uid: u32, name: &str, addr: &str) -> NewMessageHeader {
+    NewMessageHeader {
+        folder_id: folder,
+        uid,
+        message_id_header: None,
+        in_reply_to: None,
+        references_json: "[]".into(),
+        thread_id: None,
+        subject: "Hi".into(),
+        from_name: Some(name.into()),
+        from_addr: Some(addr.into()),
+        to_json: "[]".into(),
+        cc_json: "[]".into(),
+        date: i64::from(uid),
+        internal_date: i64::from(uid),
+        size: 1,
+        flags: Flags::default(),
+        keywords_json: "[]".into(),
+        has_attachments: false,
+        snippet: String::new(),
+    }
+}
+
+/// The list row (`MessageSummary`, which conversation, search and Unified
+/// Inbox rows are built with): the look-alike name is empty, the address
+/// stays.
+#[test]
+fn list_rows_show_the_real_address() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    for (uid, name, addr) in [
+        (3, LOOK_ALIKE, REAL),
+        (2, "Ana Example", "ana@example.org"),
+        (1, "ana@example.org", "ana@example.org"),
+    ] {
+        store
+            .upsert_message_header(&header(folder, uid, name, addr))
+            .expect("insert");
+    }
+    drop(store);
+    let rows: Vec<MessageSummary> = list_messages(path, folder.0, 0, 10).expect("list");
+    let shown: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.from_name.as_str(), r.from_addr.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("", REAL),
+            ("Ana Example", "ana@example.org"),
+            ("ana@example.org", "ana@example.org"),
+        ]
+    );
+}
+
+#[test]
+fn notifications_show_the_real_address() {
+    let store = Store::open_in_memory().expect("store");
+    let id = account(&store);
+    let account = store.get_account(id).expect("get").expect("account");
+    let mail = |name: &str, addr: &str| NewMail {
+        message_id: MessageId(1),
+        account_id: id,
+        subject: "Hi".into(),
+        from_name: Some(name.into()),
+        from_addr: Some(addr.into()),
+        internal_date: 1,
+        key: "k".into(),
+    };
+    let n = NewMailNotification::from_store(mail(LOOK_ALIKE, REAL), &account);
+    assert_eq!(n.sender, REAL);
+    let n = NewMailNotification::from_store(mail("Ana", "ana@example.org"), &account);
+    assert_eq!(n.sender, "Ana");
+    let n = NewMailNotification::from_store(mail(" ", REAL), &account);
+    assert_eq!(n.sender, REAL);
+}
+
+/// Listing 500 rows with 4,096-character look-alike names stays quick: the
+/// check caps its input at 4,096 characters.
+#[test]
+fn five_hundred_long_names_list_quickly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db").to_string_lossy().into_owned();
+    let store = Store::open(&path).expect("store");
+    let folder = inbox(&store, account(&store));
+    let name = format!("{} {LOOK_ALIKE}", "a".repeat(4_095 - LOOK_ALIKE.len()));
+    for uid in 1..=500 {
+        store
+            .upsert_message_header(&header(folder, uid, &name, REAL))
+            .expect("insert");
+    }
+    drop(store);
+    let start = std::time::Instant::now();
+    let rows = list_messages(path, folder.0, 0, 500).expect("list");
+    assert_eq!(rows.len(), 500);
+    assert!(rows.iter().all(|r| r.from_name.is_empty()));
+    // Generous: a debug build on a loaded runner; the point is no blow-up.
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}

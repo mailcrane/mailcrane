@@ -213,18 +213,48 @@ pub fn wake_due(
     for folder_id in changed {
         listener.on_event(CoreEvent::MessagesChanged { folder_id });
     }
-    let woken = store
+    store
         .pending_snooze_notices(now)?
         .into_iter()
-        .map(|notice| Woken {
-            notice_id: notice.id,
-            account_id: notice.account_id,
-            message_id: notice.local_message_id,
-            subject: notice.subject,
-            from: notice.sender,
+        .map(|notice| {
+            Ok(Woken {
+                notice_id: notice.id,
+                account_id: notice.account_id,
+                message_id: notice.local_message_id,
+                from: notice_sender(store, notice.sender, notice.local_message_id)?,
+                subject: notice.subject,
+            })
         })
-        .collect();
-    Ok(woken)
+        .collect()
+}
+
+/// The sender a "back from snooze" notice names: the one it kept, unless
+/// that is a From name claiming another organisation than the message's
+/// real address (`"security@yourbank.example" <x@attacker.example>`), which
+/// gives way to the address, as in the list and new-mail notifications
+/// (#1466, [`crate::phishing::display_name_warning`]). The kept sender is a
+/// name or an address only, so the address is read from the message's row;
+/// with no row left the kept sender stays.
+fn notice_sender(
+    store: &Store,
+    kept: String,
+    message: Option<MessageId>,
+) -> Result<String, StoreError> {
+    let Some(header) = message
+        .map(|id| store.get_message_header(id))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(kept);
+    };
+    let d = &header.details;
+    let (Some(name), Some(addr)) = (d.from_name.as_deref(), d.from_addr.as_deref()) else {
+        return Ok(kept);
+    };
+    if kept == name.trim() && crate::phishing::display_name_warning(name, addr).is_some() {
+        return Ok(addr.to_owned());
+    }
+    Ok(kept)
 }
 
 /// Acknowledges "back from snooze" notices the app has posted, or decided
