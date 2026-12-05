@@ -144,9 +144,13 @@ pub enum SendError {
     /// The account's own address can't be used as a sender.
     #[error("the account's address is invalid")]
     InvalidSender,
-    /// No password is stored for the account, or it can't be read.
+    /// No password is stored for the account (or it isn't text).
     #[error("no stored credentials")]
     MissingCredentials,
+    /// The account is kept on this device only (#289): it has no server to
+    /// send through (#1493). Permanent.
+    #[error("the account has no mail server")]
+    NoServer,
     /// The provider no longer accepts the account's OAuth sign-in (its
     /// refresh token expired or was revoked): the user signs in again
     /// (#663). Permanent, so the outbox doesn't keep trying.
@@ -578,13 +582,14 @@ pub(crate) fn smtp_settings(
         .ok_or(SendError::AccountNotFound)?
         .details;
     // A local-only account (#289) has no server and never connects; sending
-    // from it fails before the network, as if it had no credentials. A marker
-    // that can't be read is a storage failure, also before the network.
+    // from it fails before the network with its own error, not as a missing
+    // password (#1493). A marker that can't be read is a storage failure,
+    // also before the network.
     if store
         .is_local_account(account_id)
         .map_err(|_| SendError::Storage)?
     {
-        return Err(SendError::MissingCredentials);
+        return Err(SendError::NoServer);
     }
     // The password, or an OAuth access token (M3-02) that the caller
     // refreshed first.
@@ -683,9 +688,12 @@ pub(crate) fn send_settings(
         .map_err(|_| SendError::Storage)?
         .ok_or(SendError::AccountNotFound)?
         .details;
+    // A secret store that can't be read is a storage failure, as for SMTP
+    // (`CredentialError::Storage`); only no password at all is "missing"
+    // (#1493).
     let password = secrets
         .get(&SecretKey::account_password(account_id.0))
-        .map_err(|_| SendError::MissingCredentials)?
+        .map_err(|_| SendError::Storage)?
         .ok_or(SendError::MissingCredentials)?;
     let password =
         std::str::from_utf8(password.expose()).map_err(|_| SendError::MissingCredentials)?;
@@ -1091,10 +1099,19 @@ mod tests {
         let options = SendOptions::default();
         assert!(smtp_settings(&store, &OnePassword, remote, &options).is_ok());
         // Even with a server and a password, a local-only account is refused
-        // before anything connects.
+        // before anything connects, as having no server (#1493).
         assert!(matches!(
             smtp_settings(&store, &OnePassword, local, &options),
-            Err(SendError::MissingCredentials)
+            Err(SendError::NoServer)
+        ));
+        // Send now, without the outbox, says the same (#1493).
+        let from_local = ComposeDraft {
+            account_id: local,
+            ..draft(&["b@example.org"], &[], &[])
+        };
+        assert!(matches!(
+            prepare_send(&store, &OnePassword, &from_local, &options),
+            Err(SendError::NoServer)
         ));
     }
 

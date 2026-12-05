@@ -362,7 +362,7 @@ async fn a_retry_sends_only_the_bcc_copies_not_yet_accepted() {
         .position;
 
     // A try that got carol's copy through, then lost the connection.
-    let prepared = prepare(&w.store, &w.secrets, id, &w.options()).unwrap();
+    let prepared = prepare(&w.store, &w.secrets, id, &w.options(), NOW).unwrap();
     assert!(prepared.is_some(), "claimed");
     let outcome = record_attempt(
         &w.store,
@@ -470,7 +470,7 @@ async fn each_bcc_copy_is_marked_sent_as_the_server_takes_it() {
             0,
         )
         .unwrap();
-    let prepared = prepare(&w.store, &w.secrets, id, &w.options())
+    let prepared = prepare(&w.store, &w.secrets, id, &w.options(), NOW)
         .unwrap()
         .unwrap();
     let mut marked = Vec::new();
@@ -569,7 +569,7 @@ async fn a_retry_counts_the_copies_an_earlier_attempt_delivered() {
             0,
         )
         .unwrap();
-    assert!(prepare(&w.store, &w.secrets, id, &w.options())
+    assert!(prepare(&w.store, &w.secrets, id, &w.options(), NOW)
         .unwrap()
         .is_some());
     let outcome = record_attempt(
@@ -628,7 +628,7 @@ async fn a_retry_reports_a_copy_refused_earlier_and_doesnt_send_it_again() {
             0,
         )
         .unwrap();
-    assert!(prepare(&w.store, &w.secrets, id, &w.options())
+    assert!(prepare(&w.store, &w.secrets, id, &w.options(), NOW)
         .unwrap()
         .is_some());
     record_attempt(

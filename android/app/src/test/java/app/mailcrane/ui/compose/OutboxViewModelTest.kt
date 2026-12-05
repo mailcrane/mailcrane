@@ -24,6 +24,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -382,6 +383,26 @@ class OutboxViewModelTest {
             outboxStatus(entry(1, OutboxEntryState.FAILED, "auth")),
         )
         assertEquals(app.mailcrane.R.string.outbox_failed, outboxStatus(entry(1, OutboxEntryState.FAILED, "refused")))
+        // #1493: a missing password and an account with no server each say so; neither is "login refused".
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_missing_password,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "missing_credentials")),
+        )
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_no_server,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "no_server")),
+        )
+        // Retry is offered except where it can only fail again.
+        assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "auth")))
+        assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "missing_credentials")))
+        assertTrue(canRetry(entry(1, OutboxEntryState.NOT_SAVED)))
+        assertFalse(canRetry(entry(1, OutboxEntryState.FAILED, "no_server")))
+        assertFalse(canRetry(entry(1, OutboxEntryState.QUEUED, "network", 1u)))
+        // A server that can't be reached stays queued, to be tried again.
+        assertEquals(
+            app.mailcrane.R.string.outbox_will_retry,
+            outboxStatus(entry(1, OutboxEntryState.QUEUED, "timeout", 1u)),
+        )
         assertEquals(app.mailcrane.R.string.outbox_not_saved, outboxStatus(entry(1, OutboxEntryState.NOT_SAVED)))
     }
 }

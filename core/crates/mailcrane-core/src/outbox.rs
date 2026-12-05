@@ -76,6 +76,7 @@ pub fn error_code(error: &SendError) -> &'static str {
         SendError::AccountNotFound => "account_not_found",
         SendError::InvalidSender => "invalid_sender",
         SendError::MissingCredentials => "missing_credentials",
+        SendError::NoServer => "no_server",
         SendError::SignInAgain => "sign_in_again",
         SendError::AppPasswordRequired => "app_password_required",
         SendError::Storage => "storage",
@@ -218,16 +219,34 @@ pub enum SendOutcome {
     Failed { error: SendError },
 }
 
+/// Why [`prepare`] gave nothing to send.
+#[derive(Debug)]
+pub enum NotPrepared {
+    /// The store failed before the claim; the message is as it was.
+    Error(SendError),
+    /// The account's server or credentials couldn't be had once it was
+    /// claimed. [`record`] took that like a failed send: temporary errors
+    /// (offline before an OAuth token could be had) keep it queued with
+    /// back-off, the rest fail it, a sign-out keeps it waiting (#766, #1493).
+    Recorded(SendOutcome),
+    /// Claimed, but recording why it couldn't be sent failed: it stays
+    /// `sending` until [`recover_interrupted`] (#1493 review).
+    Unrecorded(StoreError),
+}
+
 /// Claims queued message `id` and gets it ready to send. `Ok(None)` if it
-/// isn't queued (sent, being sent elsewhere, deleted). A missing password
-/// or account is recorded as a failure and returned as `Err`.
+/// isn't queued (sent, being sent elsewhere, deleted). A missing password,
+/// account or server is recorded through [`record`], at `now`, and
+/// returned as [`NotPrepared::Recorded`].
 pub fn prepare(
     store: &Store,
     secrets: &dyn SecretStore,
     id: OutboxId,
     options: &SendOptions,
-) -> Result<Option<PreparedSend>, SendError> {
-    let Some(message) = store.get_outbox(id).map_err(|_| SendError::Storage)? else {
+    now: i64,
+) -> Result<Option<PreparedSend>, NotPrepared> {
+    let storage = |_| NotPrepared::Error(SendError::Storage);
+    let Some(message) = store.get_outbox(id).map_err(storage)? else {
         return Ok(None);
     };
     // An encrypted message's Bcc copies still to send (#527), read before
@@ -236,10 +255,7 @@ pub fn prepare(
     let mut bcc = Vec::new();
     let mut before = crate::compose::CopiesBefore::default();
     if message.encrypted {
-        for c in store
-            .outbox_bcc_copies(id)
-            .map_err(|_| SendError::Storage)?
-        {
+        for c in store.outbox_bcc_copies(id).map_err(storage)? {
             if c.sent {
                 before.delivered += 1;
             } else if c.refused {
@@ -249,7 +265,7 @@ pub fn prepare(
             }
         }
     }
-    if !store.claim_outbox(id).map_err(|_| SendError::Storage)? {
+    if !store.claim_outbox(id).map_err(storage)? {
         return Ok(None);
     }
     match send_settings(store, secrets, message.account_id, options) {
@@ -264,16 +280,14 @@ pub fn prepare(
             )
             .with_bcc(bcc, before),
         )),
-        // Signed out (#766): [`record`] keeps it queued with the reason; not a
-        // failure, and not an attempt.
-        Err(SendError::SignInAgain) => Err(SendError::SignInAgain),
-        Err(error) => {
-            let attempts = message.attempts.saturating_add(1);
-            store
-                .outbox_failed(id, attempts, error_code(&error))
-                .map_err(|_| SendError::Storage)?;
-            Err(error)
-        }
+        // Recorded as a send that failed this way: a sign-out (#766) keeps it
+        // queued with the reason, not as an attempt; a temporary error (no
+        // OAuth token while offline) queues it with back-off rather than
+        // failing it for good (#1493); the rest fail it.
+        Err(error) => Err(match record(store, id, Err(error), now) {
+            Ok(outcome) => NotPrepared::Recorded(outcome),
+            Err(e) => NotPrepared::Unrecorded(e),
+        }),
     }
 }
 
@@ -408,14 +422,12 @@ pub async fn send_one(
     options: &SendOptions,
     now: i64,
 ) -> Result<Option<SendOutcome>, StoreError> {
-    let prepared = match prepare(store, secrets, id, options) {
+    let prepared = match prepare(store, secrets, id, options, now) {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
-        // Signed out: kept queued, with the reason (#766).
-        Err(SendError::SignInAgain) => {
-            return record(store, id, Err(SendError::SignInAgain), now).map(Some)
-        }
-        Err(error) => return Ok(Some(SendOutcome::Failed { error })),
+        Err(NotPrepared::Recorded(outcome)) => return Ok(Some(outcome)),
+        Err(NotPrepared::Error(error)) => return Ok(Some(SendOutcome::Failed { error })),
+        Err(NotPrepared::Unrecorded(e)) => return Err(e),
     };
     let attempt = send_prepared_attempt(prepared, |position, delivered| {
         mark_copy_done(store, id, position, delivered)

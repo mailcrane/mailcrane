@@ -79,6 +79,9 @@ enum class ComposeError {
     INVALID_SENDER,
     MISSING_CREDENTIALS,
 
+    /** The account is kept on this device only and has no mail server to send through (#1493). */
+    NO_SERVER,
+
     /** The account's sign-in is no longer accepted: sign in again (#663, #766). */
     SIGN_IN_AGAIN,
 
@@ -221,7 +224,17 @@ data class ComposeUiState(
 
     val hasValidRecipient: Boolean get() = to.hasValid || cc.hasValid || bcc.hasValid
 
-    val canSend: Boolean get() = !sending && !loadingContent && fromAccountId != null && hasValidRecipient
+    val canSend: Boolean
+        get() = !sending && !loadingContent && fromAccountId != null && !fromHasNoServer && hasValidRecipient
+
+    /** The accounts the From picker offers: those with a server to send through (#1493). */
+    val sendableAccounts: List<AccountSummary> get() = accounts.filter { it.canSend }
+
+    /**
+     * From is an account kept on this device only (#289), as in a reply to one of its messages: Send is off
+     * and the screen says why, rather than moving the message to another account silently (#1493).
+     */
+    val fromHasNoServer: Boolean get() = accounts.any { it.id == fromAccountId && !it.canSend }
 
     val hasContent: Boolean
         // A draft with only a file is kept too (#1554 review).
@@ -230,8 +243,9 @@ data class ComposeUiState(
     private val hasText: Boolean
         get() = !to.isEmpty || !cc.isEmpty || !bcc.isEmpty || subject.isNotBlank() || body.isNotBlank()
 
-    /** The From picker is hidden when there is only one account. */
-    val showFromPicker: Boolean get() = accounts.size > 1
+    /** The From picker is hidden when there is only one account to send from, and From is it. */
+    val showFromPicker: Boolean
+        get() = sendableAccounts.size > 1 || (fromHasNoServer && sendableAccounts.isNotEmpty())
 }
 
 @HiltViewModel
@@ -318,10 +332,22 @@ class ComposeViewModel
                         emptyList()
                     }
                 val before = _state.value.fromAccountId
+                // A reply, forward or draft keeps its own account even if it can't send: it says why, and the
+                // picker offers the others, rather than moving it silently (a forward's attachments and the
+                // signature belong to that account) (#1493).
+                val ownAccount = reply != null || draft != null
                 _state.update { s ->
-                    // Keep the picked account if it still exists; otherwise fall back to the first one.
-                    val from = s.fromAccountId?.takeIf { id -> accounts.isEmpty() || accounts.any { it.id == id } }
-                    s.copy(accounts = accounts, fromAccountId = from ?: accounts.firstOrNull()?.id)
+                    // Keep the picked account if it still exists and can send (or is the message's own);
+                    // otherwise fall back to the first that can send, else to the first one (#1493).
+                    val from =
+                        s.fromAccountId?.takeIf { id ->
+                            accounts.isEmpty() || accounts.any { it.id == id && (it.canSend || ownAccount) }
+                        }
+                    val fallback =
+                        accounts.firstOrNull { it.canSend }?.id
+                            ?: s.fromAccountId?.takeIf { id -> accounts.any { it.id == id } }
+                            ?: accounts.firstOrNull()?.id
+                    s.copy(accounts = accounts, fromAccountId = from ?: fallback)
                 }
                 // A fallback is a change of From too (#449 review): the fallback account's signature goes in
                 // through the same latest-wins lookup, and the removed account's late result is dropped. A draft
@@ -1284,6 +1310,7 @@ internal fun SendFailure.toComposeError(): ComposeError =
         is SendFailure.AccountNotFound -> ComposeError.ACCOUNT_NOT_FOUND
         is SendFailure.InvalidSender -> ComposeError.INVALID_SENDER
         is SendFailure.MissingCredentials -> ComposeError.MISSING_CREDENTIALS
+        is SendFailure.NoServer -> ComposeError.NO_SERVER
         is SendFailure.SignInAgain -> ComposeError.SIGN_IN_AGAIN
         is SendFailure.AppPasswordRequired -> ComposeError.APP_PASSWORD_REQUIRED
         is SendFailure.Storage -> ComposeError.STORAGE

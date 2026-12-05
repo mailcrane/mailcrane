@@ -380,7 +380,7 @@ private fun OutboxRow(
         // A due row the running attempt is about to take is as good as sending: no Edit or Delete under it (#1314).
         if (!beingSent && entry.state != OutboxEntryState.SENDING && entry.state != OutboxEntryState.HELD_BY_SERVER) {
             Row {
-                if (entry.state == OutboxEntryState.FAILED || entry.state == OutboxEntryState.NOT_SAVED) {
+                if (canRetry(entry)) {
                     TextButton(onClick = { onRetry(entry.id) }) { Text(stringResource(R.string.outbox_retry)) }
                 }
                 if (entry.canSendNow) {
@@ -462,6 +462,11 @@ internal fun sendingCount(
     nowSeconds: Long,
 ): Int = entries.count { isBeingSent(it, sendingNow, nowSeconds) }
 
+/** Retry for a failed or unsaved row; not when its account has no server, where it can only fail again (#1493). */
+internal fun canRetry(entry: OutboxEntry): Boolean =
+    entry.state == OutboxEntryState.NOT_SAVED ||
+        (entry.state == OutboxEntryState.FAILED && entry.lastError != "no_server")
+
 /** Why the message is still here, in words. */
 internal fun outboxStatus(entry: OutboxEntry): Int =
     when (entry.state) {
@@ -477,7 +482,10 @@ internal fun outboxStatus(entry: OutboxEntry): Int =
             }
         OutboxEntryState.FAILED ->
             when (entry.lastError) {
-                "auth", "missing_credentials" -> R.string.outbox_failed_auth
+                "auth" -> R.string.outbox_failed_auth
+                // Each its own words, not a refused login (#1493).
+                "missing_credentials" -> R.string.outbox_failed_missing_password
+                "no_server" -> R.string.outbox_failed_no_server
                 "sign_in_again" -> R.string.outbox_failed_sign_in_again
                 "app_password_required" -> R.string.outbox_failed_app_password
                 "recipients_rejected" -> R.string.outbox_failed_recipients

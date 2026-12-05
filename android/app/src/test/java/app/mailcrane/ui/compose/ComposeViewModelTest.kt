@@ -1203,6 +1203,82 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun theFromPickerOffersOnlyAccountsThatCanSend() {
+        // #1493: the "Load test mail" account is kept on this device only and has no server.
+        val fixtures = AccountSummary(1, "fixtures@example.org", "Fixtures", canSend = false)
+        val ann = AccountSummary(2, "ann@example.org", "Ann")
+        val bea = AccountSummary(3, "bea@example.org", "Bea")
+        val core = FakeCore(accounts = listOf(fixtures, ann, bea))
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        val s = vm.state.value
+        assertEquals("opened from the Fixtures account, From is the first that can send", 2L, s.fromAccountId)
+        assertEquals(listOf(2L, 3L), s.sendableAccounts.map { it.id })
+        assertTrue(s.showFromPicker)
+        assertFalse(s.fromHasNoServer)
+
+        // With one account that can send, there is nothing to pick.
+        core.accounts = listOf(fixtures, ann)
+        val single = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        assertEquals(2L, single.state.value.fromAccountId)
+        assertFalse(single.state.value.showFromPicker)
+        single.onRecipientInput(RecipientField.TO, "bob@example.net")
+        assertTrue(single.state.value.canSend)
+    }
+
+    @Test
+    fun aReplyFromAnAccountThatCannotSendKeepsItAndSaysWhy() {
+        // #1493: the reply's own account (2) has no server: never switched silently, Send off, the reason shown.
+        val ann = AccountSummary(1, "ann@example.org", "Ann")
+        val fixtures = AccountSummary(2, "fixtures@example.org", "Fixtures", canSend = false)
+        val core = FakeCore(accounts = listOf(ann, fixtures))
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertTrue(s.fromHasNoServer)
+        assertEquals(listOf("ana@example.net"), s.to.chips.map { it.email })
+        assertFalse("Send is off", s.canSend)
+        assertTrue("the picker offers the way out", s.showFromPicker)
+        assertEquals(listOf(1L), s.sendableAccounts.map { it.id })
+
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        assertEquals("starting again (rotation) keeps it", 2L, vm.state.value.fromAccountId)
+
+        vm.onFromChange(1)
+        assertFalse(vm.state.value.fromHasNoServer)
+        assertTrue(vm.state.value.canSend)
+        vm.send()
+        assertEquals(1L, core.sent?.accountId)
+    }
+
+    @Test
+    fun onlyTheFixturesAccountHidesThePickerAndTurnsSendOff() {
+        // #1493: nothing to send from; no crash on the empty list of accounts that can send.
+        val fixtures = AccountSummary(1, "fixtures@example.org", "Fixtures", canSend = false)
+        val core = FakeCore(accounts = listOf(fixtures))
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        val s = vm.state.value
+        assertEquals(1L, s.fromAccountId)
+        assertTrue(s.sendableAccounts.isEmpty())
+        assertFalse(s.showFromPicker)
+        assertTrue(s.fromHasNoServer)
+        assertFalse(s.canSend)
+    }
+
+    @Test
+    fun noServerFromCoreHasItsOwnText() {
+        // #1493: the core's NoServer isn't shown as a missing password.
+        val core = FakeCore()
+        core.outcome = { throw SendFailure.NoServer() }
+        val vm = started(core)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        assertEquals(ComposeError.NO_SERVER, vm.state.value.error)
+        assertEquals(R.string.compose_error_no_server, errorText(ComposeError.NO_SERVER))
+    }
+
+    @Test
     fun replyIsPrefilledOnceAndSendsTheThreadHeaders() {
         val accounts = listOf(AccountSummary(1, "a@example.org", "A"), AccountSummary(2, "b@example.org", "B"))
         val core = FakeCore(accounts = accounts)
