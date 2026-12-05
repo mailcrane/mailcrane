@@ -601,6 +601,59 @@ fn test_args<'a>(nextest: bool, rest: &[&'a str]) -> Vec<&'a str> {
     runner.iter().chain(rest).copied().collect()
 }
 
+/// How the test step runs the tests (#1541).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestRunner<'a> {
+    /// cargo-nextest with this profile; `set` when the step sets [`NEXTEST_PROFILE_VAR`]
+    /// itself because it was unset.
+    Nextest { profile: &'a str, set: bool },
+    /// Plain `cargo test`: nextest isn't installed and no profile was asked for.
+    CargoTest,
+}
+
+/// The runner from whether cargo-nextest is installed and the [`NEXTEST_PROFILE_VAR`] value.
+/// A profile set without nextest is an error: CI sets it, and falling back there would drop
+/// the ci profile's hang guard without anyone noticing.
+fn test_runner(nextest: bool, profile: Option<&str>) -> Result<TestRunner<'_>, String> {
+    let profile = profile.filter(|p| !p.is_empty());
+    match (nextest, profile) {
+        (true, Some(profile)) => Ok(TestRunner::Nextest {
+            profile,
+            set: false,
+        }),
+        (true, None) => Ok(TestRunner::Nextest {
+            profile: NEXTEST_LOCAL_PROFILE,
+            set: true,
+        }),
+        (false, Some(asked)) => Err(format!(
+            "{NEXTEST_PROFILE_VAR}={asked} is set but cargo-nextest isn't installed"
+        )),
+        (false, None) => Ok(TestRunner::CargoTest),
+    }
+}
+
+/// The doctests' cargo arguments: nextest doesn't run doctests, so they run through
+/// `cargo test --doc`. The local profile caps them at the same four threads as its
+/// nextest processes (`core/.config/nextest.toml`).
+fn doc_test_args(profile: &str) -> Vec<&'static str> {
+    let mut args = vec!["test", "--doc", "--workspace", "--no-fail-fast"];
+    if profile == NEXTEST_LOCAL_PROFILE {
+        args.extend(["--", "--test-threads=4"]);
+    }
+    args
+}
+
+/// The step's failure message from each cargo command and whether it passed, or `None`
+/// when all passed: every failed command is named, not only the first.
+fn failed_commands(results: &[(&[&str], bool)]) -> Option<String> {
+    let failed: Vec<String> = results
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(args, _)| format!("`cargo {}`", args.join(" ")))
+        .collect();
+    (!failed.is_empty()).then(|| format!("{} failed", failed.join(" and ")))
+}
+
 fn test(ctx: &Ctx) -> Result<Outcome, Error> {
     let current = env::var_os(PROPTEST_SEED_VAR);
     let seed = pinned_seed(current.as_deref());
@@ -616,28 +669,26 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         )),
         None => say(format_args!("proptest seed from {PROPTEST_SEED_VAR}")),
     }
-    let nextest = has_tool_args(&cargo(), &["nextest", "--version"]);
-    let profile = env::var(NEXTEST_PROFILE_VAR).ok().filter(|p| !p.is_empty());
-    if let (false, Some(asked)) = (nextest, profile.as_deref()) {
-        // CI sets the profile: a missing nextest there would drop the ci
-        // profile's hang guard without anyone noticing, so it's a failure.
-        return Ok(Outcome::Failed(format!(
-            "{NEXTEST_PROFILE_VAR}={asked} is set but cargo-nextest isn't installed"
-        )));
-    }
-    if nextest {
-        if profile.is_none() {
-            env.push((NEXTEST_PROFILE_VAR, NEXTEST_LOCAL_PROFILE));
+    let profile = env::var(NEXTEST_PROFILE_VAR).ok();
+    let runner = match test_runner(
+        has_tool_args(&cargo(), &["nextest", "--version"]),
+        profile.as_deref(),
+    ) {
+        Ok(runner) => runner,
+        Err(why) => return Ok(Outcome::Failed(why)),
+    };
+    let nextest = matches!(runner, TestRunner::Nextest { .. });
+    match runner {
+        TestRunner::Nextest { profile, set } => {
+            if set {
+                env.push((NEXTEST_PROFILE_VAR, profile));
+            }
+            say(format_args!("cargo-nextest, profile {profile} (#1541)"));
         }
-        say(format_args!(
-            "cargo-nextest, profile {} (#1541)",
-            profile.as_deref().unwrap_or(NEXTEST_LOCAL_PROFILE)
-        ));
-    } else {
-        say(
+        TestRunner::CargoTest => say(
             "cargo-nextest isn't installed, so cargo test runs the test binaries one at a time; \
              `cargo install cargo-nextest --locked` runs them side by side (#1541)",
-        );
+        ),
     }
     let run = |dir: &Path, program: &str, args: &[&str]| run_env(dir, program, args, &env);
     let failed = |args: &[&str]| Outcome::Failed(format!("`cargo {}` failed", args.join(" ")));
@@ -648,19 +699,14 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
     // nextest doesn't run doctests; without it, cargo test above already did.
     // They run even when the tests above failed, as they did when one cargo
     // test ran both, so a broken doctest shows in the same run.
-    let doc = ["test", "--doc", "--workspace", "--no-fail-fast"];
-    let doc_ok = !nextest || run(&ctx.core, &cargo(), &doc)?;
-    match (workspace_ok, doc_ok) {
-        (true, true) => {}
-        (false, true) => return Ok(failed(&workspace)),
-        (true, false) => return Ok(failed(&doc)),
-        (false, false) => {
-            return Ok(Outcome::Failed(format!(
-                "`cargo {}` and `cargo {}` failed",
-                workspace.join(" "),
-                doc.join(" ")
-            )))
-        }
+    let doc;
+    let mut results: Vec<(&[&str], bool)> = vec![(workspace.as_slice(), workspace_ok)];
+    if let TestRunner::Nextest { profile, .. } = runner {
+        doc = doc_test_args(profile);
+        results.push((doc.as_slice(), run(&ctx.core, &cargo(), &doc)?));
+    }
+    if let Some(why) = failed_commands(&results) {
+        return Ok(Outcome::Failed(why));
     }
     // The fixture loader's tests (#289), in the core and through the FFI.
     for (krate, feature) in [
@@ -1239,6 +1285,72 @@ mod tests {
         );
     }
 
+    /// #1541: a set profile is kept, an unset one becomes `local` (set by the step), and a
+    /// profile without nextest fails instead of quietly running cargo test.
+    #[test]
+    fn the_test_step_picks_its_runner_from_nextest_and_the_profile() {
+        assert_eq!(
+            test_runner(true, Some("ci")),
+            Ok(TestRunner::Nextest {
+                profile: "ci",
+                set: false
+            })
+        );
+        for unset in [None, Some("")] {
+            assert_eq!(
+                test_runner(true, unset),
+                Ok(TestRunner::Nextest {
+                    profile: NEXTEST_LOCAL_PROFILE,
+                    set: true
+                })
+            );
+            assert_eq!(test_runner(false, unset), Ok(TestRunner::CargoTest));
+        }
+        let missing = test_runner(false, Some("ci")).unwrap_err();
+        assert!(missing.contains("NEXTEST_PROFILE=ci"), "{missing}");
+    }
+
+    /// #1541: the local profile caps the doctests at four threads, like its nextest
+    /// processes; CI's doesn't.
+    #[test]
+    fn local_doctests_run_four_at_a_time() {
+        assert_eq!(
+            doc_test_args(NEXTEST_LOCAL_PROFILE),
+            [
+                "test",
+                "--doc",
+                "--workspace",
+                "--no-fail-fast",
+                "--",
+                "--test-threads=4"
+            ]
+        );
+        assert_eq!(
+            doc_test_args("ci"),
+            ["test", "--doc", "--workspace", "--no-fail-fast"]
+        );
+    }
+
+    /// #1541: the doctests run after failed tests, and the step names every command that
+    /// failed.
+    #[test]
+    fn the_test_step_names_every_failed_command() {
+        let tests: &[&str] = &["nextest", "run"];
+        let doc: &[&str] = &["test", "--doc"];
+        assert_eq!(failed_commands(&[(tests, true), (doc, true)]), None);
+        assert_eq!(
+            failed_commands(&[(tests, false), (doc, true)]).as_deref(),
+            Some("`cargo nextest run` failed")
+        );
+        assert_eq!(
+            failed_commands(&[(tests, true), (doc, false)]).as_deref(),
+            Some("`cargo test --doc` failed")
+        );
+        assert_eq!(
+            failed_commands(&[(tests, false), (doc, false)]).as_deref(),
+            Some("`cargo nextest run` and `cargo test --doc` failed")
+        );
+    }
     /// #1311: the test step pins the proptest seed, unless the caller set
     /// one (the nightly run does), and the pinned one is a seed proptest
     /// reads.
