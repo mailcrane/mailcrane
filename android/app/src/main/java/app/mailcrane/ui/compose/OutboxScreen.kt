@@ -380,7 +380,7 @@ private fun OutboxRow(
         // A due row the running attempt is about to take is as good as sending: no Edit or Delete under it (#1314).
         if (!beingSent && entry.state != OutboxEntryState.SENDING && entry.state != OutboxEntryState.HELD_BY_SERVER) {
             Row {
-                if (entry.state == OutboxEntryState.FAILED || entry.state == OutboxEntryState.NOT_SAVED) {
+                if (canRetry(entry)) {
                     TextButton(onClick = { onRetry(entry.id) }) { Text(stringResource(R.string.outbox_retry)) }
                 }
                 if (entry.canSendNow) {
@@ -461,6 +461,11 @@ internal fun sendingCount(
     sendingNow: Boolean,
     nowSeconds: Long,
 ): Int = entries.count { isBeingSent(it, sendingNow, nowSeconds) }
+
+/** Retry for a failed or unsaved row; not when its account has no server, where it can only fail again (#1493). */
+internal fun canRetry(entry: OutboxEntry): Boolean =
+    entry.state == OutboxEntryState.NOT_SAVED ||
+        (entry.state == OutboxEntryState.FAILED && entry.lastError != "no_server")
 
 /** Why the message is still here, in words. */
 internal fun outboxStatus(entry: OutboxEntry): Int =

@@ -1205,7 +1205,7 @@ class ComposeViewModelTest {
     @Test
     fun theFromPickerOffersOnlyAccountsThatCanSend() {
         // #1493: the "Load test mail" account is kept on this device only and has no server.
-        val fixtures = AccountSummary(1, "fixtures@example.invalid", "Fixtures", canSend = false)
+        val fixtures = AccountSummary(1, "fixtures@example.org", "Fixtures", canSend = false)
         val ann = AccountSummary(2, "ann@example.org", "Ann")
         val bea = AccountSummary(3, "bea@example.org", "Bea")
         val core = FakeCore(accounts = listOf(fixtures, ann, bea))
@@ -1229,7 +1229,7 @@ class ComposeViewModelTest {
     fun aReplyFromAnAccountThatCannotSendKeepsItAndSaysWhy() {
         // #1493: the reply's own account (2) has no server: never switched silently, Send off, the reason shown.
         val ann = AccountSummary(1, "ann@example.org", "Ann")
-        val fixtures = AccountSummary(2, "fixtures@example.invalid", "Fixtures", canSend = false)
+        val fixtures = AccountSummary(2, "fixtures@example.org", "Fixtures", canSend = false)
         val core = FakeCore(accounts = listOf(ann, fixtures))
         val vm = ComposeViewModel(core, FakeAppSettings())
         vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
@@ -1254,7 +1254,7 @@ class ComposeViewModelTest {
     @Test
     fun onlyTheFixturesAccountHidesThePickerAndTurnsSendOff() {
         // #1493: nothing to send from; no crash on the empty list of accounts that can send.
-        val fixtures = AccountSummary(1, "fixtures@example.invalid", "Fixtures", canSend = false)
+        val fixtures = AccountSummary(1, "fixtures@example.org", "Fixtures", canSend = false)
         val core = FakeCore(accounts = listOf(fixtures))
         val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")

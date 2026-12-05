@@ -332,7 +332,9 @@ class ComposeViewModel
                         emptyList()
                     }
                 val before = _state.value.fromAccountId
-                // A reply or draft keeps its own account even if it can't send: it says why instead (#1493).
+                // A reply, forward or draft keeps its own account even if it can't send: it says why, and the
+                // picker offers the others, rather than moving it silently (a forward's attachments and the
+                // signature belong to that account) (#1493).
                 val ownAccount = reply != null || draft != null
                 _state.update { s ->
                     // Keep the picked account if it still exists and can send (or is the message's own);

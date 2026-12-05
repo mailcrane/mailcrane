@@ -325,13 +325,26 @@ enum Down {
     NeverGreets,
 }
 
+/// A port on `127.0.0.1` that is bound but never listens, so connections are
+/// refused; the socket is held for the rest of the run so no parallel test
+/// can take the port (#1600 review).
+fn refused_port() -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind");
+    let port = socket.local_addr().expect("addr").port();
+    std::mem::forget(socket);
+    port
+}
+
 /// A port on `127.0.0.1` that behaves as `down`. The listener threads
 /// block in `accept` until the test process ends.
 fn down_port(down: Down) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     match down {
-        Down::Refused => drop(listener),
+        Down::Refused => return refused_port(),
         Down::AcceptAndClose => {
             std::thread::spawn(move || {
                 for stream in listener.incoming() {

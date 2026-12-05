@@ -226,21 +226,29 @@ pub(crate) async fn send_via_outbox_with(
                 partly_failed: false,
             })
         }
+        // Failed before anything was sent (no password, no server): an
+        // error, whether or not the row could be taken back out; one left
+        // behind stays failed and is never retried by itself, so compose
+        // keeping the draft can't send it twice (#1493 review).
+        Err(NotPrepared::Recorded(SendOutcome::Failed { error })) => {
+            delete_quietly(db_path, id);
+            return Err(error.into());
+        }
         Err(NotPrepared::Recorded(outcome)) => outcome,
         Err(NotPrepared::Error(e)) if delete_quietly(db_path, id) => return Err(e.into()),
-        Err(NotPrepared::Unrecorded(_)) if delete_quietly(db_path, id) => {
-            return Err(core::SendError::Storage.into())
-        }
-        // Still in the outbox (it couldn't be taken back): the background
-        // sender tries it, so compose must not keep a copy to send again
-        // (#1493 review).
-        Err(NotPrepared::Error(_) | NotPrepared::Unrecorded(_)) => {
+        // Still queued in the outbox (it couldn't be taken back): the
+        // background sender tries it, so compose must not keep a copy to
+        // send again (#1493 review).
+        Err(NotPrepared::Error(_)) => {
             return Ok(SendResult {
                 rejected: Vec::new(),
                 queued: true,
                 partly_failed: false,
             })
         }
+        // Claimed and left `sending` (take_outbox can't take it): the store
+        // failed, so say so (#1493 review).
+        Err(NotPrepared::Unrecorded(_)) => return Err(core::SendError::Storage.into()),
     };
     match outcome {
         SendOutcome::Sent { rejected } => Ok(SendResult {
