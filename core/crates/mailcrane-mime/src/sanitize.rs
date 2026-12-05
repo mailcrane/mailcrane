@@ -89,9 +89,10 @@ const MAX_SANITIZED_BYTES: usize = 2 * crate::limits::MAX_INPUT_BYTES;
 /// [`MAX_SANITIZED_BYTES`], the backstop for a small message that grows.
 /// Real mail comes out of ammonia smaller than it went in (styles and
 /// scripts go) or a little larger: `&amp;` for a bare `&` is 5 times, `rel`
-/// on a short link about 3. The #1531 case grew 400 times (164 KB to
-/// 70 MB).
-const MAX_SANITIZED_GROWTH: usize = 8;
+/// on a bare `<a>` 11 (3 bytes to 33), and an unclosed `<font>` opened
+/// again in short paragraphs about 8. The #1531 case grew 400 times
+/// (164 KB to 70 MB).
+const MAX_SANITIZED_GROWTH: usize = 16;
 
 /// Output that is always allowed, whatever the growth: small messages never
 /// fall back for it.
@@ -287,6 +288,9 @@ fn sanitize_within(
         })
         .clean(html.as_unsanitised_str())
         .to_string();
+    // Checked after ammonia has built the whole string: it spares the
+    // passes below, not ammonia's own time or memory, so it is no guard
+    // for a shape the pre-scan misses. The pre-scan is the guard.
     if cleaned.len() > limits.output_for(html.as_unsanitised_str().len()) {
         return plain_fallback(html);
     }
@@ -1370,6 +1374,52 @@ mod tests {
         assert_unchanged("short runs", &"<p>a&amp;b&nbsp;c</p>".repeat(50_000));
         let line = format!("{}&amp;", "x".repeat(95));
         assert_unchanged("1 MB", &format!("<div>{}</div>", line.repeat(10_000)));
+    }
+
+    /// #1538 review: one `<b>` with a 1 MB `title`, opened again in each of
+    /// 20,000 paragraphs, is 20 GB of copies. Its attribute bytes are
+    /// charged for each copy, so it is shown as plain text.
+    #[test]
+    fn a_reopened_element_with_a_long_attribute_falls_back() {
+        let html = format!(
+            "<p><b title=\"{}\">x</p>{}",
+            "a".repeat(1 << 20),
+            "<p>x</p>".repeat(20_000)
+        );
+        assert!(run(&html, true).html == fallback(&html));
+    }
+
+    /// #1538 review: references fostered in front of one table, with an
+    /// empty table nested in a cell between each run of them: html5ever
+    /// joins them all in one text node of a million `&`s.
+    #[test]
+    fn fostered_references_around_nested_tables_fall_back() {
+        let part = format!("{}<tr><td><table></table></td></tr>", "&amp;".repeat(1000));
+        let html = format!("<table>{}</table>", part.repeat(1000));
+        assert!(run(&html, true).html == fallback(&html));
+    }
+
+    /// #1538 review: ammonia's output may grow past 8 times the input for
+    /// harmless mail over the floor: bare links get `rel`, and an unclosed
+    /// `<font>` and `<b>` are opened again in each short paragraph. A run
+    /// of bare `<a>`s grows 11 times.
+    #[test]
+    fn mail_that_grows_a_little_stays_html() {
+        for (label, html) in [
+            ("links", "<a>x</a> ".repeat(100_000)),
+            ("bare links", "<a>".repeat(50_000)),
+            (
+                "font",
+                format!(
+                    "<p><font face=\"Arial\" color=\"red\" size=\"2\"><b>x</p>{}",
+                    "<p>x</p>".repeat(30_000)
+                ),
+            ),
+        ] {
+            let out = run(&html, true);
+            assert!(out.html != fallback(&html), "{label}");
+            assert!(out.html.len() > SANITIZED_FLOOR, "{label}");
+        }
     }
 
     /// #1531: 500 different `<b>`s, then 20,000 paragraphs: html5ever opens

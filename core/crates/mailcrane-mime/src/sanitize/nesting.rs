@@ -522,6 +522,9 @@ struct Tag {
     hidden: bool,
     /// How many attributes it has, duplicates included (#1533).
     attrs: usize,
+    /// The bytes of its attribute names and values: what html5ever copies
+    /// with each formatting element it opens again (#1531).
+    bytes: usize,
     /// The escape work of its attribute values, each its own run (#1534).
     value_cost: u64,
     /// Its attributes, in any order: see [`attr_sig`].
@@ -552,8 +555,13 @@ struct Elem {
     /// A form `</form>` removed from the middle of the stack: still counted,
     /// but nothing sees it.
     dead: bool,
-    /// Its attribute count: html5ever's copies carry the attributes.
+    /// Its attribute count and bytes: html5ever's copies carry the
+    /// attributes.
     attrs: usize,
+    bytes: usize,
+    /// The escape work of its attribute values, which each copy serialises
+    /// again.
+    value_cost: u64,
     /// Its attributes, for the Noah's Ark clause: see [`attr_sig`].
     sig: u64,
 }
@@ -571,12 +579,16 @@ struct Segment {
     start: usize,
     /// Formatting elements popped while still on the list, which html5ever
     /// may open again: by name, (opened, popped) [`Depth::seq`]s, the
-    /// [`weight`] charged for it and its [`attr_sig`].
+    /// [`weight`] and value escape work charged for it and its
+    /// [`attr_sig`].
     pending: HashMap<String, BinaryHeap<Pending>>,
     count: usize,
     /// The [`weight`]s of the pending elements summed: what opening them all
     /// again costs (#1531).
     weight: usize,
+    /// The escape work of their attribute values summed: what serialising
+    /// the copies again costs.
+    escapes: u64,
     /// How many pending elements of each name and attributes are charged.
     /// html5ever keeps at most [`NOAHS_ARK`] of them on the list (the Noah's
     /// Ark clause), which the model doesn't follow: past that, an element
@@ -586,8 +598,8 @@ struct Segment {
 }
 
 /// A pending formatting element: (opened, popped) [`Depth::seq`]s, the
-/// [`weight`] charged and the [`attr_sig`].
-type Pending = (u64, u64, usize, u64);
+/// [`weight`] charged, the [`attr_sig`] and the value escape work charged.
+type Pending = (u64, u64, usize, u64, u64);
 
 /// Most entries of one name and attributes that html5ever keeps on the list
 /// of active formatting elements after a marker.
@@ -605,10 +617,20 @@ fn attr_sig(name: &[u8], value: &[u8]) -> u64 {
 }
 
 /// What html5ever's reconstruct point does for one formatting element it
-/// opens again: a new element, and a copy of each attribute (#1531).
-fn weight(attrs: usize) -> usize {
-    attrs.saturating_add(1)
+/// opens again: a new element, and a copy of each attribute with its name
+/// and value (#1531).
+fn weight(attrs: usize, bytes: usize) -> usize {
+    attrs
+        .saturating_add(1)
+        .saturating_add(bytes / BYTES_PER_COPY)
 }
+
+/// Attribute bytes that weigh as much as one more copy. Each byte is
+/// copied into ammonia's tree, cleaned, serialised and read again by the
+/// passes after it, a few nanoseconds in all where a unit of [`weight`]
+/// is about 0.5 us: 64 errs high, and a `style` of a few hundred bytes on
+/// a `<font>` opened again in each paragraph still weighs a few units.
+const BYTES_PER_COPY: usize = 64;
 
 /// Steps of [`Depth::work`] for one unit of [`weight`]. Each copy is a new
 /// node in ammonia's tree that it then cleans and serialises, and the
@@ -626,6 +648,7 @@ impl Segment {
             pending: HashMap::new(),
             count: 0,
             weight: 0,
+            escapes: 0,
             ark: HashMap::new(),
         }
     }
@@ -634,27 +657,29 @@ impl Segment {
     /// [`weight`] unless [`NOAHS_ARK`] of the same are charged already.
     fn add_pending(&mut self, elem: &Elem, popped: u64) {
         let charged = self.ark.entry((elem.key.clone(), elem.sig)).or_default();
-        let w = if *charged < NOAHS_ARK {
+        let (w, e) = if *charged < NOAHS_ARK {
             *charged = charged.saturating_add(1);
-            weight(elem.attrs)
+            (weight(elem.attrs, elem.bytes), elem.value_cost)
         } else {
-            0
+            (0, 0)
         };
         self.pending
             .entry(elem.key.clone())
             .or_default()
-            .push((elem.seq, popped, w, elem.sig));
+            .push((elem.seq, popped, w, elem.sig, e));
         self.count = self.count.saturating_add(1);
         self.weight = self.weight.saturating_add(w);
+        self.escapes = self.escapes.saturating_add(e);
     }
 
     /// Takes the latest pending element named `name` off the list.
     fn take_pending(&mut self, name: &str) {
-        let Some((_, _, w, sig)) = self.pending.get_mut(name).and_then(BinaryHeap::pop) else {
+        let Some((_, _, w, sig, e)) = self.pending.get_mut(name).and_then(BinaryHeap::pop) else {
             return;
         };
         self.count = self.count.saturating_sub(1);
         self.weight = self.weight.saturating_sub(w);
+        self.escapes = self.escapes.saturating_sub(e);
         if w > 0 {
             if let Some(charged) = self.ark.get_mut(&(name.to_owned(), sig)) {
                 *charged = charged.saturating_sub(1);
@@ -688,9 +713,14 @@ struct Depth {
     /// or at a comment, and goes on past end tags and tags html5ever
     /// ignores, which errs high.
     run: Run,
-    /// The text html5ever moves in front of a table (foster parenting). It
-    /// may join text fostered from anywhere in the table, so it never ends.
-    fostered: Run,
+    /// The text html5ever moves in front of each open table (foster
+    /// parenting), innermost last. It joins the text that was in front of
+    /// the table when it opened, and text fostered from anywhere in that
+    /// table, so it ends only with its own table: a table nested in a cell
+    /// leaves the outer one's alone.
+    fostered: Vec<Run>,
+    /// The [`Run::cost`]s of `fostered` but the innermost, summed.
+    fostered_below: u64,
     open: Vec<Elem>,
     /// Where in `open` each name is, innermost last.
     at: HashMap<String, Vec<usize>>,
@@ -758,7 +788,8 @@ impl Depth {
             max_escapes: u64::MAX,
             escapes_done: 0,
             run: Run::default(),
-            fostered: Run::default(),
+            fostered: Vec::new(),
+            fostered_below: 0,
             in_text: 0,
             foreign_open: 0,
             inert: Vec::new(),
@@ -1104,11 +1135,15 @@ impl Depth {
             let len = self.open.len();
             if self.reopened.last().is_none_or(|&r| r < len) {
                 self.reopened.push(len);
-                let weight = self.segments.last().map_or(0, |s| s.weight);
+                let (weight, escapes) = self
+                    .segments
+                    .last()
+                    .map_or((0, 0), |s| (s.weight, s.escapes));
                 self.work = self
                     .work
                     .saturating_add(weight.saturating_mul(STEPS_PER_COPY));
                 self.end_run();
+                self.escapes_done = self.escapes_done.saturating_add(escapes);
             }
         }
     }
@@ -1136,10 +1171,9 @@ impl Depth {
                 self.maybe_reopen_at_top();
             }
         }
-        if fostered {
-            self.fostered.add(text.as_bytes());
-        } else {
-            self.run.add(text.as_bytes());
+        match self.fostered.last_mut() {
+            Some(run) if fostered => run.add(text.as_bytes()),
+            _ => self.run.add(text.as_bytes()),
         }
     }
 
@@ -1159,7 +1193,8 @@ impl Depth {
     fn escapes(&self) -> u64 {
         self.escapes_done
             .saturating_add(self.run.cost())
-            .saturating_add(self.fostered.cost())
+            .saturating_add(self.fostered_below)
+            .saturating_add(self.fostered.last().map_or(0, |r| r.cost()))
     }
 
     /// The attributes of a tag the scan reads as markup: stops the scan past
@@ -1211,6 +1246,15 @@ impl Depth {
     }
 
     fn push(&mut self, name: &str, ns: Ns, tag: &Tag) -> Flow {
+        if ns == Ns::Html && name == "table" {
+            // The text in front of the table is the node its fostered text
+            // joins.
+            let before = std::mem::take(&mut self.run);
+            if let Some(outer) = self.fostered.last() {
+                self.fostered_below = self.fostered_below.saturating_add(outer.cost());
+            }
+            self.fostered.push(before);
+        }
         self.end_run();
         let index = self.open.len();
         let (key, classes, ip) = match ns {
@@ -1266,6 +1310,8 @@ impl Depth {
             entry,
             dead: false,
             attrs: tag.attrs,
+            bytes: tag.bytes,
+            value_cost: tag.value_cost,
             sig: tag.sig,
         });
         self.seq = self.seq.saturating_add(1);
@@ -1292,8 +1338,12 @@ impl Depth {
         // Text fostered in front of a table joins only the text in front of
         // that table.
         if elem.is_html("table") {
-            self.escapes_done = self.escapes_done.saturating_add(self.fostered.cost());
-            self.fostered = Run::default();
+            if let Some(run) = self.fostered.pop() {
+                self.escapes_done = self.escapes_done.saturating_add(run.cost());
+            }
+            if let Some(outer) = self.fostered.last() {
+                self.fostered_below = self.fostered_below.saturating_sub(outer.cost());
+            }
         }
         if elem.ns != Ns::Html {
             self.foreign_open = self.foreign_open.saturating_sub(1);
@@ -2420,6 +2470,10 @@ fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
         }
         // Duplicates too: html5ever compares them before it drops them.
         tag.attrs = tag.attrs.saturating_add(1);
+        tag.bytes = tag
+            .bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len());
         tag.value_cost = tag.value_cost.saturating_add(Run::of(value).cost());
         tag.sig = tag.sig.wrapping_add(attr_sig(name, value));
         if [&b"color"[..], b"face", b"size"]
@@ -2862,6 +2916,32 @@ mod tests {
     fn a_nul_counts_three_bytes() {
         assert_eq!(escape_work("<p title=\"&\0\0\0\">x</p>"), 10);
         assert_eq!(escape_work("<p title=\"&abc\">x</p>"), 4);
+    }
+
+    /// #1538 review: a formatting element opened again is charged its
+    /// attribute bytes too, one more copy for each [`BYTES_PER_COPY`]:
+    /// `title=""` is 5 bytes, under one; with 640 more it is 10 more, at
+    /// [`STEPS_PER_COPY`] each. Its value's escape work is charged again
+    /// for each copy: 20 at the tag, 20 for the copy the text opens.
+    #[test]
+    fn reopened_attribute_bytes_are_charged() {
+        let small = work("<p><b title=\"\"></p>x");
+        let big = work(&format!("<p><b title=\"{}\"></p>x", "a".repeat(640)));
+        assert_eq!(big, small + 10 * STEPS_PER_COPY);
+        assert_eq!(escape_work("<p><b title=\"&amp;&amp;\"></p>"), 20);
+        assert_eq!(escape_work("<p><b title=\"&amp;&amp;\"></p>x"), 40);
+    }
+
+    /// #1538 review: a table nested in a cell doesn't end the text
+    /// fostered in front of the outer table: 10 runs of 10 `&amp;`, one
+    /// node of 100 escapes and 500 bytes. The text in front of a table is
+    /// the node its fostered text joins: 3 escapes, 15 bytes.
+    #[test]
+    fn fostered_text_survives_nested_tables() {
+        let part = format!("{}<tr><td><table></table></td></tr>", "&amp;".repeat(10));
+        let html = format!("<table>{}</table>", part.repeat(10));
+        assert_eq!(escape_work(&html), 100 * 500);
+        assert_eq!(escape_work("<div>&amp;&amp;<table>&amp;</table></div>"), 45);
     }
 
     /// #1273 round 2: the end of a comment is found in one forward pass;
