@@ -617,3 +617,150 @@ Content-Type: multipart/mixed; boundary=\"o\"\r\n\r\n--o\r\nContent-Type: text/p
     assert!(parse_message(outer.as_bytes())?.invite.is_none());
     Ok(())
 }
+
+fn raw(name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    Ok(std::fs::read(&path)?)
+}
+
+/// #1609, #1611: an iPhone photo between two text parts of a
+/// `multipart/mixed` is listed and can be saved, and the two texts are on
+/// their own lines. The body is plain text, so there's no HTML.
+#[test]
+fn inline_image_in_mixed_is_listed_and_texts_are_separated() -> R {
+    let bytes = raw("mixed-inline-image-ios.eml")?;
+    let m = parse_message(&bytes)?;
+    assert_eq!(plain(&m), "Here you go\nSent from my iPhone");
+    assert!(m.text_html.is_none());
+    assert_eq!(m.snippet, "Here you go Sent from my iPhone");
+    assert_eq!(m.attachments.len(), 1);
+    let a = &m.attachments[0];
+    assert_eq!(a.filename.as_deref(), Some("IMG_1234.jpg"));
+    assert_eq!(a.mime_type, "image/jpeg");
+    assert_eq!(a.size, 16);
+    assert_eq!(a.content_id.as_deref(), Some("img1@example.org"));
+    assert_eq!(a.disposition, Disposition::Inline);
+    let saved = mailcrane_mime::attachment_part(&bytes, &a.part_id)?.ok_or("no part")?;
+    assert_eq!(saved.filename.as_deref(), Some("IMG_1234.jpg"));
+    assert_eq!(saved.bytes, b"0123456789abcdef");
+    let inline = mailcrane_mime::inline_part(&bytes, "img1@example.org")?.ok_or("no inline")?;
+    assert_eq!(inline.bytes, b"0123456789abcdef");
+    // Forwarding still takes only attached files (unchanged).
+    assert!(mailcrane_mime::attachments_of(&bytes)?.is_empty());
+    Ok(())
+}
+
+/// #1610: a list footer sent as its own `text/plain` part beside an HTML
+/// body is shown after it, escaped, and is in the text too.
+#[test]
+fn list_footer_beside_html_is_shown_escaped() -> R {
+    let m = load("mixed-list-footer.eml")?;
+    let h = html(&m);
+    let body = h.find("<p>Hello list</p>").ok_or("html part")?;
+    let footer = h
+        .find("To unsubscribe, write to lists@example.org &lt;b&gt;not bold&lt;/b&gt;")
+        .ok_or("footer")?;
+    assert!(body < footer);
+    assert!(h
+        .get(body..footer)
+        .is_some_and(|between| between.contains("<br>")));
+    assert!(!h.contains("<b>"));
+    assert_eq!(
+        plain(&m),
+        "Hello list\nTo unsubscribe, write to lists@example.org <b>not bold</b>"
+    );
+    assert!(m.attachments.is_empty());
+    Ok(())
+}
+
+/// #1611: two plain parts don't run together.
+#[test]
+fn two_plain_parts_are_separated() -> R {
+    let m = load("mixed-two-plain.eml")?;
+    assert_eq!(plain(&m), "See you at 5\nThanks, Ana");
+    assert!(m.text_html.is_none());
+    assert_eq!(m.snippet, "See you at 5 Thanks, Ana");
+    assert!(m.attachments.is_empty());
+    Ok(())
+}
+
+/// #1611: two HTML parts with no block tags are separated too.
+#[test]
+fn two_html_parts_are_separated() -> R {
+    let m = message(
+        "multipart/mixed; boundary=\"b\"",
+        "--b\r\nContent-Type: text/html\r\n\r\nOne\r\n\
+         --b\r\nContent-Type: text/html\r\n\r\nTwo\r\n--b--",
+    )?;
+    assert!(html(&m).contains("One<br>Two"));
+    let lines: Vec<&str> = plain(&m).lines().collect();
+    assert_eq!(lines, ["One", "Two"]);
+    Ok(())
+}
+
+/// #1610: a plain part beside an HTML part in `multipart/mixed` reaches
+/// both the HTML (escaped) and the text.
+#[test]
+fn plain_and_html_side_by_side_in_mixed() -> R {
+    let m = message(
+        "multipart/mixed; boundary=\"b\"",
+        "--b\r\nContent-Type: text/plain\r\n\r\nPlain <i>note</i>\r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n<p>Html note</p>\r\n--b--",
+    )?;
+    assert_eq!(plain(&m), "Plain <i>note</i>\nHtml note");
+    let h = html(&m);
+    let first = h
+        .find("Plain &lt;i&gt;note&lt;/i&gt;")
+        .ok_or("plain part")?;
+    let second = h.find("<p>Html note</p>").ok_or("html part")?;
+    assert!(first < second);
+    assert!(!h.contains("<i>"));
+    Ok(())
+}
+
+/// #1609: a `cid:` image in `multipart/mixed` with no `related` wrapper
+/// and no Content-Disposition is found for the HTML and can be saved.
+#[test]
+fn cid_image_in_mixed_without_related() -> R {
+    let bytes = raw("mixed-cid-no-related.eml")?;
+    let m = parse_message(&bytes)?;
+    assert!(html(&m).contains("cid:logo@example.org"));
+    assert_eq!(m.attachments.len(), 1);
+    let a = &m.attachments[0];
+    assert_eq!(a.mime_type, "image/png");
+    assert_eq!(a.content_id.as_deref(), Some("logo@example.org"));
+    assert_eq!(a.disposition, Disposition::Inline);
+    assert_eq!(a.size, 8);
+    let part = mailcrane_mime::inline_part(&bytes, "logo@example.org")?.ok_or("no part")?;
+    assert_eq!(part.bytes, b"PNGBYTES");
+    let images = mailcrane_mime::inline_parts_where(&bytes, |t| t.starts_with("image/"))?;
+    assert_eq!(images.len(), 1);
+    let saved = mailcrane_mime::attachment_part(&bytes, &a.part_id)?.ok_or("no save")?;
+    assert_eq!(saved.bytes, b"PNGBYTES");
+    Ok(())
+}
+
+/// A plain-only message stays plain: the `text/plain` part mail-parser
+/// also puts in the HTML list (it stands in for the missing HTML) never
+/// becomes HTML.
+#[test]
+fn plain_parts_alone_never_become_html() -> R {
+    for name in [
+        "plain-ascii.eml",
+        "multipart-mixed-pdf.eml",
+        "plain-is-html.eml",
+    ] {
+        let m = load(name)?;
+        assert!(m.text_html.is_none(), "{name}");
+    }
+    let only_plain = message(
+        "multipart/alternative; boundary=\"b\"",
+        "--b\r\nContent-Type: text/plain\r\n\r\nJust text\r\n--b--",
+    )?;
+    assert!(only_plain.text_html.is_none());
+    assert_eq!(plain(&only_plain), "Just text");
+    Ok(())
+}

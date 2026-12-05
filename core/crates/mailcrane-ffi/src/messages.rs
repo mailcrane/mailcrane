@@ -811,38 +811,34 @@ fn get_message_with(
             .map_err(|_| storage())?
             .into_iter()
             .map(|a| a.details)
-            .filter(|a| {
-                !(a.is_inline && a.content_id.is_some() && a.mime_type.starts_with("image/"))
-            })
-            .map(|a| AttachmentInfo {
-                name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                mime_type: one_line(&a.mime_type),
-                size: u64::try_from(a.size).unwrap_or(0),
-                part_id: a.part_id,
+            .map(|a| Listed {
+                shown_as: shown_cid(a.is_inline, a.content_id.as_deref(), &a.mime_type),
+                info: AttachmentInfo {
+                    name: display_filename(a.filename.as_deref().unwrap_or_default()),
+                    mime_type: one_line(&a.mime_type),
+                    size: u64::try_from(a.size).unwrap_or(0),
+                    part_id: a.part_id,
+                },
             })
             .collect()
     };
-    detail.attachments = stored;
+    let mut listed: Vec<Listed> = stored;
     // The decrypted entity's own, opened again per request (`save_attachment`).
     if protected.decrypted {
         if let Some(inner) = &protected.entity {
-            detail.attachments.extend(
-                inner
-                    .attachments
-                    .iter()
-                    // Inline images are shown in the body, not listed.
-                    .filter(|a| {
-                        !(a.disposition == mailcrane_mime::Disposition::Inline
-                            && a.content_id.is_some()
-                            && a.mime_type.starts_with("image/"))
-                    })
-                    .map(|a| AttachmentInfo {
-                        name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                        mime_type: one_line(&a.mime_type),
-                        size: u64::try_from(a.size).unwrap_or(0),
-                        part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
-                    }),
-            );
+            listed.extend(inner.attachments.iter().map(|a| Listed {
+                shown_as: shown_cid(
+                    a.disposition == mailcrane_mime::Disposition::Inline,
+                    a.content_id.as_deref(),
+                    &a.mime_type,
+                ),
+                info: AttachmentInfo {
+                    name: display_filename(a.filename.as_deref().unwrap_or_default()),
+                    mime_type: one_line(&a.mime_type),
+                    size: u64::try_from(a.size).unwrap_or(0),
+                    part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
+                },
+            }));
         }
     }
     detail.body = match parse_message(&raw) {
@@ -922,7 +918,35 @@ fn get_message_with(
             body => protected_body(body, protected.entity, allow_remote),
         },
     };
+    // An inline image is left out of the list only when the body shows it (#1609): an
+    // iPhone photo beside a plain-text body has a Content-ID too, but nothing shows it.
+    let shown_html = match &detail.body {
+        MessageBody::Html { html, .. } => Some(html.as_str()),
+        _ => None,
+    };
+    detail.attachments = listed
+        .into_iter()
+        .filter(|l| match (&l.shown_as, shown_html) {
+            (Some(url), Some(html)) => !html.contains(url.as_str()),
+            _ => true,
+        })
+        .map(|l| l.info)
+        .collect();
     Ok(detail)
+}
+
+/// A file for the reader's list, with the URL the body would show it at.
+struct Listed {
+    info: AttachmentInfo,
+    /// For an inline image with a Content-ID: its `cid:` URL in the shown HTML.
+    shown_as: Option<String>,
+}
+
+/// Where the body would show this part: the rewritten `cid:` URL of an inline image with a
+/// Content-ID; `None` for any other part.
+fn shown_cid(inline: bool, content_id: Option<&str>, mime_type: &str) -> Option<String> {
+    let id = content_id.filter(|id| !id.is_empty())?;
+    (inline && mime_type.starts_with("image/")).then(|| cid_url(id))
 }
 
 /// What an OpenPGP message's body is built from (#526).
@@ -2005,6 +2029,63 @@ b@example.net"
         assert_eq!(a.mime_type, "application/pdf");
         assert!(a.name.ends_with(".pdf"));
         assert!(a.size > 0);
+    }
+
+    /// #1609: an iPhone photo between two text parts of a `multipart/mixed`
+    /// is listed, although it has a Content-ID, as the plain body doesn't
+    /// show it, and it can be saved.
+    #[test]
+    fn an_inline_photo_beside_a_plain_body_is_listed_and_saved() {
+        let (dir, path, folder) = setup();
+        let id = with_body(
+            &path,
+            folder,
+            1,
+            &fixture("mime", "mixed-inline-image-ios.eml"),
+        );
+        let m = get_message(path.clone(), id, false).expect("message");
+        assert!(
+            matches!(&m.body, MessageBody::Plain { text } if text.contains("Here you go\nSent from my iPhone")),
+            "{:?}",
+            m.body
+        );
+        assert_eq!(m.attachments.len(), 1);
+        let a = &m.attachments[0];
+        assert_eq!(a.name, "IMG_1234.jpg");
+        assert_eq!(a.mime_type, "image/jpeg");
+        assert_eq!(a.size, 16);
+        let out = dir.path().join("saved");
+        std::fs::create_dir(&out).expect("dir");
+        let saved = crate::attachments::save_attachment(
+            path,
+            id,
+            a.part_id.clone(),
+            out.to_string_lossy().into_owned(),
+        )
+        .expect("save");
+        assert!(saved.ends_with("IMG_1234.jpg"));
+        assert_eq!(std::fs::read(saved).expect("read"), b"0123456789abcdef");
+    }
+
+    /// #1609: a `cid:` image in `multipart/mixed` with no `related` wrapper
+    /// is shown in the body and served, so it isn't listed.
+    #[test]
+    fn a_cid_image_in_mixed_is_shown_not_listed() {
+        let (_dir, path, folder) = setup();
+        let id = with_body(
+            &path,
+            folder,
+            1,
+            &fixture("mime", "mixed-cid-no-related.eml"),
+        );
+        let m = get_message(path.clone(), id, false).expect("message");
+        let (html, _) = html_of(&m);
+        assert!(html.contains("src=\"mailcrane-cid://part/logo%40example.org\""));
+        assert!(m.attachments.is_empty(), "{:?}", m.attachments);
+        let part = get_inline_part(path, id, "logo@example.org".into())
+            .expect("read")
+            .expect("part");
+        assert_eq!(part.bytes, b"PNGBYTES");
     }
 
     /// A message with one attachment whose `filename*` is `encoded`.
