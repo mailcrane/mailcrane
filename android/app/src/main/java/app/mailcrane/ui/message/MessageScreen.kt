@@ -3,6 +3,7 @@ package app.mailcrane.ui.message
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.res.Resources
 import android.net.Uri
 import android.os.Build
@@ -550,7 +551,11 @@ private fun Message(
             is MessageBody.Plain -> PlainBody(body.text, onOpenLink)
             is MessageBody.Html -> {
                 val dark = LocalDarkTheme.current
-                val darken = dark && LocalDarkMessageBodies.current && darkeningSupported
+                val nightConfiguration =
+                    LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+                        Configuration.UI_MODE_NIGHT_YES
+                val darken =
+                    darkensMessageBody(dark, LocalDarkMessageBodies.current, nightConfiguration, darkeningSupported)
                 val webView = @Composable { m: Modifier ->
                     SafeWebView(
                         html = body.html,
@@ -1135,6 +1140,19 @@ internal fun quoteHeader(
 
 /** Darkening HTML mail needs Android 13's algorithmic darkening. */
 private val darkeningSupported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+/**
+ * Whether an HTML body is darkened rather than shown on the light paper card. The web view darkens only when the
+ * activity's configuration is night (its theme then has `isLightTheme=false`), and the in-app Dark theme reaches
+ * that configuration only once the app has been in the background (`LaunchThemeMirror`). Until then a darkened,
+ * transparent page would show its default black text on the dark screen (#1602), so it takes the paper card.
+ */
+internal fun darkensMessageBody(
+    darkTheme: Boolean,
+    darkBodies: Boolean,
+    nightConfiguration: Boolean,
+    supported: Boolean,
+): Boolean = darkTheme && darkBodies && nightConfiguration && supported
 
 /** Opens a tapped link in the browser or mail app; never inside Mailcrane. */
 internal fun openLink(
