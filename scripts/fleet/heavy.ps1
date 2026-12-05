@@ -200,8 +200,10 @@ function Stop-Tree([int] $Id) {
 }
 
 # One CIM query, tried 3 times 200 ms apart: WMI can fail for a moment on a busy machine, and one
-# failed read must not abort a run (#1636). $null when every try failed or found nothing.
+# failed read must not abort a run (#1636). $null when every try failed or found nothing. Tests set
+# MAILCRANE_HEAVY_CIM_FAIL to a class name (or *) to make every read of it fail.
 function Get-CimRetry([string] $Class, [string] $Filter) {
+    if ($env:MAILCRANE_HEAVY_CIM_FAIL -and ($Class -like $env:MAILCRANE_HEAVY_CIM_FAIL)) { return $null }
     for ($try = 1; $try -le 3; $try++) {
         try {
             $found = if ($Filter) { Get-CimInstance $Class -Filter $Filter -ErrorAction Stop } else { Get-CimInstance $Class -ErrorAction Stop }
@@ -549,17 +551,17 @@ function Get-FreeMB {
         if ($mb -gt 0) { return $mb }
         return $null
     }
-    # The perf counter, 3 tries 500 ms apart. The OS's strict free memory understates what is usable
-    # (#763), so it stands in only when the perf class can't be read at all, never for a 0.
+    # The perf counter, 3 tries 500 ms apart (a 0 is retried: it can read 0 while it starts up). The
+    # OS's strict free memory understates what is usable (#763), so it stands in only when no try gave
+    # a reading: a perf class that can't be read, or one stuck at 0 (broken counters), never waits the
+    # whole maximum wait on an unknown reading.
     for ($try = 1; $try -le 3; $try++) {
         $perf = Get-CimRetry Win32_PerfFormattedData_PerfOS_Memory
         if ($perf -and [int]$perf.AvailableMBytes -gt 0) { return [int]$perf.AvailableMBytes }
-        if (-not $perf) {
-            $os = Get-CimRetry Win32_OperatingSystem
-            if ($os -and [int]($os.FreePhysicalMemory / 1024) -gt 0) { return [int]($os.FreePhysicalMemory / 1024) }
-        }
         if ($try -lt 3) { Start-Sleep -Milliseconds 500 }
     }
+    $os = Get-CimRetry Win32_OperatingSystem
+    if ($os -and [int]($os.FreePhysicalMemory / 1024) -gt 0) { return [int]($os.FreePhysicalMemory / 1024) }
     return $null
 }
 
@@ -698,7 +700,11 @@ function Write-Records {
             try { Set-Content -Encoding utf8 -LiteralPath $path -Value $record -ErrorAction Stop; break }
             catch {
                 if ($try -eq 5) {
-                    if (-not $script:recordWarned) { Write-Host "heavy: couldn't record the holder ($($_.Exception.Message)); running anyway as pid ${PID}. -Status, -Cancel and -Release may name an older holder or none: to stop this run, stop pid $PID." }
+                    # An older record left in place would name another holder to -Status, -Cancel and
+                    # -Release; removed, they see none. The file may be locked for that too.
+                    $why = $_.Exception.Message
+                    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                    if (-not $script:recordWarned) { Write-Host "heavy: couldn't record the holder ($why); running anyway as pid ${PID}. -Status, -Cancel and -Release may name an older holder or none: to stop this run, stop pid $PID." }
                     $script:recordWarned = $true
                     break
                 }

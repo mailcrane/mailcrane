@@ -159,23 +159,18 @@ function Wait-ForText([string] $File, [string] $Pattern, [int] $Seconds = 30) {
 # 4. Gradle waits for free memory, and starts once there is enough; other commands don't wait.
 $freeFile = Join-Path $tmp "heavy-test-free-$PID.txt"
 $built = Join-Path $tmp "heavy-test-built-$PID.txt"
-$outLog = Join-Path $tmp "heavy-test-out-$PID.txt"
 # Named like gradlew, so heavy.ps1 treats it as Gradle; `--stop` does nothing.
 $fakeGradlew = Join-Path $tmp "fake-gradlew-$PID.ps1"
 @"
 if (`$args -contains '--stop') { exit 0 }
 Set-Content -Path '$built' -Value built
 "@ | Set-Content -Encoding utf8 $fakeGradlew
-Remove-Item -Force $built, $outLog -ErrorAction SilentlyContinue
+Remove-Item -Force $built -ErrorAction SilentlyContinue
 '3500' | Set-Content $freeFile
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = $freeFile
-$run =Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -ArgumentList @(
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
-    'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug'
-)
-$waiting = Wait-ForText $outLog 'waiting for memory: 3500 MB available'
-$outNow = if (Test-Path $outLog) { "$(Get-Content -Raw $outLog)" } else { '(no output)' }
-Check ($waiting -and -not (Test-Path $built) -and -not $run.HasExited) 'gradle waits while within 1 GB under its 4 GB gate, and says so' "     exited: $($run.HasExited); built: $(Test-Path $built); output:`n     $($outNow -replace "`n", "`n     ")"
+$run = Start-Heavy 'gradle-gate' @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug')
+$waiting = Wait-ForText $run.OutFile 'waiting for memory: 3500 MB available'
+Check ($waiting -and -not (Test-Path $built) -and -not $run.HasExited) 'gradle waits while within 1 GB under its 4 GB gate, and says so' "     built: $(Test-Path $built)`n$(Format-Runs $run)"
 # 6000 MB available: over Gradle's 4 GB.
 '6000' | Set-Content $freeFile
 $run | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
@@ -227,7 +222,7 @@ $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powersh
 Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory \(no reading of available memory' -and $out -notmatch 'not enough memory|ran-anyway') "a reading of 0 waits on the normal path instead of refusing at once (exit $LASTEXITCODE)" "     $($out -replace "`n", "`n     ")"
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = $plentyFile
-Remove-Item -Force $freeFile, $built, $outLog, $fakeGradlew -ErrorAction SilentlyContinue
+Remove-Item -Force $freeFile, $built, $fakeGradlew -ErrorAction SilentlyContinue
 
 # 6b. Under 10 GB free on the disk, a heavy job is refused at once (#1067); the sweep itself is not.
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '5'
@@ -272,8 +267,17 @@ $lockHeld = [IO.File]::Open($env:MAILCRANE_HEAVY_LOCK_FILE, 'OpenOrCreate', 'Rea
 try { $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-unrecorded') -join "`n"; $code = $LASTEXITCODE }
 finally { $lockHeld.Dispose() }
 Remove-Item -Force $env:MAILCRANE_HEAVY_LOCK_FILE -ErrorAction SilentlyContinue
-Check ($code -eq 0 -and $out -match "couldn't record the holder .*; running anyway" -and $out -match 'ran-unrecorded') "a lock record that can't be written is reported, and the run goes on (exit $code)" "     $($out -replace "`n", "`n     ")"
+Check ($code -eq 0 -and $out -match "couldn't record the holder \(.+\); running anyway" -and $out -match 'ran-unrecorded') "a lock record that can't be written is reported, and the run goes on (exit $code)" "     $($out -replace "`n", "`n     ")"
 Check (Test-MutexFree) 'after a run without a record the mutex is free at once'
+
+# 6d. WMI that can't read this run's parent (every try failing) ends in exit 3, "try later", before
+#     anything runs: never exit 1, which reads as the command failing (#1636).
+$env:MAILCRANE_HEAVY_CIM_FAIL = 'Win32_Process'
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-without-wmi') -join "`n"
+$code = $LASTEXITCODE
+Remove-Item Env:\MAILCRANE_HEAVY_CIM_FAIL
+Check ($code -eq 3 -and $out -match "busy: couldn't read this run's parent process from WMI" -and $out -notmatch 'ran-without-wmi') "a WMI failure on the parent read exits 3 and runs nothing (exit $code)" "     $($out -replace "`n", "`n     ")"
+Check (Test-MutexFree) 'after a WMI refusal the mutex is free at once'
 
 # 7. Waiting for the mutex gives up after the maximum wait, naming the holder.
 $holder = Start-Holder
@@ -371,7 +375,7 @@ Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).seen" -ErrorAction Silentl
 # Known servers and -Status (#1210) are tested in heavy-server.test.ps1, to keep each file under
 # run-fleet-tests' per-file limit.
 
-Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS -ErrorAction SilentlyContinue
+Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS, Env:\MAILCRANE_HEAVY_CIM_FAIL -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $plentyFile, $runDir -ErrorAction SilentlyContinue
 
 if ($failed) { exit 1 }
