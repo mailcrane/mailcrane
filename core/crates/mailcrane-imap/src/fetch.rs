@@ -1042,6 +1042,7 @@ pub(crate) fn merge_fetch(kept: &mut FetchData, later: FetchData) {
         size,
         envelope,
         has_attachment,
+        attachment_names,
         header_fields,
         body,
         modseq,
@@ -1054,6 +1055,7 @@ pub(crate) fn merge_fetch(kept: &mut FetchData, later: FetchData) {
     kept.size = kept.size.or(size);
     kept.envelope = kept.envelope.take().or(envelope);
     kept.has_attachment = kept.has_attachment.or(has_attachment);
+    kept.attachment_names = kept.attachment_names.take().or(attachment_names);
     kept.header_fields = kept.header_fields.take().or(header_fields);
     kept.body = kept.body.take().or(body);
 }

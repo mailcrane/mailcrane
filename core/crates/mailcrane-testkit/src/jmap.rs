@@ -866,7 +866,20 @@ fn email_json(e: &Stored) -> Value {
             Value::String(v)
         }
     };
+    // RFC 8621 §4.1.4: the raw message's quoted attachment file name, as
+    // `attachments` with `name`, `disposition` and `type` (#1441).
+    let raw = String::from_utf8_lossy(&e.raw);
+    let attachments: Vec<Value> = raw
+        .split_once("Content-Disposition: attachment")
+        .and_then(|(_, after)| after.split_once("filename=\""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(name, _)| {
+            json!({"name": name, "disposition": "attachment", "type": "application/pdf"})
+        })
+        .into_iter()
+        .collect();
     json!({
+        "attachments": attachments,
         "id": e.id, "blobId": e.blob_id, "threadId": format!("t-{}", e.id),
         "mailboxIds": mailboxes, "keywords": keywords,
         "size": e.raw.len(), "receivedAt": e.received_at, "sentAt": e.received_at,

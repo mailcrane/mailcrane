@@ -66,6 +66,7 @@ fn add(f: &Fixture, folder: FolderId, uid: u32, subject: &str, from: &str, date:
             keywords_json: "[]".into(),
             has_attachments: false,
             snippet: String::new(),
+            attachment_names: None,
         })
         .expect("message")
 }
@@ -413,6 +414,7 @@ fn label_finds_colours_on_the_server_or_kept_here() {
                 keywords_json: keywords.into(),
                 has_attachments: false,
                 snippet: String::new(),
+                attachment_names: None,
             })
             .expect("message")
     };
@@ -516,6 +518,7 @@ mod label_matches_the_dots {
                     keywords_json: keywords.clone(),
                     has_attachments: false,
                     snippet: String::new(),
+                    attachment_names: None,
                 })
                 .expect("message");
             // Kept on this device: written only by the app, so well-formed; a few labels.
