@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -548,30 +549,37 @@ private fun Message(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         if (state.showRemoteBanner) RemoteImagesBanner(onLoadRemoteImages)
         when (val body = message.body) {
-            is MessageBody.Plain -> PlainBody(body.text, onOpenLink)
+            is MessageBody.Plain -> {
+                PlainBody(body.text, onOpenLink)
+                QuotedPart(message.id, body.quoted) { PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN) }
+            }
             is MessageBody.Html -> {
                 val dark = LocalDarkTheme.current
                 val darken = darkenMessageBody()
-                val webView = @Composable { m: Modifier ->
+                val webView = @Composable { html: String, tag: String, m: Modifier ->
                     SafeWebView(
-                        html = body.html,
+                        html = html,
                         allowRemote = state.remoteAllowed,
                         inlinePart = inlinePart,
                         onOpenLink = onOpenLink,
-                        modifier = m.fillMaxWidth().testTag("message-html"),
+                        modifier = m.fillMaxWidth().testTag(tag),
                         darken = darken,
                     )
                 }
-                if (dark && !darken) {
-                    // Most HTML mail assumes a white page: show it on a light "paper" card in dark mode.
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = androidx.compose.ui.graphics.Color.White,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    ) { webView(Modifier.padding(4.dp)) }
-                } else {
-                    webView(Modifier)
+                val document = @Composable { html: String, tag: String ->
+                    if (dark && !darken) {
+                        // Most HTML mail assumes a white page: show it on a light "paper" card in dark mode.
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = androidx.compose.ui.graphics.Color.White,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        ) { webView(html, tag, Modifier.padding(4.dp)) }
+                    } else {
+                        webView(html, tag, Modifier)
+                    }
                 }
+                document(body.html, "message-html")
+                QuotedPart(message.id, body.quotedHtml) { document(it, MESSAGE_QUOTED_HTML) }
             }
             // The view model downloads the body before showing the message.
             MessageBody.NotDownloaded -> {}
@@ -928,10 +936,37 @@ private fun MeasureScope.bannerLayout(
     }
 }
 
+/**
+ * The quoted tail of a reply, folded behind "Show quoted text" (#1376) so the new text comes first. Nothing when
+ * there's no [quoted] part. Shown or not is kept per message across a rotation; the next message opens folded.
+ */
+@Composable
+private fun QuotedPart(
+    messageId: Long,
+    quoted: String?,
+    content: @Composable (String) -> Unit,
+) {
+    if (quoted == null) return
+    var shown by rememberSaveable(messageId) { mutableStateOf(false) }
+    TextButton(
+        onClick = { shown = !shown },
+        modifier = Modifier.padding(horizontal = 8.dp).heightIn(min = 48.dp).testTag(MESSAGE_QUOTED_TOGGLE),
+    ) {
+        Text(stringResource(if (shown) R.string.message_hide_quoted else R.string.message_show_quoted))
+    }
+    if (shown) content(quoted)
+}
+
+/** Test tags of the quoted part (#1376). */
+internal const val MESSAGE_QUOTED_TOGGLE = "message-quoted-toggle"
+internal const val MESSAGE_QUOTED_PLAIN = "message-quoted-plain"
+internal const val MESSAGE_QUOTED_HTML = "message-quoted-html"
+
 @Composable
 private fun PlainBody(
     text: String,
     onOpenLink: (Uri) -> Unit,
+    tag: String = "message-plain",
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val annotated =
@@ -944,7 +979,7 @@ private fun PlainBody(
         Text(
             text = annotated,
             style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.padding(16.dp).testTag("message-plain"),
+            modifier = Modifier.padding(16.dp).testTag(tag),
         )
     }
 }

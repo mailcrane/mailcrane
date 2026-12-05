@@ -222,6 +222,12 @@ pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> Sanitize
     sanitize_within(html, opts, &LIMITS)
 }
 
+/// Whether [`sanitize_html`] would show `html` as plain text for nesting too
+/// deep or too much work, so it isn't worth splitting (#1376).
+pub(crate) fn too_costly(html: &str) -> bool {
+    nesting::over_budget(html, &LIMITS.budget)
+}
+
 /// The message as plain text, for one too costly to sanitise as HTML: one
 /// line per block, as in `text_plain` (#391, #446).
 fn plain_fallback(html: &UnsanitisedHtml) -> SanitizedHtml {
