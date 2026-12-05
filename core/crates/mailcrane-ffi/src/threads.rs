@@ -45,8 +45,11 @@ const MAX_PARTICIPANTS: usize = 4;
 fn participant_labels(pairs: &[(Option<String>, Option<String>)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (name, addr) in pairs {
+        if out.len() >= MAX_PARTICIPANTS {
+            break;
+        }
         let label = crate::sender::sender_label(name.as_deref(), addr.as_deref());
-        if !label.is_empty() && !out.contains(&label) && out.len() < MAX_PARTICIPANTS {
+        if !label.is_empty() && !out.contains(&label) {
             out.push(label);
         }
     }
@@ -371,5 +374,13 @@ mod tests {
             participant_labels(&pairs),
             ["Ana", "bo@example.org", "Cy", "Di"]
         );
+        // #1466 review: eight newest replies from one name at plus
+        // addresses still leave room for the older people.
+        let mut pairs: Vec<_> = (1..=8)
+            .map(|i| pair("Support", &format!("support+{i}@example.org")))
+            .collect();
+        pairs.push(pair("Bob", "bob@example.org"));
+        pairs.push(pair("Cy", "cy@example.org"));
+        assert_eq!(participant_labels(&pairs), ["Support", "Bob", "Cy"]);
     }
 }

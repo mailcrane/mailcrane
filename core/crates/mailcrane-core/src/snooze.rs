@@ -213,42 +213,42 @@ pub fn wake_due(
     for folder_id in changed {
         listener.on_event(CoreEvent::MessagesChanged { folder_id });
     }
-    store
+    Ok(store
         .pending_snooze_notices(now)?
         .into_iter()
-        .map(|notice| {
-            Ok(Woken {
-                notice_id: notice.id,
-                account_id: notice.account_id,
-                message_id: notice.local_message_id,
-                from: notice_sender(store, notice.sender, notice.local_message_id)?,
-                subject: notice.subject,
-            })
+        .map(|notice| Woken {
+            notice_id: notice.id,
+            account_id: notice.account_id,
+            message_id: notice.local_message_id,
+            from: notice_sender(store, notice.sender, notice.local_message_id),
+            subject: notice.subject,
         })
-        .collect()
+        .collect())
 }
 
 /// The sender a "back from snooze" notice names: the one it kept, unless
 /// that is a From name claiming another organisation than the message's
 /// real address (`"security@yourbank.example" <x@attacker.example>`), which
 /// gives way to the address, as in the list and new-mail notifications
-/// (#1466, [`crate::phishing::display_name_warning`]). The kept sender is a
-/// name or an address only, so the address is read from the message's row;
-/// with no row left the kept sender stays.
-fn notice_sender(
-    store: &Store,
-    kept: String,
-    message: Option<MessageId>,
-) -> Result<String, StoreError> {
-    let Some(header) = message
-        .map(|id| store.get_message_header(id))
-        .transpose()?
-        .flatten()
-    else {
-        return Ok(kept);
+/// (#1466, [`crate::phishing::display_name_warning`]).
+///
+/// The store already keeps the address for any name the check could fire
+/// on (`kept_sender_sql` in `mailcrane-store`'s `repo/snooze.rs`), so this
+/// only matters for a snooze kept before that: its address is read from the
+/// message's row. With no row left, or if reading it fails, the kept sender
+/// stays: a failed read mustn't fail the wake, which has already counted a
+/// delivery for every notice (#1466 review).
+fn notice_sender(store: &Store, kept: String, message: Option<MessageId>) -> String {
+    let header = match message.map(|id| store.get_message_header(id)) {
+        Some(Ok(Some(header))) => header,
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "snooze notice: reading the message failed");
+            return kept;
+        }
+        Some(Ok(None)) | None => return kept,
     };
     let Some(addr) = header.details.from_addr.as_deref() else {
-        return Ok(kept);
+        return kept;
     };
     // As the apps' rows check it (`mailcrane-ffi`'s `sender.rs`): the kept
     // text as stored and with bidi controls removed, against the address
@@ -258,9 +258,9 @@ fn notice_sender(
     let addr = mailcrane_mime::strip_bidi(addr);
     let look_alike = |text: &str| crate::phishing::display_name_warning(text, &addr).is_some();
     if look_alike(&kept) || look_alike(&mailcrane_mime::strip_bidi(&kept)) {
-        return Ok(addr.into_owned());
+        return addr.into_owned();
     }
-    Ok(kept)
+    kept
 }
 
 /// Acknowledges "back from snooze" notices the app has posted, or decided

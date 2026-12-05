@@ -7,10 +7,15 @@ use super::narrow;
 use crate::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId};
 use rusqlite::params;
 
-/// Most (name, address) pairs a conversation row carries, one per address.
-/// More than the 4 labels shown: one name at two addresses is two pairs but
-/// one label (#1466).
-pub const MAX_PARTICIPANT_PAIRS: usize = 8;
+/// Most (name, address) pairs a conversation row carries. Far more than the
+/// 4 labels shown, because the store can't tell which pairs make the same
+/// label (one name at many addresses, `support+1@…`, `support+2@…`, or a
+/// look-alike name that gives way to its address): the apps pick the labels
+/// (#1466).
+pub const MAX_PARTICIPANT_PAIRS: usize = 64;
+
+/// Most pairs one address contributes to a conversation row (#1466 review).
+pub const PAIRS_PER_ADDRESS: usize = 4;
 
 /// A message still to be put in a thread, with what threading needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +38,8 @@ pub struct ThreadSummary {
     /// The subject of the newest message in the folder.
     pub subject: String,
     /// Senders in the folder as (display name, address), newest first, one
-    /// per address (at most [`MAX_PARTICIPANT_PAIRS`]). The apps pick
+    /// per distinct pair (at most [`PAIRS_PER_ADDRESS`] per address and
+    /// [`MAX_PARTICIPANT_PAIRS`] in all). The apps pick
     /// the label to show and keep 4 (`mailcrane-ffi`'s `threads.rs`), so a
     /// look-alike name can give way to the address (#1466).
     pub participants: Vec<(Option<String>, Option<String>)>,
@@ -267,6 +273,10 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for (thread, count, unread, last, attach, flagged) in rows {
             let mut participants: Vec<(Option<String>, Option<String>)> = Vec::new();
+            let mut seen: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            let mut per_address: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             let mut subject = String::new();
             let mut newest = None;
             let mut keywords_json = Vec::new();
@@ -280,25 +290,26 @@ impl Store {
                 }
                 let name: Option<String> = r.get(2)?;
                 let addr: Option<String> = r.get(3)?;
-                let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
-                // One pair per address (the newest message's name), so a
-                // sender writing under many names can't push the others
-                // out; one per name when there's no address.
-                let same = |(n, a): &(Option<String>, Option<String>)| {
-                    if blank(&addr) {
-                        blank(a) && n == &name
-                    } else {
-                        a.as_deref()
-                            .zip(addr.as_deref())
-                            .is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b.trim()))
-                    }
-                };
-                if !(blank(&name) && blank(&addr))
-                    && !participants.iter().any(same)
-                    && participants.len() < MAX_PARTICIPANT_PAIRS
-                {
-                    participants.push((name, addr));
+                if participants.len() >= MAX_PARTICIPANT_PAIRS {
+                    continue;
                 }
+                // One pair per distinct (address, name): people who share an
+                // address (`"Ana" <notifications@…>`, `"Bob" <…>`) each
+                // stay, and at most PAIRS_PER_ADDRESS per address, so one
+                // sender writing under many names can't crowd the others out.
+                let key_name = name.as_deref().map_or("", str::trim).to_owned();
+                let key_addr = addr.as_deref().map_or("", str::trim).to_ascii_lowercase();
+                if key_name.is_empty() && key_addr.is_empty() {
+                    continue;
+                }
+                let at_address = per_address.get(&key_addr).copied().unwrap_or(0);
+                if (!key_addr.is_empty() && at_address >= PAIRS_PER_ADDRESS)
+                    || !seen.insert((key_addr.clone(), key_name))
+                {
+                    continue;
+                }
+                per_address.insert(key_addr, at_address.saturating_add(1));
+                participants.push((name, addr));
             }
             let Some(newest) = newest else { continue };
             out.push(ThreadSummary {

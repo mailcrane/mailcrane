@@ -33,8 +33,7 @@ fn header(
     }
 }
 
-#[test]
-fn participants_are_name_and_address_pairs_newest_first() -> R {
+fn setup() -> Result<(Store, FolderId, ThreadId), Box<dyn std::error::Error>> {
     let s = Store::open_in_memory()?;
     let account = s.insert_account(&NewAccount {
         display_name: "Alice".into(),
@@ -61,6 +60,35 @@ fn participants_are_name_and_address_pairs_newest_first() -> R {
         virtual_role: None,
     })?;
     let thread = s.create_thread(account, "plan", 0)?;
+    Ok((s, folder, thread))
+}
+
+/// Adds the messages, the first oldest, to the thread from `uid` on.
+fn add(
+    s: &Store,
+    folder: FolderId,
+    thread: ThreadId,
+    uid: u32,
+    senders: &[(Option<&str>, Option<&str>)],
+) -> R {
+    for (uid, (name, addr)) in (uid..).zip(senders) {
+        let id = s.upsert_message_header(&header(folder, uid, *name, *addr))?;
+        s.set_message_thread(id, thread, "plan", 0, i64::from(uid))?;
+    }
+    Ok(())
+}
+
+type Pairs = Vec<(Option<String>, Option<String>)>;
+
+fn pairs(list: &[(Option<&str>, &str)]) -> Pairs {
+    list.iter()
+        .map(|(n, a)| (n.map(Into::into), Some((*a).to_owned())))
+        .collect()
+}
+
+#[test]
+fn participants_are_name_and_address_pairs_newest_first() -> R {
+    let (s, folder, thread) = setup()?;
     let look_alike = (
         Some("security@yourbank.example"),
         Some("x@attacker.example"),
@@ -72,30 +100,74 @@ fn participants_are_name_and_address_pairs_newest_first() -> R {
         (Some(" "), None),
         (None, None),
     ];
-    for (uid, (name, addr)) in (1u32..).zip(senders) {
-        let id = s.upsert_message_header(&header(folder, uid, name, addr))?;
-        s.set_message_thread(id, thread, "plan", 0, i64::from(uid))?;
-    }
+    add(&s, folder, thread, 1, &senders)?;
     // Newer still: the same address under nine other names, which mustn't
-    // push Ana out (one pair per address, the newest name).
+    // push Ana out (at most PAIRS_PER_ADDRESS per address, newest first).
     let names: Vec<String> = (0..9)
         .map(|i| format!("security{i}@yourbank.example"))
         .collect();
-    for (uid, name) in (10u32..).zip(&names) {
-        let id = s.upsert_message_header(&header(folder, uid, Some(name), look_alike.1))?;
-        s.set_message_thread(id, thread, "plan", 0, i64::from(uid))?;
-    }
+    let flood: Vec<_> = names
+        .iter()
+        .map(|n| (Some(n.as_str()), look_alike.1))
+        .collect();
+    add(&s, folder, thread, 10, &flood)?;
     let rows = s.list_threads(folder, 0, 10)?;
-    let pair = |n: &str, a: &str| -> (Option<String>, Option<String>) {
-        (Some(n.to_owned()), Some(a.to_owned()))
-    };
-    let want: Vec<(Option<String>, Option<String>)> = vec![
-        pair("security8@yourbank.example", "x@attacker.example"),
-        pair("Ana", "ana@example.org"),
-    ];
+    let attacker = "x@attacker.example";
+    let want = pairs(&[
+        (Some("security8@yourbank.example"), attacker),
+        (Some("security7@yourbank.example"), attacker),
+        (Some("security6@yourbank.example"), attacker),
+        (Some("security5@yourbank.example"), attacker),
+        (Some("Ana"), "ana@example.org"),
+    ]);
     assert_eq!(
         rows[0].participants, want,
-        "repeats once, blank senders left out"
+        "repeats once, blank senders left out, 4 per address"
     );
+    Ok(())
+}
+
+/// #1466 review: people who share an address (notification senders, lists
+/// that rewrite From) each stay, a blank name doesn't replace an older real
+/// one, and many addresses under one name leave room for the others.
+#[test]
+fn people_who_share_an_address_each_stay() -> R {
+    let (s, folder, thread) = setup()?;
+    let hub = Some("notifications@github.example");
+    let mut senders = vec![
+        (Some("Cy"), Some("cy@example.org")),
+        (Some("Bob"), Some("bob@example.org")),
+    ];
+    let plus: Vec<String> = (1..=8)
+        .map(|i| format!("support+{i}@example.org"))
+        .collect();
+    senders.extend(plus.iter().map(|a| (Some("Support"), Some(a.as_str()))));
+    senders.extend([
+        (Some("Ana"), hub),
+        (Some("Bob"), hub),
+        (Some("Cy"), hub),
+        (Some("Di"), Some("di@example.org")),
+        (None, Some("di@example.org")),
+    ]);
+    add(&s, folder, thread, 1, &senders)?;
+    let rows = s.list_threads(folder, 0, 10)?;
+    let hub = "notifications@github.example";
+    let mut want = pairs(&[
+        (None, "di@example.org"),
+        (Some("Di"), "di@example.org"),
+        (Some("Cy"), hub),
+        (Some("Bob"), hub),
+        (Some("Ana"), hub),
+    ]);
+    want.extend(
+        plus.iter()
+            .rev()
+            .map(|a| (Some("Support".to_owned()), Some(a.clone()))),
+    );
+    want.extend(pairs(&[
+        (Some("Bob"), "bob@example.org"),
+        (Some("Cy"), "cy@example.org"),
+    ]));
+    assert_eq!(rows[0].participants, want);
     Ok(())
 }

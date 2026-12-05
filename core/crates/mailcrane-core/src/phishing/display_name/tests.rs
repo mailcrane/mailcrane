@@ -52,6 +52,14 @@ fn fullwidth_and_zero_width_tricks_still_warn() {
         "ceo@exa\u{200B}mple.com",
         "c\u{200D}eo@example.\u{FEFF}com",
         "ceo\u{2060}@example.com",
+        // #1466 review: the soft hyphen, invisible operators, the Mongolian
+        // vowel separator, a filler and variation selectors show as nothing.
+        "ceo@exam\u{AD}ple.com",
+        "ceo@example\u{2061}.\u{2064}com",
+        "ceo\u{180E}@example.com",
+        "ceo@ex\u{3164}ample.com",
+        "ceo@example\u{FE0F}.com",
+        "ceo@exa\u{E0100}mple.com",
     ] {
         assert_eq!(
             claimed(name, "x@example.net").as_deref(),

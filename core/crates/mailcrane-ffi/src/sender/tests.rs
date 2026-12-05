@@ -136,6 +136,8 @@ fn list_rows_show_the_real_address() {
     let store = Store::open(&path).expect("store");
     let folder = inbox(&store, account(&store));
     for (uid, name, addr) in [
+        (5, "security@your\u{AD}bank.example", REAL),
+        (4, "Ana\u{202E}Example", "ana@example.org"),
         (3, LOOK_ALIKE, REAL),
         (2, "Ana Example", "ana@example.org"),
         (1, "ana@example.org", "ana@example.org"),
@@ -153,6 +155,10 @@ fn list_rows_show_the_real_address() {
     assert_eq!(
         shown,
         [
+            // A soft hyphen hides nothing from the check (#1466 review).
+            ("", REAL),
+            // An honest name stays, with its bidi controls removed.
+            ("AnaExample", "ana@example.org"),
             ("", REAL),
             ("Ana Example", "ana@example.org"),
             ("ana@example.org", "ana@example.org"),

@@ -101,14 +101,21 @@ fn displayed_order(name: &str) -> Option<String> {
     Some(out)
 }
 
-/// NFKC-lite (rule C5): lowercase, zero-width and bidi control characters
-/// removed (#314), and the fullwidth and small forms of `@` and `.` mapped
-/// to ASCII.
+/// NFKC-lite (rule C5): lowercase, characters that show as nothing removed
+/// (zero-width and bidi controls, #314; the soft hyphen, invisible operators,
+/// fillers and variation selectors, #1466 review), and the fullwidth and
+/// small forms of `@` and `.` mapped to ASCII.
+///
+/// Keep the dot forms in step with `kept_sender_sql` in `mailcrane-store`'s
+/// `repo/snooze.rs`, which relies on no other character becoming a dot.
 fn normalise(name: &str) -> String {
     name.chars()
         .take(MAX_NAME_CHARS)
-        .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
-        .filter(|c| !mailcrane_mime::is_bidi_control(*c))
+        .filter(|&c| {
+            !(mailcrane_mime::is_invisible(c)
+                || mailcrane_mime::is_bidi_control(c)
+                || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'))
+        })
         .map(|c| match c {
             '\u{FF20}' | '\u{FE6B}' => '@',
             '\u{FF0E}' | '\u{FE52}' | '\u{3002}' => '.',
