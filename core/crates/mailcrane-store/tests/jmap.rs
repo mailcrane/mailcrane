@@ -319,6 +319,9 @@ fn first_sync_failures_count_and_reset() -> R {
     store.mark_folder_synced(inbox)?;
     assert_eq!(store.first_sync_failures(inbox)?, 0);
     assert_eq!(store.bump_first_sync_failures(inbox)?, 1);
+    store.reset_first_sync_failures(inbox)?;
+    assert_eq!(store.first_sync_failures(inbox)?, 0);
+    assert_eq!(store.bump_first_sync_failures(inbox)?, 1);
     store.forget_folder(inbox)?;
     assert_eq!(store.first_sync_failures(inbox)?, 0);
     Ok(())
@@ -343,7 +346,9 @@ fn ack_filled_gap_covers_only_older_unread_rows() -> R {
     store.upsert_jmap_email(&at("older", 400, false), "e1", "b1", Priority::Normal)?;
     store.upsert_jmap_email(&at("older-read", 300, true), "e2", "b2", Priority::Normal)?;
     store.upsert_jmap_email(&at("newer", 600, false), "e3", "b3", Priority::Normal)?;
-    assert_eq!(store.ack_filled_gap(a, inbox, mark, 1_000)?, 1);
+    // Received in the same second as the newest held row: still a gap row.
+    store.upsert_jmap_email(&at("same-second", 500, false), "e4", "b4", Priority::Normal)?;
+    assert_eq!(store.ack_filled_gap(a, inbox, mark, 1_000)?, 2);
     assert_eq!(store.folder_mark(FolderId(9999))?, None);
     Ok(())
 }

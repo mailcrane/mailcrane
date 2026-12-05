@@ -2215,7 +2215,8 @@ async fn half_synced_inbox(s: &Setup) -> FolderId {
         .expect("inbox");
     assert!(j.sync_folder(inbox).await.is_err(), "batch 2 fails");
     assert_eq!(s.store.count_folder_messages(inbox).expect("count"), 1);
-    assert_eq!(s.store.first_sync_failures(inbox).expect("count"), 1);
+    // The run stored a row: progress, so it isn't counted.
+    assert_eq!(s.store.first_sync_failures(inbox).expect("count"), 0);
     assert!(!is_synced(s, inbox));
     inbox
 }
@@ -2245,8 +2246,13 @@ async fn a_first_sync_resumes_with_the_emails_it_does_not_hold() {
 #[tokio::test]
 async fn a_first_sync_that_always_fails_gives_up_after_three_tries() {
     let s = setup().await;
+    // Older than m1: the mail below the email the server chokes on.
+    s.server
+        .deliver(email("m0", "mb-inbox", "2026-11-19T08:00:00Z", true));
     let inbox = half_synced_inbox(&s).await;
     let mut j = syncer(&s).await;
+    assert!(j.sync_folder(inbox).await.is_err());
+    assert_eq!(s.store.first_sync_failures(inbox).expect("count"), 1);
     assert!(j.sync_folder(inbox).await.is_err());
     assert_eq!(s.store.first_sync_failures(inbox).expect("count"), 2);
     assert!(!is_synced(&s, inbox));
@@ -2257,10 +2263,92 @@ async fn a_first_sync_that_always_fails_gives_up_after_three_tries() {
     s.store
         .take_new_mail(s.account, inbox, "alice@example.org", 0, 1_800_000_000, 50)
         .expect("notifications work");
-    // Older mail loads on scroll.
+    // Scrolling for older mail: the server still fails on m1, as a real one would, and only on
+    // m1 (the batch with it fails, a request for m0 alone works). m1 is left out, m0 loads.
     s.server.accept_api();
+    s.server.fail_email_get_for("m1");
+    s.server.set_max_objects_in_get(10);
     j.load_older(inbox, 10).await.expect("older");
-    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(subjects(&s.store, inbox), ["Subject m0", "Subject m2"]);
+}
+
+/// #1347 review: a run that stored rows made progress and isn't counted; it starts the count
+/// again.
+#[tokio::test]
+async fn a_run_that_stored_rows_does_not_count_toward_giving_up() {
+    let s = setup().await;
+    s.server
+        .deliver(email("m0", "mb-inbox", "2026-11-19T08:00:00Z", true));
+    let inbox = half_synced_inbox(&s).await;
+    let mut j = syncer(&s).await;
+    assert!(j.sync_folder(inbox).await.is_err(), "fails at m1");
+    assert_eq!(s.store.first_sync_failures(inbox).expect("count"), 1);
+    // The server heals, then fails after one more batch: m1 is stored, m0 isn't.
+    s.server.accept_api();
+    let failing = FailTheServerAfterOneBatch {
+        server: &s.server,
+        failed: std::sync::atomic::AtomicBool::new(false),
+    };
+    let mut j = syncer_with(&s, &failing).await;
+    assert!(j.sync_folder(inbox).await.is_err(), "fails at m0");
+    assert_eq!(s.store.count_folder_messages(inbox).expect("count"), 2);
+    assert_eq!(s.store.first_sync_failures(inbox).expect("count"), 0);
+    assert!(!is_synced(&s, inbox));
+}
+
+/// #1347 review: an outage (503, 429) isn't the batch's fault: it neither counts nor resets.
+#[tokio::test]
+async fn a_passing_outage_does_not_count_toward_giving_up() {
+    let s = setup().await;
+    let inbox = half_synced_inbox(&s).await;
+    let mut j = syncer(&s).await;
+    assert!(j.sync_folder(inbox).await.is_err());
+    assert_eq!(s.store.first_sync_failures(inbox).expect("count"), 1);
+    for status in [503, 429, 502, 504, 503] {
+        s.server.fail_email_get_with(status);
+        assert!(j.sync_folder(inbox).await.is_err());
+    }
+    assert_eq!(
+        s.store.first_sync_failures(inbox).expect("count"),
+        1,
+        "unchanged"
+    );
+    assert!(!is_synced(&s, inbox));
+}
+
+/// #1347 review: the migration clears the synced mark of folders that hold mail, and an email
+/// another client moves into one of them before its first sync runs again must reach it.
+#[tokio::test]
+async fn an_email_moved_into_a_folder_waiting_for_its_rerun_is_stored() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let sent = s
+        .store
+        .jmap_mailboxes(s.account)
+        .expect("mailboxes")
+        .into_iter()
+        .find(|(_, m)| m == "mb-sent")
+        .expect("sent")
+        .0;
+    j.sync_folder(inbox).await.expect("inbox");
+    j.sync_folder(sent).await.expect("sent");
+    assert_eq!(subjects(&s.store, sent), ["Subject s1"]);
+    // What the migration does.
+    rusqlite::Connection::open(&path)
+        .expect("db")
+        .execute("UPDATE folders SET uidvalidity = NULL", [])
+        .expect("clear");
+    s.server.move_email("m1", "mb-inbox", "mb-sent");
+    j.sync_folder(inbox).await.expect("changes");
+    assert_eq!(subjects(&s.store, sent), ["Subject m1", "Subject s1"]);
+    assert_eq!(subjects(&s.store, inbox), ["Subject m2"]);
 }
 
 /// #1347: success after two counted failures starts the count again.
@@ -2269,6 +2357,7 @@ async fn a_completed_first_sync_resets_the_failure_count() {
     let s = setup().await;
     let inbox = half_synced_inbox(&s).await;
     let mut j = syncer(&s).await;
+    assert!(j.sync_folder(inbox).await.is_err());
     assert!(j.sync_folder(inbox).await.is_err());
     assert_eq!(s.store.first_sync_failures(inbox).expect("count"), 2);
     s.server.accept_api();

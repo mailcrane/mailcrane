@@ -137,6 +137,10 @@ struct State {
     /// Whether API requests with an `Email/get` call answer HTTP 500, as for a server failing on
     /// one batch (#1347).
     fail_email_get: bool,
+    /// The status `fail_email_get` answers with (0 means 500).
+    fail_email_get_status: u16,
+    /// When set, `fail_email_get` fails only requests naming this email id.
+    fail_email_get_only: Option<String>,
     /// The body of every API request answered, oldest first (#1347).
     api_bodies: Vec<String>,
     /// Emails left out of `Email/set` replies (in neither the done nor the
@@ -575,10 +579,28 @@ impl FakeJmap {
         lock(&self.state).fail_email_get = true;
     }
 
+    /// Like [`Self::fail_email_get`], answering HTTP `status` (a 503 for an outage).
+    pub fn fail_email_get_with(&self, status: u16) {
+        let mut state = lock(&self.state);
+        state.fail_email_get = true;
+        state.fail_email_get_status = status;
+    }
+
+    /// Like [`Self::fail_email_get`], but only for requests that name email `id`, as a server
+    /// that chokes on one email does: a batch with it fails, a request for the others works.
+    pub fn fail_email_get_for(&self, id: &str) {
+        let mut state = lock(&self.state);
+        state.fail_email_get = true;
+        state.fail_email_get_only = Some(id.to_owned());
+    }
+
     /// Ends [`Self::refuse_api`] and [`Self::fail_email_get`]: API requests are answered again.
     pub fn accept_api(&self) {
-        lock(&self.state).refuse_api = false;
-        lock(&self.state).fail_email_get = false;
+        let mut state = lock(&self.state);
+        state.refuse_api = false;
+        state.fail_email_get = false;
+        state.fail_email_get_status = 0;
+        state.fail_email_get_only = None;
     }
 
     /// Adds `keyword` to email `id` on the server, as another client would.
@@ -1354,12 +1376,19 @@ async fn jmap_response(
             let bytes = body_bytes(request).await;
             hold_if_asked(&config, &bytes).await;
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            if lock(&config.state).fail_email_get && text.contains("\"Email/get\"") {
-                return Ok(reply(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    String::new(),
-                    None,
-                ));
+            let failing = {
+                let state = lock(&config.state);
+                let named = state
+                    .fail_email_get_only
+                    .as_ref()
+                    .is_none_or(|id| text.contains(&format!("\"{id}\"")));
+                (state.fail_email_get && named && text.contains("\"Email/get\""))
+                    .then_some(state.fail_email_get_status)
+            };
+            if let Some(status) = failing {
+                let status = StatusCode::from_u16(if status == 0 { 500 } else { status })
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                return Ok(reply(status, String::new(), None));
             }
             lock(&config.state).api_bodies.push(text);
             match serde_json::from_slice::<Value>(&bytes) {

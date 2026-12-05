@@ -416,6 +416,16 @@ impl Store {
         Ok(n.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)))
     }
 
+    /// Sets the folder's count of failed first syncs back to 0: a run that
+    /// stored mail made progress (#1347).
+    pub fn reset_first_sync_failures(&self, folder: FolderId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE folders SET first_sync_failures = 0 WHERE id = ?1",
+            params![folder.0],
+        )?;
+        Ok(())
+    }
+
     /// The folder's count of failed first syncs (#1347).
     pub fn first_sync_failures(&self, folder: FolderId) -> Result<u32, StoreError> {
         let n: Option<i64> = self
@@ -441,7 +451,7 @@ impl Store {
     }
 
     /// Records as acknowledged, in the account's `notified`, the unread rows
-    /// a first sync stored (ids above `mark.0`) that are older than the
+    /// a first sync stored (ids above `mark.0`) that are no newer than the
     /// newest message the folder held before it (`mark.1`): they filled a
     /// gap, they didn't arrive (#1347, #1348). An existing key keeps its
     /// state. Newer rows still notify.
@@ -455,7 +465,7 @@ impl Store {
         Ok(self.conn.execute(
             "INSERT OR IGNORE INTO notified (account_id, key, notified_at) \
              SELECT ?1, COALESCE(m.message_id_header, 'uid:' || m.folder_id || ':' || m.uid), ?5 \
-             FROM messages m WHERE m.folder_id = ?2 AND m.id > ?3 AND m.internal_date < ?4 \
+             FROM messages m WHERE m.folder_id = ?2 AND m.id > ?3 AND m.internal_date <= ?4 \
              AND m.seen = 0",
             params![account.0, folder.0, mark.0, mark.1, now],
         )?)
