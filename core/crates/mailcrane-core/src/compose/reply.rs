@@ -11,6 +11,8 @@ use mailcrane_mime::{format_date, parse_message, Address, ParsedMessage};
 use mailcrane_store::{MessageId, Store};
 
 use super::ComposeDraft;
+use crate::pgp::ContentKind;
+use crate::secret_at_rest::KeyWrap;
 
 /// What kind of draft to prepare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +45,37 @@ const MAX_REFERENCES: usize = 20;
 /// Prepares a reply, reply-all or forward of `message`. `quote_header` is
 /// the localised line above the quoted text (for a forward, the line above
 /// the forwarded headers). Reads only the database.
+///
+/// For an encrypted message (#527) the draft is encrypted too, and nothing
+/// is quoted: [`prepare_reply_protected`] decrypts it to quote it.
 pub fn prepare_reply(
     store: &Store,
+    message: MessageId,
+    kind: ReplyKind,
+    quote_header: &str,
+) -> Result<ComposeDraft, ReplyError> {
+    prepare(store, None, message, kind, quote_header)
+}
+
+/// [`prepare_reply`] that decrypts an encrypted message (#527) with the
+/// user's own key through `kw`, to quote its text; a forward takes its
+/// decrypted files along. The text is only in the draft, in memory, and the
+/// draft is encrypted by default. One that can't be decrypted (the screen
+/// lock is needed, or it wasn't encrypted to a key on this device) is still
+/// prepared, quoting nothing.
+pub fn prepare_reply_protected(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    message: MessageId,
+    kind: ReplyKind,
+    quote_header: &str,
+) -> Result<ComposeDraft, ReplyError> {
+    prepare(store, Some(kw), message, kind, quote_header)
+}
+
+fn prepare(
+    store: &Store,
+    kw: Option<&dyn KeyWrap>,
     message: MessageId,
     kind: ReplyKind,
     quote_header: &str,
@@ -67,7 +98,7 @@ pub fn prepare_reply(
         .ok_or(ReplyError::BodyNotDownloaded)?;
     // A message too broken to parse still gets a reply, from what the
     // header row knows.
-    let parsed = parse_message(&raw).unwrap_or_else(|_| ParsedMessage {
+    let mut parsed = parse_message(&raw).unwrap_or_else(|_| ParsedMessage {
         subject: Some(header.details.subject.clone()),
         from: header
             .details
@@ -82,6 +113,33 @@ pub fn prepare_reply(
         message_id: header.details.message_id_header.clone(),
         ..ParsedMessage::default()
     });
+    let encrypted = crate::drafts::is_encrypted(&raw);
+    // What it decrypts to: a MIME entity, or the text of an inline message.
+    let content = kw
+        .filter(|_| encrypted)
+        .and_then(|kw| crate::drafts::decrypted(store, kw, &raw));
+    let inner = content
+        .as_ref()
+        .filter(|c| c.kind == ContentKind::Entity)
+        .map(|c| c.bytes.as_slice());
+    if encrypted {
+        // Never the ciphertext parts: the decrypted text, or nothing.
+        parsed.text_plain = match &content {
+            Some(c) if c.kind == ContentKind::Entity => {
+                let inner = parse_message(&c.bytes).unwrap_or_default();
+                // Protected headers (RFC 9788 §2): the outer Subject is a
+                // placeholder.
+                if inner.subject.is_some() {
+                    parsed.subject = inner.subject;
+                }
+                inner.text_plain
+            }
+            Some(c) => Some(String::from_utf8_lossy(&c.bytes).into_owned()),
+            None => None,
+        };
+        parsed.text_html = None;
+        parsed.attachments = Vec::new();
+    }
     let mut draft = draft_for(
         &parsed,
         kind,
@@ -98,6 +156,24 @@ pub fn prepare_reply(
         .any(|a| a.disposition == mailcrane_mime::Disposition::Attachment);
     if kind == ReplyKind::Forward && has_attachments {
         draft.forward_attachments_of = Some(message);
+    }
+    if encrypted {
+        // A reply to an encrypted message is encrypted by default (#527).
+        draft.security.encrypt = true;
+        // Its files are only readable decrypted: a forward carries them in
+        // the draft, never read from the stored ciphertext when it's sent.
+        if let (ReplyKind::Forward, Some(inner)) = (kind, inner) {
+            draft.attachments = mailcrane_mime::attachments_of(inner)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| mailcrane_mime::OutgoingAttachment {
+                    // Cleaned when it's built, like every outgoing name (#711).
+                    filename: a.filename.unwrap_or_default(),
+                    mime_type: a.mime_type,
+                    bytes: a.bytes,
+                })
+                .collect();
+        }
     }
     Ok(draft)
 }

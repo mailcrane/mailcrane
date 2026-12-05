@@ -443,7 +443,8 @@ pub enum ReplyFailure {
 /// compose screen: recipients, subject with `Re:`/`Fwd:`, the quoted or
 /// forwarded text under `quote_header` (a localised line such as "On 24 Nov
 /// 2026, at 10:42, Ana wrote:"), and the thread headers. Reads only the
-/// database.
+/// database. An encrypted message (#527) is decrypted with the installed key
+/// wrap to quote it, and the reply is encrypted by default.
 #[uniffi::export]
 pub fn prepare_reply(
     db_path: String,
@@ -457,12 +458,11 @@ pub fn prepare_reply(
         ReplyKind::ReplyAll => core::ReplyKind::ReplyAll,
         ReplyKind::Forward => core::ReplyKind::Forward,
     };
-    core::prepare_reply(
-        &store,
-        mailcrane_store::MessageId(message_id),
-        kind,
-        &quote_header,
-    )
+    let message = mailcrane_store::MessageId(message_id);
+    match crate::key_wrap::key_wrap() {
+        Ok(kw) => core::prepare_reply_protected(&store, kw.as_ref(), message, kind, &quote_header),
+        Err(_) => core::prepare_reply(&store, message, kind, &quote_header),
+    }
     .map(ComposeDraft::from)
     .map_err(|e| match e {
         core::ReplyError::NotFound => ReplyFailure::NotFound,

@@ -688,8 +688,11 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
 pub(crate) const ARMOR_MESSAGE: &str = "-----BEGIN PGP MESSAGE-----";
 
 /// Whether `raw` is an OpenPGP-encrypted message: PGP/MIME (RFC 3156 §4), an
-/// inline encrypted block, or one whose PGP/MIME structure is malformed.
-fn is_encrypted(raw: &[u8]) -> bool {
+/// inline encrypted block, or one whose PGP/MIME structure is malformed. The
+/// one test for it: sync, drafts and replies (#527) all use it, so a broken
+/// encrypted draft is never read as a plain one and uploaded over in the
+/// clear.
+pub(crate) fn is_encrypted(raw: &[u8]) -> bool {
     use mailcrane_mime::protected::{protection, InlineKind, Protection, ProtectionError};
     // Every one of these says "pgp" somewhere (a content type or the armor):
     // without it, skip parsing the message a second time.

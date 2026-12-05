@@ -26,6 +26,8 @@ pub use fields::{compose_of_fields, fields_of_compose};
 
 use crate::actions::backoff_secs;
 use crate::compose::reply::format_entry;
+use crate::pgp::{Content, ContentKind, ProtectError};
+use crate::secret_at_rest::KeyWrap;
 use crate::sync::SyncError;
 
 /// Why a draft operation failed. Nothing was changed.
@@ -40,6 +42,11 @@ pub enum DraftError {
     /// No random numbers for a new Message-ID.
     #[error("internal failure")]
     Internal,
+    /// The message is encrypted (#527) and the user's own key couldn't
+    /// decrypt it: no key wrap was given, the screen lock is needed, or the
+    /// key isn't on this device. Nothing changed.
+    #[error("the encrypted message couldn't be opened")]
+    Locked,
     /// The local database failed.
     #[error("store error: {0}")]
     Store(#[from] StoreError),
@@ -119,14 +126,93 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         rich_json: None,
         forward_of: None,
         attachments: attachments_in(raw),
-        // A server copy doesn't say yet (#527 part B, drafts encrypted to self).
+        // A plain copy: encryption stays off, as it was when it was saved.
         security: Default::default(),
     }
 }
 
+pub(crate) use crate::sync::is_encrypted;
+
+/// What an encrypted message decrypts to with the user's own keys, or
+/// `None` when it can't be decrypted (see [`DraftError::Locked`]). It stays
+/// in memory only.
+pub(crate) fn decrypted(store: &Store, kw: &dyn KeyWrap, raw: &[u8]) -> Option<Content> {
+    let from = parse_message(raw)
+        .ok()
+        .and_then(|p| p.from.into_iter().next())
+        .map(|a| a.email)
+        .unwrap_or_default();
+    crate::pgp::open_stored(store, kw, raw, &from)
+        .ok()
+        .flatten()
+        .and_then(|o| o.content)
+}
+
+/// The compose fields of a message from the server's Drafts folder. An
+/// encrypted one (#527, a draft encrypted to self) is decrypted with `kw`:
+/// its outer headers and its inner text and files, with encryption on, so
+/// it's sent encrypted too. Headers the encrypted entity carries itself
+/// (protected headers, RFC 9788 §2, whose outer Subject is a placeholder
+/// such as `...`) win over the outer ones. `None` when it's encrypted and
+/// can't be decrypted: an empty draft in its place could replace the real
+/// one.
+fn fields_from_server(store: &Store, kw: Option<&dyn KeyWrap>, raw: &[u8]) -> Option<DraftFields> {
+    if !is_encrypted(raw) {
+        return Some(fields_of(raw));
+    }
+    let content = decrypted(store, kw?, raw)?;
+    let mut fields = fields_of(raw);
+    match content.kind {
+        ContentKind::Entity => {
+            let inner = parse_message(&content.bytes).unwrap_or_default();
+            if let Some(subject) = inner.subject {
+                fields.subject = subject;
+            }
+            if !inner.to.is_empty() {
+                fields.to = inner.to.iter().map(format_entry).collect();
+            }
+            if !inner.cc.is_empty() {
+                fields.cc = inner.cc.iter().map(format_entry).collect();
+            }
+            fields.body = inner.text_plain.unwrap_or_default();
+            fields.attachments = attachments_in(&content.bytes);
+        }
+        // Inline PGP: the block is the whole text.
+        ContentKind::Text => {
+            fields.body = String::from_utf8_lossy(&content.bytes).into_owned();
+            fields.attachments = Vec::new();
+        }
+    }
+    fields.security.encrypt = true;
+    Some(fields)
+}
+
 /// Opens message `message` (from the Drafts folder) as a draft to edit:
-/// the draft already linked to it, or a new one imported from its body.
+/// the draft already linked to it, or a new one imported from its body. An
+/// encrypted body (#527) gives [`DraftError::Locked`]: it needs
+/// [`open_draft_protected`].
 pub fn open_draft(store: &Store, message: MessageId, now: i64) -> Result<DraftId, DraftError> {
+    open_draft_with(store, None, message, now)
+}
+
+/// [`open_draft`] that also opens an encrypted draft (#527), decrypted with
+/// the user's own key through `kw`. Its text is stored in the local draft,
+/// as a draft typed on this device is; the server copy stays encrypted.
+pub fn open_draft_protected(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    message: MessageId,
+    now: i64,
+) -> Result<DraftId, DraftError> {
+    open_draft_with(store, Some(kw), message, now)
+}
+
+fn open_draft_with(
+    store: &Store,
+    kw: Option<&dyn KeyWrap>,
+    message: MessageId,
+    now: i64,
+) -> Result<DraftId, DraftError> {
     let header = store
         .get_message_header(message)?
         .ok_or(DraftError::NotFound)?;
@@ -138,32 +224,56 @@ pub fn open_draft(store: &Store, message: MessageId, now: i64) -> Result<DraftId
         .and_then(|r| parse_message(r).ok())
         .and_then(|p| p.message_id)
         .or(header.details.message_id_header.clone());
-    if let Some(existing) = known_id
-        .as_deref()
-        .map(|id| store.find_draft(id))
-        .transpose()?
-        .flatten()
-    {
-        return Ok(existing.id);
-    }
     let folder = store
         .get_folder(header.details.folder_id)?
         .ok_or(DraftError::NotFound)?;
-    let raw = raw.ok_or(DraftError::BodyNotDownloaded)?;
     let account = folder.details.account_id;
+    let uid = header.details.uid;
+    // The draft linked to this very server copy: ours, or a conflict copy
+    // opened from it before (#1581 review), so a second open adds none.
+    if let Some(linked) = store
+        .list_drafts(account)?
+        .into_iter()
+        .find(|d| d.server_folder_id == Some(folder.id) && d.server_uid == Some(uid))
+    {
+        return Ok(linked.id);
+    }
+    let existing = known_id
+        .as_deref()
+        .map(|id| store.find_draft(id))
+        .transpose()?
+        .flatten();
+    // Another copy of a draft this device has, under the same Message-ID.
+    let other_copy = existing.as_ref().is_some_and(|d| {
+        d.server_folder_id == Some(folder.id) && d.server_uid.is_some_and(|u| u != uid)
+    });
+    // Its body decides what it is, so it waits for the body rather than open
+    // our draft in its place.
+    if other_copy && raw.is_none() {
+        return Err(DraftError::BodyNotDownloaded);
+    }
+    // Another device's encrypted copy: the upload left it on the server, as it
+    // couldn't decrypt it there (see `upload_one`). It opens as a conflict
+    // copy, so its edits aren't hidden behind the local draft.
+    let foreign_copy = other_copy && raw.as_deref().is_some_and(is_encrypted);
+    if let Some(existing) = existing.filter(|_| !foreign_copy) {
+        return Ok(existing.id);
+    }
+    let raw = raw.ok_or(DraftError::BodyNotDownloaded)?;
+    let fields = fields_from_server(store, kw, &raw).ok_or(DraftError::Locked)?;
     let message_id = match known_id {
-        Some(id) => id,
-        None => fresh_message_id(store, account)?,
+        Some(id) if !foreign_copy => id,
+        _ => fresh_message_id(store, account)?,
     };
     Ok(store.import_draft(
         account,
-        &fields_of(&raw),
+        &fields,
         &message_id,
         ServerCopy {
             folder: folder.id,
-            uid: header.details.uid,
+            uid,
         },
-        false,
+        foreign_copy,
         now,
     )?)
 }
@@ -212,7 +322,10 @@ fn addresses(entries: &[String]) -> Vec<Address> {
         .collect()
 }
 
-fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
+/// The server copy of `draft`. One to be sent encrypted (#527, decision 1)
+/// is encrypted to the sender's own key, and is never uploaded in the clear:
+/// without an own key it stays on this device.
+fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, ChangeError> {
     let store_error = |e| ChangeError::Imap(ImapError::Store(e));
     let account = store
         .get_account(draft.account_id)
@@ -220,7 +333,7 @@ fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
         .ok_or(ChangeError::Refused { transient: false })?
         .details;
     let f = &draft.fields;
-    build_message(&OutgoingMessage {
+    let message = OutgoingMessage {
         priority: crate::mime_priority(f.priority),
         from: Address {
             name: Some(account.display_name.trim().to_owned()).filter(|n| !n.is_empty()),
@@ -248,9 +361,21 @@ fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
         calendar: None,
         // A draft isn't sent: the header goes on when it is (#528).
         autocrypt: None,
-    })
+    };
+    if f.security.encrypt {
+        return crate::pgp::encrypt_to_self(store, &message, now).map_err(|e| match e {
+            ProtectError::Pgp(crate::pgp::PgpError::Store(e)) => store_error(e),
+            // The key store couldn't be read: it may next time.
+            ProtectError::Pgp(_) => ChangeError::Refused { transient: true },
+            // Tried again with the backoff, so a key imported later uploads
+            // it without an edit.
+            ProtectError::NoOwnKey => ChangeError::Refused { transient: true },
+            // Too large or unbuildable: it waits for a change.
+            _ => ChangeError::Refused { transient: false },
+        });
+    }
     // Too large or unbuildable: no retry will help.
-    .map_err(|_| ChangeError::Refused { transient: false })
+    build_message(&message).map_err(|_| ChangeError::Refused { transient: false })
 }
 
 /// Uploads the account's changed drafts that are due by `now` to its
@@ -288,7 +413,18 @@ pub async fn upload_drafts(
         let Some(draft) = store.get_draft(draft.id)? else {
             continue;
         };
-        match upload_one(store, session, &draft, folder, &raw_name, now).await {
+        // A draft that can't be built (or encrypted, #527) waits on its own:
+        // the drafts after it still go.
+        let message = match message_bytes(store, &draft, now) {
+            Ok(message) => message,
+            Err(ChangeError::Imap(ImapError::Store(e))) => return Err(SyncError::Store(e)),
+            Err(error) => {
+                defer(store, &draft, &error, now)?;
+                report.remaining = report.remaining.saturating_add(1);
+                continue;
+            }
+        };
+        match upload_one(store, session, &draft, &message, folder, &raw_name, now).await {
             Ok(conflicts) => {
                 report.uploaded = report.uploaded.saturating_add(1);
                 report.conflicts = report.conflicts.saturating_add(conflicts);
@@ -297,19 +433,7 @@ pub async fn upload_drafts(
                 if let ChangeError::Imap(ImapError::Store(e)) = error {
                     return Err(SyncError::Store(e));
                 }
-                // A draft is never dropped: a permanent refusal waits as long
-                // as possible and tries again, in case the folder comes back.
-                let attempts = if error.is_transient() {
-                    draft.attempts.saturating_add(1)
-                } else {
-                    u32::MAX
-                };
-                store.defer_draft(
-                    draft.id,
-                    attempts,
-                    now.saturating_add(backoff_secs(attempts)),
-                )?;
-                tracing::info!(attempts, "draft upload deferred");
+                defer(store, &draft, &error, now)?;
                 report.remaining = report
                     .remaining
                     .saturating_add(pending.len().saturating_sub(index));
@@ -320,18 +444,36 @@ pub async fn upload_drafts(
     Ok(report)
 }
 
-/// Uploads one draft. Returns how many versions changed elsewhere were
-/// kept as conflict drafts.
+/// Puts off `draft`'s next upload after `error`. A draft is never dropped:
+/// a permanent refusal waits as long as possible and tries again, in case
+/// the folder comes back (or, for an encrypted draft, an own key is added).
+fn defer(store: &Store, draft: &Draft, error: &ChangeError, now: i64) -> Result<(), StoreError> {
+    let attempts = if error.is_transient() {
+        draft.attempts.saturating_add(1)
+    } else {
+        u32::MAX
+    };
+    store.defer_draft(
+        draft.id,
+        attempts,
+        now.saturating_add(backoff_secs(attempts)),
+    )?;
+    tracing::info!(attempts, "draft upload deferred");
+    Ok(())
+}
+
+/// Uploads one draft as `message`. Returns how many versions changed
+/// elsewhere were kept as conflict drafts.
 async fn upload_one(
     store: &Store,
     session: &mut Session,
     draft: &Draft,
+    message: &[u8],
     folder: FolderId,
     raw_name: &str,
     now: i64,
 ) -> Result<usize, ChangeError> {
     let store_error = |e| ChangeError::Imap(ImapError::Store(e));
-    let message = message_bytes(store, draft)?;
     session.select(raw_name).await?;
     let ours = draft
         .server_uid
@@ -359,8 +501,16 @@ async fn upload_one(
     } else {
         Vec::new()
     };
+    let mut kept = 0;
     for uid in &foreign {
         let raw = session.uid_fetch_body(*uid).await?.unwrap_or_default();
+        // An encrypted copy can't be read here (a background sync has no
+        // screen lock): it stays on the server, where the user opens it from
+        // the Drafts folder as a conflict copy (`open_draft_protected`),
+        // rather than come in as an empty draft.
+        let Some(fields) = fields_from_server(store, None, &raw) else {
+            continue;
+        };
         let id = new_message_id(
             draft
                 .message_id_header
@@ -372,17 +522,18 @@ async fn upload_one(
         store
             .import_draft(
                 draft.account_id,
-                &fields_of(&raw),
+                &fields,
                 &id,
                 ServerCopy { folder, uid: *uid },
                 true,
                 now,
             )
             .map_err(store_error)?;
+        kept += 1;
     }
 
     let appended = session
-        .append(raw_name, AppendFlags::Draft, &message)
+        .append(raw_name, AppendFlags::Draft, message)
         .await?;
     let new_uid = match appended {
         Some(uid) => Some(uid),
@@ -414,7 +565,7 @@ async fn upload_one(
     store
         .draft_uploaded(draft.id, draft.version, folder, new_uid)
         .map_err(store_error)?;
-    Ok(foreign.len())
+    Ok(kept)
 }
 
 #[cfg(test)]

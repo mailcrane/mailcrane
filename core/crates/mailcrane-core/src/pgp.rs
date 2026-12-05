@@ -21,8 +21,8 @@ pub use open::{
     CryptoStatus, Encryption, Opened, PublicKey, Secrets, Signature, MAX_LAYERS,
 };
 pub use send::{
-    encryption_keys, protect, BccCopy, EncryptionKeys, ProtectError, Protected, Security,
-    MAX_PROTECTED_BYTES,
+    encrypt_to_self, encryption_keys, protect, BccCopy, EncryptionKeys, ProtectError, Protected,
+    Security, MAX_PROTECTED_BYTES,
 };
 
 use std::collections::BTreeMap;

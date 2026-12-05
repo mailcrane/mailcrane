@@ -398,6 +398,71 @@ pub fn protect(
     Ok(Some(Protected { main, bcc }))
 }
 
+/// A draft's server copy (#527, decision 1): `draft` encrypted to the sender's own key only, as
+/// PGP/MIME, so the server's Drafts folder never holds its text in the clear while the user's
+/// other devices can still open it. It isn't signed and takes only the public key, so it runs in
+/// a background sync with no screen lock (ADR 0010). No Autocrypt header: a draft isn't sent
+/// (#528). The Subject and the other outer headers stay readable, as on the sent message.
+///
+/// [`ProtectError::NoOwnKey`] when no own key for `draft.from` can encrypt: the caller keeps
+/// the draft on the device rather than upload it in the clear.
+pub fn encrypt_to_self(
+    store: &Store,
+    draft: &OutgoingMessage,
+    now: i64,
+) -> Result<Vec<u8>, ProtectError> {
+    let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
+    let fit: Vec<&Usable> = rows.iter().filter(|u| u.encrypt).collect();
+    let own = newest_for(&fit, &draft.from.email, true).ok_or(ProtectError::NoOwnKey)?;
+    let mut parts = build_parts(draft)?;
+    protect_subject(&mut parts);
+    if parts.entity.len() > MAX_ENCRYPT_BYTES {
+        return Err(ComposeError::TooLarge {
+            max: MAX_ENCRYPT_BYTES,
+        }
+        .into());
+    }
+    let armored = mailcrane_pgp::encrypt(&parts.entity, &[&own.public_key], None, now)?;
+    Ok(pgp_encrypted_message(&parts, &armored))
+}
+
+/// The placeholder Subject of an encrypted draft's outer headers (RFC 9788
+/// §4.2.1 suggests "...").
+const HIDDEN_SUBJECT: &[u8] = b"Subject: ...\r\n";
+
+/// Moves the Subject into the encrypted entity, as a protected header (RFC
+/// 9788 §2), and leaves the placeholder outside: a subject another client hid
+/// stays hidden when the draft is uploaded again (#1581 review), and the
+/// draft's own never reaches the server in the clear. Opening the copy reads
+/// the inner one back (`drafts::fields_from_server`). A draft without a
+/// subject is left as it is.
+fn protect_subject(parts: &mut mailcrane_mime::MessageParts) {
+    let mut outer = Vec::with_capacity(parts.headers.len());
+    let mut subject = Vec::new();
+    let mut in_subject = false;
+    for line in parts.headers.split_inclusive(|&b| b == b'\n') {
+        let folded = line.first().is_some_and(|b| *b == b' ' || *b == b'\t');
+        if !folded {
+            in_subject = line.len() >= 8 && line[..8].eq_ignore_ascii_case(b"subject:");
+        }
+        if in_subject {
+            subject.extend_from_slice(line);
+        } else {
+            outer.extend_from_slice(line);
+        }
+    }
+    let empty = subject[subject.len().min(8)..]
+        .iter()
+        .all(|b| b.is_ascii_whitespace());
+    if empty {
+        return;
+    }
+    outer.extend_from_slice(HIDDEN_SUBJECT);
+    subject.extend_from_slice(&parts.entity);
+    parts.headers = outer;
+    parts.entity = subject;
+}
+
 /// A stored key with what it says about itself at `now`.
 pub(super) struct Usable {
     row: PgpKeyRow,
