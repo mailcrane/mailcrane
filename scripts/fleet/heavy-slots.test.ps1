@@ -75,8 +75,8 @@ function Get-NewLog { return (Join-Path $dir "log-$([guid]::NewGuid().ToString('
 # 1. Two cargo jobs run together with 6000 MB available (over the 4 GB second-slot gate).
 Set-Free 6000
 $log = Get-NewLog
-$p = @((Start-Run 'cargo' 'a' $log), (Start-Run 'cargo' 'b' $log))
-$p | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+$p = @((Start-Run 'cargo' 'a' $log 12000), (Start-Run 'cargo' 'b' $log 12000))
+$p | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
 $t = Read-Times $log
 Check ($t.Count -eq 4 -and $t['start a'] -lt $t['end b'] -and $t['start b'] -lt $t['end a']) 'two cargo jobs overlap when 4 GB is available'
 
@@ -119,7 +119,7 @@ $until = (Get-Date).AddSeconds(90)
 $seen = $false
 while ((Get-Date) -lt $until -and -not $seen) {
     $st = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Status) -join "`n"
-    $seen = ($st -match 'step\.ps1') -and ([regex]::Matches($st, 'heavy: held by')).Count -eq 2
+    $seen = ($st -match 'running powershell\.exe') -and ([regex]::Matches($st, 'heavy: held by')).Count -eq 2
     if (-not $seen) { Start-Sleep -Milliseconds 500 }
 }
 if (-not $seen) { Write-Host "last -Status: $st"; Write-Host ((Get-Content $log) -join ' | '); Get-ChildItem $dir -Filter 'heavy*.lock' | ForEach-Object { Write-Host "$($_.Name): $(Get-Content $_.FullName -Raw)" } }
