@@ -602,6 +602,21 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun theShownQuoteIsKeptInTheSavedState() =
+        runTest {
+            // #1603 QA row 3: the two-pane layout composes the reader in another place, so the choice lives here.
+            val saved = SavedStateHandle()
+            val vm = messageViewModel(saved = saved)
+            assertNull(vm.quoteShownFor.value)
+            vm.toggleQuote(ID)
+            assertEquals(ID, vm.quoteShownFor.value)
+            // A new view model on the same saved state (the process was stopped) still shows it.
+            assertEquals(ID, messageViewModel(saved = saved).quoteShownFor.value)
+            vm.toggleQuote(ID)
+            assertNull(vm.quoteShownFor.value)
+        }
+
+    @Test
     fun retryReplacesTheSavedLocation() =
         runTest {
             val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)

@@ -1,9 +1,13 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -17,6 +21,7 @@ import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.Priority
 import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -120,6 +125,47 @@ class QuotedTextTest {
         state = MessageState.Ready(plainReply.copy(id = 2), remoteAllowed = false)
         compose.waitForIdle()
         compose.onNodeWithTag(MESSAGE_QUOTED_PLAIN).assertDoesNotExist()
+    }
+
+    @Test
+    fun aShownQuoteStaysShownWhenTheReaderMovesIntoTheTwoPaneLayout() {
+        // #1603 QA row 3: in landscape the reader is composed beside the list, in another place, where remembered
+        // state starts afresh. The screen's view model holds the choice and passes it in.
+        var twoPane by mutableStateOf(false)
+        var shownFor by mutableStateOf<Long?>(null)
+        compose.setContent {
+            MailcraneTheme {
+                val reader =
+                    @Composable {
+                        MessageContent(
+                            state = MessageState.Ready(plainReply, remoteAllowed = false),
+                            onBack = {},
+                            onRetry = {},
+                            onLoadRemoteImages = {},
+                            inlinePart = { null },
+                            onOpenLink = {},
+                            quoteShownFor = shownFor,
+                            onToggleQuote = { id -> shownFor = if (shownFor == id) null else id },
+                        )
+                    }
+                if (twoPane) {
+                    Row {
+                        Box(Modifier.weight(1f)) {}
+                        Box(Modifier.weight(1f)) { reader() }
+                    }
+                } else {
+                    reader()
+                }
+            }
+        }
+        compose.onNodeWithTag(MESSAGE_QUOTED_TOGGLE).performScrollTo().performClick()
+        compose.waitForIdle()
+        assertEquals(plainReply.id, shownFor)
+
+        twoPane = true
+        compose.waitForIdle()
+        compose.onNodeWithTag(MESSAGE_QUOTED_PLAIN).assertExists()
+        compose.onNodeWithTag(MESSAGE_QUOTED_TOGGLE).assertTextEquals(app.getString(R.string.message_hide_quoted))
     }
 
     @Test

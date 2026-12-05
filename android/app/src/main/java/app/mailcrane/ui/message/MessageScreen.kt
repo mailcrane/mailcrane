@@ -359,9 +359,12 @@ fun MessageScreen(
             onDismiss = { snoozing = false },
         )
     }
+    val quoteShownFor by viewModel.quoteShownFor.collectAsStateWithLifecycle()
     MessageContent(
         state = state,
         onBack = onBack,
+        quoteShownFor = quoteShownFor,
+        onToggleQuote = viewModel::toggleQuote,
         onUnsnooze = viewModel::unsnooze,
         onOpenAttachment = openChecked,
         onSaveAttachment = { a ->
@@ -428,13 +431,22 @@ fun MessageContent(
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
     /** Opens the folder the message was found to have moved to (#979). */
     onOpenFolder: (Long) -> Unit = {},
+    /**
+     * The message whose quoted text is shown, and its toggle (#1376). The screen passes its view model's, which
+     * outlives the move into or out of the two-pane layout (#1603 QA). Without a toggle, it's held here.
+     */
+    quoteShownFor: Long? = null,
+    onToggleQuote: ((Long) -> Unit)? = null,
 ) {
     // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
     // rotation; the next message opens compact.
     var expandedFor by rememberSaveable { mutableStateOf<Long?>(null) }
-    // The message whose quoted text is shown (#1376), held here for the same reason (#1603 QA).
-    var quoteShownFor by rememberSaveable { mutableStateOf<Long?>(null) }
+    // The message whose quoted text is shown (#1376), when the caller doesn't hold it: here for the same reason.
+    var localQuoteShownFor by rememberSaveable { mutableStateOf<Long?>(null) }
+    val shownQuoteFor = if (onToggleQuote != null) quoteShownFor else localQuoteShownFor
+    val toggleQuote: (Long) -> Unit =
+        onToggleQuote ?: { id -> localQuoteShownFor = if (localQuoteShownFor == id) null else id }
     Scaffold(
         modifier =
             Modifier.messageShortcuts(
@@ -508,8 +520,8 @@ fun MessageContent(
                         state,
                         expandedFor == state.message.id,
                         { id -> expandedFor = if (expandedFor == id) null else id },
-                        quoteShownFor == state.message.id,
-                        { id -> quoteShownFor = if (quoteShownFor == id) null else id },
+                        shownQuoteFor == state.message.id,
+                        toggleQuote,
                         onLoadRemoteImages,
                         inlinePart,
                         onOpenLink,
