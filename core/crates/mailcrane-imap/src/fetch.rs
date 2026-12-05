@@ -151,10 +151,37 @@ fn has_code(done: &[Untagged], wanted: &str) -> bool {
     })
 }
 
+/// The untagged responses of a `SELECT` or `EXAMINE` that describe the folder
+/// it opened: those after the last untagged `OK [CLOSED]`, or all of them when
+/// there is none (#1624). With a folder already selected, a server first sends
+/// what is still pending for that old folder (`VANISHED`, `FETCH`, `EXISTS`,
+/// even `HIGHESTMODSEQ`), then `OK [CLOSED]`, then the new folder's answers
+/// (RFC 9051 §7.1, RFC 7162 §3.2.11). Only an untagged `OK` counts, matched
+/// without regard to case; `[CLOSED]` on a `NO` or `BAD` is not the marker.
+pub(crate) fn after_closed(untagged: &[Untagged]) -> &[Untagged] {
+    let closed = untagged.iter().rposition(|u| {
+        matches!(u, Untagged::Condition {
+            condition: crate::parser::Condition::Ok,
+            text: crate::parser::RespText {
+                code: Some(Code::Other { name, .. }),
+                ..
+            },
+        } if name.eq_ignore_ascii_case("CLOSED"))
+    });
+    match closed {
+        Some(i) => untagged.get(i + 1..).unwrap_or_default(),
+        None => untagged,
+    }
+}
+
 /// Reads what a successful `SELECT` reported. Fails if `UIDVALIDITY` or
-/// `UIDNEXT` is missing.
+/// `UIDNEXT` is missing. Reads only the responses after the last `[CLOSED]`
+/// ([`after_closed`]), so an old folder's answers never describe the new one.
 pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError> {
-    let count = untagged.iter().find_map(|u| match u {
+    let untagged = after_closed(untagged);
+    // RFC 9051 §7.4.1: each EXISTS gives the folder's size now, so the last
+    // one counts, not the first (#1624).
+    let count = untagged.iter().rev().find_map(|u| match u {
         Untagged::Exists(n) => Some(*n),
         _ => None,
     });
@@ -1167,6 +1194,82 @@ mod tests {
         let info = select_info(&untagged).expect("info");
         assert_eq!(info.exists, 0);
         assert_eq!(info.uidnext, 4392);
+    }
+
+    fn untagged_of(raw: &[u8]) -> Vec<Untagged> {
+        let mut untagged = Vec::new();
+        let mut rest = raw;
+        while !rest.is_empty() {
+            let (response, used) = crate::parser::parse_response(rest).expect("parses");
+            if let crate::parser::Response::Untagged(u) = response {
+                untagged.push(u);
+            }
+            rest = rest.get(used..).unwrap_or_default();
+        }
+        untagged
+    }
+
+    /// #1624: what a server sends before `OK [CLOSED]` is the old folder's
+    /// (RFC 7162 §3.2.11); the new folder's count is the EXISTS after it, and
+    /// its HIGHESTMODSEQ too, not the old folder's 3 and 90.
+    #[test]
+    fn select_info_reads_only_what_follows_closed() {
+        let raw = include_bytes!("../../../../tests/fixtures/imap/select-after-closed.imap");
+        let info = select_info(&untagged_of(raw)).expect("info");
+        assert_eq!(info.exists, 5);
+        assert!(info.exists_known);
+        assert_eq!(info.uidvalidity, 3_857_529_046);
+        assert_eq!(info.uidnext, 120);
+        assert_eq!(info.highestmodseq, Some(4100));
+    }
+
+    /// #1624: RFC 9051 §7.4.1, each EXISTS is the size now, so the last wins,
+    /// with or without `[CLOSED]`.
+    #[test]
+    fn select_info_takes_the_last_exists() {
+        let raw = b"* 3 EXISTS\r\n* 4 EXISTS\r\n* OK [UIDVALIDITY 7] x\r\n* OK [UIDNEXT 9] x\r\n";
+        assert_eq!(select_info(&untagged_of(raw)).expect("info").exists, 4);
+    }
+
+    /// #1624 tricky inputs: two `[CLOSED]` (the last one counts), any case,
+    /// only on an untagged OK, and `[CLOSED]` after the new folder's
+    /// UIDVALIDITY fails rather than falling back to the whole list.
+    #[test]
+    fn select_info_closed_edge_cases() {
+        let tail = "* 6 EXISTS\r\n* OK [UIDVALIDITY 7] x\r\n* OK [UIDNEXT 9] x\r\n";
+        let twice = format!(
+            "* 1 EXISTS\r\n* OK [CLOSED] a\r\n* 2 EXISTS\r\n* OK [UIDVALIDITY 1] x\r\n\
+             * OK [UIDNEXT 2] x\r\n* OK [CLOSED] b\r\n{tail}"
+        );
+        let info = select_info(&untagged_of(twice.as_bytes())).expect("info");
+        assert_eq!((info.exists, info.uidvalidity, info.uidnext), (6, 7, 9));
+        let lower = format!("* 1 EXISTS\r\n* OK [closed] done\r\n{tail}");
+        let info = select_info(&untagged_of(lower.as_bytes())).expect("info");
+        assert_eq!(info.exists, 6);
+        // On NO or BAD it is not the marker: every response counts, and the
+        // last EXISTS wins.
+        for status in ["NO", "BAD"] {
+            let raw = format!("{tail}* {status} [CLOSED] x\r\n* 8 EXISTS\r\n");
+            let info = select_info(&untagged_of(raw.as_bytes())).expect("info");
+            assert_eq!((info.exists, info.uidvalidity), (8, 7), "{status}");
+        }
+        let late =
+            "* 6 EXISTS\r\n* OK [UIDVALIDITY 7] x\r\n* OK [UIDNEXT 9] x\r\n* OK [CLOSED] x\r\n";
+        assert!(matches!(
+            select_info(&untagged_of(late.as_bytes())),
+            Err(ImapError::Protocol)
+        ));
+    }
+
+    /// #1624 with #1496: the old folder's readable EXISTS never stands in for
+    /// the new folder's unreadable one.
+    #[test]
+    fn an_old_folders_exists_is_not_the_count_when_the_new_one_is_unreadable() {
+        let raw = b"* 3 EXISTS\r\n* OK [CLOSED] x\r\n* 4294967296 EXISTS\r\n\
+            * OK [UIDVALIDITY 7] x\r\n* OK [UIDNEXT 9] x\r\n";
+        let info = select_info(&untagged_of(raw)).expect("info");
+        assert_eq!(info.exists, 0);
+        assert!(!info.exists_known);
     }
 
     #[test]

@@ -35,7 +35,7 @@ struct Shared {
     received: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
-    /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`
+    /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`, `BeforeClosedOnce`
     /// and `FloodBeforeTaggedOnce` faults that have fired.
     fired: std::sync::Mutex<Vec<String>>,
 }
@@ -933,10 +933,22 @@ async fn handle_imap_command(
                 // RFC 7162 §3.2.5: QRESYNC parameters need ENABLE first.
                 format!("{tag} BAD unexpected SELECT parameters\r\n")
             } else {
+                // RFC 7162 §3.2.11: with QRESYNC enabled, closing the folder
+                // selected before is reported as `* OK [CLOSED]` ahead of the
+                // new folder's answers (#1624).
+                let closing = state.qresync && state.selected.is_some();
                 state.selected = Some(folder.to_string());
                 state.view = Some(snapshot(mailbox, folder).await);
                 let reply = select_response(mailbox, quirks, folder, qresync, tag, &command).await;
-                select_exists_fault(shared, faults, reply)
+                let reply = select_exists_fault(shared, faults, reply);
+                if closing {
+                    format!(
+                        "{}* OK [CLOSED] Previous mailbox closed\r\n{reply}",
+                        before_closed_fault(shared, faults)
+                    )
+                } else {
+                    reply
+                }
             }
         }
         "UID" => {
@@ -1044,7 +1056,17 @@ async fn handle_imap_command(
         "NOOP" => "* 0 RECENT\r\n".to_string() + &format!("{tag} OK NOOP completed\r\n"),
         "LOGOUT" => {
             mailbox.connection_logged_out(state.id).await;
-            format!("{tag} OK LOGOUT completed\r\n")
+            // RFC 9051 §6.1.3: the server MUST send BYE before the tagged OK.
+            if faults.contains(&Fault::CloseAfterLogoutBye) {
+                stream
+                    .write_all(b"* BYE Logging out\r\n")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                stream.flush().await.map_err(|error| error.to_string())?;
+                // Close the connection before the tagged reply (#1625).
+                return Err("closed after BYE".into());
+            }
+            format!("* BYE Logging out\r\n{tag} OK LOGOUT completed\r\n")
         }
         "APPEND" => {
             // `APPEND <folder> [(<flags>)] {LITERAL}` (RFC 9051 §6.3.12).
@@ -1328,6 +1350,26 @@ fn select_exists_fault(shared: &Shared, faults: &[Fault], reply: String) -> Stri
     match text {
         Some(text) => format!("* {text} EXISTS\r\n{rest}"),
         None => rest.to_string(),
+    }
+}
+
+/// The lines of [`Fault::BeforeClosedOnce`] the first time a SELECT closes
+/// another folder, and nothing after that.
+fn before_closed_fault(shared: &Shared, faults: &[Fault]) -> String {
+    let Some(Fault::BeforeClosedOnce(lines)) = faults
+        .iter()
+        .find(|f| matches!(f, Fault::BeforeClosedOnce(_)))
+    else {
+        return String::new();
+    };
+    // A key no command text can match (the other once-faults record theirs).
+    let key = "\0before-closed".to_string();
+    match shared.fired.lock() {
+        Ok(mut fired) if !fired.contains(&key) => {
+            fired.push(key);
+            lines.clone()
+        }
+        _ => String::new(),
     }
 }
 

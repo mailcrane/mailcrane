@@ -6,7 +6,7 @@
 
 mod condstore {
     use mailcrane_imap::{ImapConfig, ImapError, ImapSecurity, QresyncParams, Secret, Session};
-    use mailcrane_testkit::{FakeImap, Quirk};
+    use mailcrane_testkit::{FakeImap, Fault, Quirk};
     use std::time::Duration;
 
     const USER: &str = "alice@example.org";
@@ -192,5 +192,83 @@ mod condstore {
             .expect("empty range")
             .updates
             .is_empty());
+    }
+
+    /// What a server still owes for folder A when it closes it: A's expunge
+    /// of UID 42, A's flag change on UID 9, and A's size (RFC 7162 §3.2.11).
+    const A_PENDING: &str =
+        "* VANISHED 42\r\n* 7 FETCH (UID 9 FLAGS (\\Seen) MODSEQ (90))\r\n* 3 EXISTS\r\n";
+
+    async fn two_folders(fault: &str) -> FakeImap {
+        FakeImap::builder()
+            .user(USER, PASSWORD)
+            .folder("INBOX", raws(3))
+            .folder("A", raws(12))
+            .folder("B", raws(10))
+            .fault(Fault::BeforeClosedOnce(fault.to_string()))
+            .start()
+            .await
+            .expect("fake imap starts")
+    }
+
+    /// #1624: A's VANISHED and FETCH sent before `OK [CLOSED]` never reach B,
+    /// and A's EXISTS is not B's count; B's own changes after `[CLOSED]` are
+    /// still applied.
+    #[tokio::test]
+    async fn select_qresync_ignores_the_old_folders_answers() {
+        let imap = two_folders(A_PENDING).await;
+        let mailbox = imap.mailbox();
+        let mut session = connect(&imap).await;
+        let modseq = session
+            .select("B")
+            .await
+            .expect("select B")
+            .highestmodseq
+            .expect("modseq");
+        assert!(session.enable_qresync().await.expect("enable"));
+        session.select("A").await.expect("select A");
+        // B's own changes, reported after `[CLOSED]`.
+        mailbox.add_flag("B", 2, "\\Flagged").await;
+        mailbox.expunge("B", 7).await;
+        let answer = session
+            .select_qresync(
+                "B",
+                QresyncParams {
+                    uidvalidity: 1,
+                    modseq,
+                    known_uids: None,
+                },
+            )
+            .await
+            .expect("select qresync");
+        assert_eq!(answer.vanished, [(7, 7)], "only B's own expunge");
+        assert!(
+            !answer.changed.updates.iter().any(|u| u.uid == 9),
+            "A's flag change is not B's: {:?}",
+            answer.changed.updates
+        );
+        assert!(answer
+            .changed
+            .updates
+            .iter()
+            .any(|u| u.uid == 2 && u.flags == ["\\Flagged"]));
+        assert_eq!(answer.info.exists, 9, "B's count, not A's 3");
+    }
+
+    /// #1624: `in_folder` from A to B and back reads each folder's own count,
+    /// never the one owed for the folder it left.
+    #[tokio::test]
+    async fn in_folder_round_trip_reads_each_folders_own_count() {
+        let imap = two_folders("* 3 EXISTS\r\n").await;
+        let mut session = connect(&imap).await;
+        assert!(session.enable_qresync().await.expect("enable"));
+        session.select("A").await.expect("select A");
+        let in_b = session
+            .in_folder::<_, ImapError>("B", async |_, info| Ok(info.exists))
+            .await
+            .expect("in B");
+        assert_eq!(in_b, 10);
+        assert_eq!(session.selected_folder(), Some("A"));
+        assert_eq!(session.selected_info().expect("A selected").exists, 12);
     }
 }

@@ -390,7 +390,11 @@ mod suite {
             "unexpected UID SEARCH response: {search:?}"
         );
         stream.write_all(b"a5 LOGOUT\r\n").await.expect("logout");
-        assert!(imap_read_line(&mut stream).await.contains("OK"));
+        // RFC 9051 §6.1.3: BYE first, then the tagged OK (#1625).
+        assert!(imap_read_line(&mut stream).await.starts_with("* BYE"));
+        assert!(imap_read_line(&mut stream)
+            .await
+            .starts_with("a5 OK LOGOUT"));
         server.shutdown().await;
     }
 
