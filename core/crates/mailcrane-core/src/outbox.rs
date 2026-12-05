@@ -701,6 +701,18 @@ pub fn undo_delete(store: &Store, id: OutboxId, now: i64) -> Result<bool, StoreE
     store.restore_outbox(id, now, DELETE_HOLD_SECS)
 }
 
+/// How many of `account`'s messages haven't gone yet (queued, being sent or
+/// failed): removing the account deletes them unsent (#1462). One a server
+/// holds for later goes anyway, and one already sent is past losing, so
+/// neither is counted.
+pub fn unsent_count(store: &Store, account: AccountId) -> Result<usize, StoreError> {
+    Ok(store
+        .list_outbox(account)?
+        .iter()
+        .filter(|m| m.state != OutboxState::Sent)
+        .count())
+}
+
 /// Forgets the deleted messages whose hold has ended: their delete stands.
 /// Runs on each list, each send pass and at start-up (#1364).
 pub fn purge_deleted(store: &Store, now: i64) -> Result<usize, StoreError> {

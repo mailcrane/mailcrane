@@ -77,7 +77,13 @@ object CoreModule {
     fun provideComposeCore(
         @ApplicationContext context: Context,
         outbox: OutboxSender,
-    ): ComposeCore = UniffiComposeCore(dbPath = dbPath(context), outbox = outbox)
+        mailbox: dagger.Lazy<MailboxCore>,
+    ): ComposeCore =
+        UniffiComposeCore(
+            dbPath = dbPath(context),
+            outbox = outbox,
+            pushLocalChanges = { mailbox.get().pushLocalChangesSoon(it) },
+        )
 
     /** The accounts whose outbox may have changed (#1358): the open Outbox re-reads on each. */
     @Provides
