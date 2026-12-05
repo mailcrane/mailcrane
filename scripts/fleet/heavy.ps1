@@ -1,11 +1,17 @@
 <#
 .SYNOPSIS
-Runs one heavy command (Gradle, or cargo build/test/clippy/xtask ci) at a time on this machine (#602, #649).
+Runs heavy commands (Gradle, or cargo build/test/clippy/xtask ci) on this machine, at most two cargo jobs
+or one other job at a time (#602, #649).
 
 .DESCRIPTION
-Takes the machine-wide named mutex Global\mailcrane-heavy-job, runs the command, and releases the mutex
-when it ends, even on failure or Ctrl+C. A run whose process was killed leaves the mutex abandoned, which
-the next run takes over.
+Takes a machine-wide named mutex, runs the command, and releases it when it ends, even on failure or
+Ctrl+C. A run whose process was killed leaves the mutex abandoned, which the next run takes over.
+
+There are two slots, two named mutexes: Global\mailcrane-heavy-job (slot 1) and Global\mailcrane-heavy-job-2
+(slot 2). A cargo job takes slot 1, or slot 2 when another cargo job holds slot 1 and at least 4 GB of
+memory is available at that moment (MAILCRANE_HEAVY_MIN_FREE_MB_SECOND changes the limit). So two cargo
+jobs may run together. Any other job (Gradle first of all, and a test script) takes both slots, so it runs
+alone and no cargo job starts beside it.
 
 The work always runs in its own powershell.exe, a child of whatever called this script (the PowerShell
 tool's shell, Git Bash, a terminal). So the run is never a long-lived shell, and its watchdog can always
@@ -23,8 +29,9 @@ Waiting never holds the mutex (#649):
   below the gate when it starts, it exits 3 at once, since a wait would rarely end in a build (#809), and it ends before a seat's harness would
   move it to the background at 10 minutes, where it invites TaskStop.
 
-The holder writes who it is to %LOCALAPPDATA%\mailcrane\heavy.lock, machine-wide like the mutex (pid,
-its parent, seat, command, since when). A run that waits names the holder, and says so plainly when the
+The holder writes who it is to %LOCALAPPDATA%\mailcrane\heavy.lock (slot 1) or heavy-2.lock (slot 2),
+machine-wide like the mutex (pid, its parent, seat, command, since when); a job holding both slots writes
+both files. A run that waits names the holder, and says so plainly when the
 holder looks stale.
 
 A watchdog process watches each run. If the process that started the run dies (a seat stopped with
@@ -37,14 +44,14 @@ For cargo commands it uses the fleet's shared compiler cache when sccache is ins
 doesn't already have RUSTC_WRAPPER set (#531).
 
 Two other ways to call it, instead of a command:
-- heavy.ps1 -Cancel stops this seat's own running heavy job (and, for Gradle, its daemons) and frees the
+- heavy.ps1 -Cancel stops this seat's own running heavy job(s) (and, for Gradle, its daemons) and frees the
   mutex. Use it, never TaskStop, to stop a heavy job (rule 83). With no job of yours in the slot, it stops
   your own servers running outside it (see below).
-- heavy.ps1 -Status says who holds the slot and for how long. Held for over 15 minutes
+- heavy.ps1 -Status says who holds each slot and for how long. Held for over 15 minutes
   (MAILCRANE_HEAVY_STUCK_MINUTES), it adds a HEAVY-STUCK line with the pid and seat and exits 10; pr-sweep
   runs it each table sweep (#1210). It lists servers running outside the slot too, and exits 11 when the
   lock file can't be read.
-- heavy.ps1 -Release (the lead only) clears a stale holder: one whose process is gone, whose parent is
+- heavy.ps1 -Release (the lead only) clears stale holders in both slots: one whose process is gone, whose parent is
   gone, or that has held the mutex for longer than 3 hours (MAILCRANE_HEAVY_MAX_HOLD_MINUTES). It refuses
   to touch a holder that looks healthy, or a process it can't prove is the recorded one.
 
@@ -96,6 +103,10 @@ function Get-LockPath {
     return (Join-Path $dir 'heavy.lock')
 }
 $lockPath = Get-LockPath
+# Slot 2's lock file (heavy.lock -> heavy-2.lock) and mutex (name + '-2').
+$lockPath2 = if ($lockPath -match '\.lock$') { $lockPath -replace '\.lock$', '-2.lock' } else { "$lockPath-2" }
+$mutexName2 = "$mutexName-2"
+$lockPaths = @($lockPath, $lockPath2)
 
 function Get-Seat {
     if ($env:DEV_SYNC_SEAT) { return $env:DEV_SYNC_SEAT }
@@ -135,16 +146,27 @@ function Test-Alive([int] $Id, [long] $StartTicks, [switch] $Sure) {
     return (Test-SameStart (Get-StartTicks $Id) $StartTicks)
 }
 
-function Read-Holder {
-    if (-not (Test-Path -LiteralPath $lockPath)) { return $null }
-    try { return (Get-Content -Raw -LiteralPath $lockPath | ConvertFrom-Json) } catch { return $null }
+function Read-Holder([string] $Path = $lockPath) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return (Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json) } catch { return $null }
 }
 
-# Removes the lock file only if it still names this exact run, never a newer holder's record.
+# The recorded holders of both slots, one per process (a job holding both slots is in both files).
+function Get-Holders {
+    $seen = @{}
+    foreach ($p in $lockPaths) {
+        $h = Read-Holder $p
+        if ($h -and -not $seen.ContainsKey("$($h.pid)")) { $seen["$($h.pid)"] = $true; $h }
+    }
+}
+
+# Removes the lock files only where they still name this exact run, never a newer holder's record.
 function Remove-LockIfOurs([int] $Id, [long] $StartTicks) {
-    $h = Read-Holder
-    if ($h -and [int]$h.pid -eq $Id -and [long]$h.pidStart -eq $StartTicks) {
-        Remove-Item -Force -LiteralPath $lockPath -ErrorAction SilentlyContinue
+    foreach ($p in $lockPaths) {
+        $h = Read-Holder $p
+        if ($h -and [int]$h.pid -eq $Id -and [long]$h.pidStart -eq $StartTicks) {
+            Remove-Item -Force -LiteralPath $p -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -217,10 +239,10 @@ if ($Command[0] -eq '-Watch') {
         if (-not (Test-Alive $parentPid $parentStart -Sure) -or
             ($callerPid -gt 0 -and -not (Test-Alive $callerPid $callerStart -Sure))) {
             # The lock file first: this watchdog is in the run's tree, so stopping the tree stops it too.
-            $h = Read-Holder
+            $h = Get-Holders | Where-Object { [int]$_.pid -eq $runPid } | Select-Object -First 1
             Remove-LockIfOurs $runPid $runStart
             Write-Host "heavy: the process that started run $runPid is gone; stopping the run so it frees the mutex."
-            if ($h -and [int]$h.pid -eq $runPid) { Stop-GradleDaemons $h }
+            if ($h) { Stop-GradleDaemons $h }
             Stop-Tree $runPid | Out-Null
             exit 0
         }
@@ -238,15 +260,18 @@ if ($Command[0] -eq '-Watch') {
     exit 0
 }
 
-# --- heavy.ps1 -Cancel: stop this seat's own job ---
+# --- heavy.ps1 -Cancel: stop this seat's own job(s) ---
 if ($Command[0] -eq '-Cancel') {
-    $h = Read-Holder
+    $holders = @(Get-Holders)
     $seat = Get-Seat
     $mine = Get-WorkDir
-    # No job of yours holds the slot: stop your own servers running outside it (#1210), if any.
-    $holderMine = $h -and (Test-Alive ([int]$h.pid) ([long]$h.pidStart) -Sure) -and $h.seat -eq $seat -and (-not $h.dir -or $h.dir -eq $mine)
+    $live = @($holders | Where-Object { Test-Alive ([int]$_.pid) ([long]$_.pidStart) -Sure })
+    # Same seat and, when the record has a folder, the same worktree (#1234: dev1's sub-agents share its
+    # seat). A record from before #1234 has no folder, and the seat alone decides, as before.
+    $own = @($live | Where-Object { $_.seat -eq $seat -and (-not $_.dir -or $_.dir -eq $mine) })
+    # No job of yours holds a slot: stop your own servers running outside them (#1210), if any.
     $servers = @(Get-ServerRecords | Where-Object { $_.seat -eq $seat -and (-not $_.dir -or $_.dir -eq $mine) })
-    if (-not $holderMine -and $servers.Count -gt 0) {
+    if ($own.Count -eq 0 -and $servers.Count -gt 0) {
         $code = 0
         foreach ($srv in $servers) {
             if (Stop-Tree ([int]$srv.pid)) {
@@ -259,97 +284,111 @@ if ($Command[0] -eq '-Cancel') {
         }
         exit $code
     }
-    if (-not $h -or -not (Test-Alive ([int]$h.pid) ([long]$h.pidStart) -Sure)) {
+    if ($live.Count -eq 0) {
         Write-Host 'heavy: no heavy job is running.'
         exit 1
     }
-    if ($h.seat -ne $seat) {
-        Write-Host "heavy: the running job is $(Format-Holder $h), not $seat's; -Cancel stops only your own."
+    if ($own.Count -eq 0) {
+        $other = $live | Select-Object -First 1
+        if ($other.seat -ne $seat) {
+            Write-Host "heavy: the running job is $(Format-Holder $other), not $seat's; -Cancel stops only your own."
+        } else {
+            Write-Host "heavy: the running job is $(Format-Holder $other) in $($other.dir), not in $mine; -Cancel stops only your own."
+        }
         exit 1
     }
-    # Same seat, other worktree: a sibling sub-agent's job (or dev1's own). A record from before #1234 has
-    # no folder, and the seat alone decides, as before.
-    if ($h.dir -and $h.dir -ne $mine) {
-        Write-Host "heavy: the running job is $(Format-Holder $h) in $($h.dir), not in $mine; -Cancel stops only your own."
-        exit 1
+    $code = 0
+    foreach ($h in $own) {
+        if (-not (Stop-Tree ([int]$h.pid))) {
+            Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
+            $code = 1
+            continue
+        }
+        Stop-GradleDaemons $h
+        Remove-LockIfOurs ([int]$h.pid) ([long]$h.pidStart)
+        Write-Host "heavy: cancelled $(Format-Holder $h); the mutex is free."
     }
-    if (-not (Stop-Tree ([int]$h.pid))) {
-        Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
-        exit 1
-    }
-    Stop-GradleDaemons $h
-    Remove-LockIfOurs ([int]$h.pid) ([long]$h.pidStart)
-    Write-Host "heavy: cancelled $(Format-Holder $h); the mutex is free."
-    exit 0
+    exit $code
 }
 
-# --- heavy.ps1 -Release: the lead clears a stale holder ---
+# --- heavy.ps1 -Release: the lead clears stale holders (both slots) ---
 if ($Command[0] -eq '-Release') {
     if ($env:DEV_SYNC_SEAT -and $env:DEV_SYNC_SEAT -notmatch '(^|\.)lead$') {
         Write-Host 'heavy: -Release is for the lead; use -Cancel to stop your own job.'
         exit 1
     }
-    $h = Read-Holder
-    if (-not $h) {
+    $holders = @(Get-Holders)
+    if ($holders.Count -eq 0) {
         Write-Host 'heavy: no holder is recorded.'
         exit 0
     }
-    $why = Get-Staleness $h
-    if (-not $why) {
-        Write-Host "heavy: $(Format-Holder $h) looks healthy; not touching it."
-        exit 1
-    }
-    $holderPid = [int]$h.pid
-    if (Test-Alive $holderPid ([long]$h.pidStart) -Sure) {
-        if (-not (Stop-Tree $holderPid)) {
-            Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
-            exit 1
+    $code = 0
+    foreach ($h in $holders) {
+        $why = Get-Staleness $h
+        if (-not $why) {
+            Write-Host "heavy: $(Format-Holder $h) looks healthy; not touching it."
+            $code = 1
+            continue
         }
-        Stop-GradleDaemons $h
-    } elseif ((Get-Process -Id $holderPid -ErrorAction SilentlyContinue) -and [long]$h.pidStart -le 0) {
-        # A live process with that id that can't be proved to be the recorded one: never kill it.
-        Write-Host "heavy: can't tell whether pid $holderPid is still the recorded holder; not touching it."
-        exit 1
+        $holderPid = [int]$h.pid
+        if (Test-Alive $holderPid ([long]$h.pidStart) -Sure) {
+            if (-not (Stop-Tree $holderPid)) {
+                Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
+                $code = 1
+                continue
+            }
+            Stop-GradleDaemons $h
+        } elseif ((Get-Process -Id $holderPid -ErrorAction SilentlyContinue) -and [long]$h.pidStart -le 0) {
+            # A live process with that id that can't be proved to be the recorded one: never kill it.
+            Write-Host "heavy: can't tell whether pid $holderPid is still the recorded holder; not touching it."
+            $code = 1
+            continue
+        }
+        Remove-LockIfOurs $holderPid ([long]$h.pidStart)
+        Write-Host "heavy: released $(Format-Holder $h): $why."
     }
-    Remove-LockIfOurs $holderPid ([long]$h.pidStart)
-    Write-Host "heavy: released $(Format-Holder $h): $why."
-    exit 0
+    exit $code
 }
 
-# --- heavy.ps1 -Status: who holds the slot, and for how long (#1210) ---
-# Read-only, from the lock file: never takes the mutex. Exit 0 when the slot is free or held for 15 minutes
-# or less (MAILCRANE_HEAVY_STUCK_MINUTES), 10 with a HEAVY-STUCK line when held longer, so pr-sweep can flag
-# it, and 11 when the lock file exists but can't be read. Servers running outside the slot are listed too.
+# --- heavy.ps1 -Status: who holds each slot, and for how long (#1210) ---
+# Read-only, from the lock files: never takes a mutex. Exit 0 when the slots are free or held for 15 minutes
+# or less (MAILCRANE_HEAVY_STUCK_MINUTES), 10 with a HEAVY-STUCK line when one is held longer, so pr-sweep
+# can flag it, and 11 when a lock file exists but can't be read. Servers running outside the slots are
+# listed too.
 if ($Command[0] -eq '-Status') {
     foreach ($srv in (Get-ServerRecords)) {
         Write-Host "heavy: server outside the slot: $(Format-Holder $srv)"
     }
-    $h = Read-Holder
-    if (-not $h -and (Test-Path -LiteralPath $lockPath)) {
-        # Maybe caught half-written by a new holder: look once more.
-        Start-Sleep -Milliseconds 500
-        $h = Read-Holder
-        if (-not $h -and (Test-Path -LiteralPath $lockPath)) {
-            Write-Host "heavy: can't read the lock file $lockPath; who holds the slot is unknown."
-            exit 11
+    foreach ($p in $lockPaths) {
+        if (-not (Read-Holder $p) -and (Test-Path -LiteralPath $p)) {
+            # Maybe caught half-written by a new holder: look once more.
+            Start-Sleep -Milliseconds 500
+            if (-not (Read-Holder $p) -and (Test-Path -LiteralPath $p)) {
+                Write-Host "heavy: can't read the lock file $p; who holds the slot is unknown."
+                exit 11
+            }
         }
     }
-    if (-not $h) {
+    $holders = @(Get-Holders)
+    if ($holders.Count -eq 0) {
         Write-Host 'heavy: the slot is free.'
         exit 0
     }
     $stuckAfter = if ($env:MAILCRANE_HEAVY_STUCK_MINUTES) { [double]$env:MAILCRANE_HEAVY_STUCK_MINUTES } else { 15 }
-    $held = ([DateTime]::UtcNow - (Get-SinceUtc $h)).TotalMinutes
-    $minutes = [int][Math]::Floor($held)
-    $line = "heavy: held by $(Format-Holder $h), $minutes min"
-    $stale = Get-Staleness $h
-    if ($stale) { $line += " (looks stale: $stale; the lead can run heavy.ps1 -Release)" }
-    Write-Host $line
-    if ($held -gt $stuckAfter) {
-        Write-Host "HEAVY-STUCK: pid $($h.pid), seat $($h.seat), held $minutes min (over $stuckAfter): $($h.command). The seat stops it with heavy.ps1 -Cancel; a stale holder, the lead with -Release."
-        exit 10
+    $exitCode = 0
+    foreach ($h in $holders) {
+        $held = ([DateTime]::UtcNow - (Get-SinceUtc $h)).TotalMinutes
+        $minutes = [int][Math]::Floor($held)
+        $line = "heavy: held by $(Format-Holder $h), $minutes min"
+        $stale = Get-Staleness $h
+        if ($stale) { $line += " (looks stale: $stale; the lead can run heavy.ps1 -Release)" }
+        Write-Host $line
+        if ($held -gt $stuckAfter) {
+            Write-Host "HEAVY-STUCK: pid $($h.pid), seat $($h.seat), held $minutes min (over $stuckAfter): $($h.command). The seat stops it with heavy.ps1 -Cancel; a stale holder, the lead with -Release."
+            $exitCode = 10
+        }
     }
-    exit 0
+    exit $exitCode
 }
 
 # --- A command. First, unless this is already the child: relaunch in a child powershell.exe ---
@@ -371,7 +410,9 @@ $exe = $Command[0]
 $arguments = @($Command | Select-Object -Skip 1)
 $gradlewArg = $Command | Where-Object { $_ -match 'gradlew' } | Select-Object -First 1
 $isGradle = [bool]$gradlewArg
-$isCargo = $exe -match '(^|[\\/])cargo(\.exe)?$'
+$isCargo = $exe -match '(^|[\\/])cargo(\.exe|\.cmd|\.bat)?$'
+# A cargo job takes one of two slots; any other heavy job (Gradle first) takes both, so it runs alone.
+$exclusive = -not $isCargo
 # Available memory each kind of command waits for (#763).
 # A Gradle run takes about 3 GB of available memory, and the seat harness's low-memory guard kills idle
 # waiters at about 2.4 GB available, so Gradle starts only with room above that (the coach's measurements,
@@ -383,6 +424,8 @@ $DefaultMinOtherMB = 1536    # 1.5 GB
 # back within the 9 minutes, and the wait only delayed the push that lets CI build it.
 $FailFastMarginMB = 1024
 $minGradle = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { $DefaultMinGradleMB }
+$DefaultMinSecondMB = 4096   # 4 GB: a cargo job takes the second slot only with this much available
+$minSecond = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_SECOND) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_SECOND } else { $DefaultMinSecondMB }
 $minOther = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER } else { $DefaultMinOtherMB }
 $minFree = if ($isGradle) { $minGradle } else { $minOther }
 $needs = if ($isGradle) { 'Gradle needs' } else { 'the floor is' }
@@ -558,33 +601,75 @@ Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
     "$PID", "$myStart", "$myParent", "$parentStart", "$caller", "$callerStart"
 ) | Out-Null
 
-$mutex = [System.Threading.Mutex]::new($false, $mutexName)
+$mutex1 = [System.Threading.Mutex]::new($false, $mutexName)
+$mutex2 = [System.Threading.Mutex]::new($false, $mutexName2)
+$have1 = $false
+$have2 = $false
 $held = $false
 $code = 1
+# Takes a mutex within the timeout; an abandoned one (its holder was killed) is ours now.
+function Wait-Mutex($Mutex, [double] $Seconds) {
+    try { return $Mutex.WaitOne([TimeSpan]::FromSeconds($Seconds)) }
+    catch [System.Threading.AbandonedMutexException] { return $true }
+}
+function Format-Holders {
+    $hs = @(Get-Holders)
+    if ($hs.Count -eq 0) { return 'another run' }
+    return (($hs | ForEach-Object { Format-Holder $_ }) -join ' and ')
+}
+function Get-WaitLine {
+    $line = "heavy: waiting for $(Format-Holders)"
+    $stale = @(Get-Holders | ForEach-Object { Get-Staleness $_ } | Where-Object { $_ }) | Select-Object -First 1
+    if ($stale) { $line += " (looks stale: $stale; the lead can run heavy.ps1 -Release)" }
+    return $line
+}
+function Release-Slots {
+    if ($script:have2) { $script:mutex2.ReleaseMutex(); $script:have2 = $false }
+    if ($script:have1) { $script:mutex1.ReleaseMutex(); $script:have1 = $false }
+    $script:held = $false
+}
 try {
     while (-not $held) {
         Wait-ForMemory
         $reported = $null
-        while (-not $held) {
-            try {
-                $held = $mutex.WaitOne([TimeSpan]::FromSeconds($mutexPoll))
-            } catch [System.Threading.AbandonedMutexException] {
-                # Its holder was killed: the mutex is ours now, and nothing is left stale.
-                $held = $true
+        $needMB = $minFree
+        if ($exclusive) {
+            # Both slots, one after the other: slot 1 first (holding it keeps new cargo jobs out of it), then 2.
+            while (-not $have1) {
+                $have1 = Wait-Mutex $mutex1 $mutexPoll
+                if ($have1) { break }
+                if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holders) }
+                $line = Get-WaitLine
+                if ($line -ne $reported) { Write-Host $line; $reported = $line }
             }
-            if ($held) { break }
-            $h = Read-Holder
-            if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holder $h) }
-            $line = "heavy: waiting for $(Format-Holder $h)"
-            $stale = Get-Staleness $h
-            if ($stale) { $line += " (looks stale: $stale; the lead can run heavy.ps1 -Release)" }
-            if ($line -ne $reported) { Write-Host $line; $reported = $line }
+            while (-not $have2) {
+                $have2 = Wait-Mutex $mutex2 $mutexPoll
+                if ($have2) { break }
+                if ([DateTime]::UtcNow -ge $deadline) { Release-Slots; Exit-Busy (Format-Holders) }
+                $line = Get-WaitLine
+                if ($line -ne $reported) { Write-Host $line; $reported = $line }
+            }
+        } else {
+            # A cargo job: slot 1, or slot 2 while memory allows a second job (checked at this moment).
+            $nextLine = [DateTime]::UtcNow
+            $second = [Math]::Max($minSecond, $minFree)
+            while ($true) {
+                if (Wait-Mutex $mutex1 0) { $have1 = $true; break }
+                if ((Get-FreeMB) -ge $second -and (Wait-Mutex $mutex2 0)) { $have2 = $true; $needMB = $second; break }
+                if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holders) }
+                if ([DateTime]::UtcNow -ge $nextLine) {
+                    $line = Get-WaitLine
+                    if ($line -ne $reported) { Write-Host $line; $reported = $line }
+                    $nextLine = [DateTime]::UtcNow.AddSeconds($mutexPoll)
+                }
+                Start-Sleep -Milliseconds 500
+            }
         }
-        # Checked again while holding the mutex: another job may have taken the memory meanwhile.
-        if ((Get-FreeMB) -lt $minFree) {
-            $mutex.ReleaseMutex()
-            $held = $false
-            if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory (it dropped again under $minFree MB)" }
+        $held = $true
+        # Checked again while holding the slot: another job may have taken the memory meanwhile.
+        if ((Get-FreeMB) -lt $needMB) {
+            Release-Slots
+            if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory (it dropped again under $needMB MB)" }
             Write-Host 'heavy: memory dropped before starting; letting go and waiting again.'
             Start-Sleep -Milliseconds ([int]($memoryPoll * 1000))
         }
@@ -600,7 +685,11 @@ try {
     [pscustomobject]@{
         pid = $PID; pidStart = $myStart; parentPid = $myParent; parentStart = $parentStart
         seat = Get-Seat; dir = Get-WorkDir; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
-    } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $lockPath
+    } | ConvertTo-Json -Compress | ForEach-Object {
+        $record = $_
+        if ($have1) { Set-Content -Encoding utf8 -LiteralPath $lockPath -Value $record }
+        if ($have2) { Set-Content -Encoding utf8 -LiteralPath $lockPath2 -Value $record }
+    }
 
     # Tells the wrapped command it runs inside the mutex (disk-sweep.ps1 -Apply checks it, #721). It
     # guards against mistakes, not malice: anyone can set it.
@@ -625,11 +714,10 @@ try {
         & $gradlewArg --stop | Out-Null
     }
 } finally {
-    if ($held) {
-        Remove-LockIfOurs $PID $myStart
-        $mutex.ReleaseMutex()
-    }
-    $mutex.Dispose()
+    Remove-LockIfOurs $PID $myStart
+    Release-Slots
+    $mutex1.Dispose()
+    $mutex2.Dispose()
 }
 if ($serverBuilds) {
     if ($code -ne 0) {
