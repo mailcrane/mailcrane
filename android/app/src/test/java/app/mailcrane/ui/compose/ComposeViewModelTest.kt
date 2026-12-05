@@ -1,5 +1,6 @@
 package app.mailcrane.ui.compose
 
+import app.mailcrane.R
 import app.mailcrane.contacts.DeviceContacts
 import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.AccountSummary
@@ -1694,5 +1695,21 @@ class ComposeViewModelTest {
         text.onBodyChange("Just text")
         text.send()
         assertNull("no formatting: plain text", unformatted.sent?.rich)
+    }
+
+    @Test
+    fun theTitleFollowsTheRequestTheScreenWasStartedWith() {
+        // #1392: set before the quote loads, so a forward is "Forward" from the first frame, and a second start
+        // for another request changes it with the request.
+        val vm = ComposeViewModel(FakeCore(), FakeAppSettings())
+        vm.start(1)
+        assertEquals(R.string.compose_title, composeTitle(vm.state.value))
+        vm.start(1, ReplyRequest(42, ReplyKind.FORWARD, "Forwarded message:"))
+        assertEquals(R.string.compose_title_forward, composeTitle(vm.state.value))
+        vm.start(1, ReplyRequest(43, ReplyKind.REPLY_ALL, "On …"))
+        assertEquals(R.string.compose_title_reply_all, composeTitle(vm.state.value))
+        val draft = ComposeViewModel(FakeCore(), FakeAppSettings())
+        draft.start(1, draft = DraftRequest(draftId = 50))
+        assertEquals(R.string.compose_title_draft, composeTitle(draft.state.value))
     }
 }

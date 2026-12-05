@@ -21,6 +21,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientProblem
+import app.mailcrane.core.ReplyKind
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -156,5 +157,28 @@ class ComposeContentTest {
         compose.waitForIdle()
         compose.onNodeWithTag("compose-body").assertIsEnabled()
         assertEquals(0, compose.onAllNodesWithTag("compose-loading").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun theTitleSaysWhatIsBeingWritten() {
+        // #1392: a reply, a forward and an opened draft aren't "New message". The forward is still loading, as
+        // it is for the first moments, and already has its title.
+        val base = ComposeUiState(accounts = one, fromAccountId = 1)
+        var state by mutableStateOf(base)
+        compose.setContent { MailcraneTheme { ComposeContent(state, ComposeActions()) } }
+        compose.onNodeWithText("New message").assertIsDisplayed()
+        state = base.copy(prefilledFor = ReplyRequest(7, ReplyKind.REPLY, "On …"))
+        compose.waitForIdle()
+        compose.onNodeWithText("Reply").assertIsDisplayed()
+        state = base.copy(prefilledFor = ReplyRequest(7, ReplyKind.REPLY_ALL, "On …"))
+        compose.waitForIdle()
+        compose.onNodeWithText("Reply all").assertIsDisplayed()
+        val forward = ReplyRequest(7, ReplyKind.FORWARD, "Forwarded message:")
+        state = base.copy(prefilledFor = forward, loadingContent = true)
+        compose.waitForIdle()
+        compose.onNodeWithText("Forward").assertIsDisplayed()
+        state = base.copy(openedDraft = DraftRequest(draftId = 3))
+        compose.waitForIdle()
+        compose.onNodeWithText("Draft").assertIsDisplayed()
     }
 }

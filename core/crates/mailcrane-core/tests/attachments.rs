@@ -4,7 +4,7 @@
 // Lets clippy's test allowances (clippy.toml) cover the helpers too.
 #![cfg(test)]
 
-use mailcrane_core::attachments::{save_attachment, AttachmentError};
+use mailcrane_core::attachments::{asks_before_opening, save_attachment, AttachmentError};
 use mailcrane_core::compose::{build_for_sending, prepare_reply, ComposeDraft, ReplyKind};
 use mailcrane_mime::{build_message, parse_message, Address, OutgoingAttachment, OutgoingMessage};
 use mailcrane_store::{
@@ -197,6 +197,61 @@ fn a_hidden_extension_is_saved_as_the_real_one() {
             "report.pdf"
         ]
     );
+}
+
+#[test]
+fn the_active_types_ask_before_opening_and_the_quiet_ones_dont() {
+    // #1262, #1264: a synthetic fixture with one attachment per active type
+    // under a harmless name, an extension-only one, `.html` (saved as `html`),
+    // and two that must stay quiet.
+    let raw = std::fs::read(format!(
+        "{}/../../../tests/fixtures/mime/attachment-active-types.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
+    let (store, _, folder) = setup();
+    let id = stored(&store, folder, &raw);
+    let dest = tempfile::tempdir().expect("dir");
+    let infos = parse_message(&raw).expect("parse").attachments;
+    let mut seen = Vec::new();
+    for info in &infos {
+        let name = info.filename.clone().unwrap_or_default();
+        let path = save_attachment(&store, id, &info.part_id, dest.path()).expect("save");
+        let saved = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let asks = asks_before_opening(&name, &saved, &info.mime_type);
+        let quiet = matches!(name.as_str(), "fwd.eml" | "invoice.xml");
+        assert_eq!(
+            asks, !quiet,
+            "{name:?} saved as {saved:?} ({})",
+            info.mime_type
+        );
+        seen.push((name, saved));
+    }
+    // Every attachment of the fixture is there, `.html` saved without its dot.
+    for want in [
+        "notes1.dat",
+        "notes2.dat",
+        "notes3.dat",
+        "notes4.dat",
+        "notes5.dat",
+        "notes6.dat",
+        "notes7.dat",
+        "notes8.dat",
+        "page.xht",
+        "page.mhtml",
+        "a.pdf",
+        ".html",
+    ] {
+        assert!(
+            seen.iter().any(|(n, _)| n == want),
+            "{want} missing in {seen:?}"
+        );
+    }
+    assert!(seen.contains(&(".html".to_owned(), "html".to_owned())));
 }
 
 #[test]

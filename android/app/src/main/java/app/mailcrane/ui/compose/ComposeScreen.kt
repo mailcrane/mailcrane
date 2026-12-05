@@ -4,6 +4,7 @@ import android.Manifest
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -67,6 +68,7 @@ import app.mailcrane.R
 import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientField
+import app.mailcrane.core.ReplyKind
 import app.mailcrane.ui.components.MailcraneTopBar
 import kotlinx.coroutines.launch
 
@@ -164,6 +166,23 @@ data class ComposeActions(
     val onDeclineContacts: () -> Unit = {},
 )
 
+/**
+ * The screen's title: what the user is writing, not always "New message" (#1392). A reply or forward is known from
+ * the first frame (its request is in the state before the quote loads), so the title doesn't change under them.
+ */
+@StringRes
+internal fun composeTitle(state: ComposeUiState): Int =
+    when {
+        state.openedDraft != null -> R.string.compose_title_draft
+        else ->
+            when (state.prefilledFor?.kind) {
+                ReplyKind.REPLY -> R.string.compose_title_reply
+                ReplyKind.REPLY_ALL -> R.string.compose_title_reply_all
+                ReplyKind.FORWARD -> R.string.compose_title_forward
+                null -> R.string.compose_title
+            }
+    }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ComposeContent(
@@ -180,7 +199,7 @@ fun ComposeContent(
                     // fit beside them, so it shrinks just enough to show whole (#1084, #1106 QA), never below 16 sp
                     // (still larger than the normal-size title at 2.0); only past that is it shortened.
                     Text(
-                        stringResource(R.string.compose_title),
+                        stringResource(composeTitle(state)),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         autoSize =

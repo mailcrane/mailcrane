@@ -671,6 +671,12 @@ class UniffiMailboxCore(
         destDir: String,
     ): String = withContext(io) { saveAttachment(dbPath, messageId, partId, destDir) }
 
+    override fun attachmentAsksFirst(
+        name: String,
+        savedName: String,
+        mimeType: String,
+    ): Boolean = app.mailcrane.core.attachmentAsksFirst(name, savedName, mimeType)
+
     override fun inlinePart(
         messageId: Long,
         contentId: String,
