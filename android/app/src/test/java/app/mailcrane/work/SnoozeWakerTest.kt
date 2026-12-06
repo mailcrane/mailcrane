@@ -7,6 +7,7 @@ import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.ServerSearchResult
+import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.WokenMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -51,14 +52,32 @@ internal class FakeSnoozes : MailboxCore {
         pending = pending.filterNot { it.noticeId in noticeIds }
     }
 
+    /** What [replayActionsNow] returns for an account; [left] for each unless set. */
+    var leftFor: (Long) -> UInt = { left }
+
+    /** What [nextSnoozeWake] returns. */
+    var next: Long? = 2_000
+
+    /** What [accountsWithServerWork] returns. */
+    var serverWork = listOf<Long>()
+
+    /** When set, [accountsWithServerWork] throws it. */
+    var serverWorkFailure: SnoozeFailure? = null
+
     override suspend fun replayActionsNow(accountId: Long): UInt {
         calls += "replay $accountId"
-        return left
+        return leftFor(accountId)
     }
 
     override suspend fun nextSnoozeWake(): Long? {
         calls += "next"
-        return 2_000
+        return next
+    }
+
+    override suspend fun accountsWithServerWork(): List<Long> {
+        calls += "accounts with server work"
+        serverWorkFailure?.let { throw it }
+        return serverWork
     }
 
     override val events = MutableSharedFlow<CoreEvent>()
@@ -225,19 +244,91 @@ class SnoozeWakerTest {
         runTest {
             // #1387: the app's core, so the events reach the lists it shows. Its wake doesn't start the
             // app's own replay loop: the worker replays each account once and WorkManager retries.
-            val result = snoozeWork(core, ::post) { scheduled += it }
+            val result = snoozeWork(core, ::post, { scheduled += it }) { core.calls += "replay later" }
+            // Nothing left: no replay job.
             assertEquals(listOf("wake without replay", "ack [5]", "replay 1", "next"), core.calls)
             assertEquals(listOf<Long?>(2_000), scheduled)
             assertEquals(ListenableWorker.Result.success(), result)
         }
 
+    /** [snoozeWork] on [core], with the schedule and the replay job recorded in `core.calls`. */
+    private suspend fun recordedSnoozeWork() =
+        snoozeWork(core, ::post, { core.calls += "schedule $it" }) { core.calls += "replay later" }
+
     @Test
-    fun theWorkerRetriesWhileActionsAreLeft() =
+    fun actionsLeftAndNoNextWakeStartTheReplayJobBeforeTheCancel() =
         runTest {
+            // #1470: schedule(null) cancels this very job, and WorkManager dropped its retry().
             core.left = 1u
-            assertEquals(ListenableWorker.Result.retry(), snoozeWork(core, ::post) {})
+            core.next = null
+            assertEquals(ListenableWorker.Result.success(), recordedSnoozeWork())
+            assertEquals(
+                listOf("wake without replay", "ack [5]", "replay 1", "replay later", "next", "schedule null"),
+                core.calls,
+            )
             // Acknowledged all the same: the notice isn't posted again.
             assertEquals(listOf(listOf(5L)), core.acks)
+        }
+
+    @Test
+    fun actionsLeftAndANextWakeStartTheReplayJobBeforeTheReplace() =
+        runTest {
+            core.left = 1u
+            assertEquals(ListenableWorker.Result.success(), recordedSnoozeWork())
+            assertEquals(
+                listOf("wake without replay", "ack [5]", "replay 1", "replay later", "next", "schedule 2000"),
+                core.calls,
+            )
+        }
+
+    @Test
+    fun theWakeJobRetriesWhenTheDatabaseFailsBeforeScheduling() =
+        runTest {
+            val failing =
+                object : MailboxCore by core {
+                    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> =
+                        throw SnoozeFailure.Storage()
+                }
+            val result = snoozeWork(failing, ::post, { core.calls += "schedule $it" }) { core.calls += "replay later" }
+            assertEquals(ListenableWorker.Result.retry(), result)
+            assertEquals(emptyList<String>(), core.calls)
+        }
+
+    @Test
+    fun theReplayJobReplaysEveryAccountWithServerWorkAndNothingElse() =
+        runTest {
+            core.serverWork = listOf(1L, 3L)
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core))
+            // No wake, no notice, no ack, no schedule.
+            assertEquals(listOf("accounts with server work", "replay 1", "replay 3"), core.calls)
+            assertEquals(emptyList<List<Long>>(), core.acks)
+        }
+
+    @Test
+    fun theReplayJobRetriesWhileEitherAccountHasActionsLeft() =
+        runTest {
+            core.serverWork = listOf(1L, 3L)
+            core.leftFor = { if (it == 3L) 1u else 0u }
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
+            assertEquals(listOf("accounts with server work", "replay 1", "replay 3"), core.calls)
+            core.leftFor = { if (it == 1L) 2u else 0u }
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
+        }
+
+    @Test
+    fun theReplayJobRetriesWhenTheDatabaseFails() =
+        runTest {
+            core.serverWork = listOf(1L)
+            core.serverWorkFailure = SnoozeFailure.Storage()
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
+            assertEquals(listOf("accounts with server work"), core.calls)
+        }
+
+    @Test
+    fun theReplayJobWithNothingLeftSucceedsWithoutReplaying() =
+        runTest {
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core))
+            assertEquals(listOf("accounts with server work"), core.calls)
         }
 
     @Test

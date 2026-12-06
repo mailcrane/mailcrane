@@ -190,6 +190,19 @@ impl SyncEngine {
             .map(|s| s.wake_at)
             .min())
     }
+
+    /// The accounts with work left for the server, in id order: a queued
+    /// action, or a woken snooze whose move back isn't done (#1470). The
+    /// app's background retry replays each of them.
+    pub fn accounts_with_server_work(&self) -> Result<Vec<i64>, SnoozeFailure> {
+        let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
+        Ok(store
+            .accounts_with_server_work()
+            .map_err(|_| SnoozeFailure::Storage)?
+            .into_iter()
+            .map(|a| a.0)
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +329,79 @@ mod tests {
             Ok(())
         );
         assert_eq!(engine.wake_due_snoozes(), Ok(Vec::new()));
+    }
+
+    /// #1470: the background retry replays every account with server work,
+    /// not only the ones its own wake returned.
+    #[test]
+    fn accounts_with_server_work_are_the_woken_and_the_queued() {
+        let (dir, engine, _id) = setup(Some("lunch@example.net"));
+        assert_eq!(engine.accounts_with_server_work(), Ok(Vec::new()));
+        let path = dir.path().join("m.db");
+        let store = Store::open(&path).expect("store");
+        let new_account = |name: &str| {
+            store
+                .insert_account(&NewAccount {
+                    display_name: name.into(),
+                    email: format!("{name}@example.org"),
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 587,
+                    smtp_security: Security::Starttls,
+                    username: format!("{name}@example.org"),
+                })
+                .expect("account")
+        };
+        let snooze = |account: mailcrane_store::AccountId, wake_at: i64| {
+            let id = store
+                .snooze_message(&mailcrane_store::NewSnooze {
+                    account_id: account,
+                    message_id_header: "lunch@example.net".into(),
+                    original_folder_id: None,
+                    hide_message: None,
+                    snapshot_from: None,
+                    wake_at,
+                })
+                .expect("snooze")
+                .expect("not waking");
+            store.finish_snooze(id, true).expect("on the server");
+        };
+        let woken = store.list_accounts().expect("accounts")[0].id;
+        let queued = new_account("bob");
+        let waiting = new_account("carol");
+        // Woken, its move back not done yet, and no queued action.
+        snooze(woken, 1_000);
+        // Still waiting until far in the future: nothing for the server.
+        snooze(waiting, 4_000_000_000);
+        store.take_due_snoozes(2_000).expect("take");
+        let db = rusqlite::Connection::open(&path).expect("db");
+        let queue = |account: mailcrane_store::AccountId| {
+            db.execute(
+                "INSERT INTO folders (account_id, remote_name, display_name) \
+                 VALUES (?1, 'Q' || ?1, 'Q')",
+                [account.0],
+            )
+            .expect("folder");
+            db.execute(
+                "INSERT INTO pending_ops (account_id, kind, folder_id, next_attempt_at, created_at) \
+                 VALUES (?1, 'flag', last_insert_rowid(), 0, 0)",
+                [account.0],
+            )
+            .expect("op");
+        };
+        queue(queued);
+        assert_eq!(
+            engine.accounts_with_server_work(),
+            Ok(vec![woken.0, queued.0])
+        );
+        // An account with both is listed once.
+        queue(woken);
+        assert_eq!(
+            engine.accounts_with_server_work(),
+            Ok(vec![woken.0, queued.0])
+        );
     }
 
     #[test]

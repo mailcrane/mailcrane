@@ -12,9 +12,12 @@ import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -149,24 +152,46 @@ internal suspend fun wakeInBackground(
 /**
  * [SnoozeWorker]'s work on [core], the app's own, so the wake's and the moves' events reach the lists
  * the app shows (#1387): wakes, notifies with [notify] and acknowledges, replays each woken account,
- * then [schedule]s the next wake. Retries while actions are left (offline: the messages are already
- * back on this device; the server move is tried later) or the database failed.
+ * then [schedule]s the next wake. With actions left (offline: the messages are already back on this
+ * device; the server move is tried later) it first starts [replayLater], [SnoozeReplayWorker], and
+ * ends: [schedule] replaces or cancels this very job, and WorkManager drops a cancelled worker's
+ * retry (#1470). Retries itself only when the database failed, before anything was scheduled.
  */
 internal suspend fun snoozeWork(
     core: MailboxCore,
     notify: suspend (List<WokenMessage>) -> List<Long>,
     schedule: (Long?) -> Unit,
+    replayLater: () -> Unit,
 ): ListenableWorker.Result =
     try {
         val left =
             wakeInBackground(
-                // Replayed below, once, with WorkManager retrying (not the app's own loop too).
+                // Replayed below, once, then by SnoozeReplayWorker (not the app's own loop too).
                 wake = core::wakeDueSnoozesWithoutReplay,
                 notify = notify,
                 ack = core::ackWokenSnoozes,
                 replay = core::replayActionsNow,
             )
+        // Before the schedule: it may cancel this job, and the code after it with it.
+        if (left > 0u) replayLater()
         schedule(core.nextSnoozeWake())
+        ListenableWorker.Result.success()
+    } catch (_: SnoozeFailure) {
+        ListenableWorker.Result.retry()
+    }
+
+/**
+ * [SnoozeReplayWorker]'s work (#1470): replays every account of [core] with work left for the server,
+ * not only the ones a wake returned (a retry's wake returns none: they were acknowledged). Retries
+ * while actions are left or the database failed. Never schedules a wake, so nothing cancels it from
+ * inside.
+ */
+internal suspend fun snoozeReplayWork(core: MailboxCore): ListenableWorker.Result =
+    try {
+        var left = 0u
+        for (account in core.accountsWithServerWork()) {
+            left += core.replayActionsNow(account)
+        }
         if (left == 0u) ListenableWorker.Result.success() else ListenableWorker.Result.retry()
     } catch (_: SnoozeFailure) {
         ListenableWorker.Result.retry()
@@ -192,6 +217,7 @@ class SnoozeWorker(
                 deps.mailbox(),
                 gatedSnoozeNotices(applicationContext, deps.settings()),
                 { scheduleAt(applicationContext, it) },
+                { SnoozeReplayWorker.enqueue(applicationContext) },
             )
         }
 
@@ -217,6 +243,39 @@ class SnoozeWorker(
                     .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
                     .build()
             work.enqueueUniqueWork(NAME, ExistingWorkPolicy.REPLACE, request)
+        }
+    }
+}
+
+/**
+ * Moves woken messages back on the server once [SnoozeWorker] couldn't (#1470), with WorkManager's
+ * back-off while actions are left. Under a name of its own, so the next wake's schedule never cancels
+ * it.
+ */
+class SnoozeReplayWorker(
+    context: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result =
+        withContext(Dispatchers.IO) {
+            val deps = EntryPointAccessors.fromApplication(applicationContext, SnoozeWorker.Deps::class.java)
+            snoozeReplayWork(deps.mailbox())
+        }
+
+    companion object {
+        private const val NAME = "snooze-replay"
+
+        /**
+         * Runs the job once the network is up. One already waiting is kept, not replaced, so its back-off
+         * carries on; it replays every account with work left, this wake's too.
+         */
+        fun enqueue(context: Context) {
+            val request =
+                OneTimeWorkRequestBuilder<SnoozeReplayWorker>()
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                    .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.KEEP, request)
         }
     }
 }

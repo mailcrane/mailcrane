@@ -983,7 +983,10 @@ fn a_notice_id_is_never_handed_out_again_after_an_ack() -> R {
     store.take_due_snoozes(WAKE)?;
     let first = store.pending_snooze_notices(WAKE)?;
     assert_eq!(store.ack_snooze_notices(&[first[0].id])?, 1);
-    assert!(store.pending_snooze_notices(WAKE)?.is_empty(), "table empty");
+    assert!(
+        store.pending_snooze_notices(WAKE)?.is_empty(),
+        "table empty"
+    );
     snoozed(&store, a, "<m2@example.org>")?;
     store.take_due_snoozes(WAKE)?;
     let second = store.pending_snooze_notices(WAKE)?;

@@ -1698,6 +1698,24 @@ impl Store {
         Ok(out)
     }
 
+    /// Accounts with work left for the server, in id order (#1470): a
+    /// queued action, or a snooze whose message waits to be moved back
+    /// (`to_wake`). A background retry replays these, not only the
+    /// accounts its own wake returned.
+    pub fn accounts_with_server_work(&self) -> Result<Vec<AccountId>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id FROM pending_ops \
+             UNION SELECT account_id FROM snoozes WHERE state = 'to_wake' \
+             ORDER BY account_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(AccountId(r.get(0)?));
+        }
+        Ok(out)
+    }
+
     /// The action succeeded on the server: drops it, and with
     /// `remove_messages` also deletes the hidden local rows (a move or
     /// expunge that is now done; the destination's next sync brings moved
