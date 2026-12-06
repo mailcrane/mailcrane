@@ -394,7 +394,7 @@ pub struct FetchedBody<'a> {
 /// A parsed body's files: every part, for the attachments table, and
 /// whether the reader lists any of them, which is the paperclip
 /// (`has_attachments`, #1405). Whether a part is listed can depend on the
-/// body's HTML (`mailcrane_mime::is_listed`), so the parser decides it.
+/// body's HTML (`mailcrane_mime::listed`), so the parser decides it.
 #[derive(Debug, Clone, Copy)]
 pub struct BodyFiles<'a> {
     pub parts: &'a [NewAttachment],

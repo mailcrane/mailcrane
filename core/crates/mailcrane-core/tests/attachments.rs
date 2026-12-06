@@ -100,6 +100,14 @@ fn stored(store: &Store, folder: FolderId, raw: &[u8]) -> MessageId {
     id
 }
 
+fn mime_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
 fn part_ids(store: &Store, id: MessageId) -> Vec<String> {
     let raw = store.get_body(id).expect("body").expect("body");
     parse_message(&raw)
@@ -443,6 +451,26 @@ fn forwarding_takes_what_the_reader_lists() {
     let id = stored(&store, folder, &only_logo);
     let draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
     assert_eq!(draft.forward_attachments_of, None);
+
+    // A logo shown only in the folded quote of a reply chain is shown too (#1702): it isn't
+    // forwarded as a separate file.
+    let id = stored(&store, folder, &mime_fixture("reply-chain-quoted-logo.eml"));
+    let draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    assert_eq!(draft.forward_attachments_of, None);
+
+    // Of two images with one Content-ID the HTML shows the first: the second goes along.
+    let id = stored(&store, folder, &mime_fixture("inline-cid-duplicate.eml"));
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    assert_eq!(draft.forward_attachments_of, Some(id));
+    draft.to = vec!["carol@example.com".into()];
+    let built = build_for_sending(&store, &draft).expect("build");
+    let names: Vec<Option<String>> = parse_message(&built.raw)
+        .expect("parse")
+        .attachments
+        .into_iter()
+        .map(|a| a.filename)
+        .collect();
+    assert_eq!(names, [Some("photo2.png".into())]);
 
     // A signature is PGP/MIME's own part (#1427), never listed, so never forwarded.
     let signed = std::fs::read(format!(

@@ -2,12 +2,17 @@
 //! for the reader's list, the paperclip stored when a body is downloaded and
 //! the files a forward takes along. Every part is listed except an inline
 //! image the body shows: one of a type the reader serves
-//! ([`SHOWN_IMAGE_TYPES`]), with a Content-ID, that the HTML above the
-//! folded quote shows by its `cid:` URL. An iPhone photo beside a plain
-//! body, an image the HTML never shows, and an SVG or HEIC image stay
-//! listed, so they can be saved.
+//! ([`SHOWN_IMAGE_TYPES`]), with a Content-ID, that the HTML shows by its
+//! `cid:` URL, the folded quote included: folding is only how the reader
+//! shows it, so the logo in an Outlook reply chain's quoted signature is
+//! neither listed nor forwarded as a file (#1702). Of parts that share a
+//! Content-ID only the first is shown, so the others stay listed. An iPhone
+//! photo beside a plain body, an image the HTML never shows, and an SVG or
+//! HEIC image stay listed, so they can be saved.
 
-use crate::{sanitize_html, split_html_quote, ParsedMessage, SanitizeOptions, UnsanitisedHtml};
+use std::collections::HashSet;
+
+use crate::{sanitize_html, ParsedMessage, SanitizeOptions, UnsanitisedHtml};
 
 /// What a `cid:` reference becomes in the shown HTML: this prefix plus the
 /// percent-encoded Content-ID, e.g. `mailcrane-cid://part/logo%40example.org`.
@@ -57,10 +62,11 @@ fn shown_candidate<'a>(
     (inline && SHOWN_IMAGE_TYPES.contains(&mime_type)).then_some(id)
 }
 
-/// Whether the reader lists a part. `shown_html` is the sanitised HTML the
-/// reader shows above the folded quote, with `cid:` URLs made by [`cid_url`]
-/// (the reader's own rendering, or [`shown_html`]); `None` for a body that
-/// shows no HTML. `mime_type` is lower case, as the parser gives it.
+/// Whether the reader lists a part, taken alone (see [`listed_in_order`] for
+/// parts that share a Content-ID). `shown_html` is the sanitised HTML the
+/// reader shows, its folded quote included, with `cid:` URLs made by
+/// [`cid_url`] (the reader's own rendering, or [`shown_html`]); `None` for a
+/// body that shows no HTML. `mime_type` is lower case, as the parser gives it.
 #[must_use]
 pub fn is_listed(
     inline: bool,
@@ -76,8 +82,8 @@ pub fn is_listed(
 }
 
 /// The HTML the reader shows of `parsed`, for [`is_listed`]: the HTML (or a
-/// plain part holding HTML, #1246) above its folded quote, sanitised as the
-/// reader does. `None` when there is no HTML or no part it could show, so
+/// plain part holding HTML, #1246), its folded quote included, sanitised as
+/// the reader does. `None` when there is no HTML or no part it could show, so
 /// the sanitiser only runs for a message with an inline image to look for.
 #[must_use]
 pub fn shown_html(parsed: &ParsedMessage) -> Option<String> {
@@ -95,33 +101,64 @@ pub fn shown_html(parsed: &ParsedMessage) -> Option<String> {
     parsed.html_or_plain_html().map(|html| sanitised(&html))
 }
 
-/// `html` above its folded quote, sanitised with the reader's `cid:` URLs.
-/// Remote content stays off: it changes no `cid:` image.
+/// `html`, its folded quote included, sanitised with the reader's `cid:`
+/// URLs. The reader sanitises the new text and the quote apart; neither
+/// split moves a `cid:` reference out of an `<img>`. Remote content stays
+/// off: it changes no `cid:` image.
 fn sanitised(html: &UnsanitisedHtml) -> String {
-    let (new_text, _) = split_html_quote(html);
     let opts = SanitizeOptions {
         allow_remote_content: false,
         cid_url,
     };
-    sanitize_html(&new_text, &opts).html
+    sanitize_html(html, &opts).html
 }
 
-/// For each of `parsed.attachments`, in order, whether the reader lists it.
+/// For each part, given in message order as `(inline, content_id,
+/// mime_type)`, whether the reader lists it: [`is_listed`], except that a
+/// part whose Content-ID an earlier part already has is always listed. A
+/// `cid:` URL shows only the first part with that id
+/// ([`crate::inline_part`]), so a second image with the same id would
+/// otherwise be neither shown nor listed (#1702).
+#[must_use]
+pub fn listed_in_order<'a, I>(parts: I, shown_html: Option<&str>) -> Vec<bool>
+where
+    I: IntoIterator<Item = (bool, Option<&'a str>, &'a str)>,
+{
+    let mut seen = HashSet::new();
+    parts
+        .into_iter()
+        .map(|(inline, content_id, mime_type)| {
+            let first = content_id
+                .filter(|id| !id.is_empty())
+                .is_none_or(|id| seen.insert(id));
+            !first || is_listed(inline, content_id, mime_type, shown_html)
+        })
+        .collect()
+}
+
+/// For each of `parsed.attachments`, in order, whether the reader lists it
+/// ([`listed_in_order`]).
 #[must_use]
 pub fn listed(parsed: &ParsedMessage) -> Vec<bool> {
     let shown = shown_html(parsed);
-    parsed
-        .attachments
-        .iter()
-        .map(|a| {
-            is_listed(
+    listed_in_order(
+        parsed.attachments.iter().map(|a| {
+            (
                 a.disposition == crate::Disposition::Inline,
                 a.content_id.as_deref(),
-                &a.mime_type,
-                shown.as_deref(),
+                a.mime_type.as_str(),
             )
-        })
-        .collect()
+        }),
+        shown.as_deref(),
+    )
+}
+
+/// Whether `raw` says "pgp" anywhere, in any case. Every PGP/MIME content
+/// type and every armor line does, so a message without it needs no second
+/// parse to look for protection.
+#[must_use]
+pub fn mentions_pgp(raw: &[u8]) -> bool {
+    raw.windows(3).any(|w| w.eq_ignore_ascii_case(b"pgp"))
 }
 
 /// The part ids of `raw`'s PGP/MIME protocol parts
@@ -131,7 +168,7 @@ pub fn listed(parsed: &ParsedMessage) -> Vec<bool> {
 /// PGP/MIME content type does.
 #[must_use]
 pub fn protocol_parts(raw: &[u8]) -> Vec<String> {
-    if raw.windows(3).any(|w| w.eq_ignore_ascii_case(b"pgp")) {
+    if mentions_pgp(raw) {
         crate::protected::protocol_part_ids(raw)
     } else {
         Vec::new()
@@ -177,6 +214,31 @@ mod tests {
         assert!(is_listed(true, Some(""), "image/png", shown));
         assert!(is_listed(true, Some("b@example.org"), "image/png", shown));
         assert!(is_listed(true, id, "image/png", None));
+    }
+
+    #[test]
+    fn of_parts_sharing_a_content_id_only_the_first_can_be_shown() {
+        let html = format!("<img src=\"{}\">", cid_url("a"));
+        let parts = [
+            (true, Some("a"), "image/png"),
+            (true, Some("a"), "image/png"),
+            (true, Some("b"), "image/png"),
+        ];
+        assert_eq!(
+            listed_in_order(parts, Some(&html)),
+            [false, true, true],
+            "the second `a` is reachable only from the list"
+        );
+        // The first part with the id is the one shown, even when it's of a
+        // type the reader doesn't serve: then neither is unlisted.
+        let parts = [
+            (true, Some("a"), "image/svg+xml"),
+            (true, Some("a"), "image/png"),
+        ];
+        assert_eq!(listed_in_order(parts, Some(&html)), [true, true]);
+        // Parts without an id don't count as sharing one.
+        let parts = [(true, None, "image/png"), (true, Some(""), "image/png")];
+        assert_eq!(listed_in_order(parts, Some(&html)), [true, true]);
     }
 
     #[test]

@@ -1584,6 +1584,10 @@ fn the_downloaded_body_settles_the_paperclip() {
         (2, "inline-cid-no-disposition.eml", false),
         (3, "mixed-inline-image-ios.eml", true),
         (4, "multipart-mixed-pdf.eml", true),
+        // Shown in the folded quote, which is only display state (#1702).
+        (5, "reply-chain-quoted-logo.eml", false),
+        // The second image with the HTML's Content-ID isn't the one it shows (#1702).
+        (6, "inline-cid-duplicate.eml", true),
     ] {
         let id = stored_header(&store, folder, uid);
         let mut guess = store

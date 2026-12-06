@@ -627,7 +627,7 @@ pub(crate) struct ParsedBody {
     snippet: String,
     /// `None` if the message couldn't be parsed: its list is unknown.
     attachments: Option<Vec<NewAttachment>>,
-    /// Whether the reader lists one of `attachments` (`mailcrane_mime::is_listed`): the
+    /// Whether the reader lists one of `attachments` (`mailcrane_mime::listed`): the
     /// paperclip (#1405). An inline image the body shows isn't listed.
     listed: bool,
     /// Plain text, or text derived from the HTML: indexed for search.
@@ -765,12 +765,6 @@ fn repair_snippet(store: &Store, id: MessageId) -> Result<(), mailcrane_store::S
 /// The armor header of an OpenPGP message (RFC 9580 §6.2).
 pub(crate) const ARMOR_MESSAGE: &str = "-----BEGIN PGP MESSAGE-----";
 
-/// Whether `raw` says "pgp" anywhere, in any case: every PGP/MIME content type and armor line
-/// does, so without it the message isn't parsed a second time.
-fn mentions_pgp(raw: &[u8]) -> bool {
-    raw.windows(3).any(|w| w.eq_ignore_ascii_case(b"pgp"))
-}
-
 /// Whether `raw` is an OpenPGP-encrypted message: PGP/MIME (RFC 3156 §4), an
 /// inline encrypted block, or one whose PGP/MIME structure is malformed. The
 /// one test for it: sync, drafts and replies (#527) all use it, so a broken
@@ -780,7 +774,7 @@ pub(crate) fn is_encrypted(raw: &[u8]) -> bool {
     use mailcrane_mime::protected::{protection, InlineKind, Protection, ProtectionError};
     // Every one of these says "pgp" somewhere (a content type or the armor):
     // without it, skip parsing the message a second time.
-    if !mentions_pgp(raw) {
+    if !mailcrane_mime::mentions_pgp(raw) {
         return false;
     }
     match protection(raw) {
