@@ -2,14 +2,19 @@ package app.mailcrane.ui.message
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import android.webkit.WebView
+import androidx.activity.ComponentActivity
 import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.core.InlinePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
@@ -100,7 +105,33 @@ class SharePrintTest {
 
     @Test
     fun remoteContentLoadsOnlyWhenTheReaderAllowedIt() {
-        assertFalse(print(allowRemote = true).settings.blockNetworkLoads)
+        val image = Uri.parse("https://example.com/a.png")
+        val blocked = print(allowRemote = false).webViewClient as SafeWebViewClient
+        assertNotNull(blocked.intercept(image))
+        val allowed = print(allowRemote = true)
+        assertFalse(allowed.settings.blockNetworkLoads)
+        assertNull((allowed.webViewClient as SafeWebViewClient).intercept(image))
+        // Never plain http, whatever the choice.
+        assertNotNull((allowed.webViewClient as SafeWebViewClient).intercept(Uri.parse("http://example.com/a.png")))
+    }
+
+    @Test
+    fun inlineImagesComeFromTheMessage() {
+        val part = InlinePart("image/png", byteArrayOf(1, 2, 3))
+        val view =
+            printMessage(context, "<p>Hello</p>", "Lunch", false, inlinePart = {
+                if (it ==
+                    "logo"
+                ) {
+                    part
+                } else {
+                    null
+                }
+            }) { _, _ -> }
+        val client = view.webViewClient as SafeWebViewClient
+        val served = client.intercept(Uri.parse("$CID_SCHEME://part/logo"))!!
+        assertEquals(200, served.statusCode)
+        assertEquals("image/png", served.mimeType)
     }
 
     @Test
@@ -112,5 +143,18 @@ class SharePrintTest {
         // Doesn't crash the app.
         view.webViewClient.onPageFinished(view, null)
         assertNull(started.firstOrNull())
+    }
+
+    /** #1407 review: a rotation while the page loads drops the print, so the old activity isn't kept for good. */
+    @Test
+    fun aPrintStillLoadingGoesWithItsActivity() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val view =
+            printMessage(activity.get(), "<p>Hello</p>", "Lunch", false, inlinePart = { null }) { loaded, name ->
+                started += loaded to name
+            }
+        activity.destroy()
+        view.webViewClient.onPageFinished(view, null)
+        assertTrue(started.isEmpty())
     }
 }

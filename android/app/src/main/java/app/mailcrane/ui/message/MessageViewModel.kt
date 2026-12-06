@@ -17,6 +17,7 @@ import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageCore
 import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.PrintLabels
 import app.mailcrane.core.SenderTrustChanges
 import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.SnoozeInfo
@@ -126,12 +127,16 @@ sealed interface MessageEffect {
 
     /**
      * Print [document], the core's print document (#1407), in a job named after [subject]. [allowRemote] is what the
-     * reader allowed when it was asked for, so the print loads the same images the reader shows.
+     * reader allowed when it was asked for (one-off or a trusted sender), so the print loads the same images the
+     * reader shows. [inlineParts] are message [messageId]'s `cid:` images as read then, so leaving the message
+     * while the print loads doesn't blank them (see [MessageViewModel.printInlinePart]).
      */
     data class Print(
         val document: String,
         val subject: String,
         val allowRemote: Boolean,
+        val messageId: Long,
+        val inlineParts: Map<String, InlinePart?>?,
     ) : MessageEffect
 }
 
@@ -558,32 +563,72 @@ class MessageViewModel
          */
         fun share() {
             val id = messageId
+            // One at a time: a second tap while the core reads doesn't open a second sheet.
+            if (!sharing.compareAndSet(false, true)) return
             viewModelScope.launch {
-                val shared =
-                    try {
-                        core.shareText(id)
-                    } catch (_: SyncFailure) {
-                        null
-                    } ?: return@launch
-                effects.post(MessageEffect.Share(shared.subject, shared.text))
+                try {
+                    val shared =
+                        try {
+                            core.shareText(id)
+                        } catch (_: SyncFailure) {
+                            null
+                        } ?: return@launch
+                    effects.post(MessageEffect.Share(shared.subject, shared.text))
+                } finally {
+                    sharing.set(false)
+                }
+            }
+        }
+
+        private val sharing = AtomicBoolean(false)
+        private val printing = AtomicBoolean(false)
+
+        /**
+         * Print (#1407): the core's print document, headed with [labels], with remote images only if the reader shows
+         * them now. Nothing when the body isn't there (any more) or the core fails.
+         */
+        fun print(labels: PrintLabels) {
+            val ready = _state.value as? MessageState.Ready ?: return
+            val id = messageId
+            if (!printing.compareAndSet(false, true)) return
+            viewModelScope.launch {
+                try {
+                    val document =
+                        try {
+                            core.printDocument(id, ready.remoteAllowed, labels)
+                        } catch (_: SyncFailure) {
+                            null
+                        } ?: return@launch
+                    val parts =
+                        try {
+                            withContext(Dispatchers.IO) { core.inlineParts(id) }
+                        } catch (_: SyncFailure) {
+                            null
+                        }
+                    // The core loads a trusted sender's images itself (`print_document`), so the web view must too.
+                    val remote = ready.remoteAllowed || ready.message.imagesAllowed
+                    effects.post(MessageEffect.Print(document, ready.message.subject, remote, id, parts))
+                } finally {
+                    printing.set(false)
+                }
             }
         }
 
         /**
-         * Print (#1407): the core's print document, with remote images only if the reader shows them now. Nothing
-         * when the body isn't there (any more) or the core fails.
+         * A `cid:` image for [print]'s web view (#1407 review): from the parts read when Print was tapped, or read
+         * alone when it was left out for its size. Not tied to the open message, so it still answers once the
+         * message is closed. Called on the web view's thread.
          */
-        fun print() {
-            val ready = _state.value as? MessageState.Ready ?: return
-            val id = messageId
-            viewModelScope.launch {
-                val document =
-                    try {
-                        core.printDocument(id, ready.remoteAllowed)
-                    } catch (_: SyncFailure) {
-                        null
-                    } ?: return@launch
-                effects.post(MessageEffect.Print(document, ready.message.subject, ready.remoteAllowed))
+        fun printInlinePart(
+            print: MessageEffect.Print,
+            contentId: String,
+        ): InlinePart? {
+            val parts = print.inlineParts ?: return null
+            if (contentId !in parts) return null
+            return parts[contentId] ?: try {
+                core.inlinePart(print.messageId, contentId)
+            } catch (_: SyncFailure) {
+                null
             }
         }
 

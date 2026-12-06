@@ -14,9 +14,12 @@ use crate::messages::{
 };
 use crate::sync::{SyncErrorKind, SyncFailure};
 
-/// The most text one share sends, in chars: a bigger `Intent` extra risks
-/// Android's `TransactionTooLargeException` (about 1 MB per transaction).
-pub const MAX_SHARE_CHARS: usize = 100_000;
+/// The most text one share sends, in UTF-16 code units (Java's string
+/// length, 2 bytes each in a parcel). Android copies `EXTRA_TEXT` into the
+/// chooser's and the target's `ClipData` too, so the text crosses Binder
+/// about three times in one transaction of about 1 MB: 50 000 units keep it
+/// near 300 KB (#1407 review), clear of `TransactionTooLargeException`.
+pub const MAX_SHARE_UTF16: usize = 50_000;
 
 /// What the reader's Share sends (#1407).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -25,7 +28,7 @@ pub struct ShareText {
     pub subject: String,
     /// The body's plain text (for an HTML-only message, its visible lines),
     /// without control characters other than newline and tab, without bidi
-    /// controls, and at most [`MAX_SHARE_CHARS`] chars. Empty for a message
+    /// controls, and at most [`MAX_SHARE_UTF16`] UTF-16 units. Empty for a message
     /// with no text.
     pub text: String,
 }
@@ -33,8 +36,9 @@ pub struct ShareText {
 /// The subject and plain text of message `message_id`, for the share sheet.
 /// `None` when its body isn't downloaded, or the message is gone. An
 /// OpenPGP message shares its decrypted text when it can be opened, never
-/// the unprotected parts beside it. Unwrapping a secret key may block, so
-/// call this off the main thread.
+/// the unprotected parts beside it. It opens the message as the reader does,
+/// with the same store writes (an OpenPGP message's gossip keys and opened
+/// copy). Unwrapping a secret key may block, so call this off the main thread.
 #[uniffi::export]
 pub fn share_text(db_path: String, message_id: i64) -> Result<Option<ShareText>, SyncFailure> {
     let kw = crate::key_wrap::key_wrap().ok();
@@ -85,38 +89,60 @@ fn share_text_with(
 
 /// `text` for another app: line ends as `\n`, no control characters but
 /// newline and tab, no bidi controls (an override can't reverse what the
-/// other app shows), at most [`MAX_SHARE_CHARS`] chars.
+/// other app shows), at most [`MAX_SHARE_UTF16`] UTF-16 units, never
+/// splitting a character.
 fn share_clean(text: &str) -> String {
+    let mut units = 0;
     mailcrane_mime::strip_bidi(&text.replace("\r\n", "\n"))
         .chars()
         .map(|c| if c == '\r' { '\n' } else { c })
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .take(MAX_SHARE_CHARS)
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= MAX_SHARE_UTF16
+        })
         .collect()
+}
+
+/// The print header's words, in the app's language, and the message's date
+/// as the app shows it (#1407 review: in the user's time zone and locale).
+/// Shown as text: every field is escaped.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PrintLabels {
+    pub subject: String,
+    pub from: String,
+    pub to: String,
+    pub cc: String,
+    pub date: String,
+    /// The message's date, formatted; empty for no Date row.
+    pub date_text: String,
 }
 
 /// Message `message_id` as one HTML document to print: the document the
 /// reader shows (`get_message`'s, built the same way: the same sanitiser,
 /// Content-Security-Policy and `cid:` rewrite, and remote images only when
 /// `allow_remote` or the sender is trusted), with its folded quote unfolded
-/// and a header block at the top: Subject, From, To, Cc and Date, escaped,
-/// the date as UTC ISO 8601 text. A plain-text message is its escaped text
+/// and a header block at the top: Subject, From, To, Cc and Date, labelled
+/// and dated by `labels`, escaped. A plain-text message is its escaped text
 /// in a `<pre>`. `None` when the body isn't downloaded, or the message is
-/// gone. Unwrapping a secret key may block, so call this off the main thread.
+/// gone. It opens the message as the reader does, with the same store
+/// writes. Unwrapping a secret key may block, so call this off the main thread.
 #[uniffi::export]
 pub fn print_document(
     db_path: String,
     message_id: i64,
     allow_remote: bool,
+    labels: PrintLabels,
 ) -> Result<Option<String>, SyncFailure> {
     let kw = crate::key_wrap::key_wrap().ok();
-    print_document_with(&db_path, message_id, allow_remote, kw.as_ref())
+    print_document_with(&db_path, message_id, allow_remote, &labels, kw.as_ref())
 }
 
 fn print_document_with(
     db_path: &str,
     message_id: i64,
     allow_remote: bool,
+    labels: &PrintLabels,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<Option<String>, SyncFailure> {
     let detail = match get_message_with(db_path, message_id, allow_remote, kw) {
@@ -126,7 +152,7 @@ fn print_document_with(
         }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let header = print_header(&detail);
+    let header = print_header(&detail, labels);
     // The reader's rule (`get_message`): a trusted sender's images load as a one-off load's do.
     let allow_remote = allow_remote || detail.images_allowed;
     Ok(match detail.body {
@@ -172,26 +198,25 @@ fn with_header(doc: &str, header: &str, quoted: Option<&str>) -> String {
     out
 }
 
-/// The header block: one row per header the message has, every value
-/// escaped. The labels are the same in every locale, as the date is.
-fn print_header(d: &MessageDetail) -> String {
+/// The header block: one row per header the message has, every label and
+/// value escaped.
+fn print_header(d: &MessageDetail, labels: &PrintLabels) -> String {
     let mut rows = String::new();
     let mut row = |label: &str, value: &str| {
         if !value.is_empty() {
             rows.push_str(&format!(
                 "<tr><th style=\"text-align:left;vertical-align:top;padding:0 12px 2px 0\">\
-                 {label}</th><td style=\"padding:0 0 2px 0\">{}</td></tr>",
+                 {}</th><td style=\"padding:0 0 2px 0\">{}</td></tr>",
+                escape_html(label),
                 escape_html(value)
             ));
         }
     };
-    row("Subject", &d.subject);
-    row("From", &address_text(&d.from));
-    row("To", &address_list(&d.to));
-    row("Cc", &address_list(&d.cc));
-    if d.date > 0 {
-        row("Date", &mailcrane_mime::format_iso_utc(d.date));
-    }
+    row(&labels.subject, &d.subject);
+    row(&labels.from, &address_text(&d.from));
+    row(&labels.to, &address_list(&d.to));
+    row(&labels.cc, &address_list(&d.cc));
+    row(&labels.date, &labels.date_text);
     format!(
         "<table style=\"border-collapse:collapse;margin:0 0 8px 0\">{rows}</table>\
          <hr style=\"border:0;border-top:1px solid #ccc;margin:0 0 16px 0\">"

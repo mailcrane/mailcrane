@@ -956,21 +956,6 @@ pub fn format_date(secs: i64) -> String {
     )
 }
 
-/// ISO 8601 date and time in UTC, such as `2026-11-24T21:32:00Z`, for text that
-/// must read the same in every locale (the reader's print header, #1407).
-/// Clamped to years 1970–9999, as [`format_date`] is.
-pub fn format_iso_utc(secs: i64) -> String {
-    let secs = secs.clamp(0, 253_402_300_799);
-    let rem = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
-}
-
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian
 /// (Howard Hinnant's `civil_from_days`).
 fn civil_from_days(z: i64) -> (i64, i64, i64) {

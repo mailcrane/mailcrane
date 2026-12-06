@@ -751,7 +751,8 @@ class UniffiMailboxCore(
     override suspend fun printDocument(
         messageId: Long,
         allowRemote: Boolean,
-    ): String? = withContext(io) { printDocument(dbPath, messageId, allowRemote) }
+        labels: PrintLabels,
+    ): String? = withContext(io) { printDocument(dbPath, messageId, allowRemote, labels) }
 
     override suspend fun listFolders(accountId: Long): List<FolderSummary> =
         withContext(io) { listFolders(dbPath, accountId) }

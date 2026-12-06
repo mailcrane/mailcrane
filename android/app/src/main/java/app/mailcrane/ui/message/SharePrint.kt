@@ -14,6 +14,9 @@ import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
 import android.print.PrintManager
 import android.webkit.WebView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import app.mailcrane.core.InlinePart
 
 /** The longest print job name, in characters (#1407): the print dialog and the spooler show it on one line. */
@@ -49,7 +52,10 @@ internal fun shareIntent(
     return Intent.createChooser(send, chooserTitle)
 }
 
-/** Opens the share sheet for a message (#1407). Nothing happens if no app can take it. */
+/**
+ * Opens the share sheet for a message (#1407). Nothing happens if no app can take it, or if the system refuses it
+ * (a `TransactionTooLargeException` arrives wrapped in a `RuntimeException`).
+ */
 internal fun shareMessage(
     context: Context,
     subject: String,
@@ -62,6 +68,8 @@ internal fun shareMessage(
         context.startActivity(intent)
     } catch (_: ActivityNotFoundException) {
         // No app takes text; nothing to do.
+    } catch (_: RuntimeException) {
+        // The system refused the intent: nothing was shared, and the reader stays open.
     }
 }
 
@@ -73,7 +81,8 @@ private val printing = mutableSetOf<WebView>()
  * down like the reader's (remote content only when [allowRemote], `cid:` images from [inlinePart], no links), on a
  * white page whatever the theme; once loaded, [startJob] hands it to the system's print dialog. [context] is the
  * activity: the print dialog needs one. The web view is kept until the job ends; a rotation recreates the activity,
- * and a job cut short by it is simply cancelled. Returns the web view, for tests.
+ * and a print still loading then is dropped with it (#1407 review: else the web view, and the activity it holds,
+ * would stay in [printing] for good). Returns the web view, for tests.
  */
 internal fun printMessage(
     context: Context,
@@ -88,8 +97,16 @@ internal fun printMessage(
     // Printed on paper: never darkened.
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) view.settings.isAlgorithmicDarkeningAllowed = false
     view.setBackgroundColor(Color.WHITE)
+    val owner = context as? LifecycleOwner
+    val dropIfLoading =
+        LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) release(view)
+        }
     view.webViewClient =
         PrintWebViewClient(inlinePart) { loaded ->
+            owner?.lifecycle?.removeObserver(dropIfLoading)
+            // Released already: the activity went while the page loaded.
+            if (loaded !in printing) return@PrintWebViewClient
             try {
                 startJob(loaded, jobName)
             } catch (_: RuntimeException) {
@@ -98,6 +115,7 @@ internal fun printMessage(
             }
         }.also { it.allowRemote = allowRemote }
     printing += view
+    owner?.lifecycle?.addObserver(dropIfLoading)
     // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
     view.loadDataWithBaseURL(null, document, "text/html", "utf-8", null)
     return view
@@ -109,7 +127,7 @@ internal fun startPrintJob(
     jobName: String,
 ) {
     val manager = view.context.getSystemService(PrintManager::class.java)
-    if (manager == null) {
+    if (manager == null || (view.context as? Activity)?.isDestroyed == true) {
         release(view)
         return
     }

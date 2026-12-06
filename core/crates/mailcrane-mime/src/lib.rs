@@ -37,7 +37,7 @@ pub use address::{
 };
 pub use bidi::{is_bidi_control, strip_bidi};
 pub use build::{
-    build_message, build_parts, format_date, format_iso_utc, is_autocrypt_field, new_message_id,
+    build_message, build_parts, format_date, is_autocrypt_field, new_message_id,
     pgp_encrypted_message, pgp_signed_message, AddressField, BuildError, CalendarPart,
     MessageParts, OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };

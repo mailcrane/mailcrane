@@ -132,18 +132,20 @@ interface MessageCore {
 
     /**
      * The subject and plain text the reader's Share sends (#1407): the core cleans and cuts them. Null when the body
-     * isn't downloaded or the message is gone. Reads only the database. @throws SyncFailure
+     * isn't downloaded or the message is gone. Opens the message as the reader does. @throws SyncFailure
      */
     suspend fun shareText(messageId: Long): ShareText? = null
 
     /**
      * The message as one document for the reader's Print (#1407): the reader's own sanitised document, remote images
-     * only when [allowRemote] (or the sender is trusted), with a header block on top. Null when the body isn't
-     * downloaded or the message is gone. Reads only the database. @throws SyncFailure
+     * only when [allowRemote] (or the sender is trusted), with a header block on top in the app's words, [labels].
+     * Null when the body isn't downloaded or the message is gone. Opens the message as the reader does (for an
+     * OpenPGP message that includes the reader's own store writes). @throws SyncFailure
      */
     suspend fun printDocument(
         messageId: Long,
         allowRemote: Boolean,
+        labels: PrintLabels,
     ): String? = null
 
     /**

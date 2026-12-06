@@ -123,6 +123,7 @@ import app.mailcrane.core.InlinePart
 import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.PrintLabels
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
@@ -297,7 +298,7 @@ fun MessageScreen(
                     document = effect.document,
                     jobName = printJobName(effect.subject, resources.getString(R.string.message_print_untitled)),
                     allowRemote = effect.allowRemote,
-                    inlinePart = viewModel::inlinePart,
+                    inlinePart = { contentId -> viewModel.printInlinePart(effect, contentId) },
                 )
         }
     }
@@ -414,7 +415,10 @@ fun MessageScreen(
                 onColourFlags = { colouring = true },
                 // Share and Print need the body (#1407): hidden until it's downloaded.
                 onShare = viewModel::share.takeIf { downloaded },
-                onPrint = viewModel::print.takeIf { downloaded },
+                onPrint =
+                    open?.takeIf { downloaded }?.let { ready ->
+                        { viewModel.print(printLabels(resources, ready.message.date)) }
+                    },
                 onCreateRule =
                     onCreateRule?.let { create ->
                         {
@@ -1328,6 +1332,28 @@ internal fun openLink(
         // No app can open it; nothing to do.
     }
 }
+
+/**
+ * The print header's words in the app's language, and the message's [date] in the device's zone and locale (#1407
+ * review): the core only lays them out.
+ */
+internal fun printLabels(
+    resources: Resources,
+    date: Long,
+): PrintLabels =
+    PrintLabels(
+        subject = resources.getString(R.string.message_print_subject),
+        from = resources.getString(R.string.message_print_from),
+        to = resources.getString(R.string.message_print_to),
+        cc = resources.getString(R.string.message_print_cc),
+        date = resources.getString(R.string.message_print_date),
+        dateText =
+            if (date <= 0) {
+                ""
+            } else {
+                formatFullDate(date, ZoneId.systemDefault(), resources.configuration.locales[0])
+            },
+    )
 
 /**
  * The full date and time for [epochSeconds] in [zone] and [locale]. Empty for a date outside the

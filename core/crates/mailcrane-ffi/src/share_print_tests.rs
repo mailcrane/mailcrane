@@ -12,8 +12,20 @@ fn share(path: &str, id: i64) -> ShareText {
         .expect("downloaded")
 }
 
+/// The app's English words, and a date as the app formats it.
+fn labels() -> PrintLabels {
+    PrintLabels {
+        subject: "Subject".into(),
+        from: "From".into(),
+        to: "To".into(),
+        cc: "Cc".into(),
+        date: "Date".into(),
+        date_text: "25 Nov 2026, 08:00".into(),
+    }
+}
+
 fn print(path: &str, id: i64, allow_remote: bool) -> String {
-    print_document(path.to_owned(), id, allow_remote)
+    print_document(path.to_owned(), id, allow_remote, labels())
         .expect("print")
         .expect("downloaded")
 }
@@ -90,10 +102,26 @@ fn share_text_drops_controls_and_bidi_but_keeps_lines_and_tabs() {
 #[test]
 fn share_text_is_cut_to_the_intent_limit() {
     let (_dir, path, folder) = setup();
-    let body = "a".repeat(MAX_SHARE_CHARS * 2);
+    let body = "a".repeat(MAX_SHARE_UTF16 * 2);
     let raw = format!("From: ana@example.org\r\nContent-Type: text/plain\r\n\r\n{body}\r\n");
     let id = with_body(&path, folder, 1, raw.as_bytes());
-    assert_eq!(share(&path, id).text.chars().count(), MAX_SHARE_CHARS);
+    assert_eq!(share(&path, id).text.chars().count(), MAX_SHARE_UTF16);
+}
+
+/// #1407 review: the cap counts as Java does, so text outside the BMP (2
+/// units a character) is cut at half as many characters, and never mid-pair.
+#[test]
+fn share_text_counts_utf16_units() {
+    let (_dir, path, folder) = setup();
+    // One unit, then emoji: the cap falls in the middle of one, which is left out.
+    let body = format!("a{}", "\u{1F4E7}".repeat(MAX_SHARE_UTF16));
+    let raw = format!(
+        "From: ana@example.org\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+    );
+    let id = with_body(&path, folder, 1, raw.as_bytes());
+    let text = share(&path, id).text;
+    assert_eq!(text.encode_utf16().count(), MAX_SHARE_UTF16 - 1);
+    assert_eq!(text.chars().count(), 1 + (MAX_SHARE_UTF16 - 1) / 2);
 }
 
 /// Nothing to share or print until the body is downloaded, or once the message is gone.
@@ -108,11 +136,14 @@ fn nothing_for_a_body_not_downloaded_or_a_gone_message() {
     drop(store);
     assert_eq!(share_text(path.clone(), id).expect("share"), None);
     assert_eq!(
-        print_document(path.clone(), id, false).expect("print"),
+        print_document(path.clone(), id, false, labels()).expect("print"),
         None
     );
     assert_eq!(share_text(path.clone(), 9_999).expect("share"), None);
-    assert_eq!(print_document(path, 9_999, false).expect("print"), None);
+    assert_eq!(
+        print_document(path, 9_999, false, labels()).expect("print"),
+        None
+    );
 }
 
 /// The header block is escaped: a subject or name with markup prints as text.
@@ -127,14 +158,38 @@ fn print_header_is_escaped() {
     assert!(doc.contains("&lt;b&gt;Hi&lt;/b&gt; &amp; bye &quot;q&quot;"));
     assert!(doc.contains("&lt;img src=x onerror=alert(1)&gt; &lt;ana@example.org&gt;"));
     assert!(!doc.contains("<b>Hi</b>") && !doc.contains("<img src=x"));
-    // To and Cc from the message, the date in UTC ISO text.
+    // To and Cc from the message, the date as the app gave it.
     assert!(doc.contains("Bob &lt;bob@example.com&gt;"));
     assert!(doc.contains("Cy &lt;cy@example.net&gt;"));
-    assert!(doc.contains("2026-11-25T08:00:00Z"));
+    assert!(doc.contains("25 Nov 2026, 08:00"));
     // The header comes first in the body, the message after it.
     let header_at = doc.find("Subject").expect("header");
     assert!(doc.find("<body>").expect("body") < header_at);
     assert!(header_at < doc.find("<p>Body</p>").expect("message"));
+}
+
+/// #1407 review: the labels are the app's, in its language, and escaped too;
+/// an empty date leaves the Date row out.
+#[test]
+fn print_header_uses_the_apps_labels() {
+    let (_dir, path, folder) = setup();
+    let row = header(folder, 1, 1_795_593_600);
+    let id = with_header_and_body(&path, &row, &html_message("<p>Body</p>"));
+    let german = PrintLabels {
+        subject: "Betreff".into(),
+        from: "Von".into(),
+        to: "An".into(),
+        cc: "Kopie <&>".into(),
+        date: "Datum".into(),
+        date_text: String::new(),
+    };
+    let doc = print_document(path, id, false, german)
+        .expect("print")
+        .expect("downloaded");
+    for label in ["Betreff", "Von", "An", "Kopie &lt;&amp;&gt;"] {
+        assert!(doc.contains(&format!("{label}</th>")), "{label}");
+    }
+    assert!(!doc.contains("Datum") && !doc.contains("Subject"));
 }
 
 /// With remote images off, the print loads nothing remote: the reader's CSP and no remote `src`.
