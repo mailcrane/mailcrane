@@ -400,6 +400,7 @@ async fn a_failed_copy_retries_and_never_resends_the_message() {
 async fn a_sent_folder_deleted_on_the_server_leaves_the_folder_list() {
     let s = setup(with_sent().await).await;
     let id = send_one_message(&s).await;
+    let sent = sent_folder_id(&s);
     s.imap.mailbox().delete_folder("Sent").await;
     s.imap.mailbox().create_folder("Sent Items").await;
     let moved = FakeImap::builder()
@@ -422,13 +423,15 @@ async fn a_sent_folder_deleted_on_the_server_leaves_the_folder_list() {
     let mut listed = moved.mailbox().folder_names().await;
     listed.sort();
     assert_eq!(stored, listed);
-    // No row is left for the server's old `Sent`: the folder list carried
-    // the Sent role (and the row) over to `Sent Items`.
+    // No row is left for the server's old `Sent`: the folder list's rename
+    // path carried the Sent row over to `Sent Items`, keeping its id rather
+    // than removing it and adding a new one (spec, "Tricky inputs").
     assert!(!stored.contains(&"Sent".to_owned()));
+    assert_eq!(sent_folder_id(&s), sent);
     assert_eq!(
         folders
             .iter()
-            .find(|f| f.id == sent_folder_id(&s))
+            .find(|f| f.id == sent)
             .map(|f| f.details.remote_name.as_str()),
         Some("Sent Items")
     );

@@ -176,6 +176,40 @@ fn refused_select_of_a_listed_folder_keeps_it() {
 }
 
 #[test]
+fn refused_select_of_the_inbox_keeps_it() {
+    // The server refuses the Inbox's SELECT but still lists it: the list
+    // read never removes the Inbox for that.
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", raws(1))
+            .fault(Fault::RefuseCommand {
+                folder: None,
+                // Every command naming the Inbox (SELECT, EXAMINE); LIST
+                // names no folder.
+                text: "INBOX".into(),
+            })
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let events = Arc::new(Collect::default());
+    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let account = engine.folder_account(inbox).expect("account");
+
+    assert_eq!(
+        engine.sync_folder(inbox.0),
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Protocol
+        })
+    );
+    assert_eq!(stored_names(&path, account), ["INBOX"]);
+    assert_eq!(folder_changed(&events, inbox), 0);
+}
+
+#[test]
 fn a_failed_folder_list_keeps_the_folder() {
     // `Work` is stored but gone from the server, and the LIST after the
     // refused SELECT fails: the folder stays and the sync's own error comes
