@@ -971,3 +971,166 @@ fn a_notice_falls_back_to_the_folder_named_inbox() -> R {
     assert!(store.pending_snooze_notices(WAKE)?.is_empty(), "read");
     Ok(())
 }
+
+/// #1474: once the earlier notices are gone the table is empty, and a plain
+/// INTEGER PRIMARY KEY gave the next notice id 1 again, replacing the
+/// earlier notification still in the shade.
+#[test]
+fn a_notice_id_is_never_handed_out_again_after_an_ack() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    snoozed(&store, a, "<m1@example.org>")?;
+    store.take_due_snoozes(WAKE)?;
+    let first = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(store.ack_snooze_notices(&[first[0].id])?, 1);
+    assert!(store.pending_snooze_notices(WAKE)?.is_empty(), "table empty");
+    snoozed(&store, a, "<m2@example.org>")?;
+    store.take_due_snoozes(WAKE)?;
+    let second = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(headers(&second), ["<m2@example.org>"]);
+    assert!(
+        second[0].id > first[0].id,
+        "{} after {}",
+        second[0].id,
+        first[0].id
+    );
+    Ok(())
+}
+
+#[test]
+fn a_notice_id_is_never_handed_out_again_after_three_deliveries() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    snoozed(&store, a, "<m1@example.org>")?;
+    store.take_due_snoozes(WAKE)?;
+    let first = store.pending_snooze_notices(WAKE)?;
+    // Delivered again with the same id until the 4th call prunes it.
+    for _ in 2..=3 {
+        assert_eq!(store.pending_snooze_notices(WAKE)?[0].id, first[0].id);
+    }
+    assert!(store.pending_snooze_notices(WAKE)?.is_empty(), "pruned");
+    snoozed(&store, a, "<m2@example.org>")?;
+    store.take_due_snoozes(WAKE)?;
+    let second = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(headers(&second), ["<m2@example.org>"]);
+    assert!(
+        second[0].id > first[0].id,
+        "{} after {}",
+        second[0].id,
+        first[0].id
+    );
+    Ok(())
+}
+
+/// Back to schema 55: `snooze_notices` as 0044 and 0045 made it, with a
+/// plain INTEGER PRIMARY KEY, holding `rows`.
+fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
+    let db = rusqlite::Connection::open(path)?;
+    db.execute_batch(&format!(
+        "DROP TABLE snooze_notices;
+         CREATE TABLE snooze_notices (
+             id                INTEGER PRIMARY KEY,
+             account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+             message_id_header TEXT NOT NULL,
+             local_message_id  INTEGER,
+             subject           TEXT NOT NULL DEFAULT '',
+             sender            TEXT NOT NULL DEFAULT '',
+             woken_at          INTEGER NOT NULL,
+             deliveries        INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX idx_snooze_notices_woken ON snooze_notices (woken_at);
+         ALTER TABLE snooze_notices ADD COLUMN destination_folder_id INTEGER;
+         {rows}
+         PRAGMA user_version = 55;"
+    ))
+}
+
+type NoticeRow = (
+    i64,
+    i64,
+    String,
+    Option<i64>,
+    String,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+);
+
+fn notice_rows(path: &std::path::Path) -> Result<Vec<NoticeRow>, rusqlite::Error> {
+    rusqlite::Connection::open(path)?
+        .prepare(
+            "SELECT id, account_id, message_id_header, local_message_id, subject, sender, \
+             woken_at, deliveries, destination_folder_id FROM snooze_notices ORDER BY id",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })?
+        .collect()
+}
+
+#[test]
+fn migration_0056_keeps_every_notice_and_starts_new_ids_after_1000() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let a = {
+        let store = Store::open(&path)?;
+        account(&store)?
+    };
+    at_v55(
+        &path,
+        &format!(
+            "INSERT INTO snooze_notices (id, account_id, message_id_header, local_message_id, \
+             subject, sender, woken_at, deliveries, destination_folder_id) VALUES \
+             (1, {0}, '<m1@example.org>', 41, 'Lunch', 'Bob', {1}, 1, 7), \
+             (2, {0}, '<m2@example.org>', 42, 'Tea', 'Carol', {1}, 2, NULL);",
+            a.0, WAKE
+        ),
+    )?;
+    let before = notice_rows(&path)?;
+    assert_eq!(before.len(), 2);
+    let store = Store::open(&path)?;
+    assert_eq!(store.schema_version()?, 56);
+    assert_eq!(notice_rows(&path)?, before, "every row kept, with its id");
+    let index: i64 = rusqlite::Connection::open(&path)?.query_row(
+        "SELECT count(*) FROM sqlite_master \
+         WHERE type = 'index' AND name = 'idx_snooze_notices_woken'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(index, 1);
+    snoozed(&store, a, "<m3@example.org>")?;
+    store.take_due_snoozes(WAKE)?;
+    let ids: Vec<i64> = notice_rows(&path)?.iter().map(|r| r.0).collect();
+    assert_eq!(ids, [1, 2, 1001]);
+    Ok(())
+}
+
+#[test]
+fn migration_0056_with_no_notices_starts_at_1001_and_still_cascades() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let a = {
+        let store = Store::open(&path)?;
+        account(&store)?
+    };
+    at_v55(&path, "")?;
+    let store = Store::open(&path)?;
+    snoozed(&store, a, "<m1@example.org>")?;
+    store.take_due_snoozes(WAKE)?;
+    assert_eq!(store.pending_snooze_notices(WAKE)?[0].id, 1001);
+    // Removing the account still takes its notices with it.
+    store.delete_account(a)?;
+    assert!(notice_rows(&path)?.is_empty());
+    Ok(())
+}
