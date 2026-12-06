@@ -211,6 +211,8 @@ impl FailureLog {
 /// variant behind it and the last IMAP command sent. See [`FailureLog`].
 pub fn log_failure(stage: &'static str, error: &SyncError, command: Option<&'static str>) {
     let log = FailureLog::new(stage, error, command);
+    #[cfg(test)]
+    LOGGED.with(|logged| logged.borrow_mut().push(log));
     tracing::warn!(
         stage = log.stage,
         kind = ?log.kind,
@@ -222,6 +224,14 @@ pub fn log_failure(stage: &'static str, error: &SyncError, command: Option<&'sta
         sqlite_code = log.sqlite_code,
         "sync failed"
     );
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: every [`FailureLog`] [`log_failure`] logged on this
+    /// thread, so a test checks what was really logged.
+    pub(crate) static LOGGED: std::cell::RefCell<Vec<FailureLog>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Syncs the folders of one account over one connection. Holding the
@@ -261,31 +271,158 @@ impl<'a> FolderSyncer<'a> {
     /// `UIDVALIDITY` changed, the folder's cached messages are deleted first
     /// (RFC 9051 §2.3.1.1). Returns how many new messages were stored. On
     /// failure a `SyncError` event is sent.
+    ///
+    /// A folder the server refuses to select and no longer lists is removed,
+    /// and the sync fails with [`SyncError::UnknownFolder`] (`NotFound`,
+    /// #1447; [`Self::unless_gone`]).
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         // The reconcile of kept colours ran once already, in `sync_changes_inner` (#1129 nit 5).
         let result = self.sync_folder_inner(folder).await;
-        self.report(result)
+        let failed_at = self.session.last_command();
+        let result = self.unless_gone(folder, result).await;
+        self.report_at(failed_at, result)
     }
 
     /// Fetches headers for the next `count` messages older than the oldest
-    /// stored one, newest batch first. Returns how many were stored.
+    /// stored one, newest batch first. Returns how many were stored. A folder
+    /// gone from the server is removed, as for [`Self::sync_folder`].
     pub async fn load_older(&mut self, folder: FolderId, count: usize) -> Result<usize, SyncError> {
         let result = self.load_older_inner(folder, count).await;
-        self.report(result)
+        let failed_at = self.session.last_command();
+        let result = self.unless_gone(folder, result).await;
+        self.report_at(failed_at, result)
+    }
+
+    /// `result` unchanged, unless it is a refused `SELECT` of `folder` and
+    /// a new folder list no longer holds it
+    /// ([`crate::account::stored::gone_after_refused_select`]): then the
+    /// folder is removed (with its messages, and `FolderChanged` is sent) and
+    /// the answer is [`SyncError::UnknownFolder`] (#1447). The folder list
+    /// read changes [`Session::last_command`], so callers take the failed
+    /// command for the log before.
+    async fn unless_gone<T>(
+        &mut self,
+        folder: FolderId,
+        result: Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
+        if !self.refused_select(&result) {
+            return result;
+        }
+        let gone = crate::account::stored::gone_after_refused_select(
+            self.store,
+            self.session,
+            self.account,
+            self.listener,
+            folder,
+        )
+        .await?;
+        if gone {
+            Err(SyncError::UnknownFolder)
+        } else {
+            result
+        }
+    }
+
+    /// After the server refused to select `message`'s folder: whether a
+    /// folder list read now no longer holds that folder. Nothing is saved or
+    /// removed (opening writes nothing but the body, #294, #1026). `false`
+    /// when the list can't be read, for the Inbox (always there, RFC 9051
+    /// §5.1) and for a folder or message no longer stored.
+    async fn unlisted_after_refused_select(&mut self, message: MessageId) -> bool {
+        let Ok(Some(header)) = self.store.get_message_header(message) else {
+            return false;
+        };
+        let Ok(Some(row)) = self.store.get_folder(header.details.folder_id) else {
+            return false;
+        };
+        let name = row.details.remote_name;
+        if name.eq_ignore_ascii_case("INBOX") {
+            return false;
+        }
+        match self.session.list_folders().await {
+            // The same rules as `save_folder_list`, which a later sync applies:
+            // an empty list proves nothing, and a standard or virtual folder
+            // whose role a newly listed folder has was renamed, not deleted.
+            // Unsure means not gone: the error stays retryable.
+            Ok(list) => {
+                if list.is_empty()
+                    || list.skipped.contains(&name)
+                    || list.iter().any(|f| f.raw_name == name)
+                {
+                    return false;
+                }
+                let Ok(stored) = self.store.list_folders(row.details.account_id) else {
+                    return false;
+                };
+                let new = |l: &&mailcrane_imap::ImapFolder| {
+                    !stored.iter().any(|s| s.details.remote_name == l.raw_name)
+                };
+                let renamed = match (row.details.role, row.details.virtual_role) {
+                    (Some(role), _) => list.iter().filter(new).any(|l| l.role == Some(role)),
+                    (None, Some(kind)) => list
+                        .iter()
+                        .filter(new)
+                        .any(|l| l.role.is_none() && l.virtual_role == Some(kind)),
+                    (None, None) => false,
+                };
+                !renamed
+            }
+            Err(e) => {
+                log_failure(
+                    "list folders",
+                    &SyncError::from(e),
+                    self.session.last_command(),
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether `result` is the server's `NO` to the last `SELECT` or
+    /// `EXAMINE`.
+    fn refused_select<T>(&self, result: &Result<T, SyncError>) -> bool {
+        matches!(result, Err(SyncError::Imap(ImapError::CommandFailed)))
+            && matches!(self.session.last_command(), Some("SELECT" | "EXAMINE"))
     }
 
     /// Downloads the whole message once and keeps it for offline reading:
     /// stores the raw bytes, the snippet and the attachment list. Uses
     /// `BODY.PEEK`, so the message is not marked `\Seen` on the server. A
     /// message already fetched is not downloaded again.
+    ///
+    /// When the server refuses to select its folder and a folder list read
+    /// then no longer holds it (deleted or renamed on the server, #1447),
+    /// the message can't be reached there: the refusal is logged and the
+    /// answer is [`SyncError::MessageGone`], so the app looks for it
+    /// elsewhere and syncs the folder in the background. That sync removes
+    /// the folder. A refusal for a folder still listed (a temporary
+    /// `[UNAVAILABLE]` or `[INUSE]`, an ACL) keeps its own retryable error.
+    /// Opening writes nothing else (#294, #1026): the list read saves
+    /// nothing.
     pub async fn fetch_body(&mut self, message: MessageId) -> Result<(), SyncError> {
         let result = self.fetch_body_inner(message).await;
-        self.report(result)
+        let failed_at = self.session.last_command();
+        let gone =
+            self.refused_select(&result) && self.unlisted_after_refused_select(message).await;
+        let result = self.report_at(failed_at, result);
+        if gone {
+            return Err(SyncError::MessageGone);
+        }
+        result
     }
 
     pub(super) fn report<T>(&self, result: Result<T, SyncError>) -> Result<T, SyncError> {
+        self.report_at(self.session.last_command(), result)
+    }
+
+    /// [`Self::report`], logging `command` as the one that failed.
+    fn report_at<T>(
+        &self,
+        command: Option<&'static str>,
+        result: Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
         if let Err(error) = &result {
-            log_failure("sync", error, self.session.last_command());
+            log_failure("sync", error, command);
             self.listener.on_event(CoreEvent::SyncError {
                 account_id: self.account,
                 kind: error.kind(),

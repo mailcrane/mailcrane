@@ -133,27 +133,59 @@ async fn upload(
         };
         return Ok((report, sent));
     }
-    let Some((folder_id, folder)) = sent_folder(store, session, listener, account).await? else {
+    let Some((mut folder_id, mut folder)) = sent_folder(store, session, listener, account).await?
+    else {
         defer_all(store, &pending, now)?;
         report.remaining = pending.len();
         return Ok((report, None));
     };
-    match session.select(&folder).await {
-        Ok(_) => {}
-        // The folder is gone on the server: these copies can't be saved.
-        Err(ImapError::CommandFailed) => {
-            for m in &pending {
-                store.set_sent_copy(m.id, SentCopy::Failed)?;
+    let mut relisted = false;
+    loop {
+        match session.select(&folder).await {
+            Ok(_) => break,
+            // The Sent folder may be gone on the server (#1447). A new folder
+            // list (read once) drops it and finds the Sent folder the server
+            // lists now, renamed or another one, or creates one as a first
+            // save does; that folder takes these copies. A list that can't
+            // be read, or no Sent folder to be had, leaves them for later.
+            Err(ImapError::CommandFailed) if !relisted => {
+                relisted = true;
+                if !crate::account::stored::relist_folders(store, session, account, listener)
+                    .await?
+                {
+                    defer_all(store, &pending, now)?;
+                    report.remaining = pending.len();
+                    return Ok((report, None));
+                }
+                match sent_folder(store, session, listener, account).await? {
+                    Some(found) if found.0 != folder_id || found.1 != folder => {
+                        (folder_id, folder) = found;
+                        continue;
+                    }
+                    // Still listed: the server refuses this folder itself.
+                    Some(_) => {
+                        mark_failed(store, &pending, &mut report)?;
+                        return Ok((report, None));
+                    }
+                    None => {
+                        defer_all(store, &pending, now)?;
+                        report.remaining = pending.len();
+                        return Ok((report, None));
+                    }
+                }
             }
-            report.failed = pending.len();
-            return Ok((report, None));
-        }
-        Err(ImapError::Store(e)) => return Err(SyncError::Store(e)),
-        // Connection trouble: try again later.
-        Err(_) => {
-            defer_all(store, &pending, now)?;
-            report.remaining = pending.len();
-            return Ok((report, None));
+            // Refused again, in the Sent folder found after the list.
+            Err(ImapError::CommandFailed) => {
+                mark_failed(store, &pending, &mut report)?;
+                return Ok((report, None));
+            }
+            Err(ImapError::Store(e)) => return Err(SyncError::Store(e)),
+            // Connection trouble: try again later.
+            Err(_) => {
+                defer_all(store, &pending, now)?;
+                report.remaining = pending.len();
+                return Ok((report, None));
+            }
         }
     }
     let mut sent = None;
@@ -182,6 +214,19 @@ async fn upload(
         }
     }
     Ok((report, sent))
+}
+
+/// Records `pending`'s copies as failed: the Sent folder refused them.
+fn mark_failed(
+    store: &Store,
+    pending: &[OutboxMessage],
+    report: &mut SaveReport,
+) -> Result<(), SyncError> {
+    for m in pending {
+        store.set_sent_copy(m.id, SentCopy::Failed)?;
+    }
+    report.failed = pending.len();
+    Ok(())
 }
 
 /// Appends one copy, unless it's there already (a retry after the copy was

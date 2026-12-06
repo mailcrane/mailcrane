@@ -662,18 +662,26 @@ async fn handle_imap_command(
         .join(" ")
         .to_ascii_uppercase();
     for fault in faults {
-        if let Fault::RefuseCommand { folder, text } = fault {
-            let in_folder = folder
-                .as_ref()
-                .is_none_or(|f| state.selected.as_deref() == Some(f.as_str()));
-            if in_folder && line.contains(&text.to_ascii_uppercase()) {
-                stream
-                    .write_all(format!("{tag} NO refused by the test\r\n").as_bytes())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                stream.flush().await.map_err(|error| error.to_string())?;
-                return Ok(());
+        let refusal = match fault {
+            Fault::RefuseCommand { folder, text } => {
+                let in_folder = folder
+                    .as_ref()
+                    .is_none_or(|f| state.selected.as_deref() == Some(f.as_str()));
+                (in_folder && line.contains(&text.to_ascii_uppercase()))
+                    .then(|| format!("{tag} NO refused by the test\r\n"))
             }
+            Fault::RefuseCommandWithCode { text, code } => line
+                .contains(&text.to_ascii_uppercase())
+                .then(|| format!("{tag} NO [{code}] refused by the test\r\n")),
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            stream
+                .write_all(refusal.as_bytes())
+                .await
+                .map_err(|error| error.to_string())?;
+            stream.flush().await.map_err(|error| error.to_string())?;
+            return Ok(());
         }
     }
     for fault in faults {
