@@ -99,6 +99,7 @@ import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.compose.DraftRow
+import app.mailcrane.ui.folders.AddressText
 import app.mailcrane.ui.messagelist.HandedNotice
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.HandedUndoOffers
@@ -1081,7 +1082,7 @@ internal fun SearchChips(
                     actions.accounts.forEach { account ->
                         DropdownMenuItem(
                             leadingIcon = { AccountDot(account.color.toInt()) },
-                            text = { Text(account.email, maxLines = 1, style = ltrDirection()) },
+                            text = { AddressText(account.email) },
                             onClick = {
                                 pickingAccount = false
                                 actions.onAccount(account.email)
