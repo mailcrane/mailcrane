@@ -27,6 +27,7 @@ import app.mailcrane.ui.compose.RecipientField
 import app.mailcrane.ui.compose.RecipientFieldState
 import app.mailcrane.ui.compose.RecipientSuggestions
 import app.mailcrane.ui.folders.FolderDrawer
+import app.mailcrane.ui.folders.ShownAddressLayout
 import app.mailcrane.ui.search.SearchChipActions
 import app.mailcrane.ui.search.SearchChips
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -218,10 +219,12 @@ class BidiDirectionTest {
     }
 
     private fun layoutOf(node: SemanticsNodeInteraction): TextLayoutResult {
+        val config = node.fetchSemanticsNode().config
+        // An account address in the drawer or the search menu is an AddressText, which gives its layout under its
+        // own key (#1338).
+        config.getOrNull(ShownAddressLayout)?.let { return it()!! }
         val results = mutableListOf<TextLayoutResult>()
-        node
-            .fetchSemanticsNode()
-            .config[SemanticsActions.GetTextLayoutResult]
+        config[SemanticsActions.GetTextLayoutResult]
             .action!!
             .invoke(results)
         return results.single()

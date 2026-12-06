@@ -21,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import app.mailcrane.a11y.cutOff
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
 import app.mailcrane.settings.MailboxDensity
@@ -122,7 +123,13 @@ class MessageRowLargeTextTest {
         val layout = layoutOf(text(value))
         assertEquals(value, layout.layoutInput.text.text)
         for (i in 0 until layout.lineCount) assertFalse("$value: line $i ellipsized", layout.isLineEllipsized(i))
-        assertFalse("$value overflows", layout.hasVisualOverflow)
+        // Not hasVisualOverflow: a test's layout result reports width overflow against the whole width the text was
+        // offered (A11yChecks' clippedSideways says so), so every text "overflowed" in CI.
+        assertFalse("$value cut off", cutOff(layout))
+        if (layout.lineCount == 1) {
+            val needs = layout.multiParagraph.intrinsics.maxIntrinsicWidth
+            assertTrue("$value: needs $needs, has ${layout.size.width}", needs <= layout.size.width + 0.5f)
+        }
         if (lines != null) assertEquals("$value lines", lines, layout.lineCount)
     }
 

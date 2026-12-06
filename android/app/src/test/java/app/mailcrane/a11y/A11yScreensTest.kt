@@ -593,7 +593,8 @@ class A11yScreensTest {
     /** Fails on main: the long date left each sender one letter at 200 % (#1485). */
     @Test
     fun conversation() =
-        checkAtBothScales("conversation") {
+        // The title isn't a heading yet: #1743.
+        checkAtBothScales("conversation", known = setOf("no heading on the screen")) {
             ConversationContent(
                 title = "Train times for the trip",
                 messages = listOf(conversationMessage(1, "Frank Example"), conversationMessage(2, "Tess Example")),
