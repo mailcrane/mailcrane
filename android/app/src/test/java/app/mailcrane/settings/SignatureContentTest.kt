@@ -1,23 +1,30 @@
 package app.mailcrane.settings
 
 import android.app.Application
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasSetTextAction
-import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.withKeyDown
+import androidx.compose.ui.unit.dp
 import app.mailcrane.core.AccountSignature
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -68,17 +75,21 @@ class SignatureContentTest {
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun tabLeavesAnUnchangedSignatureWithoutTypingATab() {
-        // #1755 review: with nothing changed, Save is disabled and Tab skips it.
+        // #1755 review: with nothing changed, Save is disabled and Tab skips it, on to the next stop
+        // (a stand-in for whatever follows on the screen).
         val saved = AccountSignature("Hello", true)
         var state by mutableStateOf(SignatureState(loaded = true, text = "Hello", saved = saved))
         compose.setContent {
             MailcraneTheme {
-                SignatureContent(
-                    state = state,
-                    onTextChange = { state = state.copy(text = it) },
-                    onEnabledChange = {},
-                    onSave = {},
-                )
+                Column {
+                    SignatureContent(
+                        state = state,
+                        onTextChange = { state = state.copy(text = it) },
+                        onEnabledChange = {},
+                        onSave = {},
+                    )
+                    Box(Modifier.size(10.dp).testTag("after").focusable())
+                }
             }
         }
         val field = compose.onNode(hasSetTextAction())
@@ -88,8 +99,7 @@ class SignatureContentTest {
         assertEquals("Hello", state.text)
         assertFalse(state.dirty)
         field.assertIsNotFocused()
-        // Focus moved on, past the disabled Save, and wasn't just dropped.
         compose.onNodeWithText("Save signature").assertIsNotFocused()
-        compose.onNode(isFocused()).assertExists()
+        compose.onNodeWithTag("after").assertIsFocused()
     }
 }
