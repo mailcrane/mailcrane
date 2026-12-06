@@ -105,6 +105,7 @@ import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.takesHandedFor
 import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrDirection
 import app.mailcrane.ui.text.ownDirection
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -910,7 +911,7 @@ internal fun SearchChips(
                     actions.accounts.forEach { account ->
                         DropdownMenuItem(
                             leadingIcon = { AccountDot(account.color.toInt()) },
-                            text = { Text(account.email, maxLines = 1, style = ownDirection()) },
+                            text = { Text(account.email, maxLines = 1, style = ltrDirection()) },
                             onClick = {
                                 pickingAccount = false
                                 actions.onAccount(account.email)

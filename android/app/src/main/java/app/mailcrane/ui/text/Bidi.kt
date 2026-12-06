@@ -34,13 +34,17 @@ internal fun ltrIsolate(text: String): String = "\u2066${withoutBidiControls(tex
 internal fun addressLabel(
     name: String,
     email: String,
-): String =
-    when {
-        name.isNotBlank() && email.isNotBlank() -> isolate(name) + " " + ltrIsolate("<$email>")
-        email.isNotBlank() -> ltrIsolate(email)
-        name.isNotBlank() -> isolate(name)
+): String {
+    // Checked once the controls are gone, so a value of only controls counts as blank.
+    val n = withoutBidiControls(name)
+    val e = withoutBidiControls(email)
+    return when {
+        n.isNotBlank() && e.isNotBlank() -> isolate(n) + " " + ltrIsolate("<$e>")
+        e.isNotBlank() -> ltrIsolate(e)
+        n.isNotBlank() -> isolate(n)
         else -> ""
     }
+}
 
 /** Whether [c] is a bidi embedding, override, isolate or mark: the same set as the core's `is_bidi_control`. */
 internal fun isBidiControl(c: Char): Boolean =
@@ -54,6 +58,11 @@ internal fun withoutBidiControls(text: String): String =
 @Composable
 @ReadOnlyComposable
 internal fun ownDirection(): TextStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
+
+/** The text style in place, laid out left to right: for a Text that holds only an address, host or URL (#1449). */
+@Composable
+@ReadOnlyComposable
+internal fun ltrDirection(): TextStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr)
 
 /**
  * A clipboard that removes bidi controls from the text copied into it, so copying an isolated header line gives
@@ -73,7 +82,8 @@ internal class BidiStrippingClipboard(
 
 /**
  * [entry] with the bidi controls dropped from each item's text and HTML. The description (label, MIME types, extras)
- * and any intent or URI are kept; an entry with nothing to drop is passed on as it is.
+ * and any intent or URI are kept; an entry with nothing to drop is passed on as it is. The text goes on as plain
+ * text: the copied lines are header and address lines, which carry no styling worth keeping.
  */
 internal fun stripped(entry: ClipEntry): ClipEntry {
     val data = entry.clipData

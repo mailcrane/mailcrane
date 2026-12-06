@@ -35,7 +35,7 @@ import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.text.isolate
-import app.mailcrane.ui.text.ownDirection
+import app.mailcrane.ui.text.ltrDirection
 
 /** Indent per nesting level. */
 private val INDENT_STEP = 16.dp
@@ -93,7 +93,7 @@ fun FolderDrawer(
                     NavigationDrawerItem(
                         label = {
                             Column {
-                                Text(account.email, maxLines = 1, style = ownDirection())
+                                Text(account.email, maxLines = 1, style = ltrDirection())
                                 // Its sign-in expired (#663): the inbox shows the way back.
                                 if (account.needsSignIn) {
                                     Text(

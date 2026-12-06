@@ -90,6 +90,7 @@ import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.outlinedButtonBorder
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -677,7 +678,7 @@ internal fun RulesList(
             title = { Text(stringResource(R.string.rules_switch_title)) },
             text = {
                 val body =
-                    stringResource(R.string.rules_switch_body, isolate(notice.scriptName), isolate(notice.accountEmail))
+                    stringResource(R.string.rules_switch_body, isolate(notice.scriptName), ltrIsolate(notice.accountEmail))
                 Text(body)
             },
             confirmButton = {

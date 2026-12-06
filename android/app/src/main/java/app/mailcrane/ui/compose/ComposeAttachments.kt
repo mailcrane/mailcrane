@@ -53,7 +53,7 @@ internal fun ComposeAttachments(
                     selected = false,
                     onClick = { onRemove(index) },
                     enabled = !state.sending,
-                    label = { Text("${a.filename} · $size", maxLines = 1) },
+                    label = { Text("${isolate(a.filename)} · $size", maxLines = 1) },
                     trailingIcon = {
                         Icon(
                             painterResource(R.drawable.ic_mc_close),

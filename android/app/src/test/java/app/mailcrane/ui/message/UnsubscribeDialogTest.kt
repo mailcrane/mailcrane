@@ -71,7 +71,7 @@ class UnsubscribeDialogTest {
             }
         }
         compose
-            .onNodeWithText("opens \u2068lists.example.net\u2069 in your browser", substring = true)
+            .onNodeWithText("opens \u2066lists.example.net\u2069 in your browser", substring = true)
             .assertIsDisplayed()
     }
 }

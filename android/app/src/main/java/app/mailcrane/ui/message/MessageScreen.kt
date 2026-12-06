@@ -104,6 +104,7 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -137,6 +138,7 @@ import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import kotlinx.coroutines.launch
@@ -704,8 +706,8 @@ private fun SenderRow(
             ) {
                 when {
                     expanded -> HeaderLine(from, label(message.from).ifBlank { unknown })
-                    name.isNotEmpty() -> HeaderLine(from, name, maxLines = 1)
-                    email.isNotEmpty() -> HeaderLine(from, email, Modifier.testTag(SENDER_ADDRESS))
+                    name.isNotEmpty() -> HeaderLine(from, isolate(name), maxLines = 1)
+                    email.isNotEmpty() -> HeaderLine(from, ltrIsolate(email), Modifier.testTag(SENDER_ADDRESS))
                     else -> HeaderLine(from, unknown)
                 }
                 SenderAuthChip(message.senderCheck)
@@ -714,7 +716,7 @@ private fun SenderRow(
                 SelectionContainer {
                     Text(
                         text = email,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.testTag(SENDER_ADDRESS),
                     )

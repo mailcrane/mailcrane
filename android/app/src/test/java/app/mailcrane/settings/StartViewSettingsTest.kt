@@ -65,14 +65,14 @@ class StartViewSettingsTest {
         compose.setContent { MailcraneTheme { StartViewContent(listOf(ann, bob), picked) { picked = it } } }
         compose.choiceRow("Open the app on").assertTextContains("Last used").performClick()
         // The same choices in the same order as before #1281.
-        // Each address between U+2068 and U+2069 (bidi isolates), as the label shows it (#1449).
+        // Each address between U+2066 and U+2069 (an LTR isolate), as the label shows it (#1449).
         val labels =
-            listOf("All inboxes", "\u2068ann@example.org\u2069 inbox", "\u2068bob@example.com\u2069 inbox", "Last used")
+            listOf("All inboxes", "\u2066ann@example.org\u2069 inbox", "\u2066bob@example.com\u2069 inbox", "Last used")
         assertEquals(labels, compose.choiceLabels())
         compose.choice("Last used").assertIsSelected()
-        compose.choice("\u2068bob@example.com\u2069 inbox").performClick()
+        compose.choice("\u2066bob@example.com\u2069 inbox").performClick()
         assertEquals(StartView.Account(2), picked)
-        compose.choiceRow("Open the app on").assertTextContains("\u2068bob@example.com\u2069 inbox").performClick()
+        compose.choiceRow("Open the app on").assertTextContains("\u2066bob@example.com\u2069 inbox").performClick()
         compose.choice("All inboxes").performClick()
         assertEquals(StartView.Unified, picked)
     }

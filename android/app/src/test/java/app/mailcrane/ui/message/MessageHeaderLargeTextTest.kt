@@ -253,7 +253,7 @@ class MessageHeaderLargeTextTest {
         show(reference.copy(from = MessageAddress("Sender@Example.org", "sender@example.org")))
         compose.waitForIdle()
         val line = compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)
-        assertEquals("From sender@example.org", text(line))
+        assertEquals("From \u2066sender@example.org\u2069", text(line))
         compose.onNodeWithText("Sender@Example.org", substring = true).assertDoesNotExist()
     }
 
@@ -306,7 +306,7 @@ class MessageHeaderLargeTextTest {
         show(reference.copy(from = MessageAddress("", "sender@example.org")))
         compose.waitForIdle()
         val line = compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)
-        assertEquals("From sender@example.org", text(line))
+        assertEquals("From \u2066sender@example.org\u2069", text(line))
         val layout = layoutOf(line)
         for (i in 0 until layout.lineCount) assertFalse("line $i is not ellipsized", layout.isLineEllipsized(i))
     }

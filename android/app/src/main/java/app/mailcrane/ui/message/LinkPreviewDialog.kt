@@ -17,10 +17,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.LinkWarning
 import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrIsolate
 
 /**
  * Shows where a link goes before it opens (M5-07). Everything shown, the host and each warning,
@@ -41,8 +43,16 @@ fun LinkPreviewDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(stringResource(R.string.link_preview_host_label), style = MaterialTheme.typography.labelMedium)
-                Text(host.ifEmpty { preview.url }, style = MaterialTheme.typography.headlineSmall)
-                Text(preview.url, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
+                // A host and a URL are always LTR, whatever the layout (#1449).
+                Text(
+                    host.ifEmpty { preview.url },
+                    style = MaterialTheme.typography.headlineSmall.copy(textDirection = TextDirection.Ltr),
+                )
+                Text(
+                    preview.url,
+                    style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                    modifier = Modifier.padding(top = 8.dp),
+                )
                 for (warning in preview.check.warnings) {
                     Text(
                         warningText(warning, host),
@@ -80,9 +90,9 @@ private fun warningText(
         LinkWarning.MixedScript -> stringResource(R.string.link_warning_mixed_script)
         LinkWarning.LookalikeHost -> stringResource(R.string.link_warning_lookalike)
         is LinkWarning.TextHostMismatch ->
-            stringResource(R.string.link_warning_mismatch, isolate(warning.textHost), isolate(host))
+            stringResource(R.string.link_warning_mismatch, ltrIsolate(warning.textHost), ltrIsolate(host))
         LinkWarning.IpAddress -> stringResource(R.string.link_warning_ip)
-        LinkWarning.UserInfo -> stringResource(R.string.link_warning_userinfo, isolate(host))
+        LinkWarning.UserInfo -> stringResource(R.string.link_warning_userinfo, ltrIsolate(host))
         LinkWarning.Http -> stringResource(R.string.link_warning_http)
         LinkWarning.TooLong -> stringResource(R.string.link_warning_too_long)
     }
