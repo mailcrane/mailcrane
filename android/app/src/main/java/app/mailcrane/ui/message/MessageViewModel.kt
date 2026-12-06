@@ -115,6 +115,22 @@ sealed interface MessageEffect {
 
     /** The attachment couldn't be saved for opening. */
     data object AttachmentCantOpen : MessageEffect
+
+    /** Open the share sheet with the message's [subject] and plain [text], as the core gave them (#1407). */
+    data class Share(
+        val subject: String,
+        val text: String,
+    ) : MessageEffect
+
+    /**
+     * Print [document], the core's print document (#1407), in a job named after [subject]. [allowRemote] is what the
+     * reader allowed when it was asked for, so the print loads the same images the reader shows.
+     */
+    data class Print(
+        val document: String,
+        val subject: String,
+        val allowRemote: Boolean,
+    ) : MessageEffect
 }
 
 /**
@@ -502,6 +518,41 @@ class MessageViewModel
                         _state.value = kept ?: MessageState.Failed(e.kind)
                     }
                 }
+        }
+
+        /**
+         * Share (#1407): the core's subject and plain text, for the share sheet. Nothing when the body isn't there
+         * (any more) or the core fails: the menu offers it only for a downloaded body.
+         */
+        fun share() {
+            val id = messageId
+            viewModelScope.launch {
+                val shared =
+                    try {
+                        core.shareText(id)
+                    } catch (_: SyncFailure) {
+                        null
+                    } ?: return@launch
+                effects.post(MessageEffect.Share(shared.subject, shared.text))
+            }
+        }
+
+        /**
+         * Print (#1407): the core's print document, with remote images only if the reader shows them now. Nothing
+         * when the body isn't there (any more) or the core fails.
+         */
+        fun print() {
+            val ready = _state.value as? MessageState.Ready ?: return
+            val id = messageId
+            viewModelScope.launch {
+                val document =
+                    try {
+                        core.printDocument(id, ready.remoteAllowed)
+                    } catch (_: SyncFailure) {
+                        null
+                    } ?: return@launch
+                effects.post(MessageEffect.Print(document, ready.message.subject, ready.remoteAllowed))
+            }
         }
 
         /** The user tapped "Load remote images". Applies to this message only. */

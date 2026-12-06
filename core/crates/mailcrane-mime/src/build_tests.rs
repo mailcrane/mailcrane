@@ -313,6 +313,15 @@ fn dates_format_correctly() {
     assert_eq!(format_date(i64::MAX), "Fri, 31 Dec 9999 23:59:59 +0000");
 }
 
+/// #1407: the print header's date, the same text in every locale.
+#[test]
+fn iso_dates_are_utc_and_clamped() {
+    assert_eq!(format_iso_utc(0), "1970-01-01T00:00:00Z");
+    assert_eq!(format_iso_utc(951_782_400 + 3_723), "2000-02-29T01:02:03Z");
+    assert_eq!(format_iso_utc(-5), "1970-01-01T00:00:00Z");
+    assert_eq!(format_iso_utc(i64::MAX), "9999-12-31T23:59:59Z");
+}
+
 #[test]
 fn base64_matches_rfc_4648_vectors() {
     let cases = [

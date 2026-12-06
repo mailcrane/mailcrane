@@ -734,6 +734,13 @@ class UniffiMailboxCore(
 
     override fun closeMessage(messageId: Long) = closeMessage(dbPath, messageId)
 
+    override suspend fun shareText(messageId: Long): ShareText? = withContext(io) { shareText(dbPath, messageId) }
+
+    override suspend fun printDocument(
+        messageId: Long,
+        allowRemote: Boolean,
+    ): String? = withContext(io) { printDocument(dbPath, messageId, allowRemote) }
+
     override suspend fun listFolders(accountId: Long): List<FolderSummary> =
         withContext(io) { listFolders(dbPath, accountId) }
 

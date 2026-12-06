@@ -122,6 +122,22 @@ interface MessageCore {
     ): InlinePart?
 
     /**
+     * The subject and plain text the reader's Share sends (#1407): the core cleans and cuts them. Null when the body
+     * isn't downloaded or the message is gone. Reads only the database. @throws SyncFailure
+     */
+    suspend fun shareText(messageId: Long): ShareText? = null
+
+    /**
+     * The message as one document for the reader's Print (#1407): the reader's own sanitised document, remote images
+     * only when [allowRemote] (or the sender is trusted), with a header block on top. Null when the body isn't
+     * downloaded or the message is gone. Reads only the database. @throws SyncFailure
+     */
+    suspend fun printDocument(
+        messageId: Long,
+        allowRemote: Boolean,
+    ): String? = null
+
+    /**
      * The message left the screen (#1514): the core drops the decrypted copy it keeps while an encrypted
      * message is read, so its images and attachments aren't each decrypted again. Blocking but short;
      * harmless for a message that isn't kept.
