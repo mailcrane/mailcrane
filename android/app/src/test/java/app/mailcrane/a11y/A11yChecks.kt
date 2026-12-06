@@ -10,6 +10,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import app.mailcrane.ui.folders.ShownAddressLayout
 import java.text.BreakIterator
 
 /** The smallest touch target allowed, per Material and WCAG 2.2 target size guidance (M6-01). */
@@ -78,6 +79,8 @@ fun ComposeContentTestRule.assertAccessible(
         }
         val layouts = mutableListOf<TextLayoutResult>()
         c.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
+        // An account address keeps its layout apart from its plain-text semantics (#1338).
+        c.getOrNull(ShownAddressLayout)?.invoke()?.let(layouts::add)
         if (layouts.any(::cutOff)) problems += "text cut off: ${node.describe()}"
         // Clipped sideways (#1050). An ellipsis is on purpose (one-line subjects and senders) and isn't counted in
         // either direction.

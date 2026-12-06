@@ -7,6 +7,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -28,6 +29,7 @@ import app.mailcrane.ui.compose.RecipientFieldState
 import app.mailcrane.ui.compose.RecipientSuggestions
 import app.mailcrane.ui.compose.fromChoicesOf
 import app.mailcrane.ui.folders.FolderDrawer
+import app.mailcrane.ui.folders.ShownAddressLayout
 import app.mailcrane.ui.search.SearchChipActions
 import app.mailcrane.ui.search.SearchChips
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -221,10 +223,12 @@ class BidiDirectionTest {
     }
 
     private fun layoutOf(node: SemanticsNodeInteraction): TextLayoutResult {
+        val config = node.fetchSemanticsNode().config
+        // An account address in the drawer or the search menu is an AddressText, which gives its layout under its
+        // own key (#1338).
+        config.getOrNull(ShownAddressLayout)?.let { return it()!! }
         val results = mutableListOf<TextLayoutResult>()
-        node
-            .fetchSemanticsNode()
-            .config[SemanticsActions.GetTextLayoutResult]
+        config[SemanticsActions.GetTextLayoutResult]
             .action!!
             .invoke(results)
         return results.single()

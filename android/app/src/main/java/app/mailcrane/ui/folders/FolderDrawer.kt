@@ -16,15 +16,22 @@ import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
@@ -92,8 +99,9 @@ fun FolderDrawer(
                 items(items = accounts, key = { "account-${it.id}" }) { account ->
                     NavigationDrawerItem(
                         label = {
-                            Column {
-                                Text(account.email, maxLines = 1, style = ltrDirection())
+                            // Padding, so a wrapped address grows the row past its 56 dp minimum (#1338).
+                            Column(Modifier.padding(vertical = 8.dp)) {
+                                AddressText(account.email)
                                 // Its sign-in expired (#663): the inbox shows the way back.
                                 if (account.needsSignIn) {
                                     Text(
@@ -275,3 +283,52 @@ private fun unreadBadge(count: UInt): String =
     } else {
         stringResource(R.string.folder_unread_count, count.toInt())
     }
+
+/**
+ * [email] with a zero-width space (U+200B) after its last `@` and before each `.` of the domain, so a long address
+ * wraps there rather than mid-word (#1338): `a@b.example.org` becomes `a@\u200Bb\u200B.example\u200B.org`.
+ * The last `@` only, since a quoted local part may hold one. An address with no `@` comes back unchanged. Only
+ * ASCII positions get a space, so a surrogate pair is never split.
+ */
+internal fun breakableAddress(email: String): String {
+    val at = email.lastIndexOf('@')
+    if (at < 0) return email
+    val domain = email.substring(at + 1).replace(".", "\u200B.")
+    return email.substring(0, at + 1) + "\u200B" + domain
+}
+
+/**
+ * An account address that wraps at its `@` and dots up to three lines, then ends in an ellipsis, never a silent cut
+ * (#1338). TalkBack reads the plain address, without the zero-width spaces; tests read the layout through
+ * [ShownAddressLayout].
+ */
+@Composable
+internal fun AddressText(
+    email: String,
+    modifier: Modifier = Modifier,
+) {
+    val shown = remember(email) { breakableAddress(email) }
+    // Not state: the semantics read it on demand, so a new layout needs no recomposition.
+    val laidOut = remember { arrayOfNulls<TextLayoutResult>(1) }
+    Text(
+        text = shown,
+        // Balanced lines: `fixtures@` over `example.org` rather than `fixtures@example` over `.org`; left to right
+        // in an RTL layout too, as an address always is (#1449).
+        style = ltrDirection().merge(TextStyle(lineBreak = LineBreak.Heading)),
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis,
+        onTextLayout = { laidOut[0] = it },
+        modifier =
+            modifier.clearAndSetSemantics {
+                text = AnnotatedString(email)
+                this[ShownAddressLayout] = { laidOut[0] }
+            },
+    )
+}
+
+/**
+ * The laid-out address of an [AddressText], for tests and the accessibility checks. Not `GetTextLayoutResult`: its
+ * offsets are those of the zero-width-spaced text, not of the plain address the semantics give, so a service asking
+ * for a character's bounds would get the wrong one.
+ */
+internal val ShownAddressLayout = SemanticsPropertyKey<() -> TextLayoutResult?>("ShownAddressLayout")
