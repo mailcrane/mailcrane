@@ -467,14 +467,19 @@ private fun FromPicker(
     onSelect: (FromChoice) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    // Identities sit under their account's name when there is more than one account to tell apart (#1661).
-    val grouped = choices.distinctBy { it.accountId }.size > 1 && choices.any { it.identity != null }
+    val shown =
+        when {
+            selected == null -> ""
+            fromNeedsAccount(choices, selected) ->
+                stringResource(R.string.compose_from_in_account, selected.label, selected.group)
+            else -> selected.label
+        }
     ExposedDropdownMenuBox(
         expanded = expanded,
         onExpandedChange = { if (enabled) expanded = it },
     ) {
         TextField(
-            value = selected?.label.orEmpty(),
+            value = shown,
             onValueChange = {},
             readOnly = true,
             enabled = enabled,
@@ -487,11 +492,10 @@ private fun FromPicker(
         )
         ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             choices.forEachIndexed { i, choice ->
-                val heads =
-                    grouped && choice.identity != null && choices.getOrNull(i - 1)?.accountId != choice.accountId
-                if (heads) {
+                // Lines sit under their account's name when there is more than one account to tell apart (#1661).
+                fromHeadingAt(choices, i)?.let { heading ->
                     Text(
-                        choice.group,
+                        heading,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).semantics { heading() },

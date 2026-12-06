@@ -406,6 +406,10 @@ class OutboxViewModelTest {
         assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "missing_credentials")))
         assertTrue(canRetry(entry(1, OutboxEntryState.NOT_SAVED)))
         assertFalse(canRetry(entry(1, OutboxEntryState.FAILED, "no_server")))
+        // #1680 review: an unusable sender keeps Retry (on IMAP, the account's address is fixed in settings); a From
+        // with no key to sign as fails the same way until the message is edited.
+        assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "invalid_sender")))
+        assertFalse(canRetry(entry(1, OutboxEntryState.FAILED, "no_key_for_alias")))
         assertFalse(canRetry(entry(1, OutboxEntryState.QUEUED, "network", 1u)))
         // A server that can't be reached stays queued, to be tried again.
         assertEquals(

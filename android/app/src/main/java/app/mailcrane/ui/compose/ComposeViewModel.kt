@@ -263,8 +263,15 @@ data class ComposeUiState(
         // A draft with only a file is kept too (#1554 review).
         get() = hasText || attachments.isNotEmpty()
 
+    // The identity's own Bcc entries aren't typed content (#1680 review): a new message with only them is empty.
     private val hasText: Boolean
-        get() = !to.isEmpty || !cc.isEmpty || !bcc.isEmpty || subject.isNotBlank() || body.isNotBlank()
+        get() =
+            !to.isEmpty ||
+                !cc.isEmpty ||
+                bcc.input.isNotBlank() ||
+                bcc.chips.any { bccKey(it) !in identityBcc } ||
+                subject.isNotBlank() ||
+                body.isNotBlank()
 
     /** The From picker's lines (#1661): each account that can send, or each of its identities, grouped by account. */
     val fromChoices: List<FromChoice>
@@ -394,29 +401,38 @@ class ComposeViewModel
                     val kept = if (next != s.fromAccountId) s.withIdentity(next, null) else s
                     kept.copy(accounts = accounts, fromAccountId = next)
                 }
-                // Each account's identities for the picker, read again each time the screen opens, so one added,
-                // renamed or removed on the server since shows (#1661).
-                accounts.forEach { identitiesOf(it.id, refresh = true) }
                 // A fallback is a change of From too (#449 review): the fallback account's signature goes in
                 // through the same latest-wins lookup, and the removed account's late result is dropped. A draft
-                // or reply still loading sets From itself.
+                // or reply still loading sets From itself. Decided before the identities are read below, so a From
+                // picked or loaded during that read isn't taken for a fallback and reset (#1680 review).
                 val now = _state.value
                 val fellBack = now.fromAccountId
                 if (fellBack != null && fellBack != before && now.signatureAdded && !now.loadingContent) {
-                    lookUpSignature(fellBack, pickDefault = true)
+                    // A prefill (a message to a machine) still gets no signature, only the default identity; as
+                    // above, a prefill is any message with one that isn't a draft.
+                    if (prefill != null && draft == null) {
+                        pickDefaultIdentity(fellBack)
+                    } else {
+                        lookUpSignature(fellBack, pickDefault = true)
+                    }
                 }
+                // Each account's identities for the picker, read again each time the screen opens, so one added,
+                // renamed or removed on the server since shows (#1661).
+                accounts.forEach { identitiesOf(it.id, refresh = true) }
             }
         }
 
         /**
          * [accountId]'s identities (#1661), read from the core once and kept in the state for the picker; with
-         * [refresh], read again. One that can't be read gives none: the message is sent from the account's address.
+         * [refresh], read again. A read that fails keeps the last list read and isn't kept itself, so the next one
+         * tries again (#1680 review); with none read yet, the message is sent from the account's address.
          */
         private suspend fun identitiesOf(
             accountId: Long,
             refresh: Boolean = false,
         ): List<IdentitySummary> {
-            if (!refresh) _state.value.identities[accountId]?.let { return it }
+            val known = _state.value.identities[accountId]
+            if (!refresh && known != null) return known
             val list =
                 try {
                     core.listIdentities(accountId)
@@ -424,7 +440,7 @@ class ComposeViewModel
                     throw e
                 } catch (e: Exception) {
                     runCatching { Log.w(CoreLog.TAG, "compose: no identities for account $accountId") }
-                    emptyList()
+                    return known.orEmpty()
                 }
             _state.update { it.copy(identities = it.identities + (accountId to list)) }
             return list
@@ -1470,7 +1486,13 @@ class ComposeViewModel
                     when (which) {
                         RecipientField.TO -> s.copy(to = change(s.to))
                         RecipientField.CC -> s.copy(cc = change(s.cc))
-                        RecipientField.BCC -> s.copy(bcc = change(s.bcc))
+                        RecipientField.BCC -> {
+                            val bcc = change(s.bcc)
+                            // A chip the user removed or took back to edit is no longer the identity's: typed in again,
+                            // it is the user's own and stays on a switch (#1680 review).
+                            val present = bcc.chips.map(::bccKey).toSet()
+                            s.copy(bcc = bcc, identityBcc = s.identityBcc intersect present)
+                        }
                     }
                 // The "some addresses aren't valid" banner goes once every address is valid (#1461), rather than at
                 // the next Send: chips and anything typed, so a bad chip put back as text keeps it until fixed.
@@ -1543,6 +1565,8 @@ internal fun SendFailure.toComposeError(): ComposeError =
         // come back; the security controls bring their own messages.
         is SendFailure.MissingKeys, is SendFailure.NoOwnKey, is SendFailure.KeyUnavailable ->
             ComposeError.UNEXPECTED
+        // Can't come back yet either; mapped for when signing as an alias lands (#1677), with words that point
+        // only at the From picker, the one control compose has for it.
         is SendFailure.NoKeyForAlias -> ComposeError.NO_KEY_FOR_ALIAS
     }
 

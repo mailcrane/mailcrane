@@ -232,7 +232,17 @@ class ComposeViewModelTest {
         /** The identity a reply starts as (#1661), as the core picks it from the original's recipients. */
         var replyIdentity: ComposeIdentity? = null
 
-        override suspend fun listIdentities(accountId: Long): List<IdentitySummary> = identities[accountId].orEmpty()
+        /** Reading identities fails (#1680 review), as a transient network error would. */
+        var identitiesFail = false
+
+        /** Reading identities waits for this (#1680 review), as a slow database read would. */
+        var identitiesGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun listIdentities(accountId: Long): List<IdentitySummary> {
+            identitiesGate?.await()
+            if (identitiesFail) throw IllegalStateException("offline")
+            return identities[accountId].orEmpty()
+        }
 
         override suspend fun defaultIdentity(accountId: Long): ComposeIdentity? = defaultIdentities[accountId]
 
@@ -2497,6 +2507,167 @@ class ComposeViewModelTest {
         assertEquals(2L, s.fromAccountId)
         assertNull(s.identity)
         assertTrue(s.bcc.chips.isEmpty())
+    }
+
+    @Test
+    fun aBccTheUserRemovesAndTypesAgainIsTheirsOnASwitch() {
+        // #1680 review (blocking): removing the identity's Bcc chip makes it no longer the identity's, so the same
+        // address typed again by hand stays when the identity changes.
+        val vm = started(identityCore())
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        assertEquals(
+            listOf("log@example.org"),
+            vm.state.value.bcc.chips
+                .map { it.text },
+        )
+        vm.removeRecipient(RecipientField.BCC, 0)
+        vm.onRecipientInput(RecipientField.BCC, "log@example.org,")
+        vm.onFromChoice(vm.state.value.fromChoices[0])
+        assertEquals(annId, vm.state.value.identity)
+        assertEquals(
+            "typed by hand, kept",
+            listOf("log@example.org"),
+            vm.state.value.bcc.chips
+                .map { it.text },
+        )
+    }
+
+    @Test
+    fun aBccChipTakenBackToEditIsTheUsersOnASwitch() {
+        // #1680 review: Backspace puts the chip back as text; committed again, it is the user's own.
+        val vm = started(identityCore())
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        vm.editLastRecipient(RecipientField.BCC)
+        assertTrue(
+            vm.state.value.identityBcc
+                .isEmpty(),
+        )
+        vm.commitRecipient(RecipientField.BCC)
+        vm.onFromChoice(vm.state.value.fromChoices[0])
+        assertEquals(
+            listOf("log@example.org"),
+            vm.state.value.bcc.chips
+                .map { it.text },
+        )
+    }
+
+    @Test
+    fun aFailedIdentityReadKeepsTheLastList() {
+        // #1680 review: one transient failure on reopening the screen doesn't empty the picker.
+        val core = identityCore()
+        val vm = started(core)
+        val before = vm.state.value.fromChoices
+        assertEquals(2, before.size)
+        core.identitiesFail = true
+        vm.start(1)
+        assertEquals(before, vm.state.value.fromChoices)
+        assertEquals(annId, vm.state.value.identity)
+    }
+
+    @Test
+    fun aPrefillThatFallsBackToAnotherAccountGetsItsIdentityButNoSignature() {
+        // #1680 review: account 1 is gone, so From falls back to account 2; a message to a machine still gets no
+        // signature there, only the default identity.
+        val core =
+            identityCore(account = 2).apply {
+                accounts = listOf(AccountSummary(2, "bo@example.net", "Bo"))
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe"))
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertEquals(annId, s.identity)
+        assertEquals("", s.body)
+        assertNull(s.signature)
+    }
+
+    @Test
+    fun aFromPickedWhileIdentitiesAreReadStaysAfterAFallback() {
+        // #1680 review: From falls back to account 2 and the identities are still being read; the identity the user
+        // picks meanwhile isn't reset to the default when the read ends.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            identityCore(account = 2).apply {
+                accounts = listOf(AccountSummary(2, "bo@example.net", "Bo"))
+                identitiesGate = gate
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1)
+        assertEquals(2L, vm.state.value.fromAccountId)
+        vm.onFromChoice(FromChoice(2, adminId, "Admin <admin@example.org>", "Bo"))
+        gate.complete(Unit)
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertEquals(adminId, s.identity)
+    }
+
+    @Test
+    fun aReplyWithAPrefillThatFallsBackGetsNoSignature() {
+        // #1680 review: start() treats a message with a prefill as one, reply or not; so does the fallback.
+        val core =
+            identityCore(account = 2).apply {
+                accounts = listOf(AccountSummary(2, "bo@example.net", "Bo"))
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(
+            1,
+            reply = ReplyRequest(7, ReplyKind.REPLY, "On Monday Ann wrote:"),
+            prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe"),
+        )
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertEquals(annId, s.identity)
+        assertNull(s.signature)
+    }
+
+    @Test
+    fun aNewMessageWithOnlyItsIdentitysBccClosesWithoutADraft() {
+        // #1680 review: the default identity's Bcc isn't typed content.
+        val core =
+            FakeCore().apply {
+                identities = mapOf(1L to listOf(identity(adminId, "Admin", bcc = listOf("log@example.org"))))
+                defaultIdentities = mapOf(1L to adminId)
+            }
+        val vm = started(core)
+        assertEquals(
+            listOf("log@example.org"),
+            vm.state.value.bcc.chips
+                .map { it.email },
+        )
+        vm.requestClose()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertTrue(core.drafts.isEmpty())
+    }
+
+    @Test
+    fun everyAccountGetsAHeadingOnceIdentitiesAreGrouped() {
+        // #1680 review: an IMAP account after a JMAP one has its own heading, not the JMAP account's.
+        val jmap = AccountSummary(1, "ann@example.org", "Ann")
+        val imap = AccountSummary(2, "bo@example.net", "Bo")
+        val stored = identityCore().identities
+        val choices = fromChoicesOf(listOf(jmap, imap), stored, null, null)
+        assertEquals(listOf(1L, 1L, 2L), choices.map { it.accountId })
+        assertEquals(
+            listOf("Ann <ann@example.org>", null, "Bo <bo@example.net>"),
+            choices.indices.map { fromHeadingAt(choices, it) },
+        )
+        // Accounts alone, without identities: no headings, as before.
+        val plain = fromChoicesOf(listOf(jmap, imap), emptyMap(), null, null)
+        assertEquals(listOf(null, null), plain.indices.map { fromHeadingAt(plain, it) })
+    }
+
+    @Test
+    fun theClosedFromFieldNamesTheAccountWhenALabelRepeats() {
+        // #1680 review: the same identity label in two accounts; the closed field says which one sends.
+        val one = AccountSummary(1, "ann@example.org", "Ann")
+        val two = AccountSummary(2, "bo@example.net", "Bo")
+        val ann = listOf(identity(annId, "Ann"), identity(adminId, "Admin"))
+        val choices = fromChoicesOf(listOf(one, two), mapOf(1L to ann, 2L to ann), null, null)
+        assertTrue(fromNeedsAccount(choices, choices[0]))
+        assertTrue("whatever the case", fromNeedsAccount(choices, choices[2].copy(label = "ANN <ann@example.org>")))
+        val single = fromChoicesOf(listOf(one, two), mapOf(1L to ann), null, null)
+        assertFalse(fromNeedsAccount(single, single[0]))
+        assertFalse(fromNeedsAccount(single, single[2]))
     }
 }
 

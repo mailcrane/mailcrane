@@ -85,6 +85,29 @@ internal fun selectedFromOf(
     return FromChoice(account.id, identity, identity?.email ?: group, group)
 }
 
+/**
+ * The account heading above line [index] of the From picker, or null for none. Once any account lists identities and
+ * there is more than one account, every account's first line gets one, so a line without identities (an IMAP
+ * account) never reads as one of the account above it (#1680 review).
+ */
+internal fun fromHeadingAt(
+    choices: List<FromChoice>,
+    index: Int,
+): String? {
+    val choice = choices.getOrNull(index) ?: return null
+    val grouped = choices.distinctBy { it.accountId }.size > 1 && choices.any { it.identity != null }
+    return choice.group.takeIf { grouped && choices.getOrNull(index - 1)?.accountId != choice.accountId }
+}
+
+/**
+ * Whether the closed From field must name [selected]'s account too: a line in another account reads the same, so the
+ * label alone doesn't say which account sends (#1680 review).
+ */
+internal fun fromNeedsAccount(
+    choices: List<FromChoice>,
+    selected: FromChoice,
+): Boolean = choices.any { it.accountId != selected.accountId && it.label.equals(selected.label, ignoreCase = true) }
+
 /** A Bcc entry's address, for matching an identity's entries: ignoring case. */
 internal fun bccKey(c: RecipientChip): String = c.email.ifBlank { c.text }.lowercase()
 
