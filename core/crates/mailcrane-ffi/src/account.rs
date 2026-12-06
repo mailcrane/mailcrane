@@ -1267,6 +1267,93 @@ mod tests {
         assert_eq!(saved.expose(), b"s3cret-value");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn update_servers_moves_a_password_account_through_the_ffi() {
+        // #1460: a port and security change with no password typed is
+        // checked with the stored one and saved; a host change with no
+        // password is refused before any connection, and changes nothing.
+        use crate::sync::{CoreEvent, CoreEventListener, SyncEngine};
+        use mailcrane_core::secrets::SecretKey;
+        struct Quiet;
+        impl CoreEventListener for Quiet {
+            fn on_event(&self, _event: CoreEvent) {}
+        }
+        use mailcrane_testkit::{FakeImap, FakeSmtp};
+        let imap = FakeImap::builder()
+            .user("alice@example.org", "s3cret-value")
+            .start()
+            .await
+            .expect("fake imap");
+        let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+        let secrets = mailcrane_testkit::MemorySecretStore::new();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("mailcrane.sqlite");
+        let db_path = db_path.to_str().expect("utf-8 path");
+        let mut config = config();
+        config.imap = ServerConfig {
+            host: "localhost".into(),
+            port: u32::from(imap.starttls_addr().port()),
+            security: ConnectionSecurity::StartTls,
+        };
+        config.smtp = ServerConfig {
+            host: "localhost".into(),
+            port: u32::from(smtp.addr().port()),
+            security: ConnectionSecurity::Tls,
+        };
+        let options = core::SetupOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+        };
+        let smtp_config = config.smtp.clone();
+        let id = add_with(db_path, &secrets, config, "s3cret-value".into(), &options)
+            .await
+            .expect("account added");
+        let account = mailcrane_store::AccountId(id);
+        let store = Store::open(db_path).expect("store");
+        let engine = SyncEngine::new(db_path.to_owned(), std::sync::Arc::new(Quiet));
+        // The fake servers run on this runtime's other worker meanwhile.
+        let update = |imap, smtp| {
+            tokio::task::block_in_place(|| {
+                engine.update_account_servers_using(&secrets, id, imap, smtp, None, &options)
+            })
+        };
+        let tls = ServerConfig {
+            host: "localhost".into(),
+            port: u32::from(imap.addr().port()),
+            security: ConnectionSecurity::Tls,
+        };
+
+        update(tls.clone(), smtp_config.clone()).expect("moved to IMAP over TLS");
+        let row = store.get_account(account).expect("read").expect("row");
+        assert_eq!(
+            (row.details.imap_port, row.details.imap_security),
+            (imap.addr().port(), mailcrane_store::Security::Tls)
+        );
+        let saved = secrets
+            .get(&SecretKey::account_password(id))
+            .expect("read")
+            .expect("kept");
+        assert_eq!(saved.expose(), b"s3cret-value");
+
+        let logins = imap.connections_accepted();
+        let elsewhere = ServerConfig {
+            host: "127.0.0.1".into(),
+            ..tls.clone()
+        };
+        assert_eq!(
+            update(elsewhere, smtp_config),
+            Err(AddAccountError::Invalid {
+                errors: vec![FieldError {
+                    field: Field::Password,
+                    problem: FieldProblem::Empty,
+                }]
+            })
+        );
+        assert_eq!(imap.connections_accepted(), logins, "no connection");
+        let row = store.get_account(account).expect("read").expect("row");
+        assert_eq!(row.details.imap_host, "localhost");
+    }
+
     #[tokio::test]
     async fn a_refused_setup_reports_the_servers_alert_beside_the_error() {
         // #885: the outcome carries the error and the sanitised [ALERT] words apart;

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !done() {
         assert!(started.elapsed() < HANG_GUARD, "{what}: not done");
@@ -22,7 +22,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn fake(runtime: &tokio::runtime::Runtime, user: &str) -> FakeImap {
+pub(super) fn fake(runtime: &tokio::runtime::Runtime, user: &str) -> FakeImap {
     runtime.block_on(async {
         FakeImap::builder()
             .user(user, "pw")
@@ -34,7 +34,7 @@ fn fake(runtime: &tokio::runtime::Runtime, user: &str) -> FakeImap {
 }
 
 /// An IMAP account on `imap` with its inbox, and its password in `platform`.
-fn add_account(
+pub(super) fn add_account(
     store: &Store,
     imap: &FakeImap,
     user: &str,
@@ -79,7 +79,7 @@ fn add_account(
 
 /// An engine with quick back-off, so a loop that kept retrying would show
 /// within the test.
-fn engine(path: &str, imap: &FakeImap, collect: Arc<Collect>) -> Arc<SyncEngine> {
+pub(super) fn engine(path: &str, imap: &FakeImap, collect: Arc<Collect>) -> Arc<SyncEngine> {
     let mut engine = SyncEngine::new(path.to_owned(), collect);
     let config = &mut Arc::get_mut(&mut engine)
         .expect("only reference")
@@ -92,7 +92,7 @@ fn engine(path: &str, imap: &FakeImap, collect: Arc<Collect>) -> Arc<SyncEngine>
     engine
 }
 
-fn commands(runtime: &tokio::runtime::Runtime, imap: &FakeImap, name: &str) -> usize {
+pub(super) fn commands(runtime: &tokio::runtime::Runtime, imap: &FakeImap, name: &str) -> usize {
     runtime
         .block_on(imap.received_commands())
         .iter()

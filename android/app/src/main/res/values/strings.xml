@@ -889,7 +889,7 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="account_page_rules_unknown">See this account’s rules</string>
     <string name="account_page_server_header">Server settings</string>
     <string name="account_page_server_summary">The servers this account connects to</string>
-    <string name="account_page_server_read_only">These are the settings the account was added with. They can’t be changed here.</string>
+    <string name="account_page_server_read_only">A JMAP account’s server comes from its session address, which can’t be changed here.</string>
     <string name="account_page_server_incoming_imap">Incoming mail (IMAP)</string>
     <string name="account_page_server_incoming_jmap">Mail server (JMAP)</string>
     <string name="account_page_server_outgoing">Outgoing mail (SMTP)</string>

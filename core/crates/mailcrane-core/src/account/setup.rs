@@ -158,7 +158,7 @@ pub enum IncomingServer<'a> {
 }
 
 /// Host names and URLs compared ignoring case and a trailing dot.
-fn same_server(a: &str, b: &str) -> bool {
+pub(crate) fn same_server(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.trim().trim_end_matches('.').to_lowercase();
     norm(a) == norm(b)
 }
@@ -172,6 +172,18 @@ pub fn ensure_not_added(
     username: &str,
     email: &str,
 ) -> Result<(), AddAccountError> {
+    ensure_not_added_except(store, server, username, email, None)
+}
+
+/// [`ensure_not_added`], not counting account `except` (#1460): an account
+/// moved to new servers is never a duplicate of itself.
+pub fn ensure_not_added_except(
+    store: &Store,
+    server: IncomingServer<'_>,
+    username: &str,
+    email: &str,
+    except: Option<AccountId>,
+) -> Result<(), AddAccountError> {
     let same = |a: &str, b: &str| {
         !a.trim().is_empty() && a.trim().to_lowercase() == b.trim().to_lowercase()
     };
@@ -179,6 +191,9 @@ pub fn ensure_not_added(
         .list_accounts()
         .map_err(|_| AddAccountError::SaveFailed)?;
     for account in accounts {
+        if Some(account.id) == except {
+            continue;
+        }
         let d = &account.details;
         if !(same(&d.username, username) || same(&d.email, email)) {
             continue;
@@ -559,7 +574,7 @@ async fn check_smtp(
 }
 
 /// The checked ports, once [`validate`] has passed.
-fn ports(config: &ManualAccountConfig) -> Result<(u16, u16), AddAccountError> {
+pub(crate) fn ports(config: &ManualAccountConfig) -> Result<(u16, u16), AddAccountError> {
     let port = |value: u32, field| {
         u16::try_from(value).map_err(|_| {
             AddAccountError::Invalid(vec![FieldError {
@@ -679,7 +694,7 @@ pub fn save_oauth_account(
     }
 }
 
-fn store_security(security: Security) -> mailcrane_store::Security {
+pub(crate) fn store_security(security: Security) -> mailcrane_store::Security {
     match security {
         Security::Tls => mailcrane_store::Security::Tls,
         Security::StartTls => mailcrane_store::Security::Starttls,
