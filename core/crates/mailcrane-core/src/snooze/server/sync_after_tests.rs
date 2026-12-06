@@ -257,8 +257,9 @@ async fn a_dropped_connection_in_a_folder_sync_ends_the_syncs() {
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("m.db");
     let (imap, store, account, _inbox, work) = Box::pin(two_due(&path)).await;
-    // The connection closes at Inbox's sync: the two wakes take 29 commands
-    // on this server (login included), then that sync's SELECT and SEARCH.
+    // The connection closes in Inbox's sync: the two wakes take 29 commands
+    // on this server (login included), the 30th is that sync's SELECT, and
+    // the connection drops at its SEARCH, the next command.
     // `report.woken` below checks the moves all ran first.
     let dropping = with_faults(&imap, vec![Fault::DropAfterCommands(30)]).await;
     let kinds = Kinds::default();
