@@ -922,13 +922,9 @@ fn get_message_with(
     };
     let flags = |parts: &[Listed], shown: Option<&str>| {
         mailcrane_mime::listed_in_order(
-            parts.iter().map(|l| {
-                (
-                    l.inline,
-                    l.content_id.as_deref(),
-                    l.info.mime_type.as_str(),
-                )
-            }),
+            parts
+                .iter()
+                .map(|l| (l.inline, l.content_id.as_deref(), l.info.mime_type.as_str())),
             shown,
         )
     };
@@ -2425,7 +2421,12 @@ b@example.net"
     #[test]
     fn the_folded_quote_shows_its_images_and_a_shared_id_shows_one() {
         let (_dir, path, folder) = setup();
-        let id = with_body(&path, folder, 1, &fixture("mime", "reply-chain-quoted-logo.eml"));
+        let id = with_body(
+            &path,
+            folder,
+            1,
+            &fixture("mime", "reply-chain-quoted-logo.eml"),
+        );
         let m = get_message(path.clone(), id, false).expect("message");
         assert!(m.attachments.is_empty(), "{:?}", m.attachments);
         let MessageBody::Html { quoted_html, .. } = &m.body else {
@@ -2437,7 +2438,12 @@ b@example.net"
             "the logo is in the folded quote: {quoted_html:?}"
         );
 
-        let id = with_body(&path, folder, 2, &fixture("mime", "inline-cid-duplicate.eml"));
+        let id = with_body(
+            &path,
+            folder,
+            2,
+            &fixture("mime", "inline-cid-duplicate.eml"),
+        );
         let names: Vec<String> = get_message(path.clone(), id, false)
             .expect("message")
             .attachments
