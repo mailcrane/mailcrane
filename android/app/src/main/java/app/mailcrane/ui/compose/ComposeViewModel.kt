@@ -722,7 +722,7 @@ class ComposeViewModel
                     val account = _state.value.fromAccountId
                     val past =
                         core.suggestContacts(account, prefix, MAX_SUGGESTIONS).map {
-                            RecipientSuggestion(it.name, it.email)
+                            RecipientSuggestion(it.name, it.email, shownEmail = it.shownEmail)
                         }
                     val device = deviceContacts.search(prefix, MAX_SUGGESTIONS)
                     val merged = mergeSuggestions(past, device, MAX_SUGGESTIONS)
