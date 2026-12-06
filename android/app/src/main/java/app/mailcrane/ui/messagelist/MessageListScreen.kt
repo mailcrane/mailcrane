@@ -596,12 +596,19 @@ private fun Messages(
                                     left = swipe.left,
                                     a11yLabel = { swipeA11yLabel(it, message) },
                                     onSwipe = { swipe.onSwipe(message, it) },
-                                ) {
+                                ) { swipeActions ->
                                     MessageRow(
                                         message = message,
                                         now = now,
                                         locale = locale,
-                                        modifier = Modifier.selectable(message.id, state, selection, onOpenMessage),
+                                        modifier =
+                                            Modifier.selectable(
+                                                message.id,
+                                                state,
+                                                selection,
+                                                onOpenMessage,
+                                                swipeActions,
+                                            ),
                                         selecting = state.selecting,
                                         selected = message.id in state.selectedMessages,
                                         onAvatarClick = { selection.onToggleMessage(message.id) },
@@ -644,12 +651,12 @@ private fun ThreadItem(
             left = swipe.left,
             a11yLabel = { swipeA11yLabel(it, single) },
             onSwipe = { swipe.onSwipe(single, it) },
-        ) {
+        ) { swipeActions ->
             MessageRow(
                 message = single,
                 now = now,
                 locale = locale,
-                modifier = Modifier.selectable(single.id, state, selection, onOpenMessage),
+                modifier = Modifier.selectable(single.id, state, selection, onOpenMessage, swipeActions),
                 selecting = state.selecting,
                 selected = single.id in state.selectedMessages,
                 onAvatarClick = { selection.onToggleMessage(single.id) },
@@ -662,7 +669,7 @@ private fun ThreadItem(
             a11yLabel = { threadSwipeA11yLabel(it, thread) },
             onSwipe = { swipe.onSwipeThread(thread, it) },
             keepAway = { state.deleteForGoodThread == thread.threadId },
-        ) {
+        ) { swipeActions ->
             ThreadRow(
                 thread = thread,
                 newest = byId[thread.newestMessageId],
@@ -675,7 +682,13 @@ private fun ThreadItem(
                         else -> onOpenThread(thread.threadId, thread.subject)
                     }
                 },
-                modifier = Modifier.selectionSemantics(RowTarget.Thread(thread.threadId), state.selecting, selection),
+                modifier =
+                    Modifier.selectionSemantics(
+                        RowTarget.Thread(thread.threadId),
+                        state.selecting,
+                        selection,
+                        swipeActions,
+                    ),
                 selecting = state.selecting,
                 selected = thread.threadId in state.selectedThreads,
                 onAvatarClick = { selection.onToggleThread(thread.threadId) },
@@ -695,33 +708,41 @@ private fun Modifier.selectable(
     state: MessageListState,
     selection: SelectionHandlers,
     onOpenMessage: (Long) -> Unit,
+    swipeActions: List<CustomAccessibilityAction>,
 ): Modifier =
     clickable { if (state.selecting) selection.onToggleMessage(messageId) else onOpenMessage(messageId) }
-        .selectionSemantics(RowTarget.Message(messageId), state.selecting, selection)
+        .selectionSemantics(RowTarget.Message(messageId), state.selecting, selection, swipeActions)
 
 /**
  * What TalkBack offers a row for selection (#554), since the long-press and drag are the list's: "Select"
  * as its long-press action before selection starts, then "Select to here", which selects every row from
- * the one last tapped to this one.
+ * the one last tapped to this one. The row's [swipeActions] go in the same list (#1459): a node keeps only
+ * the last `customActions` written to it.
  */
 @Composable
 private fun Modifier.selectionSemantics(
     target: RowTarget,
     selecting: Boolean,
     selection: SelectionHandlers,
+    swipeActions: List<CustomAccessibilityAction>,
 ): Modifier {
     val select = stringResource(R.string.message_select)
     val selectToHere = stringResource(R.string.message_select_to_here)
     return semantics {
-        if (selecting) {
-            customActions =
+        val toHere =
+            if (selecting) {
                 listOf(
                     CustomAccessibilityAction(selectToHere) {
                         selection.onSelectTo(target)
                         true
                     },
                 )
-        } else {
+            } else {
+                emptyList()
+            }
+        val actions = swipeActions + toHere
+        if (actions.isNotEmpty()) customActions = actions
+        if (!selecting) {
             onLongClick(select) {
                 when (target) {
                     is RowTarget.Message -> selection.onToggleMessage(target.id)
@@ -817,7 +838,10 @@ internal fun swipeRemovesRow(action: SwipeAction): Boolean =
 internal const val SWIPE_REMOVE_TIMEOUT_MS = 3_000L
 
 /**
- * A row that runs the swipe settings' actions, with the same actions in TalkBack's actions menu. The list
+ * A row that runs the swipe settings' actions, with the same actions in TalkBack's actions menu. [content]
+ * gets them and puts them on the row's own node, the one TalkBack focuses (its click, or for Settings'
+ * sample its description), with [swipeActions] or in one list with its other actions: on this wrapper,
+ * which TalkBack never focuses, nobody could reach them (#1459). The list
  * changes when the core says so, never by itself. A row swiped to archive or delete stays swiped away until
  * then, and the rows below close the gap ([animateItem]); it used to spring back first and then vanish in
  * one frame (#341). If the list keeps it (the action failed), it comes back after [SWIPE_REMOVE_TIMEOUT_MS].
@@ -841,7 +865,7 @@ internal fun SwipeableRow(
      */
     onSwipeToward: ((startToEnd: Boolean) -> Unit)? = null,
     directionLabel: ((startToEnd: Boolean) -> String)? = null,
-    content: @Composable () -> Unit,
+    content: @Composable (swipeActions: List<CustomAccessibilityAction>) -> Unit,
 ) {
     // Not saved: material3's dismiss effect runs onDismiss whenever the state isn't Settled, so a row
     // restored mid-swipe (after rotation or process death) would run its action a second time (#466).
@@ -905,7 +929,6 @@ internal fun SwipeableRow(
         }
     SwipeToDismissBox(
         state = state,
-        modifier = Modifier.semantics { customActions = actions },
         enableDismissFromStartToEnd = right != SwipeAction.NONE,
         enableDismissFromEndToStart = left != SwipeAction.NONE,
         // Only a row at rest takes a swipe. material3 1.5.0 already disables dragging until the state is
@@ -923,9 +946,13 @@ internal fun SwipeableRow(
             SwipeBackground(action, state.dismissDirection)
         },
     ) {
-        Surface(color = MaterialTheme.colorScheme.surface) { content() }
+        Surface(color = MaterialTheme.colorScheme.surface) { content(actions) }
     }
 }
+
+/** A row's swipe actions on its own node (#1459); none leaves the node without a `customActions` key. */
+internal fun Modifier.swipeActions(actions: List<CustomAccessibilityAction>): Modifier =
+    if (actions.isEmpty()) this else semantics { customActions = actions }
 
 @Composable
 private fun SwipeBackground(
