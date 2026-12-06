@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.service.notification.StatusBarNotification
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -43,10 +44,17 @@ import javax.inject.Singleton
  */
 @Singleton
 class MailNotifier
-    @Inject
-    constructor(
-        @ApplicationContext private val context: Context,
+    @VisibleForTesting
+    internal constructor(
+        private val context: Context,
+        /** Posts a notification in place of the system, for tests (#1472); null posts for real. */
+        private val notifyHook: ((Int, android.app.Notification) -> Boolean)?,
     ) : NotificationShade {
+        @Inject
+        constructor(
+            @ApplicationContext context: Context,
+        ) : this(context, null)
+
         private val manager = NotificationManagerCompat.from(context)
 
         /** Whether notifications can be shown at all (the permission on Android 13+, and not blocked). */
@@ -334,13 +342,15 @@ class MailNotifier
         private fun notify(
             id: Int,
             notification: android.app.Notification,
-        ): Boolean =
-            try {
+        ): Boolean {
+            notifyHook?.let { return it(id, notification) }
+            return try {
                 manager.notify(id, notification)
                 true
             } catch (_: SecurityException) {
                 false
             }
+        }
 
         companion object {
             const val ACTION_ARCHIVE = "app.mailcrane.notify.ARCHIVE"
@@ -447,7 +457,7 @@ class MailNotifier
             // Message notifications use the message id; summaries live below zero.
             fun notificationId(messageId: Long): Int = (messageId and 0x3fffffff).toInt()
 
-            private fun summaryId(account: Long): Int = -1 - (account and 0x3fffffff).toInt()
+            internal fun summaryId(account: Long): Int = -1 - (account and 0x3fffffff).toInt()
 
             private fun groupKey(account: Long) = "app.mailcrane.mail.$account"
         }
