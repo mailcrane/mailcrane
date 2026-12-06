@@ -278,8 +278,9 @@ fn put_checked_password(
 /// OAuth, JMAP, local-only and missing accounts are refused before any
 /// secret is read or connection made. An unchanged config with no password
 /// is `Ok` with no connection. A new incoming host is a new mailbox: see
-/// [`Store::update_account_servers`]. The caller then reconnects the
-/// account (`SyncEngine::account_servers_changed` in the FFI).
+/// [`Store::update_account_servers`], whose folder resets this returns, to
+/// report with [`report_server_move`]. The FFI's `SyncEngine` runs the same
+/// three steps itself, saving while it holds the account's sync lock.
 pub async fn update_servers(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -288,16 +289,41 @@ pub async fn update_servers(
     smtp: crate::account::setup::ServerConfig,
     password: Option<&crate::secrets::Secret>,
     options: &crate::account::setup::SetupOptions,
-) -> Result<(), crate::account::setup::AddAccountError> {
+) -> Result<FolderResets, crate::account::setup::AddAccountError> {
     let Some(planned) = plan_server_move(store, secrets, account, imap, smtp, password)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    crate::account::setup::check_account(&planned.config, &planned.password, options).await?;
+    check_server_move(&planned, options).await?;
     save_server_move(store, secrets, &planned)
 }
 
-/// A server change [`update_servers`] checks and then saves (#1460).
-struct ServerMove {
+pub use mailcrane_store::FolderResets;
+
+/// Tells `listener` about the folders a server move reset, as a
+/// `UIDVALIDITY` reset is reported (#517): each folder changed, and each
+/// dropped action failed.
+pub fn report_server_move(
+    listener: &dyn crate::events::EventListener,
+    account: AccountId,
+    resets: FolderResets,
+) {
+    for (folder, dropped) in resets {
+        crate::actions::report_folder_reset(listener, account, folder, dropped);
+    }
+}
+
+/// Logs in to the new servers of `planned` as setup does (#1460). Nothing is
+/// saved.
+pub async fn check_server_move(
+    planned: &ServerMove,
+    options: &crate::account::setup::SetupOptions,
+) -> Result<(), crate::account::setup::AddAccountError> {
+    crate::account::setup::check_account(&planned.config, &planned.password, options).await
+}
+
+/// A server change [`update_servers`] checks and then saves (#1460): from
+/// [`plan_server_move`], to [`check_server_move`] and [`save_server_move`].
+pub struct ServerMove {
     account: AccountId,
     /// The stored account the check starts from. The save is refused if the
     /// row no longer holds its servers.
@@ -316,7 +342,7 @@ struct ServerMove {
 
 /// Everything [`update_servers`] decides before connecting: `None` if nothing
 /// changed. Reads a secret only for an eligible account whose hosts stay.
-fn plan_server_move(
+pub fn plan_server_move(
     store: &Store,
     secrets: &dyn SecretStore,
     account: AccountId,
@@ -407,12 +433,13 @@ fn plan_server_move(
 /// Saves a checked [`ServerMove`]: only if the account is still there with
 /// the servers the check started from (a removal or a second save during
 /// the check writes nothing, #1416). A typed password is written first and
-/// put back if the servers can't be.
-fn save_server_move(
+/// put back if the servers can't be. Returns the folders a new incoming
+/// server reset.
+pub fn save_server_move(
     store: &Store,
     secrets: &dyn SecretStore,
     planned: &ServerMove,
-) -> Result<(), crate::account::setup::AddAccountError> {
+) -> Result<FolderResets, crate::account::setup::AddAccountError> {
     use crate::account::setup::AddAccountError;
     let account = planned.account;
     let unchanged =
@@ -435,19 +462,19 @@ fn save_server_move(
         &planned.new,
         planned.new_incoming_server,
     );
-    if !matches!(saved, Ok(true)) {
+    let Ok(Some(resets)) = saved else {
         if let Some(before) = replaced {
             put_back_password(store, secrets, account, before);
         }
         return Err(AddAccountError::SaveFailed);
-    }
+    };
     // Saved: a sign-out is over. Not reported as a failure, which would say
     // nothing changed.
     if store.clear_sign_in_needed(account).is_err() {
         tracing::warn!(account = account.0, "couldn't clear the sign-out");
     }
     note_bare_rejection(store.cache_scope(), account, None);
-    Ok(())
+    Ok(resets)
 }
 
 /// Puts back the password a failed [`save_server_move`] replaced: the old

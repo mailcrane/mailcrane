@@ -325,6 +325,7 @@ impl Fixture {
             options,
         )
         .await
+        .map(drop)
     }
 }
 
@@ -442,7 +443,9 @@ async fn update_servers_a_refused_check_changes_nothing() -> R {
     let no_starttls = Servers::start(&[Fault::NoStartTls]).await;
     let refusing = Servers::start(&[Fault::RejectLogin]).await;
     // A port nothing listens on: the connection is refused at once.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
     let mut options = s.options();
     options
         .extra_root_certs
@@ -503,7 +506,10 @@ async fn update_servers_a_refused_check_changes_nothing() -> R {
         ),
     ];
     for (imap, smtp, password, expected) in cases {
-        assert_eq!(f.update(imap, smtp, password, &options).await, Err(expected));
+        assert_eq!(
+            f.update(imap, smtp, password, &options).await,
+            Err(expected)
+        );
         assert_eq!((f.details(), f.secrets.keys(), f.cached()), before);
         assert_eq!(f.secrets.password(f.id), Some(PASSWORD.as_bytes().to_vec()));
     }
@@ -620,7 +626,10 @@ async fn update_servers_an_account_removed_during_the_check_keeps_nothing() -> R
         save_server_move(&f.store, &f.secrets, &plan),
         Err(AddAccountError::SaveFailed)
     );
-    assert!(f.secrets.keys().is_empty(), "no password outlives the account");
+    assert!(
+        f.secrets.keys().is_empty(),
+        "no password outlives the account"
+    );
     Ok(())
 }
 
@@ -659,7 +668,11 @@ async fn update_servers_a_second_save_checked_against_stale_servers_writes_nothi
         Err(AddAccountError::SaveFailed)
     );
 
-    assert_eq!(f.details(), row(&s.imap_tls(), &s.smtp_tls()), "never a mix");
+    assert_eq!(
+        f.details(),
+        row(&s.imap_tls(), &s.smtp_tls()),
+        "never a mix"
+    );
     assert_eq!(f.secrets.password(f.id), Some(PASSWORD.as_bytes().to_vec()));
     Ok(())
 }
@@ -677,10 +690,7 @@ async fn update_servers_a_failed_secret_write_keeps_the_old_servers_and_password
     );
     assert_eq!(f.details(), row(&old_imap(), &old_smtp()));
     assert_eq!(f.cached(), (1, 1));
-    assert_eq!(
-        f.secrets.password(f.id),
-        Some(b"an-old-password".to_vec())
-    );
+    assert_eq!(f.secrets.password(f.id), Some(b"an-old-password".to_vec()));
     Ok(())
 }
 
@@ -699,7 +709,8 @@ async fn update_servers_a_failed_row_write_puts_the_old_password_back() -> R {
         assert!(Store::open(&path)
             .expect("store")
             .update_account_servers(id, &row(&old_imap(), &old_smtp()), &elsewhere, false)
-            .expect("write"));
+            .expect("write")
+            .is_some());
     }));
 
     assert_eq!(
@@ -708,10 +719,7 @@ async fn update_servers_a_failed_row_write_puts_the_old_password_back() -> R {
     );
     assert_eq!(f.details(), expected);
     assert_eq!(f.cached(), (1, 1));
-    assert_eq!(
-        f.secrets.password(f.id),
-        Some(b"an-old-password".to_vec())
-    );
+    assert_eq!(f.secrets.password(f.id), Some(b"an-old-password".to_vec()));
     Ok(())
 }
 

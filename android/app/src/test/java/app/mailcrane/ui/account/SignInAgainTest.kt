@@ -508,6 +508,7 @@ class SignInAgainTest {
                                 username = "ann",
                                 incoming = ServerConfig("imap.example.org", 993u, ConnectionSecurity.TLS),
                                 outgoing = null,
+                                localOnly = false,
                             )
                         } else {
                             null

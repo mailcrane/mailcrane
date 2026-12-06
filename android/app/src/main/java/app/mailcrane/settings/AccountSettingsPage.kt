@@ -140,8 +140,41 @@ internal fun AccountSettingsPage(
             }
             AccountSubPage.SERVER -> {
                 BackHandler { subPage = null }
-                val page by accountPageViewModel(account.id).state.collectAsStateWithLifecycle()
-                ServerSettingsView(details = page.details, failed = page.detailsFailed, onBack = { subPage = null })
+                val pageViewModel = accountPageViewModel(account.id)
+                val page by pageViewModel.state.collectAsStateWithLifecycle()
+                // Server settings edits (#1460), in this page's store, so a check still running after Back
+                // finishes and its result shows when the page opens again.
+                val editor =
+                    hiltViewModel<ServerEditViewModel, ServerEditViewModel.Factory>(
+                        key = "server-edit-${account.id}",
+                        creationCallback = { factory -> factory.create(account.id) },
+                    )
+                val edit by editor.state.collectAsStateWithLifecycle()
+                // Saved: show the servers as stored now.
+                LaunchedEffect(edit.saved) { if (edit.saved) pageViewModel.refresh() }
+                ServerSettingsView(
+                    details = page.details,
+                    failed = page.detailsFailed,
+                    onBack = { subPage = null },
+                    edit = edit,
+                    actions =
+                        ServerEditActions(
+                            onEdit = { page.details?.let(editor::startEditing) },
+                            onImapHostChange = editor::onImapHostChange,
+                            onImapPortChange = editor::onImapPortChange,
+                            onImapSecurityChange = editor::onImapSecurityChange,
+                            onSmtpHostChange = editor::onSmtpHostChange,
+                            onSmtpPortChange = editor::onSmtpPortChange,
+                            onSmtpSecurityChange = editor::onSmtpSecurityChange,
+                            onPasswordChange = editor::onPasswordChange,
+                            onTogglePasswordVisible = editor::onTogglePasswordVisible,
+                            onSave = editor::save,
+                            onConfirmNewServer = editor::confirmNewServer,
+                            onKeepEditing = editor::keepEditing,
+                            onDiscard = editor::discard,
+                            onBackInForm = editor::onBack,
+                        ),
+                )
                 return@PageViewModels
             }
             null -> Unit
