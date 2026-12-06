@@ -1,8 +1,9 @@
 //! Limits and property tests.
 
 use mailcrane_mime::{
-    attachment_part, attachments_of, inline_part, inline_parts, inline_parts_where, limits,
-    looks_like_html, parse_message, Disposition, MimeError, ParsedMessage,
+    attachment_part, attachments_of, inline_part, inline_parts, inline_parts_capped,
+    inline_parts_where, limits, looks_like_html, parse_message, Disposition, MimeError,
+    ParsedMessage,
 };
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
@@ -596,4 +597,63 @@ proptest! {
             prop_assert_eq!(inline_part(&raw, missing), Ok(None));
         }
     }
+}
+
+/// #1377 review: a part over the per-part or the total cap is listed
+/// without bytes and never decoded, and a small part after it still is.
+#[test]
+fn inline_parts_capped_leaves_out_what_does_not_fit_and_keeps_the_rest() {
+    // Lines joined with CRLF in code, so no literal continuation can leave
+    // indentation in a header or a boundary line.
+    let mut lines: Vec<String> = [
+        "Subject: x",
+        "MIME-Version: 1.0",
+        "Content-Type: multipart/related; boundary=\"b\"",
+        "",
+        "--b",
+        "Content-Type: text/html",
+        "",
+        "<p>x</p>",
+    ]
+    .iter()
+    .map(|l| (*l).to_owned())
+    .collect();
+    for (id, body) in [
+        ("a", "a".repeat(10)),
+        ("too-big", "t".repeat(100)),
+        ("b", "b".repeat(10)),
+        ("over-total", "o".repeat(30)),
+        ("c", "cc".to_owned()),
+    ] {
+        lines.push("--b".to_owned());
+        lines.push("Content-Type: image/png".to_owned());
+        lines.push("Content-Disposition: inline".to_owned());
+        lines.push(format!("Content-ID: <{id}>"));
+        lines.push(String::new());
+        lines.push(body);
+    }
+    lines.push("--b--".to_owned());
+    lines.push(String::new());
+    let raw = lines.join("\r\n");
+    // Encoded sizes are within a line ending of the bodies: 10 + 10 fit
+    // under 40, and 20 + 30 doesn't; 2 more still does.
+    let parts = inline_parts_capped(raw.as_bytes(), |_| true, 50, 40).expect("parse");
+    let got: Vec<(&str, Option<usize>)> = parts
+        .iter()
+        .map(|p| (p.content_id.as_str(), p.bytes.as_ref().map(Vec::len)))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("a", Some(10)),
+            ("too-big", None),
+            ("b", Some(10)),
+            ("over-total", None),
+            ("c", Some(2)),
+        ]
+    );
+    // Uncapped, every part is decoded, as inline_parts_where does.
+    let all = inline_parts_where(raw.as_bytes(), |_| true).expect("parse");
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[1].1.bytes.len(), 100);
 }

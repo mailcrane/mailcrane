@@ -1,0 +1,28 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Holiday photo
+Date: Tue, 01 Dec 2026 10:00:00 +0000
+Message-ID: <large-and-small@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="rel"
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<p><img src="cid:photo@example.org"> <img src="cid:logo@example.org"></p>
+--rel
+Content-Type: image/jpeg; name="photo.jpg"
+Content-Disposition: attachment; filename="photo.jpg"
+Content-ID: <photo@example.org>
+Content-Transfer-Encoding: base64
+
+/9j/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+--rel
+Content-Type: image/png; name="logo.png"
+Content-Disposition: inline; filename="logo.png"
+Content-ID: <logo@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgo=
+--rel--
