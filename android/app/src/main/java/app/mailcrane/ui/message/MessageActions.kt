@@ -1,7 +1,12 @@
 package app.mailcrane.ui.message
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
+import androidx.compose.foundation.layout.onConsumedWindowInsetsChanged
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
@@ -14,15 +19,18 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -85,6 +93,29 @@ internal fun toolbarSlots(
         val room = (barWidth.toPx() + 0.01f).toInt() - 2 * BAR_EDGE.roundToPx() - button
         if (room < button) 0 else room / button
     }
+
+/**
+ * Gives [content] the width a top bar placed here has for its own content: the width offered, less the side
+ * insets the bar pads itself by (the system bars, such as the navigation bar in landscape). Only the insets no
+ * ancestor consumed count, as the bar pads only by those: in a two-pane host that already padded for them, the
+ * pane's full width is the bar's (#1458, #1757). The first frame counts them all, so it errs towards More. Pass
+ * the bar the same [windowInsets].
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun WithTopBarWidth(
+    windowInsets: WindowInsets = TopAppBarDefaults.windowInsets,
+    content: @Composable (barWidth: Dp) -> Unit,
+) {
+    var consumed by remember { mutableStateOf(WindowInsets(0, 0, 0, 0)) }
+    BoxWithConstraints(Modifier.onConsumedWindowInsetsChanged { consumed = it }) {
+        val density = LocalDensity.current
+        val direction = LocalLayoutDirection.current
+        val insets = windowInsets.exclude(consumed)
+        val sides = with(density) { (insets.getLeft(density, direction) + insets.getRight(density, direction)).toDp() }
+        content(maxWidth - sides)
+    }
+}
 
 /**
  * Splits the [visible] actions (in the bar's order) between the bar and the top of the More menu, given the

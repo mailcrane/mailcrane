@@ -52,7 +52,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -85,7 +84,6 @@ import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -470,19 +468,9 @@ fun MessageContent(
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = { if (state is MessageState.Ready) ReplyBar(onReply) },
         topBar = {
-            // The bar's own width, not the screen's, so the two-pane reader's pane is right too (#1458). Less the
-            // side insets the bar pads itself by (the system bars, such as the navigation bar in landscape). Should a
-            // host ever consume them first, this counts them anyway: an action moves into More, Back is never squeezed.
-            BoxWithConstraints {
-                val density = LocalDensity.current
-                val direction = LocalLayoutDirection.current
-                val insets = TopAppBarDefaults.windowInsets
-                val sides =
-                    with(density) {
-                        (insets.getLeft(density, direction) + insets.getRight(density, direction)).toDp()
-                    }
-                // Read here: the actions' RowScope can't reach BoxWithConstraints' maxWidth.
-                val barWidth = maxWidth - sides
+            // The bar's own width, not the screen's, so the two-pane reader's pane is right too (#1458), less the
+            // side insets it pads itself by. Read here: the actions' RowScope can't reach the width.
+            WithTopBarWidth { barWidth ->
                 MailcraneTopBar(
                     title = {},
                     actions = {
