@@ -2302,7 +2302,8 @@ class ComposeViewModelTest {
     @Test
     fun anAccountWithoutIdentitiesIsOneChoice() {
         val s = started().state.value
-        assertEquals(listOf(FromChoice(1, null, "Ann <ann@example.org>", "Ann <ann@example.org>")), s.fromChoices)
+        val ann = addressLabel("Ann", "ann@example.org")
+        assertEquals(listOf(FromChoice(1, null, ann, ann)), s.fromChoices)
         assertNull(s.identity)
         assertFalse(s.showFromPicker)
     }
@@ -2656,7 +2657,7 @@ class ComposeViewModelTest {
         assertEquals(listOf(1L, 1L, 2L), choices.map { it.accountId })
         assertEquals(
             listOf("Ann <ann@example.org>", null, "Bo <bo@example.net>"),
-            choices.indices.map { fromHeadingAt(choices, it) },
+            choices.indices.map { fromHeadingAt(choices, it)?.let(::plain) },
         )
         // Accounts alone, without identities: no headings, as before.
         val plain = fromChoicesOf(listOf(jmap, imap), emptyMap(), null, null)
