@@ -23,6 +23,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -105,6 +108,7 @@ internal fun RichBodyField(
             )
     }
     var askingLink by remember { mutableStateOf(false) }
+    val chip = remember { FocusRequester() }
     val linkColor = MaterialTheme.colorScheme.primary
     // The styles follow state.body, which can be an edit or two behind the field: moved onto the field's own
     // text so spans and links line up with what is shown.
@@ -147,6 +151,7 @@ internal fun RichBodyField(
             onClick = { actions.onPlainTextOnly(!state.plainTextOnly) },
             label = { Text(stringResource(R.string.rich_plain_only)) },
             enabled = enabled,
+            modifier = Modifier.focusRequester(chip),
         )
     }
     TextField(
@@ -183,8 +188,14 @@ internal fun RichBodyField(
                 }
             },
         colors = colors,
-        // Tab leaves the body instead of typing a tab (#1381).
-        modifier = Modifier.fillMaxWidth().testTag("compose-body").tabMovesFocus(),
+        // Tab leaves the body instead of typing a tab (#1381). Shift+Tab goes back to the chip just above, as Tab
+        // comes from it: on a device the screen's own search went past it and the toolbar to Subject.
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .testTag("compose-body")
+                .focusProperties { previous = chip }
+                .tabMovesFocus(),
     )
     if (askingLink) {
         LinkDialog(
