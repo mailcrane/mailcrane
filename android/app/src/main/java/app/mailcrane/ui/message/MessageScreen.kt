@@ -198,6 +198,8 @@ fun MessageScreen(
     val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
     val composeTo by rememberUpdatedState(onComposeTo)
     val open = state as? MessageState.Ready
+    // Share and Print need the body (#1407).
+    val downloaded = open != null && open.message.body !is MessageBody.NotDownloaded
     // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
     LaunchedEffect(open?.message?.id, unsubscribeSent) {
         open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
@@ -286,6 +288,16 @@ fun MessageScreen(
                     resources.getString(
                         if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed,
                     ),
+                )
+            is MessageEffect.Share ->
+                shareMessage(context, effect.subject, effect.text, resources.getString(R.string.message_share_chooser))
+            is MessageEffect.Print ->
+                printMessage(
+                    context = context,
+                    document = effect.document,
+                    jobName = printJobName(effect.subject, resources.getString(R.string.message_print_untitled)),
+                    allowRemote = effect.allowRemote,
+                    inlinePart = viewModel::inlinePart,
                 )
         }
     }
@@ -400,6 +412,9 @@ fun MessageScreen(
                 onMove = viewModel::moveTo,
                 onSnooze = { snoozing = true },
                 onColourFlags = { colouring = true },
+                // Share and Print need the body (#1407): hidden until it's downloaded.
+                onShare = viewModel::share.takeIf { downloaded },
+                onPrint = viewModel::print.takeIf { downloaded },
                 onCreateRule =
                     onCreateRule?.let { create ->
                         {

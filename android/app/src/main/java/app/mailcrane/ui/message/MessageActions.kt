@@ -62,6 +62,10 @@ data class MessageActions(
     val onCreateRule: (() -> Unit)? = null,
     /** Opens the colour flags sheet (#262); null hides it. */
     val onColourFlags: (() -> Unit)? = null,
+    /** Shares the message's subject and text (#1407); null (the body isn't downloaded) hides it. */
+    val onShare: (() -> Unit)? = null,
+    /** Prints the message (#1407); null (the body isn't downloaded) hides it. */
+    val onPrint: (() -> Unit)? = null,
 )
 
 /** The toolbar's own actions, in the bar's order; they move into More when the bar is too narrow (#1458). */
@@ -119,7 +123,8 @@ internal fun WithTopBarWidth(
 
 /**
  * Splits the [visible] actions (in the bar's order) between the bar and the top of the More menu, given the
- * [slots] from [toolbarSlots] and the [menuItems] More holds anyway (Move to…, Colour flags, Create rule). When they
+ * [slots] from [toolbarSlots] and the [menuItems] More holds anyway (Move to…, Colour flags, Create rule, Share,
+ * Print). When they
  * all fit, with More beside them if it has items, nothing moves. Otherwise More takes a slot, the rest go to the
  * actions first in [TOOLBAR_PRIORITY], and the others head the menu in that order (#1458).
  */
@@ -200,7 +205,14 @@ fun RowScope.MessageToolbarActions(
             // Flagged is shown by the star's shape and colour (#1370), and announced by the label, which changes.
             tint = if (flagged) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
-    val menuItems = listOfNotNull(moveTargets.ifEmpty { null }, actions.onColourFlags, actions.onCreateRule).size
+    val menuItems =
+        listOfNotNull(
+            moveTargets.ifEmpty { null },
+            actions.onColourFlags,
+            actions.onCreateRule,
+            actions.onShare,
+            actions.onPrint,
+        ).size
     // Worked out again at every width (rotation, split screen, the two-pane reader), never remembered.
     val (inBar, inMenu) =
         splitToolbar(
@@ -266,6 +278,26 @@ fun RowScope.MessageToolbarActions(
                     onClick = {
                         menuOpen = false
                         create()
+                    },
+                )
+            }
+            actions.onShare?.let { share ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.message_share)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_mc_share), contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        share()
+                    },
+                )
+            }
+            actions.onPrint?.let { print ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.message_print)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_mc_print), contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        print()
                     },
                 )
             }

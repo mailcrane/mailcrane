@@ -25,6 +25,7 @@ import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.Priority
 import app.mailcrane.core.SenderCheck
 import app.mailcrane.core.SenderTrustChanges
+import app.mailcrane.core.ShareText
 import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.SnoozeInfo
 import app.mailcrane.core.SyncErrorKind
@@ -286,6 +287,26 @@ private class FakeMessageCore(
         duringInlineRead()
         inlineFailure?.let { throw SyncFailure.Failed(it) }
         return parts[messageId]
+    }
+
+    /** What Share asks the core for, and what it answers (#1407); null as for a body not downloaded. */
+    var shared: ShareText? = ShareText("Hi", "Hello")
+    var printed: String? = "<html>print</html>"
+    var sharePrintFailure: SyncErrorKind? = null
+
+    override suspend fun shareText(messageId: Long): ShareText? {
+        calls += "share($messageId)"
+        sharePrintFailure?.let { throw SyncFailure.Failed(it) }
+        return shared
+    }
+
+    override suspend fun printDocument(
+        messageId: Long,
+        allowRemote: Boolean,
+    ): String? {
+        calls += "print($messageId, remote=$allowRemote)"
+        sharePrintFailure?.let { throw SyncFailure.Failed(it) }
+        return printed
     }
 
     override fun inlinePart(
@@ -1063,6 +1084,56 @@ class MessageViewModelTest {
             vm.openPreviewedLink()
             assertNull(vm.linkPreview.value)
             assertEquals(MessageEffect.OpenLink("https://example.com/a"), vm.effects.first())
+        }
+
+    /** #1407: Share hands the core's subject and text to the screen, as they are. */
+    @Test
+    fun shareSendsTheCoresSubjectAndText() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.share()
+            assertEquals("share($ID)", core.calls.last())
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+        }
+
+    /** #1407: Print asks for the document with the reader's own remote choice, and names the job after the subject. */
+    @Test
+    fun printUsesTheReadersRemoteChoice() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.print()
+            assertEquals("print($ID, remote=false)", core.calls.last())
+            assertEquals(MessageEffect.Print("<html>print</html>", "Hi", false), vm.effects.first())
+
+            vm.loadRemoteImages()
+            vm.print()
+            assertEquals("print($ID, remote=true)", core.calls.last())
+            assertEquals(MessageEffect.Print("<html>print</html>", "Hi", true), vm.effects.first())
+        }
+
+    /** #1407: nothing to share or print (body gone, or the core fails): nothing opens, nothing crashes. */
+    @Test
+    fun shareAndPrintDoNothingWithoutABody() =
+        runTest {
+            val core =
+                FakeMessageCore().apply {
+                    shared = null
+                    printed = null
+                }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.print()
+            core.shared = ShareText("Hi", "Hello")
+            core.printed = "<html>print</html>"
+            core.sharePrintFailure = SyncErrorKind.STORAGE
+            vm.share()
+            vm.print()
+            assertTrue(
+                vm.effects.items.value
+                    .isEmpty(),
+            )
         }
 
     @Test

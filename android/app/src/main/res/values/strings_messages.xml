@@ -48,4 +48,12 @@
     <string name="action_undone_folder_gone">The folder no longer exists, so the change was undone</string>
     <!-- #1340: in the selection bar's More menu; selects every message shown in the list. -->
     <string name="bulk_select_all">Select all</string>
+    <!-- The reader's More menu (#1407): sends the message's subject and text to another app. -->
+    <string name="message_share">Share</string>
+    <!-- The reader's More menu (#1407): prints the message, or saves it as a PDF. -->
+    <string name="message_print">Print</string>
+    <!-- Title of the system sheet that picks the app to share a message with (#1407). -->
+    <string name="message_share_chooser">Share message</string>
+    <!-- The print job's name for a message without a subject (#1407). -->
+    <string name="message_print_untitled">Message</string>
 </resources>
