@@ -1842,6 +1842,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mailcrane-core",
+ "mailcrane-jmap",
  "mailcrane-mime",
  "rcgen",
  "rustls",
