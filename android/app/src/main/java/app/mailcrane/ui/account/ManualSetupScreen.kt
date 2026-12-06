@@ -65,6 +65,7 @@ import app.mailcrane.core.MailServer
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.theme.outlinedButtonBorder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -525,7 +526,7 @@ internal fun ErrorCard(error: SetupError) {
             // The server's own words (#885): labelled as its, plain text, never a link.
             error.serverMessage?.let { message ->
                 Text(
-                    text = stringResource(R.string.setup_server_message, message),
+                    text = stringResource(R.string.setup_server_message, isolate(message)),
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.testTag("setup-server-message"),
                 )
