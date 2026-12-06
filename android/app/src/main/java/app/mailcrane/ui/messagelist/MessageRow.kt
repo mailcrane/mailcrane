@@ -136,7 +136,11 @@ fun MessageRow(
     val hasPreview = comfortable && message.snippet.isNotBlank()
     val subjectAccount = account.takeIf { !hasPreview }
     val accountAndPreview =
-        account?.takeIf { hasPreview }?.let { stringResource(R.string.message_row_account_preview, it, message.snippet) }
+        if (hasPreview && account != null) {
+            stringResource(R.string.message_row_account_preview, account, message.snippet)
+        } else {
+            null
+        }
     val previewLine =
         when {
             !hasPreview -> null
