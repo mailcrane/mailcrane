@@ -1,0 +1,10 @@
+From: Shop Deals <deals@shop.example.com>
+To: alice@example.org
+Subject: Phrase sale
+Date: Sat, 05 Dec 2026 10:00:00 +0000
+Message-ID: <list-phrase@example.com>
+List-Id: Shop Deals, weekly <deals.shop.example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+This week only.
