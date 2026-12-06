@@ -180,8 +180,9 @@ fn has_list_id(r: &ScriptRule) -> bool {
 /// What a deployed rule is known by. A List-Id rule's also holds its
 /// compiled test: the server runs the old one until the new script is up,
 /// so meanwhile the device runs the rule. So does a rule after a List-Id
-/// rule that stops processing, since the old script guards it with the old
-/// test (`after_list_id_stop`). Other rules keep the fingerprint they had,
+/// rule that stops processing or moves mail, since the old script guards
+/// it with the old test, through `stop` or the elsif chain of moving rules
+/// (`after_list_id_stop`). Other rules keep the fingerprint they had,
 /// so an update doesn't move them all back to the device until the next
 /// upload.
 fn fingerprint(r: &ScriptRule, ext: &Extensions, after_list_id_stop: bool) -> String {
@@ -237,7 +238,7 @@ pub fn plan(store: &Store, account: AccountId, ext: &Extensions) -> Result<Plan,
             }
             Some(r) => {
                 let fingerprint = fingerprint(&r, ext, after_list_id_stop);
-                after_list_id_stop |= r.stop && has_list_id(&r);
+                after_list_id_stop |= (r.stop || r.moving.is_some()) && has_list_id(&r);
                 plan.server.push((rule.id, r, fingerprint));
             }
             None => {

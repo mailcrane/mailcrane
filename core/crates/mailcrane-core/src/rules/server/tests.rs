@@ -1216,3 +1216,34 @@ fn only_a_list_id_rules_fingerprint_changes() {
         "so does a rule after a List-Id rule that stops"
     );
 }
+
+#[test]
+fn a_rule_after_a_moving_list_id_rule_is_fingerprinted_anew() {
+    // A List-Id rule that moves mail gates later moving rules through the
+    // elsif chain, as a stop rule does (#1730 review).
+    let f = fixture();
+    f.store
+        .insert_rule(&rule(
+            vec![RuleCondition::ListId("shop.example".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let after = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::Subject("sale".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let p = plan(&f.store, f.account, &ALL).expect("plan");
+    let (_, r, fingerprint) = p
+        .server
+        .iter()
+        .find(|(i, ..)| *i == after)
+        .expect("on the server");
+    assert_ne!(
+        *fingerprint,
+        fnv(&format!("{r:?}")),
+        "a rule after a List-Id rule that moves mail"
+    );
+}
