@@ -1338,13 +1338,21 @@ impl Depth {
     /// special elements stay live: each round only moves the clone above
     /// the next one, and html5ever keeps them (#1754 self-review: making
     /// the furthest block inert let a later `</div>` close the outer one).
-    /// Past [`SPECIALS_LOOKED_AT`] of them, the rest of the range is inert,
-    /// specials too, so a long run costs no more than that.
+    /// Past [`SPECIALS_LOOKED_AT`] of them, the whole range is inert,
+    /// specials too, as before #1754, so a long run costs no more than that:
+    /// leaving the first ones live let a `</div>` skip the later ones and
+    /// close the last live one, popping them all (#1806 self-review).
     fn inert_but_specials(&mut self, from: usize, to: usize) {
-        let first = self
-            .class
-            .get(SPECIAL)
-            .map_or(0, |stack| stack.partition_point(|&j| j < from));
+        let (first, past) = self.class.get(SPECIAL).map_or((0, 0), |stack| {
+            (
+                stack.partition_point(|&j| j < from),
+                stack.partition_point(|&j| j < to),
+            )
+        });
+        if past.saturating_sub(first) > SPECIALS_LOOKED_AT {
+            self.make_inert(from, to);
+            return;
+        }
         let mut lo = from;
         for k in 0..SPECIALS_LOOKED_AT {
             let Some(j) = self
@@ -1545,10 +1553,14 @@ impl Depth {
                 return Some(j);
             }
             if let Some(e) = live.filter(|e| e.entry.is_some()) {
-                self.inert_entries
-                    .entry(key.to_owned())
-                    .or_default()
-                    .push((e.seq, j));
+                if let Some(heap) = self.inert_entries.get_mut(key) {
+                    heap.push((e.seq, j));
+                } else {
+                    self.inert_entries
+                        .entry(key.to_owned())
+                        .or_default()
+                        .push((e.seq, j));
+                }
             }
             at.pop();
         }
@@ -1566,10 +1578,19 @@ impl Depth {
     /// current, and the HTML read in its place (an `<input>` closing the
     /// `<select>`) counted too low (#1754 self-review). Leaving the entry
     /// inert, as before #1754, errs high there.
+    ///
+    /// html5ever looks only at the list, so a live element hides the inert
+    /// entry only while it is on the list itself (#1806 review). The model
+    /// clears a live element's entry only where it makes it inert or pops
+    /// it, so the innermost live one is on the list; the filter keeps that
+    /// from mattering if a later change breaks it.
     fn inert_entry(&mut self, name: &str) -> Option<usize> {
         let live = self.last_named(name);
         let start = self.segments.last()?.start;
-        let live_seq = live.and_then(|i| self.open.get(i)).map(|e| e.seq);
+        let live_seq = live
+            .and_then(|i| self.open.get(i))
+            .filter(|e| e.entry.is_some())
+            .map(|e| e.seq);
         let heap = self.inert_entries.get_mut(name)?;
         let mut found = None;
         while let Some(&(seq, j)) = heap.peek() {
@@ -2223,10 +2244,25 @@ impl Depth {
     /// boundary, the element stays pending too, for a clone left on the
     /// list after 8 rounds. Otherwise the clone went off the list. Reads
     /// as `Cloned` to the caller: there's nothing more to remove.
+    ///
+    /// With 8 or more live specials above `open[j]`, html5ever stops after
+    /// its 8 rounds and keeps what is above the 8th special open: only what
+    /// isn't special up to it stays counted but inert, as for an open
+    /// element ([`Depth::inert_up_to_eighth_special`]). Making the rest inert
+    /// let a later `</div>` skip the specials past [`SPECIALS_LOOKED_AT`]
+    /// and close a lower one (#1806 review). The clone stays on the stack
+    /// and the list, so `open[j]` keeps its entry, still inert, and the next
+    /// end tag adopts it again; leaving it pending made that end tag take a
+    /// `<math>` html5ever keeps current as popped (#1806 self-review).
     fn adopt_inert(&mut self, j: usize) -> Adoption {
         let top = self.last(SPECIAL).filter(|&s| s > j);
         let scope = self.last(SCOPE).filter(|&s| s > j);
-        let sure = scope.is_none() && self.live_specials_from(j).is_some_and(|n| n < 8);
+        let specials = self.live_specials_from(j);
+        if specials.is_some_and(|n| n >= 8) {
+            self.inert_up_to_eighth_special(j);
+            return Adoption::Cloned;
+        }
+        let sure = scope.is_none() && specials.is_some();
         let entry = self.open.get_mut(j).and_then(|e| e.entry.take());
         if let Some((at, id)) = entry.filter(|_| !sure) {
             if let Some(elem) = self.open.get(j) {
@@ -4760,6 +4796,79 @@ mod tests {
                 estimate(&html)
             );
         }
+    }
+
+    /// #1806 review: the clone under 8 or more nested specials. html5ever
+    /// stops after 8 rounds and keeps what is above the 8th special, so a
+    /// later closer finds it there. The model made it all inert, specials
+    /// past [`SPECIALS_LOOKED_AT`] too, and a `</div>` then closed a lower
+    /// `<div>` (`<li>`s close each other, so they never nested).
+    #[test]
+    fn an_end_tag_for_a_clone_under_eight_nested_specials_bounds_the_depth() {
+        let after = "<div>".repeat(80);
+        let mut low = Vec::new();
+        for n in [7, 8, 9, 12, 33, 40, 60] {
+            let specials = "<div>".repeat(n);
+            for (outer, inner) in [("nobr", "i"), ("b", "i"), ("b", "nobr")] {
+                for tail in [
+                    "</div></div>",
+                    "<span></div><span>",
+                    "</span></span>",
+                    "<span><sub></span></span>",
+                ] {
+                    let html = format!(
+                        "<span><{outer}><{inner}><li>{specials}<span></{outer}></{inner}>{tail}{after}"
+                    );
+                    let (got, real) = (estimate(&html), oracle(&html));
+                    if got < real {
+                        low.push(format!("{outer}/{inner} n={n} {tail}: {got} < {real}"));
+                    }
+                }
+            }
+        }
+        assert!(low.is_empty(), "{low:#?}");
+    }
+
+    /// #1806 self-review: the same root cause where the model can't tell how
+    /// many specials html5ever holds (dead `<form>`s among them), on the
+    /// copy path and in `adopt_inert`. Past [`SPECIALS_LOOKED_AT`] specials,
+    /// making only the later ones inert let a `</div>` skip them and close
+    /// the 32nd: about 960 against a real depth of 1800.
+    #[test]
+    fn an_end_tag_under_specials_the_model_cant_count_bounds_the_depth() {
+        let middle = format!("{}{}", "<div>".repeat(60), "<form><span></form>".repeat(30));
+        let after = "<div>".repeat(120);
+        let mut low = Vec::new();
+        for (head, end) in [
+            ("<p><b></p>x", "</b>"),
+            ("<b><i><li></b>", "</i>"),
+            ("<b><nobr><li></b>", "<nobr>"),
+        ] {
+            let html = format!("{head}{middle}<div>{end}</div></div>{after}");
+            let (got, real) = (estimate(&html), oracle(&html));
+            if got < real {
+                low.push(format!("{head} {end}: {got} < {real}"));
+            }
+        }
+        assert!(low.is_empty(), "{low:#?}");
+    }
+
+    /// #1806 self-review: after 8 rounds html5ever keeps the clone on the
+    /// stack and the list, so a second end tag adopts it again. Leaving the
+    /// element pending made that end tag take the `<math>` html5ever keeps
+    /// current as popped: 39 against a real depth of 40.
+    #[test]
+    fn a_second_end_tag_for_a_clone_kept_after_eight_rounds_bounds_the_depth() {
+        let html = format!(
+            "<b><font color=x><div></b>{}<button><div><math></font><td></font><mi><button><div>",
+            "<div>".repeat(31)
+        );
+        let real = oracle(&html);
+        assert!(
+            estimate(&html) >= real,
+            "estimate {} < {real}",
+            estimate(&html)
+        );
     }
 
     /// #1745 self-review: a formatting element gone pending inside the
