@@ -191,8 +191,9 @@ impl SyncEngine {
             .min())
     }
 
-    /// The accounts with work left for the server, in id order: a queued
-    /// action, or a woken snooze whose move back isn't done (#1470). The
+    /// The accounts with work left for the server, in id order: those
+    /// `replay_actions` would find something to do for, such as a queued
+    /// action or a woken snooze whose move back isn't done (#1470). The
     /// app's background retry replays each of them.
     pub fn accounts_with_server_work(&self) -> Result<Vec<i64>, SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
@@ -401,6 +402,68 @@ mod tests {
         assert_eq!(
             engine.accounts_with_server_work(),
             Ok(vec![woken.0, queued.0])
+        );
+        // Everything else `replay_actions` counts as left lists the account
+        // too (#1470 review): a snooze still to be carried out, a Sent copy
+        // to save, a changed draft, a folder a move went to that owes its
+        // sync.
+        let to_snooze = new_account("dave");
+        store
+            .snooze_message(&mailcrane_store::NewSnooze {
+                account_id: to_snooze,
+                message_id_header: "lunch@example.net".into(),
+                original_folder_id: None,
+                hide_message: None,
+                snapshot_from: None,
+                wake_at: 4_000_000_000,
+            })
+            .expect("snooze")
+            .expect("not waking");
+        let copy = new_account("erin");
+        db.execute(
+            "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, \
+             message_id_header, state, sent_copy, next_attempt_at, created_at) \
+             VALUES (?1, x'00', 'a', 'b', 'copy@example.net', 'sent', 'pending', 0, 0)",
+            [copy.0],
+        )
+        .expect("outbox");
+        let draft = new_account("frank");
+        db.execute(
+            "INSERT INTO drafts (account_id, message_id_header, dirty, updated_at) \
+             VALUES (?1, 'draft@example.net', 1, 0)",
+            [draft.0],
+        )
+        .expect("draft");
+        let moved = new_account("grace");
+        db.execute(
+            "INSERT INTO folders (account_id, remote_name, display_name) \
+             VALUES (?1, 'Moved', 'Moved')",
+            [moved.0],
+        )
+        .expect("folder");
+        db.execute(
+            "INSERT INTO moved_into_unsynced (folder_id) VALUES (last_insert_rowid())",
+            [],
+        )
+        .expect("moved into");
+        assert_eq!(
+            engine.accounts_with_server_work(),
+            Ok(vec![
+                woken.0,
+                queued.0,
+                to_snooze.0,
+                copy.0,
+                draft.0,
+                moved.0
+            ])
+        );
+        // A clean draft and a Sent copy already saved are nothing to do.
+        db.execute("UPDATE drafts SET dirty = 0", []).expect("clean");
+        db.execute("UPDATE outbox SET sent_copy = 'saved'", [])
+            .expect("saved");
+        assert_eq!(
+            engine.accounts_with_server_work(),
+            Ok(vec![woken.0, queued.0, to_snooze.0, moved.0])
         );
     }
 

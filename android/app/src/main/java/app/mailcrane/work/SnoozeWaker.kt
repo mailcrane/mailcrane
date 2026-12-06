@@ -180,22 +180,55 @@ internal suspend fun snoozeWork(
         ListenableWorker.Result.retry()
     }
 
+/** How many passes over the account list one [snoozeReplayWork] run makes at most. */
+internal const val SNOOZE_REPLAY_PASSES = 3
+
+/**
+ * How many runs [SnoozeReplayWorker] makes before it stops retrying (#1470 review): with its 30 s
+ * exponential back-off, about two hours of runs while the network is up. An account that can't sync
+ * for good (signed out, say) would otherwise keep it retrying for ever; the next sync or snooze wake
+ * replays what is left.
+ */
+internal const val SNOOZE_REPLAY_ATTEMPTS = 8
+
 /**
  * [SnoozeReplayWorker]'s work (#1470): replays every account of [core] with work left for the server,
  * not only the ones a wake returned (a retry's wake returns none: they were acknowledged). Retries
- * while actions are left or the database failed. Never schedules a wake, so nothing cancels it from
- * inside.
+ * while actions are left or the database failed, until run [attempt] (from 0) is the last of
+ * [SNOOZE_REPLAY_ATTEMPTS]. Never schedules a wake, so nothing cancels it from inside.
+ *
+ * Reads the account list again after each pass and replays the accounts that joined it: a wake
+ * during this run asks for the job too, and KEEP drops that request while this run goes on (#1470
+ * review).
  */
-internal suspend fun snoozeReplayWork(core: MailboxCore): ListenableWorker.Result =
-    try {
-        var left = 0u
-        for (account in core.accountsWithServerWork()) {
-            left += core.replayActionsNow(account)
+internal suspend fun snoozeReplayWork(
+    core: MailboxCore,
+    attempt: Int = 0,
+): ListenableWorker.Result {
+    val done =
+        try {
+            var left = 0u
+            val replayed = mutableSetOf<Long>()
+            var passes = 0
+            while (passes < SNOOZE_REPLAY_PASSES) {
+                val fresh = core.accountsWithServerWork().filterNot { it in replayed }
+                if (fresh.isEmpty()) break
+                for (account in fresh) {
+                    left += core.replayActionsNow(account)
+                    replayed += account
+                }
+                passes++
+            }
+            left == 0u
+        } catch (_: SnoozeFailure) {
+            false
         }
-        if (left == 0u) ListenableWorker.Result.success() else ListenableWorker.Result.retry()
-    } catch (_: SnoozeFailure) {
+    return if (done || attempt + 1 >= SNOOZE_REPLAY_ATTEMPTS) {
+        ListenableWorker.Result.success()
+    } else {
         ListenableWorker.Result.retry()
     }
+}
 
 /** Wakes due snoozes in the background and moves the messages back on the server. */
 class SnoozeWorker(
@@ -259,7 +292,7 @@ class SnoozeReplayWorker(
     override suspend fun doWork(): Result =
         withContext(Dispatchers.IO) {
             val deps = EntryPointAccessors.fromApplication(applicationContext, SnoozeWorker.Deps::class.java)
-            snoozeReplayWork(deps.mailbox())
+            snoozeReplayWork(deps.mailbox(), runAttemptCount)
         }
 
     companion object {

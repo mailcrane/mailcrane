@@ -299,8 +299,11 @@ class SnoozeWakerTest {
         runTest {
             core.serverWork = listOf(1L, 3L)
             assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core))
-            // No wake, no notice, no ack, no schedule.
-            assertEquals(listOf("accounts with server work", "replay 1", "replay 3"), core.calls)
+            // No wake, no notice, no ack, no schedule. The second read finds no account it hasn't replayed.
+            assertEquals(
+                listOf("accounts with server work", "replay 1", "replay 3", "accounts with server work"),
+                core.calls,
+            )
             assertEquals(emptyList<List<Long>>(), core.acks)
         }
 
@@ -310,9 +313,60 @@ class SnoozeWakerTest {
             core.serverWork = listOf(1L, 3L)
             core.leftFor = { if (it == 3L) 1u else 0u }
             assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
-            assertEquals(listOf("accounts with server work", "replay 1", "replay 3"), core.calls)
+            assertEquals(
+                listOf("accounts with server work", "replay 1", "replay 3", "accounts with server work"),
+                core.calls,
+            )
             core.leftFor = { if (it == 1L) 2u else 0u }
             assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
+        }
+
+    @Test
+    fun anAccountWokenDuringTheRunIsReplayedInTheSameRun() =
+        runTest {
+            // Account 2's wake asks for the job while this run goes on; KEEP drops that request.
+            core.serverWork = listOf(1L)
+            core.leftFor = {
+                if (it == 1L) core.serverWork = listOf(1L, 2L)
+                0u
+            }
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core))
+            assertEquals(
+                listOf(
+                    "accounts with server work",
+                    "replay 1",
+                    "accounts with server work",
+                    "replay 2",
+                    "accounts with server work",
+                ),
+                core.calls,
+            )
+        }
+
+    @Test
+    fun oneRunMakesAtMostItsPassesOverTheAccountList() =
+        runTest {
+            // Each replay adds an account: the run still ends.
+            core.serverWork = listOf(1L)
+            core.leftFor = {
+                core.serverWork = core.serverWork + (it + 1)
+                0u
+            }
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core))
+            assertEquals(SNOOZE_REPLAY_PASSES, core.calls.count { it == "accounts with server work" })
+            assertEquals(listOf("replay 1", "replay 2", "replay 3"), core.calls.filter { it.startsWith("replay") })
+        }
+
+    @Test
+    fun theReplayJobStopsRetryingAfterItsLastAttempt() =
+        runTest {
+            core.serverWork = listOf(1L)
+            core.left = 1u
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core, SNOOZE_REPLAY_ATTEMPTS - 2))
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, SNOOZE_REPLAY_ATTEMPTS - 1))
+            core.serverWorkFailure = SnoozeFailure.Storage()
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core, SNOOZE_REPLAY_ATTEMPTS - 2))
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, SNOOZE_REPLAY_ATTEMPTS - 1))
         }
 
     @Test
