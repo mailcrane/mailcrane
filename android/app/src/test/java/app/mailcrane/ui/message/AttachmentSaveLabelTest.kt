@@ -148,7 +148,8 @@ class AttachmentSaveLabelTest {
         assertEquals("c".repeat(SPOKEN_FILE_NAME_MAX - 1) + "|", spoken("c".repeat(80) + "." + "d".repeat(20)))
         assertEquals("e".repeat(SPOKEN_FILE_NAME_MAX - 1) + "|", spoken("e".repeat(80) + "Dr. Smith"))
         // A surrogate pair at the cut is kept whole, never split.
-        assertEquals("\uD83D\uDCCE".repeat(SPOKEN_FILE_NAME_MAX - 5) + "|.pdf", spoken("\uD83D\uDCCE".repeat(70) + ".pdf"))
+        val clip = "\uD83D\uDCCE"
+        assertEquals(clip.repeat(SPOKEN_FILE_NAME_MAX - 5) + "|.pdf", spoken(clip.repeat(70) + ".pdf"))
         // So is a letter with its combining accent: the cut falls before the "e", not between it and its accent.
         assertEquals("e\u0301".repeat(27) + "|.pdf", spoken("e\u0301".repeat(40) + ".pdf"))
     }

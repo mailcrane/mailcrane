@@ -1111,13 +1111,10 @@ internal fun spokenFileName(
 ): String {
     if (name.codePointCount(0, name.length) <= SPOKEN_FILE_NAME_MAX) return name
     val dot = name.lastIndexOf('.')
-    val extension =
-        name
-            .substring(dot.coerceAtLeast(0))
-            .takeIf {
-                dot > 0 && it.codePointCount(0, it.length) <= SPOKEN_EXTENSION_MAX && it.none(Char::isWhitespace)
-            }
-            .orEmpty()
+    val suffix = name.substring(dot.coerceAtLeast(0))
+    val isExtension =
+        dot > 0 && suffix.codePointCount(0, suffix.length) <= SPOKEN_EXTENSION_MAX && suffix.none(Char::isWhitespace)
+    val extension = if (isExtension) suffix else ""
     val end = name.offsetByCodePoints(0, SPOKEN_FILE_NAME_MAX - 1 - extension.codePointCount(0, extension.length))
     val characters = BreakIterator.getCharacterInstance().apply { setText(name) }
     val start = if (characters.isBoundary(end)) end else characters.preceding(end)
