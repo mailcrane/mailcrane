@@ -7,6 +7,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
+import app.mailcrane.core.DraftSearchResult
 import app.mailcrane.core.DraftSummary
 import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.ui.theme.MailcraneTheme
