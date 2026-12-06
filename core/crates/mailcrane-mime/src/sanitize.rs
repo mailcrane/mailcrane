@@ -778,6 +778,33 @@ struct Reach {
 }
 
 impl Reach {
+    /// A margin, padding, border or spacing length.
+    fn offset(d: css_number::Dimension) -> Self {
+        Self {
+            role: Role::Offset,
+            d,
+        }
+    }
+
+    /// A line height.
+    fn line_height(d: css_number::Dimension) -> Self {
+        Self {
+            role: Role::LineHeight,
+            d,
+        }
+    }
+
+    /// A length already computed to `px`, in its `role`.
+    fn px_length(role: Role, px: f32) -> Self {
+        Self {
+            role,
+            d: css_number::Dimension {
+                value: px,
+                unit: "px".to_owned(),
+            },
+        }
+    }
+
     /// Whether it is a unitless line height: inherited as a multiple, so a
     /// descendant's own font sets its length.
     fn is_factor(&self) -> bool {
@@ -831,7 +858,9 @@ fn offset_lengths(name: &str, value: &str) -> Vec<Reach> {
         "font" => {
             let mut out = Vec::new();
             for (i, part) in value.split('/').enumerate() {
-                let rest = if i == 0 {
+                // Only the part after the first `/` starts with the line height; a later `/` is in
+                // the family name (`"Univers 45/105"`; #1716 self-review).
+                let rest = if i != 1 {
                     part
                 } else {
                     let part = part.trim_start_matches(css_number::is_css_space);
@@ -1484,7 +1513,14 @@ mod tests {
         assert_eq!(line_heights("12px/normal Univers 105"), Vec::<f32>::new());
         assert_eq!(line_heights("12px/1.5 \"Univers LT 105\""), vec![1.5]);
         assert_eq!(line_heights("12px / 2 a"), vec![2.0]);
+        // #1716 self-review: a later `/` is in the family name.
+        assert_eq!(line_heights("14px/1.4 \"Univers 45/105\""), vec![1.4]);
         let font = policy::REACH_FONT_PX;
+        assert!(!pulls_out_of_reach(
+            "font",
+            "14px/1.4 \"Univers 45/105\"",
+            font
+        ));
         assert!(!pulls_out_of_reach(
             "font",
             "12px/normal \"Univers LT 105\"",

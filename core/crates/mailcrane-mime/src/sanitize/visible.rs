@@ -17,8 +17,9 @@
 //!   (#1114, #1123), where nobody scrolls, by its element's or an ancestor's
 //!   left or top margin, padding or border (top only on a block-level box, a
 //!   border only with a style that draws it), `line-height` (also in `font`)
-//!   or `border-spacing` (on a table), the last declaration that sets each
-//!   (a shorthand included), at its own element's font (`em`; a unitless line height at the
+//!   or `border-spacing` (on a table), the last valid declaration that sets
+//!   each (a shorthand or `inherit` included; `!important` ones after the
+//!   others), at its own element's font (`em`; a unitless line height at the
 //!   largest font it is inherited down to), the largest plausible viewport
 //!   (`vw`) and a `%` of what it is a share of, as the sanitiser reads it.
 //!
@@ -365,50 +366,334 @@ struct Offset {
 /// A length's longhand, side and reach.
 type OwnOffset = (&'static str, Side, super::Reach);
 
-/// The lengths in one declaration that move the element's own text right or
-/// down (#1123): the top and left sides of a `margin`, `padding` or
-/// `border-width` shorthand (by CSS's 1-to-4-value rule), the width in a
-/// `border`, `border-top` or `border-left`, the line height in `font`, and
-/// every length in `margin-top`, `margin-left`, `padding-top`,
-/// `padding-left`, `line-height` and `border-spacing`. A positive
-/// `letter-spacing` or `word-spacing` moves only what follows the first
-/// letter or word, so it's not one (#1716 review).
-fn own_text_offsets(name: &str, value: &str) -> Vec<OwnOffset> {
-    let all = |longhand, side| {
-        super::offset_lengths(name, value)
-            .into_iter()
-            .map(|r| (longhand, side, r))
-            .collect()
-    };
-    match name {
-        "margin" => top_and_left(value, ["margin-top", "margin-left"]),
-        "padding" => top_and_left(value, ["padding-top", "padding-left"]),
-        "border-width" => top_and_left(value, ["border-top-width", "border-left-width"]),
-        "margin-top" => all("margin-top", Side::Top),
-        "padding-top" => all("padding-top", Side::Top),
-        "border-top" => all("border-top-width", Side::Top),
-        "border" => {
-            let mut out: Vec<_> = all("border-top-width", Side::Top);
-            out.extend(all("border-left-width", Side::Left));
-            out
-        }
-        "margin-left" => all("margin-left", Side::Left),
-        "padding-left" => all("padding-left", Side::Left),
-        "border-left" => all("border-left-width", Side::Left),
-        "border-spacing" => all("border-spacing", Side::Table),
-        "line-height" => all("line-height", Side::Line),
-        "font" => super::offset_lengths(name, value)
-            .into_iter()
-            .filter(|r| r.role == super::Role::LineHeight)
-            .map(|r| ("line-height", Side::Line, r))
-            .collect(),
-        _ => Vec::new(),
+/// What a browser makes of one declaration, for the offsets that move an
+/// element's own text (#1123, #1716 self-review).
+#[derive(Debug)]
+enum Declared {
+    /// It keeps it: these lengths replace every longhand the property sets.
+    Kept(Vec<OwnOffset>),
+    /// `inherit`: each longhand it sets takes the parent's value.
+    Inherit,
+    /// It drops it, so it replaces nothing. Only what this reads as surely
+    /// valid is kept: taking a dropped declaration as kept would let it
+    /// clear a length past reach.
+    Dropped,
+}
+
+/// A global keyword: `inherit` (see [`Declared::Inherit`]), or one that
+/// sets the initial value here (`unset` and `revert` too: of these
+/// properties only `line-height` is inherited, and the parent's frame
+/// already counts it; a browser's own margins are small).
+fn global_keyword(value: &str) -> Option<Declared> {
+    match value {
+        "inherit" => Some(Declared::Inherit),
+        "initial" | "unset" | "revert" | "revert-layer" => Some(Declared::Kept(Vec::new())),
+        _ => None,
     }
 }
 
-/// The longhands of [`own_text_offsets`] a declaration of `name` sets, all
-/// of them even when its value names no length (`margin-left:auto`, `font`
-/// without a line height, which resets it to `normal`; #1716 review).
+/// A length a browser keeps: a number with a unit it knows (`%` only where
+/// `percent`, negative only where `negative`), or a bare 0, as in standards
+/// mode, where every shown message is (`<!DOCTYPE html>`).
+fn length(c: &Component, percent: bool, negative: bool) -> Option<Dimension> {
+    let Component::Dimension(d) = c else {
+        return None;
+    };
+    let known = match d.unit.as_str() {
+        "" => d.value == 0.0,
+        "%" => percent,
+        _ => super::reach_px(d, DEFAULT_FONT_PX, DEFAULT_FONT_PX).is_some(),
+    };
+    (known && (negative || d.value >= 0.0)).then(|| d.clone())
+}
+
+/// Whether a component is one of `keywords`.
+fn keyword(c: &Component, keywords: &[&str]) -> bool {
+    matches!(c, Component::Ident(s) if keywords.contains(&s.as_str()))
+}
+
+/// The border width keywords.
+const WIDTH_KEYWORDS: &[&str] = &["thin", "medium", "thick"];
+
+/// `border-style`'s keywords.
+const BORDER_STYLES: &[&str] = &[
+    "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset",
+];
+
+/// The words of a value split at CSS whitespace outside brackets and
+/// strings, so `rgb(0, 0, 0)` and `"Univers LT"` are one each.
+fn words(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut quote, mut start) = (0usize, None, None);
+    for (i, c) in value.char_indices() {
+        let split = quote.is_none() && depth == 0 && is_css_space(c);
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if split {
+            if let Some(s) = start.take() {
+                out.extend(value.get(s..i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        out.extend(value.get(s..));
+    }
+    out
+}
+
+/// How a browser reads one declaration (lowercase name and value, without
+/// `!important`), for the lengths that move the element's own text right or
+/// down (#1123): the top and left sides of `margin`, `padding` and
+/// `border-width` (by CSS's 1-to-4-value rule), the width in `border`,
+/// `border-top` and `border-left`, `margin-top`, `margin-left`,
+/// `padding-top`, `padding-left`, `line-height`, also in `font`, and
+/// `border-spacing`. Each length goes under the longhand it sets
+/// (`padding-left` for the left side of `padding`). A positive
+/// `letter-spacing` or `word-spacing` moves only what follows the first
+/// letter or word, so it's not one (#1716 review).
+///
+/// The value must be one the property takes, as a browser checks it (#1716
+/// self-review): `padding-left:0 0` or `font:16px` (no family) is dropped
+/// and replaces nothing. That also bounds the lengths kept per element.
+fn declared(name: &str, value: &str) -> Declared {
+    if resets(name).is_empty() {
+        return Declared::Dropped;
+    }
+    if let Some(global) = global_keyword(value) {
+        return global;
+    }
+    let kept = |v: Option<Vec<OwnOffset>>| v.map_or(Declared::Dropped, Declared::Kept);
+    let one = |longhand, side, percent, negative, keywords: &[&str]| {
+        kept(components(value, &[]).and_then(|c| {
+            match c.as_slice() {
+                [c] if keyword(c, keywords) => Some(Vec::new()),
+                [c] => length(c, percent, negative)
+                    .map(|d| vec![(longhand, side, super::Reach::offset(d))]),
+                _ => None,
+            }
+        }))
+    };
+    match name {
+        "margin" => box_sides(value, ["margin-top", "margin-left"], true, true, &["auto"]),
+        "padding" => box_sides(value, ["padding-top", "padding-left"], true, false, &[]),
+        "border-width" => box_sides(
+            value,
+            ["border-top-width", "border-left-width"],
+            false,
+            false,
+            WIDTH_KEYWORDS,
+        ),
+        "margin-top" => one("margin-top", Side::Top, true, true, &["auto"]),
+        "margin-left" => one("margin-left", Side::Left, true, true, &["auto"]),
+        "padding-top" => one("padding-top", Side::Top, true, false, &[]),
+        "padding-left" => one("padding-left", Side::Left, true, false, &[]),
+        "border-top" => border(value, &["border-top-width"]),
+        "border-left" => border(value, &["border-left-width"]),
+        "border" => border(value, &["border-top-width", "border-left-width"]),
+        "border-spacing" => kept(components(value, &[]).and_then(|c| {
+            match c.as_slice() {
+                [_] | [_, _] => c
+                    .iter()
+                    .map(|c| {
+                        length(c, false, false)
+                            .map(|d| ("border-spacing", Side::Table, super::Reach::offset(d)))
+                    })
+                    .collect(),
+                _ => None,
+            }
+        })),
+        "line-height" => kept(components(value, &[]).and_then(|c| match c.as_slice() {
+            [c] if keyword(c, &["normal"]) => Some(Vec::new()),
+            [c] => line_height(c).map(|r| vec![("line-height", Side::Line, r)]),
+            _ => None,
+        })),
+        "font" => font(value),
+        _ => Declared::Dropped,
+    }
+}
+
+/// A line height a browser keeps: a number (a multiple of the font), a
+/// length or a percentage, none negative.
+fn line_height(c: &Component) -> Option<super::Reach> {
+    match c {
+        Component::Dimension(d) if d.unit.is_empty() && d.value >= 0.0 => {
+            Some(super::Reach::line_height(d.clone()))
+        }
+        c => length(c, true, false).map(super::Reach::line_height),
+    }
+}
+
+/// The top and left sides of a box shorthand: 1 to 4 sides, each a length
+/// or one of `keywords`, under the `longhands` they set.
+fn box_sides(
+    value: &str,
+    longhands: [&'static str; 2],
+    percent: bool,
+    negative: bool,
+    keywords: &[&str],
+) -> Declared {
+    let Some(parts) = components(value, &[]) else {
+        return Declared::Dropped;
+    };
+    // `Some(None)` is a keyword side, `None` an invalid one.
+    let sides: Option<Vec<Option<Dimension>>> = parts
+        .iter()
+        .map(|c| {
+            if keyword(c, keywords) {
+                Some(None)
+            } else {
+                length(c, percent, negative).map(Some)
+            }
+        })
+        .collect();
+    let (top, left) = match sides.as_deref() {
+        Some([all]) => (all.clone(), all.clone()),
+        Some([top, left] | [top, left, _] | [top, _, _, left]) => (top.clone(), left.clone()),
+        _ => return Declared::Dropped,
+    };
+    let reach =
+        |longhand, side, d: Option<Dimension>| d.map(|d| (longhand, side, super::Reach::offset(d)));
+    Declared::Kept(
+        reach(longhands[0], Side::Top, top)
+            .into_iter()
+            .chain(reach(longhands[1], Side::Left, left))
+            .collect(),
+    )
+}
+
+/// `border`, `border-top` or `border-left`: 1 to 3 words, at most one
+/// width, one style and one colour, in any order; the width under each of
+/// `longhands`.
+fn border(value: &str, longhands: &[&'static str]) -> Declared {
+    let words = words(value);
+    if words.is_empty() || words.len() > 3 {
+        return Declared::Dropped;
+    }
+    let (mut width, mut style, mut colour) = (None, false, false);
+    for word in &words {
+        let single = components(word, &[]).and_then(|p| match p.as_slice() {
+            [c] => Some(c.clone()),
+            _ => None,
+        });
+        let is = |keywords| single.as_ref().is_some_and(|c| keyword(c, keywords));
+        let as_length = single.as_ref().and_then(|c| length(c, false, false));
+        if width.is_none() && is(WIDTH_KEYWORDS) {
+            width = Some(None);
+        } else if width.is_none() && as_length.is_some() {
+            width = Some(as_length);
+        } else if !style && is(BORDER_STYLES) {
+            style = true;
+        } else if !colour && parse_colour(word).is_some() {
+            colour = true;
+        } else {
+            return Declared::Dropped;
+        }
+    }
+    Declared::Kept(match width.flatten() {
+        Some(d) => longhands
+            .iter()
+            .map(|&l| {
+                let side = if l == "border-top-width" {
+                    Side::Top
+                } else {
+                    Side::Left
+                };
+                (l, side, super::Reach::offset(d.clone()))
+            })
+            .collect(),
+        None => Vec::new(),
+    })
+}
+
+/// The words that may come before the size in `font`, besides a weight.
+const FONT_PREFIX: &[&str] = &[
+    "normal",
+    "italic",
+    "oblique",
+    "small-caps",
+    "bold",
+    "bolder",
+    "lighter",
+    "ultra-condensed",
+    "extra-condensed",
+    "condensed",
+    "semi-condensed",
+    "semi-expanded",
+    "expanded",
+    "extra-expanded",
+    "ultra-expanded",
+];
+
+/// The system fonts, which set `font` whole (the line height to `normal`).
+const SYSTEM_FONTS: &[&str] = &[
+    "caption",
+    "icon",
+    "menu",
+    "message-box",
+    "small-caption",
+    "status-bar",
+];
+
+/// `font`: up to 4 style, variant, weight and stretch words, a size, an
+/// optional `/line-height`, then a family. It resets the line height, to
+/// `normal` when it names none.
+fn font(value: &str) -> Declared {
+    if SYSTEM_FONTS.contains(&value) {
+        return Declared::Kept(Vec::new());
+    }
+    // `12px / 2 a` is `12px/2 a`.
+    let mut joined = String::with_capacity(value.len());
+    for word in words(value) {
+        if !joined.is_empty() && !joined.ends_with('/') && !word.starts_with('/') {
+            joined.push(' ');
+        }
+        joined.push_str(word);
+    }
+    let words = words(&joined);
+    let is_prefix = |w: &str| {
+        FONT_PREFIX.contains(&w)
+            || super::css_number::single(w)
+                .is_some_and(|d| d.unit.is_empty() && (1.0..=1000.0).contains(&d.value))
+    };
+    let Some(at) = words.iter().position(|w| !is_prefix(w)) else {
+        return Declared::Dropped;
+    };
+    let (size, line) = match words[at].split_once('/') {
+        Some((size, line)) => (size, Some(line)),
+        None => (words[at], None),
+    };
+    if at > 4 || words.len() <= at + 1 || parse_font_size(size).is_none() {
+        return Declared::Dropped;
+    }
+    let line = match line {
+        None => None,
+        Some(line) => match components(line, &[]).as_deref() {
+            Some([c]) if keyword(c, &["normal"]) => None,
+            Some([c]) => match line_height(c) {
+                Some(r) => Some(r),
+                None => return Declared::Dropped,
+            },
+            _ => return Declared::Dropped,
+        },
+    };
+    Declared::Kept(
+        line.map(|r| ("line-height", Side::Line, r))
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// The longhands of [`declared`] a declaration of `name` sets, all of them
+/// even when its value names no length (`margin-left:auto`, `font` without
+/// a line height, which resets it to `normal`; #1716 review).
 fn resets(name: &str) -> &'static [&'static str] {
     match name {
         "margin" => &["margin-top", "margin-left"],
@@ -424,71 +709,6 @@ fn resets(name: &str) -> &'static [&'static str] {
         "line-height" | "font" => &["line-height"],
         _ => &[],
     }
-}
-
-/// `border-style`'s keywords.
-const BORDER_STYLES: &[&str] = &[
-    "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset",
-];
-
-/// Whether a declaration with no length in it is one a browser keeps (#1716
-/// review), so it replaces what came before: only keywords (and, in a
-/// `border`, colours) the property takes. Anything else is dropped and
-/// replaces nothing: wrongly taking it as kept would call text past reach
-/// visible.
-fn kept_without_lengths(name: &str, value: &str) -> bool {
-    let tokens: Vec<&str> = value
-        .split(is_css_space)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if let [only] = tokens.as_slice() {
-        if matches!(
-            *only,
-            "inherit" | "initial" | "unset" | "revert" | "revert-layer"
-        ) {
-            return true;
-        }
-    }
-    let each =
-        |ok: &dyn Fn(&str) -> bool| (1..=4).contains(&tokens.len()) && tokens.iter().all(|t| ok(t));
-    let is_width = |t: &str| matches!(t, "thin" | "medium" | "thick");
-    match name {
-        "margin" => each(&|t| t == "auto"),
-        "margin-top" | "margin-left" => tokens == ["auto"],
-        "border-width" => each(&is_width),
-        "border" | "border-top" | "border-left" => {
-            tokens.len() <= 3
-                && each(&|t| BORDER_STYLES.contains(&t) || is_width(t) || parse_colour(t).is_some())
-        }
-        "line-height" => tokens == ["normal"],
-        "font" => font_shorthand_size(value).is_some(),
-        _ => false,
-    }
-}
-
-/// The top and left sides of a box shorthand: 1 to 4 sides, each a length or
-/// a keyword (`auto`, `thin`...), split as the tokenizer splits them, under
-/// the `longhands` they set. Anything else, or more than 4, and a browser
-/// drops it: nothing.
-fn top_and_left(v: &str, longhands: [&'static str; 2]) -> Vec<OwnOffset> {
-    let (top, left) = top_and_left_of(v, |c| match c {
-        Component::Dimension(d) => Some(d.clone()),
-        _ => None,
-    });
-    let reach = |longhand, side, d: Dimension| {
-        (
-            longhand,
-            side,
-            super::Reach {
-                role: super::Role::Offset,
-                d,
-            },
-        )
-    };
-    top.map(|d| reach(longhands[0], Side::Top, d))
-        .into_iter()
-        .chain(left.map(|d| reach(longhands[1], Side::Left, d)))
-        .collect()
 }
 
 /// The top and left values of a 1-to-4-value box shorthand, each read by
@@ -542,7 +762,8 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(name: &str, attrs: &[(&str, String)]) -> Self {
+    /// `parent`: the frame it opens in, whose values an `inherit` takes.
+    fn new(name: &str, attrs: &[(&str, String)], parent: Option<&Frame>) -> Self {
         let mut frame = Self {
             name: name.to_owned(),
             ..Self::default()
@@ -557,26 +778,46 @@ impl Frame {
         }
         // The style attribute wins over the presentational ones.
         if let Some((_, style)) = attrs.iter().find(|(a, _)| *a == "style") {
-            frame.read_style(style);
+            frame.read_style(style, parent);
         }
         frame
     }
 
-    fn read_style(&mut self, style: &str) {
-        for declaration in style.split(';') {
-            let Some((name, value)) = declaration.split_once(':') else {
-                continue;
-            };
-            let name = trim_css(name).to_ascii_lowercase();
-            let value = trim_css(split_important(trim_css(value)).0).to_ascii_lowercase();
-            let value = value.as_str();
-            let offsets = own_text_offsets(&name, value);
-            let kept = !offsets.is_empty() || kept_without_lengths(&name, value);
-            if kept {
-                // The last declaration of a longhand wins, as in a browser, and a shorthand sets
-                // all of its longhands, to their initial values when it doesn't name them.
-                let reset = resets(&name);
-                self.reach.retain(|o| !reset.contains(&o.longhand));
+    fn read_style(&mut self, style: &str, parent: Option<&Frame>) {
+        let declarations: Vec<(String, String, bool)> = style
+            .split(';')
+            .filter_map(|d| d.split_once(':'))
+            .map(|(name, value)| {
+                let (value, important) = split_important(trim_css(value));
+                (
+                    trim_css(name).to_ascii_lowercase(),
+                    trim_css(value).to_ascii_lowercase(),
+                    important,
+                )
+            })
+            .collect();
+        // An `!important` declaration wins over every normal one, wherever it
+        // is (#1716 self-review): normal ones first, then important ones.
+        let in_order = declarations
+            .iter()
+            .filter(|d| !d.2)
+            .chain(declarations.iter().filter(|d| d.2));
+        for (name, value, _) in in_order {
+            self.read_declaration(name, value, parent);
+        }
+    }
+
+    fn read_declaration(&mut self, name: &str, value: &str, parent: Option<&Frame>) {
+        let declared = declared(name, value);
+        let kept = !matches!(declared, Declared::Dropped);
+        if kept {
+            // The last declaration of a longhand wins, as in a browser, and a shorthand sets all
+            // of its longhands, to their initial values when it doesn't name them.
+            let reset = resets(name);
+            self.reach.retain(|o| !reset.contains(&o.longhand));
+        }
+        match declared {
+            Declared::Kept(offsets) => {
                 self.reach
                     .extend(offsets.into_iter().map(|(longhand, side, reach)| Offset {
                         longhand,
@@ -584,38 +825,57 @@ impl Frame {
                         reach,
                     }));
             }
-            self.read_border_style(&name, value, kept);
-            match name.as_str() {
-                "font-size" => self.font = parse_font_size(value).or(self.font),
-                "font" => self.font = font_shorthand_size(value).or(self.font),
-                "color" => self.color = parse_colour(value).or(self.color),
-                "background-color" | "background" => {
-                    self.background = parse_colour(value).or(self.background);
-                }
-                "letter-spacing" => self.letter_spacing = parse_len(value).or(self.letter_spacing),
-                "word-spacing" => self.word_spacing = parse_len(value).or(self.word_spacing),
-                "text-indent" => self.text_indent = parse_len(value).or(self.text_indent),
-                "vertical-align" => self.vertical_align = parse_len(value).or(self.vertical_align),
-                "margin" => {
-                    let (left, right) = margin_sides(value);
-                    self.margin_left = left.or(self.margin_left);
-                    self.margin_right = right.or(self.margin_right);
-                }
-                "margin-left" => self.margin_left = parse_len(value).or(self.margin_left),
-                "margin-right" => self.margin_right = parse_len(value).or(self.margin_right),
-                "display" => self.display = Some(value.to_owned()),
-                "float" if matches!(value, "left" | "right" | "none") => {
-                    self.floated = value != "none"
-                }
-                _ => {}
+            Declared::Inherit => self.inherit(resets(name), parent),
+            Declared::Dropped => {}
+        }
+        self.read_border_style(name, value, kept, parent);
+        match name {
+            "font-size" => self.font = parse_font_size(value).or(self.font),
+            // A `font` a browser drops sets no size either (#1716 self-review).
+            "font" if kept => self.font = font_shorthand_size(value).or(self.font),
+            "color" => self.color = parse_colour(value).or(self.color),
+            "background-color" | "background" => {
+                self.background = parse_colour(value).or(self.background);
             }
+            "letter-spacing" => self.letter_spacing = parse_len(value).or(self.letter_spacing),
+            "word-spacing" => self.word_spacing = parse_len(value).or(self.word_spacing),
+            "text-indent" => self.text_indent = parse_len(value).or(self.text_indent),
+            "vertical-align" => self.vertical_align = parse_len(value).or(self.vertical_align),
+            "margin" => {
+                let (left, right) = margin_sides(value);
+                self.margin_left = left.or(self.margin_left);
+                self.margin_right = right.or(self.margin_right);
+            }
+            "margin-left" => self.margin_left = parse_len(value).or(self.margin_left),
+            "margin-right" => self.margin_right = parse_len(value).or(self.margin_right),
+            "display" => self.display = Some(value.to_owned()),
+            "float" if matches!(value, "left" | "right" | "none") => self.floated = value != "none",
+            _ => {}
         }
     }
 
     /// Whether the top and left borders are drawn, from `border-style` and the
     /// `border` shorthands, which reset the style to `none` when they name
-    /// none (#1716 review). `kept`: a browser keeps the declaration.
-    fn read_border_style(&mut self, name: &str, value: &str, kept: bool) {
+    /// none (#1716 review). `kept`: a browser keeps the declaration. `inherit`
+    /// takes the parent's; the other global keywords reset it to `none`
+    /// (#1716 self-review).
+    fn read_border_style(&mut self, name: &str, value: &str, kept: bool, parent: Option<&Frame>) {
+        let sides: &[usize] = match name {
+            "border-style" | "border" => &[0, 1],
+            "border-top" => &[0],
+            "border-left" => &[1],
+            _ => return,
+        };
+        if let Some(global) = global_keyword(value) {
+            let from = match global {
+                Declared::Inherit => parent.map_or([false; 2], |p| p.border_drawn),
+                _ => [false; 2],
+            };
+            for &side in sides {
+                self.border_drawn[side] = from[side];
+            }
+            return;
+        }
         let drawn = |t: &str| BORDER_STYLES.contains(&t) && !matches!(t, "none" | "hidden");
         let named = || value.split(is_css_space).any(drawn);
         match name {
@@ -635,6 +895,38 @@ impl Frame {
             "border-left" if kept => self.border_drawn[1] = named(),
             _ => {}
         }
+    }
+
+    /// `inherit` on a property setting `longhands`: each takes the parent's
+    /// computed length (#1716 self-review), in px at the parent's own font,
+    /// as an `em` is computed there; a border width only where the parent
+    /// draws that border, as it is 0 wide otherwise. A unitless line height
+    /// stays a multiple.
+    fn inherit(&mut self, longhands: &[&str], parent: Option<&Frame>) {
+        let Some(parent) = parent else {
+            return;
+        };
+        let font = parent.own_font_px();
+        let inherited: Vec<Offset> = parent
+            .reach
+            .iter()
+            .filter(|o| longhands.contains(&o.longhand))
+            .filter(|o| match o.longhand {
+                "border-top-width" => parent.border_drawn[0],
+                "border-left-width" => parent.border_drawn[1],
+                _ => true,
+            })
+            .filter_map(|o| {
+                let reach = if o.reach.is_factor() {
+                    o.reach.clone()
+                } else {
+                    let px = o.reach.px(o.longhand, font)?;
+                    super::Reach::px_length(o.reach.role, px)
+                };
+                Some(Offset { reach, ..o.clone() })
+            })
+            .collect();
+        self.reach.extend(inherited);
     }
 
     /// It sits beside what's around it instead of starting a new line:
@@ -724,7 +1016,7 @@ impl Visibility {
     /// it over the space before it.
     pub(super) fn open(&mut self, name: &str, attrs: &[(&str, String)]) -> Opened {
         let name = name.to_ascii_lowercase();
-        let mut frame = Frame::new(&name, attrs);
+        let mut frame = Frame::new(&name, attrs, self.stack.last());
         let breaks = breaks_line(&frame);
         if breaks {
             self.past_first_line = self.stack.len();
@@ -819,18 +1111,14 @@ impl Visibility {
                 // An `em` is the declaring element's (#1123): its computed length is inherited.
                 i >= self.past_first_line && f.text_indent.is_some_and(|t| t.far(f.own_font_px()))
             });
-        let moved_away = self.stack.iter().enumerate().any(|(i, f)| {
+        // A unitless line height is inherited as a multiple: the largest font from its frame
+        // down sets it (#1123 self-review). Read from the top, one running maximum, so this is
+        // one pass over the stack (#1716 self-review).
+        let mut largest_below = 0.0_f32;
+        let moved_away = self.stack.iter().rev().any(|f| {
             let own = f.own_font_px();
-            // A unitless line height is inherited as a multiple: the largest font from here
-            // down sets it (#1123 self-review).
-            let largest_below = || {
-                self.stack
-                    .get(i..)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(Frame::own_font_px)
-                    .fold(own, f32::max)
-            };
+            largest_below = largest_below.max(own);
+            let largest_below = largest_below;
             f.vertical_align.is_some_and(|v| v.far(own))
                 || [f.margin_left, f.margin_right]
                     .iter()
@@ -840,7 +1128,7 @@ impl Visibility {
                 // moves only what follows it (left-to-right text, #1118 review). At the largest
                 // plausible viewport, as the sanitiser caps it.
                 || f.reach.iter().filter(|o| f.moves_text(o)).any(|o| {
-                    let font = if o.reach.is_factor() { largest_below() } else { own };
+                    let font = if o.reach.is_factor() { largest_below } else { own };
                     o.reach
                         .px(o.longhand, font)
                         .is_some_and(|px| px > super::policy::MAX_REACHABLE_PX)
@@ -1201,7 +1489,7 @@ mod tests {
         }
 
         fn open(&mut self, name: &str, attrs: &[(&str, String)]) {
-            let frame = Frame::new(name, attrs);
+            let frame = Frame::new(name, attrs, None);
             if breaks_line(&frame) {
                 self.mark_all();
             }
@@ -1726,5 +2014,176 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1716 self-review: a declaration a browser drops replaces nothing,
+    /// whatever numbers it holds; only a value the property takes does.
+    #[test]
+    fn only_a_valid_declaration_replaces_an_offset() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[
+                ("div", "font-size:9000px"),
+                ("span", "padding-left:2em;padding-left:0 0"),
+            ][..],
+            &[("p", "padding-left:20000px;padding:0 foo")],
+            &[("p", "padding-left:20000px;padding-left:0foo")],
+            &[("p", "padding-left:20000px;padding-left:-1px")],
+            &[("p", "margin-left:20000px;margin-left:1")],
+            &[("p", "border-left:20000px solid;border:0 wide")],
+            &[("p", "border-left:20000px solid;border:0 solid solid")],
+            &[("p", "line-height:20000px;line-height:1 1")],
+            // `font` with no family is dropped, its size too.
+            &[
+                ("div", "font-size:200px"),
+                ("p", "line-height:60;font:16px"),
+            ],
+            &[("p", "line-height:20000px;font:16px")],
+            &[("p", "line-height:20000px;font:16px/tall a")],
+            // Valid, and past reach.
+            &[("p", "border-left:20000px solid rgb(0, 0, 0)")],
+            &[("p", "font:italic bold 16px/20000px \"Univers LT\", serif")],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[("p", "padding-left:20000px;padding:0 0 0 0")][..],
+            &[("p", "margin-left:20000px;margin:0 auto")],
+            &[(
+                "p",
+                "border-left:20000px solid;border:1px solid rgb(0, 0, 0)",
+            )],
+            &[("p", "line-height:20000px;font:bold 16px/1.2 a")],
+            &[("p", "line-height:20000px;font:16px / normal a")],
+            &[("p", "line-height:20000px;font:caption")],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1716 self-review: an `!important` declaration wins over a normal
+    /// one, wherever it is.
+    #[test]
+    fn an_important_offset_wins_over_a_later_normal_one() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[
+                ("div", "font-size:9000px"),
+                ("span", "padding-left:2em !important;padding-left:0"),
+            ][..],
+            &[("p", "padding-left:20000px!important;padding:0")],
+            &[(
+                "p",
+                "border-style:solid !important;border-width:0 0 0 20000px;border-style:none",
+            )],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[(
+                "p",
+                "padding-left:20000px !important;padding-left:0 !important",
+            )][..],
+            &[("p", "padding-left:0 !important;padding-left:20000px")],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1716 self-review: `inherit` takes the parent's offset and border
+    /// style; `initial` and `unset` reset them.
+    #[test]
+    fn inherit_takes_the_parents_offset() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[
+                ("div", "font-size:9000px;border-style:solid"),
+                (
+                    "span",
+                    "display:block;border-width:0 0 0 2em;border-style:inherit",
+                ),
+            ][..],
+            // The span's top padding moves nothing (inline); the div's inherited one does.
+            &[
+                ("span", "padding-top:20000px"),
+                ("div", "padding-top:inherit"),
+            ],
+            &[
+                ("span", "font-size:9000px;margin-top:2em"),
+                ("div", "margin:inherit"),
+            ],
+            &[
+                ("span", "border-top:20000px solid"),
+                ("div", "border-top:inherit"),
+            ],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[
+                ("span", "padding-top:20000px"),
+                ("div", "padding-top:initial"),
+            ][..],
+            &[
+                ("span", "padding-top:20000px"),
+                ("div", "padding-top:unset"),
+            ],
+            &[("p", "padding-left:20000px;padding-left:initial")],
+            &[(
+                "p",
+                "border-style:solid;border-width:0 0 0 20000px;border-style:initial",
+            )],
+            // A width under a border that isn't drawn is 0, so 0 is inherited.
+            &[
+                ("span", "border-top-width:20000px"),
+                ("div", "border-top:inherit"),
+            ],
+            &[
+                ("span", "border-top:20000px"),
+                ("div", "border-top:inherit"),
+            ],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1716 self-review: one element keeps at most one length per longhand,
+    /// however many numbers its style holds, so the check stays one pass.
+    #[test]
+    fn an_element_keeps_one_length_per_longhand() {
+        let numbers = "1 ".repeat(50_000);
+        let repeated = "padding-left:1px;".repeat(10_000);
+        for style in [
+            format!("line-height:{numbers}"),
+            format!("padding-left:{numbers}"),
+            format!("border-spacing:{numbers}"),
+            repeated,
+            "margin:1px 2px 3px 4px;padding:1px 2px 3px 4px;border:1px solid;\
+             border-spacing:1px 2px;line-height:2"
+                .to_owned(),
+        ] {
+            let frame = Frame::new("p", &[("style", style.clone())], None);
+            assert!(
+                frame.reach.len() <= 9,
+                "{}: {}",
+                &style[..40],
+                frame.reach.len()
+            );
+        }
     }
 }
