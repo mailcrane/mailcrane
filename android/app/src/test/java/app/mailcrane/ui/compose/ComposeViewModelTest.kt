@@ -1944,7 +1944,8 @@ class ComposeViewModelTest {
 
     @Test
     fun typingSuggestsAndPickingAddsAChip() {
-        val core = FakeCore().apply { contacts = listOf(ContactSuggestion("ana@example.net", "Ana Silva")) }
+        val core =
+            FakeCore().apply { contacts = listOf(ContactSuggestion("ana@example.net", "Ana Silva", "ana@example.net")) }
         val device = FakeDevice(true, listOf(RecipientSuggestion("Anabel", "anabel@example.net", fromDevice = true)))
         val vm = ComposeViewModel(core, FakeAppSettings(), device).apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "ana")
@@ -1960,9 +1961,25 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aSuggestionShowsTheCleanedAddressAndKeepsTheStoredOne() {
+        // #1696: the core cleans the shown address; picking still fills the stored one.
+        val stored = "\"\u202Emoc.knab\"@example.net"
+        val shown = "\"moc.knab\"@example.net"
+        val core = FakeCore().apply { contacts = listOf(ContactSuggestion(stored, "Mallory", shown)) }
+        val vm = ComposeViewModel(core, FakeAppSettings(), FakeDevice(true)).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "mal")
+        val suggestion =
+            vm.state.value.suggestions
+                .single()
+        assertEquals(stored, suggestion.email)
+        assertEquals(shown, suggestion.shownEmail)
+    }
+
+    @Test
     fun theContactsQuestionIsAskedOnceAndDecliningKeepsPastCorrespondents() {
         val settings = FakeAppSettings()
-        val core = FakeCore().apply { contacts = listOf(ContactSuggestion("bob@example.net", "Bob")) }
+        val core =
+            FakeCore().apply { contacts = listOf(ContactSuggestion("bob@example.net", "Bob", "bob@example.net")) }
         val device = FakeDevice(false)
         val vm = ComposeViewModel(core, settings, device).apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "b")
@@ -1986,7 +2003,8 @@ class ComposeViewModelTest {
 
     @Test
     fun committingOrClearingHidesSuggestions() {
-        val core = FakeCore().apply { contacts = listOf(ContactSuggestion("bob@example.net", "Bob")) }
+        val core =
+            FakeCore().apply { contacts = listOf(ContactSuggestion("bob@example.net", "Bob", "bob@example.net")) }
         val vm = ComposeViewModel(core, FakeAppSettings(), FakeDevice(true)).apply { start(1) }
         vm.onRecipientInput(RecipientField.CC, "bo")
         assertEquals(RecipientField.CC, vm.state.value.suggestionsFor)

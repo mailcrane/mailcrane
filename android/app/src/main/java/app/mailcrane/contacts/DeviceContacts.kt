@@ -16,6 +16,12 @@ data class RecipientSuggestion(
     val email: String,
     /** From the device's contacts rather than past correspondence. */
     val fromDevice: Boolean = false,
+    /**
+     * [email] as the suggestion shows it. From past correspondence, the core's copy without controls or hidden
+     * characters (#1696); from the device's contacts, [email] itself, since those never pass through the core.
+     * Picking either fills [email].
+     */
+    val shownEmail: String = email,
 )
 
 /**

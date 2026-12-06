@@ -49,6 +49,12 @@ interface MailboxCore {
     /** The account's stored folders in display order, with unread counts. */
     suspend fun listFolders(accountId: Long): List<FolderSummary>
 
+    /**
+     * Whether the folder is still stored. A sync that found it gone from the server removed it (#1447); a
+     * `NOT_FOUND` for a folder still stored is a real failure.
+     */
+    suspend fun folderExists(folderId: Long): Boolean = true
+
     /** Whether the drawer offers "Manage folders" (M4-22). */
     suspend fun canManageFolders(accountId: Long): Boolean = false
 
@@ -754,6 +760,8 @@ class UniffiMailboxCore(
 
     override suspend fun listFolders(accountId: Long): List<FolderSummary> =
         withContext(io) { listFolders(dbPath, accountId) }
+
+    override suspend fun folderExists(folderId: Long): Boolean = withContext(io) { folderExists(dbPath, folderId) }
 
     override suspend fun canManageFolders(accountId: Long): Boolean =
         withContext(io) { canManageFolders(dbPath, accountId) }

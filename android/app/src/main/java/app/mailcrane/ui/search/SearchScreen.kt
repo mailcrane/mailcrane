@@ -106,6 +106,7 @@ import app.mailcrane.ui.messagelist.ListUndoOffer
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.ui.messagelist.accountLabels
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.takesHandedFor
 import app.mailcrane.ui.text.isolate
@@ -806,6 +807,7 @@ fun SearchContent(
                         everyAccount = state.everyAccount,
                         onOpenMessage = onOpenMessage,
                         onOpenDraft = onOpenDraft,
+                        accounts = chips.accounts,
                         // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
                         noMessages =
                             if (results.isEmpty() && !state.searchingServer) {
@@ -866,9 +868,12 @@ private fun Results(
     everyAccount: Boolean,
     onOpenMessage: (Long) -> Unit,
     onOpenDraft: (Long) -> Unit,
+    /** Every account, to name a result's account when search spans them all (#1420). */
+    accounts: List<AccountSummary>,
     noMessages: (@Composable () -> Unit)? = null,
 ) {
     val locale = LocalConfiguration.current.locales[0]
+    val accountLabels = remember(accounts) { accountLabels(accounts) }
     val now = remember { ZonedDateTime.now() }
     LazyColumn(Modifier.fillMaxSize(), flingBehavior = tapThroughFling()) {
         if (drafts.isNotEmpty()) {
@@ -897,6 +902,7 @@ private fun Results(
                 now = now,
                 locale = locale,
                 modifier = Modifier.clickable { onOpenMessage(message.id) },
+                accountLabel = accountLabels[message.accountId],
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }

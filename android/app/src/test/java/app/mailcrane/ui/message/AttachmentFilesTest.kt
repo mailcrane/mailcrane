@@ -97,4 +97,12 @@ class IntentMimeTypeTest {
         assertEquals("application/octet-stream", intentMimeType(""))
         assertEquals("application/octet-stream", intentMimeType(" "))
     }
+
+    @Test
+    fun aHalfTypeIsOctetStream() {
+        // The core keeps a sender's type as written even when it isn't a pair (#1696 self-review).
+        for (half in listOf("pdf", "x-javascript", "/", "application/", "/pdf", "a/b/c")) {
+            assertEquals(half, "application/octet-stream", intentMimeType(half))
+        }
+    }
 }

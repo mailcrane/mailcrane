@@ -374,12 +374,22 @@ async fn a_failed_copy_retries_and_never_resends_the_message() {
 
     // A permanent refusal: shown as "sent, not saved", retried by hand.
     let other = send_one_message(&s).await;
-    s.imap.mailbox().delete_folder("Sent").await;
     s.store
         .set_save_sent_copy(s.account, SaveSentCopy::Always)
         .expect("setting");
-    // The folder is gone but still known locally; APPEND is refused.
-    let report = save(&s, &s.imap, NOW + 10).await;
+    // The server still lists Sent but refuses to select it.
+    let refusing = FakeImap::builder()
+        .mailbox(s.imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Sent", "\\Sent")
+        .fault(Fault::RefuseCommand {
+            folder: None,
+            text: "SELECT".into(),
+        })
+        .start()
+        .await
+        .expect("imap");
+    let report = save(&s, &refusing, NOW + 10).await;
     assert_eq!(report.failed, 1);
     assert_eq!(copy_state(&s, other), SentCopy::Failed);
     let attention = s.store.list_outbox(s.account).expect("list");
@@ -390,4 +400,71 @@ async fn a_failed_copy_retries_and_never_resends_the_message() {
 
     // Through all of that, each message went over SMTP exactly once.
     assert_eq!(s.smtp.sent().await.len(), 2);
+}
+
+/// #1447 self-review: the Sent folder deleted on the server, and no other
+/// listed. The folder list drops it, a new `Sent` is created as on a first
+/// save, and the waiting copy is saved there at once, not marked failed.
+#[tokio::test]
+async fn a_sent_folder_deleted_with_none_left_is_created_again() {
+    let s = setup(with_sent().await).await;
+    let id = send_one_message(&s).await;
+    let old = sent_folder_id(&s);
+    s.imap.mailbox().delete_folder("Sent").await;
+
+    let report = save(&s, &s.imap, NOW).await;
+    assert_eq!((report.saved, report.failed), (1, 0));
+    assert_eq!(copy_state(&s, id), SentCopy::Saved);
+    assert_eq!(s.imap.mailbox().messages(SENT_FOLDER_NAME).await.len(), 1);
+    assert_ne!(sent_folder_id(&s), old, "a new row for the new folder");
+}
+
+/// #1447: the Sent folder deleted on the server while a copy waits. A new
+/// folder list drops the stale folder (the store then matches the server's
+/// own LIST) and picks up the Sent folder the server lists now, and the
+/// waiting copy is saved there at once (#1447 review).
+#[tokio::test]
+async fn a_sent_folder_deleted_on_the_server_leaves_the_folder_list() {
+    let s = setup(with_sent().await).await;
+    let id = send_one_message(&s).await;
+    let sent = sent_folder_id(&s);
+    s.imap.mailbox().delete_folder("Sent").await;
+    s.imap.mailbox().create_folder("Sent Items").await;
+    let moved = FakeImap::builder()
+        .mailbox(s.imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Sent Items", "\\Sent")
+        .start()
+        .await
+        .expect("imap");
+
+    let report = save(&s, &moved, NOW).await;
+    assert_eq!((report.saved, report.failed), (1, 0));
+    assert_eq!(copy_state(&s, id), SentCopy::Saved);
+    assert_eq!(
+        moved.mailbox().messages("Sent Items").await.len(),
+        1,
+        "the copy is in the server's new Sent folder"
+    );
+    let folders = s.store.list_folders(s.account).expect("folders");
+    let mut stored: Vec<String> = folders
+        .iter()
+        .map(|f| f.details.remote_name.clone())
+        .collect();
+    stored.sort();
+    let mut listed = moved.mailbox().folder_names().await;
+    listed.sort();
+    assert_eq!(stored, listed);
+    // No row is left for the server's old `Sent`: the folder list's rename
+    // path carried the Sent row over to `Sent Items`, keeping its id rather
+    // than removing it and adding a new one (spec, "Tricky inputs").
+    assert!(!stored.contains(&"Sent".to_owned()));
+    assert_eq!(sent_folder_id(&s), sent);
+    assert_eq!(
+        folders
+            .iter()
+            .find(|f| f.id == sent)
+            .map(|f| f.details.remote_name.as_str()),
+        Some("Sent Items")
+    );
 }
