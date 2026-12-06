@@ -42,7 +42,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrDirection
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.ownDirection
 
 /**
  * A To, Cc or Bcc field. Finished addresses show as chips; invalid ones use the error colour and an
@@ -145,7 +147,20 @@ private fun RecipientChipView(
         selected = false,
         onClick = {},
         enabled = enabled,
-        label = { Text(chip.label, maxLines = 1) },
+        label = {
+            Text(
+                chip.label,
+                maxLines = 1,
+                style =
+                    if (chip.name.isBlank() &&
+                        chip.email.isNotBlank()
+                    ) {
+                        ltrDirection()
+                    } else {
+                        ownDirection()
+                    },
+            )
+        },
         leadingIcon =
             if (invalid) {
                 {

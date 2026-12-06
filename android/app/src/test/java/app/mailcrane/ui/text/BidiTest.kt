@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.PersistableBundle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -113,10 +114,13 @@ class BidiTest {
     @Test
     fun copyingKeepsTheClipsLabelHtmlAndItems() {
         val data = ClipData.newHtmlText("From", "\u2068Ana\u2069", "<b>\u2068Ana\u2069</b>")
+        data.description.extras = PersistableBundle().apply { putBoolean("app.mailcrane.test.flag", true) }
         data.addItem(ClipData.Item("\u2066ana@example.org\u2069"))
         val clean = stripped(ClipEntry(data)).clipData
         assertEquals("From", clean.description.label.toString())
         assertTrue(clean.description.hasMimeType("text/html"))
+        // Extras, such as a sensitive-content flag, are kept.
+        assertTrue(clean.description.extras?.getBoolean("app.mailcrane.test.flag") == true)
         assertEquals(2, clean.itemCount)
         assertEquals("Ana", clean.getItemAt(0).text.toString())
         assertEquals("<b>Ana</b>", clean.getItemAt(0).htmlText)
@@ -124,6 +128,19 @@ class BidiTest {
         // Nothing to drop: the same entry is passed on.
         val plain = ClipEntry(ClipData.newPlainText("x", "plain"))
         assertTrue(stripped(plain) === plain)
+    }
+
+    @Test
+    fun marksStayInsideAnIsolateAndBreakersGo() {
+        // LRM, RLM and ALM order the neutrals around them and can't escape an isolate, so they are kept.
+        assertEquals("\u2068a\u200F)\u2069", isolate("a\u200F)"))
+        assertEquals("\u2066a\u061Cb\u200E\u2069", ltrIsolate("a\u061Cb\u200E"))
+        // An embedding, override or isolate of its own is dropped.
+        assertEquals("\u2068ab\u2069", isolate("a\u202Eb\u2069"))
+        // Copying still drops every bidi control.
+        assertEquals("a)", withoutBidiControls("a\u200F)"))
+        // A name of only a mark counts as blank.
+        assertEquals("\u2066ana@example.org\u2069", addressLabel("\u200F", "ana@example.org"))
     }
 
     private fun assertBalanced(text: String) {

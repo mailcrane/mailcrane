@@ -59,7 +59,10 @@ internal fun AccountRows(
     accounts.forEach { account ->
         ListItem(
             leadingContent = { AccountDot(account.color.toInt()) },
-            headlineContent = { Text(accountName(account), style = ownDirection()) },
+            // Without a name of its own, the headline is the address: LTR (#1449).
+            headlineContent = {
+                Text(accountName(account), style = if (showsAddressApart(account)) ownDirection() else ltrDirection())
+            },
             supportingContent =
                 if (showsAddressApart(account)) ({ Text(account.email, style = ltrDirection()) }) else null,
             modifier =

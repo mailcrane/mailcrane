@@ -34,7 +34,13 @@ internal fun RecipientSuggestions(
         Column {
             suggestions.forEach { s ->
                 ListItem(
-                    headlineContent = { Text(s.name.ifBlank { s.email }, style = ownDirection()) },
+                    // Without a name, the headline is the address: LTR (#1449).
+                    headlineContent = {
+                        Text(
+                            s.name.ifBlank { s.email },
+                            style = if (s.name.isBlank()) ltrDirection() else ownDirection(),
+                        )
+                    },
                     supportingContent = if (s.name.isBlank()) null else ({ Text(s.email, style = ltrDirection()) }),
                     modifier = Modifier.clickable { onPick(s) },
                 )

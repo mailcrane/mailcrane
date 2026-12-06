@@ -10,7 +10,9 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.unit.LayoutDirection
@@ -18,13 +20,18 @@ import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.settings.AccountRows
+import app.mailcrane.settings.groups.AccountNotificationRows
 import app.mailcrane.ui.compose.FromPicker
+import app.mailcrane.ui.compose.RecipientChip
+import app.mailcrane.ui.compose.RecipientField
+import app.mailcrane.ui.compose.RecipientFieldState
 import app.mailcrane.ui.compose.RecipientSuggestions
 import app.mailcrane.ui.folders.FolderDrawer
 import app.mailcrane.ui.search.SearchChipActions
 import app.mailcrane.ui.search.SearchChips
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,6 +55,10 @@ class BidiDirectionTest {
     private val ana = AccountSummary(1, "ana@example.org", "")
     private val sara = AccountSummary(2, "sara@example.org", "\u05E9\u05E8\u05D4")
 
+    /** An address whose local part is Hebrew: laid out by its own text, it would read domain first. */
+    private val rtlAddress = "\u05E9\u05E8\u05D4@example.org"
+    private val hebrewLocal = AccountSummary(3, rtlAddress, "")
+
     @Test
     fun theDrawersAccountAddressIsLtrUnderAnRtlLayout() {
         show {
@@ -61,10 +72,74 @@ class BidiDirectionTest {
         show {
             SearchChips(
                 filters = NO_FILTERS.copy(account = "ana@example.org"),
-                actions = SearchChipActions(accounts = listOf(ana, sara)),
+                actions = SearchChipActions(accounts = listOf(ana, hebrewLocal)),
             )
         }
         assertDirection(ResolvedTextDirection.Ltr, shown("ana@example.org"))
+        // The menu too: the Hebrew-local address is only in the menu.
+        compose.onNodeWithTag("chip-account").performClick()
+        assertDirection(ResolvedTextDirection.Ltr, shown(rtlAddress))
+    }
+
+    @Test
+    fun aChosenAccountWithAHebrewLocalPartIsLtr() {
+        show {
+            SearchChips(
+                filters = NO_FILTERS.copy(account = rtlAddress),
+                actions = SearchChipActions(accounts = listOf(ana, hebrewLocal)),
+            )
+        }
+        assertDirection(ResolvedTextDirection.Ltr, shown(rtlAddress))
+    }
+
+    @Test
+    fun anAccountRowWithoutANameShowsItsAddressLtr() {
+        show { Column { AccountRows(accounts = listOf(hebrewLocal), onOpen = {}) } }
+        assertDirection(ResolvedTextDirection.Ltr, shown(rtlAddress))
+    }
+
+    @Test
+    fun aSuggestionWithoutANameShowsItsAddressLtr() {
+        show { RecipientSuggestions(listOf(RecipientSuggestion("", rtlAddress))) {} }
+        assertDirection(ResolvedTextDirection.Ltr, shown(rtlAddress))
+    }
+
+    @Test
+    fun eachFromFilterValueKeepsItsOwnDirection() {
+        show(LayoutDirection.Ltr) {
+            SearchChips(
+                filters = NO_FILTERS.copy(from = listOf("\u05E9\u05E8\u05D4", "ana@example.org")),
+                actions = SearchChipActions(accounts = emptyList()),
+            )
+        }
+        val layout = layoutOf(compose.onNodeWithText("From:", substring = true, useUnmergedTree = true))
+        val text = layout.layoutInput.text.text
+        // In one shared isolate the Hebrew first value made it right to left, which put the second value first.
+        val name = layout.getBoundingBox(text.indexOf("\u05E9")).left
+        val address = layout.getBoundingBox(text.indexOf("ana")).left
+        assertTrue(text, name < address)
+    }
+
+    @Test
+    fun aComposeChipWithoutANameShowsItsAddressLtr() {
+        val chip = RecipientChip(rtlAddress, "", rtlAddress, null)
+        show {
+            RecipientField(
+                label = "To",
+                state = RecipientFieldState(chips = listOf(chip)),
+                onInput = {},
+                onCommit = {},
+                onRemove = {},
+                onBackspaceWhenEmpty = {},
+            )
+        }
+        assertDirection(ResolvedTextDirection.Ltr, shown(rtlAddress))
+    }
+
+    @Test
+    fun theNotificationsAccountRowShowsAnAddressLtr() {
+        show { Column { AccountNotificationRows(listOf(hebrewLocal)) } }
+        assertDirection(ResolvedTextDirection.Ltr, shown(rtlAddress))
     }
 
     @Test

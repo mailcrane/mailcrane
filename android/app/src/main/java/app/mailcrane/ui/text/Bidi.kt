@@ -16,15 +16,15 @@ import androidx.compose.ui.text.style.TextDirection
 
 // User data shown among other text keeps its own direction (#1449, Unicode UAX #9). The core has already removed
 // the sender's own bidi controls (#315, #1397); text from elsewhere (a picked file's name, a parsed URL) may not
-// have, so the helpers drop any first, and the isolates added here are always balanced. The characters are
-// escaped: lint's BidiSpoofing rejects them raw in source.
+// have, so the helpers drop any embedding, override or isolate first, and the isolates added here are always
+// balanced. The characters are escaped: lint's BidiSpoofing rejects them raw in source.
 
 /** [text] between FIRST STRONG ISOLATE and POP DIRECTIONAL ISOLATE: its direction is its own, and it can't
  * reorder the text around it. For names, subjects, folder and file names given to a string resource. */
-internal fun isolate(text: String): String = "\u2068${withoutBidiControls(text)}\u2069"
+internal fun isolate(text: String): String = "\u2068${withoutIsolateBreakers(text)}\u2069"
 
 /** [text] between LEFT-TO-RIGHT ISOLATE and POP DIRECTIONAL ISOLATE: for an email address, which is always LTR. */
-internal fun ltrIsolate(text: String): String = "\u2066${withoutBidiControls(text)}\u2069"
+internal fun ltrIsolate(text: String): String = "\u2066${withoutIsolateBreakers(text)}\u2069"
 
 /**
  * A name and its address on one line, each in its own isolate, so an RTL name can't move the address into it
@@ -36,12 +36,12 @@ internal fun addressLabel(
     email: String,
 ): String {
     // Checked once the controls are gone, so a value of only controls counts as blank.
-    val n = withoutBidiControls(name)
-    val e = withoutBidiControls(email)
+    val hasName = withoutBidiControls(name).isNotBlank()
+    val hasEmail = withoutBidiControls(email).isNotBlank()
     return when {
-        n.isNotBlank() && e.isNotBlank() -> isolate(n) + " " + ltrIsolate("<$e>")
-        e.isNotBlank() -> ltrIsolate(e)
-        n.isNotBlank() -> isolate(n)
+        hasName && hasEmail -> isolate(name) + " " + ltrIsolate("<$email>")
+        hasEmail -> ltrIsolate(email)
+        hasName -> isolate(name)
         else -> ""
     }
 }
@@ -49,6 +49,15 @@ internal fun addressLabel(
 /** Whether [c] is a bidi embedding, override, isolate or mark: the same set as the core's `is_bidi_control`. */
 internal fun isBidiControl(c: Char): Boolean =
     c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069' || c == '\u200E' || c == '\u200F' || c == '\u061C'
+
+/**
+ * Whether [c] is an embedding, override or isolate: what could unbalance or escape an isolate we add. The marks
+ * (LRM, RLM, ALM) can't, and they order the neutral characters around them, so they stay inside an isolate.
+ */
+internal fun isIsolateBreaker(c: Char): Boolean = c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
+
+private fun withoutIsolateBreakers(text: String): String =
+    if (text.none(::isIsolateBreaker)) text else text.filterNot(::isIsolateBreaker)
 
 /** [text] without bidi controls: what leaves the app (copy, share) holds no isolate of ours (#1449). */
 internal fun withoutBidiControls(text: String): String =
@@ -89,7 +98,11 @@ internal fun stripped(entry: ClipEntry): ClipEntry {
     val data = entry.clipData
     val items = (0 until data.itemCount).map { data.getItemAt(it) }
     if (items.none { it.hasBidiControls() }) return entry
-    val clean = ClipData(ClipDescription(data.description), cleaned(items.first()))
+    // The copy constructor leaves out the extras (such as EXTRA_IS_SENSITIVE), so they are set again.
+    val description = ClipDescription(data.description)
+    // setExtras copies its argument and throws on null, and a plain text copy has none.
+    data.description.extras?.let { description.extras = it }
+    val clean = ClipData(description, cleaned(items.first()))
     items.drop(1).forEach { clean.addItem(cleaned(it)) }
     return ClipEntry(clean)
 }

@@ -30,6 +30,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
@@ -106,7 +107,6 @@ import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.takesHandedFor
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrDirection
-import app.mailcrane.ui.text.ownDirection
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -811,7 +811,8 @@ internal fun SearchChips(
                 .padding(horizontal = 16.dp, vertical = 4.dp)
                 .testTag("search-chips"),
     ) {
-        val from = filters.from.joinToString(", ")
+        // Each value gets its own isolate, so a right-to-left first value can't reorder the others.
+        val from = filters.from.joinToString(", ") { isolate(it) }
         FilterChip(
             selected = from.isNotEmpty(),
             onClick = actions.onFrom,
@@ -820,7 +821,7 @@ internal fun SearchChips(
                     if (from.isEmpty()) {
                         stringResource(R.string.search_chip_from)
                     } else {
-                        stringResource(R.string.search_chip_from_value, isolate(from))
+                        stringResource(R.string.search_chip_from_value, from)
                     },
                     maxLines = 1,
                 )
@@ -895,7 +896,8 @@ internal fun SearchChips(
                         Text(
                             chosen ?: stringResource(R.string.search_chip_account),
                             maxLines = 1,
-                            style = ownDirection(),
+                            // The chosen account is an address, always LTR (#1449).
+                            style = if (chosen != null) ltrDirection() else LocalTextStyle.current,
                         )
                     },
                     modifier = Modifier.testTag("chip-account"),
