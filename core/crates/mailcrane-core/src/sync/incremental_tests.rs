@@ -7,7 +7,8 @@ use crate::sync::convert::remote_flags;
 use crate::sync::SyncError;
 use crate::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{
-    ImapConfig, ImapError, ImapSecurity, Secret, Session, MAX_COMMAND_ITEMS, MAX_COMMAND_RESPONSES,
+    ImapConfig, ImapError, ImapSecurity, Limits, Secret, Session, MAX_COMMAND_ITEMS,
+    MAX_COMMAND_RESPONSES,
 };
 use mailcrane_store::{
     AccountId, ColourLabel, FolderId, NewAccount, NewFolder, OpKind, OpMessage, RemoteFlags,
@@ -2428,7 +2429,8 @@ async fn a_qresync_vanished_line_over_the_line_cap_falls_back_to_one_compare() {
     const COUNT: u32 = 13_000;
     let (imap, store, account, folder) = big_synced(COUNT).await;
     let line = expunge_every_other(&imap, COUNT).await;
-    assert!(line > 64 * 1024 && line < 72 * 1024, "{line}");
+    let cap = Limits::default().max_line;
+    assert!(line > cap && line < cap + cap / 8, "{line} against {cap}");
     let before = stored_uids(&store, folder);
     let kept = still_on_server(&imap, &before).await;
     assert!(!kept.is_empty() && kept.len() < before.len());
@@ -2472,7 +2474,8 @@ async fn a_qresync_vanished_line_just_under_the_line_cap_syncs_as_usual() {
     const COUNT: u32 = 11_900;
     let (imap, store, account, folder) = big_synced(COUNT).await;
     let line = expunge_every_other(&imap, COUNT).await;
-    assert!(line > 63 * 1024 && line < 64 * 1024, "{line}");
+    let cap = Limits::default().max_line;
+    assert!(line > cap - cap / 64 && line < cap, "{line} against {cap}");
     let before = stored_uids(&store, folder);
     let kept = still_on_server(&imap, &before).await;
     assert!(!kept.is_empty() && kept.len() < before.len());
