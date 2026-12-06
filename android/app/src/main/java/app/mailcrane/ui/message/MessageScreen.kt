@@ -1032,6 +1032,7 @@ internal fun Attachments(
     onSave: (AttachmentInfo) -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val openLabel = stringResource(R.string.attachment_open_action)
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1045,7 +1046,7 @@ internal fun Attachments(
             val shownName = oneLine(a.name).ifBlank { stringResource(R.string.message_attachment_unnamed) }
             val spokenName =
                 spokenFileName(shownName) { start, extension ->
-                    context.getString(R.string.attachment_spoken_name_cut, start, extension)
+                    resources.getString(R.string.attachment_spoken_name_cut, start, extension)
                 }
             val saveName = stringResource(R.string.attachment_save_named, spokenName)
             Row(
