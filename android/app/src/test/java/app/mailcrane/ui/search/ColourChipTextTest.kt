@@ -24,4 +24,16 @@ class ColourChipTextTest {
         val filters = NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 2u)
         assertEquals(R.string.search_chip_colours to 2, colourChipText(filters))
     }
+
+    @Test
+    fun theChosenColoursAreEveryLabelInOrder() {
+        // #1126: the binding's default keeps positional callers compiling, with no colour.
+        assertEquals(emptyList<ColourFlag>(), NO_FILTERS.labels)
+        assertEquals(emptyList<ColourFlag>(), chosenColours(NO_FILTERS))
+        val order = listOf(ColourFlag.LATER, ColourFlag.WORK)
+        val two = NO_FILTERS.copy(label = ColourFlag.LATER, labelCount = 2u, labels = order)
+        assertEquals(order, chosenColours(two))
+        // A caller that filled only the first colour still gets its dot.
+        assertEquals(listOf(ColourFlag.WORK), chosenColours(NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 1u)))
+    }
 }

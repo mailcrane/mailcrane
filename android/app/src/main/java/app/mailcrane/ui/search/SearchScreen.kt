@@ -61,6 +61,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -93,6 +94,7 @@ import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.colourFlagName
+import app.mailcrane.ui.components.colourFlagNames
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
@@ -856,21 +858,28 @@ internal fun SearchChips(
             modifier = Modifier.testTag("chip-date"),
         )
         // Colour flags (#262): `label:` in the query.
-        val label = filters.label
+        val colours = chosenColours(filters)
         Box {
+            // The dots are decorative, so the chip names every colour for TalkBack (#1126, P8).
+            val names = colourFlagNames(colours, LocalResources.current)
+            val describedText = stringResource(R.string.search_chip_colours_described, names)
+            val described = describedText.takeIf { colours.isNotEmpty() }
             FilterChip(
-                selected = label != null,
+                selected = colours.isNotEmpty(),
                 onClick = { pickingLabel = true },
-                // One colour's dot; none for several, where one dot would mislead (#1117 review).
+                // A dot per chosen colour (#1126); there are only five, so all of them always show.
                 leadingIcon =
-                    label?.takeIf { filters.labelCount <= 1u }?.let { chosen ->
-                        { ColourFlagDots(listOf(chosen)) }
+                    colours.takeIf { it.isNotEmpty() }?.let { chosen ->
+                        { ColourFlagDots(chosen, max = ColourFlag.entries.size) }
                     },
                 label = {
                     val (name, count) = colourChipText(filters)
                     Text(if (count != null) stringResource(name, count) else stringResource(name), maxLines = 1)
                 },
-                modifier = Modifier.testTag("chip-colour"),
+                modifier =
+                    Modifier
+                        .testTag("chip-colour")
+                        .then(described?.let { Modifier.semantics { contentDescription = it } } ?: Modifier),
             )
             DropdownMenu(expanded = pickingLabel, onDismissRequest = { pickingLabel = false }) {
                 DropdownMenuItem(
@@ -1108,6 +1117,15 @@ internal fun SearchNoResultsState(
         }
     }
 }
+
+/**
+ * The colours the query chooses, in query order (#1126). [SearchFilters.labels] lists them all; the first
+ * alone ([SearchFilters.label]) stands in should a caller have filled only that.
+ */
+internal fun chosenColours(filters: SearchFilters): List<ColourFlag> =
+    filters.labels.ifEmpty {
+        listOfNotNull(filters.label)
+    }
 
 /**
  * The Colour chip's text (#1059): the colour's name for one, "Colours: N" for several (picking from
