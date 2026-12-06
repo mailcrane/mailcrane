@@ -107,6 +107,12 @@ class AccountSettingsViewModel
         private val _state = MutableStateFlow(SignatureState())
         val state: StateFlow<SignatureState> = _state.asStateFlow()
 
+        /**
+         * Which opening of the name dialog is showing (#1777 review): a save started in an earlier one neither closes
+         * this one nor shows its refusal here.
+         */
+        private var nameDialog = 0
+
         init {
             viewModelScope.launch {
                 try {
@@ -167,12 +173,6 @@ class AccountSettingsViewModel
                 }
             }
         }
-
-        /**
-         * Which opening of the name dialog is showing (#1777 review): a save started in an earlier one neither closes
-         * this one nor shows its refusal here.
-         */
-        private var nameDialog = 0
 
         /**
          * Saves [name] as the sender name (#1284). [onSaved] runs once it is saved, so the page title and the lists
