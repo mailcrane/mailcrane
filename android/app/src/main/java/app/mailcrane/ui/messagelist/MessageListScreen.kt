@@ -291,6 +291,7 @@ fun MessageListScreen(
             onDragTo = viewModel::dragSelectTo,
             onDragEnd = viewModel::endDragSelect,
             onSelectTo = viewModel::selectTo,
+            onSelectAll = viewModel::selectAll,
         )
     val noticeShown by rememberUpdatedState(onNoticeShown)
     LaunchedEffect(notice) {

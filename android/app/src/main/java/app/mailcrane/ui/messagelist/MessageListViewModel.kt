@@ -73,6 +73,18 @@ data class MessageListState(
     /** How many rows are selected. */
     val selectedCount: Int get() = selectedMessages.size + selectedThreads.size
 
+    /** Every row loaded in the list is selected, so More hides Select all (#1340). */
+    val allRowsSelected: Boolean
+        get() =
+            // Fewer selected than rows shown can't be all of them: no need to list the rows on every drag step.
+            selectedCount >= (if (grouped && threads.isNotEmpty()) threads.size else messages.size) &&
+                rowTargets(this).all {
+                    when (it) {
+                        is RowTarget.Message -> it.id in selectedMessages
+                        is RowTarget.Thread -> it.id in selectedThreads
+                    }
+                }
+
     /** Every selected row is read, so the top bar offers Mark unread. */
     val allSelectedRead: Boolean
         get() =
@@ -390,6 +402,20 @@ class MessageListViewModel
                 rangeSelection(rowTargets(s), Selected(s.selectedMessages, s.selectedThreads), from, target, true),
             )
             anchor = target
+        }
+
+        /**
+         * More's "Select all" (#1340): selects every row loaded in the list, as it shows them (messages, or
+         * conversations while grouped). Rows further down load later and aren't included: the count says how many.
+         */
+        fun selectAll() {
+            val rows = rowTargets(_state.value)
+            setSelected(
+                Selected(
+                    rows.filterIsInstance<RowTarget.Message>().mapTo(HashSet()) { it.id },
+                    rows.filterIsInstance<RowTarget.Thread>().mapTo(HashSet()) { it.id },
+                ),
+            )
         }
 
         private fun setSelected(selected: Selected) =

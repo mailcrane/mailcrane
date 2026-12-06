@@ -46,4 +46,6 @@
     <!-- A change to a message (archive, mark read, move...) was undone because the message's own folder no longer
          exists: it was deleted on the server (#1447). -->
     <string name="action_undone_folder_gone">The folder no longer exists, so the change was undone</string>
+    <!-- #1340: in the selection bar's More menu; selects every message shown in the list. -->
+    <string name="bulk_select_all">Select all</string>
 </resources>
