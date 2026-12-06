@@ -215,9 +215,14 @@ class MailcraneTopBarTest {
     @Test
     @Config(qualifiers = "en-rUS-w411dp-h891dp")
     fun aSubtitleWithoutAStyleStillHasRoom() {
+        fontScale = 1f
         show {
             Column {
-                MailcraneTopBar(title = "Rules", subtitle = { Text("ann@example.org") })
+                MailcraneTopBar(
+                    title = "Rules",
+                    subtitle = { Text("ann@example.org") },
+                    navigationIcon = { TextButton(onClick = {}) { Text("Cancel") } },
+                )
                 Text("content", Modifier.testTag("content"))
             }
         }
