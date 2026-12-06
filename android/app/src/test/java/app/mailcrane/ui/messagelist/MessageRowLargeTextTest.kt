@@ -94,8 +94,8 @@ class MessageRowLargeTextTest {
         showOnce {
             Column(Modifier.width(lineWidth)) {
                 SenderDateLine(
-                    sender = this.sender,
-                    date = this.date,
+                    sender = this@MessageRowLargeTextTest.sender,
+                    date = this@MessageRowLargeTextTest.date,
                     unread = false,
                     modifier = Modifier.testTag("line"),
                 )
