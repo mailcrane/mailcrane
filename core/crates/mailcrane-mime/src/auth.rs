@@ -314,32 +314,10 @@ pub fn strip_comments(text: &str) -> String {
 /// [`crate::org`], shared with mailcrane-jmap).
 pub use crate::org::TWO_LABEL_SUFFIXES;
 
-/// Second-level labels that registries use as public suffixes under a
-/// country's two-letter TLD (`com.pl`, `co.il`, `gov.au`, `ac.jp`, `go.jp`).
-/// A fixed list, not "any short label": `dhl.de` or `ibm.fr` are registrants,
-/// not suffixes. `web` is left out on purpose: `web.de` is a registrant (a
-/// large mail provider).
-pub const GENERIC_SECOND_LABELS: &[&str] = &[
-    "com", "net", "org", "edu", "gov", "mil", "ac", "co", "ne", "or", "go", "gob", "nom", "id",
-    "ltd", "sch", "gv", "info", "biz",
-];
-
-/// Whether `suffix` (two labels, any case, no trailing dot) is a multi-part
-/// public suffix: listed in [`TWO_LABEL_SUFFIXES`], or a generic
-/// second-level label under a two-letter TLD.
-pub fn is_multi_part_suffix(suffix: &str) -> bool {
-    let s = suffix.to_ascii_lowercase();
-    let Some((sld, tld)) = s.split_once('.') else {
-        return false;
-    };
-    if tld.contains('.') {
-        return false;
-    }
-    TWO_LABEL_SUFFIXES.contains(&s.as_str())
-        || (tld.len() == 2
-            && tld.bytes().all(|b| b.is_ascii_lowercase())
-            && GENERIC_SECOND_LABELS.contains(&sld))
-}
+/// The generic second labels and the multi-part suffix check, in
+/// [`crate::org`] so mailcrane-jmap's credentials gate reads the same
+/// rule (#1695).
+pub use crate::org::{is_multi_part_suffix, GENERIC_SECOND_LABELS};
 
 /// The organisational domain of `domain` (RFC 7489 §3.2): its public suffix
 /// plus one label, failing closed. Lowercase, without a trailing dot. The

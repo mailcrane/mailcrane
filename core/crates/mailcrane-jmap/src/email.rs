@@ -727,6 +727,31 @@ mod tests {
         assert_eq!(download_url(&plain, "b"), Err(JmapError::InvalidUrl));
     }
 
+    /// #1678, #1695: a template on a PSL-only tenant's or a generic second
+    /// level's sibling gets no credentials.
+    #[test]
+    fn templates_stay_within_the_list_and_generic_second_levels() {
+        for (entered, bad) in [
+            (
+                "https://alice.pythonanywhere.com/.well-known/jmap",
+                "https://evil.pythonanywhere.com/{blobId}",
+            ),
+            (
+                "https://alice.org.de/.well-known/jmap",
+                "https://mallory.org.de/{blobId}",
+            ),
+            (
+                "https://alice.com.nl/.well-known/jmap",
+                "https://mallory.com.nl/{blobId}",
+            ),
+        ] {
+            let api = entered.replace(".well-known/jmap", "jmap/");
+            let s = session(entered, &api, bad, bad);
+            assert_eq!(download_url(&s, "b"), Err(JmapError::InvalidUrl), "{bad}");
+            assert_eq!(credential_url(&s, bad), Err(JmapError::InvalidUrl), "{bad}");
+        }
+    }
+
     /// #1191: a template on another tenant of a shared hosting suffix gets
     /// no credentials.
     #[test]
