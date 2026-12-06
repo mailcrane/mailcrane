@@ -315,11 +315,13 @@ class MessageListViewModel
         private fun MessageListState.withThreads(
             threads: List<ThreadSummary>?,
             before: MessageListState = this,
+            /** Whether the read that gave these messages filled the window it asked for. */
+            full: Boolean = false,
         ): MessageListState =
             when {
                 threads == null -> {
                     val now = messages.mapTo(HashSet(messages.size)) { it.id }
-                    val oldest = messages.takeIf { it.size >= window }?.minWithOrNull(LIST_ORDER)
+                    val oldest = messages.takeIf { full }?.minWithOrNull(LIST_ORDER)
                     val left =
                         before.messages.mapNotNullTo(HashSet()) { m ->
                             m.id.takeIf { it !in now && (oldest == null || LIST_ORDER.compare(m, oldest) >= 0) }
@@ -936,12 +938,17 @@ class MessageListViewModel
         private suspend fun reload() {
             reading.withLock {
                 try {
-                    val messages = readWindow()
+                    // The window this read asks for: a scroll can grow it while the conversations are read
+                    // (#1772 self-review).
+                    val size = window
+                    val messages = readWindow(size)
                     // Messages and conversations in one update: a conversation of one whose message had already
                     // gone showed as a conversation row for a frame before it went too (#1198).
                     val threads = readThreads()
                     _state.update {
-                        it.copy(messages = messages, isLoading = false, loadError = null).withThreads(threads, it)
+                        it
+                            .copy(messages = messages, isLoading = false, loadError = null)
+                            .withThreads(threads, it, full = messages.size >= size)
                     }
                     pruneSelection()
                 } catch (e: SyncFailure.Failed) {
@@ -961,21 +968,23 @@ class MessageListViewModel
         private suspend fun appendStored() {
             reading.withLock {
                 val loaded = _state.value.messages
-                val next = read(loaded.size, window - loaded.size)
+                val size = window
+                val next = read(loaded.size, size - loaded.size)
                 // A reload may have run meanwhile; drop rows already in the list.
                 val known = loaded.mapTo(HashSet(loaded.size)) { it.id }
                 val threads = readThreads()
                 _state.update {
-                    it.copy(messages = loaded + next.filter { m -> m.id !in known }).withThreads(threads, it)
+                    val messages = loaded + next.filter { m -> m.id !in known }
+                    it.copy(messages = messages).withThreads(threads, it, full = messages.size >= size)
                 }
             }
         }
 
-        /** The newest [window] messages, read in chunks the core accepts. */
-        private suspend fun readWindow(): List<MessageSummary> {
-            val out = ArrayList<MessageSummary>(window)
-            while (out.size < window) {
-                val want = minOf(READ_CHUNK, window - out.size)
+        /** The newest [size] messages, read in chunks the core accepts. */
+        private suspend fun readWindow(size: Int = window): List<MessageSummary> {
+            val out = ArrayList<MessageSummary>(size)
+            while (out.size < size) {
+                val want = minOf(READ_CHUNK, size - out.size)
                 val chunk = read(out.size, want)
                 out += chunk
                 if (chunk.size < want) break

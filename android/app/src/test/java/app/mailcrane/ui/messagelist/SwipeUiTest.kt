@@ -402,6 +402,40 @@ class SwipeUiTest {
     }
 
     /**
+     * #1772 self-review: a reply that takes the archived message's place in the conversation, at the same count
+     * of one, brings the row back at once too.
+     */
+    @Test
+    fun aSwipedConversationOfOneWhoseMessageAReplyReplacesShowsAtOnce() {
+        state =
+            state.copy(
+                grouped = true,
+                threads =
+                    state.messages.map {
+                        ThreadSummary(it.id, it.subject, listOf(it.fromName), 1u, 0u, it.date, false, false, it.id)
+                    },
+            )
+        show()
+        val start = shownLeft("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose
+            .onAllNodes(subjectNode("Subject 2"), useUnmergedTree = true)
+            .onFirst()
+            .performTouchInput { swipeLeft() }
+        step(1_000)
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
+        // In one read: message 2 is archived, and a reply (not loaded yet) is the conversation's only message.
+        state =
+            state.copy(
+                messages = state.messages.filter { it.id != 2L },
+                threads = state.threads.map { if (it.threadId == 2L) it.copy(newestMessageId = 99) else it },
+            )
+        // About 2 s after the swipe: before its 3 s timeout, so only the reply can have brought it back.
+        step(1_000)
+        assertEquals("back before the swipe's timeout", start, shownLeft("Subject 2"), 1f)
+    }
+
+    /**
      * #1772 self-review: a conversation of one asked about (delete for good) that gets a reply meanwhile stays
      * away while asked; only Cancel brings it back.
      */

@@ -132,6 +132,9 @@ private class FakeMailbox(
     /** Holds the next conversation read, which returns the conversations as they were when it began (#1198). */
     var threadGate: CompletableDeferred<Unit>? = null
 
+    /** Fails each conversation read with this, after [threadGate]. */
+    var threadFailure: SyncErrorKind? = null
+
     override suspend fun listThreads(
         folderId: Long,
         offset: Int,
@@ -144,6 +147,7 @@ private class FakeMailbox(
             threadGate = null
             it.await()
         }
+        threadFailure?.let { throw SyncFailure.Failed(it) }
         return listed.drop(offset).take(limit)
     }
 
@@ -751,6 +755,35 @@ class MessageListViewModelTest {
                 vm.state.value.threads
                     .map { it.threadId },
             )
+        }
+
+    /**
+     * #1772 self-review: a scroll that grows the window while a reload reads the conversations doesn't make
+     * the reload's full window look short, so the messages new mail pushed out keep their conversations.
+     */
+    @Test
+    fun whenConversationsCantBeReadAScrollMeanwhileKeepsThePushedOutConversations() =
+        runTest {
+            val full = MessageListViewModel.PAGE_SIZE.toLong()
+            val core =
+                FakeMailbox(stored = full.toInt() + 10).apply {
+                    threads = (full + 10 downTo 1L).map { oneMessageThread(it) }
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            // Three new messages push 11 to 13 out of the window; the reload waits in its conversation read.
+            core.messages = (full + 13 downTo full + 11).map { summary(it) } + core.messages
+            val gate = CompletableDeferred<Unit>()
+            core.threadGate = gate
+            core.threadFailure = SyncErrorKind.BUSY
+            vm.onShown()
+            // The user reaches the end meanwhile: the window grows, and the scroll waits for the reload.
+            vm.loadMore()
+            gate.complete(Unit)
+            val ids =
+                vm.state.value.threads
+                    .map { it.threadId }
+            assertTrue("11 to 13 kept: $ids", ids.containsAll(listOf(11L, 12L, 13L)))
         }
 
     /**

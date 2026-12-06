@@ -656,10 +656,12 @@ private fun ThreadItem(
     accountLabels: Map<Long, String>,
 ) {
     val single = byId[thread.newestMessageId]?.takeIf { thread.messageCount <= 1u }
-    // The conversation's count when it was swiped: one swiped away as a single message that gets a reply comes
-    // back at once, as switching to a conversation row did before one swipe served both (#1772 review).
-    var swipedAt by remember(thread.threadId) { mutableStateOf<UInt?>(null) }
+    // The conversation's count and newest message when it was swiped: one swiped away as a single message that
+    // gets a reply comes back at once, as switching to a conversation row did before one swipe served both
+    // (#1772 review). A reply can also take the archived message's place, at the same count (#1772 self-review).
+    var swipedAt by remember(thread.threadId) { mutableStateOf<Pair<UInt, Long>?>(null) }
     val count by rememberUpdatedState(thread.messageCount)
+    val newest by rememberUpdatedState(thread.newestMessageId)
     // One swipe for the item, whichever row it shows: a conversation of one swiped away whose message left the
     // list before the conversation did turned into a conversation row for a moment, in a new swipe at rest, so
     // it showed again for a split second before it went (#1198).
@@ -668,10 +670,10 @@ private fun ThreadItem(
         left = swipe.left,
         a11yLabel = { if (single != null) swipeA11yLabel(it, single) else threadSwipeA11yLabel(it, thread) },
         onSwipe = {
-            swipedAt = thread.messageCount
+            swipedAt = thread.messageCount to thread.newestMessageId
             if (single != null) swipe.onSwipe(single, it) else swipe.onSwipeThread(thread, it)
         },
-        backNow = { swipedAt.let { at -> at != null && at <= 1u } && count > 1u },
+        backNow = { swipedAt?.let { (n, id) -> n <= 1u && (count > 1u || newest != id) } == true },
         // Whichever row it shows now: only a conversation's swipe sets it, and a row that changed while asked
         // must stay away (#1198 self-review).
         keepAway = { state.deleteForGoodThread == thread.threadId },
