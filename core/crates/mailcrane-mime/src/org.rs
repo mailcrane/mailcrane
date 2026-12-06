@@ -1,7 +1,10 @@
 //! Registrable domains without the Public Suffix List (#1169, #1172).
 //!
-//! [`known_registrable_domain`] decides where JMAP credentials may go, and
-//! fails closed: it names a host's registrable domain only when the suffix
+//! [`known_registrable_domain`] is the hand half of where JMAP credentials
+//! may go (`mailcrane-jmap`'s `http::sends_credentials` also reads the
+//! bundled Public Suffix List, #1678, and refuses a generic second label
+//! through [`is_hand_listed_suffix`], #1695), and fails closed: it names a
+//! host's registrable domain only when the suffix
 //! above it is one we positively know (a TLD in [`SINGLE_LABEL_TLDS`], or a
 //! suffix in [`TWO_LABEL_SUFFIXES`]), and `None` otherwise, so an unknown
 //! suffix such as `biz.pl`, `ca.us` or `xx.yy` never joins two registrants.
@@ -25,8 +28,12 @@
 //! `alice.github.io` and `mallory.github.io` apart. [`known_registrable_domain`]
 //! still reads only the lists here: the other private suffixes under a
 //! listed TLD (`pythonanywhere.com`) count as ordinary registrable domains
-//! for it, so two sites under one of them are one registrant, and under a
-//! TLD we don't list (`github.io`) it names no registrable domain at all.
+//! for it, and under a TLD we don't list (`github.io`) it names no
+//! registrable domain at all. The gates that hand out credentials don't
+//! use it alone: `mailcrane-jmap`'s `sends_credentials` and
+//! `mailcrane-core`'s `mx::site` also read the Public Suffix List (#1651,
+//! #1678), so `alice.pythonanywhere.com` and `evil.pythonanywhere.com`
+//! are two sites there.
 //! Shared domains the Public Suffix List doesn't name at all (FreeDNS's
 //! `mooo.com`) stay one registrant whatever we do. Blogger's country
 //! domains (`blogspot.de`, `blogspot.co.uk`) left the list, which keeps
@@ -745,6 +752,44 @@ pub fn is_listed_suffix(host: &str) -> bool {
         || NESTED_HOSTING_SUFFIXES.contains(&d)
 }
 
+/// Second-level labels that registries use as public suffixes under a
+/// country's two-letter TLD (`com.pl`, `co.il`, `gov.au`, `ac.jp`, `go.jp`).
+/// A fixed list, not "any short label": `dhl.de` or `ibm.fr` are registrants,
+/// not suffixes. `web` is left out on purpose: `web.de` is a registrant (a
+/// large mail provider).
+pub const GENERIC_SECOND_LABELS: &[&str] = &[
+    "com", "net", "org", "edu", "gov", "mil", "ac", "co", "ne", "or", "go", "gob", "nom", "id",
+    "ltd", "sch", "gv", "info", "biz",
+];
+
+/// Whether `suffix` (two labels, any case, no trailing dot) is a multi-part
+/// public suffix: listed in [`TWO_LABEL_SUFFIXES`], or a generic
+/// second-level label under a two-letter TLD.
+pub fn is_multi_part_suffix(suffix: &str) -> bool {
+    let s = suffix.to_ascii_lowercase();
+    let Some((sld, tld)) = s.split_once('.') else {
+        return false;
+    };
+    if tld.contains('.') {
+        return false;
+    }
+    TWO_LABEL_SUFFIXES.contains(&s.as_str())
+        || (tld.len() == 2
+            && tld.bytes().all(|b| b.is_ascii_lowercase())
+            && GENERIC_SECOND_LABELS.contains(&sld))
+}
+
+/// Whether `d` (any case, one trailing dot allowed) is a public suffix by
+/// our own lists alone: [`is_listed_suffix`], a generic second label under
+/// a two-letter TLD ([`is_multi_part_suffix`]: `org.de`, `com.nl`), or a
+/// name below a nested hosting suffix ([`under_nested_hosting`]). The one
+/// rule `mailcrane-core`'s autoconfig and Sieve gates and
+/// `mailcrane-jmap`'s credentials gate share (#1695).
+pub fn is_hand_listed_suffix(d: &str) -> bool {
+    let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
+    is_listed_suffix(&d) || is_multi_part_suffix(&d) || under_nested_hosting(&d)
+}
+
 /// The registrable domain of `host`, lowercase and without a trailing dot,
 /// but only when the public suffix above it is positively known (#1172): a
 /// name directly under a TLD in [`SINGLE_LABEL_TLDS`], or directly under a
@@ -784,6 +829,32 @@ pub fn known_registrable_domain(host: &str) -> Option<String> {
 #[cfg(test)]
 mod org_tests {
     use super::*;
+
+    /// #1695: the one hand rule the autoconfig, Sieve and JMAP gates share.
+    #[test]
+    fn hand_listed_suffixes() {
+        for yes in [
+            "org.de",
+            "ORG.DE",
+            "org.de.",
+            "com.nl",
+            "co.uk",
+            "herokuapp.com",
+            "x.a.run.app",
+            "de",
+        ] {
+            assert!(is_hand_listed_suffix(yes), "{yes}");
+        }
+        for no in [
+            "alice.org.de",
+            "web.de",
+            "example.com",
+            "alice.herokuapp.com",
+            "org.example",
+        ] {
+            assert!(!is_hand_listed_suffix(no), "{no}");
+        }
+    }
 
     /// #1172: a registrable domain only under a suffix we positively know.
     #[test]
