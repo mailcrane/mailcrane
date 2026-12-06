@@ -1,6 +1,7 @@
 package app.mailcrane.ui.components
 
 import android.app.Application
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -14,12 +15,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
@@ -33,6 +36,8 @@ import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.settings.AboutContent
 import app.mailcrane.settings.AppVersion
+import app.mailcrane.settings.LicencesContent
+import app.mailcrane.settings.OssLicences
 import app.mailcrane.settings.RuleDraft
 import app.mailcrane.settings.RuleEditor
 import app.mailcrane.settings.RulesList
@@ -163,6 +168,63 @@ class MailcraneTopBarTest {
             )
         }
         compose.assertTopBarTitleWhole(string(R.string.about_title))
+    }
+
+    /** #1758 review: the licences list's title is the screen's name, so it isn't cut short either. */
+    @Test
+    fun licences() {
+        show { LicencesContent(OssLicences.EMPTY, onBack = {}) }
+        compose.assertTopBarTitleWhole(string(R.string.about_licences))
+    }
+
+    /** #1758 review: the heading is read before the buttons beside them too, not only under them. */
+    @Test
+    @Config(qualifiers = "en-rUS-w411dp-h891dp")
+    fun besideTheButtonsTheHeadingIsStillReadFirst() {
+        fontScale = 1f
+        show { bar("New rule") }
+        assertFalse("beside the buttons", titleIsUnderTheButtons())
+        val heading = compose.onNode(isHeading()).fetchSemanticsNode()
+        assertEquals(-1f, heading.config[SemanticsProperties.TraversalIndex], 0f)
+    }
+
+    /**
+     * #1758 review: with the title under them, the buttons' row is Material's 64 dp, not a title line's height, and
+     * the subtitle is there once.
+     */
+    @Test
+    fun underTheButtonsTheirRowIs64DpAndTheSubtitleShowsOnce() {
+        show {
+            MailcraneTopBar(
+                title = pseudo,
+                navigationIcon = { TextButton(onClick = {}) { Text("Cancel") } },
+                actions = { TextButton(onClick = {}) { Text("Save") } },
+                subtitle = { Text("ann@example.org") },
+            )
+        }
+        assertTrue("under the buttons", titleIsUnderTheButtons())
+        val cancel = compose.onNodeWithText("Cancel").getBoundsInRoot()
+        val title = compose.onNodeWithTag(TOP_BAR_TITLE_TAG, useUnmergedTree = true).getBoundsInRoot()
+        // The row ends 64 dp down; the title's row starts there.
+        assertTrue("the buttons fit the row", cancel.bottom.value <= 64f)
+        assertEquals(64f, title.top.value, 0.5f)
+        compose.onAllNodesWithText("ann@example.org", useUnmergedTree = true).assertCountEquals(1)
+    }
+
+    /** Self-review: a subtitle passed without its style still gets its line in the bar, rather than being clipped. */
+    @Test
+    @Config(qualifiers = "en-rUS-w411dp-h891dp")
+    fun aSubtitleWithoutAStyleStillHasRoom() {
+        show {
+            Column {
+                MailcraneTopBar(title = "Rules", subtitle = { Text("ann@example.org") })
+                Text("content", Modifier.testTag("content"))
+            }
+        }
+        assertFalse("beside the buttons", titleIsUnderTheButtons())
+        val subtitle = compose.onNodeWithText("ann@example.org", useUnmergedTree = true).getBoundsInRoot()
+        val content = compose.onNodeWithTag("content").getBoundsInRoot()
+        assertTrue("the subtitle ends inside the bar", subtitle.bottom <= content.top)
     }
 
     /** A title much longer than English, as a translation may be: 40 characters, at normal size. */

@@ -27,6 +27,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.components.MailcraneTopBar
@@ -114,7 +115,7 @@ internal fun LicencesContent(
         LicenceText(open, licences.texts[open.textKey].orEmpty(), onBack = { openIndex = -1 })
         return
     }
-    LicencesScaffold(stringResource(R.string.about_licences), onBack) { modifier ->
+    LicencesScaffold(stringResource(R.string.about_licences), onBack, fixed = true) { modifier ->
         LazyColumn(modifier, flingBehavior = tapThroughFling()) {
             item {
                 Text(
@@ -166,21 +167,28 @@ private fun LicenceText(
 private fun LicencesScaffold(
     title: String,
     onBack: () -> Unit,
+    /** A screen's name from the strings, never cut short (#1379); false for a library's name, which may be. */
+    fixed: Boolean = false,
     content: @Composable (Modifier) -> Unit,
 ) {
     Scaffold(
         topBar = {
-            MailcraneTopBar(
-                title = { Text(title, maxLines = 1) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            painterResource(R.drawable.ic_mc_back),
-                            contentDescription = stringResource(R.string.settings_back),
-                        )
-                    }
-                },
-            )
+            val back: @Composable () -> Unit = {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        painterResource(R.drawable.ic_mc_back),
+                        contentDescription = stringResource(R.string.settings_back),
+                    )
+                }
+            }
+            if (fixed) {
+                MailcraneTopBar(title = title, navigationIcon = back)
+            } else {
+                MailcraneTopBar(
+                    title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    navigationIcon = back,
+                )
+            }
         },
     ) { padding -> content(Modifier.fillMaxSize().padding(padding)) }
 }

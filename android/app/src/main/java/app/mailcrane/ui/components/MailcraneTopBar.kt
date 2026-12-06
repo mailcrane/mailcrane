@@ -11,19 +11,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarColors
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -103,11 +107,12 @@ private val TITLE_MIN_SIZE = 16.sp
 private val TITLE_ROW_PADDING = 16.dp
 
 /**
- * A top bar with a fixed title, a screen's name from the strings ("New rule", "Settings"). Unlike a subject or a folder name, such a title is never cut short (#1379):
- * beside the buttons it is one line, shrunk from `titleLarge` down to 16 sp when it needs to; when even that doesn't
- * fit, it shows whole on a row of its own under the buttons, as Material's medium top bar does, and the bar grows to
- * fit both. It goes back beside the buttons when it fits again (rotation, a smaller font), since the line beside them
- * is still laid out, unseen, to tell.
+ * A top bar with a fixed title, a screen's name from the strings ("New rule", "Settings"). Unlike a subject or a
+ * folder name, such a title is never cut short (#1379): beside the buttons it is one line, shrunk from `titleLarge`
+ * down to 16 sp when it needs to; when even that doesn't fit, it shows whole on a row of its own under the buttons,
+ * as Material's medium top bar does. The buttons' row is then Material's 64 dp rather than a title's height, which
+ * holds a text button such as Save up to the 2.0 the system font size goes to. The title goes back beside the
+ * buttons when it fits again (rotation, a smaller font), since the line beside them is still laid out, unseen, to tell.
  *
  * [subtitle], a second line such as an account's address, goes with the title, and the two are the screen's heading
  * for TalkBack, read before the buttons wherever they show. No screen with such a title scrolls its bar away, so the
@@ -123,50 +128,69 @@ fun MailcraneTopBar(
     windowInsets: WindowInsets = TopAppBarDefaults.windowInsets,
     colors: TopAppBarColors = TopAppBarDefaults.topAppBarColors(),
     subtitle: (@Composable () -> Unit)? = null,
-    /** The style of [subtitle], for the bar's height. */
+    /** The style of [subtitle], for the bar's height; without one, `bodyMedium`'s height is allowed for. */
     subtitleStyle: TextStyle? = null,
 ) {
     // Whether the title, at its smallest, still doesn't fit beside the buttons.
     var below by remember { mutableStateOf(false) }
+    // The value the composition was built with: while it says under, that row is still there, so the line beside the
+    // buttons stays hidden even once the layout finds it fits again, or the title shows twice for a frame.
+    val composedBelow = below
     // One heading for the title and its subtitle, so TalkBack names the account with the screen (#396).
     val shown = Modifier.semantics(mergeDescendants = true) { heading() }
+    // Read before the buttons, beside them or under them alike (#1758 review).
+    val first = shown.semantics { traversalIndex = -1f }
     Column(modifier.semantics { isTraversalGroup = true }) {
-        MailcraneTopBar(
+        TopAppBar(
             title = {
-                // Always laid out, so a change of size or width is seen; only shown while it fits.
-                Column(if (below) Modifier.alpha(0f).clearAndSetSemantics {} else shown) {
+                // Always laid out, so a change of size or width is seen; only shown while it fits. Hidden in the
+                // draw phase, which comes after the layout that measured it, so a title that doesn't fit is never
+                // drawn cut short, even for the frame before it moves (#1758 review).
+                Column(
+                    Modifier
+                        .graphicsLayer { alpha = if (below || composedBelow) 0f else 1f }
+                        .then(if (below) Modifier.clearAndSetSemantics {} else first),
+                ) {
                     TopBarTitle(
                         text = title,
                         modifier = if (below) Modifier else Modifier.testTag(TOP_BAR_TITLE_TAG),
                         onTextLayout = { below = titleDoesNotFit(it) },
                     )
-                    subtitle?.invoke()
+                    // Only where it shows: the row under the buttons has it then (#1758 review).
+                    if (!below) subtitle?.invoke()
                 }
             },
             navigationIcon = navigationIcon,
             actions = actions,
+            expandedHeight =
+                if (below) {
+                    TopAppBarDefaults.TopAppBarExpandedHeight
+                } else {
+                    topBarHeight(subtitleStyle ?: subtitle?.let { MaterialTheme.typography.bodyMedium })
+                },
             windowInsets = windowInsets,
             colors = colors,
-            subtitleStyle = subtitleStyle,
         )
         if (below) {
             Column(
-                shown
-                    // Read before the buttons above it, as when it sits between them.
-                    .semantics { traversalIndex = -1f }
+                first
                     .fillMaxWidth()
                     .background(colors.containerColor)
                     .windowInsetsPadding(windowInsets.only(WindowInsetsSides.Horizontal))
                     .padding(start = TITLE_ROW_PADDING, end = TITLE_ROW_PADDING, bottom = TITLE_PADDING),
             ) {
-                Text(
-                    text = title,
-                    color = colors.titleContentColor,
-                    // Balanced lines when it needs more than one, broken between words.
-                    style = MaterialTheme.typography.titleLarge.copy(lineBreak = LineBreak.Heading),
-                    modifier = Modifier.testTag(TOP_BAR_TITLE_TAG),
-                )
-                subtitle?.invoke()
+                // The colour and text style the bar gives its title slot, so a subtitle looks the same here.
+                CompositionLocalProvider(LocalContentColor provides colors.titleContentColor) {
+                    ProvideTextStyle(MaterialTheme.typography.titleLarge) {
+                        Text(
+                            text = title,
+                            // Balanced lines when it needs more than one, broken between words.
+                            style = LocalTextStyle.current.copy(lineBreak = LineBreak.Heading),
+                            modifier = Modifier.testTag(TOP_BAR_TITLE_TAG),
+                        )
+                        subtitle?.invoke()
+                    }
+                }
             }
         }
     }
