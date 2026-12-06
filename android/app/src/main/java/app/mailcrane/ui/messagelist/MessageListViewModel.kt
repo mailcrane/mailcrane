@@ -280,7 +280,9 @@ class MessageListViewModel
             viewModelScope.launch {
                 settings.groupByConversation.distinctUntilChanged().collect { grouped ->
                     _state.update { it.copy(grouped = grouped) }
-                    refreshThreads()
+                    // Under the read lock: a read that finished after a reload must not put back conversations
+                    // that reload had dropped (#1198 self-review).
+                    reading.withLock { refreshThreads() }
                     pruneSelection()
                 }
             }
@@ -294,25 +296,59 @@ class MessageListViewModel
 
         /** Re-reads the conversations for the loaded range, when grouping is on. */
         private suspend fun refreshThreads() {
-            // Conversations are per folder; the Unified Inbox lists messages.
-            if (!_state.value.grouped || unified) {
-                _state.update { it.copy(threads = emptyList()) }
-                return
+            val threads = readThreads()
+            _state.update { it.withThreads(threads) }
+        }
+
+        /**
+         * The conversations for the loaded range: none while grouping is off or in the Unified Inbox, which
+         * lists messages (conversations are per folder). Null when they couldn't be read; the error is posted.
+         */
+        private suspend fun readThreads(): List<ThreadSummary>? {
+            if (!_state.value.grouped || unified) return emptyList()
+            return try {
+                core.listThreads(folderId, 0, window.coerceAtMost(READ_CHUNK * 2))
+            } catch (e: SyncFailure.Failed) {
+                if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
+                null
             }
-            try {
-                val threads = core.listThreads(folderId, 0, window.coerceAtMost(READ_CHUNK * 2))
-                _state.update { s ->
-                    s.copy(
+        }
+
+        /**
+         * This state with [threads] from [readThreads]. Null keeps the conversations shown, less any conversation
+         * of one whose message has left the list since [before]: it would show as a conversation row of a message
+         * that's gone, and a swiped row would come back as it (#1198 self-review). One whose message was never
+         * loaded (older than the loaded window) stays: it shows as a conversation row on purpose (#1772 review).
+         * So does one whose message new mail pushed out of a full window, older than every message still loaded:
+         * it's still in the folder (#1772 review). A window that isn't full had nothing pushed out, so there a
+         * missing message has left. One archived from the bottom of a full window just as new mail came stays
+         * as a conversation row until the next read; dropping a message that's still there would be worse.
+         */
+        private fun MessageListState.withThreads(
+            threads: List<ThreadSummary>?,
+            before: MessageListState = this,
+            /** Whether the read that gave these messages filled the window it asked for. */
+            full: Boolean = false,
+        ): MessageListState =
+            when {
+                threads == null -> {
+                    val now = messages.mapTo(HashSet(messages.size)) { it.id }
+                    val oldest = messages.takeIf { full }?.minWithOrNull(LIST_ORDER)
+                    val left =
+                        before.messages.mapNotNullTo(HashSet()) { m ->
+                            m.id.takeIf { it !in now && (oldest == null || LIST_ORDER.compare(m, oldest) >= 0) }
+                        }
+                    copy(threads = this.threads.filter { it.messageCount > 1u || it.newestMessageId !in left })
+                }
+                threads.isEmpty() && (!grouped || unified) -> copy(threads = emptyList())
+                else ->
+                    copy(
                         threads = threads,
                         // A conversation deleted for good holds its swiped row away until the list drops it
                         // (#882 review).
-                        deleteForGoodThread = s.deleteForGoodThread?.takeIf { id -> threads.any { it.threadId == id } },
+                        deleteForGoodThread = deleteForGoodThread?.takeIf { id -> threads.any { it.threadId == id } },
                     )
-                }
-            } catch (e: SyncFailure.Failed) {
-                if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
             }
-        }
 
         /** Long-press, or a tap while selecting: selects or deselects a message row. */
         fun toggleMessage(id: Long) {
@@ -928,9 +964,18 @@ class MessageListViewModel
         private suspend fun reload() {
             reading.withLock {
                 try {
-                    val messages = readWindow()
-                    _state.update { it.copy(messages = messages, isLoading = false, loadError = null) }
-                    refreshThreads()
+                    // The window this read asks for: a scroll can grow it while the conversations are read
+                    // (#1772 self-review).
+                    val size = window
+                    val messages = readWindow(size)
+                    // Messages and conversations in one update: a conversation of one whose message had already
+                    // gone showed as a conversation row for a frame before it went too (#1198).
+                    val threads = readThreads()
+                    _state.update {
+                        it
+                            .copy(messages = messages, isLoading = false, loadError = null)
+                            .withThreads(threads, it, full = messages.size >= size)
+                    }
                     pruneSelection()
                 } catch (e: SyncFailure.Failed) {
                     if (_state.value.messages.isEmpty()) {
@@ -949,19 +994,23 @@ class MessageListViewModel
         private suspend fun appendStored() {
             reading.withLock {
                 val loaded = _state.value.messages
-                val next = read(loaded.size, window - loaded.size)
+                val size = window
+                val next = read(loaded.size, size - loaded.size)
                 // A reload may have run meanwhile; drop rows already in the list.
                 val known = loaded.mapTo(HashSet(loaded.size)) { it.id }
-                _state.update { it.copy(messages = loaded + next.filter { m -> m.id !in known }) }
-                refreshThreads()
+                val threads = readThreads()
+                _state.update {
+                    val messages = loaded + next.filter { m -> m.id !in known }
+                    it.copy(messages = messages).withThreads(threads, it, full = next.size >= size - loaded.size)
+                }
             }
         }
 
-        /** The newest [window] messages, read in chunks the core accepts. */
-        private suspend fun readWindow(): List<MessageSummary> {
-            val out = ArrayList<MessageSummary>(window)
-            while (out.size < window) {
-                val want = minOf(READ_CHUNK, window - out.size)
+        /** The newest [size] messages, read in chunks the core accepts. */
+        private suspend fun readWindow(size: Int): List<MessageSummary> {
+            val out = ArrayList<MessageSummary>(size)
+            while (out.size < size) {
+                val want = minOf(READ_CHUNK, size - out.size)
                 val chunk = read(out.size, want)
                 out += chunk
                 if (chunk.size < want) break
@@ -970,6 +1019,9 @@ class MessageListViewModel
         }
 
         companion object {
+            /** The core's list order, oldest first: by date, then id (`ORDER BY date DESC, id DESC` reversed). */
+            private val LIST_ORDER = compareBy<MessageSummary>({ it.date }, { it.id })
+
             /** Messages added per scroll step, and per `load_older` call. */
             const val PAGE_SIZE = 50
 
