@@ -189,33 +189,54 @@ class AccountSettingsViewModelTest {
     fun aNameSaveThatFinishesLateLeavesTheNextDialogAlone() {
         val core = FakeSettings()
         val vm = AccountSettingsViewModel(core, 3)
-        val closes = mutableListOf<Boolean>()
-        vm.nameDialogChanged()
+        var told = 0
+        vm.openNameDialog()
         core.nameGate = CompletableDeferred()
-        vm.saveDisplayName("Ann\tB") { closes += it }
+        vm.saveDisplayName("Ann\tB") { told++ }
         assertTrue(vm.state.value.savingName)
         // A second tap while it runs sends nothing.
-        vm.saveDisplayName("Ann B") { closes += it }
+        vm.saveDisplayName("Ann B") { told++ }
         // Cancel, then open the dialog again.
-        vm.nameDialogChanged()
-        vm.nameDialogChanged()
+        vm.closeNameDialog()
+        vm.openNameDialog()
         core.nameGate?.complete(Unit)
         assertEquals(null, vm.state.value.nameError)
         assertFalse(vm.state.value.savingName)
+        assertTrue(vm.state.value.nameDialogOpen)
         assertEquals(emptyList<Long>(), core.namesSavedFor)
 
         core.nameGate = CompletableDeferred()
-        vm.saveDisplayName("Ann B") { closes += it }
-        vm.nameDialogChanged()
-        vm.nameDialogChanged()
+        vm.saveDisplayName("Ann B") { told++ }
+        vm.closeNameDialog()
+        vm.openNameDialog()
         core.nameGate?.complete(Unit)
         // Saved and announced, but the dialog now showing stays open.
         assertEquals("Ann B", vm.state.value.savedName)
-        assertEquals(listOf(false), closes)
+        assertEquals(1, told)
+        assertTrue(vm.state.value.nameDialogOpen)
 
         // In the same dialog, a save closes it.
-        vm.saveDisplayName("Ann C") { closes += it }
-        assertEquals(listOf(false, true), closes)
+        vm.saveDisplayName("Ann C") { told++ }
+        assertEquals(2, told)
+        assertFalse(vm.state.value.nameDialogOpen)
+    }
+
+    /**
+     * #1777 review: whether the name dialog is open lives in the view model, so a save that finishes while the
+     * screen is rebuilt (a rotation: the view model stays, the composition doesn't) closes the dialog it came from.
+     */
+    @Test
+    fun aNameSaveThatFinishesAfterARotationClosesItsDialog() {
+        val core = FakeSettings()
+        val vm = AccountSettingsViewModel(core, 3)
+        vm.openNameDialog()
+        core.nameGate = CompletableDeferred()
+        vm.saveDisplayName("Ann B")
+        // The rebuilt screen reads the same view model: still open while the save runs.
+        assertTrue(vm.state.value.nameDialogOpen)
+        core.nameGate?.complete(Unit)
+        assertFalse(vm.state.value.nameDialogOpen)
+        assertEquals("Ann B", vm.state.value.savedName)
     }
 
     @Test

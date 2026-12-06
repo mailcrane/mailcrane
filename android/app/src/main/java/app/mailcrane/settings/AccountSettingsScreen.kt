@@ -76,6 +76,11 @@ data class SignatureState(
     val nameError: NameError? = null,
     /** A sender name is being saved: Save waits for it, so a second tap can't send another (#1777 review). */
     val savingName: Boolean = false,
+    /**
+     * The Your name dialog is open. Kept here rather than in the composition, so a save that finishes while the
+     * screen is rebuilt (a rotation) still closes the dialog it came from (#1777 review).
+     */
+    val nameDialogOpen: Boolean = false,
     /** The settings couldn't be read: the Signature row is hidden, as the section was before #1284. */
     val loadFailed: Boolean = false,
 ) {
@@ -182,7 +187,7 @@ class AccountSettingsViewModel
          */
         fun saveDisplayName(
             name: String,
-            onSaved: (sameDialog: Boolean) -> Unit = {},
+            onSaved: () -> Unit = {},
         ) {
             if (_state.value.savingName) return
             val dialog = nameDialog
@@ -193,8 +198,17 @@ class AccountSettingsViewModel
                         // Saved and announced together, even if the page closes meanwhile (as the colour, #492 review).
                         withContext(NonCancellable) {
                             val saved = core.setDisplayName(accountId, name)
-                            _state.update { it.copy(savedName = saved, nameError = null, savingName = false) }
-                            onSaved(dialog == nameDialog)
+                            // Closes the dialog it came from; one opened since stays open.
+                            val sameDialog = dialog == nameDialog
+                            _state.update {
+                                it.copy(
+                                    savedName = saved,
+                                    nameError = null,
+                                    savingName = false,
+                                    nameDialogOpen = it.nameDialogOpen && !sameDialog,
+                                )
+                            }
+                            onSaved()
                         }
                         null
                     } catch (_: SettingsFailure.InvalidName) {
@@ -211,10 +225,15 @@ class AccountSettingsViewModel
             }
         }
 
-        /** The name dialog opened or closed: a save still running belongs to the one before (#1777 review). */
-        fun nameDialogChanged() {
+        /** Opens the name dialog: a save still running belongs to the one before (#1777 review). */
+        fun openNameDialog() = nameDialogChanged(open = true)
+
+        /** Closes the name dialog without saving. */
+        fun closeNameDialog() = nameDialogChanged(open = false)
+
+        private fun nameDialogChanged(open: Boolean) {
             nameDialog++
-            clearNameError()
+            _state.update { it.copy(nameError = null, nameDialogOpen = open) }
         }
 
         /** The name dialog's text changed: its last error no longer applies. */
@@ -310,13 +329,9 @@ fun DisplayNameSection(
     val state by viewModel.state.collectAsStateWithLifecycle()
     // What this page saved, until the reloaded account says the same.
     val name = state.savedName ?: account.displayName
-    var editing by rememberSaveable { mutableStateOf(false) }
-    DisplayNameRowContent(name) {
-        // A save or refusal that comes back after the last dialog closed doesn't belong to this one.
-        viewModel.nameDialogChanged()
-        editing = true
-    }
-    if (editing) {
+    // A save or refusal that comes back after the last dialog closed doesn't belong to the next one.
+    DisplayNameRowContent(name, onClick = viewModel::openNameDialog)
+    if (state.nameDialogOpen) {
         DisplayNameDialog(
             current = name,
             error = state.nameError,
@@ -326,19 +341,12 @@ fun DisplayNameSection(
             onSave = { typed ->
                 if (typed.trim() == name) {
                     // Nothing changed: a name stored before the length limit still closes without a refusal.
-                    editing = false
-                    viewModel.nameDialogChanged()
+                    viewModel.closeNameDialog()
                 } else {
-                    viewModel.saveDisplayName(typed) { sameDialog ->
-                        if (sameDialog) editing = false
-                        onChanged()
-                    }
+                    viewModel.saveDisplayName(typed, onSaved = onChanged)
                 }
             },
-            onDismiss = {
-                editing = false
-                viewModel.nameDialogChanged()
-            },
+            onDismiss = viewModel::closeNameDialog,
         )
     }
 }

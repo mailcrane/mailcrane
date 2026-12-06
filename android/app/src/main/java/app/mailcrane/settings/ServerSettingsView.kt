@@ -22,6 +22,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -42,6 +43,7 @@ import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.Field
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.settings.groups.LocalGroupScroll
 import app.mailcrane.ui.account.ErrorCard
 import app.mailcrane.ui.account.FormField
 import app.mailcrane.ui.account.ServerFields
@@ -100,18 +102,22 @@ internal fun ServerSettingsView(
             )
         },
     ) { padding ->
-        // As wide as the other settings screens, centred on a wide screen (#1283, #1777 review).
-        SettingsList(padding, rememberScrollState(), Modifier.testTag("server-settings")) {
-            when {
-                edit.editing && edit.original != null -> EditForm(edit.original, edit, actions)
-                details != null -> ServerDetails(details, edit.saved, actions.onEdit)
-                failed ->
-                    Text(
-                        stringResource(R.string.account_page_server_failed),
-                        modifier = Modifier.padding(16.dp),
-                    )
+        val scroll = rememberScrollState()
+        // As wide as the other settings screens, centred on a wide screen (#1283, #1777 review). The scroll is
+        // provided as a group screen's is, so a field Search highlighted stays in view as the servers load.
+        CompositionLocalProvider(LocalGroupScroll provides scroll) {
+            SettingsList(padding, scroll, Modifier.testTag("server-settings")) {
+                when {
+                    edit.editing && edit.original != null -> EditForm(edit.original, edit, actions)
+                    details != null -> ServerDetails(details, edit.saved, actions.onEdit)
+                    failed ->
+                        Text(
+                            stringResource(R.string.account_page_server_failed),
+                            modifier = Modifier.padding(16.dp),
+                        )
+                }
+                if (!edit.editing) advanced()
             }
-            if (!edit.editing) advanced()
         }
     }
     if (edit.confirmingDiscard) {
