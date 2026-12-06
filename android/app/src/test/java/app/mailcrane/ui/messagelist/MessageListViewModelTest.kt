@@ -972,7 +972,11 @@ class MessageListViewModelTest {
      */
     @Test
     fun selectAllSelectsConversationsWhenGrouped() {
-        val core = FakeMailbox(stored = 3).apply { threads = listOf(thread(2, 2u), thread(1, 1u), thread(9, 1u)) }
+        val core =
+            FakeMailbox(stored = 3).apply {
+                threads =
+                    listOf(thread(2, 2u), thread(1, 1u).copy(newestMessageId = 1), thread(9, 1u))
+            }
         val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         assertTrue(vm.state.value.grouped)
         vm.toggleThread(2)

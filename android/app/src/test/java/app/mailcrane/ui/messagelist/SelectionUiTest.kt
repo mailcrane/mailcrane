@@ -174,7 +174,7 @@ class SelectionUiTest {
         assertEquals(listOf(BulkAction.UNREAD, BulkAction.ARCHIVE, BulkAction.DELETE, BulkAction.FLAG), actions)
         compose.onNodeWithContentDescription("More options").performClick()
         compose.onNodeWithText("Move to…").assertExists()
-        compose.onNodeWithText("Colour flags").assertExists()
+        compose.onNodeWithText("Colour flags…").assertExists()
         // Select all (a no-op here) closes the menu.
         compose.onNodeWithText("Select all").performClick()
         // With the unread message 1 selected too, it offers Mark as read.
