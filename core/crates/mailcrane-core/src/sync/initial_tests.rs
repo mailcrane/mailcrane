@@ -647,8 +647,14 @@ async fn a_refused_select_logs_the_command_and_error_but_no_server_text() {
     // A folder list was read after the refusal (#1447); report() logged the
     // command that failed, taken before it.
     assert_eq!(session.last_command(), Some("LIST"));
-    // What report() logs for this failure.
-    let log = FailureLog::new("sync", &error, Some("SELECT"));
+    // What report() really logged for this failure (#1447 review).
+    let logged: Vec<FailureLog> = super::LOGGED.with(|l| l.borrow().clone());
+    let log = *logged
+        .iter()
+        .find(|l| l.stage == "sync")
+        .expect("the sync failure is logged");
+    assert_eq!(logged.iter().filter(|l| l.stage == "sync").count(), 1);
+    assert_eq!(log.kind, error.kind());
     assert_eq!(
         log,
         FailureLog {

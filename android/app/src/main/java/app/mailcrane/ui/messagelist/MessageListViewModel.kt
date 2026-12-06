@@ -825,7 +825,7 @@ class MessageListViewModel
                         reload()
                     }
                 } catch (e: SyncFailure.Failed) {
-                    if (shownAfterSyncFailure(e.kind)) errors.post(e.kind)
+                    postSyncFailure(e.kind)
                 } finally {
                     _state.update { it.copy(isRefreshing = false) }
                 }
@@ -855,11 +855,24 @@ class MessageListViewModel
                         }
                     }
                 } catch (e: SyncFailure.Failed) {
-                    if (shownAfterSyncFailure(e.kind)) errors.post(e.kind)
+                    postSyncFailure(e.kind)
                 } finally {
                     _state.update { it.copy(isLoadingOlder = false) }
                 }
             }
+        }
+
+        /** Posts a failed refresh or "load older" of this folder, unless [shownAfterSyncFailure] keeps it quiet. */
+        private suspend fun postSyncFailure(kind: SyncErrorKind) {
+            // Only a NOT_FOUND asks whether the folder is still stored; a failed read counts as still there.
+            val gone =
+                kind == SyncErrorKind.NOT_FOUND && !unified &&
+                    try {
+                        !core.folderExists(folderId)
+                    } catch (_: SyncFailure) {
+                        false
+                    }
+            if (shownAfterSyncFailure(kind, folderGone = gone)) errors.post(kind)
         }
 
         /** Drops selected rows that left the list (moved, deleted, or changed elsewhere). */
@@ -991,8 +1004,12 @@ internal fun undoneMessage(failed: CoreEvent.ActionFailed): Int =
 
 /**
  * Whether a failed refresh or "load older" of one folder posts its error. Not [SyncErrorKind.BUSY]: another sync
- * was saving mail at the same time and fetches it anyway. Not [SyncErrorKind.NOT_FOUND]: the folder was deleted on
- * the server, the core has removed it, and the `FolderChanged` that follows makes the drawer open the inbox (#1447).
+ * was saving mail at the same time and fetches it anyway. Not a [SyncErrorKind.NOT_FOUND] whose folder is no longer
+ * stored ([folderGone]): it was deleted on the server, the core has removed it, and the `FolderChanged` that follows
+ * makes the drawer open the inbox (#1447). A `NOT_FOUND` for a folder still stored (a JMAP folder with no mailbox)
+ * is shown.
  */
-internal fun shownAfterSyncFailure(kind: SyncErrorKind): Boolean =
-    kind != SyncErrorKind.BUSY && kind != SyncErrorKind.NOT_FOUND
+internal fun shownAfterSyncFailure(
+    kind: SyncErrorKind,
+    folderGone: Boolean,
+): Boolean = kind != SyncErrorKind.BUSY && !(kind == SyncErrorKind.NOT_FOUND && folderGone)

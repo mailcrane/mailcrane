@@ -87,119 +87,137 @@ pub async fn replay(
     // The loop stopped on a dropped or timed-out connection: no list read on
     // it.
     let mut stopped_early = false;
-    for (index, op) in ops.iter().enumerate() {
-        if reset.contains(&op.folder_id) {
-            continue;
-        }
-        if op.next_attempt_at > now {
-            report.remaining = ops.len().saturating_sub(index);
-            break;
-        }
-        // Claimed before it is sent, so an Undo from now on is too late
-        // rather than reverting a change the server is making (#655). Undone
-        // since `pending_ops` read it: nothing to send. Its messages as they
-        // are now, as an Undo may have taken some out.
-        // Also `None` when another replay claimed it first (#875 review).
-        let Some(messages) = store.claim_op(op.id, op.attempts)? else {
-            continue;
-        };
-        let op = &PendingOp {
-            messages,
-            ..op.clone()
-        };
-        match run(store, session, op).await {
-            Ok(Outcome::Done { expunged }) => {
-                store.complete_op(op.id, expunged)?;
-                report.note_done(op);
+    // The loop runs in a block so that a local database failure, which
+    // leaves it through `?`, still sends the `ActionFailed` events held in
+    // `refused`: their messages are undone already (#1447 review).
+    let looped: Result<(), SyncError> = async {
+        for (index, op) in ops.iter().enumerate() {
+            if reset.contains(&op.folder_id) {
+                continue;
             }
-            Ok(Outcome::KeptLocal) => {
-                store.complete_op(op.id, false)?;
-                report.done = report.done.saturating_add(1);
-                if store.note_local_colour(account)? {
-                    listener.on_event(CoreEvent::ColourFlagsLocalOnly {
-                        account_id: account,
-                    });
-                }
-            }
-            Ok(Outcome::Renumbered {
-                uidvalidity,
-                uidnext,
-            }) => {
-                // Half-done moves and deletes first, while the folder's
-                // queue is intact (`run` left the folder selected): a
-                // dropped connection leaves them queued and the folder
-                // as it is, for the next replay (#541).
-                match finish_half_done(store, session, op.folder_id).await {
-                    Ok(finished) => report.done = report.done.saturating_add(finished),
-                    Err(ChangeError::Imap(ImapError::Store(e))) => return Err(e.into()),
-                    Err(error) => {
-                        let attempts = op.attempts.saturating_add(1);
-                        let next = now.saturating_add(backoff_secs(attempts));
-                        store.defer_op(op.id, attempts, next, error_code(&error))?;
-                        tracing::info!(attempts, "finishing after a renumber deferred");
-                        report.remaining = ops.len().saturating_sub(index);
-                        stopped_early = true;
-                        break;
-                    }
-                }
-                // Reset the folder here and go on: waiting for its own sync
-                // would hold up every later action of the account (#517).
-                let dropped = store
-                    .reset_folder_reporting(
-                        op.folder_id,
-                        i64::from(uidvalidity),
-                        i64::from(uidnext),
-                    )?
-                    .unwrap_or_default();
-                reset.push(op.folder_id);
-                let reported = dropped.iter().filter(|op| user_action(op.kind).is_some());
-                report.failed = report.failed.saturating_add(reported.count());
-                report_folder_reset(listener, account, op.folder_id, dropped);
-            }
-            Err(error) if error.is_transient() => {
-                let attempts = op.attempts.saturating_add(1);
-                let next = now.saturating_add(backoff_secs(attempts));
-                store.defer_op(op.id, attempts, next, error_code(&error))?;
-                tracing::info!(attempts, "message action deferred");
+            if op.next_attempt_at > now {
                 report.remaining = ops.len().saturating_sub(index);
-                stopped_early = true;
                 break;
             }
-            Err(error) => {
-                let reverted = store.fail_op(op.id)?;
-                // Queued by the store, not the user (#1435): dropped with a
-                // log line only, and the message stays as the server has it (#1565).
-                let Some(action) = user_action(op.kind) else {
-                    tracing::warn!(
-                        op = op.id.0,
-                        code = error_code(&error),
-                        "undelete refused by the server; dropped"
-                    );
-                    continue;
-                };
-                tracing::warn!(kind = ?op.kind, "message action refused by the server; undone");
-                report.failed = report.failed.saturating_add(1);
-                listener.on_event(CoreEvent::MessagesChanged {
-                    folder_id: op.folder_id,
-                });
-                let failed = CoreEvent::ActionFailed {
-                    account_id: account,
-                    action,
-                    message_ids: reverted,
-                    reason: reason(&error),
-                };
-                if refused_select(&error, session.last_command()) {
-                    refused.push(Refused {
-                        folder: op.folder_id,
-                        event: failed,
+            // Claimed before it is sent, so an Undo from now on is too late
+            // rather than reverting a change the server is making (#655). Undone
+            // since `pending_ops` read it: nothing to send. Its messages as they
+            // are now, as an Undo may have taken some out.
+            // Also `None` when another replay claimed it first (#875 review).
+            let Some(messages) = store.claim_op(op.id, op.attempts)? else {
+                continue;
+            };
+            let op = &PendingOp {
+                messages,
+                ..op.clone()
+            };
+            match run(store, session, op).await {
+                Ok(Outcome::Done { expunged }) => {
+                    store.complete_op(op.id, expunged)?;
+                    report.note_done(op);
+                }
+                Ok(Outcome::KeptLocal) => {
+                    store.complete_op(op.id, false)?;
+                    report.done = report.done.saturating_add(1);
+                    if store.note_local_colour(account)? {
+                        listener.on_event(CoreEvent::ColourFlagsLocalOnly {
+                            account_id: account,
+                        });
+                    }
+                }
+                Ok(Outcome::Renumbered {
+                    uidvalidity,
+                    uidnext,
+                }) => {
+                    // Half-done moves and deletes first, while the folder's
+                    // queue is intact (`run` left the folder selected): a
+                    // dropped connection leaves them queued and the folder
+                    // as it is, for the next replay (#541).
+                    match finish_half_done(store, session, op.folder_id).await {
+                        Ok(finished) => report.done = report.done.saturating_add(finished),
+                        Err(ChangeError::Imap(ImapError::Store(e))) => return Err(e.into()),
+                        Err(error) => {
+                            let attempts = op.attempts.saturating_add(1);
+                            let next = now.saturating_add(backoff_secs(attempts));
+                            store.defer_op(op.id, attempts, next, error_code(&error))?;
+                            tracing::info!(attempts, "finishing after a renumber deferred");
+                            report.remaining = ops.len().saturating_sub(index);
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    // Reset the folder here and go on: waiting for its own sync
+                    // would hold up every later action of the account (#517).
+                    let dropped = store
+                        .reset_folder_reporting(
+                            op.folder_id,
+                            i64::from(uidvalidity),
+                            i64::from(uidnext),
+                        )?
+                        .unwrap_or_default();
+                    reset.push(op.folder_id);
+                    let reported = dropped.iter().filter(|op| user_action(op.kind).is_some());
+                    report.failed = report.failed.saturating_add(reported.count());
+                    report_folder_reset(listener, account, op.folder_id, dropped);
+                }
+                Err(error) if error.is_transient() => {
+                    let attempts = op.attempts.saturating_add(1);
+                    let next = now.saturating_add(backoff_secs(attempts));
+                    store.defer_op(op.id, attempts, next, error_code(&error))?;
+                    tracing::info!(attempts, "message action deferred");
+                    report.remaining = ops.len().saturating_sub(index);
+                    stopped_early = true;
+                    break;
+                }
+                Err(error) => {
+                    let reverted = store.fail_op(op.id)?;
+                    // Queued by the store, not the user (#1435): dropped with a
+                    // log line only, and the message stays as the server has it (#1565).
+                    let Some(action) = user_action(op.kind) else {
+                        tracing::warn!(
+                            op = op.id.0,
+                            code = error_code(&error),
+                            "undelete refused by the server; dropped"
+                        );
+                        continue;
+                    };
+                    tracing::warn!(kind = ?op.kind, "message action refused by the server; undone");
+                    report.failed = report.failed.saturating_add(1);
+                    listener.on_event(CoreEvent::MessagesChanged {
+                        folder_id: op.folder_id,
                     });
-                } else {
-                    listener.on_event(failed);
+                    let failed = CoreEvent::ActionFailed {
+                        account_id: account,
+                        action,
+                        message_ids: reverted,
+                        reason: reason(&error),
+                    };
+                    if refused_select(&error, session.last_command()) {
+                        refused.push(Refused {
+                            folder: op.folder_id,
+                            event: failed,
+                        });
+                    } else {
+                        listener.on_event(failed);
+                    }
                 }
             }
         }
+        Ok(())
     }
-    report_refused(store, session, listener, account, refused, stopped_early).await;
+    .await;
+    // A database failure: no list read either.
+    let listed = report_refused(
+        store,
+        session,
+        listener,
+        account,
+        refused,
+        stopped_early || looped.is_err(),
+    )
+    .await;
+    looped?;
+    listed?;
     // Stopped early: what is queued now, not the snapshot's count, which
     // still holds ops undone meanwhile; the app schedules the next try on it
     // (#875 review).
@@ -513,6 +531,8 @@ fn refused_select(error: &ChangeError, command: Option<&'static str>) -> bool {
 /// list removed; one the server still lists (a `NO` for another cause), or a
 /// failed list read, is `Protocol`. Only a successful LIST removes anything.
 /// No list read on a connection the replay stopped on (`stopped_early`).
+/// Every event is sent, whatever happens; a local database failure is
+/// returned afterwards.
 async fn report_refused(
     store: &Store,
     session: &mut Session,
@@ -520,16 +540,31 @@ async fn report_refused(
     account: AccountId,
     refused: Vec<Refused>,
     stopped_early: bool,
-) {
+) -> Result<(), SyncError> {
     if refused.is_empty() {
-        return;
+        return Ok(());
     }
-    let listed = !stopped_early
-        && crate::account::stored::refresh_folders(store, session, account, listener)
-            .await
-            .is_ok();
+    let mut failure = None;
+    let listed = if stopped_early {
+        false
+    } else {
+        match crate::account::stored::relist_folders(store, session, account, listener).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                failure = Some(e);
+                false
+            }
+        }
+    };
     for Refused { folder, mut event } in refused {
-        let gone = listed && matches!(store.get_folder(folder), Ok(None));
+        let gone = listed
+            && match store.get_folder(folder) {
+                Ok(row) => row.is_none(),
+                Err(e) => {
+                    failure.get_or_insert(e.into());
+                    false
+                }
+            };
         if let CoreEvent::ActionFailed { reason, .. } = &mut event {
             if gone {
                 *reason = SyncErrorKind::NotFound;
@@ -537,6 +572,7 @@ async fn report_refused(
         }
         listener.on_event(event);
     }
+    failure.map_or(Ok(()), Err)
 }
 
 fn reason(error: &ChangeError) -> SyncErrorKind {

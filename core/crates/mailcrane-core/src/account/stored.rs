@@ -449,28 +449,54 @@ pub async fn refresh_folders(
     Ok(())
 }
 
+/// Lists the account's folders again on `session` and saves the list
+/// ([`save_listed_folders`]: the folders gone from the server are removed,
+/// with a `FolderChanged` for each). `Ok(false)` when the server's `LIST`
+/// failed (logged): nothing is saved or removed then. `Err` only for a local
+/// database failure, which is never taken for a server answer (#1447
+/// review).
+pub async fn relist_folders(
+    store: &Store,
+    session: &mut Session,
+    account: AccountId,
+    listener: &dyn EventListener,
+) -> Result<bool, SyncError> {
+    let listed = session.list_folders().await;
+    let command = session.last_command();
+    let folders = match listed {
+        Ok(folders) => folders,
+        Err(ImapError::Store(e)) => return Err(SyncError::Store(e)),
+        Err(e) => {
+            log_failure("list folders", &SyncError::from(e), command);
+            return Ok(false);
+        }
+    };
+    save_listed_folders(store, account, &folders, listener).map_err(|e| {
+        let e = SyncError::from(e);
+        log_failure("save folders", &e, None);
+        e
+    })?;
+    Ok(true)
+}
+
 /// After the server refused to `SELECT` `folder` (a `NO`,
-/// [`ImapError::CommandFailed`]): lists the account's folders again on
-/// `session` ([`refresh_folders`], which removes the folders gone from the
-/// server and sends `FolderChanged` for each) and says whether `folder` is
-/// gone now (#1447). Only a successful `LIST` that no longer holds it removes
-/// it: a `NO` alone proves nothing (ACLs, Gmail's `[Gmail]`), and a failed
-/// `LIST` keeps it and answers `false`.
+/// [`ImapError::CommandFailed`]): lists the account's folders again
+/// ([`relist_folders`]) and says whether `folder` is gone now (#1447). Only a
+/// successful `LIST` that no longer holds it removes it: a `NO` alone proves
+/// nothing (ACLs, Gmail's `[Gmail]`, a temporary `[UNAVAILABLE]`), and a
+/// failed `LIST` keeps it and answers `false`. `Err` only for a local
+/// database failure.
 pub async fn gone_after_refused_select(
     store: &Store,
     session: &mut Session,
     account: AccountId,
     listener: &dyn EventListener,
     folder: FolderId,
-) -> bool {
-    if refresh_folders(store, session, account, listener)
-        .await
-        .is_err()
-    {
-        // Logged by `refresh_folders`.
-        return false;
+) -> Result<bool, SyncError> {
+    if !relist_folders(store, session, account, listener).await? {
+        return Ok(false);
     }
-    matches!(store.get_folder(folder), Ok(None))
+    Ok(store.get_folder(folder)?.is_none())
 }
 
 /// Saves a complete `LIST` with [`save_folder_list`] and tells `listener`

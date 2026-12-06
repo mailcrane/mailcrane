@@ -263,3 +263,138 @@ fn stored_folder(path: &str, account: AccountId, name: &str) -> FolderId {
         })
         .expect("folder")
 }
+
+#[test]
+fn opening_a_message_in_a_standard_folder_renamed_on_the_server_keeps_a_retry() {
+    // Sent renamed to `Sent Items` on the server: the old name is gone, but
+    // the newly listed folder has its role, so the next folder list renames
+    // the row and keeps its messages. Opening a message there isn't "moved
+    // or deleted" (#1447 self-review).
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", raws(1))
+            .folder("Sent", raws(1))
+            .special_use("Sent", "\\Sent")
+            .special_use("Sent Items", "\\Sent")
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let events = Arc::new(Collect::default());
+    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let account = engine.folder_account(inbox).expect("account");
+    engine.refresh_folders(account.0).expect("folders");
+    let sent = folder_id(&path, account, "Sent");
+    let message = Store::open(&path)
+        .expect("store")
+        .upsert_message_header(&mailcrane_store::NewMessageHeader {
+            folder_id: sent,
+            uid: 1,
+            message_id_header: Some("<sent-1@example.org>".into()),
+            in_reply_to: None,
+            references_json: "[]".into(),
+            thread_id: None,
+            subject: "Sent".into(),
+            from_name: None,
+            from_addr: Some("alice@example.org".into()),
+            to_json: "[]".into(),
+            cc_json: "[]".into(),
+            date: 1_790_000_000,
+            internal_date: 1_790_000_000,
+            size: 10,
+            flags: mailcrane_store::Flags::default(),
+            keywords_json: "[]".into(),
+            has_attachments: false,
+            snippet: String::new(),
+            attachment_names: None,
+        })
+        .expect("message");
+    runtime.block_on(async {
+        imap.mailbox().delete_folder("Sent").await;
+        imap.mailbox().create_folder("Sent Items").await;
+    });
+
+    assert_eq!(
+        engine.fetch_body_following(message.0),
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Protocol
+        })
+    );
+    assert_eq!(folder_changed(&events, sent), 0);
+    // The open saved no list; the next one renames the row, same id.
+    engine.refresh_folders(account.0).expect("folders");
+    assert_eq!(folder_id(&path, account, "Sent Items"), sent);
+}
+
+#[test]
+fn opening_a_message_in_a_folder_refused_for_now_keeps_a_retry() {
+    // The server still lists `Work` but refuses to select it for now
+    // (`NO [UNAVAILABLE]`, RFC 5530 §3): the message isn't gone, so the open
+    // fails with an error the app offers Retry for, not "moved or deleted"
+    // (#1447 review).
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", raws(1))
+            .folder("Work", raws(1))
+            .fault(Fault::RefuseCommandWithCode {
+                // SELECT and EXAMINE of `Work`; LIST names no folder.
+                text: "WORK".into(),
+                code: "UNAVAILABLE".into(),
+            })
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let events = Arc::new(Collect::default());
+    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let account = engine.folder_account(inbox).expect("account");
+    engine.refresh_folders(account.0).expect("folders");
+    let work = folder_id(&path, account, "Work");
+    let message = Store::open(&path)
+        .expect("store")
+        .upsert_message_header(&mailcrane_store::NewMessageHeader {
+            folder_id: work,
+            uid: 1,
+            message_id_header: Some("<work-1@example.org>".into()),
+            in_reply_to: None,
+            references_json: "[]".into(),
+            thread_id: None,
+            subject: "Work".into(),
+            from_name: None,
+            from_addr: Some("bob@example.org".into()),
+            to_json: "[]".into(),
+            cc_json: "[]".into(),
+            date: 1_790_000_000,
+            internal_date: 1_790_000_000,
+            size: 10,
+            flags: mailcrane_store::Flags::default(),
+            keywords_json: "[]".into(),
+            has_attachments: false,
+            snippet: String::new(),
+            attachment_names: None,
+        })
+        .expect("message");
+
+    assert_eq!(
+        engine.fetch_body_following(message.0),
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Protocol
+        })
+    );
+    assert_eq!(stored_names(&path, account), ["INBOX", "Work"]);
+    assert_eq!(folder_changed(&events, work), 0);
+    // A sync of it is refused the same way and keeps it too.
+    assert_eq!(
+        engine.sync_folder(work.0),
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Protocol
+        })
+    );
+    assert_eq!(stored_names(&path, account), ["INBOX", "Work"]);
+}
