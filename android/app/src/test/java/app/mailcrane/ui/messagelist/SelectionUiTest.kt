@@ -169,9 +169,8 @@ class SelectionUiTest {
         compose.onNodeWithContentDescription("Mark as unread").performClick()
         compose.onNodeWithContentDescription("Archive").performClick()
         compose.onNodeWithContentDescription("Delete").performClick()
-        // Flag, Move to… and Colour flags are in More (#1340).
-        compose.onNodeWithContentDescription("More options").performClick()
-        compose.onNodeWithText("Flag").performClick()
+        // With one selected, Flag fits in the bar (#1757); Move to… and Colour flags are in More (#1340).
+        compose.onNodeWithContentDescription("Flag").performClick()
         assertEquals(listOf(BulkAction.UNREAD, BulkAction.ARCHIVE, BulkAction.DELETE, BulkAction.FLAG), actions)
         compose.onNodeWithContentDescription("More options").performClick()
         compose.onNodeWithText("Move to…").assertExists()
