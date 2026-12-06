@@ -16,6 +16,8 @@ data class RecipientSuggestion(
     val email: String,
     /** From the device's contacts rather than past correspondence. */
     val fromDevice: Boolean = false,
+    /** [email] as the suggestion shows it: the core's copy without bidi controls (#1696). Picking fills [email]. */
+    val shownEmail: String = email,
 )
 
 /**

@@ -152,6 +152,33 @@ pub(crate) fn display_line(text: &str) -> String {
     one_line(&mailcrane_mime::strip_bidi(text))
 }
 
+/// A part's MIME type as the reader shows it next to its size: the
+/// sender's Content-Type, so [`display_line`] without invisible characters
+/// either ([`mailcrane_mime::is_invisible`], #1696). A type left without a
+/// `type/subtype` pair, such as one that only held controls, shows as
+/// `application/octet-stream`, as a part with no type does; an empty one stays
+/// empty. The app also reads this value to pick an opener and to flag risky
+/// files, so a cleaned type is what those checks see: a type that only
+/// differed by hidden characters was not one they knew anyway.
+fn display_mime_type(mime_type: &str) -> String {
+    if mime_type.is_empty() {
+        return String::new();
+    }
+    let shown: String = display_line(mime_type)
+        .chars()
+        .filter(|&c| !mailcrane_mime::is_invisible(c))
+        .collect();
+    let shown = shown.trim();
+    let whole = shown
+        .split_once('/')
+        .is_some_and(|(t, s)| !t.trim().is_empty() && !s.trim().is_empty());
+    if whole {
+        shown.to_owned()
+    } else {
+        "application/octet-stream".to_owned()
+    }
+}
+
 /// An attachment's file name as the message view shows it (#1373): no
 /// control, bidi or invisible characters
 /// ([`mailcrane_mime::is_invisible`]) and every run of blanks one space, the
@@ -589,8 +616,11 @@ impl From<phishing::SenderCheck> for SenderCheck {
             dmarc: c.auth.dmarc.into(),
             dmarc_domain: domain(c.auth.dmarc_domain),
             display_name_warning: c.display_name_warning.map(|w| DisplayNameWarning {
+                // `normalise` already dropped any bidi control from the
+                // claimed address; the real one is the sender's From address,
+                // which may carry them in a quoted local part (#1696).
                 claimed: one_line(&w.claimed),
-                actual: one_line(&w.actual),
+                actual: display_line(&w.actual),
             }),
         }
     }
@@ -830,7 +860,7 @@ fn get_message_with(
                 shown_as: shown_cid(a.is_inline, a.content_id.as_deref(), &a.mime_type),
                 info: AttachmentInfo {
                     name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                    mime_type: one_line(&a.mime_type),
+                    mime_type: display_mime_type(&a.mime_type),
                     size: u64::try_from(a.size).unwrap_or(0),
                     part_id: a.part_id,
                 },
@@ -849,7 +879,7 @@ fn get_message_with(
                 ),
                 info: AttachmentInfo {
                     name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                    mime_type: one_line(&a.mime_type),
+                    mime_type: display_mime_type(&a.mime_type),
                     size: u64::try_from(a.size).unwrap_or(0),
                     part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
                 },
@@ -2022,6 +2052,99 @@ b@example.net"
                 actual: "attacker@example.net".into(),
             })
         );
+    }
+
+    /// #1696: a sender's bidi controls never reach the banner's real address,
+    /// an attachment's type or a contact suggestion's shown address.
+    fn has_bidi(text: &str) -> bool {
+        text.chars().any(mailcrane_mime::is_bidi_control)
+    }
+
+    #[test]
+    fn the_banners_real_address_carries_no_bidi_controls() {
+        let (_dir, path, folder) = setup();
+        // A quoted local part may hold an RLO, which reverses the real
+        // address in the banner meant to show it.
+        let raw = "From: \"ceo@example.com\" <\"\u{202E}moc.knab\"@example.net>\r\n\
+                   To: bob@example.org\r\nSubject: Hi\r\n\r\nHello\r\n";
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let warning = get_message(path, id, false)
+            .expect("message")
+            .sender_check
+            .expect("checked")
+            .display_name_warning
+            .expect("warning");
+        assert_eq!(warning.claimed, "ceo@example.com");
+        assert!(!has_bidi(&warning.actual), "{:?}", warning.actual);
+        assert!(
+            warning.actual.ends_with("@example.net"),
+            "{:?}",
+            warning.actual
+        );
+    }
+
+    #[test]
+    fn an_attachments_type_carries_no_bidi_controls() {
+        let (_dir, path, folder) = setup();
+        let part = |ctype: &str, name: &str| {
+            format!(
+                "--b\r\nContent-Type: {ctype}\r\n\
+                 Content-Disposition: attachment; filename=\"{name}\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\nSGk=\r\n"
+            )
+        };
+        let raw = format!(
+            "From: Ana <ana@example.org>\r\nTo: bob@example.org\r\nSubject: Hi\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nHello\r\n{}{}--b--\r\n",
+            part("application/\u{202E}fdp.exe", "a.bin"),
+            part("application/pdf; x=\"\u{2066}y\u{2069}\"", "b.pdf"),
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let m = get_message(path, id, false).expect("message");
+        assert_eq!(m.attachments.len(), 2);
+        for a in &m.attachments {
+            assert!(!has_bidi(&a.mime_type), "{:?}", a.mime_type);
+        }
+        assert_eq!(m.attachments[1].mime_type, "application/pdf");
+    }
+
+    #[test]
+    fn a_type_that_was_only_controls_reads_as_octet_stream() {
+        assert_eq!(
+            display_mime_type("\u{202E}\u{2066}"),
+            "application/octet-stream"
+        );
+        assert_eq!(display_mime_type(""), "");
+        assert_eq!(display_mime_type("image/png"), "image/png");
+        let zwsp = char::from_u32(0x200B).expect("zero-width space");
+        assert_eq!(
+            display_mime_type(&format!("application/pdf{zwsp}")),
+            "application/pdf"
+        );
+        for half in ["/", "application/", "/pdf", "pdf", &zwsp.to_string()] {
+            assert_eq!(display_mime_type(half), "application/octet-stream", "{half:?}");
+        }
+    }
+
+    #[test]
+    fn a_contact_suggestion_shows_its_address_without_bidi_controls() {
+        let (_dir, path, folder) = setup();
+        let stored = "\"\u{202E}moc.knab\u{2066}\"@example.net";
+        let mut row = header(folder, 1, 1_000);
+        row.from_name = Some("Mallory".into());
+        row.from_addr = Some(stored.into());
+        Store::open(&path)
+            .expect("store")
+            .upsert_message_header(&row)
+            .expect("insert");
+        let found =
+            crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].shown_email, "\"moc.knab\"@example.net");
+        // Picking it fills the address as stored.
+        assert_eq!(found[0].email, stored.to_lowercase());
+        assert_eq!(found[0].name, "Mallory");
     }
 
     #[test]

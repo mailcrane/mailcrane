@@ -32,8 +32,8 @@ internal fun RecipientSuggestions(
         Column {
             suggestions.forEach { s ->
                 ListItem(
-                    headlineContent = { Text(s.name.ifBlank { s.email }) },
-                    supportingContent = if (s.name.isBlank()) null else ({ Text(s.email) }),
+                    headlineContent = { Text(s.name.ifBlank { s.shownEmail }) },
+                    supportingContent = if (s.name.isBlank()) null else ({ Text(s.shownEmail) }),
                     modifier = Modifier.clickable { onPick(s) },
                 )
             }
