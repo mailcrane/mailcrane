@@ -110,6 +110,82 @@ impl Store {
             })
     }
 
+    /// Moves an account to new servers (#1460): `new`'s IMAP and SMTP host,
+    /// port and security replace the stored ones, and nothing else of `new`
+    /// is read. Only if the row still holds `expected`'s servers and
+    /// username (the values a check started from): otherwise, or if the
+    /// account is gone, local-only, JMAP or OAuth, nothing changes and this returns
+    /// `false`.
+    ///
+    /// With `new_incoming_server`, the same transaction treats the account
+    /// as a new mailbox. Every folder is reset as for a `UIDVALIDITY` change,
+    /// with no numbering recorded, so its cached messages and queued actions
+    /// go and the next sync downloads again (UIDs only mean something on one
+    /// server, RFC 9051 §2.3.1.1). The new-mail baseline is forgotten, so the
+    /// first sync notifies nothing, and the server rules state goes, so
+    /// Sieve is probed on the new server.
+    pub fn update_account_servers(
+        &self,
+        id: AccountId,
+        expected: &NewAccount,
+        new: &NewAccount,
+        new_incoming_server: bool,
+    ) -> Result<bool, StoreError> {
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "UPDATE accounts SET imap_host = ?9, imap_port = ?10, imap_security = ?11, \
+             smtp_host = ?12, smtp_port = ?13, smtp_security = ?14 \
+             WHERE id = ?1 AND local_only = 0 AND protocol = 'imap' \
+             AND oauth_provider IS NULL AND imap_host = ?2 AND imap_port = ?3 \
+             AND imap_security = ?4 AND smtp_host = ?5 AND smtp_port = ?6 \
+             AND smtp_security = ?7 AND username = ?8",
+            params![
+                id.0,
+                expected.imap_host,
+                expected.imap_port,
+                expected.imap_security.as_str(),
+                expected.smtp_host,
+                expected.smtp_port,
+                expected.smtp_security.as_str(),
+                expected.username,
+                new.imap_host,
+                new.imap_port,
+                new.imap_security.as_str(),
+                new.smtp_host,
+                new.smtp_port,
+                new.smtp_security.as_str(),
+            ],
+        )?;
+        if n == 0 {
+            // Rolled back on drop: nothing changed.
+            return Ok(false);
+        }
+        if new_incoming_server {
+            let folders: Vec<i64> = {
+                let mut stmt = tx.prepare("SELECT id FROM folders WHERE account_id = ?1")?;
+                let rows = stmt.query_map(params![id.0], |r| r.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for folder in folders {
+                super::folders::reset_folder_in(&tx, crate::FolderId(folder), None, None)?;
+            }
+            tx.execute(
+                "DELETE FROM notify_accounts WHERE account_id = ?1",
+                params![id.0],
+            )?;
+            tx.execute(
+                "DELETE FROM server_rules_deployed WHERE account_id = ?1",
+                params![id.0],
+            )?;
+            tx.execute(
+                "DELETE FROM server_rules WHERE account_id = ?1",
+                params![id.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Deletes an account and, by cascade, everything under it. Returns
     /// whether an account was deleted.
     pub fn delete_account(&self, id: AccountId) -> Result<bool, StoreError> {

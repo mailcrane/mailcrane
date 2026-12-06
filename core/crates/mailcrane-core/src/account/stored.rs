@@ -220,6 +220,24 @@ fn keep_new_password(
     account: AccountId,
     password: &crate::secrets::Secret,
 ) -> Result<(), crate::account::setup::AddAccountError> {
+    put_checked_password(store, secrets, account, password)?;
+    store
+        .clear_sign_in_needed(account)
+        .map_err(|_| crate::account::setup::AddAccountError::SaveFailed)?;
+    note_bare_rejection(store.cache_scope(), account, None);
+    Ok(())
+}
+
+/// Writes a password a check accepted, after reading the account again
+/// (#1416): an account removed during the check, or while the password is
+/// written, keeps no password. Shared by [`update_password`] and
+/// [`update_servers`].
+fn put_checked_password(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    password: &crate::secrets::Secret,
+) -> Result<(), crate::account::setup::AddAccountError> {
     use crate::account::setup::AddAccountError;
     let still_there = || matches!(store.get_account(account), Ok(Some(_)));
     // Removed during the check (as #740 guards signing in again, #1416):
@@ -244,11 +262,211 @@ fn keep_new_password(
         }
         return Err(AddAccountError::SaveFailed);
     }
-    store
-        .clear_sign_in_needed(account)
-        .map_err(|_| AddAccountError::SaveFailed)?;
+    Ok(())
+}
+
+/// Moves password account `account` to new IMAP and SMTP servers (#1460),
+/// once both accept a login, like setup checks them. A refusal changes
+/// nothing.
+///
+/// A host change (incoming or outgoing) needs `password` typed again: the
+/// stored password is only ever sent to the hosts it was saved for, so
+/// someone holding an unlocked phone can't redirect it to a server of their
+/// own. With only a port or security change and no `password`, the stored
+/// one is used. A typed password replaces the stored one once saved.
+///
+/// OAuth, JMAP, local-only and missing accounts are refused before any
+/// secret is read or connection made. An unchanged config with no password
+/// is `Ok` with no connection. A new incoming host is a new mailbox: see
+/// [`Store::update_account_servers`]. The caller then reconnects the
+/// account (`SyncEngine::account_servers_changed` in the FFI).
+pub async fn update_servers(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    imap: crate::account::setup::ServerConfig,
+    smtp: crate::account::setup::ServerConfig,
+    password: Option<&crate::secrets::Secret>,
+    options: &crate::account::setup::SetupOptions,
+) -> Result<(), crate::account::setup::AddAccountError> {
+    let Some(planned) = plan_server_move(store, secrets, account, imap, smtp, password)? else {
+        return Ok(());
+    };
+    crate::account::setup::check_account(&planned.config, &planned.password, options).await?;
+    save_server_move(store, secrets, &planned)
+}
+
+/// A server change [`update_servers`] checks and then saves (#1460).
+struct ServerMove {
+    account: AccountId,
+    /// The stored account the check starts from. The save is refused if the
+    /// row no longer holds its servers.
+    old: mailcrane_store::NewAccount,
+    /// `old` with the new servers.
+    new: mailcrane_store::NewAccount,
+    /// What is checked: the new servers, the stored username.
+    config: crate::account::setup::ManualAccountConfig,
+    /// The password the check logs in with: typed, or the stored one.
+    password: crate::secrets::Secret,
+    /// Whether `password` was typed, so it is saved too.
+    typed: bool,
+    /// The incoming host changed: a new mailbox.
+    new_incoming_server: bool,
+}
+
+/// Everything [`update_servers`] decides before connecting: `None` if nothing
+/// changed. Reads a secret only for an eligible account whose hosts stay.
+fn plan_server_move(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    imap: crate::account::setup::ServerConfig,
+    smtp: crate::account::setup::ServerConfig,
+    password: Option<&crate::secrets::Secret>,
+) -> Result<Option<ServerMove>, crate::account::setup::AddAccountError> {
+    use crate::account::setup::{self as setup, AddAccountError, Field, FieldError, FieldProblem};
+    let refused = |_| AddAccountError::SaveFailed;
+    // An OAuth account's servers are its provider's: pointing it elsewhere
+    // would send the provider's token there.
+    if store.oauth_provider(account).map_err(refused)?.is_some() {
+        return Err(AddAccountError::SaveFailed);
+    }
+    let old = store
+        .get_account(account)
+        .map_err(refused)?
+        .ok_or(AddAccountError::SaveFailed)?
+        .details;
+    if store.is_local_account(account).map_err(refused)? {
+        return Err(AddAccountError::SaveFailed);
+    }
+    // A JMAP account has a session URL instead.
+    if !matches!(
+        store.account_protocol(account).map_err(refused)?,
+        Some(mailcrane_store::Protocol::Imap)
+    ) {
+        return Err(AddAccountError::SaveFailed);
+    }
+    let config = setup::ManualAccountConfig {
+        email: old.email.clone(),
+        display_name: old.display_name.clone(),
+        imap,
+        smtp,
+        username: old.username.clone(),
+    };
+    setup::validate(&config).map_err(AddAccountError::Invalid)?;
+    let (imap_port, smtp_port) = setup::ports(&config)?;
+    let new = mailcrane_store::NewAccount {
+        imap_host: config.imap.host.clone(),
+        imap_port,
+        imap_security: setup::store_security(config.imap.security),
+        smtp_host: config.smtp.host.clone(),
+        smtp_port,
+        smtp_security: setup::store_security(config.smtp.security),
+        ..old.clone()
+    };
+    if new == old && password.is_none() {
+        return Ok(None);
+    }
+    let new_incoming_server = !setup::same_server(&old.imap_host, &new.imap_host);
+    let new_host = new_incoming_server || !setup::same_server(&old.smtp_host, &new.smtp_host);
+    setup::ensure_not_added_except(
+        store,
+        setup::IncomingServer::Imap(&new.imap_host),
+        &new.username,
+        &new.email,
+        Some(account),
+    )?;
+    let password_needed = || {
+        AddAccountError::Invalid(vec![FieldError {
+            field: Field::Password,
+            problem: FieldProblem::Empty,
+        }])
+    };
+    let (password, typed) = match password {
+        Some(typed) => (crate::secrets::Secret::new(typed.expose().to_vec()), true),
+        // Never sent to a host it wasn't saved for.
+        None if new_host => return Err(password_needed()),
+        // Missing or unreadable (a wiped keystore): asked for, never an
+        // empty login.
+        None => match secrets.get(&crate::secrets::SecretKey::account_password(account.0)) {
+            Ok(Some(stored)) => (stored, false),
+            Ok(None) | Err(_) => return Err(password_needed()),
+        },
+    };
+    Ok(Some(ServerMove {
+        account,
+        old,
+        new,
+        config,
+        password,
+        typed,
+        new_incoming_server,
+    }))
+}
+
+/// Saves a checked [`ServerMove`]: only if the account is still there with
+/// the servers the check started from (a removal or a second save during
+/// the check writes nothing, #1416). A typed password is written first and
+/// put back if the servers can't be.
+fn save_server_move(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    planned: &ServerMove,
+) -> Result<(), crate::account::setup::AddAccountError> {
+    use crate::account::setup::AddAccountError;
+    let account = planned.account;
+    let unchanged =
+        || matches!(store.get_account(account), Ok(Some(a)) if a.details == planned.old);
+    if !unchanged() {
+        return Err(AddAccountError::SaveFailed);
+    }
+    let key = crate::secrets::SecretKey::account_password(account.0);
+    let replaced = if planned.typed {
+        // Kept to put back; unreadable means it couldn't be put back.
+        let before = secrets.get(&key).map_err(|_| AddAccountError::SaveFailed)?;
+        put_checked_password(store, secrets, account, &planned.password)?;
+        Some(before)
+    } else {
+        None
+    };
+    let saved = store.update_account_servers(
+        account,
+        &planned.old,
+        &planned.new,
+        planned.new_incoming_server,
+    );
+    if !matches!(saved, Ok(true)) {
+        if let Some(before) = replaced {
+            put_back_password(store, secrets, account, before);
+        }
+        return Err(AddAccountError::SaveFailed);
+    }
+    // Saved: a sign-out is over. Not reported as a failure, which would say
+    // nothing changed.
+    if store.clear_sign_in_needed(account).is_err() {
+        tracing::warn!(account = account.0, "couldn't clear the sign-out");
+    }
     note_bare_rejection(store.cache_scope(), account, None);
     Ok(())
+}
+
+/// Puts back the password a failed [`save_server_move`] replaced: the old
+/// one, or none if there was none or the account is gone.
+fn put_back_password(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    before: Option<crate::secrets::Secret>,
+) {
+    let key = crate::secrets::SecretKey::account_password(account.0);
+    let still_there = matches!(store.get_account(account), Ok(Some(_)));
+    let restored = match before {
+        Some(old) if still_there => secrets.put(&key, &old),
+        _ => secrets.delete(&key),
+    };
+    if restored.is_err() {
+        tracing::warn!(account = account.0, "couldn't put the old password back");
+    }
 }
 
 /// [`connect`]'s login, once the account may be tried.
@@ -477,3 +695,7 @@ pub fn inbox_of(store: &Store, account: AccountId) -> Result<Option<FolderId>, S
 #[cfg(test)]
 #[path = "stored_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stored_servers_tests.rs"]
+mod servers_tests;
