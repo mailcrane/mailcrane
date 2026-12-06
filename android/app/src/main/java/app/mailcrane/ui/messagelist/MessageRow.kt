@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -114,8 +115,9 @@ fun MessageRow(
     val weight = if (unread) FontWeight.Bold else FontWeight.Normal
     val colors = MaterialTheme.colorScheme
     val muted = SpanStyle(color = colors.onSurfaceVariant, fontWeight = FontWeight.Normal)
-    // In All inboxes the account's address, small and muted, leads the preview line (#1420). Compact draws it
-    // after the subject in a Text of its own with a capped width, so a long address never hides the subject.
+    // In All inboxes the account's address, small and muted, leads the preview line (#1420). With no preview
+    // (or in compact) it follows the subject in a Text of its own with a capped width, so a long address never
+    // hides the subject and never adds a line.
     val accountStyle =
         MaterialTheme.typography.labelSmall
             .toSpanStyle()
@@ -131,18 +133,21 @@ fun MessageRow(
                 }
             }
         }
-    val compactAccount = account.takeIf { !comfortable }
+    val hasPreview = comfortable && message.snippet.isNotBlank()
+    val subjectAccount = account.takeIf { !hasPreview }
+    val accountAndPreview =
+        account?.takeIf { hasPreview }?.let { stringResource(R.string.message_row_account_preview, it, message.snippet) }
     val previewLine =
-        if (comfortable && (account != null || message.snippet.isNotBlank())) {
-            buildAnnotatedString {
-                if (account != null) {
-                    withStyle(accountStyle) { append(account) }
-                    if (message.snippet.isNotBlank()) withStyle(muted) { append(ACCOUNT_SEPARATOR) }
+        when {
+            !hasPreview -> null
+            account == null || accountAndPreview == null -> AnnotatedString(message.snippet)
+            else ->
+                buildAnnotatedString {
+                    append(accountAndPreview)
+                    // The address keeps its own style wherever a translation puts it.
+                    val at = accountAndPreview.indexOf(account)
+                    if (at >= 0) addStyle(accountStyle, at, at + account.length)
                 }
-                if (message.snippet.isNotBlank()) append(message.snippet)
-            }
-        } else {
-            null
         }
     // Markers grow with the text, so they stay readable and aligned at large font sizes.
     val density = LocalDensity.current
@@ -165,7 +170,7 @@ fun MessageRow(
                             selecting -> RowLeading.CHECKBOX
                             else -> RowLeading.UNREAD_DOT
                         }
-                    rowLines = listOfNotNull(subjectLine.text, compactAccount, previewLine?.text)
+                    rowLines = listOfNotNull(subjectLine.text, subjectAccount, previewLine?.text)
                 }.then(if (selected) Modifier.background(colors.secondaryContainer) else Modifier)
                 .padding(
                     start = 8.dp,
@@ -259,10 +264,10 @@ fun MessageRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (compactAccount != null) {
+                if (subjectAccount != null) {
                     // Cut in the middle, so both the mailbox and the domain stay readable (#1420).
                     Text(
-                        text = compactAccount,
+                        text = subjectAccount,
                         modifier = Modifier.padding(start = 6.dp).widthIn(max = COMPACT_ACCOUNT_MAX),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant,
@@ -330,19 +335,22 @@ enum class RowLeading { PICTURE, CHECK_MARK, CHECKBOX, UNREAD_DOT }
 internal val RowLeadingKey = SemanticsPropertyKey<RowLeading>("RowLeading")
 internal var SemanticsPropertyReceiver.rowLeading by RowLeadingKey
 
-/** The row's subject and preview lines as it draws them; for tests only, since TalkBack reads the description. */
+/**
+ * The row's subject and preview lines as it draws them; for tests only, since TalkBack reads the description. The
+ * row clears its children's semantics (one item for TalkBack), so tests can't find the drawn Texts, not even in the
+ * unmerged tree. The block runs only when semantics are read (an accessibility service or a test).
+ */
 internal val RowLinesKey = SemanticsPropertyKey<List<String>>("RowLines")
 internal var SemanticsPropertyReceiver.rowLines by RowLinesKey
-
-/** Between the account's address and what follows it on the row's line (#1420). */
-private const val ACCOUNT_SEPARATOR = " · "
 
 /** Each account's address by its id, for the rows of All inboxes and search across every account (#1420). */
 internal fun accountLabels(accounts: List<AccountSummary>): Map<Long, String> = accounts.associate { it.id to it.email }
 
 /**
  * The account's address as a row shows and reads it (#1420): only where the row marks its account ([showAccount])
- * and the address is known. It is bidi-isolated, so a right-to-left address can't reorder the rest of the row.
+ * and the address is known. [BidiFormatter.unicodeWrap] wraps a right-to-left address in a directional embedding
+ * and adds a mark after it, so it can't reorder the text that follows. It is an embedding, not an isolate; #1706's
+ * `ltrIsolate()` replaces it (#1728).
  */
 internal fun shownAccount(
     accountLabel: String?,

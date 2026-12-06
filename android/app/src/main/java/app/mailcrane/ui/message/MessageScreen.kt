@@ -1032,9 +1032,9 @@ internal fun Attachments(
             modifier = Modifier.semantics { heading() },
         )
         attachments.forEach { a ->
-            // The name the row shows; the Save button names the same file, the whole name, never cut.
-            val shownName = a.name.ifBlank { stringResource(R.string.message_attachment_unnamed) }
-            val saveName = stringResource(R.string.attachment_save_named, shownName)
+            // The name the row shows, on one line; the Save button names the same file, capped like the row.
+            val shownName = oneLine(a.name).ifBlank { stringResource(R.string.message_attachment_unnamed) }
+            val saveName = stringResource(R.string.attachment_save_named, spokenFileName(shownName))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier =
@@ -1050,9 +1050,12 @@ internal fun Attachments(
                     modifier = Modifier.size(20.dp),
                 )
                 Column(Modifier.padding(start = 12.dp).weight(1f)) {
+                    // Cut in the middle, so the start of the name and its extension stay visible.
                     Text(
                         text = shownName,
                         style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.MiddleEllipsis,
                     )
                     Text(
                         text = "${a.mimeType} · ${formatSize(context, a.size)}",
@@ -1075,6 +1078,29 @@ private fun label(a: MessageAddress): String =
         a.name.isNotBlank() && a.email.isNotBlank() -> "${a.name} <${a.email}>"
         else -> a.name.ifBlank { a.email }
     }
+
+/** The longest file name a Save button's spoken name holds, in characters (#1712). */
+internal const val SPOKEN_FILE_NAME_MAX = 60
+
+/** The longest extension [spokenFileName] keeps whole. */
+private const val SPOKEN_EXTENSION_MAX = 10
+
+/** [name] on one line: each run of line breaks, tabs and other control characters becomes one space. */
+internal fun oneLine(name: String): String = name.replace(Regex("[\\p{Cc}\\u2028\\u2029]+"), " ").trim()
+
+/**
+ * A file name as a Save button says it: whole up to [SPOKEN_FILE_NAME_MAX] characters, else its start, "…" and
+ * its extension, so a long name isn't read out for minutes and the type is still heard (#1712). Never splits a
+ * surrogate pair.
+ */
+internal fun spokenFileName(name: String): String {
+    if (name.codePointCount(0, name.length) <= SPOKEN_FILE_NAME_MAX) return name
+    val dot = name.lastIndexOf('.')
+    val extension =
+        if (dot > 0 && name.codePointCount(dot, name.length) <= SPOKEN_EXTENSION_MAX) name.substring(dot) else ""
+    val keep = SPOKEN_FILE_NAME_MAX - 1 - extension.codePointCount(0, extension.length)
+    return name.substring(0, name.offsetByCodePoints(0, keep)) + "…" + extension
+}
 
 private fun formatSize(
     context: Context,

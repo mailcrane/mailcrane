@@ -109,10 +109,38 @@ class AttachmentSaveLabelTest {
     }
 
     @Test
-    fun aLongNonAsciiNameIsReadInFull() {
+    fun aLongNameIsCappedKeepingItsStartAndExtension() {
         val long = "résumé-" + "x".repeat(300) + ".pdf"
         show(agenda.copy(name = long), minutes.copy(name = "ملف.pdf"))
-        compose.onAllNodes(named("Save $long")).assertCountEquals(1)
+        val spoken = "résumé-" + "x".repeat(SPOKEN_FILE_NAME_MAX - 1 - "résumé-".length - ".pdf".length) + "….pdf"
+        assertEquals(SPOKEN_FILE_NAME_MAX, spoken.length)
+        compose.onAllNodes(named("Save $spoken")).assertCountEquals(1)
+        // A short right-to-left name is read whole.
         compose.onAllNodes(named("Save ملف.pdf")).assertCountEquals(1)
+    }
+
+    @Test
+    fun aNameWithLineBreaksIsOneLine() {
+        show(agenda.copy(name = "agenda\r\nfinal\t.pdf"))
+        compose.onAllNodes(named("Save agenda final .pdf")).assertCountEquals(1)
+        compose.onAllNodes(hasText("agenda final .pdf")).assertCountEquals(1)
+    }
+
+    @Test
+    fun capping() {
+        // Up to the cap, the name is whole.
+        val atCap = "a".repeat(SPOKEN_FILE_NAME_MAX - 4) + ".txt"
+        assertEquals(atCap, spokenFileName(atCap))
+        // No extension, or one too long to be one: just the start.
+        assertEquals("b".repeat(SPOKEN_FILE_NAME_MAX - 1) + "…", spokenFileName("b".repeat(100)))
+        assertEquals(
+            "c".repeat(SPOKEN_FILE_NAME_MAX - 1) + "…",
+            spokenFileName("c".repeat(80) + "." + "d".repeat(20)),
+        )
+        // A surrogate pair at the cut is kept whole, never split.
+        val emoji = "\uD83D\uDCCE".repeat(70) + ".pdf"
+        val spoken = spokenFileName(emoji)
+        assertEquals(SPOKEN_FILE_NAME_MAX, spoken.codePointCount(0, spoken.length))
+        assertEquals("\uD83D\uDCCE".repeat(SPOKEN_FILE_NAME_MAX - 5) + "….pdf", spoken)
     }
 }

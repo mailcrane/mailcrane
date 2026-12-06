@@ -185,9 +185,46 @@ class AccountLabelRowTest {
     }
 
     @Test
-    fun aComfortableRowWithoutAPreviewShowsTheAccountAlone() {
+    fun aComfortableRowWithoutAPreviewShowsTheAccountAfterTheSubject() {
         showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = ""))
+        // On the subject's line, as in compact, not on a line of its own (#1712).
+        // Its height is checked in aRowWithoutAPreviewKeepsItsHeightWithTheAccount.
         assertEquals(listOf("Dev Mail 2 · 4", "test2@example.org"), rowLinesShown())
+    }
+
+    @Test
+    fun aRowWithoutAPreviewKeepsItsHeightWithTheAccount() {
+        val bare = devMail.copy(snippet = "")
+        compose.setContent {
+            MailcraneTheme {
+                Column(Modifier.width(360.dp)) {
+                    for (density in MailboxDensity.entries) {
+                        CompositionLocalProvider(LocalMailboxDensity provides density) {
+                            MessageRow(
+                                message = bare,
+                                now = now,
+                                locale = Locale.UK,
+                                modifier = Modifier.testTag("plain-$density"),
+                                accountLabel = null,
+                            )
+                            MessageRow(
+                                message = bare,
+                                now = now,
+                                locale = Locale.UK,
+                                modifier = Modifier.testTag("labelled-$density"),
+                                showAccount = true,
+                                accountLabel = "test2@example.org",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        for (density in MailboxDensity.entries) {
+            val plain = compose.onNodeWithTag("plain-$density").getBoundsInRoot()
+            val labelled = compose.onNodeWithTag("labelled-$density").getBoundsInRoot()
+            assertEquals(density.name, plain.bottom - plain.top, labelled.bottom - labelled.top)
+        }
     }
 
     @Test
