@@ -42,10 +42,10 @@ pub(crate) fn is_suffix(d: &str) -> bool {
     is_hand_listed_suffix(d) || auth::is_public_suffix(d)
 }
 
-/// [`is_suffix`] without the Public Suffix List: only our own lists.
+/// [`is_suffix`] without the Public Suffix List: only our own lists, the
+/// rule mailcrane-jmap's credentials gate shares ([`org::is_hand_listed_suffix`]).
 fn is_hand_listed_suffix(d: &str) -> bool {
-    let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
-    org::is_listed_suffix(&d) || auth::is_multi_part_suffix(&d) || org::under_nested_hosting(&d)
+    org::is_hand_listed_suffix(d)
 }
 
 /// Whether `host` is `parent` or a name under it that `parent`'s owner
@@ -106,7 +106,8 @@ pub(crate) fn site(host: &str) -> Option<String> {
 
 /// The domain whose autoconfig file may be fetched for an MX `exchange`:
 /// its registrable domain, but only when the suffix above it is positively
-/// known ([`org::known_registrable_domain`], the rule JMAP credentials use),
+/// known ([`org::known_registrable_domain`], the hand half of the rule JMAP
+/// credentials use, which also reads the Public Suffix List, #1678),
 /// it isn't at or under a shared hosting suffix we list, and it isn't a
 /// suffix itself. `None` otherwise (an unknown TLD, `mx.example.info.pl`,
 /// `x.y.run.app`, an IP address), and then nothing is fetched. Nor is
