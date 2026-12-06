@@ -49,18 +49,25 @@ fn one(c: &RuleCondition, f: &MessageFacts) -> bool {
         RuleCondition::ToCc(v) => contains(&f.to_cc, v),
         RuleCondition::Subject(v) => contains(&f.subject, v),
         RuleCondition::HasAttachment => f.has_attachment,
-        RuleCondition::ListId(v) => {
-            let want = v
-                .trim()
-                .trim_start_matches('<')
-                .trim_end_matches('>')
-                .to_ascii_lowercase();
-            !want.is_empty() && f.list_id.as_deref() == Some(want.as_str())
-        }
+        RuleCondition::ListId(v) => list_id_matches(v, f.list_id.as_deref()),
         RuleCondition::OlderThanDays(days) => {
             !f.new_mail && f.age_secs > i64::from(*days).saturating_mul(86_400)
         }
     }
+}
+
+/// A List-Id condition: the text, without surrounding space or angle
+/// brackets, is somewhere in the message's list id (#1366), ignoring case,
+/// like the other "Contains" conditions. The stored id is the part inside
+/// the brackets (RFC 2919), ASCII and lower-case, so the text is lower-cased
+/// as ASCII too. Empty text never matches.
+fn list_id_matches(text: &str, list_id: Option<&str>) -> bool {
+    let want = text
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_ascii_lowercase();
+    !want.is_empty() && list_id.is_some_and(|id| id.contains(want.as_str()))
 }
 
 /// Whether `rule` matches. A rule without conditions or actions never
@@ -199,14 +206,92 @@ mod tests {
         assert!(!yes(RuleCondition::Subject("monthly".into())));
         assert!(yes(RuleCondition::HasAttachment));
         assert!(yes(RuleCondition::ListId("<deals.shop.example>".into())));
-        assert!(
-            !yes(RuleCondition::ListId("shop.example".into())),
-            "exact, not contains"
-        );
+        // #1366: "Contains", like the other text conditions.
+        assert!(yes(RuleCondition::ListId("shop.example".into())));
+        assert!(!yes(RuleCondition::ListId("other".into())));
         assert!(yes(RuleCondition::OlderThanDays(7)));
         assert!(!yes(RuleCondition::OlderThanDays(30)));
         // Empty text never matches.
         assert!(!yes(RuleCondition::Subject("  ".into())));
+    }
+
+    /// #1366: the match table, from RFC 2919 (the id is inside `<>`) and
+    /// the "Contains" label.
+    #[test]
+    fn a_list_id_condition_contains() {
+        let id = Some("qalist.example.net");
+        for text in [
+            "qalist",
+            "EXAMPLE.NET",
+            "<qalist.example.net>",
+            "  qalist.example.net ",
+            "<qalist",
+            "qalist.example.net>",
+            "QAList.Example.NET",
+        ] {
+            assert!(list_id_matches(text, id), "{text:?}");
+        }
+        for text in ["other", "", "  ", "<>", "qalist.example.net.au", "*", "é"] {
+            assert!(!list_id_matches(text, id), "{text:?}");
+        }
+        for text in ["qalist", "e"] {
+            assert!(!list_id_matches(text, None), "no List-Id: {text:?}");
+        }
+    }
+
+    /// The List-Id arm before #1366, kept as the reference: exact match.
+    fn old_exact(text: &str, list_id: Option<&str>) -> bool {
+        let want = text
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .to_ascii_lowercase();
+        !want.is_empty() && list_id == Some(want.as_str())
+    }
+
+    proptest::proptest! {
+        /// #1366: every saved text that matched a list id before still
+        /// matches it.
+        #[test]
+        fn a_saved_list_id_rule_keeps_its_matches(
+            text in "[ \t<]{0,2}[A-Za-z0-9._+=<>-]{0,24}[ \t>]{0,2}",
+            id in "[a-z0-9._+=-]{0,24}",
+        ) {
+            if old_exact(&text, Some(&id)) {
+                proptest::prop_assert!(list_id_matches(&text, Some(&id)));
+            }
+        }
+
+        /// #1366: the text anywhere in an id, in any case, with or without
+        /// brackets and space, matches; the old rule's exact id is the
+        /// case with nothing around it.
+        #[test]
+        fn part_of_a_list_id_matches(
+            before in "[a-z0-9.-]{0,8}",
+            part in "[a-z0-9._+=-]{1,20}",
+            after in "[a-z0-9.-]{0,8}",
+            upper in proptest::collection::vec(proptest::bool::ANY, 20),
+            open in proptest::bool::ANY,
+            close in proptest::bool::ANY,
+            pad in "[ \t]{0,2}",
+        ) {
+            let id = format!("{before}{part}{after}");
+            let cased: String = part
+                .chars()
+                .zip(upper.iter().copied())
+                .map(|(c, up)| if up { c.to_ascii_uppercase() } else { c })
+                .collect();
+            let text = format!(
+                "{pad}{}{cased}{}{pad}",
+                if open { "<" } else { "" },
+                if close { ">" } else { "" }
+            );
+            proptest::prop_assert!(list_id_matches(&text, Some(&id)), "{text:?} {id:?}");
+            proptest::prop_assert_eq!(
+                old_exact(&text, Some(&id)),
+                before.is_empty() && after.is_empty()
+            );
+        }
     }
 
     #[test]

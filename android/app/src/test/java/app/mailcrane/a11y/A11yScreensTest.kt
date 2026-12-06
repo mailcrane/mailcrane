@@ -20,7 +20,9 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -34,6 +36,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.core.Priority
 import app.mailcrane.settings.AboutContent
 import app.mailcrane.settings.ActionDraft
@@ -54,13 +57,18 @@ import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
+import app.mailcrane.ui.conversation.ConversationContent
+import app.mailcrane.ui.folders.FolderDrawer
 import app.mailcrane.ui.folders.ManageFoldersContent
 import app.mailcrane.ui.folders.ManageFoldersState
+import app.mailcrane.ui.folders.ShownAddressLayout
 import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.ReplyBar
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
+import app.mailcrane.ui.search.SearchChipActions
+import app.mailcrane.ui.search.SearchChips
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -503,5 +511,99 @@ class A11yScreensTest {
                     onConfirmDelete = {},
                 )
             }
+        }
+
+    private val accounts =
+        listOf(
+            AccountSummary(1, "test@example.org", "Test"),
+            AccountSummary(2, "fixtures@example.org", "Fixtures"),
+            AccountSummary(3, "a.very.long.mailbox.name@subdomain.example.org", "Long"),
+        )
+
+    /**
+     * Each address whole at 100 % and 200 % (#1338): on main it was one line, cut with no ellipsis at 200 %. The
+     * spec's name; it shows a third account too, with a long address.
+     */
+    @Test
+    fun drawerWithTwoAccounts() =
+        checkAtBothScales("drawerWithTwoAccounts") {
+            FolderDrawer(
+                folders = folders,
+                selectedFolderId = 1,
+                onSelect = {},
+                accounts = accounts,
+                currentAccountId = 1,
+            )
+        }
+
+    private fun addressLayout(email: String): TextLayoutResult =
+        compose
+            .onNodeWithText(email, useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[ShownAddressLayout]
+            .invoke()!!
+
+    /** At 200 % `fixtures@example.org` wraps after its `@` (#1338), not mid-word. */
+    @Test
+    fun aDrawerAddressAtTwiceTheSizeBreaksAfterItsAt() {
+        fontScale = 2f
+        show {
+            FolderDrawer(
+                folders = folders,
+                selectedFolderId = 1,
+                onSelect = {},
+                accounts = accounts,
+                currentAccountId = 1,
+            )
+        }
+        val layout = addressLayout("fixtures@example.org")
+        assertEquals(2, layout.lineCount)
+        assertEquals("fixtures@\u200B".length, layout.getLineEnd(0))
+        val long = addressLayout("a.very.long.mailbox.name@subdomain.example.org")
+        assertFalse("long address cut", cutOff(long))
+        for (i in 0 until long.lineCount) assertFalse("long address line $i ellipsized", long.isLineEllipsized(i))
+    }
+
+    /** The Account chip's menu shows each address whole at 200 % (#1338). */
+    @Test
+    fun searchAccountMenuAtTwiceTheSize() {
+        fontScale = 2f
+        show { SearchChips(NO_FILTERS, SearchChipActions(accounts = accounts)) }
+        compose.onNodeWithTag("chip-account").performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        for (account in accounts) {
+            val layout = addressLayout(account.email)
+            assertFalse("${account.email} cut", cutOff(layout))
+            for (i in 0 until layout.lineCount) {
+                assertFalse("${account.email} line $i ellipsized", layout.isLineEllipsized(i))
+            }
+        }
+    }
+
+    private fun conversationMessage(
+        id: Long,
+        name: String,
+    ) = message(id).copy(
+        fromName = name,
+        fromAddr = name.substringBefore(' ').lowercase() + "@example.org",
+        // An earlier year: the conversation shows the date in full, with the time (#1485).
+        date = now - 400L * 24 * 3600 - id * 3600,
+    )
+
+    /**
+     * The conversation with its long dates at 100 % and 200 % (#1485): no text cut off or clipped. It doesn't catch the
+     * bug itself, a sender ellipsized to one letter, since an ellipsis counts as on purpose; `MessageRowLargeTextTest`
+     * does.
+     */
+    @Test
+    fun conversation() =
+        // The title isn't a heading yet: #1743.
+        checkAtBothScales("conversation", known = setOf("no heading on the screen")) {
+            ConversationContent(
+                title = "Train times for the trip",
+                messages = listOf(conversationMessage(1, "Frank Example"), conversationMessage(2, "Tess Example")),
+                onBack = {},
+                onOpenMessage = {},
+            )
         }
 }
