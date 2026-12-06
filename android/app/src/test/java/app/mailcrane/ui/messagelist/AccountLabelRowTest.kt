@@ -1,0 +1,329 @@
+package app.mailcrane.ui.messagelist
+
+import android.app.Application
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
+import app.mailcrane.settings.MailboxDensity
+import app.mailcrane.ui.search.SearchChipActions
+import app.mailcrane.ui.search.SearchContent
+import app.mailcrane.ui.search.SearchState
+import app.mailcrane.ui.theme.LocalMailboxDensity
+import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.util.Locale
+
+/**
+ * #1420: in All inboxes (and search across every account) a row names its account, by its address, in what
+ * TalkBack reads and in what the row shows, so the account isn't told by the dot's colour alone.
+ */
+@RunWith(RobolectricTestRunner::class)
+// A plain Application: the real one loads the native core, which these tests don't need.
+@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
+class AccountLabelRowTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val resources get() = ApplicationProvider.getApplicationContext<Application>().resources
+
+    private val zone = ZoneId.of("Europe/London")
+    private val now = ZonedDateTime.of(LocalDateTime.of(2026, 11, 24, 15, 0), zone)
+
+    // A Unified Inbox row: it carries its account's id, as list_unified_inbox gives it.
+    private val devMail =
+        MessageSummary(
+            priority = Priority.NORMAL,
+            id = 4,
+            fromName = "Dev Mail",
+            fromAddr = "dev@example.org",
+            subject = "Dev Mail 2 · 4",
+            snippet = "Shall we meet at noon?",
+            date = ZonedDateTime.of(LocalDateTime.of(2026, 11, 24, 0, 58), zone).toEpochSecond(),
+            isSeen = false,
+            isFlagged = false,
+            hasAttachments = false,
+            accountId = 2,
+            accountColor = 3u,
+        )
+
+    private fun description(accountLabel: String?) =
+        rowDescription(devMail, "Dev Mail", "Dev Mail 2 · 4", "12:58 AM", resources, accountLabel = accountLabel)
+
+    @Test
+    fun theDescriptionNamesTheAccount() {
+        assertEquals(
+            "Unread. From Dev Mail. Subject: Dev Mail 2 · 4. 12:58 AM. Account test2@example.org.",
+            description("test2@example.org"),
+        )
+    }
+
+    @Test
+    fun withoutAnAccountTheDescriptionIsAsBefore() {
+        assertEquals("Unread. From Dev Mail. Subject: Dev Mail 2 · 4. 12:58 AM.", description(null))
+    }
+
+    @Test
+    fun theAccountComesAfterTheAttachmentAndBeforeTheCount() {
+        assertEquals(
+            "Unread. From Dev Mail. Subject: Dev Mail 2 · 4. 12:58 AM. Has attachment. Account test2@example.org. " +
+                "3 messages.",
+            rowDescription(
+                devMail.copy(hasAttachments = true),
+                "Dev Mail",
+                "Dev Mail 2 · 4",
+                "12:58 AM",
+                resources,
+                countLabel = "3 messages",
+                accountLabel = "test2@example.org",
+            ),
+        )
+    }
+
+    @Test
+    fun onlyAMarkedRowWithAKnownAddressNamesItsAccount() {
+        assertEquals("test2@example.org", shownAccount("test2@example.org", showAccount = true))
+        // A conversation's rows, or a single account's folder: no label even when the address is known.
+        assertNull(shownAccount("test2@example.org", showAccount = false))
+        // An account not loaded yet, or just removed.
+        assertNull(shownAccount(null, showAccount = true))
+        assertNull(shownAccount(" ", showAccount = true))
+    }
+
+    @Test
+    fun aRightToLeftAddressIsWrappedSoItCantReorderTheRow() {
+        val rtl = "مثال@example.org"
+        val shown = shownAccount(rtl, showAccount = true)!!
+        assertTrue(shown, shown.contains(rtl))
+        assertNotEquals(rtl, shown)
+        // An address like any other, IDN included, is shown as stored.
+        assertEquals("ü@exämple.org", shownAccount("ü@exämple.org", showAccount = true))
+    }
+
+    @Test
+    fun accountLabelsAreTheAccountsAddressesByTheirIds() {
+        assertEquals(
+            mapOf(1L to "test@example.org", 2L to "test2@example.org"),
+            accountLabels(listOf(account(1, "test@example.org"), account(2, "test2@example.org"))),
+        )
+    }
+
+    private fun account(
+        id: Long,
+        email: String,
+    ) = AccountSummary(id = id, email = email, displayName = "Dev Mail", color = 0u)
+
+    private fun showRow(
+        density: MailboxDensity,
+        message: MessageSummary = devMail,
+        accountLabel: String? = "test2@example.org",
+        showAccount: Boolean = message.accountId != 0L,
+    ) {
+        compose.setContent {
+            MailcraneTheme {
+                CompositionLocalProvider(LocalMailboxDensity provides density) {
+                    MessageRow(
+                        message = message,
+                        now = now,
+                        locale = Locale.UK,
+                        modifier = Modifier.testTag("row"),
+                        showAccount = showAccount,
+                        accountLabel = accountLabel,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun rowDescriptionShown() =
+        compose
+            .onNodeWithTag("row")
+            .fetchSemanticsNode()
+            .config
+            .getOrNull(SemanticsProperties.ContentDescription)
+            ?.single()
+            .orEmpty()
+
+    private fun rowLinesShown() =
+        compose
+            .onNodeWithTag("row")
+            .fetchSemanticsNode()
+            .config
+            .getOrNull(RowLinesKey)
+            .orEmpty()
+
+    @Test
+    fun aComfortableRowShowsAndReadsItsAccount() {
+        showRow(MailboxDensity.COMFORTABLE)
+        assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account test2@example.org."))
+        assertEquals(listOf("Dev Mail 2 · 4", "test2@example.org · Shall we meet at noon?"), rowLinesShown())
+    }
+
+    @Test
+    fun aComfortableRowWithoutAPreviewShowsTheAccountAfterTheSubject() {
+        showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = ""))
+        // On the subject's line, as in compact, not on a line of its own (#1712).
+        // Its height is checked in aRowWithoutAPreviewKeepsItsHeightWithTheAccount.
+        assertEquals(listOf("Dev Mail 2 · 4", "test2@example.org"), rowLinesShown())
+    }
+
+    @Test
+    fun aRowWithoutAPreviewKeepsItsHeightWithTheAccount() {
+        val bare = devMail.copy(snippet = "")
+        compose.setContent {
+            MailcraneTheme {
+                Column(Modifier.width(360.dp)) {
+                    for (density in MailboxDensity.entries) {
+                        CompositionLocalProvider(LocalMailboxDensity provides density) {
+                            MessageRow(
+                                message = bare,
+                                now = now,
+                                locale = Locale.UK,
+                                modifier = Modifier.testTag("plain-$density"),
+                                accountLabel = null,
+                            )
+                            MessageRow(
+                                message = bare,
+                                now = now,
+                                locale = Locale.UK,
+                                modifier = Modifier.testTag("labelled-$density"),
+                                showAccount = true,
+                                accountLabel = "test2@example.org",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        for (density in MailboxDensity.entries) {
+            val plain = compose.onNodeWithTag("plain-$density").getBoundsInRoot()
+            val labelled = compose.onNodeWithTag("labelled-$density").getBoundsInRoot()
+            assertEquals(density.name, plain.bottom - plain.top, labelled.bottom - labelled.top)
+        }
+    }
+
+    @Test
+    fun aCompactRowShowsItsAccountAfterTheSubject() {
+        showRow(MailboxDensity.COMPACT)
+        assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account test2@example.org."))
+        assertEquals(listOf("Dev Mail 2 · 4  Shall we meet at noon?", "test2@example.org"), rowLinesShown())
+    }
+
+    @Test
+    fun aBlankPreviewDrawsNoEmptyLine() {
+        showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = "\u00A0 "), accountLabel = null, showAccount = false)
+        assertEquals(listOf("Dev Mail 2 · 4"), rowLinesShown())
+    }
+
+    @Test
+    fun aRowThatDoesntMarkItsAccountIsUnchanged() {
+        showRow(MailboxDensity.COMFORTABLE, showAccount = false)
+        assertTrue(rowDescriptionShown(), "Account" !in rowDescriptionShown())
+        assertEquals(listOf("Dev Mail 2 · 4", "Shall we meet at noon?"), rowLinesShown())
+    }
+
+    @Test
+    fun aRemovedAccountFallsBackToTheDotAlone() {
+        showRow(MailboxDensity.COMPACT, accountLabel = null)
+        assertTrue(rowDescriptionShown(), "Account" !in rowDescriptionShown())
+        assertEquals(listOf("Dev Mail 2 · 4  Shall we meet at noon?"), rowLinesShown())
+    }
+
+    @Test
+    fun aLongAddressAtLargeTextKeepsTheRowItsHeight() {
+        val long = "a".repeat(64) + "@" + "very-long-subdomain.".repeat(4) + "example.org"
+        compose.setContent {
+            MailcraneTheme {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                    Column(Modifier.width(360.dp)) {
+                        for (density in MailboxDensity.entries) {
+                            CompositionLocalProvider(LocalMailboxDensity provides density) {
+                                MessageRow(
+                                    message = devMail,
+                                    now = now,
+                                    locale = Locale.UK,
+                                    modifier = Modifier.testTag("plain-$density"),
+                                    accountLabel = null,
+                                )
+                                MessageRow(
+                                    message = devMail,
+                                    now = now,
+                                    locale = Locale.UK,
+                                    modifier = Modifier.testTag("labelled-$density"),
+                                    accountLabel = long,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (density in MailboxDensity.entries) {
+            val plain = compose.onNodeWithTag("plain-$density").getBoundsInRoot()
+            val labelled = compose.onNodeWithTag("labelled-$density").getBoundsInRoot()
+            // One line, cut at its end: no extra line, and the row no wider than the screen.
+            assertEquals(density.name, plain.bottom - plain.top, labelled.bottom - labelled.top)
+            assertEquals(density.name, plain.right - plain.left, labelled.right - labelled.left)
+        }
+    }
+
+    @Test
+    fun searchAcrossEveryAccountNamesEachResultsAccount() {
+        val accounts = listOf(account(1, "test@example.org"), account(2, "test2@example.org"))
+        val first = devMail.copy(id = 10, subject = "First", accountId = 1)
+        val second = devMail.copy(id = 11, subject = "Second", accountId = 2)
+        // A single account's search: its results carry no account, so they don't name it.
+        val single = devMail.copy(id = 12, subject = "Single", accountId = 0)
+        compose.setContent {
+            MailcraneTheme {
+                SearchContent(
+                    state = SearchState(query = "dev", results = listOf(first, second, single), resultsQuery = "dev"),
+                    recent = emptyList(),
+                    onQueryChange = {},
+                    onSubmit = {},
+                    onRecent = {},
+                    onClearRecent = {},
+                    onOpenMessage = {},
+                    onBack = {},
+                    chips = SearchChipActions(accounts = accounts),
+                )
+            }
+        }
+        val descriptions =
+            compose
+                .onAllNodes(hasContentDescription("From Dev Mail.", substring = true))
+                .fetchSemanticsNodes()
+                .map { it.config[SemanticsProperties.ContentDescription].single() }
+        assertEquals(3, descriptions.size)
+
+        fun of(subject: String) = descriptions.single { "Subject: $subject." in it }
+        assertTrue(of("First"), of("First").endsWith(" Account test@example.org."))
+        assertTrue(of("Second"), of("Second").endsWith(" Account test2@example.org."))
+        assertTrue(of("Single"), "Account" !in of("Single"))
+    }
+}

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
@@ -41,7 +42,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.text.BidiFormatter
 import app.mailcrane.R
+import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.ui.components.ColourFlagDots
@@ -86,11 +89,18 @@ fun MessageRow(
      * A conversation is in one account, so its rows don't, although they know it (#571).
      */
     showAccount: Boolean = message.accountId != 0L,
+    /**
+     * The address of the message's account, looked up by its account id, never from the message's own headers
+     * (#1420). Where [showAccount] marks the row, it is shown and read too, so the account isn't told by colour
+     * alone; null (an account not loaded yet, or just removed) shows only the dot, as before.
+     */
+    accountLabel: String? = null,
 ) {
     val comfortable = LocalMailboxDensity.current == MailboxDensity.COMFORTABLE
     val resources = LocalResources.current
     val sender = senderLabel(message, resources)
     val subject = message.subject.ifBlank { stringResource(R.string.message_no_subject) }
+    val account = remember(accountLabel, showAccount) { shownAccount(accountLabel, showAccount) }
     val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
     val date =
         remember(message.date, now.toLocalDate(), now.zone, locale, dateStyle, is24Hour) {
@@ -100,10 +110,57 @@ fun MessageRow(
             }
         }
     val countLabel = count?.let { pluralStringResource(R.plurals.thread_a11y_count, it, it) }
-    val description = rowDescription(message, sender, subject, date, resources, selected, countLabel)
+    val description = rowDescription(message, sender, subject, date, resources, selected, countLabel, account)
     val unread = !message.isSeen
     val weight = if (unread) FontWeight.Bold else FontWeight.Normal
     val colors = MaterialTheme.colorScheme
+    val muted = SpanStyle(color = colors.onSurfaceVariant, fontWeight = FontWeight.Normal)
+    // In All inboxes the account's address, small and muted, leads the preview line (#1420). With no preview
+    // (or in compact) it follows the subject in a Text of its own with a capped width, so a long address never
+    // hides the subject and never adds a line.
+    val accountStyle =
+        MaterialTheme.typography.labelSmall
+            .toSpanStyle()
+            .copy(color = colors.onSurfaceVariant)
+    // Compact: the subject and preview share one line.
+    val subjectLine =
+        buildAnnotatedString {
+            append(subject)
+            if (!comfortable && message.snippet.isNotBlank()) {
+                withStyle(muted) {
+                    append("  ")
+                    append(message.snippet)
+                }
+            }
+        }
+    val hasPreview = comfortable && message.snippet.isNotBlank()
+    val subjectAccount = account.takeIf { !hasPreview }
+    val accountTemplate = stringResource(R.string.message_row_account_preview)
+    val accountAndPreview =
+        if (hasPreview && account != null) {
+            stringResource(R.string.message_row_account_preview, account, message.snippet)
+        } else {
+            null
+        }
+    val previewLine =
+        when {
+            !hasPreview -> null
+            account == null || accountAndPreview == null -> AnnotatedString(message.snippet)
+            else ->
+                buildAnnotatedString {
+                    append(accountAndPreview)
+                    // The address keeps its own style wherever a translation puts it: it starts where the
+                    // template's text before %1$s ends, once formatted.
+                    val before = accountTemplate.indexOf("%1\$s")
+                    if (before >= 0) {
+                        val start =
+                            String
+                                .format(Locale.ROOT, accountTemplate.substring(0, before), account, message.snippet)
+                                .length
+                        addStyle(accountStyle, start, start + account.length)
+                    }
+                }
+        }
     // Markers grow with the text, so they stay readable and aligned at large font sizes.
     val density = LocalDensity.current
     val iconSize = with(density) { 16.sp.toDp() }
@@ -125,6 +182,7 @@ fun MessageRow(
                             selecting -> RowLeading.CHECKBOX
                             else -> RowLeading.UNREAD_DOT
                         }
+                    rowLines = listOfNotNull(subjectLine.text, subjectAccount, previewLine?.text)
                 }.then(if (selected) Modifier.background(colors.secondaryContainer) else Modifier)
                 .padding(
                     start = 8.dp,
@@ -210,19 +268,6 @@ fun MessageRow(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val subjectLine =
-                    if (comfortable || message.snippet.isBlank()) {
-                        AnnotatedString(subject)
-                    } else {
-                        // Compact: subject and preview share one line.
-                        buildAnnotatedString {
-                            append(subject)
-                            withStyle(SpanStyle(color = colors.onSurfaceVariant, fontWeight = FontWeight.Normal)) {
-                                append("  ")
-                                append(message.snippet)
-                            }
-                        }
-                    }
                 Text(
                     text = subjectLine,
                     modifier = Modifier.weight(1f),
@@ -231,6 +276,17 @@ fun MessageRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (subjectAccount != null) {
+                    // Cut in the middle, so both the mailbox and the domain stay readable (#1420).
+                    Text(
+                        text = subjectAccount,
+                        modifier = Modifier.padding(start = 6.dp).widthIn(max = COMPACT_ACCOUNT_MAX),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.MiddleEllipsis,
+                    )
+                }
                 if (message.hasAttachments) {
                     Icon(
                         painter = painterResource(R.drawable.ic_mc_attach),
@@ -260,9 +316,10 @@ fun MessageRow(
                     )
                 }
             }
-            if (comfortable && message.snippet.isNotBlank()) {
+            if (previewLine != null) {
+                // Ellipsised at the end: a long address at large text cuts the preview, never the date's line.
                 Text(
-                    text = message.snippet,
+                    text = previewLine,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
                     maxLines = 1,
@@ -278,6 +335,9 @@ private val CORNER_DOT = 10.dp
 private val CORNER_DOT_RING = 14.dp
 private val CORNER_DOT_OFFSET = 4.dp
 
+/** The widest a compact row's account address gets, so the subject beside it keeps most of the line (#1420). */
+private val COMPACT_ACCOUNT_MAX = 120.dp
+
 /** Which date a row shows: the list's short one, or a conversation's with the time (#399). */
 enum class RowDateStyle { LIST, CONVERSATION }
 
@@ -286,6 +346,29 @@ enum class RowLeading { PICTURE, CHECK_MARK, CHECKBOX, UNREAD_DOT }
 
 internal val RowLeadingKey = SemanticsPropertyKey<RowLeading>("RowLeading")
 internal var SemanticsPropertyReceiver.rowLeading by RowLeadingKey
+
+/**
+ * The row's subject and preview lines as it draws them; for tests only, since TalkBack reads the description. The
+ * row clears its children's semantics (one item for TalkBack), so tests can't find the drawn Texts, not even in the
+ * unmerged tree. The block runs only when semantics are read (an accessibility service or a test).
+ */
+internal val RowLinesKey = SemanticsPropertyKey<List<String>>("RowLines")
+internal var SemanticsPropertyReceiver.rowLines by RowLinesKey
+
+/** Each account's address by its id, for the rows of All inboxes and search across every account (#1420). */
+internal fun accountLabels(accounts: List<AccountSummary>): Map<Long, String> = accounts.associate { it.id to it.email }
+
+/**
+ * The account's address as a row shows and reads it (#1420): only where the row marks its account ([showAccount])
+ * and the address is known. [BidiFormatter.unicodeWrap] wraps a right-to-left address in a directional embedding
+ * and adds a mark after it, so it can't reorder the text that follows. It is an embedding, not an isolate; #1706's
+ * `ltrIsolate()` replaces it (#1728).
+ */
+internal fun shownAccount(
+    accountLabel: String?,
+    showAccount: Boolean,
+): String? =
+    accountLabel?.takeIf { showAccount && it.isNotBlank() }?.let { BidiFormatter.getInstance().unicodeWrap(it) }
 
 /** The sender's name, else their address, else "Unknown sender". */
 internal fun senderLabel(
@@ -296,7 +379,10 @@ internal fun senderLabel(
         resources.getString(R.string.message_unknown_sender)
     }
 
-/** What TalkBack reads, e.g. "Unread. From Ana. Subject: Lunch. 10:42. Has attachment.", led by "Selected." */
+/**
+ * What TalkBack reads, e.g. "Unread. From Ana. Subject: Lunch. 10:42. Has attachment.", led by "Selected.".
+ * In All inboxes [accountLabel] adds "Account ana@example.org." before a conversation's count (#1420).
+ */
 internal fun rowDescription(
     message: MessageSummary,
     sender: String,
@@ -305,6 +391,7 @@ internal fun rowDescription(
     resources: Resources,
     selected: Boolean = false,
     countLabel: String? = null,
+    accountLabel: String? = null,
 ): String =
     buildList {
         if (selected) add(resources.getString(R.string.message_a11y_selected))
@@ -318,6 +405,7 @@ internal fun rowDescription(
         add(resources.getString(R.string.message_a11y_subject, subject))
         if (date.isNotEmpty()) add(resources.getString(R.string.message_a11y_date, date))
         if (message.hasAttachments) add(resources.getString(R.string.message_a11y_attachment))
+        if (accountLabel != null) add(resources.getString(R.string.message_a11y_account, accountLabel))
         if (countLabel != null) add(resources.getString(R.string.message_a11y_count, countLabel))
     }.joinToString(" ")
 

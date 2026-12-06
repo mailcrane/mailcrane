@@ -103,6 +103,7 @@ import app.mailcrane.ui.messagelist.ListUndoOffer
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.ui.messagelist.accountLabels
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.takesHandedFor
 import app.mailcrane.ui.text.isolate
@@ -737,7 +738,7 @@ fun SearchContent(
                 else -> {
                     if (state.failed) SearchFailed(onRetry)
                     DateNotUnderstood(badDates)
-                    Results(results, onOpenMessage)
+                    Results(results, onOpenMessage, chips.accounts)
                 }
             }
         }
@@ -776,8 +777,11 @@ private fun RecentSearches(
 private fun Results(
     results: List<MessageSummary>,
     onOpenMessage: (Long) -> Unit,
+    /** Every account, to name a result's account when search spans them all (#1420). */
+    accounts: List<AccountSummary>,
 ) {
     val locale = LocalConfiguration.current.locales[0]
+    val accountLabels = remember(accounts) { accountLabels(accounts) }
     val now = remember { ZonedDateTime.now() }
     LazyColumn(Modifier.fillMaxSize(), flingBehavior = tapThroughFling()) {
         items(results, key = { it.id }) { message ->
@@ -786,6 +790,7 @@ private fun Results(
                 now = now,
                 locale = locale,
                 modifier = Modifier.clickable { onOpenMessage(message.id) },
+                accountLabel = accountLabels[message.accountId],
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }

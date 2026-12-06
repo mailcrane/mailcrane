@@ -57,6 +57,7 @@ import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.mailShortcuts
 import app.mailcrane.ui.message.MessageScreen
 import app.mailcrane.ui.messagelist.MessageListScreen
+import app.mailcrane.ui.messagelist.accountLabels
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.search.SearchScreen
 import kotlinx.coroutines.Job
@@ -139,6 +140,8 @@ fun MailboxScreen(
             var showRules by rememberSaveable { mutableStateOf(false) }
             // The account the Rules screen belongs to, named on its top bar (#500).
             val rulesAccount = accounts.firstOrNull { it.id == accountId }?.let(::accountName)
+            // All inboxes names each row's account by its address, found by the row's account id (#1420).
+            val accountLabels = remember(accounts) { accountLabels(accounts) }
             var ruleFrom by rememberSaveable { mutableStateOf<String?>(null) }
             var showDrafts by rememberSaveable { mutableStateOf(false) }
             var showOutbox by rememberSaveable { mutableStateOf(false) }
@@ -556,6 +559,7 @@ fun MailboxScreen(
                                         }
                                     },
                                 onSignInExpired = onAccountsChanged,
+                                accountLabels = accountLabels,
                                 folderId = selected.id,
                                 title =
                                     if (selected.id == UNIFIED_FOLDER_ID) {
