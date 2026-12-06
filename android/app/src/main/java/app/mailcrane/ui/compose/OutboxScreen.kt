@@ -334,6 +334,13 @@ fun OutboxContent(
     }
 }
 
+/**
+ * Whether [text] has anything to show or say: whitespace and format characters (bidi controls, zero-width
+ * spaces and joiners, BOM, soft hyphen) alone count as blank, so no empty isolate is spoken.
+ */
+private fun hasVisibleText(text: String): Boolean =
+    text.any { !it.isWhitespace() && Character.getType(it) != Character.FORMAT.toInt() }
+
 @Composable
 internal fun OutboxRow(
     entry: OutboxEntry,
@@ -343,12 +350,14 @@ internal fun OutboxRow(
     onEdit: (Long) -> Unit,
     onDelete: (Long) -> Unit,
 ) {
-    val subjectShown = entry.subject.ifBlank { stringResource(R.string.local_drafts_no_subject) }
+    val hasSubject = hasVisibleText(entry.subject)
+    val hasTo = hasVisibleText(entry.to)
+    val subjectShown = if (hasSubject) entry.subject else stringResource(R.string.local_drafts_no_subject)
     // What each button's spoken name says it acts on, so TalkBack tells one row's Delete from another's (#1440).
     // Each part in its own isolate, so an RTL subject can't reorder " to " and the recipients around it (#1449).
     // The recipients are as typed and may hold names, so their direction is their own, not LTR.
     val rowName =
-        if (entry.to.isBlank()) {
+        if (!hasTo) {
             stringResource(R.string.outbox_row_name_no_to, isolate(subjectShown))
         } else {
             stringResource(R.string.outbox_row_name, isolate(subjectShown), isolate(entry.to))

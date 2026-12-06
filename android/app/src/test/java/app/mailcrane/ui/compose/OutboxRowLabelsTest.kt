@@ -145,6 +145,24 @@ class OutboxRowLabelsTest {
     }
 
     @Test
+    fun aSubjectOrRecipientOfOnlyInvisibleCharactersCountsAsBlank() {
+        show(
+            entry(11, "\u202E", "Lunch plans"),
+            entry(12, "carol@example.net", "\u2067\u200F "),
+            entry(13, "\u200B\uFEFF", "Invoice"),
+            entry(14, "dave@example.com", "\u200B\u00AD"),
+        )
+        one("Delete ${fsi("Lunch plans")}")
+        one("Delete ${fsi("(no subject)")} to ${fsi("carol@example.net")}")
+        one("Delete ${fsi("Invoice")}")
+        one("Delete ${fsi("(no subject)")} to ${fsi("dave@example.com")}")
+        compose.onAllNodes(hasContentDescription(" to ", substring = true)).fetchSemanticsNodes().forEach {
+            val name = it.config[SemanticsProperties.ContentDescription].single()
+            assertTrue(name, name.endsWith("example.net\u2069") || name.endsWith("example.com\u2069"))
+        }
+    }
+
+    @Test
     fun manyRecipientsAndOtherScriptsPassThroughWhole() {
         val to = (1..30).joinToString(", ") { "person$it@example.org" }
         show(entry(8, to, "résumé"), entry(9, "carol@example.net", "تقرير"))
