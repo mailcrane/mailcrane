@@ -975,13 +975,13 @@ class MessageListViewModel
                 val threads = readThreads()
                 _state.update {
                     val messages = loaded + next.filter { m -> m.id !in known }
-                    it.copy(messages = messages).withThreads(threads, it, full = messages.size >= size)
+                    it.copy(messages = messages).withThreads(threads, it, full = next.size >= size - loaded.size)
                 }
             }
         }
 
         /** The newest [size] messages, read in chunks the core accepts. */
-        private suspend fun readWindow(size: Int = window): List<MessageSummary> {
+        private suspend fun readWindow(size: Int): List<MessageSummary> {
             val out = ArrayList<MessageSummary>(size)
             while (out.size < size) {
                 val want = minOf(READ_CHUNK, size - out.size)
