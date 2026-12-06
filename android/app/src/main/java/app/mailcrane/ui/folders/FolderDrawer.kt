@@ -34,6 +34,8 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrDirection
 
 /** Indent per nesting level. */
 private val INDENT_STEP = 16.dp
@@ -91,7 +93,7 @@ fun FolderDrawer(
                     NavigationDrawerItem(
                         label = {
                             Column {
-                                Text(account.email, maxLines = 1)
+                                Text(account.email, maxLines = 1, style = ltrDirection())
                                 // Its sign-in expired (#663): the inbox shows the way back.
                                 if (account.needsSignIn) {
                                     Text(
@@ -198,7 +200,7 @@ private fun FolderItem(
     val unread = folder.unreadCount.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
     // TalkBack reads one line, e.g. "Inbox, 3 unread"; the visible label and badge stay silent.
     val description =
-        if (unread > 0) pluralStringResource(R.plurals.folder_a11y_unread, unread, name, unread) else name
+        if (unread > 0) pluralStringResource(R.plurals.folder_a11y_unread, unread, isolate(name), unread) else name
     val indent = INDENT_STEP * folder.depth.coerceAtMost(MAX_INDENT_LEVELS.toUInt()).toInt()
     NavigationDrawerItem(
         label = {

@@ -1469,6 +1469,273 @@ fn an_offset_past_reach_is_dropped() {
     }
 }
 
+/// #1123 item 1: every property that moves content as far as it says is capped, not only margins
+/// and `text-indent`. Item 3: units are converted at their largest plausible size (a 96 px font, a
+/// 1,280 px viewport), and the newer viewport units count too.
+#[test]
+fn every_offset_past_reach_is_dropped_at_its_largest_size() {
+    // Every wrong case is listed, not just the first (each one is a way around the cap).
+    let mut wrong = Vec::new();
+    for style in [
+        // Other properties (item 1).
+        "padding-left:20000px",
+        "padding:0 0 0 20000px",
+        "padding-top:20000px",
+        "padding-right:20000px",
+        "border-left:20000px solid",
+        "border:20000px solid #9999ff",
+        "border-top:solid 20000px",
+        "border-width:0 0 0 20000px",
+        "border-spacing:20000px",
+        "border-spacing:0 20000px",
+        "line-height:20000px",
+        "line-height:105",
+        "font:12px/20000px a",
+        "font:bold 12px/105 a",
+        "font-size:20000px",
+        "font:20000px a",
+        "vertical-align:20000px",
+        "vertical-align:-20000px",
+        "width:20000px",
+        "height:20000px",
+        "min-width:20000px",
+        "min-height:20000px",
+        // Units at their largest plausible size (item 3).
+        "margin-left:110em",
+        "margin-left:110rem",
+        "margin-left:110ch",
+        "margin-left:800vw",
+        "margin-left:800vh",
+        "margin-left:800%",
+        "margin-left:1000svw",
+        "margin-left:1000dvh",
+        "margin-left:1000cqw",
+        "padding-left:110lh",
+    ] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        if out.html.contains(style) {
+            wrong.push(format!("kept {style}"));
+        }
+    }
+    for style in [
+        "padding-left:9000px",
+        "padding:10px 20px",
+        "border:1px solid #999999",
+        "border:2px solid #9999ff",
+        "border-spacing:2px",
+        "line-height:1.5",
+        "line-height:150%",
+        "font:bold 12px/1.5 a",
+        "font-size:14px",
+        "vertical-align:-2px",
+        "width:100%",
+        "width:600px",
+        "min-width:320px",
+        "margin-left:100em",
+        "margin-left:700vw",
+    ] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        if !out.html.contains(style) {
+            wrong.push(format!("dropped {style}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1123 item 1, the same root cause in HTML: the size and spacing attributes are capped like the
+/// CSS ones.
+#[test]
+fn size_attributes_past_reach_are_dropped() {
+    let mut wrong = Vec::new();
+    for (html, attribute) in [
+        (
+            r#"<table cellpadding="20000"><tr><td>x</td></tr></table>"#,
+            "cellpadding",
+        ),
+        (
+            r#"<table cellspacing="20000"><tr><td>x</td></tr></table>"#,
+            "cellspacing",
+        ),
+        (
+            r#"<table width="20000"><tr><td>x</td></tr></table>"#,
+            "width",
+        ),
+        (
+            r#"<table width="800%"><tr><td>x</td></tr></table>"#,
+            "width",
+        ),
+        (
+            r#"<table border="20000"><tr><td>x</td></tr></table>"#,
+            "border",
+        ),
+        (
+            r#"<table><tr><td width="20000">x</td></tr></table>"#,
+            "width",
+        ),
+        (
+            r#"<table><tr><td height="20000">x</td></tr></table>"#,
+            "height",
+        ),
+        (
+            r#"<table><col width="20000"><tr><td>x</td></tr></table>"#,
+            "width",
+        ),
+        (r#"<img src="cid:a" hspace="20000">x"#, "hspace"),
+        (r#"<img src="cid:a" vspace="20000">x"#, "vspace"),
+        (r#"<hr size="20000">x"#, "size"),
+        (r#"<hr width="20000">x"#, "width"),
+    ] {
+        let out = run(html, false);
+        if out.html.contains(&format!("{attribute}=")) {
+            wrong.push(format!("kept {html}"));
+        }
+    }
+    for (html, kept) in [
+        (
+            r#"<table cellpadding="8" width="100%"><tr><td width="600">x</td></tr></table>"#,
+            r#"width="600""#,
+        ),
+        (
+            r#"<table cellpadding="8" width="100%"><tr><td>x</td></tr></table>"#,
+            r#"width="100%""#,
+        ),
+        (
+            r#"<table cellpadding="8"><tr><td>x</td></tr></table>"#,
+            r#"cellpadding="8""#,
+        ),
+        (
+            r#"<img src="cid:a" hspace="10" width="600" height="300">"#,
+            r#"hspace="10""#,
+        ),
+        (r#"<font size="7">x</font>"#, r#"size="7""#),
+        (
+            r#"<table width="100.%"><tr><td>x</td></tr></table>"#,
+            r#"width="100.%""#,
+        ),
+    ] {
+        let out = run(html, false);
+        if !out.html.contains(kept) {
+            wrong.push(format!("dropped {html}: {}", out.html));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1123 self-review: an offset is read at what it really is. An `em` at the element's own font,
+/// a `%` of what it is a share of (a container the cap holds to 10,000 px, or the font), an `lh`
+/// at a line height as tall as 10,000 px, and a `%` attribute by HTML's rules, whatever follows
+/// the `%`.
+#[test]
+fn offsets_are_read_at_their_real_size() {
+    let mut wrong = Vec::new();
+    for (style, dropped) in [
+        ("font-size:9000px;padding-left:2em", "padding-left:2em"),
+        ("font-size:200%;padding-left:60em", "padding-left:60em"),
+        ("font-size:5000px;line-height:300%", "line-height:300%"),
+        ("font-size:200px;line-height:60", "line-height:60"),
+        ("font:200px/60 a", "font:200px/60 a"),
+        ("padding-left:500%", "padding-left:500%"),
+        ("width:101%", "width:101%"),
+        (
+            "line-height:9000px;vertical-align:700%",
+            "vertical-align:700%",
+        ),
+        (
+            "line-height:9000px;padding-left:100lh",
+            "padding-left:100lh",
+        ),
+        ("margin-left:2rlh", "margin-left:2rlh"),
+    ] {
+        let html = format!(
+            r#"<div style="width:9000px"><div style="{style}"><img src="https://t.example.net/p.png" width="600" height="300"></div></div>"#
+        );
+        let out = run(&html, true);
+        if out.html.contains(dropped) {
+            wrong.push(format!("kept {dropped} in {style}"));
+        }
+    }
+    for style in [
+        "font-size:9000px",
+        "font-size:2em;margin-left:20em",
+        "font-size:150%;line-height:150%",
+        "padding-left:100%",
+        "width:100%",
+        "vertical-align:50%",
+        "margin-left:1lh",
+        "letter-spacing:10%",
+    ] {
+        let out = run(&format!(r#"<p style="{style}">x</p>"#), false);
+        if !out.html.contains(style) {
+            wrong.push(format!("dropped {style}"));
+        }
+    }
+    for html in [
+        r#"<table width="800%x"><tr><td>x</td></tr></table>"#,
+        r#"<table width="800%;"><tr><td>x</td></tr></table>"#,
+        r#"<table width="800.%"><tr><td>x</td></tr></table>"#,
+        r#"<table width="101%"><tr><td>x</td></tr></table>"#,
+    ] {
+        if run(html, false).html.contains("width=") {
+            wrong.push(format!("kept {html}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1123: the fixture's far offsets around remote images go, and the near ones stay.
+#[test]
+fn sanitize_out_of_reach_fixture() -> R {
+    let html = tracker_fixture("out-of-reach.html")?;
+    let out = run(&html, true);
+    let mut wrong = Vec::new();
+    for far in [
+        "padding-left:20000px",
+        "border-top:solid 20000px",
+        "line-height:20000px",
+        "border-spacing:20000px",
+        "margin-left:110em",
+        "margin-left:800vw",
+        "padding-left:2em",
+        "padding-left:500%",
+        r#"cellpadding="20000""#,
+        r#"hspace="20000""#,
+        r#"width="800%""#,
+    ] {
+        if out.html.contains(far) {
+            wrong.push(format!("kept {far}"));
+        }
+    }
+    for near in [
+        "padding-left:20px",
+        "line-height:1.5",
+        "margin-left:2em",
+        r#"cellpadding="8""#,
+        r#"width="100%""#,
+    ] {
+        if !out.html.contains(near) {
+            wrong.push(format!("dropped {near}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\n{}", out.html);
+    // Every image stays: none is a tracker by size.
+    assert_eq!(out.html.matches("<img").count(), 8, "{}", out.html);
+    Ok(())
+}
+
+/// #1123 item 2 is out of scope (the spec): offsets that add up over nested boxes are each kept.
+/// The link check still gets the full text (#976), so this documents the limit, not a hole in it.
+#[test]
+fn nested_offsets_that_only_add_up_past_reach_are_kept() {
+    let html = r#"<div style="margin-left:9000px"><div style="margin-left:9000px">x</div></div>"#;
+    let out = run(html, false);
+    assert_eq!(
+        out.html.matches("margin-left:9000px").count(),
+        2,
+        "{}",
+        out.html
+    );
+}
+
 #[test]
 fn content_hidden_by_its_inline_style_is_removed_not_shown() {
     // #1188: the CSS filter strips the hiding styles, which used to show a hidden preheader.

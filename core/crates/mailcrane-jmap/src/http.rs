@@ -250,11 +250,12 @@ async fn send_inner(
 /// comment 7275312484), whichever redirect or session field named `to`:
 ///
 /// 1. `to` is the entered host or a subdomain of it, unless the entered
-///    host is itself a public suffix, listed by us
-///    ([`crate::org::is_listed_suffix`]: `co.uk`, `herokuapp.com`) or in the
-///    bundled Public Suffix List (`pythonanywhere.com`, #1678), or sits
-///    below a nested hosting suffix ([`crate::org::under_nested_hosting`]:
-///    `x.a.run.app`), which matches only itself (#1191); and `to` isn't
+///    host is itself a public suffix by our own lists
+///    ([`crate::org::is_hand_listed_suffix`]: `co.uk`, `herokuapp.com`, a
+///    generic second label such as `org.de`, #1695, or a name below a
+///    nested hosting suffix, `x.a.run.app`) or by the bundled Public Suffix
+///    List (`pythonanywhere.com`, #1678), which matches only itself
+///    (#1191); and `to` isn't
 ///    under a deeper suffix of the list (`alice.app.os.fedoraproject.org`
 ///    for an entered `fedoraproject.org`): its registrable domain by the
 ///    list is the entered host or above it; or
@@ -305,9 +306,7 @@ pub(crate) fn sends_credentials(entered: &url::Url, to: &url::Url) -> bool {
             // #1678) covers only itself, never every name below it; nor does
             // a host below a nested hosting suffix, where a tenant may start
             // deeper (`s3.us-east-1.amazonaws.com`, #1191).
-            let exact_only = crate::org::is_listed_suffix(e)
-                || crate::org::under_nested_hosting(e)
-                || psl_site_labels(e).is_none();
+            let exact_only = crate::org::is_hand_listed_suffix(e) || psl_site_labels(e).is_none();
             // Below the entered host, but not below a deeper suffix the list
             // names (#1682 review): `to`'s registrable domain by the list
             // has no more labels than the entered host.
@@ -340,13 +339,29 @@ fn psl_site_labels(host: &str) -> Option<usize> {
 /// when the list names a deeper suffix below it (`alice.pythonanywhere.com`
 /// for `jmap.alice.pythonanywhere.com`, `alice.dyn.cosidns.de`). `None`
 /// when we don't know the suffix, or `host` is a suffix of the list itself.
-/// Kept in step by hand with the autoconfig and Sieve gates in
-/// `mailcrane-core` (#1651), which this crate can't depend on.
+/// `None` too when the hand registrable domain is itself a suffix by our
+/// own lists (a generic second label, `org.de`, `com.nl`, #1695) and the
+/// list names no tenant below it; where it does (`co.nl` is in the list,
+/// so `alice.co.nl` is a site), the list's answer stands, as for
+/// `pythonanywhere.com` (#1678).
+///
+/// Close to `mailcrane-core`'s `mx::site` (#1651), which this crate can't
+/// depend on: both read [`crate::org::is_hand_listed_suffix`] and the
+/// bundled list, and both refuse siblings under `org.de`. `mx::site` is
+/// stricter under a generic second label the list also names (it refuses
+/// `jmap.alice.co.nl` and `api.alice.co.nl`), and asks the list through
+/// `auth::org_domain`; a change to either needs the other checked by hand.
 fn site(host: &str) -> Option<String> {
     let hand = crate::org::known_registrable_domain(host)?;
     let listed = psl_site_labels(host)?;
+    let hand_labels = hand.split('.').count();
+    // `org.de`: a registrable domain by the TLD lists, but a generic second
+    // label, so a suffix (#1695); the list knows no tenant boundary below.
+    if crate::org::is_hand_listed_suffix(&hand) && listed <= hand_labels {
+        return None;
+    }
     let labels: Vec<&str> = host.split('.').collect();
-    let take = listed.max(hand.split('.').count());
+    let take = listed.max(hand_labels);
     Some(labels.get(labels.len().checked_sub(take)?..)?.join("."))
 }
 
@@ -409,11 +424,7 @@ pub(crate) async fn get_following(
         match r.status {
             200..=299 if ours => return Ok((current, r.body)),
             301 | 302 | 303 | 307 | 308 => {
-                let next = r.location.ok_or(JmapError::Malformed)?;
-                current = current.join(&next).map_err(|_| JmapError::InvalidUrl)?;
-                if current.scheme() != "https" {
-                    return Err(JmapError::InvalidUrl);
-                }
+                current = next_hop(&current, r.location.as_deref())?;
             }
             200..=299 | 401 | 403 if !ours => return Err(JmapError::InvalidUrl),
             401 => return Err(JmapError::Unauthorized),
@@ -422,6 +433,19 @@ pub(crate) async fn get_following(
         }
     }
     Err(JmapError::Http(310))
+}
+
+/// Where a redirect from `current` leads: its `Location` resolved against
+/// `current` (RFC 9110 §10.2.2), which must stay on `https`. The caller
+/// decides with [`sends_credentials`] whether that hop gets the
+/// credentials.
+fn next_hop(current: &url::Url, location: Option<&str>) -> Result<url::Url, JmapError> {
+    let next = location.ok_or(JmapError::Malformed)?;
+    let next = current.join(next).map_err(|_| JmapError::InvalidUrl)?;
+    if next.scheme() != "https" {
+        return Err(JmapError::InvalidUrl);
+    }
+    Ok(next)
 }
 
 /// Standard base64 with padding (RFC 4648 §4).
@@ -604,6 +628,48 @@ mod tests {
         ));
     }
 
+    /// #1695: a redirect hop gets credentials by the same rule.
+    #[test]
+    fn credentials_never_cross_a_public_suffix_on_a_redirect() {
+        // #1695: `get_following` resolves each `Location` with `next_hop`
+        // and asks `sends_credentials` for the hop; no fake server can
+        // answer for these names without a resolver hook, so the two are
+        // checked together here.
+        let hop = |entered: &str, location: &str| {
+            let entered = u(entered);
+            let next = next_hop(&entered, Some(location)).expect("https hop");
+            sends_credentials(&entered, &next)
+        };
+        assert!(!hop(
+            "https://alice.pythonanywhere.com/.well-known/jmap",
+            "https://evil.pythonanywhere.com/jmap/session"
+        ));
+        assert!(!hop(
+            "https://alice.org.de/.well-known/jmap",
+            "https://mallory.org.de/jmap/session"
+        ));
+        assert!(!hop(
+            "https://fedoraproject.org/.well-known/jmap",
+            "https://x.app.os.fedoraproject.org/jmap/session"
+        ));
+        assert!(hop(
+            "https://alice.org.de/.well-known/jmap",
+            "https://jmap.alice.org.de/jmap/session"
+        ));
+        assert!(hop(
+            "https://alice.org.de/.well-known/jmap",
+            "/jmap/session"
+        ));
+        assert_eq!(
+            next_hop(&u("https://alice.org.de/"), Some("http://alice.org.de/")),
+            Err(JmapError::InvalidUrl)
+        );
+        assert_eq!(
+            next_hop(&u("https://alice.org.de/"), None),
+            Err(JmapError::Malformed)
+        );
+    }
+
     /// #1678: every suffix of the Public Suffix List is a suffix, a private
     /// one our hand lists don't name included: an entered suffix covers
     /// only itself, two tenants under one never share credentials, and a
@@ -675,6 +741,24 @@ mod tests {
             // Wildcard and exception rules: every `*.ck` name is a suffix,
             // `www.ck` isn't.
             ("foo.ck", "x.foo.ck", false),
+            // #1695: a generic second label under a two-letter TLD is a
+            // suffix by our own rule (`mx::site`), though the list and
+            // `SINGLE_LABEL_TLDS` would make `org.de` a registrant.
+            ("alice.org.de", "mallory.org.de", false),
+            ("alice.com.nl", "mallory.com.nl", false),
+            ("alice.com.eu", "mallory.com.eu", false),
+            ("alice.net.ch", "mallory.net.ch", false),
+            ("jmap.alice.org.de", "api.alice.org.de", false),
+            ("org.de", "x.org.de", false),
+            ("alice.org.de", "jmap.alice.org.de", true),
+            ("alice.org.de", "alice.org.de", true),
+            // A generic second label the list names too (`co.nl`): the
+            // list's tenant is the site, as under `pythonanywhere.com`.
+            ("jmap.alice.co.nl", "api.alice.co.nl", true),
+            ("alice.co.nl", "mallory.co.nl", false),
+            ("co.nl", "x.co.nl", false),
+            // A registrant directly under the TLD stays one site.
+            ("jmap.example.de", "api.example.de", true),
             ("www.ck", "jmap.www.ck", true),
             // A single-label name is a suffix by the list's default rule:
             // it covers only itself.

@@ -123,7 +123,7 @@ impl Fixture {
             RAW,
             1_700_000_500,
             "zebrafinch café",
-            Some(&attachments()),
+            Some(BodyFiles::all_listed(&attachments())),
         )?;
         self.store.index_body_text(id, text)?;
         Ok(OpMessage {
