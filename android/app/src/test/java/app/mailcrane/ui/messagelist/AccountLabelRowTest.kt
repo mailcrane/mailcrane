@@ -250,8 +250,8 @@ class AccountLabelRowTest {
             val plain = compose.onNodeWithTag("plain-$density").getBoundsInRoot()
             val labelled = compose.onNodeWithTag("labelled-$density").getBoundsInRoot()
             // One line, cut at its end: no extra line, and the row no wider than the screen.
-            assertEquals(density.name, plain.height, labelled.height)
-            assertEquals(density.name, plain.width, labelled.width)
+            assertEquals(density.name, plain.bottom - plain.top, labelled.bottom - labelled.top)
+            assertEquals(density.name, plain.right - plain.left, labelled.right - labelled.left)
         }
     }
 
