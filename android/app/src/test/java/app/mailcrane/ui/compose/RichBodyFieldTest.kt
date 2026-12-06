@@ -6,16 +6,27 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.text.TextRange
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -235,5 +246,78 @@ class RichBodyFieldTest {
         // A later outside change keeps the field's own selection, not a stale toggle range.
         outside("one two")
         assertEquals(TextRange(0, 3), selection())
+    }
+
+    /** The body holds "Hello", typed, and has the focus. */
+    private fun typedHelloAndFocused() {
+        field().performTextInput("Hello")
+        field().requestFocus()
+        field().assertIsFocused()
+    }
+
+    private fun assertNoTabTyped() {
+        assertEquals("Hello", text())
+        assertFalse(sent.any { '\t' in it.first })
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun tabLeavesTheBodyWithoutTypingATab() {
+        // #1381: a hardware Tab typed a tab into the body, and a keyboard user could not go on.
+        show()
+        typedHelloAndFocused()
+        field().performKeyInput { pressKey(Key.Tab) }
+        compose.waitForIdle()
+        assertNoTabTyped()
+        field().assertIsNotFocused()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun shiftTabGoesBackToThePlainTextChip() {
+        show()
+        typedHelloAndFocused()
+        field().performKeyInput { withKeyDown(Key.ShiftLeft) { pressKey(Key.Tab) } }
+        compose.waitForIdle()
+        assertNoTabTyped()
+        compose.onNodeWithText("Plain text").assertIsFocused()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun withPlainTextOnTabStillMovesOnAndShiftTabGoesToTheChip() {
+        state = state.copy(plainTextOnly = true)
+        show()
+        typedHelloAndFocused()
+        field().performKeyInput { withKeyDown(Key.ShiftLeft) { pressKey(Key.Tab) } }
+        compose.waitForIdle()
+        assertNoTabTyped()
+        compose.onNodeWithText("Plain text").assertIsFocused()
+        field().requestFocus()
+        field().performKeyInput { pressKey(Key.Tab) }
+        compose.waitForIdle()
+        assertNoTabTyped()
+        field().assertIsNotFocused()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun tabWithTextSelectedKeepsTheText() {
+        show()
+        typedHelloAndFocused()
+        field().performTextInputSelection(TextRange(0, 5))
+        field().performKeyInput { pressKey(Key.Tab) }
+        compose.waitForIdle()
+        assertNoTabTyped()
+        field().assertIsNotFocused()
+    }
+
+    @Test
+    fun aPastedTabIsKept() {
+        // Only the key press changes: a tab in pasted text stays in the body.
+        show()
+        field().performTextInput("a\tb")
+        assertEquals("a\tb", text())
+        assertEquals("a\tb", sent.last().first)
     }
 }

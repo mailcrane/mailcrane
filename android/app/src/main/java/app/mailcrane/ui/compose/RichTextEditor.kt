@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
+import app.mailcrane.ui.components.tabMovesFocus
 
 /** What the rich editor's toolbar does (M2-09). */
 data class RichTextActions(
@@ -182,7 +183,8 @@ internal fun RichBodyField(
                 }
             },
         colors = colors,
-        modifier = Modifier.fillMaxWidth().testTag("compose-body"),
+        // Tab leaves the body instead of typing a tab (#1381).
+        modifier = Modifier.fillMaxWidth().testTag("compose-body").tabMovesFocus(),
     )
     if (askingLink) {
         LinkDialog(
