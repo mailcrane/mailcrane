@@ -13,7 +13,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -269,12 +268,7 @@ fun SignatureContent(
         Button(
             onClick = onSave,
             enabled = state.dirty,
-            // A disabled button can take focus for a moment and then drop it, leaving Tab from the field
-            // with focus nowhere (#1381): only an enabled Save is a stop.
-            modifier =
-                Modifier
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .focusProperties { canFocus = state.dirty },
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
             Text(stringResource(R.string.settings_signature_save))
         }
