@@ -34,8 +34,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.mailcrane.BuildConfig
 import app.mailcrane.R
@@ -127,7 +125,7 @@ internal fun AboutContent(
         topBar = {
             MailcraneTopBar(
                 // The screen's heading for TalkBack (#1106: found by A11yScreensTest).
-                title = { Text(stringResource(R.string.about_title), modifier = Modifier.semantics { heading() }) },
+                title = stringResource(R.string.about_title),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(

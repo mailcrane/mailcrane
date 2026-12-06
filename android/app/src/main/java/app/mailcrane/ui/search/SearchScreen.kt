@@ -61,6 +61,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -76,6 +77,7 @@ import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
+import app.mailcrane.core.DraftSearchResult
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
@@ -96,6 +98,7 @@ import app.mailcrane.ui.components.colourFlagName
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.compose.DraftRow
 import app.mailcrane.ui.folders.AddressText
 import app.mailcrane.ui.messagelist.HandedNotice
 import app.mailcrane.ui.messagelist.HandedUndo
@@ -162,6 +165,11 @@ data class SearchState(
     val canSearchServer: Boolean = false,
     /** Search is from the Unified Inbox, which searches every account and asks no server (M4-21). */
     val everyAccount: Boolean = false,
+    /**
+     * The drafts saved on this device that match the query [results] are for (#1300), listed above them; none that
+     * is already one of [results].
+     */
+    val drafts: List<DraftSearchResult> = emptyList(),
 )
 
 /**
@@ -337,6 +345,10 @@ class SearchViewModel
                     val before = _state.value
                     val localShown = local ?: before.results.orEmpty().filter { it.id !in before.serverIds }
                     val matches = matchesNow(query, ids, localShown) ?: found.matches
+                    val results = mergeResults(localShown, matches)
+                    // A draft whose copy the server just matched is listed once, as that message (#1300). A failed
+                    // read shows no drafts, as one shown before may now be listed as its copy, and says it failed.
+                    val drafts = findDrafts(query, results)
                     _state.update {
                         when {
                             // Only for the query it was asked for (#808).
@@ -346,9 +358,10 @@ class SearchViewModel
                                     searchingServer = false,
                                     serverSearched = found.asked,
                                     serverIds = ids,
-                                    results = mergeResults(localShown, matches),
+                                    results = results,
+                                    drafts = drafts.orEmpty(),
                                     resultsQuery = query,
-                                    failed = if (local == null) it.failed else false,
+                                    failed = drafts == null || (if (local == null) it.failed else false),
                                 )
                             }
                         }
@@ -396,6 +409,16 @@ class SearchViewModel
             viewModelScope.launch { settings.clearRecentSearches() }
         }
 
+        /**
+         * Search shows again, such as after compose (#1300 self-review): the results are searched again, so a draft
+         * saved, sent or discarded meanwhile shows as it is now. Nothing before a first search.
+         */
+        fun shownAgain() {
+            val query = _state.value.query.trim()
+            if (query.isEmpty() || _state.value.results == null) return
+            viewModelScope.launch { searchLocal(query) }
+        }
+
         /** Try again after a failed search (#792). */
         fun retry() {
             val query = _state.value.query.trim()
@@ -404,20 +427,12 @@ class SearchViewModel
 
         private suspend fun searchLocal(query: String) {
             if (query.isBlank()) {
-                _state.update { it.copy(results = null, failed = false) }
+                _state.update { it.copy(results = null, drafts = emptyList(), failed = false) }
                 return
             }
             val found = findLocal(query)
             if (found == null) {
-                // Said, and the results found before stay, but only results of this same query: another
-                // query's would be listed as if they matched (#808 review).
-                _state.update {
-                    when {
-                        it.query.trim() != query.trim() -> it
-                        it.resultsQuery == query.trim() -> it.copy(failed = true)
-                        else -> it.copy(failed = true, results = null)
-                    }
-                }
+                failedFor(query)
                 return
             }
             // The server's matches for this query stay listed (#1339), as stored now: one a sync removed leaves,
@@ -427,16 +442,54 @@ class SearchViewModel
             val matches =
                 matchesNow(query.trim(), asked, found)
                     ?: before.results.orEmpty().filter { it.id in asked && found.none { row -> row.id == it.id } }
+            val results = mergeResults(found, matches)
+            // Drafts after messages, so a draft already listed as a message isn't listed twice (#1300). A failed
+            // read is said, never "no drafts", and the messages found still show.
+            val drafts = findDrafts(query.trim(), results)
             // Only if the query hasn't changed meanwhile, and no newer server search answered (it lists its own).
             _state.update {
                 when {
                     it.query.trim() != query.trim() -> it
                     // A fresh list per answer, so identity tells a newer one even with the same ids.
                     it.serverIds !== asked && (asked.isNotEmpty() || it.serverIds.isNotEmpty()) -> it
-                    else -> it.copy(results = mergeResults(found, matches), failed = false, resultsQuery = query.trim())
+                    else ->
+                        it.copy(
+                            results = results,
+                            drafts = drafts.orEmpty(),
+                            failed = drafts == null,
+                            resultsQuery = query.trim(),
+                        )
                 }
             }
         }
+
+        /**
+         * This device's search for [query] failed (#792): said, and the results found before stay, but only results
+         * of this same query: another query's would be listed as if they matched (#808 review).
+         */
+        private fun failedFor(query: String) {
+            _state.update {
+                when {
+                    it.query.trim() != query.trim() -> it
+                    it.resultsQuery == query.trim() -> it.copy(failed = true)
+                    else -> it.copy(failed = true, results = null, drafts = emptyList())
+                }
+            }
+        }
+
+        /**
+         * The drafts saved on this device matching [query] (#1300), without those already in [shown]; null when they
+         * couldn't be read.
+         */
+        private suspend fun findDrafts(
+            query: String,
+            shown: List<MessageSummary>,
+        ): List<DraftSearchResult>? =
+            try {
+                core.searchDrafts(if (everyAccount) null else accountId, query, shown.map { it.id }, DRAFT_LIMIT)
+            } catch (_: SyncFailure) {
+                null
+            }
 
         /**
          * The server matches [ids] for [query] as stored now, without those its filters no longer keep or that are
@@ -501,6 +554,9 @@ class SearchViewModel
         companion object {
             const val TYPING_PAUSE_MS = 250L
             const val LIMIT = 200
+
+            /** Most drafts listed (#1300); the core caps it at 50 too. */
+            const val DRAFT_LIMIT = 50
         }
     }
 
@@ -510,6 +566,8 @@ fun SearchScreen(
     folderId: Long,
     onOpenMessage: (Long) -> Unit,
     onBack: () -> Unit,
+    /** Opens a draft saved on this device in compose, by its id (#1300). */
+    onOpenDraft: (Long) -> Unit,
     accounts: List<AccountSummary> = emptyList(),
     /** How many times search has been opened; a new value means a fresh search (#397, #481 review). */
     opening: Int = 0,
@@ -523,6 +581,8 @@ fun SearchScreen(
     val recent by viewModel.recent.collectAsStateWithLifecycle()
     // Asked once each time the screen enters composition: only a new opening selects the old query.
     val fresh = remember { viewModel.claimOpening(opening) }
+    // Compose replaces this screen while a draft is edited; coming back shows the drafts as they are now (#1300).
+    LaunchedEffect(viewModel) { viewModel.shownAgain() }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
     CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
@@ -571,6 +631,7 @@ fun SearchScreen(
         onOpenMessage = onOpenMessage,
         onBack = onBack,
         onRetry = viewModel::retry,
+        onOpenDraft = onOpenDraft,
         chips =
             SearchChipActions(
                 accounts = accounts,
@@ -616,6 +677,8 @@ fun SearchContent(
     onBack: () -> Unit,
     /** Try again after a failed search (#792). */
     onRetry: () -> Unit = {},
+    /** Opens a draft saved on this device in compose, by its id (#1300). */
+    onOpenDraft: (Long) -> Unit = {},
     chips: SearchChipActions = SearchChipActions(),
     /** A fresh opening: the old query starts selected, so typing replaces it (#397). */
     selectQuery: Boolean = false,
@@ -705,11 +768,11 @@ fun SearchContent(
             val badDates = if (forTheseResults) state.filters.unreadableDates else emptyList()
             when {
                 state.query.isBlank() -> RecentSearches(recent, onRecent, onClearRecent)
-                state.failed && results.isNullOrEmpty() -> SearchFailed(onRetry)
+                state.failed && results.isNullOrEmpty() && state.drafts.isEmpty() -> SearchFailed(onRetry)
                 results == null -> Unit
                 // Nothing found because a date wasn't read: say that, not "No results" (#1406).
                 // The server can still be asked about the rest of the query.
-                results.isEmpty() && !state.searchingServer && badDates.isNotEmpty() -> {
+                results.isEmpty() && state.drafts.isEmpty() && !state.searchingServer && badDates.isNotEmpty() -> {
                     DateNotUnderstood(badDates)
                     if (state.canSearchServer && !state.serverSearched) {
                         Button(
@@ -722,7 +785,7 @@ fun SearchContent(
                         ) { Text(stringResource(R.string.search_the_server)) }
                     }
                 }
-                results.isEmpty() && !state.searchingServer -> {
+                results.isEmpty() && state.drafts.isEmpty() && !state.searchingServer -> {
                     Box(Modifier.fillMaxSize()) {
                         SearchNoResultsState(
                             serverSearched = state.serverSearched,
@@ -739,7 +802,31 @@ fun SearchContent(
                 else -> {
                     if (state.failed) SearchFailed(onRetry)
                     DateNotUnderstood(badDates)
-                    Results(results, onOpenMessage, chips.accounts)
+                    Results(
+                        results = results,
+                        drafts = state.drafts,
+                        everyAccount = state.everyAccount,
+                        onOpenMessage = onOpenMessage,
+                        onOpenDraft = onOpenDraft,
+                        accounts = chips.accounts,
+                        // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
+                        noMessages =
+                            if (results.isEmpty() && !state.searchingServer) {
+                                {
+                                    NoMessagesFound(
+                                        state = state,
+                                        datesUnread = badDates.isNotEmpty(),
+                                        onSearchServer = {
+                                            onSearchServer()
+                                            keyboard?.hide()
+                                            focusManager.clearFocus()
+                                        },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                    )
                 }
             }
         }
@@ -774,17 +861,44 @@ private fun RecentSearches(
     }
 }
 
+/** The matching drafts saved on this device under their heading (#1300), then the matching messages. */
 @Composable
 private fun Results(
     results: List<MessageSummary>,
+    drafts: List<DraftSearchResult>,
+    everyAccount: Boolean,
     onOpenMessage: (Long) -> Unit,
+    onOpenDraft: (Long) -> Unit,
     /** Every account, to name a result's account when search spans them all (#1420). */
     accounts: List<AccountSummary>,
+    noMessages: (@Composable () -> Unit)? = null,
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val accountLabels = remember(accounts) { accountLabels(accounts) }
     val now = remember { ZonedDateTime.now() }
     LazyColumn(Modifier.fillMaxSize(), flingBehavior = tapThroughFling()) {
+        if (drafts.isNotEmpty()) {
+            item(key = "drafts-heading") {
+                Text(
+                    stringResource(R.string.local_drafts_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier =
+                        Modifier
+                            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
+                            .semantics { heading() },
+                )
+            }
+            items(drafts, key = { "draft-${it.draft.id}" }) { found ->
+                // The all-accounts search says whose draft it is (P5).
+                // Named as a message's account is, by the account list (#1740 self-review).
+                val account = accountLabels[found.accountId] ?: found.accountEmail
+                DraftRow(found.draft, account = account.takeIf { everyAccount }) {
+                    onOpenDraft(found.draft.id)
+                }
+                HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
         items(results, key = { it.id }) { message ->
             MessageRow(
                 message = message,
@@ -794,6 +908,55 @@ private fun Results(
                 accountLabel = accountLabels[message.accountId],
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        if (noMessages != null) item(key = "no-messages") { noMessages() }
+    }
+}
+
+/**
+ * Under the drafts a search found, when no message matched (#1300 self-review): what [SearchNoResultsState] says
+ * without drafts, as a list item, with Search the server while it can still be asked. When a date wasn't read, the
+ * note above already says why, so only the button shows.
+ */
+@Composable
+private fun NoMessagesFound(
+    state: SearchState,
+    datesUnread: Boolean,
+    onSearchServer: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp)) {
+        // While the messages couldn't be read, "no messages match" would be untrue (#1740 review); the server can
+        // still be asked.
+        if (!datesUnread && !state.failed) {
+            Text(
+                stringResource(
+                    if (state.serverSearched) {
+                        R.string.search_no_messages_anywhere
+                    } else {
+                        R.string.search_no_messages_on_phone
+                    },
+                ),
+                style = MaterialTheme.typography.titleSmall,
+            )
+            if (!state.serverSearched) {
+                Text(
+                    stringResource(
+                        if (state.everyAccount && !state.canSearchServer) {
+                            R.string.search_only_downloaded_every_account
+                        } else {
+                            R.string.search_only_downloaded
+                        },
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        if (state.canSearchServer && !state.serverSearched) {
+            Button(onClick = onSearchServer, modifier = Modifier.padding(top = 12.dp)) {
+                Text(stringResource(R.string.search_the_server))
+            }
         }
     }
 }

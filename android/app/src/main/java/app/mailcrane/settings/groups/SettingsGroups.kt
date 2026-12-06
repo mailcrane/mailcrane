@@ -15,7 +15,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -31,8 +30,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.settings.AppearanceSettings
@@ -110,7 +107,7 @@ internal fun GroupScaffold(
         topBar = {
             MailcraneTopBar(
                 // The screen's first heading for TalkBack (#394).
-                title = { Text(stringResource(title), Modifier.semantics { heading() }) },
+                title = stringResource(title),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
