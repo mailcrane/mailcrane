@@ -147,16 +147,24 @@ class SearchNoResultsTest {
             .config[SemanticsProperties.Text]
             .map { it.text }
 
+    /** Shows a draft found with account address [blank] and checks its row has no blank line (#1740 review). */
+    private fun assertNoBlankAccountLine(blank: String) {
+        val unknown = onlyADraft.drafts.single().copy(accountEmail = blank)
+        show(onlyADraft.copy(everyAccount = true, drafts = listOf(unknown)))
+        val lines = draftRowLines("Zebrafish")
+        assertEquals("'$blank': $lines", 3, lines.size)
+        assertTrue("'$blank': $lines", lines.none { it.isBlank() })
+    }
+
     @Test
     fun aDraftWhoseAccountIsUnknownShowsNoBlankAccountLine() {
         // #1740 review: an account that isn't found gives "", not an empty line in the row.
-        for (blank in listOf("", "  ")) {
-            val unknown = onlyADraft.drafts.single().copy(accountEmail = blank)
-            show(onlyADraft.copy(everyAccount = true, drafts = listOf(unknown)))
-            val lines = draftRowLines("Zebrafish")
-            assertEquals("$blank: $lines", 3, lines.size)
-            assertTrue("$blank: $lines", lines.none { it.isBlank() })
-        }
+        assertNoBlankAccountLine("")
+    }
+
+    @Test
+    fun aDraftWhoseAccountAddressIsOnlySpacesShowsNoBlankAccountLine() {
+        assertNoBlankAccountLine("  ")
     }
 
     @Test
