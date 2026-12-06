@@ -269,6 +269,18 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
     })
 }
 
+/// `font-size` or `font` set to a global keyword (#1748 review): the
+/// parent's size (`None`) for `inherit`, and for `unset` and `revert` too, as
+/// the size is inherited; `medium` for `initial`. The outer `None`: not a
+/// global keyword.
+fn font_global(value: &str) -> Option<Option<FontSize>> {
+    match value {
+        "inherit" | "unset" | "revert" | "revert-layer" => Some(None),
+        "initial" => Some(Some(FontSize::Px(DEFAULT_FONT_PX))),
+        _ => None,
+    }
+}
+
 /// The size in a `font` shorthand: the first word that is a size, before an
 /// optional `/line-height`. A bare number other than 0 is a weight.
 fn font_shorthand_size(v: &str) -> Option<FontSize> {
@@ -719,12 +731,51 @@ fn font_family(value: &str) -> bool {
                     .get(1..name.len() - 1)
                     .is_some_and(|inner| !inner.contains(q))
         };
-        quoted('"')
-            || quoted('\'')
-            || components(name, &[]).is_some_and(|c| {
-                !c.is_empty() && c.iter().all(|c| matches!(c, Component::Ident(_)))
-            })
+        quoted('"') || quoted('\'') || components(name, &[]).is_some_and(|c| family_words(&c))
     })
+}
+
+/// Words a browser never takes unquoted in a family name (CSS Fonts 4 §2.1;
+/// #1748 review): the CSS-wide keywords, and `default`, reserved.
+const RESERVED_FAMILY_WORDS: &[&str] = &[
+    "inherit",
+    "initial",
+    "unset",
+    "revert",
+    "revert-layer",
+    "default",
+];
+
+/// The generic families (CSS Fonts 4 §2.1.1), a name only on their own.
+const GENERIC_FAMILIES: &[&str] = &[
+    "serif",
+    "sans-serif",
+    "cursive",
+    "fantasy",
+    "monospace",
+    "system-ui",
+    "emoji",
+    "math",
+    "fangsong",
+    "ui-serif",
+    "ui-sans-serif",
+    "ui-monospace",
+    "ui-rounded",
+];
+
+/// An unquoted family name a browser keeps: one or more identifiers, none
+/// reserved, and a generic family only as the whole name (`serif`, not
+/// `serif a`).
+fn family_words(words: &[Component]) -> bool {
+    let one = words.len() == 1;
+    !words.is_empty()
+        && words.iter().all(|w| match w {
+            Component::Ident(s) => {
+                let is = |list: &[&str]| list.iter().any(|k| s.eq_ignore_ascii_case(k));
+                !is(RESERVED_FAMILY_WORDS) && (one || !is(GENERIC_FAMILIES))
+            }
+            _ => false,
+        })
 }
 
 /// The system fonts, which set `font` whole (the line height to `normal`).
@@ -965,9 +1016,15 @@ impl Frame {
             }
         }
         match name {
-            "font-size" => self.font = parse_font_size(value).or(self.font),
+            "font-size" => {
+                self.font =
+                    font_global(value).unwrap_or_else(|| parse_font_size(value).or(self.font));
+            }
             // A `font` a browser drops sets no size either (#1716 self-review).
-            "font" if kept => self.font = font_shorthand_size(value).or(self.font),
+            "font" if kept => {
+                self.font =
+                    font_global(value).unwrap_or_else(|| font_shorthand_size(value).or(self.font));
+            }
             "color" => self.color = parse_colour(value).or(self.color),
             "background-color" | "background" => {
                 self.background = parse_colour(value).or(self.background);
@@ -1007,7 +1064,11 @@ impl Frame {
                 _ => [false; 2],
             };
             for &side in sides {
-                self.border_drawn[side] = from[side];
+                if let (Some(drawn), Some(&from)) =
+                    (self.border_drawn.get_mut(side), from.get(side))
+                {
+                    *drawn = from;
+                }
             }
             return;
         }
@@ -1032,8 +1093,14 @@ impl Frame {
                 }
             }
             "border" if kept => self.border_drawn = [named(); 2],
-            "border-top" if kept => self.border_drawn[0] = named(),
-            "border-left" if kept => self.border_drawn[1] = named(),
+            "border-top" if kept => {
+                let [top, _] = &mut self.border_drawn;
+                *top = named();
+            }
+            "border-left" if kept => {
+                let [_, left] = &mut self.border_drawn;
+                *left = named();
+            }
             _ => {}
         }
     }
@@ -1048,13 +1115,14 @@ impl Frame {
             return;
         };
         let font = parent.own_font_px();
+        let [top_drawn, left_drawn] = parent.border_drawn;
         let inherited: Vec<Offset> = parent
             .reach
             .iter()
             .filter(|o| longhands.contains(&o.longhand))
             .filter(|o| match o.longhand {
-                "border-top-width" => parent.border_drawn[0],
-                "border-left-width" => parent.border_drawn[1],
+                "border-top-width" => top_drawn,
+                "border-left-width" => left_drawn,
                 _ => true,
             })
             .filter_map(|o| {
@@ -1126,9 +1194,10 @@ impl Frame {
     /// a top side only on a block-level box, `border-spacing` only on a
     /// table, a border width only where its style draws it (#1716 review).
     fn moves_text(&self, o: &Offset) -> bool {
+        let [top_drawn, left_drawn] = self.border_drawn;
         let drawn = match o.longhand {
-            "border-top-width" => self.border_drawn[0],
-            "border-left-width" => self.border_drawn[1],
+            "border-top-width" => top_drawn,
+            "border-left-width" => left_drawn,
             _ => true,
         };
         drawn
@@ -2376,6 +2445,21 @@ mod tests {
             &[("p", "line-height:20000px;font:16px a,")],
             &[("p", "line-height:20000px;font:16px \"a")],
             &[("p", "line-height:20000px;font:oblique 100deg 16px a")],
+            // #1748 review: names a browser won't take unquoted (CSS Fonts 4
+            // §2.1), so the `font` is dropped and the line height stays.
+            &[("p", "line-height:20000px;font:16px inherit")],
+            &[("p", "line-height:20000px;font:16px initial")],
+            &[("p", "line-height:20000px;font:16px unset, serif")],
+            &[("p", "line-height:20000px;font:16px a, revert-layer")],
+            &[("p", "line-height:20000px;font:16px default")],
+            &[("p", "line-height:20000px;font:16px a Inherit")],
+            &[("p", "line-height:20000px;font:16px serif a")],
+            &[("p", "line-height:20000px;font:16px a monospace")],
+            // The review's case: the span's line height is 104 x 100px.
+            &[
+                ("p", "line-height:104;font:16px inherit"),
+                ("span", "font-size:100px"),
+            ],
             // Kept, and past reach.
             &[("p", "font:oblique 10deg 16px/20000px a")],
             &[("p", "font:oblique -0.1turn bold 16px/20000px a")],
@@ -2397,9 +2481,43 @@ mod tests {
                 "line-height:20000px;font:16px \"Univers LT\", Times New Roman, serif",
             )],
             &[("p", "line-height:20000px;font:16px 'a, b'")],
+            // Quoted, or a generic family alone: kept.
+            &[("p", "line-height:20000px;font:16px \"inherit\"")],
+            &[("p", "line-height:20000px;font:16px 'serif a'")],
+            &[("p", "line-height:20000px;font:16px a, serif")],
+            &[("p", "line-height:20000px;font:16px monospace")],
         ] {
             if visible(html, "x") != "x" {
                 wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1748 review: `font-size` and `font` set to `inherit`, `unset` or
+    /// `revert` take the parent's size, not one declared before them;
+    /// `initial` is `medium`, 16px.
+    #[test]
+    fn a_global_font_size_takes_the_parents_or_the_initial() {
+        let big = ("div", "font-size:100px");
+        let mut wrong = Vec::new();
+        for p in [
+            "font-size:16px;font:inherit;padding-left:104em",
+            "font-size:16px;font-size:inherit;padding-left:104em",
+            "font-size:16px;font-size:unset;padding-left:104em",
+            "font-size:16px;font-size:revert;padding-left:104em",
+            "font:16px a;font:unset;padding-left:104em",
+        ] {
+            if !visible(&[big, ("p", p)], "x").is_empty() {
+                wrong.push(format!("shown {p:?}"));
+            }
+        }
+        for p in [
+            "font-size:initial;padding-left:104em",
+            "font:initial;padding-left:104em",
+        ] {
+            if visible(&[big, ("p", p)], "x") != "x" {
+                wrong.push(format!("hidden {p:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
