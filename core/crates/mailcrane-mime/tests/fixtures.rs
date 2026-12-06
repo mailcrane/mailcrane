@@ -277,6 +277,46 @@ fn attachments_and_cid_images_in_one_pass() -> R {
     Ok(())
 }
 
+/// #1377 review: a photo attached with a Content-ID (as Apple Mail sends
+/// it) that is over the per-part cap is listed without bytes, and the small
+/// logo after it is still decoded. The caps are scaled down to the fixture.
+#[test]
+fn capped_cid_images_leave_out_the_large_photo() -> R {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/inline-cid-large-and-small.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = std::fs::read(&path)?;
+
+    let capped = mailcrane_mime::inline_parts_capped(&bytes, |_| true, 64, 1024)?;
+    let got: Vec<_> = capped
+        .iter()
+        .map(|p| {
+            (
+                p.content_id.as_str(),
+                p.mime_type.as_str(),
+                p.bytes.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("photo@example.org", "image/jpeg", None),
+            (
+                "logo@example.org",
+                "image/png",
+                Some(&b"\x89PNG\r\n\x1a\n"[..])
+            ),
+        ]
+    );
+    // The photo left out is still there to read alone.
+    let photo = mailcrane_mime::inline_part(&bytes, "photo@example.org")?.ok_or("no photo")?;
+    assert_eq!(photo.bytes.len(), 120);
+    assert!(photo.bytes.starts_with(b"\xff\xd8\xff"));
+    Ok(())
+}
+
 #[test]
 fn inline_part_enforces_the_size_limit() {
     let huge = vec![b'a'; mailcrane_mime::limits::MAX_INPUT_BYTES + 1];

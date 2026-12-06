@@ -26,6 +26,7 @@ import app.mailcrane.ui.compose.RecipientChip
 import app.mailcrane.ui.compose.RecipientField
 import app.mailcrane.ui.compose.RecipientFieldState
 import app.mailcrane.ui.compose.RecipientSuggestions
+import app.mailcrane.ui.compose.fromChoicesOf
 import app.mailcrane.ui.folders.FolderDrawer
 import app.mailcrane.ui.search.SearchChipActions
 import app.mailcrane.ui.search.SearchChips
@@ -172,7 +173,8 @@ class BidiDirectionTest {
     @Test
     fun theComposeFromLineKeepsTheAddressLtrUnderAnRtlLayout() {
         val named = AccountSummary(1, "ana@example.org", "Ana Lima")
-        show { FromPicker(accounts = listOf(named), selected = named, enabled = true, onSelect = {}) }
+        val choices = fromChoicesOf(listOf(named), emptyMap(), null, null)
+        show { FromPicker(choices = choices, selected = choices[0], enabled = true, onSelect = {}) }
         val field = fromField()
         val layout = layoutOf(field)
         val text = layout.layoutInput.text.text
@@ -186,7 +188,8 @@ class BidiDirectionTest {
 
     @Test
     fun aBareFromAddressIsLtrUnderAnRtlLayout() {
-        show { FromPicker(accounts = listOf(ana), selected = ana, enabled = true, onSelect = {}) }
+        val choices = fromChoicesOf(listOf(ana), emptyMap(), null, null)
+        show { FromPicker(choices = choices, selected = choices[0], enabled = true, onSelect = {}) }
         val layout = layoutOf(fromField())
         val text = layout.layoutInput.text.text
         assertEquals("\u2066ana@example.org\u2069", text)

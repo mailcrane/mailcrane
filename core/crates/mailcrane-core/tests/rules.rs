@@ -171,6 +171,110 @@ async fn new_mail_matching_a_rule_is_moved_and_marked_on_the_server() {
     assert_eq!(inbox.len(), 2, "the old mail and Ana's stay");
 }
 
+/// #1366: a List-Id condition is "Contains", like its label: part of the
+/// id moves the list's mail, and another list's stays. The list's
+/// description phrase ("News") isn't part of the id.
+#[tokio::test]
+async fn a_list_id_rule_matches_part_of_the_id() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![])
+        .folder("Deals", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let s = setup(&imap).await;
+    assert_eq!(sync_and_run(&imap, &s).await.checked, 0);
+    for (name, text) in [("Shop lists", "shop.example"), ("Phrase", "news")] {
+        s.store
+            .insert_rule(&rule(
+                name,
+                vec![RuleCondition::ListId(text.into())],
+                vec![RuleAction::Move(s.deals)],
+            ))
+            .expect("rule");
+    }
+    for (subject, id, list) in [
+        ("Shop sale", "p1@x", "deals.shop.example"),
+        ("Other sale", "p2@x", "deals.other.example"),
+    ] {
+        imap.mailbox()
+            .deliver(
+                "INBOX",
+                raw("List <list@example.net>", subject, id, Some(list)),
+            )
+            .await;
+    }
+    let report = sync_and_run(&imap, &s).await;
+    assert_eq!((report.checked, report.matched), (2, 1));
+    let deals = imap.mailbox().messages("Deals").await;
+    assert_eq!(deals.len(), 1);
+    assert!(String::from_utf8_lossy(&deals[0].raw).contains("Shop sale"));
+    let inbox = imap.mailbox().messages("INBOX").await;
+    assert_eq!(inbox.len(), 1);
+    assert!(String::from_utf8_lossy(&inbox[0].raw).contains("Other sale"));
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// #1366 review: the device side, from fixtures. A List-Id with a
+/// description phrase, and one without brackets, both hold the id
+/// `deals.shop.example.com`, so "shop.example" moves both.
+#[tokio::test]
+async fn a_list_id_rule_matches_the_fixtures_ids() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![])
+        .folder("Deals", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let s = setup(&imap).await;
+    assert_eq!(sync_and_run(&imap, &s).await.checked, 0);
+    s.store
+        .insert_rule(&rule(
+            "Shop lists",
+            vec![RuleCondition::ListId("shop.example".into())],
+            vec![RuleAction::Move(s.deals)],
+        ))
+        .expect("rule");
+    for name in ["list-id-phrase.eml", "list-id-bare.eml"] {
+        imap.mailbox().deliver("INBOX", fixture(name)).await;
+    }
+    imap.mailbox()
+        .deliver(
+            "INBOX",
+            raw(
+                "List <list@example.net>",
+                "Other sale",
+                "p3@x",
+                Some("deals.other.example"),
+            ),
+        )
+        .await;
+    let report = sync_and_run(&imap, &s).await;
+    assert_eq!((report.checked, report.matched), (3, 2));
+    let deals: Vec<_> = imap
+        .mailbox()
+        .messages("Deals")
+        .await
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.raw).into_owned())
+        .collect();
+    assert_eq!(deals.len(), 2, "{deals:?}");
+    assert!(deals.iter().any(|m| m.contains("Phrase sale")));
+    assert!(deals.iter().any(|m| m.contains("Bare sale")));
+    let inbox = imap.mailbox().messages("INBOX").await;
+    assert_eq!(inbox.len(), 1);
+    assert!(String::from_utf8_lossy(&inbox[0].raw).contains("Other sale"));
+}
+
 #[tokio::test]
 async fn a_message_is_processed_once_even_after_a_resync() {
     let imap = FakeImap::builder()

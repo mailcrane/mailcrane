@@ -405,7 +405,8 @@ pub fn unified_unread_count(db_path: String) -> Result<u64, SyncFailure> {
 }
 
 /// The scheme `cid:` images are rewritten to. The app serves it from
-/// [`get_inline_part`] and never from the network.
+/// [`get_inline_parts`] (one read per open, #1377) and never from the
+/// network.
 pub const CID_SCHEME: &str = "mailcrane-cid";
 
 /// What a `cid:` reference becomes: this prefix plus the percent-encoded
@@ -704,8 +705,11 @@ pub struct InlineImage {
     pub content_id: String,
     /// Lower-case `type/subtype`; always an image type.
     pub mime_type: String,
-    /// The decoded bytes.
+    /// The decoded bytes; empty when [`InlineImage::left_out`] is set.
     pub bytes: Vec<u8>,
+    /// Too large to hand over with the others (#1377 review): not decoded,
+    /// and [`get_inline_part`] reads it alone.
+    pub left_out: bool,
 }
 
 impl std::fmt::Debug for InlineImage {
@@ -714,6 +718,7 @@ impl std::fmt::Debug for InlineImage {
         f.debug_struct("InlineImage")
             .field("mime_type", &self.mime_type)
             .field("bytes", &self.bytes.len())
+            .field("left_out", &self.left_out)
             .finish_non_exhaustive()
     }
 }
@@ -1248,14 +1253,20 @@ fn get_inline_part_with(
 
 /// Every inline image in the stored body of the message, for the app's
 /// `mailcrane-cid:` handler: one body read and one parse for all of them,
-/// however many `cid:` references the HTML holds (#1377). Each entry is
-/// what [`get_inline_part`] returns for its id; the first part wins when
-/// two share one. `None` if the body isn't downloaded. An empty list if
+/// however many `cid:` references the HTML holds (#1377). Each entry not
+/// [`InlineImage::left_out`] is what [`get_inline_part`] returns for its
+/// id; the first part wins when two share one. `None` if the body isn't
+/// downloaded. An empty list if
 /// the body can't be parsed or has no inline images, and for a decrypted
 /// inline-text OpenPGP message (no parts are shown). An encrypted message
 /// that can't be decrypted now (no key wrap) is searched as received, so
 /// its hidden images aren't in the list: callers that cache the list
-/// should cache it per message open. Reads only the local database, and
+/// should cache it per message open. An image over [`BULK_PART_MAX`]
+/// bytes, or one that would take the list over [`BULK_TOTAL_MAX`], is
+/// [`InlineImage::left_out`] and never decoded here (#1377 review: Apple
+/// Mail gives attached photos Content-IDs too): [`get_inline_part`] reads
+/// it alone, so neither the core nor the app holds every photo at once.
+/// Reads only the local database, and
 /// decrypts as [`get_inline_part`] does. Unwrapping may block, as for
 /// [`get_message`], so call this off the main thread (not on the
 /// WebView's UI thread).
@@ -1275,23 +1286,40 @@ fn get_inline_parts_with(
 ) -> Result<Option<Vec<InlineImage>>, SyncFailure> {
     with_inline_source(db_path, message_id, kw, |source| {
         // Only images are copied out: an attachment with a Content-ID is
-        // skipped before it's decoded (#1555 review).
+        // skipped before it's decoded (#1555 review), and so is an image
+        // over the caps (#1377 review).
         let parts = source
             .map(|s| {
-                mailcrane_mime::inline_parts_where(s, |t| INLINE_IMAGE_TYPES.contains(&t))
-                    .unwrap_or_default()
+                mailcrane_mime::inline_parts_capped(
+                    s,
+                    |t| INLINE_IMAGE_TYPES.contains(&t),
+                    BULK_PART_MAX,
+                    BULK_TOTAL_MAX,
+                )
+                .unwrap_or_default()
             })
             .unwrap_or_default();
         parts
             .into_iter()
-            .map(|(content_id, p)| InlineImage {
-                content_id,
+            .map(|p| InlineImage {
+                content_id: p.content_id,
                 mime_type: p.mime_type,
-                bytes: p.bytes,
+                left_out: p.bytes.is_none(),
+                bytes: p.bytes.unwrap_or_default(),
             })
             .collect()
     })
 }
+
+/// Largest image [`get_inline_parts`] hands over (#1377 review): a
+/// signature logo or a newsletter picture, not an attached photo.
+/// Measured on the encoded part (base64 is a third larger).
+const BULK_PART_MAX: usize = 2 * 1024 * 1024;
+
+/// Most bytes of images [`get_inline_parts`] hands over at once, which
+/// the app keeps while the message is open (#1377 review). Measured on
+/// the encoded parts, so somewhat less is decoded.
+const BULK_TOTAL_MAX: usize = 8 * 1024 * 1024;
 
 /// Reads the stored body of the message and calls `f` with the bytes its
 /// `cid:` images come from: the decrypted entity of an encrypted OpenPGP
@@ -2480,6 +2508,7 @@ b@example.net"
                 content_id: "logo@example.org".into(),
                 mime_type: "image/png".into(),
                 bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+                left_out: false,
             }]
         );
         // A message whose body isn't downloaded, and an unknown id: `None`,
@@ -2531,8 +2560,49 @@ b@example.net"
                 content_id: "logo@example.org".into(),
                 mime_type: "image/png".into(),
                 bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+                left_out: false,
             }]))
         );
+    }
+
+    #[test]
+    fn get_inline_parts_leaves_a_large_photo_to_get_inline_part() {
+        // #1377 review: an attached photo with a Content-ID comes without
+        // its bytes, so the app never holds every photo at once; read
+        // alone, it's still served.
+        let (_dir, path, folder) = setup();
+        // 64 Ki lines of 48 bytes: 3 MiB decoded, 4 MiB encoded, over BULK_PART_MAX.
+        let photo = "/9j/QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n"
+            .repeat(64 * 1024);
+        let raw = format!(
+            "Subject: x\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.org\">\r\n\
+             --b\r\nContent-Type: image/jpeg\r\nContent-Disposition: attachment\r\n\
+             Content-ID: <photo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             {photo}--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\n\
+             Content-ID: <logo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             iVBORw0KGgo=\r\n--b--\r\n"
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let listed: Vec<(String, usize, bool)> = get_inline_parts(path.clone(), id)
+            .expect("read")
+            .expect("body")
+            .into_iter()
+            .map(|p| (p.content_id, p.bytes.len(), p.left_out))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("photo@example.org".to_string(), 0, true),
+                ("logo@example.org".to_string(), 8, false),
+            ]
+        );
+        let photo = get_inline_part(path, id, "photo@example.org".into())
+            .expect("read")
+            .expect("photo");
+        assert_eq!(photo.mime_type, "image/jpeg");
+        assert_eq!(photo.bytes.len(), 3 * 1024 * 1024);
     }
 
     #[test]
