@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -365,4 +366,42 @@ class SwipeUiTest {
         compose.mainClock.advanceTimeBy(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
         assertEquals("back in place", start, left("Subject 2"), 1f)
     }
+
+    /**
+     * #1198 self-review: a conversation swiped to delete for good stays away while asked, even when it becomes
+     * a conversation of one meanwhile (another device deleted one of its messages), and Cancel brings it back.
+     */
+    @Test
+    fun aConversationAskedAboutStaysAwayWhenItBecomesOneMessage() {
+        val two = ThreadSummary(2, "Subject 2", listOf("Ana", "Bob"), 2u, 0u, now, false, false, 2)
+        state = state.copy(grouped = true, threads = listOf(two))
+        show()
+        val start = shownLeft("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose
+            .onAllNodes(subjectNode("Subject 2"), useUnmergedTree = true)
+            .onFirst()
+            .performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), threadSwipes)
+        state = state.copy(deleteForGoodThread = 2)
+        compose.mainClock.advanceTimeBy(1_000)
+        state = state.copy(threads = listOf(two.copy(messageCount = 1u)))
+        compose.mainClock.advanceTimeBy(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
+        assertTrue("away while asked", shownLeft("Subject 2") < start - 100f)
+        state = state.copy(deleteForGoodThread = null)
+        compose.mainClock.advanceTimeBy(1_000)
+        assertEquals("back after Cancel", start, shownLeft("Subject 2"), 1f)
+    }
+
+    /** A node of the row showing [subject], as a message row (text) or a conversation row (description). */
+    private fun subjectNode(subject: String) =
+        hasText(subject, substring = true) or hasContentDescription(subject, substring = true)
+
+    /** Where the row showing [subject] is, whichever row shows it. */
+    private fun shownLeft(subject: String) =
+        compose
+            .onAllNodes(subjectNode(subject), useUnmergedTree = true)
+            .fetchSemanticsNodes()
+            .minOf { it.positionInRoot.x }
 }

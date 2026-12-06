@@ -665,7 +665,9 @@ private fun ThreadItem(
         left = swipe.left,
         a11yLabel = { if (single != null) swipeA11yLabel(it, single) else threadSwipeA11yLabel(it, thread) },
         onSwipe = { if (single != null) swipe.onSwipe(single, it) else swipe.onSwipeThread(thread, it) },
-        keepAway = { single == null && state.deleteForGoodThread == thread.threadId },
+        // Whichever row it shows now: only a conversation's swipe sets it, and a row that changed while asked
+        // must stay away (#1198 self-review).
+        keepAway = { state.deleteForGoodThread == thread.threadId },
     ) { actions ->
         if (single != null) {
             MessageRow(

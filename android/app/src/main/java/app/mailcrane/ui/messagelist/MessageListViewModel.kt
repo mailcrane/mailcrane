@@ -268,7 +268,9 @@ class MessageListViewModel
             viewModelScope.launch {
                 settings.groupByConversation.distinctUntilChanged().collect { grouped ->
                     _state.update { it.copy(grouped = grouped) }
-                    refreshThreads()
+                    // Under the read lock: a read that finished after a reload must not put back conversations
+                    // that reload had dropped (#1198 self-review).
+                    reading.withLock { refreshThreads() }
                     pruneSelection()
                 }
             }
@@ -300,10 +302,17 @@ class MessageListViewModel
             }
         }
 
-        /** This state with [threads] from [readThreads]; null keeps the conversations shown. */
+        /**
+         * This state with [threads] from [readThreads]. Null keeps the conversations shown, less any conversation
+         * of one whose message has left [messages]: it would show as a conversation row of a message that's gone,
+         * and a swiped row would come back as it (#1198 self-review).
+         */
         private fun MessageListState.withThreads(threads: List<ThreadSummary>?): MessageListState =
             when {
-                threads == null -> this
+                threads == null -> {
+                    val ids = messages.mapTo(HashSet(messages.size)) { it.id }
+                    copy(threads = this.threads.filter { it.messageCount > 1u || it.newestMessageId in ids })
+                }
                 threads.isEmpty() && (!grouped || unified) -> copy(threads = emptyList())
                 else ->
                     copy(
@@ -942,8 +951,8 @@ class MessageListViewModel
                 val next = read(loaded.size, window - loaded.size)
                 // A reload may have run meanwhile; drop rows already in the list.
                 val known = loaded.mapTo(HashSet(loaded.size)) { it.id }
-                _state.update { it.copy(messages = loaded + next.filter { m -> m.id !in known }) }
-                refreshThreads()
+                val threads = readThreads()
+                _state.update { it.copy(messages = loaded + next.filter { m -> m.id !in known }).withThreads(threads) }
             }
         }
 
