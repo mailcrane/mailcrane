@@ -23,9 +23,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.getTextLayoutResult
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
@@ -298,7 +298,8 @@ internal fun breakableAddress(email: String): String {
 
 /**
  * An account address that wraps at its `@` and dots up to three lines, then ends in an ellipsis, never a silent cut
- * (#1338). TalkBack reads the plain address, without the zero-width spaces; the layout stays readable to tests.
+ * (#1338). TalkBack reads the plain address, without the zero-width spaces; tests read the layout through
+ * [ShownAddressLayout].
  */
 @Composable
 internal fun AddressText(
@@ -318,9 +319,14 @@ internal fun AddressText(
         modifier =
             modifier.clearAndSetSemantics {
                 text = AnnotatedString(email)
-                getTextLayoutResult { results ->
-                    laidOut[0]?.let { results.add(it) } != null
-                }
+                this[ShownAddressLayout] = { laidOut[0] }
             },
     )
 }
+
+/**
+ * The laid-out address of an [AddressText], for tests and the accessibility checks. Not `GetTextLayoutResult`: its
+ * offsets are those of the zero-width-spaced text, not of the plain address the semantics give, so a service asking
+ * for a character's bounds would get the wrong one.
+ */
+internal val ShownAddressLayout = SemanticsPropertyKey<() -> TextLayoutResult?>("ShownAddressLayout")

@@ -268,7 +268,7 @@ fun MessageRow(
 /**
  * A row's sender and date (#1485). They share a line, the date at the end, when the sender then keeps at least its
  * own width or half the line, whichever is less. Otherwise (a long conversation date at 200 % text) the date moves
- * under the sender, start-aligned, and may wrap to two lines rather than be cut. The sender is one line with an
+ * under the sender, start-aligned, and may wrap to two lines, then ends in an ellipsis rather than a cut. The sender is one line with an
  * ellipsis either way. Decided at each measure, so a font scale change takes effect at once.
  */
 @Composable
@@ -305,6 +305,7 @@ internal fun SenderDateLine(
                         fontWeight = weight,
                         color = if (unread) colors.primary else colors.onSurfaceVariant,
                         maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 },
             ),
@@ -315,12 +316,13 @@ internal fun SenderDateLine(
         val gap = SENDER_DATE_GAP.roundToPx()
         val senderWidth = senderMeasurable.maxIntrinsicWidth(Constraints.Infinity)
         val dateWidth = if (date.isEmpty()) 0 else dateMeasurable.maxIntrinsicWidth(Constraints.Infinity)
+        val dateGap = if (dateWidth > 0) gap else 0
         val width =
-            if (constraints.hasBoundedWidth) constraints.maxWidth else senderWidth + gap + dateWidth
+            if (constraints.hasBoundedWidth) constraints.maxWidth else senderWidth + dateGap + dateWidth
         val oneLine = sharesALine(width, senderWidth, dateWidth, gap)
         if (oneLine) {
             val datePlaceable = dateMeasurable.measure(Constraints(maxWidth = dateWidth.coerceAtMost(width)))
-            val room = (width - datePlaceable.width - if (dateWidth > 0) gap else 0).coerceAtLeast(0)
+            val room = (width - datePlaceable.width - dateGap).coerceAtLeast(0)
             val senderPlaceable = senderMeasurable.measure(Constraints(maxWidth = room))
             val height = maxOf(senderPlaceable.height, datePlaceable.height)
             layout(width, height) {

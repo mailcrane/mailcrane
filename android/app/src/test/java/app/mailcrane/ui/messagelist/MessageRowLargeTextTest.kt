@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -62,22 +63,44 @@ class MessageRowLargeTextTest {
 
     private var fontScale by mutableFloatStateOf(1f)
 
+    // What's shown, switched through state: a test sets its content once (the rule refuses a second time).
+    private var sender by mutableStateOf("")
+    private var date by mutableStateOf("")
+    private var rowDensity by mutableStateOf(MailboxDensity.COMFORTABLE)
+    private var shown = false
+
     /** About what a comfortable 411 dp row leaves its text column at 200 % (picture, dot and paddings). */
     private val lineWidth = 315.dp
 
-    private fun show(content: @Composable () -> Unit) =
-        compose.setContent {
-            val base = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(base.density, fontScale)) {
-                MailcraneTheme { content() }
+    private fun showOnce(content: @Composable () -> Unit) {
+        if (!shown) {
+            shown = true
+            compose.setContent {
+                val base = LocalDensity.current
+                CompositionLocalProvider(LocalDensity provides Density(base.density, fontScale)) {
+                    MailcraneTheme { content() }
+                }
             }
         }
+        compose.waitForIdle()
+    }
 
     private fun line(
         sender: String,
         date: String,
-    ) = show {
-        Column(Modifier.width(lineWidth)) { SenderDateLine(sender = sender, date = date, unread = false) }
+    ) {
+        this.sender = sender
+        this.date = date
+        showOnce {
+            Column(Modifier.width(lineWidth)) {
+                SenderDateLine(
+                    sender = this.sender,
+                    date = this.date,
+                    unread = false,
+                    modifier = Modifier.testTag("line"),
+                )
+            }
+        }
     }
 
     private fun layoutOf(node: SemanticsNodeInteraction): TextLayoutResult {
@@ -153,11 +176,7 @@ class MessageRowLargeTextTest {
     @Test
     fun anEmptyDateLeavesNoSecondLine() {
         fontScale = 2f
-        show {
-            Column(Modifier.width(lineWidth)) {
-                SenderDateLine(sender = "Frank Example", date = "", unread = false, modifier = Modifier.testTag("line"))
-            }
-        }
+        line("Frank Example", "")
         val line = compose.onNodeWithTag("line").getBoundsInRoot()
         val sender = text("Frank Example").getBoundsInRoot()
         assertEquals(sender.bottom - sender.top, line.bottom - line.top)
@@ -198,8 +217,9 @@ class MessageRowLargeTextTest {
         )
 
     private fun rowHeights(density: MailboxDensity): Pair<Float, Float> {
-        show {
-            CompositionLocalProvider(LocalMailboxDensity provides density) {
+        rowDensity = density
+        showOnce {
+            CompositionLocalProvider(LocalMailboxDensity provides rowDensity) {
                 Column(Modifier.width(411.dp)) {
                     MessageRow(message, now, Locale.US, Modifier.testTag("list"), dateStyle = RowDateStyle.LIST)
                     MessageRow(

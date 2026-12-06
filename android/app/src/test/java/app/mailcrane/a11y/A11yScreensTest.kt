@@ -61,6 +61,7 @@ import app.mailcrane.ui.conversation.ConversationContent
 import app.mailcrane.ui.folders.FolderDrawer
 import app.mailcrane.ui.folders.ManageFoldersContent
 import app.mailcrane.ui.folders.ManageFoldersState
+import app.mailcrane.ui.folders.ShownAddressLayout
 import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.ReplyBar
@@ -519,7 +520,10 @@ class A11yScreensTest {
             AccountSummary(3, "a.very.long.mailbox.name@subdomain.example.org", "Long"),
         )
 
-    /** Fails on main: there each address was one line, cut with no ellipsis at 200 % (#1338). */
+    /**
+     * Fails on main: there each address was one line, cut with no ellipsis at 200 % (#1338). The spec's name; it
+     * shows a third account too, with a long address.
+     */
     @Test
     fun drawerWithTwoAccounts() =
         checkAtBothScales("drawerWithTwoAccounts") {
@@ -532,16 +536,12 @@ class A11yScreensTest {
             )
         }
 
-    private fun addressLayout(email: String): TextLayoutResult {
-        val results = mutableListOf<TextLayoutResult>()
+    private fun addressLayout(email: String): TextLayoutResult =
         compose
             .onNodeWithText(email, useUnmergedTree = true)
             .fetchSemanticsNode()
-            .config[SemanticsActions.GetTextLayoutResult]
-            .action!!
-            .invoke(results)
-        return results.single()
-    }
+            .config[ShownAddressLayout]
+            .invoke()!!
 
     /** At 200 % `fixtures@example.org` wraps after its `@` (#1338), not mid-word. */
     @Test
