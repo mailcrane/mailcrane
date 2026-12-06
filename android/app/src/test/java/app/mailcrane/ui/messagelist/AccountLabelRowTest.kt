@@ -284,15 +284,12 @@ class AccountLabelRowTest {
         showRow(MailboxDensity.COMFORTABLE)
         val preview = rowLinesShown()[1]
         val layout = textLayout(preview)
-        // The "?" ends the English preview: left to right with it, drawn after "noon", not at the line's far left
-        // as a neutral between the preview and the RTL paragraph's end would be (#1728 review).
-        val mark = preview.lastIndexOf('?')
-        val lastN = preview.lastIndexOf('n')
-        assertEquals(ResolvedTextDirection.Ltr, layout.getBidiRunDirection(mark))
-        assertTrue(
-            "? at ${layout.getBoundingBox(mark)}, n at ${layout.getBoundingBox(lastN)}",
-            layout.getBoundingBox(mark).left > layout.getBoundingBox(lastN).left,
-        )
+        // The "?" ends the English preview: in its isolate it resolves left to right with "noon", so it's drawn
+        // after it. Outside one, as a neutral between the preview and the RTL paragraph's end, it would resolve
+        // right to left and go to the line's far left (#1728 review). Robolectric doesn't measure glyphs (every
+        // box is zero wide), so this checks the resolved direction, not where the boxes are.
+        assertEquals(ResolvedTextDirection.Ltr, layout.getBidiRunDirection(preview.lastIndexOf('?')))
+        assertEquals(ResolvedTextDirection.Ltr, layout.getBidiRunDirection(preview.lastIndexOf('n')))
     }
 
     @Test
