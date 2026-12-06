@@ -570,17 +570,16 @@ class MessageViewModel
             // One at a time: a second tap while the core reads doesn't open a second sheet.
             if (!sharing.compareAndSet(false, true)) return
             viewModelScope.launch {
-                try {
-                    val shared =
-                        try {
-                            core.shareText(id)
-                        } catch (_: SyncFailure) {
-                            null
-                        } ?: return@launch
-                    effects.post(MessageEffect.Share(shared.subject, shared.text))
-                } finally {
-                    sharing.set(false)
-                }
+                val shared =
+                    try {
+                        core.shareText(id)
+                    } catch (_: SyncFailure) {
+                        null
+                    } finally {
+                        // Free before the sheet is asked for: a tap once it's shown opens it again.
+                        sharing.set(false)
+                    } ?: return@launch
+                effects.post(MessageEffect.Share(shared.subject, shared.text))
             }
         }
 
@@ -593,25 +592,25 @@ class MessageViewModel
             val id = messageId
             if (!printing.compareAndSet(false, true)) return
             viewModelScope.launch {
-                try {
-                    val document =
-                        try {
-                            core.printDocument(id, ready.remoteAllowed, labels)
-                        } catch (_: SyncFailure) {
-                            null
-                        } ?: return@launch
-                    val parts =
-                        try {
-                            withContext(Dispatchers.IO) { core.inlineParts(id) }
-                        } catch (_: SyncFailure) {
-                            null
-                        }
-                    // The core loads a trusted sender's images itself (`print_document`), so the web view must too.
-                    val remote = ready.remoteAllowed || ready.message.imagesAllowed
-                    effects.post(MessageEffect.Print(document, ready.message.subject, remote, id, parts))
-                } finally {
-                    printing.set(false)
-                }
+                val print =
+                    try {
+                        val document = core.printDocument(id, ready.remoteAllowed, labels) ?: return@launch
+                        val parts =
+                            try {
+                                withContext(Dispatchers.IO) { core.inlineParts(id) }
+                            } catch (_: SyncFailure) {
+                                null
+                            }
+                        // The core loads a trusted sender's images itself (`print_document`), so the web view must too.
+                        val remote = ready.remoteAllowed || ready.message.imagesAllowed
+                        MessageEffect.Print(document, ready.message.subject, remote, id, parts)
+                    } catch (_: SyncFailure) {
+                        return@launch
+                    } finally {
+                        // Free before the job is asked for: a tap once the dialog is shown prints again.
+                        printing.set(false)
+                    }
+                effects.post(print)
             }
         }
 
