@@ -1,6 +1,7 @@
 //! Ids that leave the database are never given to another row (#631, #638,
 //! #651; docs/decisions/0013-account-ids-never-reused.md): messages, folders,
-//! conversations, drafts, outbox entries, rules and queued actions.
+//! conversations, drafts, outbox entries, rules, queued actions and "back
+//! from snooze" notices (#1474).
 
 use mailcrane_store::*;
 use rusqlite::Connection;
@@ -87,6 +88,13 @@ fn a_deleted_top_id_is_never_handed_out_again_in_any_table() -> R {
         "pending_ops",
         "account_id, kind, folder_id, next_attempt_at, created_at",
         "1, 'flag', 1, 0, 0",
+    )?;
+    // #1474: the app posts a "back from snooze" notice under its id.
+    deleted_top_id_isnt_reused(
+        &conn,
+        "snooze_notices",
+        "account_id, message_id_header, woken_at",
+        "1, '<s@example.org>', 0",
     )?;
     Ok(())
 }

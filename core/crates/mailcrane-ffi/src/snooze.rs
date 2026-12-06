@@ -190,6 +190,20 @@ impl SyncEngine {
             .map(|s| s.wake_at)
             .min())
     }
+
+    /// The accounts with work left for the server, in id order: those
+    /// `replay_actions` would find something to do for, such as a queued
+    /// action or a woken snooze whose move back isn't done (#1470). The
+    /// app's background retry replays each of them.
+    pub fn accounts_with_server_work(&self) -> Result<Vec<i64>, SnoozeFailure> {
+        let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
+        Ok(store
+            .accounts_with_server_work()
+            .map_err(|_| SnoozeFailure::Storage)?
+            .into_iter()
+            .map(|a| a.0)
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +330,142 @@ mod tests {
             Ok(())
         );
         assert_eq!(engine.wake_due_snoozes(), Ok(Vec::new()));
+    }
+
+    /// #1470: the background retry replays every account with server work,
+    /// not only the ones its own wake returned.
+    #[test]
+    fn accounts_with_server_work_are_the_woken_and_the_queued() {
+        let (dir, engine, _id) = setup(Some("lunch@example.net"));
+        assert_eq!(engine.accounts_with_server_work(), Ok(Vec::new()));
+        let path = dir.path().join("m.db");
+        let store = Store::open(&path).expect("store");
+        let new_account = |name: &str| {
+            store
+                .insert_account(&NewAccount {
+                    display_name: name.into(),
+                    email: format!("{name}@example.org"),
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 587,
+                    smtp_security: Security::Starttls,
+                    username: format!("{name}@example.org"),
+                })
+                .expect("account")
+        };
+        let snooze = |account: mailcrane_store::AccountId, wake_at: i64| {
+            let id = store
+                .snooze_message(&mailcrane_store::NewSnooze {
+                    account_id: account,
+                    message_id_header: "lunch@example.net".into(),
+                    original_folder_id: None,
+                    hide_message: None,
+                    snapshot_from: None,
+                    wake_at,
+                })
+                .expect("snooze")
+                .expect("not waking");
+            store.finish_snooze(id, true).expect("on the server");
+        };
+        let woken = store.list_accounts().expect("accounts")[0].id;
+        let queued = new_account("bob");
+        let waiting = new_account("carol");
+        // Woken, its move back not done yet, and no queued action.
+        snooze(woken, 1_000);
+        // Still waiting until far in the future: nothing for the server.
+        snooze(waiting, 4_000_000_000);
+        store.take_due_snoozes(2_000).expect("take");
+        let db = rusqlite::Connection::open(&path).expect("db");
+        let queue = |account: mailcrane_store::AccountId| {
+            db.execute(
+                "INSERT INTO folders (account_id, remote_name, display_name) \
+                 VALUES (?1, 'Q' || ?1, 'Q')",
+                [account.0],
+            )
+            .expect("folder");
+            db.execute(
+                "INSERT INTO pending_ops (account_id, kind, folder_id, next_attempt_at, created_at) \
+                 VALUES (?1, 'flag', last_insert_rowid(), 0, 0)",
+                [account.0],
+            )
+            .expect("op");
+        };
+        queue(queued);
+        assert_eq!(
+            engine.accounts_with_server_work(),
+            Ok(vec![woken.0, queued.0])
+        );
+        // An account with both is listed once.
+        queue(woken);
+        assert_eq!(
+            engine.accounts_with_server_work(),
+            Ok(vec![woken.0, queued.0])
+        );
+        // Everything else `replay_actions` counts as left lists the account
+        // too (#1470 review): a snooze still to be carried out, a Sent copy
+        // to save, a changed draft, a folder a move went to that owes its
+        // sync.
+        let to_snooze = new_account("dave");
+        store
+            .snooze_message(&mailcrane_store::NewSnooze {
+                account_id: to_snooze,
+                message_id_header: "lunch@example.net".into(),
+                original_folder_id: None,
+                hide_message: None,
+                snapshot_from: None,
+                wake_at: 4_000_000_000,
+            })
+            .expect("snooze")
+            .expect("not waking");
+        let copy = new_account("erin");
+        db.execute(
+            "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, \
+             message_id_header, state, sent_copy, next_attempt_at, created_at) \
+             VALUES (?1, x'00', 'a', 'b', 'copy@example.net', 'sent', 'pending', 0, 0)",
+            [copy.0],
+        )
+        .expect("outbox");
+        let draft = new_account("frank");
+        db.execute(
+            "INSERT INTO drafts (account_id, message_id_header, dirty, updated_at) \
+             VALUES (?1, 'draft@example.net', 1, 0)",
+            [draft.0],
+        )
+        .expect("draft");
+        let moved = new_account("grace");
+        db.execute(
+            "INSERT INTO folders (account_id, remote_name, display_name) \
+             VALUES (?1, 'Moved', 'Moved')",
+            [moved.0],
+        )
+        .expect("folder");
+        db.execute(
+            "INSERT INTO moved_into_unsynced (folder_id) VALUES (last_insert_rowid())",
+            [],
+        )
+        .expect("moved into");
+        assert_eq!(
+            engine.accounts_with_server_work(),
+            Ok(vec![
+                woken.0,
+                queued.0,
+                to_snooze.0,
+                copy.0,
+                draft.0,
+                moved.0
+            ])
+        );
+        // A clean draft and a Sent copy already saved are nothing to do.
+        db.execute("UPDATE drafts SET dirty = 0", [])
+            .expect("clean");
+        db.execute("UPDATE outbox SET sent_copy = 'saved'", [])
+            .expect("saved");
+        assert_eq!(
+            engine.accounts_with_server_work(),
+            Ok(vec![woken.0, queued.0, to_snooze.0, moved.0])
+        );
     }
 
     #[test]
