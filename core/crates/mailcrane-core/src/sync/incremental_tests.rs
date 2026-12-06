@@ -2324,3 +2324,210 @@ async fn the_old_folders_answers_before_closed_never_reach_the_new_folder() {
         "B matches the server, its own flag included"
     );
 }
+
+/// The first UID of [`big_synced`]'s folder: ten digits, so each UID in a
+/// `VANISHED` list takes 11 bytes with its comma.
+const BIG_BASE: u32 = 1_000_000_000;
+
+/// A folder of `count` messages from UID [`BIG_BASE`] up, all stored, and
+/// synced once more so its mod-sequence is stored. Fetching that many
+/// headers from the fake takes about a minute, so the first sync fetches the
+/// newest one and the rest are stored as copies of it under the server's
+/// UIDs; the compare that follows checks every UID and flag against the
+/// server and stores the mod-sequence, as after a real first sync.
+async fn big_synced(count: u32) -> (FakeImap, Store, AccountId, FolderId) {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(INBOX, Vec::new())
+        .start()
+        .await
+        .expect("fake imap starts");
+    imap.mailbox().set_uidnext(INBOX, BIG_BASE).await;
+    for n in 0..count {
+        imap.mailbox()
+            .deliver(INBOX, raw(usize::try_from(n).expect("fits")))
+            .await;
+    }
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect_flooded(&imap).await;
+    let config = SyncConfig {
+        initial_count: 1,
+        ..SyncConfig::default()
+    };
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, config);
+    syncer.sync_folder(folder).await.expect("first sync");
+    let newest = store
+        .list_messages(folder, 1, 0)
+        .expect("messages")
+        .remove(0)
+        .details;
+    let copies: Vec<_> = server_uids(&imap)
+        .await
+        .into_iter()
+        .map(|uid| {
+            let mut copy = newest.clone();
+            copy.uid = uid;
+            copy
+        })
+        .collect();
+    store.upsert_message_headers(&copies).expect("copies");
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Compare);
+    assert_eq!(stored_uids(&store, folder), server_uids(&imap).await);
+    assert!(stored_modseq(&store, folder).is_some());
+    (imap, store, account, folder)
+}
+
+fn stored_uids(store: &Store, folder: FolderId) -> Vec<u32> {
+    let mut uids = store.list_uids(folder).expect("uids");
+    uids.sort_unstable();
+    uids
+}
+
+async fn server_uids(imap: &FakeImap) -> Vec<u32> {
+    imap.mailbox()
+        .messages(INBOX)
+        .await
+        .iter()
+        .map(|m| m.uid)
+        .collect()
+}
+
+/// Expunges every other message of a [`big_synced`] folder (the first, the
+/// third, ...), so no two gone UIDs are adjacent, and returns how long the
+/// `* VANISHED (EARLIER)` line that lists them is, CRLF included.
+async fn expunge_every_other(imap: &FakeImap, count: u32) -> usize {
+    let gone: Vec<u32> = (0..count).step_by(2).map(|n| BIG_BASE + n).collect();
+    for uid in &gone {
+        imap.mailbox().expunge(INBOX, *uid).await;
+    }
+    let list: Vec<String> = gone.iter().map(u32::to_string).collect();
+    format!("* VANISHED (EARLIER) {}\r\n", list.join(",")).len()
+}
+
+/// #1752: a QRESYNC SELECT whose `VANISHED (EARLIER)` line is over the
+/// 64 KiB line cap (6 500 non-adjacent UIDs, about 70 KiB, after the usual
+/// untagged lines) fails once and forgets the stored mod-sequence; the next
+/// sync compares in windows and catches up, and the one after that uses
+/// QRESYNC again. Before the fix the mod-sequence was kept, so every later
+/// sync sent the same SELECT and failed the same way.
+#[tokio::test]
+async fn a_qresync_vanished_line_over_the_line_cap_falls_back_to_one_compare() {
+    const COUNT: u32 = 13_000;
+    let (imap, store, account, folder) = big_synced(COUNT).await;
+    let line = expunge_every_other(&imap, COUNT).await;
+    assert!(line > 64 * 1024 && line < 72 * 1024, "{line}");
+    let before = stored_uids(&store, folder);
+    let events = Events::default();
+
+    let mut session = connect_flooded(&imap).await;
+    let failed = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_changes(folder)
+    .await;
+    assert!(
+        matches!(failed, Err(SyncError::Imap(ImapError::LineTooLong))),
+        "{failed:?}"
+    );
+    assert_eq!(stored_modseq(&store, folder), None, "forgotten");
+    assert_eq!(stored_uids(&store, folder), before, "nothing applied");
+
+    // A fresh connection, as the pool opens after `LineTooLong`.
+    let mut session = connect_flooded(&imap).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Compare);
+    assert_eq!(stored_uids(&store, folder), server_uids(&imap).await);
+    assert!(stored_modseq(&store, folder).is_some(), "stored again");
+
+    imap.mailbox().add_flag(INBOX, BIG_BASE + 1, FLAGGED).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Qresync);
+    assert_eq!(stored_uids(&store, folder), server_uids(&imap).await);
+}
+
+/// #1752: a `VANISHED (EARLIER)` line just under the line cap is read as
+/// usual: its UIDs are removed and the mod-sequence is kept.
+#[tokio::test]
+async fn a_qresync_vanished_line_just_under_the_line_cap_syncs_as_usual() {
+    const COUNT: u32 = 11_900;
+    let (imap, store, account, folder) = big_synced(COUNT).await;
+    let line = expunge_every_other(&imap, COUNT).await;
+    assert!(line > 63 * 1024 && line < 64 * 1024, "{line}");
+    let events = Events::default();
+
+    let mut session = connect_flooded(&imap).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Qresync);
+    assert_eq!(stored_uids(&store, folder), server_uids(&imap).await);
+    assert_eq!(
+        stored_modseq(&store, folder),
+        imap.mailbox()
+            .highest_modseq(INBOX)
+            .await
+            .and_then(|m| i64::try_from(m).ok())
+    );
+}
+
+/// #1752: a QRESYNC SELECT that fails for another reason (an answer that
+/// isn't IMAP, a refusal) keeps the stored mod-sequence, so the next sync
+/// uses QRESYNC again.
+#[tokio::test]
+async fn a_qresync_select_failing_otherwise_keeps_the_modseq() {
+    let cases = [
+        Fault::MalformedReplyOnce("(QRESYNC".into()),
+        Fault::RefuseCommand {
+            folder: None,
+            text: "(QRESYNC".into(),
+        },
+    ];
+    for fault in cases {
+        let imap = fake(10, None, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        let modseq = stored_modseq(&store, folder);
+        assert!(modseq.is_some(), "{fault:?}");
+        imap.mailbox().add_flag(INBOX, 2, FLAGGED).await;
+        let before = store_state(&store, folder);
+
+        let faulty = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .mailbox(imap.mailbox())
+            .fault(fault.clone())
+            .start()
+            .await
+            .expect("faulty imap starts");
+        let mut broken = connect(&faulty).await;
+        let failed =
+            FolderSyncer::new(&store, &mut broken, &events, account, SyncConfig::default())
+                .sync_changes(folder)
+                .await;
+        assert!(
+            matches!(
+                failed,
+                Err(SyncError::Imap(
+                    ImapError::Protocol | ImapError::CommandFailed
+                ))
+            ),
+            "{fault:?}: {failed:?}"
+        );
+        assert_eq!(stored_modseq(&store, folder), modseq, "{fault:?}: kept");
+        assert_eq!(store_state(&store, folder), before, "{fault:?}");
+
+        let mut session = connect(&imap).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Qresync, "{fault:?}");
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{fault:?}"
+        );
+    }
+}
