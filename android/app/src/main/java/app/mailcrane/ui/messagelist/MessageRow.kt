@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
@@ -39,6 +40,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.mailcrane.R
@@ -184,31 +186,21 @@ fun MessageRow(
             }
         }
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            SenderDateLine(
+                sender = sender,
+                date = date,
+                unread = unread,
                 // In the Unified Inbox, which account it came to (M4-01); on the picture when there is one.
-                if (showAccount && !comfortable) {
-                    Box(Modifier.padding(end = 6.dp)) {
-                        app.mailcrane.ui.components
-                            .AccountDot(message.accountColor.toInt(), size = dotSize)
-                    }
-                }
-                Text(
-                    text = sender,
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = weight,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = date,
-                    modifier = Modifier.padding(start = 8.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = weight,
-                    color = if (unread) colors.primary else colors.onSurfaceVariant,
-                    maxLines = 1,
-                )
-            }
+                accountDot =
+                    if (showAccount && !comfortable) {
+                        {
+                            app.mailcrane.ui.components
+                                .AccountDot(message.accountColor.toInt(), size = dotSize)
+                        }
+                    } else {
+                        null
+                    },
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val subjectLine =
                     if (comfortable || message.snippet.isBlank()) {
@@ -272,6 +264,92 @@ fun MessageRow(
         }
     }
 }
+
+/**
+ * A row's sender and date (#1485). They share a line, the date at the end, when the sender then keeps at least its
+ * own width or half the line, whichever is less. Otherwise (a long conversation date at 200 % text) the date moves
+ * under the sender, start-aligned, and may wrap to two lines rather than be cut. The sender is one line with an
+ * ellipsis either way. Decided at each measure, so a font scale change takes effect at once.
+ */
+@Composable
+internal fun SenderDateLine(
+    sender: String,
+    date: String,
+    unread: Boolean,
+    modifier: Modifier = Modifier,
+    accountDot: (@Composable () -> Unit)? = null,
+) {
+    val weight = if (unread) FontWeight.Bold else FontWeight.Normal
+    val colors = MaterialTheme.colorScheme
+    Layout(
+        contents =
+            listOf(
+                {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (accountDot != null) {
+                            Box(Modifier.padding(end = 6.dp)) { accountDot() }
+                        }
+                        Text(
+                            text = sender,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = weight,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
+                {
+                    Text(
+                        text = date,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = weight,
+                        color = if (unread) colors.primary else colors.onSurfaceVariant,
+                        maxLines = 2,
+                    )
+                },
+            ),
+        modifier = modifier,
+    ) { (senderMeasurables, dateMeasurables), constraints ->
+        val senderMeasurable = senderMeasurables.first()
+        val dateMeasurable = dateMeasurables.first()
+        val gap = SENDER_DATE_GAP.roundToPx()
+        val senderWidth = senderMeasurable.maxIntrinsicWidth(Constraints.Infinity)
+        val dateWidth = if (date.isEmpty()) 0 else dateMeasurable.maxIntrinsicWidth(Constraints.Infinity)
+        val width =
+            if (constraints.hasBoundedWidth) constraints.maxWidth else senderWidth + gap + dateWidth
+        val oneLine = sharesALine(width, senderWidth, dateWidth, gap)
+        if (oneLine) {
+            val datePlaceable = dateMeasurable.measure(Constraints(maxWidth = dateWidth.coerceAtMost(width)))
+            val room = (width - datePlaceable.width - if (dateWidth > 0) gap else 0).coerceAtLeast(0)
+            val senderPlaceable = senderMeasurable.measure(Constraints(maxWidth = room))
+            val height = maxOf(senderPlaceable.height, datePlaceable.height)
+            layout(width, height) {
+                senderPlaceable.placeRelative(0, (height - senderPlaceable.height) / 2)
+                datePlaceable.placeRelative(width - datePlaceable.width, (height - datePlaceable.height) / 2)
+            }
+        } else {
+            val senderPlaceable = senderMeasurable.measure(Constraints(maxWidth = width))
+            val datePlaceable = dateMeasurable.measure(Constraints(maxWidth = width))
+            layout(width, senderPlaceable.height + datePlaceable.height) {
+                senderPlaceable.placeRelative(0, 0)
+                datePlaceable.placeRelative(0, senderPlaceable.height)
+            }
+        }
+    }
+}
+
+/**
+ * Whether a sender [senderWidth] wide and a date [dateWidth] wide share a line [width] wide with [gap] between them
+ * (#1485): yes when the date is empty, or when the sender's room is at least its own width or half the line.
+ */
+internal fun sharesALine(
+    width: Int,
+    senderWidth: Int,
+    dateWidth: Int,
+    gap: Int,
+): Boolean = dateWidth == 0 || width - dateWidth - gap >= minOf(senderWidth, width / 2)
+
+private val SENDER_DATE_GAP = 8.dp
 
 /** The Unified Inbox account dot on a picture: its size, the surface ring around it, and how far it sits out. */
 private val CORNER_DOT = 10.dp

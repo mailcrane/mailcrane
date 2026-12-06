@@ -95,6 +95,7 @@ import app.mailcrane.ui.components.colourFlagName
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.folders.AddressText
 import app.mailcrane.ui.messagelist.HandedNotice
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.HandedUndoOffers
@@ -792,7 +793,7 @@ private fun Results(
 /** Filter chips under the search field (M4-21). Each one edits the query text, so typed filters show here too. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SearchChips(
+internal fun SearchChips(
     filters: SearchFilters,
     actions: SearchChipActions,
 ) {
@@ -902,7 +903,7 @@ private fun SearchChips(
                     actions.accounts.forEach { account ->
                         DropdownMenuItem(
                             leadingIcon = { AccountDot(account.color.toInt()) },
-                            text = { Text(account.email, maxLines = 1) },
+                            text = { AddressText(account.email) },
                             onClick = {
                                 pickingAccount = false
                                 actions.onAccount(account.email)
