@@ -12,6 +12,9 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
@@ -142,6 +145,35 @@ class SwipeA11yTest {
 
         run(read, string(R.string.message_archive))
         assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
+    }
+
+    @Test
+    fun aRowSwipedAwayOffersNoActionsUntilItIsBack() {
+        // #1459 review: a row swiped away to delete waits for the list to drop it; touch can't swipe it
+        // again, and TalkBack can't run its actions again either.
+        showList(right = SwipeAction.ARCHIVE, left = SwipeAction.DELETE)
+        val before = focused("Sender 2")
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("Subject 2", useUnmergedTree = true).performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertEquals(listOf(2L to SwipeAction.DELETE), swiped)
+        assertEquals("none while it is away", emptyList<String>(), labels(focused("Sender 2")))
+        compose.runOnIdle {
+            val stale =
+                before.config[SemanticsActions.CustomActions].single {
+                    it.label ==
+                        string(R.string.message_delete)
+                }
+            assertFalse("an action held from before doesn't run", stale.action())
+        }
+        assertEquals(listOf(2L to SwipeAction.DELETE), swiped)
+
+        // The list kept it (the delete failed): back in place, with its actions.
+        compose.mainClock.advanceTimeBy(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
+        assertEquals(
+            listOf(string(R.string.message_archive), string(R.string.message_delete)),
+            labels(focused("Sender 2")),
+        )
     }
 
     @Test

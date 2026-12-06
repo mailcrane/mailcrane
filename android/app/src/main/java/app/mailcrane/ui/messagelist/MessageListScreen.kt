@@ -842,7 +842,7 @@ internal const val SWIPE_REMOVE_TIMEOUT_MS = 3_000L
  * A row that runs the swipe settings' actions, with the same actions in TalkBack's actions menu. [content]
  * gets them and puts them on the row's own node, the one TalkBack focuses (its click, or for Settings'
  * sample its description), with [swipeActions] or in one list with its other actions: on this wrapper,
- * which TalkBack never focuses, nobody could reach them (#1459). The list
+ * which TalkBack never focuses, nobody could reach them (#1459). A row that isn't at rest offers none. The list
  * changes when the core says so, never by itself. A row swiped to archive or delete stays swiped away until
  * then, and the rows below close the gap ([animateItem]); it used to spring back first and then vanish in
  * one frame (#341). If the list keeps it (the action failed), it comes back after [SWIPE_REMOVE_TIMEOUT_MS].
@@ -903,17 +903,21 @@ internal fun SwipeableRow(
     val currentKeepAway by rememberUpdatedState(keepAway)
     val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
     // Kept while the labels are, so [content] gets the same list and an unchanged row skips
-    // recomposing; each action calls the latest handler.
+    // recomposing; each action calls the latest handler. Like a swipe (gesturesEnabled below), only a row
+    // at rest runs one: a row swiped away to archive or delete, waiting for the list to drop it or for its
+    // question's answer, would otherwise run it a second time (#1459 review).
     val actions =
-        remember(offered) {
+        remember(offered, state) {
             offered.map { (startToEnd, action, label) ->
                 CustomAccessibilityAction(label) {
+                    if (state.settledValue != SwipeToDismissBoxValue.Settled) return@CustomAccessibilityAction false
                     val toward = currentOnSwipeToward
                     if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                     true
                 }
             }
         }
+    val atRest = state.settledValue == SwipeToDismissBoxValue.Settled
     val onDismiss: (SwipeToDismissBoxValue) -> Unit =
         remember(state, scope) {
             { value ->
@@ -953,7 +957,7 @@ internal fun SwipeableRow(
             SwipeBackground(action, state.dismissDirection)
         },
     ) {
-        Surface(color = MaterialTheme.colorScheme.surface) { content(actions) }
+        Surface(color = MaterialTheme.colorScheme.surface) { content(if (atRest) actions else emptyList()) }
     }
 }
 
