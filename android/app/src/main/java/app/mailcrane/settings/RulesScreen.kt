@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -58,7 +59,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
@@ -700,12 +700,12 @@ internal fun RulesList(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             MailcraneTopBar(
-                title = {
-                    // Which account's rules these are (#500): "this account only" rules are saved to it.
-                    Column {
-                        // The screen's heading for TalkBack (#1106: found by A11yScreensTest).
-                        Text(stringResource(R.string.rules_title), modifier = Modifier.semantics { heading() })
-                        accountName?.let {
+                // The screen's heading for TalkBack (#1106: found by A11yScreensTest).
+                title = stringResource(R.string.rules_title),
+                // Which account's rules these are (#500): "this account only" rules are saved to it.
+                subtitle =
+                    accountName?.let {
+                        {
                             Text(
                                 text = it,
                                 style = MaterialTheme.typography.bodySmall,
@@ -715,8 +715,7 @@ internal fun RulesList(
                                 modifier = Modifier.testTag("rules-account"),
                             )
                         }
-                    }
-                },
+                    },
                 subtitleStyle = accountName?.let { MaterialTheme.typography.bodySmall },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -881,13 +880,9 @@ internal fun RuleEditor(
         snackbarHost = { snackbar?.let { SnackbarHost(it) } },
         topBar = {
             MailcraneTopBar(
-                title = {
-                    Text(
-                        stringResource(if (draft.id == null) R.string.rules_new else R.string.rules_edit),
-                        // The screen's heading for TalkBack (M6-01, #1048).
-                        modifier = Modifier.semantics { heading() },
-                    )
-                },
+                // The screen's heading for TalkBack (M6-01, #1048), whole on a line of its own when it doesn't fit
+                // beside Cancel and Save (#1379).
+                title = stringResource(if (draft.id == null) R.string.rules_new else R.string.rules_edit),
                 navigationIcon = { TextButton(onClick = onCancel) { Text(stringResource(R.string.rules_cancel)) } },
                 actions = {
                     TextButton(onClick = {
@@ -917,7 +912,9 @@ internal fun RuleEditor(
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(stringResource(R.string.rules_when), style = MaterialTheme.typography.titleSmall)
-            Row {
+            // One choice per line, as every radio list: side by side, the second got only what the first left, and
+            // at large text "Any of these" broke letter by letter (#1379).
+            Column(Modifier.selectableGroup()) {
                 Choice(
                     stringResource(R.string.rules_match_all),
                     draft.matchAll,
@@ -1052,6 +1049,7 @@ private fun Choice(
         verticalAlignment = Alignment.CenterVertically,
         modifier =
             Modifier
+                .fillMaxWidth()
                 .selectable(
                     selected = selected,
                     onClick = onClick,
@@ -1060,7 +1058,8 @@ private fun Choice(
                 .padding(end = 16.dp),
     ) {
         RadioButton(selected = selected, onClick = null)
-        Text(label)
+        // The rest of the line, so a long label wraps between words (#1379).
+        Text(label, Modifier.weight(1f))
     }
 }
 
