@@ -118,8 +118,12 @@ class SnoozeWorkManagerTest {
         assertEquals(listOf("replay 1"), core.calls.filter { it.startsWith("replay") })
 
         driver.setAllConstraintsMet(replay.id)
-        // Its first run failed and asked for a retry: it runs again after its back-off.
-        if (infos(REPLAY).single().state == WorkInfo.State.ENQUEUED) driver.setInitialDelayMet(replay.id)
+        // Its first run failed and asked for a retry: it waits again, backed off and for the network.
+        val retried = infos(REPLAY).single()
+        assertEquals(WorkInfo.State.ENQUEUED, retried.state)
+        assertEquals(1, retried.runAttemptCount)
+        // TestScheduler forgets met constraints once a run starts, so the retry needs them met again.
+        driver.setAllConstraintsMet(replay.id)
         val done = infos(REPLAY).single()
         assertEquals(WorkInfo.State.SUCCEEDED, done.state)
         assertEquals(listOf("replay 1", "replay 1", "replay 1"), core.calls.filter { it.startsWith("replay") })
@@ -135,7 +139,9 @@ class SnoozeWorkManagerTest {
         failFirstReplays(1)
         runWakeJob()
 
-        assertTrue(infos(WAKE).all { it.state == WorkInfo.State.CANCELLED })
+        // No wake is left waiting (the cancelled job itself may show as cancelled or as finished).
+        val wakes = infos(WAKE).map { it.state }
+        assertTrue("wake jobs $wakes", wakes.none { it == WorkInfo.State.ENQUEUED || it == WorkInfo.State.BLOCKED })
         val replay = infos(REPLAY).single()
         assertEquals(WorkInfo.State.ENQUEUED, replay.state)
         driver.setAllConstraintsMet(replay.id)
