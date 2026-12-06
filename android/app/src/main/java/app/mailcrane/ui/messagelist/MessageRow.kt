@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -38,11 +39,12 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.text.BidiFormatter
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.MessageSummary
@@ -50,6 +52,8 @@ import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.SenderAvatar
 import app.mailcrane.ui.components.colourFlagNames
+import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.withoutBidiControls
 import app.mailcrane.ui.theme.LocalMailboxDensity
 import java.time.DateTimeException
 import java.time.Instant
@@ -134,6 +138,15 @@ fun MessageRow(
             }
         }
     val hasPreview = comfortable && message.snippet.isNotBlank()
+    // An isolated address doesn't count for the line's direction, so a line it leads takes the layout's: it stays on
+    // the start side, as in the rows around it, even before an RTL preview in an LTR layout (#1728). A preview
+    // alone keeps the direction of its own text, as before.
+    val previewDirection =
+        when {
+            account == null -> TextDirection.Unspecified
+            LocalLayoutDirection.current == LayoutDirection.Rtl -> TextDirection.Rtl
+            else -> TextDirection.Ltr
+        }
     val subjectAccount = account.takeIf { !hasPreview }
     val accountTemplate = stringResource(R.string.message_row_account_preview)
     val accountAndPreview =
@@ -320,7 +333,7 @@ fun MessageRow(
                 // Ellipsised at the end: a long address at large text cuts the preview, never the date's line.
                 Text(
                     text = previewLine,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(textDirection = previewDirection),
                     color = colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -360,15 +373,16 @@ internal fun accountLabels(accounts: List<AccountSummary>): Map<Long, String> = 
 
 /**
  * The account's address as a row shows and reads it (#1420): only where the row marks its account ([showAccount])
- * and the address is known. [BidiFormatter.unicodeWrap] wraps a right-to-left address in a directional embedding
- * and adds a mark after it, so it can't reorder the text that follows. It is an embedding, not an isolate; #1706's
- * `ltrIsolate()` replaces it (#1728).
+ * and the address is known. It is in a left-to-right isolate ([ltrIsolate]: LRI … PDI), as other addresses are
+ * (#1449): an address reads left to right in any layout, and the isolate keeps its order apart from the preview or
+ * subject beside it, which an embedding would not (#1728).
  */
 internal fun shownAccount(
     accountLabel: String?,
     showAccount: Boolean,
 ): String? =
-    accountLabel?.takeIf { showAccount && it.isNotBlank() }?.let { BidiFormatter.getInstance().unicodeWrap(it) }
+    // Blank once its bidi controls are gone, which ltrIsolate drops: no empty isolate before " · ".
+    accountLabel?.takeIf { showAccount && withoutBidiControls(it).isNotBlank() }?.let(::ltrIsolate)
 
 /** The sender's name, else their address, else "Unknown sender". */
 internal fun senderLabel(
@@ -381,7 +395,8 @@ internal fun senderLabel(
 
 /**
  * What TalkBack reads, e.g. "Unread. From Ana. Subject: Lunch. 10:42. Has attachment.", led by "Selected.".
- * In All inboxes [accountLabel] adds "Account ana@example.org." before a conversation's count (#1420).
+ * In All inboxes [accountLabel] adds "Account ana@example.org." before a conversation's count (#1420). The row passes
+ * it as [shownAccount] gives it, in an LTR isolate, so the description holds U+2066 and U+2069 around it (#1728).
  */
 internal fun rowDescription(
     message: MessageSummary,
