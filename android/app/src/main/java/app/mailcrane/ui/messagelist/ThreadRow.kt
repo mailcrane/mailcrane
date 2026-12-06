@@ -72,4 +72,4 @@ internal fun ThreadRow(
 internal fun isCurrentThread(
     thread: ThreadSummary,
     openMessageIds: Set<Long>,
-): Boolean = thread.messageCount == 1u && thread.newestMessageId in openMessageIds
+): Boolean = thread.messageCount <= 1u && thread.newestMessageId in openMessageIds

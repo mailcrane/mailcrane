@@ -29,12 +29,15 @@ import app.mailcrane.core.ThreadSummary
 import app.mailcrane.ui.MailLayout
 import app.mailcrane.ui.conversation.ConversationContent
 import app.mailcrane.ui.folders.markedMessages
+import app.mailcrane.ui.folders.rememberMarkedMessages
 import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.search.SearchContent
 import app.mailcrane.ui.search.SearchState
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -230,6 +233,31 @@ class CurrentRowTest {
         assertEquals(setOf(5L, 4L), markedMessages(MailLayout.TWO_PANES, 5, 4))
         assertEquals(setOf(4L), markedMessages(MailLayout.THREE_PANES, null, 4))
         assertTrue(markedMessages(MailLayout.TWO_PANES, null, null).isEmpty())
+    }
+
+    @Test
+    fun theMarkedSetStaysTheSameAcrossRecompositions() {
+        // #1768 review: a new set on each recomposition (the outbox counts down every second) redraws the list.
+        var tick by mutableStateOf(0)
+        val sets = mutableListOf<Set<Long>>()
+        compose.setContent {
+            // Read here, so a new tick recomposes this content as the outbox's countdown does.
+            if (tick >= 0) sets += rememberMarkedMessages(MailLayout.TWO_PANES, 5, 4)
+        }
+        compose.runOnIdle { tick = 1 }
+        compose.waitForIdle()
+        assertEquals(2, sets.size)
+        assertSame(sets[0], sets[1])
+    }
+
+    @Test
+    fun aThreadMarksAsOneMessageTheWayTheRestOfTheListCountsIt() {
+        // #1768 review: `<= 1u`, as everywhere else that asks whether a thread is a single message.
+        val one = ThreadSummary(4, "Hi", listOf("Ana"), 1u, 1u, 1_000, false, false, 4)
+        assertTrue(isCurrentThread(one, setOf(4L)))
+        assertTrue(isCurrentThread(one.copy(messageCount = 0u), setOf(4L)))
+        assertFalse(isCurrentThread(one.copy(messageCount = 2u), setOf(4L)))
+        assertFalse(isCurrentThread(one, setOf(5L)))
     }
 
     /**

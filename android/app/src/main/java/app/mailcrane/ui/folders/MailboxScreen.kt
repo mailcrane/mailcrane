@@ -514,7 +514,7 @@ fun MailboxScreen(
             }
             val list: @Composable () -> Unit = {
                 val thread = openThread
-                val openMessageIds = markedMessages(layout, shownId, messageId)
+                val openMessageIds = rememberMarkedMessages(layout, shownId, messageId)
                 when {
                     layout != MailLayout.ONE_PANE && showSearch ->
                         saved.SaveableStateProvider(SEARCH_KEY) {
@@ -679,6 +679,17 @@ internal fun markedMessages(
     shownId: Long?,
     messageId: Long?,
 ): Set<Long> = if (layout == MailLayout.ONE_PANE) emptySet() else setOfNotNull(shownId, messageId)
+
+/**
+ * [markedMessages], the same set until one of its inputs changes (#1768 review): a new one on every recomposition
+ * (the outbox's countdown recomposes the mailbox each second) redraws every row of the list with it.
+ */
+@Composable
+internal fun rememberMarkedMessages(
+    layout: MailLayout,
+    shownId: Long?,
+    messageId: Long?,
+): Set<Long> = remember(layout, shownId, messageId) { markedMessages(layout, shownId, messageId) }
 
 /** The key of the search results' saved state; there is one search at a time (#1312). */
 private const val SEARCH_KEY = "search"
