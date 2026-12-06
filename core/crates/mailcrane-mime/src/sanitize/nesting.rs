@@ -4878,14 +4878,23 @@ mod tests {
             ("<div><a><b><div><a><button></b></div><nobr>", 4),
             ("<div><b><div><p></b></div>", 4),
             ("<div><i><div><li></i></div>", 4),
-            ("<font color=x><a><div></font><select><svg></a><foreignobject><input>", 3),
+            (
+                "<font color=x><a><div></font><select><svg></a><foreignobject><input>",
+                3,
+            ),
             ("<select><a><b><div><button><a></b><svg></b><input>", 6),
-            ("<div><button><font color=x><a><div></font><select><a><input></div><math>", 6),
+            (
+                "<div><button><font color=x><a><div></font><select><a><input></div><math>",
+                6,
+            ),
             ("<nobr><b><button><nobr><select><math></b><select><mi>x", 0),
             // A `<nobr>` over an inert entry and a newer pending copy, in
             // an integration point and out of one.
             ("<b><nobr><div></b><p><nobr></p><math><mi><nobr><span>", 8),
-            ("<b><nobr><div></b><p><nobr></p><svg><foreignObject><nobr><span>", 8),
+            (
+                "<b><nobr><div></b><p><nobr></p><svg><foreignObject><nobr><span>",
+                8,
+            ),
             ("<b><nobr><div></b><p><nobr></p><nobr><span>", 8),
             ("<p><nobr></p><b><nobr><div></b><math><mi><nobr><span>", 8),
         ] {
