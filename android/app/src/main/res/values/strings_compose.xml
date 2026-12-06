@@ -51,6 +51,18 @@
     <string name="compose_attach_refused_duplicate">%1$s: already attached</string>
     <!-- Content description of the close button on the notice about files that weren't attached (#1315). -->
     <string name="compose_attach_refused_dismiss">Dismiss notice</string>
+    <!-- What an Outbox row's buttons act on, in their spoken names: %1$s is the subject shown in the row (or "(no subject)"), %2$s its recipients as typed (#1440). -->
+    <string name="outbox_row_name">%1$s to %2$s</string>
+    <!-- The same for a message with no recipients: %1$s is the subject shown in the row (#1440). -->
+    <string name="outbox_row_name_no_to" translatable="false">%1$s</string>
+    <!-- Spoken name of an Outbox row's Retry button: %1$s is outbox_row_name, the message it retries (#1440). -->
+    <string name="outbox_retry_named">Retry %1$s</string>
+    <!-- Spoken name of an Outbox row's Send now button: %1$s is outbox_row_name, the message it sends (#1440). -->
+    <string name="outbox_send_now_named">Send now %1$s</string>
+    <!-- Spoken name of an Outbox row's Edit button: %1$s is outbox_row_name, the message it opens (#1440). -->
+    <string name="outbox_edit_named">Edit %1$s</string>
+    <!-- Spoken name of an Outbox row's Delete button: %1$s is outbox_row_name, the message it deletes (#1440). -->
+    <string name="outbox_delete_named">Delete %1$s</string>
     <!-- Mailbox strip while the background sender uploads this account's mail; opens the Outbox on tap (#1314). -->
     <plurals name="outbox_sending_strip">
         <item quantity="one">Sending %d message…</item>
