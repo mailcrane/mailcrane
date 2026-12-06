@@ -138,6 +138,21 @@ interface MailboxCore {
         limit: Int,
     ): List<MessageSummary> = emptyList()
 
+    /**
+     * The drafts saved on this device that match [query] (#1300): [accountId]'s, or every account's for null. Ones
+     * whose server copy is one of [shownIds] (the message results) are left out. `from:` matches the name and address a
+     * draft goes out with; `in:` keeps drafts when it names the Drafts folder's role or part of its name (`in:drafts`,
+     * `in:Entwürfe`), and `has:attachment` those with files; a query with a filter a draft can't meet (`is:`, `label:`,
+     * dates, any other `in:`) finds none. Most recently changed first.
+     * @throws SyncFailure
+     */
+    suspend fun searchDrafts(
+        accountId: Long?,
+        query: String,
+        shownIds: List<Long>,
+        limit: Int,
+    ): List<DraftSearchResult> = emptyList()
+
     /** The filters [query] uses, for the search chips (M4-21). Pure and quick: no I/O. */
     fun searchFilters(query: String): SearchFilters = NO_FILTERS
 
@@ -307,6 +322,7 @@ class UniffiMailboxCore(
     MessageCore,
     LiveUpdatesEngine,
     AccountRemoval,
+    AccountServers,
     NotificationsCore,
     JmapPushCore {
     private val hub = EventHub()
@@ -616,6 +632,16 @@ class UniffiMailboxCore(
         limit: Int,
     ): List<MessageSummary> = withContext(io) { searchAllAccounts(dbPath, query, limit.coerceAtLeast(0).toUInt()) }
 
+    override suspend fun searchDrafts(
+        accountId: Long?,
+        query: String,
+        shownIds: List<Long>,
+        limit: Int,
+    ): List<DraftSearchResult> =
+        withContext(io) {
+            app.mailcrane.core.searchDrafts(dbPath, accountId, query, shownIds, limit.coerceAtLeast(0).toUInt())
+        }
+
     override fun searchFilters(query: String): SearchFilters = app.mailcrane.core.searchFilters(query)
 
     override fun searchWithFlag(
@@ -806,6 +832,14 @@ class UniffiMailboxCore(
         }
 
     override fun stop(accountId: Long) = engine.stopLiveUpdates(accountId)
+
+    // Checked, then saved while the account's syncs wait; only its connections move (#1460).
+    override suspend fun updateServers(
+        accountId: Long,
+        incoming: ServerConfig,
+        outgoing: ServerConfig,
+        password: String?,
+    ) = withContext(io) { engine.updateAccountServers(accountId, incoming, outgoing, password) }
 
     // Stops the account's live updates and closes its connections, then removes it (#1452).
     override suspend fun remove(accountId: Long) = withContext(io) { engine.removeAccount(accountId) }

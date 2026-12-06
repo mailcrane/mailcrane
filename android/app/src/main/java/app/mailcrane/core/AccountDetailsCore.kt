@@ -18,6 +18,12 @@ interface AccountDetailsCore {
      * goes anyway. @throws OutboxFailure
      */
     suspend fun unsentCount(accountId: Long): Int
+
+    /** The usual port for [protocol] with [security]: IMAP 993/143, SMTP 465/587. */
+    fun defaultPort(
+        protocol: MailServer,
+        security: ConnectionSecurity,
+    ): Int = throw UnsupportedOperationException()
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -30,4 +36,12 @@ class UniffiAccountDetailsCore(
 
     override suspend fun unsentCount(accountId: Long): Int =
         withContext(io) { outboxUnsentCount(dbPath, accountId).toInt() }
+
+    override fun defaultPort(
+        protocol: MailServer,
+        security: ConnectionSecurity,
+    ): Int =
+        app.mailcrane.core
+            .defaultPort(protocol, security)
+            .toInt()
 }
