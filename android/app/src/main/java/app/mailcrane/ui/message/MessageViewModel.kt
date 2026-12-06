@@ -389,6 +389,21 @@ class MessageViewModel
         // ticks run on IO threads and could otherwise reach the core in either order.
         private val colourOrder = Mutex()
 
+        /** A message's inline images by Content-ID, and the open of it they were read for (#1377). */
+        private class InlineParts(
+            val messageId: Long,
+            val open: Long,
+            val parts: Map<String, InlinePart>,
+        )
+
+        /** Held while the core reads the inline images, so parallel requests read them once. */
+        private val inlineLoad = Any()
+
+        private val inlineParts = AtomicReference<InlineParts?>(null)
+
+        /** Counts reloads and closes: images read before one are never kept after it. */
+        private val inlineOpen = AtomicLong()
+
         init {
             // Shows where a follow found it before, at once (#1120), and checks again.
             reload()
@@ -1031,21 +1046,6 @@ class MessageViewModel
         fun dismissLinkPreview() {
             _linkPreview.value = null
         }
-
-        /** A message's inline images by Content-ID, and the open of it they were read for (#1377). */
-        private class InlineParts(
-            val messageId: Long,
-            val open: Long,
-            val parts: Map<String, InlinePart>,
-        )
-
-        /** Held while the core reads the inline images, so parallel requests read them once. */
-        private val inlineLoad = Any()
-
-        private val inlineParts = AtomicReference<InlineParts?>(null)
-
-        /** Counts reloads and closes: images read before one are never kept after it. */
-        private val inlineOpen = AtomicLong()
 
         /**
          * Serves `mailcrane-cid:` images. Called on the web view's background threads, several at once: the first
