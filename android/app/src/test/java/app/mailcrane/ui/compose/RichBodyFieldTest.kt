@@ -28,6 +28,7 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.text.TextRange
+import app.mailcrane.ui.components.AfterATap
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,19 +76,6 @@ class RichBodyFieldTest {
                     )
                 }
             }
-        }
-    }
-
-    /**
-     * Touch mode as after a tap on a device, which the test's own view never enters: buttons and chips can't take
-     * focus until something asks for keyboard mode.
-     */
-    private class AfterATap : InputModeManager {
-        override var inputMode by mutableStateOf(InputMode.Touch)
-
-        override fun requestInputMode(inputMode: InputMode): Boolean {
-            this.inputMode = inputMode
-            return true
         }
     }
 
