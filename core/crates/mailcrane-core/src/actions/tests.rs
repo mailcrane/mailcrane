@@ -2537,7 +2537,6 @@ async fn action_in_a_deleted_folder_fails_with_not_found_and_drops_the_folder() 
             SyncConfig::default(),
         );
         syncer.sync_folder(work).await.expect("sync");
-        drop(syncer);
         session.logout().await;
     }
     let ids: Vec<MessageId> = s
