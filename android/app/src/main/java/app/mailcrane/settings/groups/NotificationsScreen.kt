@@ -21,6 +21,8 @@ import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.accountName
 import app.mailcrane.settings.openNotificationSettings
 import app.mailcrane.settings.showsAddressApart
+import app.mailcrane.ui.text.ltrDirection
+import app.mailcrane.ui.text.ownDirection
 
 /**
  * Notifications (#774): the notification switches, then sound and vibration for each account (#1503): one row per
@@ -41,7 +43,7 @@ internal fun NotificationsScreen(
 
 /** The header and one row per account, or the no-account line. */
 @Composable
-private fun AccountNotificationRows(accounts: List<AccountSummary>) {
+internal fun AccountNotificationRows(accounts: List<AccountSummary>) {
     if (accounts.isEmpty()) {
         Text(
             text = stringResource(R.string.settings_notifications_no_accounts),
@@ -62,11 +64,18 @@ private fun AccountNotificationRows(accounts: List<AccountSummary>) {
         // Keyed by account, so a row's press and ripple state follows its account when the list changes.
         key(account.id) {
             ListItem(
-                headlineContent = { Text(accountName(account), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                headlineContent = {
+                    Text(
+                        accountName(account),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = if (showsAddressApart(account)) ownDirection() else ltrDirection(),
+                    )
+                },
                 // The address tells apart accounts with one name, and a name posing as another account (#1503).
                 supportingContent =
                     if (showsAddressApart(account)) {
-                        { Text(account.email, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        { Text(account.email, maxLines = 1, overflow = TextOverflow.Ellipsis, style = ltrDirection()) }
                     } else {
                         null
                     },

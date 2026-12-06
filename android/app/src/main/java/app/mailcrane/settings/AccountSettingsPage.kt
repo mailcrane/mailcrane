@@ -65,6 +65,7 @@ import app.mailcrane.ui.account.SignInAgainViewModel
 import app.mailcrane.ui.account.UpdatePasswordDialog
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.text.isolate
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -232,7 +233,7 @@ internal fun AccountSettingsPage(
             val lost = removeWarning(account.id)
             AlertDialog(
                 onDismissRequest = { confirmRemove = false },
-                title = { Text(stringResource(R.string.accounts_remove_title, account.email)) },
+                title = { Text(stringResource(R.string.accounts_remove_title, isolate(account.email))) },
                 text = {
                     Column {
                         Text(stringResource(R.string.accounts_remove_text))

@@ -58,23 +58,23 @@ class MessageMovedTest {
     fun movedToTrashNamesTrashAndGoesToItsList() {
         val opened = mutableListOf<Long>()
         show(SyncErrorKind.MESSAGE_IN_TRASH, 6, opened)
-        compose.onNodeWithText("This message was moved to Trash.").assertIsDisplayed()
-        compose.onNodeWithText("Go to Trash").performClick()
+        compose.onNodeWithText("This message was moved to \u2068Trash\u2069.").assertIsDisplayed()
+        compose.onNodeWithText("Go to \u2068Trash\u2069").performClick()
         assertEquals(listOf(6L), opened)
     }
 
     @Test
     fun movedToSpamSaysSo() {
         show(SyncErrorKind.MESSAGE_IN_SPAM, 7, mutableListOf())
-        compose.onNodeWithText("This message was marked as spam and moved to Spam.").assertIsDisplayed()
+        compose.onNodeWithText("This message was marked as spam and moved to \u2068Spam\u2069.").assertIsDisplayed()
     }
 
     @Test
     fun movedToAFolderItCantBeOpenedFromNamesIt() {
         val opened = mutableListOf<Long>()
         show(SyncErrorKind.MESSAGE_MOVED, 5, opened)
-        compose.onNodeWithText("This message was moved to Archive.").assertIsDisplayed()
-        compose.onNodeWithText("Go to Archive").performClick()
+        compose.onNodeWithText("This message was moved to \u2068Archive\u2069.").assertIsDisplayed()
+        compose.onNodeWithText("Go to \u2068Archive\u2069").performClick()
         assertEquals(listOf(5L), opened)
     }
 }

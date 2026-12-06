@@ -1,5 +1,6 @@
-//! A fake IMAP and SMTP server for trying the app on the Android emulator
-//! without a real mailbox (#403). Run it through `cargo xtask dev-mail`.
+//! A fake IMAP and SMTP server, and a fake JMAP server (#1687), for trying
+//! the app on the Android emulator without a real mailbox (#403). Run it
+//! through `cargo xtask dev-mail`.
 //!
 //! TLS stays on, as AGENTS.md requires: the servers present a certificate
 //! signed by a local CA made on first run and kept in the state folder. The
@@ -15,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mailcrane_testkit::{DevCertificates, FakeImap, FakeSmtp, Mailbox, TestTls};
+use mailcrane_testkit::{
+    DevCertificates, FakeEmail, FakeImap, FakeJmap, FakeSmtp, Mailbox, TestTls,
+};
+use serde_json::{json, Value};
 
 /// The account the emulator signs in with.
 const USER: &str = "test@example.org";
@@ -31,6 +35,15 @@ const USERS: [&str; 2] = [USER, USER2];
 const NAMES: [&str; 3] = ["10.0.2.2", "localhost", "127.0.0.1"];
 const IMAP_PORTS: (u16, u16) = (1993, 1143);
 const SMTP_PORTS: (u16, u16) = (1465, 1587);
+/// The JMAP server's port (#1687): HTTPS, like 443.
+const JMAP_PORT: u16 = 1443;
+/// The JMAP account (#1687), with its own store: nothing it does reaches the
+/// IMAP users, nor theirs it. Same password.
+const JMAP_USER: &str = "jmap@example.org";
+/// The identity ids (RFC 8621 §6) the JMAP account offers.
+const JMAP_OWN_ID: &str = "id-1";
+const JMAP_ALIAS_ID: &str = "id-sales";
+const JMAP_WILDCARD_ID: &str = "id-any";
 
 /// File names in the state folder.
 const CA_FILE: &str = "mailcrane-dev-ca.crt";
@@ -273,6 +286,32 @@ fn new_message_to(user: &str, run: u64, n: u64, now: u64) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The JMAP account's `n`th new message of a run started at `run` (#1687),
+/// for `--new-mail-every`, received `now`.
+fn jmap_new_message(run: u64, n: u64, now: u64) -> FakeEmail {
+    let now = i64::try_from(now).unwrap_or(i64::MAX);
+    let raw = format!(
+        "From: Dev Mail <sender@example.com>\r\n\
+         To: {JMAP_USER}\r\n\
+         Subject: JMAP message {n}\r\n\
+         Message-ID: <dev-mail-{run}-jmap-{n}@example.com>\r\n\
+         Date: {}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         \r\n\
+         JMAP message {n} from cargo xtask dev-mail.\r\n",
+        mailcrane_mime::format_date(now)
+    );
+    FakeEmail {
+        id: format!("dev-mail-{run}-{n}"),
+        mailbox_id: "mb-inbox".into(),
+        received_at: mailcrane_jmap::push::utc_date(now),
+        subject: format!("JMAP message {n}"),
+        from: "sender@example.com".into(),
+        seen: false,
+        raw,
+    }
+}
+
 /// The second user's Inbox at start: one plain message, so the two Inboxes
 /// are told apart at a glance (#1403).
 fn welcome_message(run: u64) -> Vec<u8> {
@@ -298,6 +337,98 @@ fn recipients_for(envelope_to: &[String]) -> Vec<&'static str> {
         .into_iter()
         .filter(|user| envelope_to.iter().any(|to| to.eq_ignore_ascii_case(user)))
         .collect()
+}
+
+/// The JMAP account's identities (RFC 8621 §6.1, #1687): its own address
+/// with a name and a signature; an alias with its own signature, a Reply-To
+/// and a Bcc; and a wildcard, which sends as any address at that domain.
+/// The first one replaces the fake's default identity, so the account has
+/// these three only.
+fn jmap_identities() -> [Value; 3] {
+    [
+        json!({"id": JMAP_OWN_ID, "name": "Dev JMAP", "email": JMAP_USER,
+            "replyTo": null, "bcc": null,
+            "textSignature": "Dev JMAP\nSent from cargo xtask dev-mail", "htmlSignature": "",
+            "mayDelete": false}),
+        json!({"id": JMAP_ALIAS_ID, "name": "Sales", "email": "sales@example.org",
+            "replyTo": [{"name": "Sales desk", "email": "desk@example.org"}],
+            "bcc": [{"name": null, "email": "archive@example.com"}],
+            "textSignature": "Sales team, example.org", "htmlSignature": "",
+            "mayDelete": true}),
+        json!({"id": JMAP_WILDCARD_ID, "name": "Any address", "email": "*@example.net",
+            "replyTo": null, "bcc": null, "textSignature": "", "htmlSignature": "",
+            "mayDelete": true}),
+    ]
+}
+
+/// The JMAP account's first messages: the Inbox fixtures the IMAP users
+/// get, those that are UTF-8, each a copy (the JMAP store is its own).
+/// Each is received at its own `Date`, so conversations keep their order;
+/// one without a `Date` gets a time a minute after the last such one.
+fn jmap_seed(inbox: &[Vec<u8>]) -> Vec<FakeEmail> {
+    let mut fallback = SEED_FALLBACK_SECS;
+    inbox
+        .iter()
+        .filter_map(|raw| {
+            let raw = String::from_utf8(raw.clone()).ok()?;
+            let parsed = mailcrane_mime::parse_message(raw.as_bytes()).ok()?;
+            Some((raw, parsed))
+        })
+        .enumerate()
+        .map(|(n, (raw, parsed))| FakeEmail {
+            id: format!("dev-{}", n + 1),
+            mailbox_id: "mb-inbox".into(),
+            received_at: mailcrane_jmap::push::utc_date(parsed.date.unwrap_or_else(|| {
+                fallback += 60;
+                fallback
+            })),
+            subject: parsed.subject.unwrap_or_default(),
+            from: parsed
+                .from
+                .first()
+                .map(|a| a.email.clone())
+                .unwrap_or_default(),
+            seen: false,
+            raw,
+        })
+        .collect()
+}
+
+/// When a seed message has no `Date`: from 25 Nov 2026, 08:00 UTC.
+const SEED_FALLBACK_SECS: i64 = 1_795_593_600;
+
+/// Starts the JMAP server (#1687) on `port` (any free one when `None`),
+/// with the dev certificate, [`JMAP_USER`], the seed messages and the three
+/// identities. The session names `127.0.0.1`, which the emulator reaches
+/// through `adb reverse` and the certificate covers.
+async fn start_jmap(
+    dev: &DevCertificates,
+    port: Option<u16>,
+    inbox: &[Vec<u8>],
+) -> Result<FakeJmap, String> {
+    let mut builder = FakeJmap::builder()
+        .user(JMAP_USER, PASSWORD)
+        .session_host("127.0.0.1")
+        .tls(TestTls::from_chain(dev)?);
+    if let Some(port) = port {
+        builder = builder.port(port);
+    }
+    for email in jmap_seed(inbox) {
+        builder = builder.email(email);
+    }
+    let jmap = builder
+        .start()
+        .await
+        .map_err(|e| format!("JMAP server: {e}"))?;
+    for identity in jmap_identities() {
+        jmap.put_identity(identity);
+    }
+    Ok(jmap)
+}
+
+/// The URL to type as the JMAP server in the app's manual setup.
+fn jmap_session_url(port: u16) -> String {
+    format!("https://127.0.0.1:{port}/jmap/session")
 }
 
 /// A mailbox with the folders both users have, SPECIAL-USE marked in
@@ -331,6 +462,14 @@ async fn run(args: Args) -> Result<(), String> {
         return Ok(());
     }
     let (inbox, sent) = fixtures(&args.fixtures)?;
+    // A JMAP port in use leaves IMAP and SMTP running, as before #1687.
+    let jmap = match start_jmap(&dev, Some(JMAP_PORT), &inbox).await {
+        Ok(jmap) => Some(jmap),
+        Err(error) => {
+            eprintln!("dev-mail: {error}; carrying on without the JMAP account.");
+            None
+        }
+    };
     let count = inbox.len();
     let sent_count = sent.len();
     let started = now_secs();
@@ -358,7 +497,7 @@ async fn run(args: Args) -> Result<(), String> {
 
     let ca = args.state.join(CA_FILE);
     println!(
-        "dev-mail: fake IMAP and SMTP running: {count} messages in {USER}'s Inbox, {sent_count} in Sent; 1 in {USER2}'s Inbox."
+        "dev-mail: fake IMAP, SMTP and JMAP running: {count} messages in {USER}'s Inbox, {sent_count} in Sent; 1 in {USER2}'s Inbox."
     );
     println!();
     println!("  On the emulator (cargo xtask dev-mail forwards the ports with adb reverse),");
@@ -366,7 +505,8 @@ async fn run(args: Args) -> Result<(), String> {
     println!("    email / user   {USER} or {USER2}, typed exactly so");
     // AGENTS.md §4.4 says never log credentials. This one is the fake
     // server's own synthetic password, published in docs/dev-mail.md, and
-    // you need it to sign in. It guards nothing real.
+    // you need it to sign in. It guards nothing real. The JMAP block below
+    // prints the same one.
     println!("    password       {PASSWORD}");
     println!(
         "    IMAP           127.0.0.1 port {} (SSL/TLS) or {} (STARTTLS)",
@@ -377,6 +517,20 @@ async fn run(args: Args) -> Result<(), String> {
         SMTP_PORTS.0, SMTP_PORTS.1
     );
     println!();
+    if let Some(jmap) = &jmap {
+        println!(
+            "  JMAP account ({} messages in its Inbox), manual setup, type JMAP:",
+            jmap.email_count()
+        );
+        println!("    email / user   {JMAP_USER}");
+        // The synthetic password again (see above).
+        println!("    password       {PASSWORD}");
+        println!("    server         {}", jmap_session_url(JMAP_PORT));
+        println!(
+            "    identities     {JMAP_USER}, sales@example.org (Reply-To and Bcc), *@example.net"
+        );
+        println!();
+    }
     println!("  CA certificate: {}", ca.display());
     if new {
         println!("  This CA is NEW: install it on each emulator again (docs/dev-mail.md).");
@@ -419,6 +573,9 @@ async fn run(args: Args) -> Result<(), String> {
                             .await;
                     }
                 }
+                if let Some(jmap) = &jmap {
+                    jmap.deliver(jmap_new_message(started, dripped, now));
+                }
             }
         }
     }
@@ -454,6 +611,167 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mailcrane_jmap::{Auth, ClientConfig, Outgoing};
+
+    /// The Inbox fixtures, as `cargo xtask dev-mail` reads them (all of
+    /// `tests/fixtures`).
+    fn inbox_fixtures() -> Vec<Vec<u8>> {
+        let dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures"
+        ));
+        fixtures(dir).expect("fixtures").0
+    }
+
+    /// The dev-mail JMAP server on a free port, and how the app signs in
+    /// to it: the dev user, and the dev CA as the only extra trust.
+    async fn dev_jmap() -> (FakeJmap, Auth, ClientConfig, String) {
+        let dev = DevCertificates::generate(&NAMES).expect("certificates");
+        let jmap = start_jmap(&dev, None, &inbox_fixtures())
+            .await
+            .expect("starts");
+        let auth = Auth::Basic {
+            username: JMAP_USER.into(),
+            password: PASSWORD.into(),
+        };
+        let config = ClientConfig {
+            extra_roots: vec![dev.ca_der.clone()],
+            ..ClientConfig::default()
+        };
+        let url = jmap_session_url(jmap.addr().port());
+        (jmap, auth, config, url)
+    }
+
+    /// #1687: the dev user signs in over TLS with the dev CA, at the URL
+    /// the banner prints, and `Identity/get` gives the three identities.
+    #[tokio::test]
+    async fn the_jmap_account_signs_in_and_offers_three_identities() {
+        let (_jmap, auth, config, url) = dev_jmap().await;
+        let session = mailcrane_jmap::discover(&url, &auth, &config)
+            .await
+            .expect("signs in");
+        assert!(session.submission, "it can send");
+        let list = mailcrane_jmap::get_identity_list(&session, &auth, &config)
+            .await
+            .expect("Identity/get");
+        let mut emails: Vec<&str> = list.list.iter().map(|i| i.email.as_str()).collect();
+        emails.sort_unstable();
+        assert_eq!(emails, ["*@example.net", JMAP_USER, "sales@example.org"]);
+        let own = list.list.iter().find(|i| i.id == JMAP_OWN_ID).expect("own");
+        assert_eq!(own.name, "Dev JMAP");
+        assert!(!own.text_signature.is_empty(), "a signature");
+        let sales = list
+            .list
+            .iter()
+            .find(|i| i.id == JMAP_ALIAS_ID)
+            .expect("alias");
+        assert!(!sales.text_signature.is_empty(), "its own signature");
+        assert_ne!(sales.text_signature, own.text_signature);
+        assert_eq!(sales.reply_to.len(), 1, "a Reply-To");
+        assert_eq!(sales.bcc.len(), 1, "a Bcc");
+    }
+
+    /// #1687: sending as the alias is an `EmailSubmission/set` with its
+    /// identity id, and the message's From is the alias.
+    #[tokio::test]
+    async fn the_jmap_account_sends_as_the_alias() {
+        let (jmap, auth, config, url) = dev_jmap().await;
+        let session = mailcrane_jmap::discover(&url, &auth, &config)
+            .await
+            .expect("signs in");
+        let raw = b"From: Sales <sales@example.org>\r\nTo: ann@example.com\r\n\
+            Subject: From the alias\r\n\r\nHello\r\n"
+            .to_vec();
+        let sent = mailcrane_jmap::send_message(
+            &session,
+            &auth,
+            &config,
+            &Outgoing {
+                raw,
+                identity_id: JMAP_ALIAS_ID.into(),
+                mail_from: "sales@example.org".into(),
+                rcpt_to: vec!["ann@example.com".into()],
+                drafts_mailbox_id: "mb-drafts".into(),
+                sent_mailbox_id: Some("mb-sent".into()),
+            },
+        )
+        .await
+        .expect("sent");
+        let submissions = jmap.submissions();
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(submissions[0].identity_id, JMAP_ALIAS_ID);
+        assert_eq!(submissions[0].mail_from, "sales@example.org");
+        let stored = jmap.email_raw(&sent.email_id).expect("stored");
+        let parsed = mailcrane_mime::parse_message(&stored).expect("parses");
+        assert_eq!(parsed.from[0].email, "sales@example.org");
+    }
+
+    /// #1687: the JMAP account starts with its own copy of the Inbox
+    /// fixtures, in a store of its own, with their subjects and senders.
+    #[tokio::test]
+    async fn the_jmap_account_starts_with_its_own_copy_of_the_fixtures() {
+        let inbox = inbox_fixtures();
+        let seed = jmap_seed(&inbox);
+        assert!(
+            seed.len() > 100,
+            "the Inbox fixtures, not a few: {}",
+            seed.len()
+        );
+        // Some fixtures have no From on purpose; the list shows the rest by sender.
+        assert!(seed.iter().filter(|e| e.from.is_empty()).count() < seed.len() / 10);
+        assert!(seed.iter().any(|e| !e.subject.is_empty()));
+        let (jmap, ..) = dev_jmap().await;
+        assert_eq!(jmap.email_count(), seed.len());
+        assert_eq!(jmap.emails_in("mb-inbox").len(), seed.len());
+    }
+
+    /// #1687 review: a seed message is received at its own `Date`, so a
+    /// conversation's answer comes after its question.
+    #[test]
+    fn a_seed_message_is_received_at_its_own_date() {
+        let question = b"From: ann@example.com\r\nSubject: Lunch?\r\n\
+            Date: Mon, 23 Nov 2026 09:00:00 +0000\r\n\r\nLunch?\r\n"
+            .to_vec();
+        let answer = b"From: bo@example.com\r\nSubject: Re: Lunch?\r\n\
+            Date: Mon, 23 Nov 2026 10:15:00 +0000\r\n\r\nYes\r\n"
+            .to_vec();
+        let undated = b"From: cy@example.com\r\nSubject: No date\r\n\r\nHi\r\n".to_vec();
+        // Newest first, as tests/fixtures/conversations numbers them.
+        let seed = jmap_seed(&[answer, question, undated]);
+        assert_eq!(seed[0].received_at, "2026-11-23T10:15:00Z");
+        assert_eq!(seed[1].received_at, "2026-11-23T09:00:00Z");
+        assert_eq!(seed[2].received_at, "2026-11-25T08:01:00Z");
+    }
+
+    /// #1687 review: `--new-mail-every` gives the JMAP account its own new
+    /// message, received now.
+    #[test]
+    fn a_dripped_jmap_message_is_its_own_and_dated_now() {
+        let email = jmap_new_message(7, 3, 1_795_593_600);
+        assert_eq!(email.received_at, "2026-11-25T08:00:00Z");
+        assert_eq!(email.subject, "JMAP message 3");
+        let parsed = mailcrane_mime::parse_message(email.raw.as_bytes()).expect("parses");
+        assert_eq!(parsed.date, Some(1_795_593_600));
+        assert!(
+            email.raw.contains("To: jmap@example.org\r\n"),
+            "{}",
+            email.raw
+        );
+        assert_ne!(email.id, jmap_new_message(7, 4, 1_795_593_600).id);
+    }
+
+    /// #1687: a port already taken fails with a message that names it.
+    #[tokio::test]
+    async fn a_jmap_port_in_use_says_so() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = taken.local_addr().expect("addr").port();
+        let dev = DevCertificates::generate(&NAMES).expect("certificates");
+        let error = start_jmap(&dev, Some(port), &[])
+            .await
+            .expect_err("refused");
+        assert!(error.starts_with("JMAP server: "), "{error}");
+        assert!(error.contains(&port.to_string()), "{error}");
+    }
 
     /// #982: a fixture checked out with LF line endings loads as CRLF, so the
     /// client reads its subject instead of "(No subject)".

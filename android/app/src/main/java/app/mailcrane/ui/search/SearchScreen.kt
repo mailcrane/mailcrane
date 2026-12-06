@@ -30,6 +30,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
@@ -102,8 +103,11 @@ import app.mailcrane.ui.messagelist.ListUndoOffer
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.ui.messagelist.accountLabels
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.takesHandedFor
+import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrDirection
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -734,7 +738,7 @@ fun SearchContent(
                 else -> {
                     if (state.failed) SearchFailed(onRetry)
                     DateNotUnderstood(badDates)
-                    Results(results, onOpenMessage)
+                    Results(results, onOpenMessage, chips.accounts)
                 }
             }
         }
@@ -773,8 +777,11 @@ private fun RecentSearches(
 private fun Results(
     results: List<MessageSummary>,
     onOpenMessage: (Long) -> Unit,
+    /** Every account, to name a result's account when search spans them all (#1420). */
+    accounts: List<AccountSummary>,
 ) {
     val locale = LocalConfiguration.current.locales[0]
+    val accountLabels = remember(accounts) { accountLabels(accounts) }
     val now = remember { ZonedDateTime.now() }
     LazyColumn(Modifier.fillMaxSize(), flingBehavior = tapThroughFling()) {
         items(results, key = { it.id }) { message ->
@@ -783,6 +790,7 @@ private fun Results(
                 now = now,
                 locale = locale,
                 modifier = Modifier.clickable { onOpenMessage(message.id) },
+                accountLabel = accountLabels[message.accountId],
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }
@@ -792,7 +800,7 @@ private fun Results(
 /** Filter chips under the search field (M4-21). Each one edits the query text, so typed filters show here too. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SearchChips(
+internal fun SearchChips(
     filters: SearchFilters,
     actions: SearchChipActions,
 ) {
@@ -808,7 +816,8 @@ private fun SearchChips(
                 .padding(horizontal = 16.dp, vertical = 4.dp)
                 .testTag("search-chips"),
     ) {
-        val from = filters.from.joinToString(", ")
+        // Each value gets its own isolate, so a right-to-left first value can't reorder the others.
+        val from = filters.from.joinToString(", ") { isolate(it) }
         FilterChip(
             selected = from.isNotEmpty(),
             onClick = actions.onFrom,
@@ -888,7 +897,14 @@ private fun SearchChips(
                 FilterChip(
                     selected = chosen != null,
                     onClick = { pickingAccount = true },
-                    label = { Text(chosen ?: stringResource(R.string.search_chip_account), maxLines = 1) },
+                    label = {
+                        Text(
+                            chosen ?: stringResource(R.string.search_chip_account),
+                            maxLines = 1,
+                            // The chosen account is an address, always LTR (#1449).
+                            style = if (chosen != null) ltrDirection() else LocalTextStyle.current,
+                        )
+                    },
                     modifier = Modifier.testTag("chip-account"),
                 )
                 DropdownMenu(expanded = pickingAccount, onDismissRequest = { pickingAccount = false }) {
@@ -902,7 +918,7 @@ private fun SearchChips(
                     actions.accounts.forEach { account ->
                         DropdownMenuItem(
                             leadingIcon = { AccountDot(account.color.toInt()) },
-                            text = { Text(account.email, maxLines = 1) },
+                            text = { Text(account.email, maxLines = 1, style = ltrDirection()) },
                             onClick = {
                                 pickingAccount = false
                                 actions.onAccount(account.email)
@@ -1019,10 +1035,6 @@ private fun SearchFailed(onRetry: () -> Unit) {
     }
 }
 
-/** [text] between FIRST STRONG ISOLATE and POP DIRECTIONAL ISOLATE (Unicode UAX #9), its direction its own.
- * Escaped, as lint's BidiSpoofing rejects the raw characters in source. */
-internal fun isolated(text: String): String = "\u2068$text\u2069"
-
 /**
  * One line for each `after:` or `before:` date the core couldn't read (#1406), so the search for it as a word isn't
  * mistaken for a date filter. Plain text in a polite live region, so TalkBack says it when it appears after the
@@ -1040,7 +1052,7 @@ internal fun DateNotUnderstood(dates: List<String>) {
     ) {
         for (date in dates) {
             Text(
-                stringResource(R.string.search_date_not_understood, isolated(date)),
+                stringResource(R.string.search_date_not_understood, isolate(date)),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

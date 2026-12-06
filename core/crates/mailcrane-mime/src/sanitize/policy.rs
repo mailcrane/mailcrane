@@ -270,3 +270,61 @@ pub(super) const TRACKER_MAX_PX: u32 = 2;
 /// reach (#1114): browsers clamp layout to about 33.5 million px, and no real
 /// email lays out further than 25 phone screens, so nobody scrolls there.
 pub(super) const MAX_REACHABLE_PX: f32 = 10_000.0;
+
+/// Allowed properties whose lengths move content (the element's own or what
+/// follows it) as far as they say, so one past [`MAX_REACHABLE_PX`] takes it
+/// out of reach (#1114, #1123). Not here: `max-width`/`max-height` only limit
+/// a size, `border-radius` only rounds corners, and the rest hold no length.
+pub(super) const REACH_CSS_PROPERTIES: &[&str] = &[
+    "margin",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border",
+    "border-top",
+    "border-right",
+    "border-bottom",
+    "border-left",
+    "border-width",
+    "border-spacing",
+    "text-indent",
+    "letter-spacing",
+    "word-spacing",
+    "line-height",
+    "vertical-align",
+    "font",
+    "font-size",
+    "width",
+    "height",
+    "min-width",
+    "min-height",
+];
+
+/// Allowed HTML attributes that size or space content in pixels (or a `%`),
+/// capped like [`REACH_CSS_PROPERTIES`] (#1123). `size` only on `hr`: on
+/// `font` it is 1 to 7.
+pub(super) const REACH_ATTRIBUTES: &[&str] = &[
+    "width",
+    "height",
+    "hspace",
+    "vspace",
+    "cellpadding",
+    "cellspacing",
+    "border",
+];
+
+/// The largest plausible font, in px, for the reach cap only (#1123): an `em`
+/// is converted at this size where the real one isn't known, so a large font
+/// can't make a far offset read as near.
+pub(super) const REACH_FONT_PX: f32 = 96.0;
+
+/// The largest plausible viewport or containing block, in px (a tablet), for
+/// the reach cap only (#1123): `vw`, `vh` and the other viewport units are
+/// converted at this size.
+pub(super) const REACH_VIEWPORT_PX: f32 = 1280.0;

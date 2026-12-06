@@ -88,6 +88,7 @@ import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
+import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -125,6 +126,8 @@ fun MessageListScreen(
     banner: (@Composable () -> Unit)? = null,
     /** A sync found the account's sign-in expired (#663): re-read the accounts, so the banner shows. */
     onSignInExpired: () -> Unit = {},
+    /** Each account's address by id, to name a row's account in All inboxes (#1420). */
+    accountLabels: Map<Long, String> = emptyMap(),
     /** An Undo handed over by a conversation that closed while offering it (#571), and its "shown". */
     viewModel: MessageListViewModel =
         hiltViewModel<MessageListViewModel, MessageListViewModel.Factory>(
@@ -153,7 +156,7 @@ fun MessageListScreen(
         snackbar.showSnackbar(
             resources.getString(
                 R.string.sync_error_for_account,
-                failure.email,
+                ltrIsolate(failure.email),
                 resources.getString(errorText(failure.kind)),
             ),
         )
@@ -312,6 +315,7 @@ fun MessageListScreen(
         onOpenSearch = onOpenSearch,
         onOpenThread = onOpenThread,
         selection = selection,
+        accountLabels = accountLabels,
     )
 }
 
@@ -344,6 +348,8 @@ fun MessageListContent(
     selection: SelectionHandlers = SelectionHandlers(),
     /** Shown under the top bar, above the messages: "Sign in again" (#663). */
     banner: (@Composable () -> Unit)? = null,
+    /** Each account's address by id, to name a row's account in All inboxes (#1420). */
+    accountLabels: Map<Long, String> = emptyMap(),
 ) {
     // Back ends selection before it leaves the screen (M4-14).
     BackHandler(enabled = state.selecting) { selection.onClear() }
@@ -457,6 +463,7 @@ fun MessageListContent(
                             onOpenThread = onOpenThread,
                             selection = selection,
                             endPadding = listEndPadding,
+                            accountLabels = accountLabels,
                         )
                 }
             }
@@ -490,6 +497,8 @@ private fun Messages(
     selection: SelectionHandlers = SelectionHandlers(),
     /** Space after the last row, so it can scroll clear of the compose button (#464). */
     endPadding: Dp = 0.dp,
+    /** Each account's address by id, to name a row's account in All inboxes (#1420). */
+    accountLabels: Map<Long, String> = emptyMap(),
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -574,6 +583,7 @@ private fun Messages(
                                     onOpenThread,
                                     state,
                                     selection,
+                                    accountLabels,
                                 )
                             }
                         }
@@ -605,6 +615,7 @@ private fun Messages(
                                         selecting = state.selecting,
                                         selected = message.id in state.selectedMessages,
                                         onAvatarClick = { selection.onToggleMessage(message.id) },
+                                        accountLabel = accountLabels[message.accountId],
                                     )
                                 }
                                 RowDivider()
@@ -636,6 +647,7 @@ private fun ThreadItem(
     onOpenThread: (Long, String) -> Unit,
     state: MessageListState,
     selection: SelectionHandlers,
+    accountLabels: Map<Long, String>,
 ) {
     val single = byId[thread.newestMessageId]?.takeIf { thread.messageCount <= 1u }
     if (single != null) {
@@ -653,6 +665,7 @@ private fun ThreadItem(
                 selecting = state.selecting,
                 selected = single.id in state.selectedMessages,
                 onAvatarClick = { selection.onToggleMessage(single.id) },
+                accountLabel = accountLabels[single.accountId],
             )
         }
     } else {

@@ -321,6 +321,8 @@ pub struct FakeJmapBuilder {
     redirect_to: Option<String>,
     session_host: String,
     open_session: bool,
+    tls: Option<tls::TestTls>,
+    port: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -418,12 +420,26 @@ impl FakeJmapBuilder {
         self.open_session = true;
         self
     }
+    /// Serves this certificate instead of the shared self-signed one
+    /// (`cargo xtask dev-mail`'s, #1687).
+    pub fn tls(mut self, tls: tls::TestTls) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+    /// Listens on this port instead of a free one picked at random (#1687).
+    pub fn port(mut self, port: u16) -> Self {
+        self.port = Some(port);
+        self
+    }
     pub async fn start(self) -> Result<FakeJmap, String> {
         // The certificate is made once per process (see tls::generate).
         // Starting is quick (see `servers_start_in_under_100_ms`), but it is
         // not timed here: a busy machine would fail unrelated tests (#268).
-        let tls = tls::generate()?;
-        let listener = Loopback::bind().await?;
+        let tls = match self.tls {
+            Some(tls) => tls,
+            None => tls::generate()?,
+        };
+        let listener = Loopback::bind_or_any(self.port).await?;
         let addr = listener.addr();
         let requests = Arc::new(RwLock::new(Vec::new()));
         let requests_for_server = requests.clone();
@@ -585,6 +601,8 @@ impl FakeJmap {
             redirect_to: None,
             session_host: "localhost".into(),
             open_session: false,
+            tls: None,
+            port: None,
         }
     }
     pub fn addr(&self) -> SocketAddr {
@@ -975,15 +993,20 @@ fn session(config: &Config) -> String {
         "urn:ietf:params:jmap:mail": {},
     });
     let mut primary = json!({"urn:ietf:params:jmap:mail": "A1"});
+    // The user it signs in, or the tests' usual one (#1687).
+    let username = config
+        .user
+        .as_ref()
+        .map_or("alice@example.org", |(user, _)| user.as_str());
     if !no_submission {
         caps[CAP_SUBMISSION] = json!({});
         primary[CAP_SUBMISSION] = json!("A1");
     }
     json!({
         "capabilities": caps,
-        "accounts": {"A1": {"name": "alice@example.org", "isPersonal": true}},
+        "accounts": {"A1": {"name": username, "isPersonal": true}},
         "primaryAccounts": primary,
-        "username": "alice@example.org",
+        "username": username,
         "apiUrl": format!("{base}/api"),
         "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
         "uploadUrl": format!("{base}/upload/{{accountId}}/"),
