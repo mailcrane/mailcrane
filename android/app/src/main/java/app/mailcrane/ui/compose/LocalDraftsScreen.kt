@@ -156,9 +156,11 @@ fun LocalDraftsContent(
     }
 }
 
+/** A draft in a list: here and in search (#1300), where the all-accounts search names its [account]. */
 @Composable
-private fun DraftRow(
+internal fun DraftRow(
     draft: DraftSummary,
+    account: String? = null,
     onClick: () -> Unit,
 ) {
     val status =
@@ -176,15 +178,21 @@ private fun DraftRow(
             )
         },
         supportingContent = {
-            Text(
-                stringResource(status),
-                color =
-                    if (draft.isConflict) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-            )
+            Column {
+                Text(
+                    stringResource(status),
+                    color =
+                        if (draft.isConflict) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                )
+                // An account not found comes as "": no blank line (#1740 review).
+                if (!account.isNullOrBlank()) {
+                    Text(account, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         },
         modifier = Modifier.clickable(role = Role.Button, onClick = onClick).padding(horizontal = 4.dp),
     ) {

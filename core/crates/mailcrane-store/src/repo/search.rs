@@ -225,7 +225,7 @@ const ID_CHUNK: usize = 500;
 /// substring test, like server search's scope check (`FolderSyncer::in_scope`).
 /// Case still folds differently (#1683): SQLite's `lower` and LIKE fold ASCII only,
 /// `in_scope` folds all of Unicode.
-fn like_literal(text: &str) -> String {
+pub(super) fn like_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if matches!(c, '\\' | '%' | '_') {

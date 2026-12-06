@@ -650,6 +650,118 @@ impl Store {
         Ok(drafts)
     }
 
+    /// The drafts matching `fts`, an FTS5 `MATCH` expression of quoted terms
+    /// as message search builds it (#1300), most recently changed first, at
+    /// most `limit`, **without their attachments**. Only `account`'s drafts
+    /// if set, and only those of accounts whose address or name contains
+    /// `account_name` (`account:`, as message search reads it). With
+    /// `folder` (`in:`, its value and whether it names the Drafts role), a
+    /// draft counts as in its account's Drafts folder: it is kept when the
+    /// value names that role or is part of that folder's name, as message
+    /// search reads `in:`. With `has_attachment`, only drafts with files.
+    /// Drafts that go with a queued delete or move are
+    /// left out, as the Local drafts list leaves them out, and so is a draft
+    /// already listed as a message: one of `shown` in its account is its
+    /// stored server copy, or has its `Message-ID` (another copy of it, as
+    /// message search keeps one copy of each message).
+    ///
+    /// Drafts have no index: the in-scope ones are put in a `TEMP` FTS5 table
+    /// with `messages_fts`'s tokenizer and columns, so a draft matches exactly
+    /// when a message with the same text would (diacritics, prefixes,
+    /// phrases, column filters). `to_text` holds the To, Cc and Bcc lines:
+    /// a message's holds only To and Cc, but a draft's Bcc is the user's own,
+    /// so `to:` finds a draft by a Bcc recipient (#1740 review),
+    /// `from_text` the name and address it goes out with (its JMAP
+    /// identity's name, else the account's, as sending reads them; #1740
+    /// self-review), `attachment_names` the names
+    /// of its files, as `messages_fts` holds a message's. The table lives
+    /// only in this call's transaction: the schema doesn't change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_drafts(
+        &self,
+        account: Option<AccountId>,
+        account_name: Option<&str>,
+        folder: Option<(&str, bool)>,
+        fts: &str,
+        has_attachment: bool,
+        shown: &[crate::MessageId],
+        limit: u32,
+    ) -> Result<Vec<Draft>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS temp.draft_search; \
+             CREATE VIRTUAL TABLE temp.draft_search USING fts5(\
+                 subject, from_text, to_text, body_text, attachment_names, \
+                 tokenize = 'unicode61 remove_diacritics 2')",
+        )?;
+        let shown = format!(
+            "[{}]",
+            shown
+                .iter()
+                .map(|id| id.0.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        tx.execute(
+            &format!(
+                "INSERT INTO temp.draft_search \
+                     (rowid, subject, from_text, to_text, body_text, attachment_names) \
+                 SELECT d.id, d.subject, \
+                     coalesce(nullif(trim((SELECT i.name FROM jmap_identities i \
+                         WHERE i.account_id = d.account_id AND i.identity_id = d.identity_id)), ''), \
+                         a.display_name) \
+                     || ' ' || coalesce(nullif(d.identity_email, ''), a.email), \
+                     d.to_list || ' ' || d.cc_list || ' ' || d.bcc_list, d.body, \
+                     coalesce((SELECT group_concat(da.filename, ' ') FROM \
+                         (SELECT filename FROM draft_attachments WHERE draft_id = d.id \
+                         ORDER BY position) da), '') \
+                 FROM drafts d JOIN accounts a ON a.id = d.account_id \
+                 WHERE (?1 IS NULL OR d.account_id = ?1) \
+                 AND (?2 IS NULL \
+                     OR lower(a.email) LIKE '%' || lower(?2) || '%' ESCAPE '\\' \
+                     OR lower(a.display_name) LIKE '%' || lower(?2) || '%' ESCAPE '\\') \
+                 AND NOT EXISTS (SELECT 1 FROM pending_ops o WHERE o.id = d.retired_by_op \
+                     AND {owns}) \
+                 AND (?4 IS NULL OR ?5 \
+                     OR EXISTS (SELECT 1 FROM folders f WHERE f.account_id = d.account_id \
+                         AND f.role = 'drafts' \
+                         AND lower(f.display_name) LIKE '%' || lower(?4) || '%' ESCAPE '\\')) \
+                 AND (NOT ?6 OR EXISTS (SELECT 1 FROM draft_attachments x WHERE x.draft_id = d.id)) \
+                 AND NOT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+                     WHERE f.account_id = d.account_id \
+                     AND m.id IN (SELECT value FROM json_each(?3)) \
+                     AND ((m.folder_id = d.server_folder_id AND m.uid = d.server_uid) \
+                         OR (d.message_id_header <> '' \
+                             AND m.message_id_header = d.message_id_header)))",
+                owns = owns_op_copy("1")
+            ),
+            params![
+                account.map(|a| a.0),
+                account_name.map(super::search::like_literal),
+                shown,
+                folder.map(|(name, _)| super::search::like_literal(name)),
+                folder.is_some_and(|(_, drafts)| drafts),
+                has_attachment,
+            ],
+        )?;
+        let sql = format!(
+            "SELECT {COLS} FROM drafts WHERE id IN \
+             (SELECT rowid FROM temp.draft_search WHERE draft_search MATCH ?1) \
+             ORDER BY updated_at DESC, id DESC LIMIT ?2"
+        );
+        let mut drafts = Vec::new();
+        {
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query(params![fts, limit])?;
+            while let Some(r) = rows.next()? {
+                drafts.push(from_row(r)?);
+            }
+        }
+        tx.execute_batch("DROP TABLE temp.draft_search")?;
+        tx.commit()?;
+        Ok(drafts)
+    }
+
     /// The account's drafts that go with a queued delete or move of their copy
     /// (#1476): the draft goes once that op is done, and the Local drafts list
     /// leaves them out. An Undo makes them ordinary drafts again.

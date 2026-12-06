@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use crate::drafts::{summary, DraftSummary};
 use crate::messages::{marker_color, marker_colors, MessageSummary};
 use crate::sync::{failed, SyncEngine, SyncFailure};
 use mailcrane_core::events;
@@ -223,6 +224,74 @@ pub fn search_all_accounts(
         .collect())
 }
 
+/// Most `shown_message_ids` [`search_drafts`] reads (#1300): far more than
+/// a search lists (its local results and the server's matches), so every id
+/// shown counts, but bounded, as the app's input is.
+const MAX_SHOWN_IDS: usize = 10_000;
+
+/// A draft saved on this device that a search found (#1300).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DraftSearchResult {
+    /// As Local drafts lists it.
+    pub draft: DraftSummary,
+    pub account_id: i64,
+    /// The address of the draft's account, for the all-accounts search.
+    pub account_email: String,
+}
+
+/// Searches the drafts saved on this device for `query` (#1300): those of
+/// `account_id`, or of every account for `None` (`account:` narrows it).
+/// Words, phrases, `from:`, `to:` and `subject:` match as in
+/// `search_messages` (`from:` on the name and address the draft goes out
+/// with); `in:` keeps drafts when it names the Drafts role or part of that
+/// folder's name, and `has:attachment` those with files; a query with a
+/// filter a draft can't meet (another `in:`, `is:`, `label:`, `before:`,
+/// `after:`) finds no drafts. A draft
+/// whose stored server copy is one of `shown_message_ids` (the message
+/// results already on screen) is left out, so it isn't listed twice; so is
+/// one going with a queued delete, as in `list_drafts`. Most recently
+/// changed first, at most `limit` (capped at 50). Reads only the database.
+#[uniffi::export]
+pub fn search_drafts(
+    db_path: String,
+    account_id: Option<i64>,
+    query: String,
+    shown_message_ids: Vec<i64>,
+    limit: u32,
+) -> Result<Vec<DraftSearchResult>, SyncFailure> {
+    let storage = |_| failed(events::SyncErrorKind::Storage);
+    let store = Store::open(&db_path).map_err(storage)?;
+    // Every shown id counts, up to a bound no screen reaches: one left out
+    // would list its draft twice (#1300 self-review).
+    let shown: Vec<MessageId> = shown_message_ids
+        .into_iter()
+        .take(MAX_SHOWN_IDS)
+        .map(MessageId)
+        .collect();
+    let found = mailcrane_core::search::search_drafts(
+        &store,
+        account_id.map(AccountId),
+        &parse_query(&query),
+        &shown,
+        limit,
+    )
+    .map_err(storage)?;
+    let emails: HashMap<i64, String> = store
+        .list_accounts()
+        .map_err(storage)?
+        .into_iter()
+        .map(|a| (a.id.0, a.details.email))
+        .collect();
+    Ok(found
+        .iter()
+        .map(|d| DraftSearchResult {
+            draft: summary(d),
+            account_id: d.account_id.0,
+            account_email: emails.get(&d.account_id.0).cloned().unwrap_or_default(),
+        })
+        .collect())
+}
+
 /// The filters in a search query, for the search chips (M4-21).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SearchFilters {
@@ -403,6 +472,171 @@ mod tests {
             search_with_label("lunch label:".into(), Some(ColourFlag::Work)),
             "lunch label:work"
         );
+    }
+
+    /// #1300: drafts saved on this device are found by their text, scoped to
+    /// one account or all, without the ones already shown as a message, at
+    /// most 50, and each names its account.
+    #[test]
+    fn search_finds_local_drafts() {
+        use mailcrane_store::{
+            DraftFields, Flags, FolderRole, NewAccount, NewFolder, NewMessageHeader, Security,
+            ServerCopy,
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = |name: &str, email: &str| {
+            store
+                .insert_account(&NewAccount {
+                    display_name: name.into(),
+                    email: email.into(),
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 465,
+                    smtp_security: Security::Tls,
+                    username: email.into(),
+                })
+                .expect("account")
+        };
+        let ann = account("Ann", "ann@example.org");
+        let ben = account("Ben", "ben@example.com");
+        let drafts = store
+            .upsert_folder(&NewFolder {
+                account_id: ann,
+                remote_name: "Drafts".into(),
+                display_name: "Drafts".into(),
+                delimiter: Some("/".into()),
+                role: Some(FolderRole::Drafts),
+                uidvalidity: Some(1),
+                uidnext: Some(10),
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        let zebra = |body: &str| DraftFields {
+            to: vec!["Bob <bob@example.net>".into()],
+            subject: "Zebra\u{202e}".into(),
+            body: body.into(),
+            ..Default::default()
+        };
+        let copy = store
+            .upsert_message_header(&NewMessageHeader {
+                folder_id: drafts,
+                uid: 3,
+                message_id_header: Some("c@example.org".into()),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: "Zebra".into(),
+                from_name: None,
+                from_addr: Some("ann@example.org".into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: 1,
+                internal_date: 1,
+                size: 1,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+                attachment_names: None,
+            })
+            .expect("message");
+        let uploaded = store
+            .import_draft(
+                ann,
+                &zebra("uploaded"),
+                "c@example.org",
+                ServerCopy {
+                    folder: drafts,
+                    uid: 3,
+                },
+                false,
+                10,
+            )
+            .expect("import");
+        let local = store
+            .create_draft(ann, &zebra("local"), "l@example.org", 20)
+            .expect("local");
+        let other = store
+            .create_draft(ben, &zebra("other"), "o@example.com", 30)
+            .expect("other");
+        let found = |account: Option<i64>, query: &str, shown: Vec<i64>, limit: u32| {
+            search_drafts(path.clone(), account, query.into(), shown, limit)
+                .expect("search")
+                .into_iter()
+                .map(|r| (r.draft.id, r.account_id, r.account_email))
+                .collect::<Vec<_>>()
+        };
+        let a = |id: mailcrane_store::DraftId| (id.0, ann.0, "ann@example.org".to_owned());
+        let b = (other.0, ben.0, "ben@example.com".to_owned());
+        let mut wrong = Vec::new();
+        for (account, query, shown, limit, want) in [
+            (
+                Some(ann.0),
+                "zebra",
+                vec![],
+                50,
+                vec![a(local), a(uploaded)],
+            ),
+            (Some(ann.0), "zebra", vec![copy.0], 50, vec![a(local)]),
+            (
+                None,
+                "zebra",
+                vec![],
+                50,
+                vec![b.clone(), a(local), a(uploaded)],
+            ),
+            (None, "zebra", vec![copy.0], 500, vec![b.clone(), a(local)]),
+            // The copy after 600 other ids is still left out.
+            (
+                None,
+                "zebra",
+                (10_000..10_600).chain([copy.0]).collect(),
+                50,
+                vec![b.clone(), a(local)],
+            ),
+            // Past the bound, ids aren't read.
+            (
+                None,
+                "zebra",
+                (100_000..100_000 + 10_000).chain([copy.0]).collect(),
+                50,
+                vec![b.clone(), a(local), a(uploaded)],
+            ),
+            (None, "zebra account:ben", vec![], 50, vec![b.clone()]),
+            (None, "zebra", vec![], 1, vec![b.clone()]),
+            (None, "to:bob uploaded", vec![], 50, vec![a(uploaded)]),
+            // `from:` reads the account's name (#1740 review).
+            (None, "from:ben zebra", vec![], 50, vec![b.clone()]),
+            (Some(ben.0), "local", vec![], 50, vec![]),
+            (None, "\"", vec![], 50, vec![]),
+        ] {
+            let got = found(account, query, shown.clone(), limit);
+            if got != want {
+                wrong.push(format!(
+                    "{account:?} {query} {shown:?} {limit}: got {got:?}, want {want:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // The row is the Local drafts row: the bidi control is gone.
+        let row = search_drafts(path.clone(), Some(ann.0), "local".into(), vec![], 50)
+            .expect("search")
+            .remove(0)
+            .draft;
+        let listed = crate::drafts::list_drafts(path.clone(), ann.0)
+            .expect("list")
+            .into_iter()
+            .find(|d| d.id == local.0)
+            .expect("listed");
+        assert_eq!(row, listed);
+        assert!(!row.subject.contains('\u{202e}'));
     }
 
     #[test]

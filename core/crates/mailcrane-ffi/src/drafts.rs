@@ -132,16 +132,21 @@ pub fn list_drafts(db_path: String, account_id: i64) -> Result<Vec<DraftSummary>
     Ok(list
         .into_iter()
         .filter(|d| !retiring.contains(&d.id))
-        .map(|d| DraftSummary {
-            id: d.id.0,
-            to: display_line(&d.fields.to.join(", ")),
-            subject: display_line(&d.fields.subject),
-            snippet: display_line(&d.fields.body.chars().take(200).collect::<String>()),
-            updated_at: d.updated_at,
-            on_server: !d.dirty && d.server_uid.is_some(),
-            is_conflict: d.is_conflict,
-        })
+        .map(|d| summary(&d))
         .collect())
+}
+
+/// `d` as a list shows it: in Local drafts and in search (#1300).
+pub(crate) fn summary(d: &mailcrane_store::Draft) -> DraftSummary {
+    DraftSummary {
+        id: d.id.0,
+        to: display_line(&d.fields.to.join(", ")),
+        subject: display_line(&d.fields.subject),
+        snippet: display_line(&d.fields.body.chars().take(200).collect::<String>()),
+        updated_at: d.updated_at,
+        on_server: !d.dirty && d.server_uid.is_some(),
+        is_conflict: d.is_conflict,
+    }
 }
 
 #[cfg(test)]
