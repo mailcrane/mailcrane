@@ -481,6 +481,8 @@ fun MessageContent(
                     with(density) {
                         (insets.getLeft(density, direction) + insets.getRight(density, direction)).toDp()
                     }
+                // Read here: the actions' RowScope can't reach BoxWithConstraints' maxWidth.
+                val barWidth = maxWidth - sides
                 MailcraneTopBar(
                     title = {},
                     actions = {
@@ -489,7 +491,7 @@ fun MessageContent(
                                 flagged = state.message.isFlagged,
                                 moveTargets = folders.filter { it.id != state.message.folderId && it.takesMoves },
                                 actions = actions,
-                                barWidth = maxWidth - sides,
+                                barWidth = barWidth,
                                 // Coming back from snooze: it can be snoozed again once it lands (#431); if this
                                 // is the copy the wake moves, it can be moved, archived or deleted then too (#504).
                                 waking = state.snooze?.waking == true,

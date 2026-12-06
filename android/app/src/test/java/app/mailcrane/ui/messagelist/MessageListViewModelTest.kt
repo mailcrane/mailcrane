@@ -947,6 +947,42 @@ class MessageListViewModelTest {
         assertEquals(false, rows[1] in vm.state.value.selectedMessages)
     }
 
+    /** #1340: Select all selects every loaded message row, and a sync that removes one still prunes it. */
+    @Test
+    fun selectAllSelectsEveryLoadedRow() {
+        val core = FakeMailbox(stored = 30)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        vm.toggleMessage(5)
+        assertFalse(vm.state.value.allRowsSelected)
+        vm.selectAll()
+        assertEquals((1L..30L).toSet(), vm.state.value.selectedMessages)
+        assertEquals(30, vm.state.value.selectedCount)
+        assertTrue(vm.state.value.allRowsSelected)
+        // A sync removes message 7: the selection loses it, as it always did.
+        core.messages = core.messages.filter { it.id != 7L }
+        core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+        assertEquals(29, vm.state.value.selectedCount)
+        assertFalse(7L in vm.state.value.selectedMessages)
+        assertTrue(vm.state.value.allRowsSelected)
+    }
+
+    /**
+     * #1340: grouped, Select all selects each row as the list shows it: a conversation row, a one-message conversation
+     * as its message, and a one-message conversation whose message isn't loaded as a conversation row.
+     */
+    @Test
+    fun selectAllSelectsConversationsWhenGrouped() {
+        val core = FakeMailbox(stored = 3).apply { threads = listOf(thread(2, 2u), thread(1, 1u), thread(9, 1u)) }
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        assertTrue(vm.state.value.grouped)
+        vm.toggleThread(2)
+        vm.selectAll()
+        assertEquals(setOf(2L, 9L), vm.state.value.selectedThreads)
+        assertEquals(setOf(1L), vm.state.value.selectedMessages)
+        assertEquals(3, vm.state.value.selectedCount)
+        assertTrue(vm.state.value.allRowsSelected)
+    }
+
     @Test
     fun selectToHereSelectsFromTheLastToggledRow() {
         val core = FakeMailbox(stored = 6)
