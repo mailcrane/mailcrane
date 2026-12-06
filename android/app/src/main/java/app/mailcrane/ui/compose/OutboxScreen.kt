@@ -462,10 +462,17 @@ internal fun sendingCount(
     nowSeconds: Long,
 ): Int = entries.count { isBeingSent(it, sendingNow, nowSeconds) }
 
-/** Retry for a failed or unsaved row; not when its account has no server, where it can only fail again (#1493). */
+/**
+ * Retry for a failed or unsaved row; not where it can only fail the same way: an account with no server (#1493), or a
+ * From with no key to sign as until the message is edited (#1680 review). An unusable sender keeps Retry: on IMAP it
+ * is the account's address, fixed in its settings, not in the message.
+ */
 internal fun canRetry(entry: OutboxEntry): Boolean =
     entry.state == OutboxEntryState.NOT_SAVED ||
-        (entry.state == OutboxEntryState.FAILED && entry.lastError != "no_server")
+        (entry.state == OutboxEntryState.FAILED && entry.lastError !in NO_RETRY_REASONS)
+
+/** Failures a retry of the same message can't get past. */
+private val NO_RETRY_REASONS = setOf("no_server", "no_key_for_alias")
 
 /** Why the message is still here, in words. */
 internal fun outboxStatus(entry: OutboxEntry): Int =
@@ -490,6 +497,8 @@ internal fun outboxStatus(entry: OutboxEntry): Int =
                 "app_password_required" -> R.string.outbox_failed_app_password
                 "recipients_rejected" -> R.string.outbox_failed_recipients
                 "too_large" -> R.string.outbox_failed_too_large
+                "invalid_sender" -> R.string.outbox_failed_sender
+                "no_key_for_alias" -> R.string.outbox_failed_no_key_for_alias
                 else -> R.string.outbox_failed
             }
     }

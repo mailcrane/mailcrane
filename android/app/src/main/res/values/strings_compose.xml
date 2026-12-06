@@ -21,6 +21,16 @@
     <string name="compose_error_no_server">This account is kept on this device only and has no mail server, so it can’t send. Send from one of your mail accounts instead.</string>
     <!-- Compose: From is the only account, kept on this device only ("Load test mail"), so Send is off and there is no other account to pick (#1493). -->
     <string name="compose_no_server_add_account">This account is kept on this device only and has no mail server, so it can’t send. Add a mail account to send.</string>
+    <!-- Compose: the server account doesn't let this message's From address send; it isn't one of the account's identities, for example one removed in the provider's settings (#1661). -->
+    <string name="compose_error_sender_not_identity">This From address isn’t one of this account’s identities, so it can’t send. Choose another From address.</string>
+    <!-- Outbox row: not sent because the From address can't be used: on a JMAP account it isn't one of the account's identities (#1661); on IMAP the account's own address is unusable. Retry stays, so both fixes are named. -->
+    <string name="outbox_failed_sender">Not sent: its From address can’t be used to send. Check the account’s address in its settings, or edit the message to choose another From address.</string>
+    <!-- The closed From field when a line in another account reads the same: the address, then the account it is sent from. -->
+    <string name="compose_from_in_account">%1$s, from %2$s</string>
+    <!-- Compose: signing was asked for, but the From address is an alias of the account with no OpenPGP key of its own, so it can't be signed as that address (#1661, #1677). -->
+    <string name="compose_error_no_key_for_alias">This From address has no key of its own, so the message can’t be signed as it. Send it from your main address.</string>
+    <!-- Outbox row: not sent because it was to be signed as an alias address that has no OpenPGP key of its own (#1661, #1677). -->
+    <string name="outbox_failed_no_key_for_alias">Not sent: this From address has no key of its own to sign with. Edit it to send from your main address.</string>
     <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
     <string name="compose_title_reply">Reply</string>
     <string name="compose_title_reply_all">Reply all</string>
