@@ -2,6 +2,11 @@
 //! wake into two folders, Inbox (A) then Work (B), and A's sync fails. A
 //! local database error comes back; A gone lets B sync; any other failure
 //! ends the syncs.
+//!
+//! A folder reset can't fail a folder sync here: `sync_changes` handles a
+//! changed UIDVALIDITY by clearing the folder and syncing it again, and
+//! returns `Ok`; `SyncError::FolderReset` comes only from a body fetch. So
+//! the reset test below guards the behaviour, not the `FolderReset` arm.
 
 use super::*;
 use crate::events::{CoreEvent, EventListener};
@@ -184,7 +189,9 @@ async fn two_due(path: &Path) -> (FakeImap, Store, AccountId, FolderId, FolderId
 
 /// A server on `imap`'s messages with `faults`.
 async fn with_faults(imap: &FakeImap, faults: Vec<Fault>) -> FakeImap {
-    let mut builder = FakeImap::builder().user(USER, PASSWORD).mailbox(imap.mailbox());
+    let mut builder = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox());
     for fault in faults {
         builder = builder.fault(fault);
     }
@@ -267,4 +274,25 @@ async fn a_dropped_connection_in_a_folder_sync_ends_the_syncs() {
     assert_eq!(kinds.heard(), [SyncErrorKind::Network]);
     assert!(report.synced.is_empty());
     assert!(!has(&store, work, "news@example.net"), "Work wasn't synced");
+}
+
+#[tokio::test]
+async fn a_folder_reset_on_the_server_still_lets_the_next_folder_sync() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let (imap, store, account, inbox, work) = Box::pin(two_due(&path)).await;
+    // The fake has one UIDVALIDITY for every folder, so both are reset.
+    imap.mailbox()
+        .set_uidvalidity(imap.mailbox().uidvalidity() + 1);
+    let kinds = Kinds::default();
+    let report = Box::pin(sync_snoozes_on(&imap, &store, &kinds, account, LATER))
+        .await
+        .expect("a reset isn't the run's failure");
+    assert_eq!(kinds.heard(), []);
+    assert_eq!(report.synced, vec![inbox, work]);
+    assert!(
+        has(&store, inbox, "lunch@example.net"),
+        "Inbox was synced again"
+    );
+    assert!(has(&store, work, "news@example.net"), "Work was synced");
 }
