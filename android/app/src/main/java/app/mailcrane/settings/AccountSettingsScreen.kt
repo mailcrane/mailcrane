@@ -78,7 +78,8 @@ data class SignatureState(
     val savingName: Boolean = false,
     /**
      * The Your name dialog is open. Kept here rather than in the composition, so a save that finishes while the
-     * screen is rebuilt (a rotation) still closes the dialog it came from (#1777 review).
+     * screen is rebuilt (a rotation) still closes the dialog it came from (#1777 review). Not kept across the
+     * process being killed in the background: the page then comes back with the dialog closed.
      */
     val nameDialogOpen: Boolean = false,
     /** The settings couldn't be read: the Signature row is hidden, as the section was before #1284. */
@@ -181,9 +182,8 @@ class AccountSettingsViewModel
 
         /**
          * Saves [name] as the sender name (#1284). [onSaved] runs once it is saved, so the page title and the lists
-         * showing the account load it again; it is told whether the dialog the save came from is still the one
-         * showing, so only that one closes. A refused name sets [SignatureState.nameError], in that dialog only, and
-         * changes nothing.
+         * showing the account load it again. Only the dialog the save came from closes: one opened since stays open.
+         * A refused name sets [SignatureState.nameError], in that dialog only, and changes nothing.
          */
         fun saveDisplayName(
             name: String,
@@ -383,7 +383,9 @@ fun DisplayNameDialog(
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var typed by rememberSaveable { mutableStateOf(current) }
+    // Starts again from a name saved while it was open (a save from the dialog before), so Save without an edit
+    // can't put the old one back (#1777 self-review).
+    var typed by rememberSaveable(current) { mutableStateOf(current) }
     val message =
         when (error) {
             null -> null

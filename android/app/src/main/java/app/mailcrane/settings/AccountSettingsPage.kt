@@ -291,8 +291,6 @@ private fun unsentWarning(accountId: Long): String? {
     }
 }
 
-/** The page's own view model, shared by its rows and its Server settings page. */
-@Composable
 /** An account's Server settings, with this page's view models. */
 @Composable
 private fun AccountServerPage(
@@ -366,6 +364,8 @@ internal fun AccountServerPageContent(
     }
 }
 
+/** The page's own view model, shared by its rows and its Server settings page. */
+@Composable
 private fun accountPageViewModel(accountId: Long): AccountPageViewModel =
     hiltViewModel<AccountPageViewModel, AccountPageViewModel.Factory>(
         key = "account-page-$accountId",

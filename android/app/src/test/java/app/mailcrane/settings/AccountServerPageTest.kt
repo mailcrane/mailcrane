@@ -3,6 +3,7 @@ package app.mailcrane.settings
 import android.app.Application
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -21,6 +22,7 @@ import app.mailcrane.core.RuleInput
 import app.mailcrane.core.RulesCore
 import app.mailcrane.settings.groups.Highlightable
 import app.mailcrane.settings.groups.LocalGroupScroll
+import app.mailcrane.settings.groups.LocalSettingsHighlight
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -129,11 +131,16 @@ class AccountServerPageTest {
                     removeWarning = { null },
                     serverPage = { highlight, leave ->
                         shown += highlight
-                        Button(onClick = leave) { Text("LEAVE-SERVER") }
+                        CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
+                            Highlightable(listOf(AUTHSERV_KEY)) {
+                                Button(onClick = leave) { Text("LEAVE-SERVER") }
+                            }
+                        }
                     },
                 )
             }
         }
+        compose.onAllNodesWithTag("settings-highlight").assertCountEquals(1)
         compose.onNodeWithText("LEAVE-SERVER").performClick()
         compose.onNodeWithText("OPEN-SERVER").performScrollTo().performClick()
         compose.onNodeWithText("LEAVE-SERVER").assertIsDisplayed()

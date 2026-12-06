@@ -18,6 +18,7 @@ import androidx.compose.ui.test.performTextReplacement
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.SettingsFailure
 import app.mailcrane.ui.theme.MailcraneTheme
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -131,6 +132,31 @@ class AccountNameAndRowsTest {
         compose
             .onAllNodesWithText("A name can’t have line breaks, tabs or other control characters.")
             .assertCountEquals(0)
+    }
+
+    /**
+     * #1777 self-review: a dialog opened while the last save ran shows the saved name once it lands, so Save
+     * without an edit can't put the old name back.
+     */
+    @Test
+    fun aDialogOpenedDuringASaveShowsTheSavedNameOnceItLands() {
+        val core = FakeSettings()
+        val viewModel = AccountSettingsViewModel(core, account.id)
+        showName(core, viewModel = viewModel)
+        compose.onNodeWithTag("account-name").performClick()
+        compose.onNodeWithTag("account-name-field").performTextReplacement("Ann B")
+        core.nameGate = CompletableDeferred()
+        compose.onNodeWithTag("account-name-save").performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithTag("account-name").performClick()
+        compose.onNodeWithTag("account-name-field").assert(hasText("Ann"))
+        compose.runOnIdle { core.nameGate?.complete(Unit) }
+        compose.waitForIdle()
+        compose.onNodeWithTag("account-name-field").assert(hasText("Ann B"))
+        compose.onNodeWithTag("account-name-save").performClick()
+        compose.waitForIdle()
+        assertEquals("Ann B", core.displayName)
+        assertEquals(listOf(account.id), core.namesSavedFor)
     }
 
     @Test
