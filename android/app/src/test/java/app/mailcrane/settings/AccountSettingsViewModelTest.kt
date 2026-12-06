@@ -19,6 +19,7 @@ import app.mailcrane.core.SettingsFailure
 import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -102,10 +103,14 @@ internal class FakeSettings : AccountSettingsCore {
     var nameFailure: SettingsFailure? = null
     val namesSavedFor = mutableListOf<Long>()
 
+    /** When set, a name save waits for it, as a slow database would. */
+    var nameGate: CompletableDeferred<Unit>? = null
+
     override suspend fun setDisplayName(
         accountId: Long,
         name: String,
     ): String {
+        nameGate?.await()
         nameFailure?.let { throw it }
         // Like the core (#1284): trimmed, and a control character or more than 256 characters is refused.
         val cleaned = name.trim()
@@ -174,6 +179,43 @@ class AccountSettingsViewModelTest {
         // Typing again, or closing the dialog, clears it.
         vm.clearNameError()
         assertEquals(null, vm.state.value.nameError)
+    }
+
+    /**
+     * #1777 review: a save that comes back after its dialog was cancelled and the dialog opened again neither closes
+     * the new one nor shows its refusal there, and Save can't send a second one meanwhile.
+     */
+    @Test
+    fun aNameSaveThatFinishesLateLeavesTheNextDialogAlone() {
+        val core = FakeSettings()
+        val vm = AccountSettingsViewModel(core, 3)
+        val closes = mutableListOf<Boolean>()
+        vm.nameDialogChanged()
+        core.nameGate = CompletableDeferred()
+        vm.saveDisplayName("Ann") { closes += it }
+        assertTrue(vm.state.value.savingName)
+        // A second tap while it runs sends nothing.
+        vm.saveDisplayName("Ann B") { closes += it }
+        // Cancel, then open the dialog again.
+        vm.nameDialogChanged()
+        vm.nameDialogChanged()
+        core.nameGate?.complete(Unit)
+        assertEquals(null, vm.state.value.nameError)
+        assertFalse(vm.state.value.savingName)
+        assertEquals(emptyList<Long>(), core.namesSavedFor)
+
+        core.nameGate = CompletableDeferred()
+        vm.saveDisplayName("Ann B") { closes += it }
+        vm.nameDialogChanged()
+        vm.nameDialogChanged()
+        core.nameGate?.complete(Unit)
+        // Saved and announced, but the dialog now showing stays open.
+        assertEquals("Ann B", vm.state.value.savedName)
+        assertEquals(listOf(false), closes)
+
+        // In the same dialog, a save closes it.
+        vm.saveDisplayName("Ann C") { closes += it }
+        assertEquals(listOf(false, true), closes)
     }
 
     @Test

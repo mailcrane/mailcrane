@@ -106,4 +106,6 @@
     <!-- #1460: asked before saving a new incoming server. -->
     <string name="account_page_server_new_title">Use a new incoming server?</string>
     <string name="account_page_server_new_text">Mail on this device is downloaded again from the new server. Changes not yet sent to the old server are dropped.</string>
+    <!-- #1777 review: on the Signature page when the account's settings couldn't be read. -->
+    <string name="account_signature_unreadable">Couldn’t read this account’s signature.</string>
 </resources>

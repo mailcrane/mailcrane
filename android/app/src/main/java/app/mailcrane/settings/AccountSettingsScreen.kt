@@ -74,6 +74,8 @@ data class SignatureState(
     val savedName: String? = null,
     /** Why the last sender name wasn't saved, or null. */
     val nameError: NameError? = null,
+    /** A sender name is being saved: Save waits for it, so a second tap can't send another (#1777 review). */
+    val savingName: Boolean = false,
     /** The settings couldn't be read: the Signature row is hidden, as the section was before #1284. */
     val loadFailed: Boolean = false,
 ) {
@@ -167,21 +169,32 @@ class AccountSettingsViewModel
         }
 
         /**
+         * Which opening of the name dialog is showing (#1777 review): a save started in an earlier one neither closes
+         * this one nor shows its refusal here.
+         */
+        private var nameDialog = 0
+
+        /**
          * Saves [name] as the sender name (#1284). [onSaved] runs once it is saved, so the page title and the lists
-         * showing the account load it again; a refused name sets [SignatureState.nameError] and changes nothing.
+         * showing the account load it again; it is told whether the dialog the save came from is still the one
+         * showing, so only that one closes. A refused name sets [SignatureState.nameError], in that dialog only, and
+         * changes nothing.
          */
         fun saveDisplayName(
             name: String,
-            onSaved: () -> Unit = {},
+            onSaved: (sameDialog: Boolean) -> Unit = {},
         ) {
+            if (_state.value.savingName) return
+            val dialog = nameDialog
+            _state.update { it.copy(savingName = true) }
             viewModelScope.launch {
                 val error =
                     try {
                         // Saved and announced together, even if the page closes meanwhile (as the colour, #492 review).
                         withContext(NonCancellable) {
                             val saved = core.setDisplayName(accountId, name)
-                            _state.update { it.copy(savedName = saved, nameError = null) }
-                            onSaved()
+                            _state.update { it.copy(savedName = saved, nameError = null, savingName = false) }
+                            onSaved(dialog == nameDialog)
                         }
                         null
                     } catch (_: SettingsFailure.InvalidName) {
@@ -191,11 +204,20 @@ class AccountSettingsViewModel
                     } catch (_: SettingsFailure) {
                         NameError.FAILED
                     }
-                if (error != null) _state.update { it.copy(nameError = error) }
+                if (error != null) {
+                    val shown = error.takeIf { dialog == nameDialog }
+                    _state.update { it.copy(nameError = shown ?: it.nameError, savingName = false) }
+                }
             }
         }
 
-        /** The name dialog closed or its text changed: its last error no longer applies. */
+        /** The name dialog opened or closed: a save still running belongs to the one before (#1777 review). */
+        fun nameDialogChanged() {
+            nameDialog++
+            clearNameError()
+        }
+
+        /** The name dialog's text changed: its last error no longer applies. */
         fun clearNameError() = _state.update { it.copy(nameError = null) }
 
         fun onTextChange(text: String) = _state.update { it.copy(text = text, status = SaveStatus.NONE) }
@@ -290,8 +312,8 @@ fun DisplayNameSection(
     val name = state.savedName ?: account.displayName
     var editing by rememberSaveable { mutableStateOf(false) }
     DisplayNameRowContent(name) {
-        // A refusal that came back after the last dialog closed doesn't belong to this one.
-        viewModel.clearNameError()
+        // A save or refusal that comes back after the last dialog closed doesn't belong to this one.
+        viewModel.nameDialogChanged()
         editing = true
     }
     if (editing) {
@@ -299,21 +321,23 @@ fun DisplayNameSection(
             current = name,
             error = state.nameError,
             jmap = jmap,
+            saving = state.savingName,
             onEdit = viewModel::clearNameError,
             onSave = { typed ->
                 if (typed.trim() == name) {
                     // Nothing changed: a name stored before the length limit still closes without a refusal.
                     editing = false
+                    viewModel.nameDialogChanged()
                 } else {
-                    viewModel.saveDisplayName(typed) {
-                        editing = false
+                    viewModel.saveDisplayName(typed) { sameDialog ->
+                        if (sameDialog) editing = false
                         onChanged()
                     }
                 }
             },
             onDismiss = {
                 editing = false
-                viewModel.clearNameError()
+                viewModel.nameDialogChanged()
             },
         )
     }
@@ -345,6 +369,8 @@ fun DisplayNameDialog(
     current: String,
     error: NameError?,
     jmap: Boolean = false,
+    /** A save is running: Save waits for it. */
+    saving: Boolean = false,
     onEdit: () -> Unit,
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -401,7 +427,11 @@ fun DisplayNameDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(typed) }, modifier = Modifier.testTag("account-name-save")) {
+            TextButton(
+                onClick = { onSave(typed) },
+                enabled = !saving,
+                modifier = Modifier.testTag("account-name-save"),
+            ) {
                 Text(stringResource(R.string.account_name_save))
             }
         },
@@ -470,6 +500,13 @@ fun SignatureSection(
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // Unreadable: said, rather than an empty page Search or an early tap opened (#1777 review).
+    if (state.loadFailed) {
+        Text(
+            stringResource(R.string.account_signature_unreadable),
+            modifier = Modifier.padding(16.dp).testTag("signature-unreadable"),
+        )
+    }
     if (state.loaded) {
         SignatureContent(
             state = state,

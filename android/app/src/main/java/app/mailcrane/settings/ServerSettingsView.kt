@@ -5,12 +5,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -102,13 +100,8 @@ internal fun ServerSettingsView(
             )
         },
     ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .testTag("server-settings"),
-        ) {
+        // As wide as the other settings screens, centred on a wide screen (#1283, #1777 review).
+        SettingsList(padding, rememberScrollState(), Modifier.testTag("server-settings")) {
             when {
                 edit.editing && edit.original != null -> EditForm(edit.original, edit, actions)
                 details != null -> ServerDetails(details, edit.saved, actions.onEdit)

@@ -223,7 +223,8 @@ internal fun AccountSettingsPage(
         ) { padding ->
             // As wide as the other settings screens, centred on a wide screen (#1283).
             SettingsList(padding, pageScroll, Modifier.testTag("account-settings-${account.id}")) {
-                CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
+                // A key that opened a sub-page was shown there: coming back doesn't light it up again (#1777 review).
+                CompositionLocalProvider(LocalSettingsHighlight provides highlight.takeIf { subPageFor(it) == null }) {
                     scope.sections(account.id)
                 }
                 // Last, and it asks first (P7).

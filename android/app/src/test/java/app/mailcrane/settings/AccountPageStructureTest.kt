@@ -8,6 +8,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -29,6 +30,7 @@ import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.core.SettingsFailure
 import app.mailcrane.core.SignInKind
 import app.mailcrane.settings.groups.Highlightable
 import app.mailcrane.settings.groups.LocalSettingsHighlight
@@ -181,6 +183,16 @@ class AccountPageStructureTest {
         compose.onAllNodesWithTag("settings-highlight").assertCountEquals(1)
         compose.onNodeWithTag("settings-highlight").assert(hasAnyDescendant(hasText("ADVANCED")))
         assertTrue("below the servers", top("STARTTLS") < top("ADVANCED"))
+    }
+
+    /** #1777 review: Search opens the Signature page directly, so a failed read is said rather than a blank page. */
+    @Test
+    fun anUnreadableSignatureSaysSoOnItsPage() {
+        val core = FakeSettings().apply { readFailure = SettingsFailure.Storage() }
+        compose.setContent {
+            MailcraneTheme { SignatureSection(7, viewModel = remember { AccountSettingsViewModel(core, 7) }) }
+        }
+        compose.onNodeWithText("Couldn’t read this account’s signature.").assertIsDisplayed()
     }
 
     @Test
