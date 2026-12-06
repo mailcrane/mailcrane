@@ -61,6 +61,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** One-off things the message screen does after an action. */
 sealed interface MessageEffect {
@@ -454,6 +455,7 @@ class MessageViewModel
         /** Loads the message, downloading the body first if needed, showing [savedFailure] or the loading state. */
         private fun loadFrom(savedFailure: MessageState.Failed?) {
             loading?.cancel()
+            dropInlineParts()
             _state.value = savedFailure ?: MessageState.Loading
             loading =
                 viewModelScope.launch {
@@ -803,7 +805,11 @@ class MessageViewModel
             delete: (java.io.File) -> Unit = { f -> Thread { f.deleteRecursively() }.start() },
         ) {
             val id = messageId
-            if (!keepOpened) release { core.closeMessage(id) }
+            if (!keepOpened) {
+                // A rotation keeps the images read: the new web view asks for the same ones straight away.
+                dropInlineParts()
+                release { core.closeMessage(id) }
+            }
             decryptedFolderName =
                 java.util.UUID
                     .randomUUID()
@@ -1028,13 +1034,51 @@ class MessageViewModel
             _linkPreview.value = null
         }
 
-        /** Serves `mailcrane-cid:` images. Called on the web view's background thread. */
-        fun inlinePart(contentId: String): InlinePart? =
-            try {
-                core.inlinePart(messageId, contentId)
-            } catch (_: SyncFailure.Failed) {
-                null
+        /** A message's inline images by Content-ID, and the open of it they were read for (#1377). */
+        private class InlineParts(
+            val messageId: Long,
+            val open: Long,
+            val parts: Map<String, InlinePart>,
+        )
+
+        /** Held while the core reads the inline images, so parallel requests read them once. */
+        private val inlineLoad = Any()
+
+        @Volatile private var inlineParts: InlineParts? = null
+
+        /** Counts reloads and closes: images read before one are never kept after it. */
+        private val inlineOpen = AtomicLong()
+
+        /**
+         * Serves `mailcrane-cid:` images. Called on the web view's background threads, several at once: the first
+         * request reads every inline image of the message in one core call, the others wait for it, and later ones
+         * are served from that map until the message is reloaded or closed (#1377). Nothing is kept when the body
+         * isn't downloaded or the core fails, so the next request asks again.
+         */
+        fun inlinePart(contentId: String): InlinePart? {
+            val id = messageId
+            val open = inlineOpen.get()
+            inlineParts?.takeIf { it.messageId == id && it.open == open }?.let { return it.parts[contentId] }
+            synchronized(inlineLoad) {
+                val now = inlineOpen.get()
+                inlineParts?.takeIf { it.messageId == id && it.open == now }?.let { return it.parts[contentId] }
+                val parts =
+                    try {
+                        core.inlineParts(id)
+                    } catch (_: SyncFailure.Failed) {
+                        null
+                    } ?: return null
+                // A reload, a close or a followed move while the core read: these may be another open's images.
+                if (messageId == id && inlineOpen.get() == now) inlineParts = InlineParts(id, now, parts)
+                return parts[contentId]
             }
+        }
+
+        /** Forgets the inline images read: the message is reloaded or closed. Never waits for a read under way. */
+        private fun dropInlineParts() {
+            inlineOpen.incrementAndGet()
+            inlineParts = null
+        }
 
         /**
          * Marks [message] read in the core. True only if this call marked it: false when it's read already,

@@ -721,10 +721,13 @@ class UniffiMailboxCore(
         mimeType: String,
     ): Boolean = app.mailcrane.core.attachmentAsksFirst(name, savedName, mimeType)
 
-    override fun inlinePart(
-        messageId: Long,
-        contentId: String,
-    ): InlinePart? = getInlinePart(dbPath, messageId, contentId)
+    override fun inlineParts(messageId: Long): Map<String, InlinePart>? =
+        getInlineParts(dbPath, messageId)?.let { images ->
+            buildMap {
+                // The core lists them in body order; the first part with an id is the one shown.
+                for (image in images) putIfAbsent(image.contentId, InlinePart(image.mimeType, image.bytes))
+            }
+        }
 
     override fun closeMessage(messageId: Long) = closeMessage(dbPath, messageId)
 

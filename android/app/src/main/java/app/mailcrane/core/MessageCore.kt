@@ -113,13 +113,11 @@ interface MessageCore {
     ): Boolean = true
 
     /**
-     * The inline image with Content-ID [contentId] from this message's stored body, or null.
-     * Blocking: called on the web view's background thread.
+     * Every inline image in this message's stored body, by Content-ID (#1377): one body read and one parse for all
+     * of them. When two parts share an id, the first wins. Null when the body isn't downloaded. Blocking: called on
+     * the web view's background thread.
      */
-    fun inlinePart(
-        messageId: Long,
-        contentId: String,
-    ): InlinePart?
+    fun inlineParts(messageId: Long): Map<String, InlinePart>?
 
     /**
      * The message left the screen (#1514): the core drops the decrypted copy it keeps while an encrypted
