@@ -110,6 +110,7 @@ async fn send_one_message(s: &Setup) -> mailcrane_store::OutboxId {
         attachments: Vec::new(),
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     };
     let id = enqueue(&s.store, &draft, 0, NOW).expect("queued");
     let options = SendOptions {

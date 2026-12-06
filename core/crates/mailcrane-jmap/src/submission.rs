@@ -5,7 +5,7 @@
 //! doesn't require one) has the imported copy destroyed instead
 //! (`onSuccessDestroyEmail`).
 
-use crate::email::{credential_url, percent_encode};
+use crate::email::{credential_url, percent_encode, JmapAddress};
 use crate::http::{send, Auth, ClientConfig};
 use crate::request::{call_using, MethodCall, MethodResponse};
 use crate::session::Session;
@@ -22,12 +22,71 @@ pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 /// Most envelope recipients in one submission.
 pub const MAX_RECIPIENTS: usize = 500;
 
+/// Most identities read from one account.
+pub const MAX_IDENTITIES: usize = 1000;
+
+/// Longest identity name kept, in characters.
+const MAX_NAME_CHARS: usize = 256;
+
+/// Longest identity signature kept, in characters (#1661): a 100 KB
+/// signature is cut here.
+pub const MAX_SIGNATURE_CHARS: usize = 16 * 1024;
+
+/// Most Reply-To or Bcc addresses kept per identity.
+const MAX_IDENTITY_ADDRESSES: usize = 50;
+
 /// Who the user may send as (RFC 8621 §6).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Identity {
     pub id: String,
     pub name: String,
+    /// The address, or `*@domain` for a wildcard identity (RFC 8621 §6).
     pub email: String,
+    /// Added as Reply-To when sending as this identity (RFC 8621 §6
+    /// `replyTo`). Only addresses fit for an envelope are kept.
+    pub reply_to: Vec<JmapAddress>,
+    /// Added as Bcc when sending as this identity (RFC 8621 §6 `bcc`).
+    pub bcc: Vec<JmapAddress>,
+    /// RFC 8621 §6 `textSignature`, filtered and capped.
+    pub text_signature: String,
+    /// RFC 8621 §6 `htmlSignature`, capped. Untrusted HTML: it goes through
+    /// the sanitiser before use.
+    pub html_signature: String,
+    /// RFC 8621 §6 `mayDelete`.
+    pub may_delete: bool,
+}
+
+/// Every identity of the account and the state they are at (RFC 8620 §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IdentityList {
+    pub state: String,
+    pub list: Vec<Identity>,
+}
+
+/// How the stored identities change (RFC 8620 §5.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityUpdate {
+    /// Every identity: replace what is stored.
+    Full(IdentityList),
+    /// Only what changed since the stored state.
+    Changes {
+        /// Created or updated identities, in full.
+        changed: Vec<Identity>,
+        /// Ids of destroyed identities.
+        destroyed: Vec<String>,
+        /// The state these changes lead to.
+        state: String,
+    },
+}
+
+impl IdentityUpdate {
+    /// The state the update leads to.
+    pub fn state(&self) -> &str {
+        match self {
+            IdentityUpdate::Full(l) => &l.state,
+            IdentityUpdate::Changes { state, .. } => state,
+        }
+    }
 }
 
 /// What to send.
@@ -70,41 +129,235 @@ fn envelope_address(a: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || "<>,;".contains(c))
 }
 
+/// A state string (RFC 8620 §5.1), kept exactly: one with control
+/// characters or longer than 255 is no state at all (empty), so the next
+/// refresh reads everything rather than send a state the server never gave.
+fn state_of(v: Option<&Value>) -> String {
+    v.and_then(Value::as_str)
+        .filter(|s| s.len() <= 255 && !s.chars().any(char::is_control))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Text with control characters (bidi overrides included) taken out,
+/// capped at `max` characters.
+fn clean_text(v: Option<&Value>, max: usize) -> String {
+    v.and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        .take(max)
+        .collect()
+}
+
+/// A signature: line breaks kept, other control characters and bidi
+/// overrides taken out, capped at [`MAX_SIGNATURE_CHARS`].
+fn clean_signature(v: Option<&Value>) -> String {
+    v.and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| (*c == '\n' || !c.is_control()) && !is_bidi_control(*c))
+        .take(MAX_SIGNATURE_CHARS)
+        .collect()
+}
+
+/// The Unicode bidi marks, embeddings, overrides and isolates, which can
+/// make a name read differently from what it is.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// An `EmailAddress[]` (RFC 8621 §4.1.2.3) of an identity: only addresses
+/// fit for an envelope are kept, so a bad one is dropped (#1661).
+fn identity_addresses(v: Option<&Value>) -> Vec<JmapAddress> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .take(MAX_IDENTITY_ADDRESSES)
+                .filter_map(|x| {
+                    let email = x.get("email")?.as_str()?;
+                    if !envelope_address(email) {
+                        return None;
+                    }
+                    let name = clean_text(x.get("name"), MAX_NAME_CHARS);
+                    Some(JmapAddress {
+                        name: Some(name).filter(|n| !n.trim().is_empty()),
+                        email: email.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One identity from an `Identity/get` list, or `None` if it has no id or
+/// usable address.
+fn parse_identity(i: &Value) -> Option<Identity> {
+    let id = i.get("id")?.as_str()?;
+    let email = i.get("email")?.as_str()?;
+    let wildcard = email
+        .strip_prefix("*@")
+        .is_some_and(|d| !d.is_empty() && envelope_address(&format!("x@{d}")));
+    if id.is_empty() || id.len() > 255 || !(wildcard || envelope_address(email)) {
+        return None;
+    }
+    Some(Identity {
+        id: id.to_owned(),
+        name: clean_text(i.get("name"), MAX_NAME_CHARS),
+        email: email.to_owned(),
+        reply_to: identity_addresses(i.get("replyTo")),
+        bcc: identity_addresses(i.get("bcc")),
+        text_signature: clean_signature(i.get("textSignature")),
+        html_signature: clean_signature(i.get("htmlSignature")),
+        may_delete: i.get("mayDelete").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+/// Parses an `Identity/get` response's arguments (RFC 8621 §6.1).
+pub fn parse_identity_list(args: &Value) -> Result<IdentityList, JmapError> {
+    let list = args
+        .get("list")
+        .and_then(Value::as_array)
+        .ok_or(JmapError::Malformed)?;
+    Ok(IdentityList {
+        state: state_of(args.get("state")),
+        list: list
+            .iter()
+            .take(MAX_IDENTITIES)
+            .filter_map(parse_identity)
+            .collect(),
+    })
+}
+
+/// `Identity/get` for `ids` (all when `None`), with its state.
+async fn identity_get(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    ids: Option<&[String]>,
+) -> Result<IdentityList, JmapError> {
+    let calls = [MethodCall {
+        name: "Identity/get".into(),
+        args: json!({"accountId": session.mail_account_id, "ids": ids}),
+        id: "i0".into(),
+    }];
+    let responses = call_using(session, auth, config, &using(), &calls).await?;
+    parse_identity_list(&find(responses, "Identity/get", "i0")?)
+}
+
 /// The identities the user can send as.
 pub async fn get_identities(
     session: &Session,
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<Vec<Identity>, JmapError> {
+    Ok(identity_get(session, auth, config, None).await?.list)
+}
+
+/// Every identity, with the state they are at (RFC 8620 §5.1).
+pub async fn get_identity_list(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+) -> Result<IdentityList, JmapError> {
+    identity_get(session, auth, config, None).await
+}
+
+/// What changed since `since_state` (`Identity/changes`, RFC 8620 §5.2),
+/// with the created and updated identities read in full. When the server
+/// answers `cannotCalculateChanges`, or has more changes than one call
+/// returns, every identity is read again instead (`Full`).
+pub async fn identity_changes(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    since_state: &str,
+) -> Result<IdentityUpdate, JmapError> {
     let calls = [MethodCall {
-        name: "Identity/get".into(),
-        args: json!({"accountId": session.mail_account_id}),
-        id: "i0".into(),
+        name: "Identity/changes".into(),
+        args: json!({"accountId": session.mail_account_id, "sinceState": since_state}),
+        id: "c0".into(),
     }];
     let responses = call_using(session, auth, config, &using(), &calls).await?;
-    let args = find(responses, "Identity/get", "i0")?;
-    let list = args
-        .get("list")
-        .and_then(Value::as_array)
-        .ok_or(JmapError::Malformed)?;
-    Ok(list
-        .iter()
-        .take(1000)
-        .filter_map(|i| {
-            Some(Identity {
-                id: i.get("id")?.as_str()?.to_owned(),
-                name: i
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(256)
-                    .collect(),
-                email: i.get("email")?.as_str()?.to_owned(),
+    let args = match find(responses, "Identity/changes", "c0") {
+        Ok(args) => args,
+        Err(JmapError::Method(kind)) if kind == "cannotCalculateChanges" => {
+            return Ok(IdentityUpdate::Full(
+                identity_get(session, auth, config, None).await?,
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    let ids = |k: &str| -> Vec<String> {
+        args.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|i| !i.is_empty() && i.len() <= 255)
+                    .take(MAX_IDENTITIES)
+                    .map(str::to_owned)
+                    .collect()
             })
-        })
-        .collect())
+            .unwrap_or_default()
+    };
+    let state = state_of(args.get("newState"));
+    let more = args
+        .get("hasMoreChanges")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if state.is_empty() || more {
+        return Ok(IdentityUpdate::Full(
+            identity_get(session, auth, config, None).await?,
+        ));
+    }
+    let mut wanted = ids("created");
+    for id in ids("updated") {
+        if !wanted.contains(&id) {
+            wanted.push(id);
+        }
+    }
+    wanted.truncate(MAX_IDENTITIES);
+    let mut destroyed = ids("destroyed");
+    // No more ids per get than the server takes (RFC 8620 §5.1,
+    // maxObjectsInGet; #1675 review).
+    let per_get = session
+        .max_objects_in_get
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_IDENTITIES);
+    let mut changed = Vec::new();
+    for chunk in wanted.chunks(per_get) {
+        changed.extend(identity_get(session, auth, config, Some(chunk)).await?.list);
+    }
+    // One the get didn't return (destroyed since /changes, in `notFound`)
+    // or that this client refuses (a bad address) mustn't stay stored as
+    // it was: it goes, as a destroyed one does.
+    for id in wanted {
+        if !changed.iter().any(|i| i.id == id) && !destroyed.contains(&id) {
+            destroyed.push(id);
+        }
+    }
+    Ok(IdentityUpdate::Changes {
+        changed,
+        destroyed,
+        state,
+    })
+}
+
+/// The identities to store: changes since `since_state` when there is one,
+/// else every identity.
+pub async fn refresh_identities(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    since_state: Option<&str>,
+) -> Result<IdentityUpdate, JmapError> {
+    match since_state.filter(|s| !s.is_empty()) {
+        Some(since) => identity_changes(session, auth, config, since).await,
+        None => Ok(IdentityUpdate::Full(
+            identity_get(session, auth, config, None).await?,
+        )),
+    }
 }
 
 /// Uploads a blob (RFC 8620 §6.1) and returns its id. The upload URL comes
@@ -349,6 +602,7 @@ mod tests {
             mail_account_id: "A1".into(),
             state: String::new(),
             max_objects_in_get: None,
+            submission: true,
         };
         let auth = Auth::Bearer("t".into());
         let err = upload(

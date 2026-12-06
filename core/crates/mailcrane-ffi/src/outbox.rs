@@ -4,7 +4,7 @@
 
 use crate::actions::now;
 use crate::compose::{ComposeDraft, SendFailure, SendResult};
-use crate::messages::one_line;
+use crate::messages::display_line;
 use crate::secrets;
 use crate::sync::{failed, SyncEngine, SyncFailure};
 use mailcrane_core::compose::{self as core, PreparedSend};
@@ -519,7 +519,7 @@ pub fn list_outbox(db_path: String, account_id: i64) -> Result<Vec<OutboxEntry>,
             Some(OutboxEntry {
                 can_send_now,
                 id: m.id.0,
-                to: one_line(
+                to: display_line(
                     &m.fields
                         .to
                         .iter()
