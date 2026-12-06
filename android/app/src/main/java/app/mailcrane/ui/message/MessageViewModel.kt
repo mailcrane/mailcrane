@@ -383,8 +383,9 @@ class MessageViewModel
         val confirmForGood: StateFlow<Long?> = _confirmForGood.asStateFlow()
 
         /**
-         * The message [confirmForGood] asked about and its account, read before the core was asked: by the
-         * user's yes, a reload may have left no message shown to read it from (#1790 self-review).
+         * The message [confirmForGood] asked about and its account, read before the core was asked. It stands in
+         * only when no message is shown at the user's yes (a reload may have left none): the shown message's own
+         * account wins (#1790 self-review).
          */
         private var askedAbout: Pair<Long, Long>? = null
 
