@@ -215,6 +215,66 @@ async fn a_list_id_rule_matches_part_of_the_id() {
     assert!(String::from_utf8_lossy(&inbox[0].raw).contains("Other sale"));
 }
 
+fn fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// #1366 review: the device side, from fixtures. A List-Id with a
+/// description phrase, and one without brackets, both hold the id
+/// `deals.shop.example.com`, so "shop.example" moves both.
+#[tokio::test]
+async fn a_list_id_rule_matches_the_fixtures_ids() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![])
+        .folder("Deals", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let s = setup(&imap).await;
+    assert_eq!(sync_and_run(&imap, &s).await.checked, 0);
+    s.store
+        .insert_rule(&rule(
+            "Shop lists",
+            vec![RuleCondition::ListId("shop.example".into())],
+            vec![RuleAction::Move(s.deals)],
+        ))
+        .expect("rule");
+    for name in ["list-id-phrase.eml", "list-id-bare.eml"] {
+        imap.mailbox().deliver("INBOX", fixture(name)).await;
+    }
+    imap.mailbox()
+        .deliver(
+            "INBOX",
+            raw(
+                "List <list@example.net>",
+                "Other sale",
+                "p3@x",
+                Some("deals.other.example"),
+            ),
+        )
+        .await;
+    let report = sync_and_run(&imap, &s).await;
+    assert_eq!((report.checked, report.matched), (3, 2));
+    let deals: Vec<_> = imap
+        .mailbox()
+        .messages("Deals")
+        .await
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.raw).into_owned())
+        .collect();
+    assert_eq!(deals.len(), 2, "{deals:?}");
+    assert!(deals.iter().any(|m| m.contains("Phrase sale")));
+    assert!(deals.iter().any(|m| m.contains("Bare sale")));
+    let inbox = imap.mailbox().messages("INBOX").await;
+    assert_eq!(inbox.len(), 1);
+    assert!(String::from_utf8_lossy(&inbox[0].raw).contains("Other sale"));
+}
+
 #[tokio::test]
 async fn a_message_is_processed_once_even_after_a_resync() {
     let imap = FakeImap::builder()

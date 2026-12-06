@@ -1145,3 +1145,41 @@ async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
     assert_eq!(server.scripts()[SCRIPT_NAME], script);
     assert_eq!(on(), HashSet::from([id]));
 }
+
+/// #1366 review: only a List-Id rule's fingerprint holds its compiled
+/// test. Every other rule keeps the one it had before the update, so it
+/// stays on the server instead of running on the device until an upload.
+#[test]
+fn only_a_list_id_rules_fingerprint_changes() {
+    let f = fixture();
+    let from = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::From("boss@example.org".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let list = f
+        .store
+        .insert_rule(&rule(
+            vec![
+                RuleCondition::Subject("sale".into()),
+                RuleCondition::ListId("shop.example".into()),
+            ],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let p = plan(&f.store, f.account, &ALL).expect("plan");
+    let old_and_new = |id| {
+        let (_, r, now) = p
+            .server
+            .iter()
+            .find(|(i, ..)| *i == id)
+            .expect("on the server");
+        (fnv(&format!("{r:?}")), now.clone())
+    };
+    let (old, new) = old_and_new(from);
+    assert_eq!(new, old, "a From rule keeps its fingerprint");
+    let (old, new) = old_and_new(list);
+    assert_ne!(new, old, "a List-Id rule's changes with its test");
+}

@@ -176,6 +176,19 @@ fn to_script_rule(rule: &NewRule, folders: &Folders) -> Option<ScriptRule> {
 /// A rule stays on the device if the server can't express it. After a
 /// device rule that moves mail or stops processing, every later rule stays
 /// on the device too, so the order the rules run in still holds.
+/// What a deployed rule is known by. A List-Id rule's also holds its
+/// compiled test, which the app wrote differently before #1366: the server
+/// runs the old one until the new script is up, so meanwhile the device
+/// runs the rule. Other rules keep the fingerprint they had, so an update
+/// doesn't move them all back to the device until the next upload.
+fn fingerprint(r: &ScriptRule, ext: &Extensions) -> String {
+    if r.tests.iter().any(|t| t.field == Field::ListId) {
+        fnv(&format!("{r:?} {}", r.sieve_condition(ext)))
+    } else {
+        fnv(&format!("{r:?}"))
+    }
+}
+
 pub fn plan(store: &Store, account: AccountId, ext: &Extensions) -> Result<Plan, StoreError> {
     let mut folders = Folders::load(store, account)?;
     let rules = store.list_rules(Some(account))?;
@@ -214,10 +227,7 @@ pub fn plan(store: &Store, account: AccountId, ext: &Extensions) -> Result<Plan,
                 plan.device.push(rule.id);
             }
             Some(r) => {
-                // The compiled test too: when the app writes a rule's test
-                // differently (#1366), the server still runs the old one
-                // until the new script is up, so the device runs the rule.
-                let fingerprint = fnv(&format!("{r:?} {}", r.sieve_condition(ext)));
+                let fingerprint = fingerprint(&r, ext);
                 plan.server.push((rule.id, r, fingerprint));
             }
             None => {

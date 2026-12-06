@@ -182,12 +182,17 @@ fn test_text(t: &Test, ext: &Extensions) -> String {
 /// brackets (RFC 2919), as on the device, which stores only the id. Sieve
 /// can't pick the last bracket pair, so a description phrase that holds
 /// `<…>` itself can still match here, and the server reads every List-Id
-/// header: rare gaps the old `:contains "<id>"` had as well. `:matches` (RFC 5228 §2.7.1)
+/// header: rare gaps the old `:contains "<id>"` had as well. A lone `<` in
+/// the phrase widens the first: `List-Id: a<b news <x.example>` matches
+/// "news" here but not on the device, since Sieve can't keep `*` from
+/// crossing a space or a `<` (#1366 review). `:matches` (RFC 5228 §2.7.1)
 /// gives `*`, `?` and `\` a meaning, and an id holds only
 /// `[A-Za-z0-9.-_+=]` (`list_id_of` in mailcrane-mime): text with any other
 /// character can't match on the device either, so it is `false`, never a
-/// live wildcard. A List-Id without brackets matches on the device only,
-/// as before #1366 (the old `:contains "<id>"` needed them too).
+/// live wildcard. A List-Id without brackets matches nowhere once the rule
+/// is on the server: the server needs the brackets, as the old
+/// `:contains "<id>"` did, and the device skips a rule the server runs
+/// (#1734).
 fn list_id_test(text: &str, comparator: &str) -> String {
     let id = text.trim_start_matches('<').trim_end_matches('>');
     let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=');
