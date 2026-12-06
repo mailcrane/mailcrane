@@ -56,6 +56,10 @@ object CoreModule {
     @Provides
     fun provideAccountRemoval(core: UniffiMailboxCore): AccountRemoval = core
 
+    // The same engine as syncs and live updates, so the save waits for them and their connections move (#1460).
+    @Provides
+    fun provideAccountServers(core: UniffiMailboxCore): AccountServers = core
+
     // One for the process: the app registers it with the lifecycle, and the accounts screen tells it when
     // an account is added or removed (#1422).
     @Provides

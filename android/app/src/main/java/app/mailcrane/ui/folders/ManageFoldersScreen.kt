@@ -38,7 +38,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -105,20 +104,19 @@ fun ManageFoldersContent(
     Scaffold(
         topBar = {
             MailcraneTopBar(
-                title = {
-                    Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
-                        Text(stringResource(R.string.folders_manage_title))
-                        if (!accountEmail.isNullOrBlank()) {
+                title = stringResource(R.string.folders_manage_title),
+                subtitle =
+                    accountEmail?.takeIf { it.isNotBlank() }?.let {
+                        {
                             Text(
-                                accountEmail,
+                                it,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                    }
-                },
+                    },
                 subtitleStyle = if (accountEmail.isNullOrBlank()) null else MaterialTheme.typography.bodyMedium,
                 navigationIcon = {
                     IconButton(onClick = onBack) {

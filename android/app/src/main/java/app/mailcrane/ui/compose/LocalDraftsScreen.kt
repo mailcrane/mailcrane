@@ -123,7 +123,7 @@ fun LocalDraftsContent(
     Scaffold(
         topBar = {
             MailcraneTopBar(
-                title = { Text(stringResource(R.string.local_drafts_title)) },
+                title = stringResource(R.string.local_drafts_title),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(

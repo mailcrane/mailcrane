@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -49,10 +48,10 @@ class SwipePreviewSectionTest {
         }
     }
 
-    /** The sample row's TalkBack actions, by label. */
+    /** The sample row's TalkBack actions, by label: on the node TalkBack reads, the tagged row (#1459). */
     private fun actionLabels(): List<String> =
         compose
-            .onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
+            .onNodeWithTag(SWIPE_PREVIEW_TAG)
             .fetchSemanticsNode()
             .config[SemanticsActions.CustomActions]
             .map { it.label }
