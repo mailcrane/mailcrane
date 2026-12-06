@@ -299,7 +299,7 @@ private fun ServerSummary(
 @Composable
 private fun StepScaffold(content: @Composable () -> Unit) {
     Scaffold(
-        topBar = { MailcraneTopBar(title = { Text(stringResource(R.string.setup_title)) }) },
+        topBar = { MailcraneTopBar(title = stringResource(R.string.setup_title)) },
     ) { padding ->
         Column(
             modifier =

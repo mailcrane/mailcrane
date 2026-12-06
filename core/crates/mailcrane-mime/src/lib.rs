@@ -442,8 +442,60 @@ pub fn inline_parts_where(
     raw: &[u8],
     keep: impl Fn(&str) -> bool,
 ) -> Result<Vec<(String, InlinePart)>, MimeError> {
+    let parts = inline_parts_capped(raw, keep, usize::MAX, usize::MAX)?;
+    Ok(parts
+        .into_iter()
+        .map(|p| {
+            let bytes = p.bytes.unwrap_or_default();
+            (
+                p.content_id,
+                InlinePart {
+                    mime_type: p.mime_type,
+                    bytes,
+                },
+            )
+        })
+        .collect())
+}
+
+/// One part found by [`inline_parts_capped`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct CappedInlinePart {
+    /// The Content-ID without angle brackets.
+    pub content_id: String,
+    /// Lower-case `type/subtype`.
+    pub mime_type: String,
+    /// The bytes after transfer decoding, or `None` for a part over a cap,
+    /// which is never decoded.
+    pub bytes: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for CappedInlinePart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print message content (AGENTS.md §4.4).
+        f.debug_struct("CappedInlinePart")
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.bytes.as_ref().map(Vec::len))
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`inline_parts_where`], decoding at most `part_max` bytes of any one
+/// part and `total_max` in all (#1377 review: Apple Mail gives attached
+/// photos Content-IDs too, so a message's "inline" images can be tens of
+/// megabytes). A part's encoded size, which is never smaller than its
+/// decoded size, is what's measured, so a part over either cap is never
+/// decoded: it's listed with `bytes: None`, and the parts after it still
+/// come, so a small logo after a large photo is decoded.
+pub fn inline_parts_capped(
+    raw: &[u8],
+    keep: impl Fn(&str) -> bool,
+    part_max: usize,
+    total_max: usize,
+) -> Result<Vec<CappedInlinePart>, MimeError> {
     let message = parse_limited(raw)?;
     let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
     let mut out = Vec::new();
     for FilePart { part, .. } in file_parts(&message.root()) {
         let Some(id) = headers::clean_opt(part.content_id()) else {
@@ -456,8 +508,20 @@ pub fn inline_parts_where(
         if !keep(&mime_type) {
             continue;
         }
-        let bytes = part.decoded().into_owned();
-        out.push((id, InlinePart { mime_type, bytes }));
+        let encoded = part.raw_body().len();
+        // Both caps, and the running total, count encoded bytes.
+        let fits = total
+            .checked_add(encoded)
+            .filter(|&sum| encoded <= part_max && sum <= total_max);
+        let bytes = fits.map(|sum| {
+            total = sum;
+            part.decoded().into_owned()
+        });
+        out.push(CappedInlinePart {
+            content_id: id,
+            mime_type,
+            bytes,
+        });
     }
     Ok(out)
 }

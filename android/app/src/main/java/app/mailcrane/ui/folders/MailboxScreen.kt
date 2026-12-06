@@ -408,6 +408,7 @@ fun MailboxScreen(
                             folderId = selected.id,
                             onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
                             onBack = { showSearch = false },
+                            onOpenDraft = { onOpenDraft(DraftRequest(draftId = it)) },
                             accounts = accounts,
                             opening = searchOpenings,
                         )
@@ -522,6 +523,7 @@ fun MailboxScreen(
                                 folderId = selected.id,
                                 onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
                                 onBack = { showSearch = false },
+                                onOpenDraft = { onOpenDraft(DraftRequest(draftId = it)) },
                                 accounts = accounts,
                                 opening = searchOpenings,
                             )

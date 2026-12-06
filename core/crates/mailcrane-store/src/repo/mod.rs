@@ -25,6 +25,7 @@ mod snooze;
 mod threads;
 mod trusted_images;
 
+pub use accounts::FolderResets;
 pub use autocrypt::{AutocryptPeer, AutocryptSeen, PeerUpdate, MAX_AUTOCRYPT_KEY_BYTES};
 pub use contacts::Correspondent;
 pub use drafts::{

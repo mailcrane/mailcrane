@@ -57,4 +57,28 @@
     <string name="accounts_remove_unsent_unknown">Messages in its Outbox that haven\'t been sent yet are deleted too and never sent.</string>
     <!-- #1324: a toast when a notification or widget row of a removed account is tapped. -->
     <string name="open_request_account_removed">That account was removed from this device.</string>
+    <!-- #1460: Server settings can change an IMAP account's servers. Above the servers, when they can be edited. -->
+    <string name="account_page_server_editable">The servers this account connects to. Mailcrane checks new settings before saving them.</string>
+    <!-- #1460: above the servers of an account that signs in with Google or Microsoft. -->
+    <string name="account_page_server_read_only_oauth">Your provider sets these servers, so they can’t be changed here.</string>
+    <!-- #1460: above the details of an account kept only on this device. -->
+    <string name="account_page_server_read_only_local">This account is kept only on this device and has no server.</string>
+    <!-- #1460: the button that opens the edit form. -->
+    <string name="account_page_server_edit">Change server settings</string>
+    <!-- #1460: the button that checks the new servers and saves them. -->
+    <string name="account_page_server_check_save">Check and save</string>
+    <!-- #1460: above the password field when a host changed. -->
+    <string name="account_page_server_password_needed">You changed a server name, so type the password again. Mailcrane only sends it to a server you confirmed.</string>
+    <!-- #1460: above the password field when only ports or security changed. -->
+    <string name="account_page_server_password_optional">Leave the password empty to keep the saved one.</string>
+    <!-- #1460: shown once the new servers were checked and saved. -->
+    <string name="account_page_server_saved">Server settings saved.</string>
+    <!-- #1460: asked on Back when the form has changes. -->
+    <string name="account_page_server_discard_title">Discard your changes?</string>
+    <string name="account_page_server_discard_text">The server settings stay as they were.</string>
+    <string name="account_page_server_discard">Discard</string>
+    <string name="account_page_server_keep_editing">Keep editing</string>
+    <!-- #1460: asked before saving a new incoming server. -->
+    <string name="account_page_server_new_title">Use a new incoming server?</string>
+    <string name="account_page_server_new_text">Mail on this device is downloaded again from the new server. Changes not yet sent to the old server are dropped.</string>
 </resources>

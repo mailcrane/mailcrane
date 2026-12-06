@@ -178,7 +178,7 @@ internal fun ManualFormContent(
 ) {
     val enabled = !state.checking
     Scaffold(
-        topBar = { MailcraneTopBar(title = { Text(stringResource(R.string.setup_title)) }) },
+        topBar = { MailcraneTopBar(title = stringResource(R.string.setup_title)) },
     ) { padding ->
         Column(
             modifier =
@@ -400,8 +400,9 @@ private fun ImapSmtpSections(
     )
 }
 
+/** One server's host, security and port; also Server settings' edit form (#1460). */
 @Composable
-private fun ServerFields(
+internal fun ServerFields(
     host: String,
     port: String,
     security: ConnectionSecurity,

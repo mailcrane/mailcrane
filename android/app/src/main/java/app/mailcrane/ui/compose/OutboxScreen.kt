@@ -1,5 +1,6 @@
 package app.mailcrane.ui.compose
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,6 +61,7 @@ import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.text.isolate
 import app.mailcrane.work.OutboxChangeFlow
 import app.mailcrane.work.SendingAccounts
 import dagger.assisted.Assisted
@@ -304,7 +306,7 @@ fun OutboxContent(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
             MailcraneTopBar(
-                title = { Text(stringResource(R.string.outbox_title)) },
+                title = stringResource(R.string.outbox_title),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -332,8 +334,15 @@ fun OutboxContent(
     }
 }
 
+/**
+ * Whether [text] has anything to show or say: whitespace and format characters (bidi controls, zero-width
+ * spaces and joiners, BOM, soft hyphen) alone count as blank, so no empty isolate is spoken.
+ */
+private fun hasVisibleText(text: String): Boolean =
+    text.any { !it.isWhitespace() && Character.getType(it) != Character.FORMAT.toInt() }
+
 @Composable
-private fun OutboxRow(
+internal fun OutboxRow(
     entry: OutboxEntry,
     beingSent: Boolean,
     onRetry: (Long) -> Unit,
@@ -341,9 +350,21 @@ private fun OutboxRow(
     onEdit: (Long) -> Unit,
     onDelete: (Long) -> Unit,
 ) {
+    val hasSubject = hasVisibleText(entry.subject)
+    val hasTo = hasVisibleText(entry.to)
+    val subjectShown = if (hasSubject) entry.subject else stringResource(R.string.local_drafts_no_subject)
+    // What each button's spoken name says it acts on, so TalkBack tells one row's Delete from another's (#1440).
+    // Each part in its own isolate, so an RTL subject can't reorder " to " and the recipients around it (#1449).
+    // The recipients are as typed and may hold names, so their direction is their own, not LTR.
+    val rowName =
+        if (!hasTo) {
+            stringResource(R.string.outbox_row_name_no_to, isolate(subjectShown))
+        } else {
+            stringResource(R.string.outbox_row_name, isolate(subjectShown), isolate(entry.to))
+        }
     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
         Text(
-            text = entry.subject.ifBlank { stringResource(R.string.local_drafts_no_subject) },
+            text = subjectShown,
             style = MaterialTheme.typography.titleMedium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -381,18 +402,35 @@ private fun OutboxRow(
         if (!beingSent && entry.state != OutboxEntryState.SENDING && entry.state != OutboxEntryState.HELD_BY_SERVER) {
             Row {
                 if (canRetry(entry)) {
-                    TextButton(onClick = { onRetry(entry.id) }) { Text(stringResource(R.string.outbox_retry)) }
+                    RowButton(R.string.outbox_retry, R.string.outbox_retry_named, rowName) { onRetry(entry.id) }
                 }
                 if (entry.canSendNow) {
-                    TextButton(onClick = { onSendNow(entry.id) }) { Text(stringResource(R.string.outbox_send_now)) }
+                    RowButton(R.string.outbox_send_now, R.string.outbox_send_now_named, rowName) { onSendNow(entry.id) }
                 }
                 // A sent message can't be edited; it's only its copy that's missing.
                 if (entry.state != OutboxEntryState.NOT_SAVED) {
-                    TextButton(onClick = { onEdit(entry.id) }) { Text(stringResource(R.string.outbox_edit)) }
+                    RowButton(R.string.outbox_edit, R.string.outbox_edit_named, rowName) { onEdit(entry.id) }
                 }
-                TextButton(onClick = { onDelete(entry.id) }) { Text(stringResource(R.string.outbox_delete)) }
+                RowButton(R.string.outbox_delete, R.string.outbox_delete_named, rowName) { onDelete(entry.id) }
             }
         }
+    }
+}
+
+/**
+ * A row's button: it shows [label], and its spoken name, [named] with [rowName], says which message it acts on, still
+ * starting with the label so voice access can tap it by what it shows (#1440).
+ */
+@Composable
+private fun RowButton(
+    @StringRes label: Int,
+    @StringRes named: Int,
+    rowName: String,
+    onClick: () -> Unit,
+) {
+    val spoken = stringResource(named, rowName)
+    TextButton(onClick = onClick, modifier = Modifier.semantics { contentDescription = spoken }) {
+        Text(stringResource(label))
     }
 }
 

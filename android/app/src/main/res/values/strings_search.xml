@@ -17,6 +17,10 @@
     <string name="search_the_server">Search the server</string>
     <!-- Search found nothing on this phone, and the folder's server was asked and answered with no matches either (#1339). -->
     <string name="search_no_matches_anywhere">No matches on this phone or in this folder on the server</string>
+    <!-- Under the drafts a search found, when no message matched on this phone (#1300); a Search the server button may follow. -->
+    <string name="search_no_messages_on_phone">No messages on this phone match</string>
+    <!-- Under the drafts a search found, when no message matched on this phone or in this folder on the server (#1300). -->
+    <string name="search_no_messages_anywhere">No messages match on this phone or in this folder on the server</string>
     <!-- A notice when Search the server got no answer: offline or refused (#1339). -->
     <string name="search_server_failed">The server couldn\'t be searched. Only this phone was searched.</string>
     <!-- A notice when Search the server had nothing to ask this folder's server: the search only uses filters this phone checks, or names another folder or account (#1339). -->

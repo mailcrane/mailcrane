@@ -37,6 +37,9 @@ pub struct AccountDetails {
     pub incoming: ServerConfig,
     /// SMTP's server; none for JMAP, which sends through the same server.
     pub outgoing: Option<ServerConfig>,
+    /// A local-only account (#289): it has no server, so its servers can't
+    /// be changed (#1460).
+    pub local_only: bool,
 }
 
 /// The account's connection details, or `None` if there is no such account.
@@ -67,6 +70,7 @@ pub(crate) fn details_of(
     } else {
         SignInKind::Password
     };
+    let local_only = store.is_local_account(id)?;
     let a = account.details;
     let server = |host: String, port: u16, security: Security| ServerConfig {
         host,
@@ -83,6 +87,7 @@ pub(crate) fn details_of(
             username: a.username,
             incoming: server(a.imap_host, a.imap_port, a.imap_security),
             outgoing: Some(server(a.smtp_host, a.smtp_port, a.smtp_security)),
+            local_only,
         },
         Protocol::Jmap { session_url } => {
             let (host, port) = url_host_port(&session_url);
@@ -96,6 +101,7 @@ pub(crate) fn details_of(
                     security: ConnectionSecurity::Tls,
                 },
                 outgoing: None,
+                local_only,
             }
         }
     }))
@@ -164,6 +170,18 @@ mod tests {
                 security: ConnectionSecurity::StartTls
             })
         );
+        assert!(!details.local_only);
+    }
+
+    #[test]
+    fn a_local_only_account_says_so() {
+        // #1460: it has no server, so the app keeps its servers read-only.
+        let store = Store::open_in_memory().expect("store");
+        let id = store
+            .insert_local_account(&new_account("ana@example.org"))
+            .expect("account");
+        let details = details_of(&store, id).expect("reads").expect("exists");
+        assert!(details.local_only);
     }
 
     #[test]

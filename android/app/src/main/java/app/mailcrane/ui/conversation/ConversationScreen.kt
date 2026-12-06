@@ -71,6 +71,7 @@ import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.messagelist.runSwipeAction
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.swipeA11yLabel
+import app.mailcrane.ui.messagelist.swipeActions
 import app.mailcrane.ui.messagelist.swipeCoreAction
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -533,12 +534,12 @@ fun ConversationContent(
                         a11yLabel = { swipeA11yLabel(it, message) },
                         onSwipe = { swipe.onSwipe(message, it) },
                         removesRow = ::conversationSwipeRemovesRow,
-                    ) {
+                    ) { actions ->
                         MessageRow(
                             message = message,
                             now = now,
                             locale = locale,
-                            modifier = Modifier.clickable { onOpenMessage(message.id) },
+                            modifier = Modifier.clickable { onOpenMessage(message.id) }.swipeActions(actions),
                             showAccount = false,
                             // Inside a conversation each message shows its time too (#399).
                             dateStyle = RowDateStyle.CONVERSATION,
