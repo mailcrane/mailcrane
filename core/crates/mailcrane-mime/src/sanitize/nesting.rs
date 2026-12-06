@@ -715,7 +715,8 @@ enum Adoption {
 
 /// html5ever's stack of open elements and list of active formatting
 /// elements, as far as the estimate follows them. Every step is amortised
-/// constant time, so the scan stays linear in the input.
+/// constant or logarithmic time (the inert ranges and the heaps of
+/// pending and inert entries), so the scan stays near linear in the input.
 struct Depth {
     max: usize,
     peak: usize,
@@ -1331,6 +1332,36 @@ impl Depth {
         self.inert.splice(lo..hi.max(lo), [(a, b)]);
     }
 
+    /// What an adoption's rounds took off html5ever's stack between a
+    /// formatting element and the last special element above it: what
+    /// isn't special in `open[from..to]` stays counted but inert. The
+    /// special elements stay live: each round only moves the clone above
+    /// the next one, and html5ever keeps them (#1754 self-review: making
+    /// the furthest block inert let a later `</div>` close the outer one).
+    /// Past [`SPECIALS_LOOKED_AT`] of them, the rest of the range is inert,
+    /// specials too, so a long run costs no more than that.
+    fn inert_but_specials(&mut self, from: usize, to: usize) {
+        let first = self
+            .class
+            .get(SPECIAL)
+            .map_or(0, |stack| stack.partition_point(|&j| j < from));
+        let mut lo = from;
+        for k in 0..SPECIALS_LOOKED_AT {
+            let Some(j) = self
+                .class
+                .get(SPECIAL)
+                .and_then(|stack| stack.get(first.saturating_add(k)))
+                .copied()
+                .filter(|&j| j < to)
+            else {
+                break;
+            };
+            self.make_inert(lo, j);
+            lo = j.saturating_add(1);
+        }
+        self.make_inert(lo, to);
+    }
+
     fn push(&mut self, name: &str, ns: Ns, tag: &Tag) -> Flow {
         if ns == Ns::Html && name == "table" {
             // The text in front of the table is the node its fostered text
@@ -1528,22 +1559,33 @@ impl Depth {
     /// last marker, if it's later than the live one (see
     /// [`Depth::inert_entries`]): html5ever may hold a clone of it, and an
     /// end tag, `<a>` or `<nobr>` would adopt that clone (#1754).
+    ///
+    /// Not under a live `<select>`: html5ever's rounds there may stop at the
+    /// `<select>` or pass it, and the model can't tell which. Taking what's
+    /// above it as popped would end an `<svg>` or `<math>` the scan keeps
+    /// current, and the HTML read in its place (an `<input>` closing the
+    /// `<select>`) counted too low (#1754 self-review). Leaving the entry
+    /// inert, as before #1754, errs high there.
     fn inert_entry(&mut self, name: &str) -> Option<usize> {
         let live = self.last_named(name);
         let start = self.segments.last()?.start;
         let live_seq = live.and_then(|i| self.open.get(i)).map(|e| e.seq);
         let heap = self.inert_entries.get_mut(name)?;
+        let mut found = None;
         while let Some(&(seq, j)) = heap.peek() {
             let on_list = self
                 .open
                 .get(j)
                 .is_some_and(|e| e.seq == seq && !e.dead && e.entry.is_some());
             if on_list && is_inert(&self.inert, j) {
-                return (j >= start && live_seq.is_none_or(|s| s < seq)).then_some(j);
+                found = (j >= start && live_seq.is_none_or(|s| s < seq)).then_some(j);
+                break;
             }
             heap.pop();
         }
-        None
+        let j = found?;
+        let select = self.last_named("select");
+        select.is_none_or(|s| s < j).then_some(j)
     }
 
     /// Whether the element at `index` is in the scope `class`.
@@ -1860,10 +1902,21 @@ impl Depth {
                 // model leaves that copy pending and pushes over it. That
                 // errs high in plain HTML (see
                 // `a_nobr_start_tag_over_a_pending_copy_bounds_the_depth`),
-                // but not inside an integration point (#1773).
-                if self.named_in_scope("nobr", SCOPE).is_some()
-                    || self.inert_entry("nobr").is_some()
-                {
+                // but not inside an integration point (#1773). So an inert
+                // entry adopts only when it's newer than the latest pending
+                // copy: else `adopt` would take that copy's path, which
+                // this arm keeps out of (#1754 self-review).
+                let pending = self
+                    .segments
+                    .last()
+                    .and_then(|s| s.pending.get("nobr"))
+                    .and_then(|h| h.peek().copied())
+                    .map(|(opened, ..)| opened);
+                let inert = self
+                    .inert_entry("nobr")
+                    .and_then(|j| self.open.get(j))
+                    .is_some_and(|e| pending.is_none_or(|opened| opened < e.seq));
+                if self.named_in_scope("nobr", SCOPE).is_some() || inert {
                     self.adopt("nobr");
                 }
                 self.push_reopening(name, Ns::Html, tag)
@@ -2185,7 +2238,7 @@ impl Depth {
             }
         }
         if let Some(top) = top {
-            self.make_inert(j, top);
+            self.inert_but_specials(j, top);
         }
         self.popped_inert(top.unwrap_or(j).saturating_add(1));
         Adoption::Cloned
@@ -2327,7 +2380,7 @@ impl Depth {
                             return Adoption::Cloned;
                         }
                         Some(_) if !unsure => {
-                            self.make_inert(r, top);
+                            self.inert_but_specials(r, top);
                             self.popped_inert(top.saturating_add(1));
                             if let Some(segment) = self.segments.last_mut() {
                                 segment.take_pending(name);
@@ -2336,7 +2389,7 @@ impl Depth {
                             return Adoption::CopyClosed;
                         }
                         _ => {
-                            self.make_inert(r, top);
+                            self.inert_but_specials(r, top);
                             self.popped_inert(top.saturating_add(1));
                             return Adoption::Cloned;
                         }
@@ -2372,7 +2425,7 @@ impl Depth {
                 // isn't a formatting element off the stack, and the others
                 // may go or be replaced (#1336: a later `</span>` found
                 // such a `<span>` live and closed what opened since).
-                self.make_inert(index, top);
+                self.inert_but_specials(index, top);
                 self.popped_inert(top.saturating_add(1));
                 return Adoption::Done;
             }
@@ -4810,6 +4863,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #1754 self-review: inputs where an adoption made a special element
+    /// inert that html5ever keeps, or dropped a foreign subtree over a
+    /// `<select>`, and the estimate fell under the real depth.
+    #[test]
+    fn adoptions_keep_special_elements_and_foreign_content_bounded() {
+        let mut low = Vec::new();
+        for (head, divs) in [
+            ("<div><font color=x><i><div></font><li></i></div>", 5),
+            ("<div><b><div><font color=x><li></b></font></div>", 5),
+            ("<li><b><li><div><nobr><div></b><button></nobr></div>", 4),
+            ("<div><a><b><div><a><button></b></div><nobr>", 4),
+            ("<div><b><div><p></b></div>", 4),
+            ("<div><i><div><li></i></div>", 4),
+            ("<font color=x><a><div></font><select><svg></a><foreignobject><input>", 3),
+            ("<select><a><b><div><button><a></b><svg></b><input>", 6),
+            ("<div><button><font color=x><a><div></font><select><a><input></div><math>", 6),
+            ("<nobr><b><button><nobr><select><math></b><select><mi>x", 0),
+            // A `<nobr>` over an inert entry and a newer pending copy, in
+            // an integration point and out of one.
+            ("<b><nobr><div></b><p><nobr></p><math><mi><nobr><span>", 8),
+            ("<b><nobr><div></b><p><nobr></p><svg><foreignObject><nobr><span>", 8),
+            ("<b><nobr><div></b><p><nobr></p><nobr><span>", 8),
+            ("<p><nobr></p><b><nobr><div></b><math><mi><nobr><span>", 8),
+        ] {
+            let html = format!("{head}{}", "<div>".repeat(divs));
+            let (got, real) = (estimate(&html), oracle(&html));
+            if got < real {
+                low.push(format!("{html}: estimate {got} < {real}"));
+            }
+        }
+        assert!(low.is_empty(), "{low:#?}");
     }
 
     proptest! {
