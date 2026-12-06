@@ -398,6 +398,8 @@ fun ConversationScreen(
      * stays here and shows again, for the time left, when the conversation comes back.
      */
     closing: () -> Boolean = { true },
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
     viewModel: ConversationViewModel =
         hiltViewModel<ConversationViewModel, ConversationViewModel.Factory>(
             key = "thread-$threadId",
@@ -470,6 +472,7 @@ fun ConversationScreen(
             ),
         snackbar = snackbar,
         onUndoTapped = { if (it is UndoOffer) viewModel.undoOnce(it) },
+        openMessageIds = openMessageIds,
     )
 }
 
@@ -488,6 +491,8 @@ fun ConversationContent(
     /** The first read failed (#798 review): said with Try again instead of loading forever. */
     loadFailed: Boolean = false,
     onRetry: () -> Unit = {},
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -543,6 +548,7 @@ fun ConversationContent(
                             showAccount = false,
                             // Inside a conversation each message shows its time too (#399).
                             dateStyle = RowDateStyle.CONVERSATION,
+                            current = message.id in openMessageIds,
                         )
                     }
                     HorizontalDivider(

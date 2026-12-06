@@ -573,6 +573,8 @@ fun SearchScreen(
     accounts: List<AccountSummary> = emptyList(),
     /** How many times search has been opened; a new value means a fresh search (#397, #481 review). */
     opening: Int = 0,
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
     viewModel: SearchViewModel =
         hiltViewModel<SearchViewModel, SearchViewModel.Factory>(
             key = "search-$accountId",
@@ -643,6 +645,7 @@ fun SearchScreen(
                 onAccount = viewModel::onAccount,
                 onLabel = viewModel::onLabel,
             ),
+        openMessageIds = openMessageIds,
     )
 }
 
@@ -687,6 +690,8 @@ fun SearchContent(
     snackbar: SnackbarHostState = remember { SnackbarHostState() },
     /** An Undo tapped, told at the click so a rotation in the same frame can't lose it (#1135). */
     onUndoTapped: (offer: Any) -> Unit = {},
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
 ) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -811,6 +816,7 @@ fun SearchContent(
                         onOpenMessage = onOpenMessage,
                         onOpenDraft = onOpenDraft,
                         accounts = chips.accounts,
+                        openMessageIds = openMessageIds,
                         // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
                         noMessages =
                             if (results.isEmpty() && !state.searchingServer) {
@@ -873,6 +879,7 @@ private fun Results(
     onOpenDraft: (Long) -> Unit,
     /** Every account, to name a result's account when search spans them all (#1420). */
     accounts: List<AccountSummary>,
+    openMessageIds: Set<Long> = emptySet(),
     noMessages: (@Composable () -> Unit)? = null,
 ) {
     val locale = LocalConfiguration.current.locales[0]
@@ -908,6 +915,7 @@ private fun Results(
                 locale = locale,
                 modifier = Modifier.clickable { onOpenMessage(message.id) },
                 accountLabel = accountLabels[message.accountId],
+                current = message.id in openMessageIds,
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }
