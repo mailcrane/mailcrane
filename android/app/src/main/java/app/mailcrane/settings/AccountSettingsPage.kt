@@ -102,7 +102,7 @@ internal fun AccountSettingsPage(
     onChanged: () -> Unit = {},
     /**
      * The registry key Search opened this page for (#881): that row is highlighted, and `rules` and
-     * `signature` open their pages directly (#1284).
+     * `signature` open their pages directly (#1284), as `authserv_id` opens Server settings, where its field is.
      */
     highlight: String? = null,
     sections: @Composable AccountPageScope.(Long) -> Unit = { _ -> AccountRows(account, onChanged) },
@@ -111,13 +111,7 @@ internal fun AccountSettingsPage(
 ) {
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
     val openRules = highlight == RULES_KEY
-    val openFirst =
-        when (highlight) {
-            RULES_KEY -> AccountSubPage.RULES
-            SIGNATURE_KEY -> AccountSubPage.SIGNATURE
-            else -> null
-        }
-    var subPage by rememberSaveable { mutableStateOf(openFirst) }
+    var subPage by rememberSaveable { mutableStateOf(subPageFor(highlight)) }
     var rulesOpened by rememberSaveable { mutableStateOf(openRules) }
     val scope =
         remember {
@@ -162,29 +156,33 @@ internal fun AccountSettingsPage(
                 BackHandler { leave() }
                 // Saved: show the servers as stored now.
                 LaunchedEffect(edit.saved) { if (edit.saved) pageViewModel.refresh() }
-                ServerSettingsView(
-                    details = page.details,
-                    failed = page.detailsFailed,
-                    onBack = leave,
-                    edit = edit,
-                    actions =
-                        ServerEditActions(
-                            onEdit = { page.details?.let(editor::startEditing) },
-                            onImapHostChange = editor::onImapHostChange,
-                            onImapPortChange = editor::onImapPortChange,
-                            onImapSecurityChange = editor::onImapSecurityChange,
-                            onSmtpHostChange = editor::onSmtpHostChange,
-                            onSmtpPortChange = editor::onSmtpPortChange,
-                            onSmtpSecurityChange = editor::onSmtpSecurityChange,
-                            onPasswordChange = editor::onPasswordChange,
-                            onTogglePasswordVisible = editor::onTogglePasswordVisible,
-                            onSave = editor::save,
-                            onConfirmNewServer = editor::confirmNewServer,
-                            onKeepEditing = editor::keepEditing,
-                            onDiscard = editor::discard,
-                            onBackInForm = editor::onBack,
-                        ),
-                )
+                CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
+                    ServerSettingsView(
+                        details = page.details,
+                        failed = page.detailsFailed,
+                        onBack = leave,
+                        edit = edit,
+                        actions =
+                            ServerEditActions(
+                                onEdit = { page.details?.let(editor::startEditing) },
+                                onImapHostChange = editor::onImapHostChange,
+                                onImapPortChange = editor::onImapPortChange,
+                                onImapSecurityChange = editor::onImapSecurityChange,
+                                onSmtpHostChange = editor::onSmtpHostChange,
+                                onSmtpPortChange = editor::onSmtpPortChange,
+                                onSmtpSecurityChange = editor::onSmtpSecurityChange,
+                                onPasswordChange = editor::onPasswordChange,
+                                onTogglePasswordVisible = editor::onTogglePasswordVisible,
+                                onSave = editor::save,
+                                onConfirmNewServer = editor::confirmNewServer,
+                                onKeepEditing = editor::keepEditing,
+                                onDiscard = editor::discard,
+                                onBackInForm = editor::onBack,
+                            ),
+                        // The authentication server name, under the servers it is about (#1284).
+                        advanced = { Highlightable(listOf(AUTHSERV_KEY)) { AccountAdvancedSection(account.id) } },
+                    )
+                }
                 return@PageViewModels
             }
             AccountSubPage.SIGNATURE -> {
@@ -270,6 +268,15 @@ internal fun AccountSettingsPage(
         }
     }
 }
+
+/** The sub-page Search opens directly for the registry key [highlight], or null for a row on the page itself. */
+internal fun subPageFor(highlight: String?): AccountSubPage? =
+    when (highlight) {
+        RULES_KEY -> AccountSubPage.RULES
+        SIGNATURE_KEY -> AccountSubPage.SIGNATURE
+        AUTHSERV_KEY -> AccountSubPage.SERVER
+        else -> null
+    }
 
 /**
  * Gives [content] a view model store of its own for one opening of an account's page (#500): lifecycle's
@@ -381,7 +388,6 @@ private fun AccountPageScope.AccountRows(
         signature = { SignatureRow(account.id, onOpen = { open(AccountSubPage.SIGNATURE) }) },
         sentCopies = { SaveSentSection(account.id) },
         colour = { AccountColorSection(account.id, onChanged = onChanged) },
-        advanced = { AccountAdvancedSection(account.id) },
     )
 }
 
@@ -401,7 +407,6 @@ internal fun AccountRowsContent(
     signature: @Composable () -> Unit,
     sentCopies: @Composable () -> Unit,
     colour: @Composable () -> Unit,
-    advanced: @Composable () -> Unit,
     /** Opens Update password for a password account (#766). */
     onUpdatePassword: () -> Unit = {},
 ) {
@@ -433,8 +438,6 @@ internal fun AccountRowsContent(
         onClick = { onOpen(AccountSubPage.SERVER) },
         modifier = Modifier.testTag("account-server"),
     )
-    // Moves into Server settings once #1747, which rewrites that page, has merged (#1284).
-    Highlightable(listOf("authserv_id")) { advanced() }
 }
 
 /** The protocol and whether the account is signed in: "IMAP · Signed in", or "Sign in again". */
@@ -629,3 +632,6 @@ internal const val SIGNATURE_KEY = "signature"
 
 /** The sender name's registry key (#1284). */
 internal const val DISPLAY_NAME_KEY = "display_name"
+
+/** The authentication server name's registry key: Search opens Server settings, where the field is (#1284). */
+internal const val AUTHSERV_KEY = "authserv_id"

@@ -72,7 +72,8 @@ internal class ServerEditActions(
  * One account's servers (#775, D6): host, port, security and username. An IMAP account that signs in with a
  * password can change them here (#1460): the core checks the new servers before anything is saved. Other accounts
  * stay read-only, with a line saying why. No password is ever shown or pre-filled (#766, P11): [AccountDetails]
- * carries none, and the form's password is only what was typed.
+ * carries none, and the form's password is only what was typed. Below the servers, outside the form, comes
+ * [advanced]: the authentication server name the account's mail is checked against (#1284).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +83,7 @@ internal fun ServerSettingsView(
     onBack: () -> Unit,
     edit: ServerEditState = ServerEditState(),
     actions: ServerEditActions = ServerEditActions(),
+    advanced: @Composable () -> Unit = {},
 ) {
     val back = { if (!actions.onBackInForm()) onBack() }
     BackHandler(enabled = edit.editing) { back() }
@@ -116,6 +118,7 @@ internal fun ServerSettingsView(
                         modifier = Modifier.padding(16.dp),
                     )
             }
+            if (!edit.editing) advanced()
         }
     }
     if (edit.confirmingDiscard) {
