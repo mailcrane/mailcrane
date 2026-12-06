@@ -152,30 +152,74 @@ pub(crate) fn display_line(text: &str) -> String {
     one_line(&mailcrane_mime::strip_bidi(text))
 }
 
+/// Whether `c` is a Unicode Default_Ignorable_Code_Point (Unicode 15,
+/// DerivedCoreProperties.txt): it renders as nothing, so it can hide what an
+/// address or a type really is (#1696 review). The zero-width characters,
+/// bidi controls, variation selectors, fillers and tags among them.
+pub(crate) fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// [`display_line`] for a value that is shown but should hold no hidden
+/// text at all, a harvested address or a MIME type (#1696 review): it also
+/// drops every control character (C0 and C1, after CR, LF and NUL became
+/// spaces), the line and paragraph separators U+2028 and U+2029, anything
+/// [`mailcrane_mime::is_invisible`] and every default-ignorable code point
+/// ([`is_default_ignorable`]).
+pub(crate) fn display_bare(text: &str) -> String {
+    display_line(text)
+        .chars()
+        .filter(|&c| {
+            !(c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || mailcrane_mime::is_invisible(c)
+                || is_default_ignorable(c))
+        })
+        .collect()
+}
+
 /// A part's MIME type as the reader shows it next to its size: the
-/// sender's Content-Type, so [`display_line`] without invisible characters
-/// either ([`mailcrane_mime::is_invisible`], #1696). A type left without a
-/// `type/subtype` pair, such as one that only held controls, shows as
-/// `application/octet-stream`, as a part with no type does; an empty one stays
-/// empty. The app also reads this value to pick an opener and to flag risky
-/// files, so a cleaned type is what those checks see: a type that only
-/// differed by hidden characters was not one they knew anyway.
+/// sender's Content-Type through [`display_bare`] (#1696), trimmed. The app
+/// also reads this value to pick an opener and to flag risky files
+/// (`attachmentAsksFirst`), so the type is kept as the sender wrote it, less
+/// the hidden characters, even when it isn't a `type/subtype` pair:
+/// `x-javascript` stays `x-javascript` and still asks before opening, and
+/// `application/java<RLO>script` becomes `application/javascript`. Only when
+/// cleaning removed something and nothing is left (a type that only held
+/// controls) does it show as `application/octet-stream`, as a part with no
+/// type does. An empty or blank type comes back empty.
 fn display_mime_type(mime_type: &str) -> String {
     if mime_type.is_empty() {
         return String::new();
     }
-    let shown: String = display_line(mime_type)
-        .chars()
-        .filter(|&c| !mailcrane_mime::is_invisible(c))
-        .collect();
-    let shown = shown.trim();
-    let whole = shown
-        .split_once('/')
-        .is_some_and(|(t, s)| !t.trim().is_empty() && !s.trim().is_empty());
-    if whole {
+    let cleaned = display_bare(mime_type);
+    let shown = cleaned.trim();
+    if !shown.is_empty() {
         shown.to_owned()
-    } else {
+    } else if cleaned.chars().count() < mime_type.chars().count() {
         "application/octet-stream".to_owned()
+    } else {
+        // Only blanks: nothing hidden to stand in for, so no type, as when empty.
+        String::new()
     }
 }
 
@@ -2116,18 +2160,102 @@ b@example.net"
             "application/octet-stream"
         );
         assert_eq!(display_mime_type(""), "");
+        assert_eq!(display_mime_type(" \r\n"), "");
         assert_eq!(display_mime_type("image/png"), "image/png");
         let zwsp = char::from_u32(0x200B).expect("zero-width space");
         assert_eq!(
             display_mime_type(&format!("application/pdf{zwsp}")),
             "application/pdf"
         );
-        for half in ["/", "application/", "/pdf", "pdf", &zwsp.to_string()] {
-            assert_eq!(
-                display_mime_type(half),
-                "application/octet-stream",
-                "{half:?}"
-            );
+        assert_eq!(
+            display_mime_type(&zwsp.to_string()),
+            "application/octet-stream"
+        );
+        // Nothing hidden was removed: the sender's text stays, pair or not.
+        for half in ["/", "application/", "/pdf", "pdf", "x-javascript"] {
+            assert_eq!(display_mime_type(half), half, "{half:?}");
+        }
+    }
+
+    /// Fails before the round-1 fix: `x-javascript` came out as
+    /// `application/octet-stream`, so the app no longer asked before opening it.
+    #[test]
+    fn a_risky_type_still_asks_before_opening_once_cleaned() {
+        let asks = |raw: &str| {
+            crate::attachments::attachment_asks_first(
+                "notes.dat".into(),
+                "notes.dat".into(),
+                display_mime_type(raw),
+            )
+        };
+        for raw in [
+            "x-javascript",
+            "x-ecmascript",
+            "x-java\u{202E}script",
+            "application/java\u{202E}script",
+            "text/ht\u{202E}ml",
+            "text/ht\u{200B}ml; charset=utf-8",
+        ] {
+            assert!(asks(raw), "{raw:?} -> {:?}", display_mime_type(raw));
+        }
+        assert!(!asks("application/pdf"));
+    }
+
+    #[test]
+    fn a_type_loses_controls_and_line_separators() {
+        for raw in [
+            "application/\u{7}pdf",
+            "application/\u{85}pdf",
+            "application/\u{9b}pdf",
+            "application/\u{2028}pdf",
+            "application/\u{2029}pdf",
+            "application/\u{FE0F}pdf",
+            "\tapplication/pdf\u{1}",
+        ] {
+            assert_eq!(display_mime_type(raw), "application/pdf", "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn default_ignorables_are_the_unicode_list() {
+        for c in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff0}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0100}',
+            '\u{e0fff}',
+        ] {
+            assert!(is_default_ignorable(c), "{c:?}");
+        }
+        for c in [
+            'a',
+            '@',
+            '.',
+            ' ',
+            '\u{200a}',
+            '\u{2070}',
+            '\u{fff9}',
+            '\u{e1000}',
+        ] {
+            assert!(!is_default_ignorable(c), "{c:?}");
         }
     }
 
@@ -2149,6 +2277,26 @@ b@example.net"
         // Picking it fills the address as stored.
         assert_eq!(found[0].email, stored.to_lowercase());
         assert_eq!(found[0].name, "Mallory");
+    }
+
+    /// Fails before the round-1 fix: the shown address kept its zero-width
+    /// characters, so `pay\u{200B}pal` looked like `paypal`.
+    #[test]
+    fn a_contact_suggestion_shows_its_address_without_zero_width_characters() {
+        let (_dir, path, folder) = setup();
+        let stored = "pay\u{200B}pal\u{2060}\u{FEFF}\u{FE0F}\u{E0041}@exa\u{200C}mple.net";
+        let mut row = header(folder, 1, 1_000);
+        row.from_name = Some("Mallory".into());
+        row.from_addr = Some(stored.into());
+        Store::open(&path)
+            .expect("store")
+            .upsert_message_header(&row)
+            .expect("insert");
+        let found =
+            crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].shown_email, "paypal@example.net");
+        assert_eq!(found[0].email, stored.to_lowercase());
     }
 
     #[test]
