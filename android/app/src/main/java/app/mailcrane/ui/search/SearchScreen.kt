@@ -919,7 +919,11 @@ private fun NoMessagesFound(
         if (!datesUnread) {
             Text(
                 stringResource(
-                    if (state.serverSearched) R.string.search_no_messages_anywhere else R.string.search_no_messages_on_phone,
+                    if (state.serverSearched) {
+                        R.string.search_no_messages_anywhere
+                    } else {
+                        R.string.search_no_messages_on_phone
+                    },
                 ),
                 style = MaterialTheme.typography.titleSmall,
             )

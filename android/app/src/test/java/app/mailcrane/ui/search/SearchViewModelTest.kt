@@ -52,7 +52,11 @@ private fun summary(
 private fun draft(
     id: Long,
     account: Long = 1,
-) = DraftSearchResult(DraftSummary(id, "bob@example.net", "Lunch plans", "", 0, false, false), account, "ana@example.org")
+) = DraftSearchResult(
+    DraftSummary(id, "bob@example.net", "Lunch plans", "", 0, false, false),
+    account,
+    "ana@example.org",
+)
 
 private class FakeSearch : MailboxCore {
     // A buffer, so tryEmit succeeds while the view model collects (#1026).
@@ -323,7 +327,11 @@ class SearchViewModelTest {
         scheduler.advanceTimeBy(300)
         scheduler.runCurrent()
         assertEquals(emptyList<MessageSummary>(), vm.state.value.results)
-        assertEquals(listOf(5L), vm.state.value.drafts.map { it.draft.id })
+        assertEquals(
+            listOf(5L),
+            vm.state.value.drafts
+                .map { it.draft.id },
+        )
         assertFalse(vm.state.value.failed)
         assertEquals("this account's drafts", 1L, core.draftsAsked.last().first)
         vm.onQueryChange("")
@@ -351,7 +359,11 @@ class SearchViewModelTest {
         scheduler.advanceTimeBy(300)
         scheduler.runCurrent()
         assertNull("every account", core.draftsAsked.last().first)
-        assertEquals(listOf(5L), vm.state.value.drafts.map { it.draft.id })
+        assertEquals(
+            listOf(5L),
+            vm.state.value.drafts
+                .map { it.draft.id },
+        )
     }
 
     @Test
@@ -372,8 +384,16 @@ class SearchViewModelTest {
         vm.retry()
         scheduler.runCurrent()
         assertFalse(vm.state.value.failed)
-        assertEquals(listOf(5L), vm.state.value.drafts.map { it.draft.id })
-        assertEquals(listOf(1L), vm.state.value.results?.map { it.id })
+        assertEquals(
+            listOf(5L),
+            vm.state.value.drafts
+                .map { it.draft.id },
+        )
+        assertEquals(
+            listOf(1L),
+            vm.state.value.results
+                ?.map { it.id },
+        )
     }
 
     @Test
@@ -389,7 +409,11 @@ class SearchViewModelTest {
         scheduler.advanceTimeBy(300)
         scheduler.runCurrent()
         assertTrue(vm.state.value.failed)
-        assertEquals(listOf(1L), vm.state.value.results?.map { it.id })
+        assertEquals(
+            listOf(1L),
+            vm.state.value.results
+                ?.map { it.id },
+        )
         assertEquals(emptyList<DraftSearchResult>(), vm.state.value.drafts)
     }
 
@@ -410,11 +434,19 @@ class SearchViewModelTest {
         vm.onQueryChange("lunch")
         vm.submit()
         scheduler.runCurrent()
-        assertEquals(listOf(5L), vm.state.value.drafts.map { it.draft.id })
+        assertEquals(
+            listOf(5L),
+            vm.state.value.drafts
+                .map { it.draft.id },
+        )
         core.draftFailure = SyncErrorKind.BUSY
         gate.complete(Unit)
         scheduler.runCurrent()
-        assertEquals(listOf(9L), vm.state.value.results?.map { it.id })
+        assertEquals(
+            listOf(9L),
+            vm.state.value.results
+                ?.map { it.id },
+        )
         assertEquals(emptyList<DraftSearchResult>(), vm.state.value.drafts)
         assertTrue(vm.state.value.failed)
     }
@@ -430,11 +462,19 @@ class SearchViewModelTest {
         vm.onQueryChange("lunch")
         scheduler.advanceTimeBy(300)
         scheduler.runCurrent()
-        assertEquals(listOf(5L, 6L), vm.state.value.drafts.map { it.draft.id })
+        assertEquals(
+            listOf(5L, 6L),
+            vm.state.value.drafts
+                .map { it.draft.id },
+        )
         core.drafts = mapOf("lunch" to listOf(draft(6)))
         vm.shownAgain()
         scheduler.runCurrent()
-        assertEquals(listOf(6L), vm.state.value.drafts.map { it.draft.id })
+        assertEquals(
+            listOf(6L),
+            vm.state.value.drafts
+                .map { it.draft.id },
+        )
     }
 
     @Test
