@@ -1,6 +1,9 @@
 //! Local search over the FTS5 index.
 
-use mailcrane_store::{AccountId, FolderId, MessageHeader, SearchFilter, Store, StoreError};
+use mailcrane_store::{
+    AccountId, Draft, FolderId, FolderRole, MessageHeader, MessageId, SearchFilter, Store,
+    StoreError,
+};
 
 use super::query::{role_for_keyword, SearchQuery};
 
@@ -94,5 +97,73 @@ fn search(
     })
 }
 
+/// Most drafts [`search_drafts`] returns.
+pub const MAX_DRAFT_RESULTS: u32 = 50;
+
+/// Searches the drafts saved on this device (#1300): `account`'s, or every
+/// account's for `None`, most recently changed first, at most `limit` (capped
+/// at [`MAX_DRAFT_RESULTS`]). Words, phrases, `to:` and `subject:` match as
+/// in [`local_search`] (the same FTS5 expression and tokenizer); `account:`
+/// narrows by account, and `in:drafts` (or another name for the Drafts role)
+/// keeps them. A draft has no sender, other folder, flags, date or files to
+/// filter on, so a query with `from:`, any other `in:`, `is:`,
+/// `has:attachment`, `label:`, `before:` or `after:` finds no drafts, and
+/// neither does one with no text terms. A draft whose stored server copy is one of `shown`
+/// (already in the message results) is left out. Works offline.
+pub fn search_drafts(
+    store: &Store,
+    account: Option<AccountId>,
+    q: &SearchQuery,
+    shown: &[MessageId],
+    limit: u32,
+) -> Result<Vec<Draft>, StoreError> {
+    if !drafts_can_match(q) {
+        return Ok(Vec::new());
+    }
+    let Some(fts) = fts_expression(q) else {
+        return Ok(Vec::new());
+    };
+    store.search_drafts(
+        account,
+        q.account.as_deref(),
+        &fts,
+        shown,
+        limit.min(MAX_DRAFT_RESULTS),
+    )
+}
+
+/// Whether a draft can meet every filter in `q`. Every field is named, so a
+/// new filter can't be left out of the decision.
+fn drafts_can_match(q: &SearchQuery) -> bool {
+    let SearchQuery {
+        words: _,
+        phrases: _,
+        from,
+        to: _,
+        subject: _,
+        has_attachment,
+        unread,
+        flagged,
+        after,
+        before,
+        folder,
+        account: _,
+        labels,
+        unreadable_dates: _,
+    } = q;
+    from.is_empty()
+        && !has_attachment
+        && !unread
+        && !flagged
+        && after.is_none()
+        && before.is_none()
+        && folder
+            .as_deref()
+            .is_none_or(|f| role_for_keyword(f) == Some(FolderRole::Drafts))
+        && labels.is_empty()
+}
+
+#[cfg(test)]
+mod draft_tests;
 #[cfg(test)]
 mod tests;

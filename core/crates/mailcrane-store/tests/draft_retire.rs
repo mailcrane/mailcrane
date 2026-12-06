@@ -467,3 +467,32 @@ fn files_are_compared_by_name_type_and_bytes() -> R {
     }
     Ok(())
 }
+
+/// #1300: search leaves out a draft going with a queued delete, as the Local
+/// drafts list does, and finds it again once the delete is refused.
+#[test]
+fn search_leaves_out_a_retiring_draft() -> R {
+    let f = fixture()?;
+    let (gone, gone_draft) = f.opened(1, "a@example.org")?;
+    let (_kept, kept_draft) = f.opened(2, "b@example.org")?;
+    let found = |f: &Fixture| -> Result<Vec<DraftId>, Box<dyn std::error::Error>> {
+        let mut ids: Vec<DraftId> = f
+            .store
+            .search_drafts(Some(f.account), None, "\"plans\"", &[], 50)?
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        ids.sort_by_key(|d| d.0);
+        Ok(ids)
+    };
+    assert_eq!(found(&f)?, vec![gone_draft, kept_draft]);
+    let op = f.to_trash(&[(gone, 1)])?;
+    assert_eq!(found(&f)?, vec![kept_draft]);
+    f.store.fail_op(op)?;
+    assert_eq!(
+        found(&f)?,
+        vec![gone_draft, kept_draft],
+        "a refused delete keeps the draft"
+    );
+    Ok(())
+}

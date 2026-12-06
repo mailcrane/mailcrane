@@ -2,6 +2,8 @@ package app.mailcrane.ui.search
 
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
+import app.mailcrane.core.DraftSearchResult
+import app.mailcrane.core.DraftSummary
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageAction
@@ -46,6 +48,11 @@ private fun summary(
     false,
     priority = Priority.NORMAL,
 )
+
+private fun draft(
+    id: Long,
+    account: Long = 1,
+) = DraftSearchResult(DraftSummary(id, "bob@example.net", "Lunch plans", "", 0, false, false), account, "ana@example.org")
 
 private class FakeSearch : MailboxCore {
     // A buffer, so tryEmit succeeds while the view model collects (#1026).
@@ -144,6 +151,26 @@ private class FakeSearch : MailboxCore {
     ) = Unit
 
     override suspend fun undoAction(messageId: Long) = false
+
+    /** This device's drafts matching each query (#1300). */
+    var drafts = mapOf<String, List<DraftSearchResult>>()
+
+    /** When set, searching the drafts fails (#1300). */
+    var draftFailure: SyncErrorKind? = null
+
+    /** The account and shown ids each draft search was asked with. */
+    val draftsAsked = mutableListOf<Pair<Long?, List<Long>>>()
+
+    override suspend fun searchDrafts(
+        accountId: Long?,
+        query: String,
+        shownIds: List<Long>,
+        limit: Int,
+    ): List<DraftSearchResult> {
+        draftsAsked += accountId to shownIds
+        draftFailure?.let { throw SyncFailure.Failed(it) }
+        return drafts[query].orEmpty()
+    }
 
     var everywhere = mapOf<String, List<MessageSummary>>()
     var everywhereAsked = 0
@@ -285,6 +312,129 @@ class SearchViewModelTest {
         vm.retry()
         scheduler.runCurrent()
         assertFalse(vm.state.value.failed)
+    }
+
+    @Test
+    fun aDraftMatchingTheQueryIsFoundWithNoMessages() {
+        // #1300: the text of a draft saved on this device is found, though no message matches.
+        val core = FakeSearch().apply { drafts = mapOf("lunch" to listOf(draft(5))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(emptyList<MessageSummary>(), vm.state.value.results)
+        assertEquals(listOf(5L), vm.state.value.drafts.map { it.draft.id })
+        assertFalse(vm.state.value.failed)
+        assertEquals("this account's drafts", 1L, core.draftsAsked.last().first)
+        vm.onQueryChange("")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals("a blank query lists no drafts", emptyList<DraftSearchResult>(), vm.state.value.drafts)
+    }
+
+    @Test
+    fun theDraftSearchLeavesOutTheMessagesShown() {
+        // #1300: a draft whose server copy is already listed is asked to be left out, so it isn't listed twice.
+        val core = FakeSearch().apply { local = mapOf("lunch" to listOf(summary(1), summary(2))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(listOf(1L, 2L), core.draftsAsked.last().second)
+    }
+
+    @Test
+    fun theUnifiedSearchFindsEveryAccountsDrafts() {
+        val core = FakeSearch().apply { drafts = mapOf("lunch" to listOf(draft(5, account = 2))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("lunch")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertNull("every account", core.draftsAsked.last().first)
+        assertEquals(listOf(5L), vm.state.value.drafts.map { it.draft.id })
+    }
+
+    @Test
+    fun aFailedDraftSearchIsAFailedSearch() {
+        // #1300, #792: drafts that couldn't be read are never shown as "no drafts".
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                draftFailure = SyncErrorKind.BUSY
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.failed)
+        core.draftFailure = null
+        core.drafts = mapOf("lunch" to listOf(draft(5)))
+        vm.retry()
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.failed)
+        assertEquals(listOf(5L), vm.state.value.drafts.map { it.draft.id })
+        assertEquals(listOf(1L), vm.state.value.results?.map { it.id })
+    }
+
+    @Test
+    fun aFailedDraftReadStillListsTheMessagesFound() {
+        // #1300 self-review: a new query whose drafts couldn't be read still lists its messages, and says it failed.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                draftFailure = SyncErrorKind.BUSY
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.failed)
+        assertEquals(listOf(1L), vm.state.value.results?.map { it.id })
+        assertEquals(emptyList<DraftSearchResult>(), vm.state.value.drafts)
+    }
+
+    @Test
+    fun aFailedDraftReadAfterTheServerAnswersShowsNoStaleDrafts() {
+        // #1300 self-review: a draft listed before the server answered may now be listed as its copy; if the drafts
+        // can't be read again, none is shown and the screen says the search failed.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to emptyList())
+                server = mapOf("lunch" to listOf(summary(9)))
+                drafts = mapOf("lunch" to listOf(draft(5)))
+                serverGate = gate
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.onQueryChange("lunch")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(listOf(5L), vm.state.value.drafts.map { it.draft.id })
+        core.draftFailure = SyncErrorKind.BUSY
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(9L), vm.state.value.results?.map { it.id })
+        assertEquals(emptyList<DraftSearchResult>(), vm.state.value.drafts)
+        assertTrue(vm.state.value.failed)
+    }
+
+    @Test
+    fun comingBackFromComposeShowsTheDraftsAsTheyAreNow() {
+        // #1300 self-review: a draft sent or discarded in compose leaves the results when search shows again.
+        val core = FakeSearch().apply { drafts = mapOf("lunch" to listOf(draft(5), draft(6))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.shownAgain()
+        scheduler.runCurrent()
+        assertTrue("nothing before a first search", core.draftsAsked.isEmpty())
+        vm.onQueryChange("lunch")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(listOf(5L, 6L), vm.state.value.drafts.map { it.draft.id })
+        core.drafts = mapOf("lunch" to listOf(draft(6)))
+        vm.shownAgain()
+        scheduler.runCurrent()
+        assertEquals(listOf(6L), vm.state.value.drafts.map { it.draft.id })
     }
 
     @Test
