@@ -41,7 +41,7 @@ internal fun ServerSettingsView(
     Scaffold(
         topBar = {
             MailcraneTopBar(
-                title = { Text(stringResource(R.string.account_page_server_header)) },
+                title = stringResource(R.string.account_page_server_header),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
