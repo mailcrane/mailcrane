@@ -1,0 +1,155 @@
+package app.mailcrane.ui.text
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.PersistableBundle
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.R
+import app.mailcrane.core.MessageAddress
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * #1449: user data shown among other text is isolated, and what is copied out loses the isolates. Expected strings
+ * are written out with their code points (U+2068 FSI, U+2066 LRI, U+2069 PDI), not built with the helpers.
+ */
+@RunWith(RobolectricTestRunner::class)
+// A plain Application: the real one loads the native core, which these tests don't need.
+@Config(sdk = [35], application = Application::class)
+class BidiTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val context: Context = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun aNameAndItsAddressAreEachIsolated() {
+        assertEquals("\u2068Ana\u2069 \u2066<ana@example.org>\u2069", addressLabel("Ana", "ana@example.org"))
+        assertEquals("\u2066ana@example.org\u2069", addressLabel("", "ana@example.org"))
+        assertEquals("\u2066ana@example.org\u2069", addressLabel("   ", "ana@example.org"))
+        assertEquals("\u2068Ana\u2069", addressLabel("Ana", ""))
+        assertEquals("", addressLabel("", ""))
+        // Its own neutral end stays inside its isolate.
+        val work = addressLabel("Ana (work)", "ana@example.org")
+        assertEquals("\u2068Ana (work)\u2069 \u2066<ana@example.org>\u2069", work)
+    }
+
+    @Test
+    fun eachRecipientInAListIsItsOwnIsolate() {
+        // How the reader joins To and Cc: the second recipient starts after the first one's last PDI.
+        val to =
+            listOf(MessageAddress("\u05E9\u05E8\u05D4", "sara@example.org"), MessageAddress("Ana", "ana@example.org"))
+                .joinToString(", ") { addressLabel(it.name, it.email) }
+        val sara = "\u2068\u05E9\u05E8\u05D4\u2069 \u2066<sara@example.org>\u2069"
+        val ana = "\u2068Ana\u2069 \u2066<ana@example.org>\u2069"
+        assertEquals("$sara, $ana", to)
+        assertTrue(to.indexOf("\u2068Ana") > to.indexOf("sara@example.org>\u2069"))
+        assertBalanced(to)
+    }
+
+    @Test
+    fun aNameTheCoreCleanedStaysBalanced() {
+        // A stray PDI from the server is removed by the core (#1397); what reaches the app is the cleaned value.
+        val cleaned = withoutBidiControls("Ana\u2069\u202E")
+        assertEquals("Ana", cleaned)
+        val label = addressLabel(cleaned, "ana@example.org")
+        assertEquals("\u2068Ana\u2069 \u2066<ana@example.org>\u2069", label)
+        assertBalanced(label)
+    }
+
+    @Test
+    fun everyBidiControlIsStripped() {
+        val controls = "\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069\u200E\u200F\u061C"
+        assertEquals("ab", withoutBidiControls("a${controls}b"))
+        assertEquals("plain", withoutBidiControls("plain"))
+    }
+
+    @Test
+    fun theRemoveAccountTitleIsolatesTheAddress() {
+        val title = context.getString(R.string.accounts_remove_title, isolate("\u05E9\u05E8\u05D4@example.org"))
+        assertTrue(title, "\u2068\u05E9\u05E8\u05D4@example.org\u2069" in title)
+        assertTrue(title, title.startsWith("Remove"))
+    }
+
+    @Test
+    fun copyingGivesTheTextWithoutBidiControls() {
+        val manager = context.getSystemService(ClipboardManager::class.java)
+        compose.setContent {
+            StripBidiOnCopy {
+                val clipboard = LocalClipboard.current
+                LaunchedEffect(Unit) {
+                    clipboard.setClipEntry(
+                        ClipEntry(ClipData.newPlainText("From", "\u2068Ana\u2069 \u2066<ana@example.org>\u2069")),
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        val clip = manager.primaryClip
+        assertEquals("Ana <ana@example.org>", clip?.getItemAt(0)?.text?.toString())
+        assertEquals("From", clip?.description?.label?.toString())
+    }
+
+    @Test
+    fun textTheCoreNeverCleanedCantBreakOutOfItsIsolate() {
+        // A picked file's name comes straight from its provider: its own PDI would close ours early, and its RLO
+        // would reverse the rest of the sentence.
+        val name = isolate("a\u2069\u202Egpj.exe")
+        assertEquals("\u2068agpj.exe\u2069", name)
+        assertBalanced(name)
+        assertEquals("\u2066unsub@example.net\u2069", ltrIsolate("unsub@example.net\u2069"))
+    }
+
+    @Test
+    fun copyingKeepsTheClipsLabelHtmlAndItems() {
+        val data = ClipData.newHtmlText("From", "\u2068Ana\u2069", "<b>\u2068Ana\u2069</b>")
+        data.description.extras = PersistableBundle().apply { putBoolean("app.mailcrane.test.flag", true) }
+        data.addItem(ClipData.Item("\u2066ana@example.org\u2069"))
+        val clean = stripped(ClipEntry(data)).clipData
+        assertEquals("From", clean.description.label.toString())
+        assertTrue(clean.description.hasMimeType("text/html"))
+        // Extras, such as a sensitive-content flag, are kept.
+        assertTrue(clean.description.extras?.getBoolean("app.mailcrane.test.flag") == true)
+        assertEquals(2, clean.itemCount)
+        assertEquals("Ana", clean.getItemAt(0).text.toString())
+        assertEquals("<b>Ana</b>", clean.getItemAt(0).htmlText)
+        assertEquals("ana@example.org", clean.getItemAt(1).text.toString())
+        // Nothing to drop: the same entry is passed on.
+        val plain = ClipEntry(ClipData.newPlainText("x", "plain"))
+        assertTrue(stripped(plain) === plain)
+    }
+
+    @Test
+    fun marksStayInsideAnIsolateAndBreakersGo() {
+        // LRM, RLM and ALM order the neutrals around them and can't escape an isolate, so they are kept.
+        assertEquals("\u2068a\u200F)\u2069", isolate("a\u200F)"))
+        assertEquals("\u2066a\u061Cb\u200E\u2069", ltrIsolate("a\u061Cb\u200E"))
+        // An embedding, override or isolate of its own is dropped.
+        assertEquals("\u2068ab\u2069", isolate("a\u202Eb\u2069"))
+        // Copying still drops every bidi control.
+        assertEquals("a)", withoutBidiControls("a\u200F)"))
+        // A name of only a mark counts as blank.
+        assertEquals("\u2066ana@example.org\u2069", addressLabel("\u200F", "ana@example.org"))
+    }
+
+    private fun assertBalanced(text: String) {
+        var open = 0
+        for (c in text) {
+            if (c in '\u2066'..'\u2068') open++
+            if (c == '\u2069') open--
+            assertTrue(text, open >= 0)
+        }
+        assertEquals(text, 0, open)
+    }
+}

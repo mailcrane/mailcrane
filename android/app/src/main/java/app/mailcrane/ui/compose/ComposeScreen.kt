@@ -70,6 +70,9 @@ import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.text.StripBidiOnCopy
+import app.mailcrane.ui.text.addressLabel
+import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.launch
 
 /** Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. */
@@ -461,45 +464,49 @@ private fun Recipient(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FromPicker(
+internal fun FromPicker(
     accounts: List<AccountSummary>,
     selected: AccountSummary?,
     enabled: Boolean,
     onSelect: (Long) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    ExposedDropdownMenuBox(
-        expanded = expanded,
-        onExpandedChange = { if (enabled) expanded = it },
-    ) {
-        TextField(
-            value = selected?.let(::accountLabel).orEmpty(),
-            onValueChange = {},
-            readOnly = true,
-            enabled = enabled,
-            // Wraps instead of cutting the address off at large text sizes.
-            maxLines = 3,
-            label = { Text(stringResource(R.string.compose_from)) },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            colors = plainFieldColors(),
-            modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled),
-        )
-        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            accounts.forEach { account ->
-                DropdownMenuItem(
-                    text = { Text(accountLabel(account)) },
-                    onClick = {
-                        onSelect(account.id)
-                        expanded = false
-                    },
-                )
+    // Copying the From line gives it without the isolates (#1449).
+    StripBidiOnCopy {
+        ExposedDropdownMenuBox(
+            expanded = expanded,
+            onExpandedChange = { if (enabled) expanded = it },
+        ) {
+            TextField(
+                value = selected?.let(::accountLabel).orEmpty(),
+                onValueChange = {},
+                readOnly = true,
+                enabled = enabled,
+                // Wraps instead of cutting the address off at large text sizes.
+                maxLines = 3,
+                label = { Text(stringResource(R.string.compose_from)) },
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                colors = plainFieldColors(),
+                modifier =
+                    Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled),
+            )
+            ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                accounts.forEach { account ->
+                    DropdownMenuItem(
+                        text = { Text(accountLabel(account)) },
+                        onClick = {
+                            onSelect(account.id)
+                            expanded = false
+                        },
+                    )
+                }
             }
         }
     }
 }
 
-private fun accountLabel(account: AccountSummary): String =
-    if (account.displayName.isBlank()) account.email else "${account.displayName} <${account.email}>"
+/** The account's name and address, each isolated (#1449). Shown only: what is sent is built in the core. */
+internal fun accountLabel(account: AccountSummary): String = addressLabel(account.displayName, account.email)
 
 @Composable
 private fun ErrorBanner(
@@ -542,7 +549,8 @@ private fun errorMessage(
     addresses: List<String>,
 ): String =
     when (error) {
-        ComposeError.ALL_REJECTED -> stringResource(R.string.compose_error_all_rejected, addresses.joinToString(", "))
+        ComposeError.ALL_REJECTED ->
+            stringResource(R.string.compose_error_all_rejected, addresses.joinToString(", ") { ltrIsolate(it) })
         else -> stringResource(errorText(error))
     }
 

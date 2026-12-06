@@ -119,11 +119,11 @@ class FolderDrawerTest {
     @Test
     fun talkBackReadsTheNameAndUnreadCountOnce() {
         show()
-        compose.onNodeWithContentDescription("Inbox, 3 unread").assertIsSelected()
+        compose.onNodeWithContentDescription("\u2068Inbox\u2069, 3 unread").assertIsSelected()
         compose.onNodeWithContentDescription("Sent").assertExists()
-        compose.onNodeWithContentDescription("Work, 1 unread").assertExists()
+        compose.onNodeWithContentDescription("\u2068Work\u2069, 1 unread").assertExists()
         // The full count is read even though the badge shows "999+".
-        compose.onNodeWithContentDescription("Projects, 1500 unread").assertExists()
+        compose.onNodeWithContentDescription("\u2068Projects\u2069, 1500 unread").assertExists()
         // The visible label and badge are silent, so nothing is read twice.
         compose.onNodeWithText("Inbox", substring = true, useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithText("999+", useUnmergedTree = true).assertDoesNotExist()
@@ -132,8 +132,9 @@ class FolderDrawerTest {
     @Test
     fun nestedFoldersAreIndented() {
         show()
-        val top = compose.onNodeWithContentDescription("Work, 1 unread").fetchSemanticsNode().boundsInRoot
-        val nested = compose.onNodeWithContentDescription("Projects, 1500 unread").fetchSemanticsNode().boundsInRoot
+        val top = compose.onNodeWithContentDescription("\u2068Work\u2069, 1 unread").fetchSemanticsNode().boundsInRoot
+        val nested =
+            compose.onNodeWithContentDescription("\u2068Projects\u2069, 1500 unread").fetchSemanticsNode().boundsInRoot
         assertEquals(16f * compose.density.density, nested.left - top.left, 0.5f)
     }
 
@@ -141,7 +142,7 @@ class FolderDrawerTest {
     fun choosingAFolderReportsIt() {
         var chosen: Long? = null
         show { chosen = it }
-        compose.onNodeWithContentDescription("Work, 1 unread").performClick()
+        compose.onNodeWithContentDescription("\u2068Work\u2069, 1 unread").performClick()
         assertEquals(3L, chosen)
     }
 
@@ -174,7 +175,7 @@ class FolderDrawerTest {
             }
         }
         val header = compose.onNodeWithText("Folders").fetchSemanticsNode().boundsInRoot
-        val inbox = compose.onNodeWithContentDescription("Inbox, 3 unread")
+        val inbox = compose.onNodeWithContentDescription("\u2068Inbox\u2069, 3 unread")
         inbox.assertIsDisplayed().assertIsSelected()
         val inboxBounds = inbox.fetchSemanticsNode().boundsInRoot
         assert(inboxBounds.top >= header.bottom) { "Inbox is under the Folders header" }

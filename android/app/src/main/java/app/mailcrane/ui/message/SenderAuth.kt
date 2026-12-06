@@ -31,6 +31,7 @@ import app.mailcrane.R
 import app.mailcrane.core.AuthResult
 import app.mailcrane.core.AuthVerdict
 import app.mailcrane.core.SenderCheck
+import app.mailcrane.ui.text.ltrIsolate
 
 /** How each verdict looks: the words carry the meaning, the colour only repeats it. */
 private data class VerdictLook(
@@ -138,7 +139,7 @@ private fun AuthRow(
                     stringResource(
                         R.string.message_auth_result_domain,
                         words,
-                        domain,
+                        ltrIsolate(domain),
                     )
                 },
             )

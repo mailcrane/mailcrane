@@ -253,7 +253,7 @@ class MessageHeaderLargeTextTest {
         show(reference.copy(from = MessageAddress("Sender@Example.org", "sender@example.org")))
         compose.waitForIdle()
         val line = compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)
-        assertEquals("From sender@example.org", text(line))
+        assertEquals("From \u2066sender@example.org\u2069", text(line))
         compose.onNodeWithText("Sender@Example.org", substring = true).assertDoesNotExist()
     }
 
@@ -306,7 +306,7 @@ class MessageHeaderLargeTextTest {
         show(reference.copy(from = MessageAddress("", "sender@example.org")))
         compose.waitForIdle()
         val line = compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)
-        assertEquals("From sender@example.org", text(line))
+        assertEquals("From \u2066sender@example.org\u2069", text(line))
         val layout = layoutOf(line)
         for (i in 0 until layout.lineCount) assertFalse("line $i is not ellipsized", layout.isLineEllipsized(i))
     }
@@ -332,7 +332,10 @@ class MessageHeaderLargeTextTest {
             toggle.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
         )
         // Expanded is today's header: "From Name <address>".
-        compose.onNodeWithText("From Test Sender <sender@example.org>", useUnmergedTree = true).assertExists()
+        // The name and address each in their own isolate (#1449).
+        compose
+            .onNodeWithText("From \u2068Test Sender\u2069 \u2066<sender@example.org>\u2069", useUnmergedTree = true)
+            .assertExists()
         compose.assertAccessible("message at 320 dp and 2.0, expanded header")
 
         restore.emulateSavedInstanceStateRestore()
@@ -364,7 +367,8 @@ class MessageHeaderLargeTextTest {
         val subjectLayout = layoutOf(heading)
         assertEquals("three lines at most", 3, subjectLayout.lineCount)
         assertTrue("ellipsized", subjectLayout.isLineEllipsized(2))
-        val toText = "To " + to.joinToString(", ") { "${it.name} <${it.email}>" }
+        // Each name and address in its own isolate (#1449).
+        val toText = "To " + to.joinToString(", ") { "\u2068${it.name}\u2069 \u2066<${it.email}>\u2069" }
         val toLine = compose.onNodeWithText(toText, useUnmergedTree = true)
         assertEquals("To reads whole", toText, text(toLine))
         assertEquals("To is one line", 1, layoutOf(toLine).lineCount)
