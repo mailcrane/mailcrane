@@ -400,8 +400,9 @@ private fun ImapSmtpSections(
     )
 }
 
+/** One server's host, security and port; also Server settings' edit form (#1460). */
 @Composable
-private fun ServerFields(
+internal fun ServerFields(
     host: String,
     port: String,
     security: ConnectionSecurity,
