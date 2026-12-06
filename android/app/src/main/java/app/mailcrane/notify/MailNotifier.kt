@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.service.notification.StatusBarNotification
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -43,6 +44,7 @@ import javax.inject.Singleton
  */
 @Singleton
 class MailNotifier
+    @VisibleForTesting
     internal constructor(
         private val context: Context,
         /** Posts a notification in place of the system, for tests (#1472); null posts for real. */
@@ -455,7 +457,7 @@ class MailNotifier
             // Message notifications use the message id; summaries live below zero.
             fun notificationId(messageId: Long): Int = (messageId and 0x3fffffff).toInt()
 
-            private fun summaryId(account: Long): Int = -1 - (account and 0x3fffffff).toInt()
+            internal fun summaryId(account: Long): Int = -1 - (account and 0x3fffffff).toInt()
 
             private fun groupKey(account: Long) = "app.mailcrane.mail.$account"
         }

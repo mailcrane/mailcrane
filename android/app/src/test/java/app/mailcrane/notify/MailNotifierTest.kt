@@ -266,7 +266,7 @@ class MailNotifierTest {
         id !in refused
     }
 
-    private fun summaryOf(account: Long) = -1 - account.toInt()
+    private fun summaryOf(account: Long) = MailNotifier.summaryId(account)
 
     @Test
     fun aStopAfterAPostStillPostsThatAccountsSummary() {

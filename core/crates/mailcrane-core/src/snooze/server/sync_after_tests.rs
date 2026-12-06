@@ -211,14 +211,10 @@ fn on_sync_state(path: &Path, folder: FolderId, action: &str) {
         .expect("trigger");
 }
 
-/// Whether every snooze is done: both wakes finished, so a failure seen
-/// after came from a folder sync, not from the moves.
+/// Whether both wakes are done (a finished wake removes its snooze), so a
+/// failure seen after came from a folder sync, not from the moves.
 fn moves_done(store: &Store, account: AccountId) -> bool {
-    store
-        .list_snoozes(Some(account))
-        .expect("list")
-        .iter()
-        .all(|s| s.state == SnoozeState::Snoozed)
+    store.list_snoozes(Some(account)).expect("list").is_empty()
 }
 
 const LATER: i64 = WAKE + 180;
