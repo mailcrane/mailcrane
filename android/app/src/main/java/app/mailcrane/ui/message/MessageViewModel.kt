@@ -390,13 +390,14 @@ class MessageViewModel
         private val colourOrder = Mutex()
 
         /**
-         * A message's inline images by Content-ID, and the open of it they were read for (#1377). [parts] is null
-         * when the body isn't downloaded or the core failed: this open doesn't ask again (#1377 review).
+         * A message's inline images by Content-ID, the open of it they were read for (#1377), and which core read
+         * this was. [parts] is null when the body isn't downloaded or the core failed.
          */
         private class InlineParts(
             val messageId: Long,
             val open: Long,
             val parts: Map<String, InlinePart?>?,
+            val read: Long,
         )
 
         /** Held while the core reads the inline images, so parallel requests read them once. */
@@ -409,6 +410,12 @@ class MessageViewModel
 
         /** The message left the screen: no image is read or kept until it's loaded again (#1377 review). */
         @Volatile private var inlineClosed = false
+
+        /** Counts the core's reads of the inline images. */
+        private val inlineReads = AtomicLong()
+
+        /** The last read that found nothing, which the requests that waited for it share (#1377 review). */
+        @Volatile private var inlineMissed: InlineParts? = null
 
         init {
             // Shows where a follow found it before, at once (#1120), and checks again.
@@ -1061,9 +1068,8 @@ class MessageViewModel
          * Serves `mailcrane-cid:` images. Called on the web view's background threads, several at once: the first
          * request reads every inline image of the message in one core call, the others wait for it, and later ones
          * are served from that map until the message is reloaded or closed (#1377). When the body isn't downloaded
-         * or the core fails, that is kept too: this open doesn't ask again, and a reload does. An image the core
-         * handed over without its bytes, for its size, is read alone and never kept, so at most the core's cap is
-         * held. After a close, and for a request that a reload or close overtook while it waited, nothing is read or
+         * or the core fails, the requests that waited for that read get nothing too, and a later one asks again. An
+         * image the core left out for its size is read alone and never kept, so at most the core's cap is held. After a close, and for a request that a reload or close overtook while it waited, nothing is read or
          * kept: its page is gone, and reading would hold (decrypted) images after the close.
          */
         fun inlinePart(contentId: String): InlinePart? {
@@ -1080,23 +1086,30 @@ class MessageViewModel
             id: Long,
             open: Long,
         ): InlineParts? {
+            val readsBefore = inlineReads.get()
             inlineParts.get()?.takeIf { it.messageId == id && it.open == open }?.let { return it }
             synchronized(inlineLoad) {
                 if (!stillOpen(id, open)) return null
                 inlineParts.get()?.takeIf { it.messageId == id && it.open == open }?.let { return it }
+                // A read that ran while this request waited found nothing: shared, never repeated one after another.
+                inlineMissed
+                    ?.takeIf { it.messageId == id && it.open == open && it.read > readsBefore }
+                    ?.let { return it }
                 val parts =
                     try {
                         core.inlineParts(id)
                     } catch (_: SyncFailure.Failed) {
                         null
                     }
-                return InlineParts(id, open, parts).also(::keepInlineParts)
+                val read = InlineParts(id, open, parts, inlineReads.incrementAndGet())
+                if (parts == null) inlineMissed = read else keepInlineParts(read)
+                return read
             }
         }
 
         /**
-         * An image [MessageCore.inlineParts] handed over without its bytes, for its size (#1377 review): read alone
-         * for this request and not kept.
+         * An image [MessageCore.inlineParts] left out for its size (#1377 review): read alone for this request and
+         * not kept, as holding it is what the core's cap prevents.
          */
         private fun largeInlinePart(
             id: Long,

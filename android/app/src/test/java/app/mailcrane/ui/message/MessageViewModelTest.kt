@@ -877,7 +877,7 @@ class MessageViewModelTest {
     @Test
     fun a_large_image_is_read_alone_and_never_kept() =
         runTest {
-            // #1377 review: the core hands over a large photo without its bytes, so the view model holds at most
+            // #1377 review: the core leaves a large photo out of the bulk read, so the view model holds at most
             // the core's cap; each request for the photo reads it alone.
             val png = InlinePart("image/png", byteArrayOf(1))
             val jpeg = InlinePart("image/jpeg", byteArrayOf(2))
@@ -976,27 +976,62 @@ class MessageViewModelTest {
         }
 
     @Test
-    fun no_body_or_a_failure_is_asked_once_per_open() =
+    fun no_body_or_a_failure_is_asked_again() =
         runTest {
-            // #1377 review: waiting requests don't each repeat a read that found nothing; a reload asks again.
             val png = InlinePart("image/png", byteArrayOf(1))
             val core = FakeMessageCore()
             val vm = messageViewModel(core)
-            // No body yet: the core says null.
+            // No body yet: the core says null, and nothing is kept.
             assertNull(vm.inlinePart("logo@example.org"))
             core.parts[ID] = mapOf("logo@example.org" to png)
-            assertNull(vm.inlinePart("logo@example.org"))
-            assertEquals(1, core.inlineReads.size)
-            vm.load()
             core.inlineFailure = SyncErrorKind.STORAGE
             assertNull(vm.inlinePart("logo@example.org"))
+            // A failure is never kept for the open: a short one doesn't leave the images broken until a reload.
             core.inlineFailure = null
-            assertNull(vm.inlinePart("logo@example.org"))
-            assertEquals(2, core.inlineReads.size)
-            vm.load()
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(3, core.inlineReads.size)
+        }
+
+    @Test
+    fun requests_waiting_on_a_failed_read_share_it() =
+        runTest {
+            // #1377 review: requests queued behind a read that fails get its answer, rather than each reading
+            // again under the lock, one after another.
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val core =
+                FakeMessageCore().apply {
+                    parts[ID] = mapOf("logo@example.org" to png)
+                    inlineFailure = SyncErrorKind.STORAGE
+                }
+            val vm = messageViewModel(core)
+            val reading = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            core.duringInlineRead = {
+                core.duringInlineRead = {}
+                reading.countDown()
+                release.await()
+            }
+            var firstGot: InlinePart? = png
+            val first = thread { firstGot = vm.inlinePart("logo@example.org") }
+            reading.await()
+            var waiterGot: InlinePart? = png
+            val waiter = thread { waiterGot = vm.inlinePart("logo@example.org") }
+            val deadline = System.nanoTime() + 10_000_000_000
+            while (waiter.state != Thread.State.BLOCKED) {
+                assertTrue("the waiter never queued", System.nanoTime() < deadline)
+                Thread.sleep(1)
+            }
+            release.countDown()
+            first.join(10_000)
+            waiter.join(10_000)
+            assertNull(firstGot)
+            assertNull(waiterGot)
+            assertEquals(1, core.inlineReads.size)
+            // A request after it asks again.
+            core.inlineFailure = null
+            assertEquals(png, vm.inlinePart("logo@example.org"))
+            assertEquals(2, core.inlineReads.size)
         }
 
     @Test
