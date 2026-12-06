@@ -58,8 +58,13 @@ struct Inner {
     /// out again ([`Flight`]), so the map stays as small as the refreshes
     /// running. A removal leaves it: a refresh still out must keep the
     /// account's one lock until it finishes.
-    flights: HashMap<(String, i64), Arc<tokio::sync::Mutex<()>>>,
+    flights: HashMap<(String, i64), FlightLock>,
 }
+
+/// One account's refresh lock. It holds why the last refresh failed, for the
+/// callers that waited for it (#1639 review): they take that answer instead
+/// of each trying again in turn, one timeout after another.
+type FlightLock = Arc<tokio::sync::Mutex<Option<OAuthError>>>;
 
 /// The right to refresh one account's token, held by one
 /// [`TokenCache::access_token`] at a time (#1639). Released when dropped,
@@ -68,8 +73,22 @@ struct Inner {
 struct Flight<'a> {
     cache: &'a TokenCache,
     key: (String, i64),
-    lock: Arc<tokio::sync::Mutex<()>>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    lock: FlightLock,
+    guard: Option<tokio::sync::OwnedMutexGuard<Option<OAuthError>>>,
+}
+
+impl Flight<'_> {
+    /// Why the refresh this caller waited for failed, if it did.
+    fn earlier_failure(&self) -> Option<OAuthError> {
+        self.guard.as_ref().and_then(|failure| (**failure).clone())
+    }
+
+    /// Leaves `failure` for the callers waiting behind this one.
+    fn failed(&mut self, failure: OAuthError) {
+        if let Some(kept) = self.guard.as_mut() {
+            **kept = Some(failure);
+        }
+    }
 }
 
 impl Drop for Flight<'_> {
@@ -187,9 +206,11 @@ impl TokenCache {
 
     /// A usable access token for `account`: the cached one if it's good for
     /// more than 5 minutes, otherwise a fresh one from the refresh token in
-    /// `secrets`. `ReauthRequired` if there is no refresh token or the
-    /// provider no longer accepts it (the stored one is then deleted), or the
-    /// account was removed while the refresh was out ([`TokenCache::save`]).
+    /// `secrets`. `ReauthRequired` if there is no refresh token, or the
+    /// provider no longer accepts the stored one (it's then deleted, unless
+    /// the store couldn't be read to tell), or the account was removed while
+    /// the refresh was out ([`TokenCache::save`]). A refusal of a token that
+    /// was replaced meanwhile deletes nothing.
     ///
     /// One refresh per account at a time (#1639): a second caller waits for
     /// the first and takes the token it saved. A provider that rotates
@@ -212,15 +233,50 @@ impl TokenCache {
         if let Some(token) = self.fresh(&key, now) {
             return Ok(token);
         }
-        let _flight = self.flight(key.clone()).await;
+        // The caller ahead makes at most two requests of `timeout` each; one
+        // that is never finished nor dropped doesn't hold this one for ever.
+        let Ok(mut flight) =
+            tokio::time::timeout(timeout.saturating_mul(3), self.flight(key.clone())).await
+        else {
+            return Err(OAuthError::Network);
+        };
         // Refreshed by the caller this one waited for.
         if let Some(token) = self.fresh(&key, now) {
             return Ok(token);
+        }
+        // Or that caller failed (an outage, say): so does this one, at once.
+        if let Some(failure) = flight.earlier_failure() {
+            return Err(failure);
         }
         // Removed while this one waited: it keeps nothing (#1508), and needn't ask.
         if self.lock().removed.contains(&key) {
             return Err(OAuthError::ReauthRequired);
         }
+        let result = self
+            .refresh_held(secrets, scope, account, provider, now, extra_roots, timeout)
+            .await;
+        match &result {
+            // Each waiter checks the stored token again itself.
+            Ok(_) | Err(OAuthError::ReauthRequired) => {}
+            Err(failure) => flight.failed(failure.clone()),
+        }
+        result
+    }
+
+    /// [`TokenCache::access_token`]'s read, refresh and save, with the
+    /// account's flight held.
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_held(
+        &self,
+        secrets: &dyn SecretStore,
+        scope: &str,
+        account: i64,
+        provider: &OAuthProvider,
+        now: i64,
+        extra_roots: &[Vec<u8>],
+        timeout: Duration,
+    ) -> Result<AccessToken, OAuthError> {
+        let key = (scope.to_owned(), account);
         let mut sent = stored_refresh_token(secrets, account)?.ok_or(OAuthError::ReauthRequired)?;
         // A refused token that is no longer the stored one gives way to the
         // stored one, once.
@@ -230,7 +286,14 @@ impl TokenCache {
                 Err(OAuthError::ReauthRequired) => {}
                 Err(e) => return Err(e),
             }
-            match stored_refresh_token(secrets, account)? {
+            let Ok(now_stored) = stored_refresh_token(secrets, account) else {
+                // Refused, and the store can't say whether the refused token
+                // is still the stored one: nothing is deleted, but the account
+                // is asked to sign in, as before #1639 (#1639 review).
+                self.forget(scope, account);
+                return Err(OAuthError::ReauthRequired);
+            };
+            match now_stored {
                 // Still the refused one: it's dead. Deleted, so the app asks
                 // once, not on every sync. (A save between this read and the
                 // delete is a sign-in racing a refusal; the store can't
@@ -256,8 +319,9 @@ impl TokenCache {
             }
         }
         // Refused twice, each time with a token replaced meanwhile: the
-        // stored one was never refused, so it stays for the next try.
-        Err(OAuthError::ReauthRequired)
+        // stored one was never refused, so it stays, and the next try should
+        // work. A passing failure, not a sign-out (#1639 review).
+        Err(OAuthError::Network)
     }
 
     /// The cached access token for `key` if it's good for more than 5 minutes.
@@ -270,6 +334,11 @@ impl TokenCache {
     }
 
     /// Waits for, then holds, the right to refresh `key`'s token.
+    ///
+    /// Keyed by database and account, as the spec for #1639 asks, so the same
+    /// account ID in another database doesn't wait. The refresh token is
+    /// keyed by account ID alone until #437, so two databases with the same
+    /// account ID can still race on it.
     async fn flight(&self, key: (String, i64)) -> Flight<'_> {
         let lock = self.lock().flights.entry(key.clone()).or_default().clone();
         let mut flight = Flight {

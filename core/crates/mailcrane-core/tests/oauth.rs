@@ -516,6 +516,146 @@ async fn a_failed_refresh_lets_the_next_caller_try() {
     assert!(again.is_ok());
 }
 
+/// #1639 review: callers waiting behind a refresh that fails (a provider in trouble) take
+/// its answer at once, rather than each trying again in turn.
+#[tokio::test]
+async fn callers_waiting_behind_a_failed_refresh_take_its_answer() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    // RFC 6749 §5.2 allows other codes; a provider in trouble (counted in
+    // `grants()`, unlike an outage page).
+    server.refuse_refreshes(Some("temporarily_unavailable"));
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let waiter = async {
+        hold.reached().await;
+        let waiter = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let release = async {
+            let_others_run().await;
+            hold.release();
+        };
+        tokio::join!(waiter, release).0
+    };
+    let (first, waiter) = tokio::join!(first, waiter);
+    let failure = first.expect_err("a provider in trouble");
+    assert_ne!(failure, OAuthError::ReauthRequired);
+    assert_eq!(waiter, Err(failure), "the same answer");
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
+    assert!(stored(&secrets, 7).is_some(), "a passing failure signs nobody out");
+}
+
+/// #1639 review: refused twice, each time because another process had
+/// replaced the token meanwhile. The stored token was never refused, so it
+/// stays, and the answer is a passing failure, not a sign-out.
+#[tokio::test]
+async fn refused_twice_for_replaced_tokens_is_a_passing_failure() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    let p = provider(&server);
+    // What the other process does while one of this one's refreshes is out:
+    // rotates the token it holds, and stores the new one.
+    let rotate_elsewhere = |old: String| {
+        let (p, roots, secrets) = (&p, &roots, &secrets);
+        async move {
+            let newer = mailcrane_core::oauth::refresh(p, &old, roots, T)
+                .await
+                .expect("other refresh")
+                .refresh_token
+                .clone()
+                .expect("rotated");
+            secrets
+                .put(
+                    &SecretKey::oauth_refresh_token(7),
+                    &Secret::from_string(newer.clone()),
+                )
+                .expect("put");
+            newer
+        }
+    };
+    let first_hold = server.hold_next_refresh();
+    let refreshing = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let elsewhere = async {
+        first_hold.reached().await;
+        let r2 = rotate_elsewhere(r1.clone()).await;
+        let second_hold = server.hold_next_refresh();
+        first_hold.release();
+        second_hold.reached().await;
+        let r3 = rotate_elsewhere(r2).await;
+        second_hold.release();
+        r3
+    };
+    let (result, r3) = tokio::join!(refreshing, elsewhere);
+    assert_eq!(result, Err(OAuthError::Network));
+    assert_eq!(stored(&secrets, 7), Some(r3), "the never-refused token stays");
+}
+
+/// A secret store whose reads fail once the first `good_reads` are used.
+struct ReadsFailAfter {
+    inner: MemorySecretStore,
+    good_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl SecretStore for ReadsFailAfter {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.put(key, value)
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        use std::sync::atomic::Ordering;
+        let left = self.good_reads.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(mailcrane_core::secrets::SecretError::Unavailable);
+        }
+        self.good_reads.store(left - 1, Ordering::SeqCst);
+        self.inner.get(key)
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #1639 review: a refusal followed by a store that can't be read still asks
+/// the user to sign in (as before), and deletes nothing it couldn't compare.
+#[tokio::test]
+async fn a_refusal_with_the_store_unreadable_still_asks_to_sign_in() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = ReadsFailAfter {
+        inner: MemorySecretStore::new(),
+        good_reads: std::sync::atomic::AtomicUsize::new(1),
+    };
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    server.refuse_refreshes(Some("invalid_grant"));
+    assert_eq!(
+        cache
+            .access_token(&secrets, DB, 7, &provider(&server), 10_000, &roots, T)
+            .await,
+        Err(OAuthError::ReauthRequired)
+    );
+    assert_eq!(cache.cached(DB, 7, 0), None);
+    assert_eq!(secrets.inner.keys().len(), 1, "not compared, so not deleted");
+}
+
 /// #1639: a caller cancelled with its refresh out lets the next one refresh.
 #[tokio::test]
 async fn a_cancelled_refresh_lets_the_next_caller_try() {
