@@ -561,7 +561,8 @@ class MessageViewModel
 
         /**
          * Moves the message to the account's Archive folder, then [MessageEffect.Left]. Held like a swipe, so the
-         * list shows "Archived · Undo" for it, a message of [accountId] (#1008).
+         * list shows "Archived · Undo" for it (#1008), as a message of its own account; [accountId], the screen's,
+         * stands in only until the message is read (#1068).
          */
         fun archive(accountId: Long) = actWithUndo(MessageAction.Archive, SwipeAction.ARCHIVE, accountId)
 
@@ -626,6 +627,8 @@ class MessageViewModel
             leaving = true
             // The message this acts on, read once: a body fetch may follow it to a new id meanwhile (#748).
             val id = messageId
+            // Its account, read now: once the call returns, a reload may have left the state Loading (#1068 review).
+            val account = accountOf(accountId)
             viewModelScope.launch {
                 try {
                     // Asked of the core every time: it reads each message's own folder, so this doesn't need the
@@ -644,7 +647,7 @@ class MessageViewModel
                     core.swipeAction(id, action, undoable = true)
                     val offer = UndoOffer(id, swipe, offeredAt)
                     val left = undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS)
-                    if (left > 0) handOff.handToList(offer, accountId)
+                    if (left > 0) handOff.handToList(offer, account)
                     effects.post(MessageEffect.Left(id))
                 } catch (e: ActionFailure) {
                     leaving = false
@@ -652,6 +655,14 @@ class MessageViewModel
                 }
             }
         }
+
+        /**
+         * The account of the message shown: its own, from the core, as the conversation hands over (#839). A
+         * message of another account, opened from a search of every account, isn't the screen's (#1068). [screen]
+         * stands in until the message is read.
+         */
+        private fun accountOf(screen: Long): Long =
+            (_state.value as? MessageState.Ready)?.message?.accountId?.takeIf { it > 0 } ?: screen
 
         private fun oneMessage(
             id: Long,
