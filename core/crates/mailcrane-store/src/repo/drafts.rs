@@ -667,7 +667,9 @@ impl Store {
     /// Drafts have no index: the in-scope ones are put in a `TEMP` FTS5 table
     /// with `messages_fts`'s tokenizer and columns, so a draft matches exactly
     /// when a message with the same text would (diacritics, prefixes,
-    /// phrases, column filters). `to_text` holds the To, Cc and Bcc lines,
+    /// phrases, column filters). `to_text` holds the To, Cc and Bcc lines:
+    /// a message's holds only To and Cc, but a draft's Bcc is the user's own,
+    /// so `to:` finds a draft by a Bcc recipient (#1740 review),
     /// `from_text` the account's name and the address it is sent from (the
     /// chosen identity's, else the account's), `attachment_names` the names
     /// of its files, as `messages_fts` holds a message's. The table lives

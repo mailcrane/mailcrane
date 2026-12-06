@@ -188,7 +188,8 @@ internal fun DraftRow(
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
                 )
-                if (account != null) {
+                // An account not found comes as "": no blank line (#1740 review).
+                if (!account.isNullOrBlank()) {
                     Text(account, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }

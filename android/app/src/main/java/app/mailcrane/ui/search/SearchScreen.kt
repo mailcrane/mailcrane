@@ -809,8 +809,9 @@ fun SearchContent(
                         onOpenDraft = onOpenDraft,
                         accounts = chips.accounts,
                         // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
+                        // Not while the messages couldn't be read: "no messages match" would be untrue (#1740 review).
                         noMessages =
-                            if (results.isEmpty() && !state.searchingServer) {
+                            if (results.isEmpty() && !state.searchingServer && !state.failed) {
                                 {
                                     NoMessagesFound(
                                         state = state,

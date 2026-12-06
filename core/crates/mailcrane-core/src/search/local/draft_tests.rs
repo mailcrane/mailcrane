@@ -234,8 +234,6 @@ fn filters_a_draft_cannot_meet_find_no_drafts() {
     f.draft(f.ann, &fields("Zebra", "zebra", &["bob@example.net"]), 1);
     let mut wrong = Vec::new();
     for query in [
-        "from:ann zebra",
-        "from:ann",
         "in:inbox zebra",
         "in:Drafts",
         "is:unread zebra",
@@ -436,6 +434,14 @@ fn file_names_and_the_identity_address_are_searched() {
         ("shop", &[sales]),
         ("ann zebra", &[plain, sales, file]),
         ("subject:budget", none),
+        // #1740 review: `from:` reads what a plain word finds there, the
+        // account's name and the address the draft is sent from.
+        ("from:sales", &[sales]),
+        ("from:shop zebra", &[sales]),
+        ("from:ann", &[plain, sales, file]),
+        ("from:ann@example.org", &[plain, file]),
+        ("from:bob", none),
+        ("from:budget", none),
     ] {
         let got = f.found(Some(f.ann), query, &[]);
         if got != want {

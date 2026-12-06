@@ -103,11 +103,13 @@ pub const MAX_DRAFT_RESULTS: u32 = 50;
 /// Searches the drafts saved on this device (#1300): `account`'s, or every
 /// account's for `None`, most recently changed first, at most `limit` (capped
 /// at [`MAX_DRAFT_RESULTS`]). Words, phrases, `to:` and `subject:` match as
-/// in [`local_search`] (the same FTS5 expression and tokenizer); `account:`
+/// in [`local_search`] (the same FTS5 expression and tokenizer), and so does
+/// `from:`, on the account's name and the address the draft is sent from,
+/// what a plain word finds there too (#1740 review); `account:`
 /// narrows by account. A draft counts as in its account's Drafts folder, so
 /// `in:` keeps it when it names that role (`in:drafts`) or is part of that
 /// folder's name (`in:Entwürfe`), as it keeps the messages there. A draft has
-/// no sender, flags, date or files to filter on, so a query with `from:`,
+/// no flags, date or files to filter on, so a query with
 /// `is:`, `has:attachment`, `label:`, `before:` or `after:` finds no
 /// drafts, and neither does one with no text terms. A draft whose stored server copy is one of `shown`
 /// (already in the message results) is left out. Works offline.
@@ -142,7 +144,8 @@ fn drafts_can_match(q: &SearchQuery) -> bool {
     let SearchQuery {
         words: _,
         phrases: _,
-        from,
+        // On `from_text`, as for messages (#1740 review).
+        from: _,
         to: _,
         subject: _,
         has_attachment,
@@ -156,8 +159,7 @@ fn drafts_can_match(q: &SearchQuery) -> bool {
         labels,
         unreadable_dates: _,
     } = q;
-    from.is_empty()
-        && !has_attachment
+    !has_attachment
         && !unread
         && !flagged
         && after.is_none()

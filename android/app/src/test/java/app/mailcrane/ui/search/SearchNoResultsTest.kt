@@ -1,7 +1,9 @@
 package app.mailcrane.ui.search
 
 import android.app.Application
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -118,6 +120,25 @@ class SearchNoResultsTest {
         compose.onNodeWithText(string(R.string.search_only_downloaded)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_the_server)).performClick()
         compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun whenMessagesCouldNotBeReadADraftFoundDoesNotSayNoMessageMatched() {
+        // #1740 review: the messages weren't read, so "no messages match" would be untrue (#792).
+        show(onlyADraft.copy(failed = true))
+        compose.onNodeWithText("Zebrafish").assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_failed)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_no_messages_on_phone)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_only_downloaded)).assertDoesNotExist()
+    }
+
+    @Test
+    fun aDraftWhoseAccountIsUnknownShowsNoBlankAccountLine() {
+        // #1740 review: an account that isn't found gives "", not an empty line in the row.
+        val unknown = onlyADraft.drafts.single().copy(accountEmail = "")
+        show(onlyADraft.copy(everyAccount = true, drafts = listOf(unknown)))
+        compose.onNodeWithText("Zebrafish").assertIsDisplayed()
+        compose.onAllNodes(hasText(""), useUnmergedTree = true).assertCountEquals(0)
     }
 
     @Test

@@ -241,9 +241,11 @@ pub struct DraftSearchResult {
 
 /// Searches the drafts saved on this device for `query` (#1300): those of
 /// `account_id`, or of every account for `None` (`account:` narrows it).
-/// Words, phrases, `to:` and `subject:` match as in `search_messages`; a
-/// query with a filter a draft can't meet (`from:`, an `in:` other than
-/// `in:drafts`, `is:`, `has:attachment`, `label:`, `before:`, `after:`)
+/// Words, phrases, `from:`, `to:` and `subject:` match as in
+/// `search_messages` (`from:` on the account's name and the address the
+/// draft is sent from); `in:` keeps drafts when it names the Drafts role or
+/// part of that folder's name; a query with a filter a draft can't meet
+/// (another `in:`, `is:`, `has:attachment`, `label:`, `before:`, `after:`)
 /// finds no drafts. A draft
 /// whose stored server copy is one of `shown_message_ids` (the message
 /// results already on screen) is left out, so it isn't listed twice; so is
@@ -610,7 +612,8 @@ mod tests {
             (None, "zebra account:ben", vec![], 50, vec![b.clone()]),
             (None, "zebra", vec![], 1, vec![b.clone()]),
             (None, "to:bob uploaded", vec![], 50, vec![a(uploaded)]),
-            (None, "from:ann zebra", vec![], 50, vec![]),
+            // `from:` reads the account's name (#1740 review).
+            (None, "from:ben zebra", vec![], 50, vec![b.clone()]),
             (Some(ben.0), "local", vec![], 50, vec![]),
             (None, "\"", vec![], 50, vec![]),
         ] {
