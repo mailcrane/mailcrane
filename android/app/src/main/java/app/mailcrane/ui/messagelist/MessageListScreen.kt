@@ -910,14 +910,14 @@ internal fun SwipeableRow(
         remember(offered, state) {
             offered.map { (startToEnd, action, label) ->
                 CustomAccessibilityAction(label) {
-                    if (state.settledValue != SwipeToDismissBoxValue.Settled) return@CustomAccessibilityAction false
+                    if (!state.atRest()) return@CustomAccessibilityAction false
                     val toward = currentOnSwipeToward
                     if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                     true
                 }
             }
         }
-    val atRest = state.settledValue == SwipeToDismissBoxValue.Settled
+    val atRest = state.atRest()
     val onDismiss: (SwipeToDismissBoxValue) -> Unit =
         remember(state, scope) {
             { value ->
@@ -960,6 +960,13 @@ internal fun SwipeableRow(
         Surface(color = MaterialTheme.colorScheme.surface) { content(if (atRest) actions else emptyList()) }
     }
 }
+
+/**
+ * Neither swiped away nor on its way there: [SwipeToDismissBoxState.settledValue] still says Settled while a
+ * swipe's dismiss animation plays, before its action runs (#1459 review).
+ */
+private fun SwipeToDismissBoxState.atRest(): Boolean =
+    settledValue == SwipeToDismissBoxValue.Settled && targetValue == SwipeToDismissBoxValue.Settled
 
 /** A row's swipe actions on its own node (#1459); none leaves the node without a `customActions` key. */
 internal fun Modifier.swipeActions(actions: List<CustomAccessibilityAction>): Modifier =
