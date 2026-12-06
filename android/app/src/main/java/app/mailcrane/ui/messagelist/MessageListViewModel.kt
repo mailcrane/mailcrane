@@ -307,6 +307,9 @@ class MessageListViewModel
          * of one whose message has left the list since [before]: it would show as a conversation row of a message
          * that's gone, and a swiped row would come back as it (#1198 self-review). One whose message was never
          * loaded (older than the loaded window) stays: it shows as a conversation row on purpose (#1772 review).
+         * So does one whose message new mail pushed out of the window, older than every message still loaded:
+         * it's still in the folder (#1772 review). One archived from the bottom just as new mail came stays as
+         * a conversation row until the next read; dropping a message that's still there would be worse.
          */
         private fun MessageListState.withThreads(
             threads: List<ThreadSummary>?,
@@ -315,7 +318,11 @@ class MessageListViewModel
             when {
                 threads == null -> {
                     val now = messages.mapTo(HashSet(messages.size)) { it.id }
-                    val left = before.messages.mapNotNullTo(HashSet()) { m -> m.id.takeIf { it !in now } }
+                    val oldest = messages.minWithOrNull(LIST_ORDER)
+                    val left =
+                        before.messages.mapNotNullTo(HashSet()) { m ->
+                            m.id.takeIf { it !in now && (oldest == null || LIST_ORDER.compare(m, oldest) >= 0) }
+                        }
                     copy(threads = this.threads.filter { it.messageCount > 1u || it.newestMessageId !in left })
                 }
                 threads.isEmpty() && (!grouped || unified) -> copy(threads = emptyList())
@@ -976,6 +983,9 @@ class MessageListViewModel
         }
 
         companion object {
+            /** The core's list order, oldest first: by date, then id (`ORDER BY date DESC, id DESC` reversed). */
+            private val LIST_ORDER = compareBy<MessageSummary>({ it.date }, { it.id })
+
             /** Messages added per scroll step, and per `load_older` call. */
             const val PAGE_SIZE = 50
 

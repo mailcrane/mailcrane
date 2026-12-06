@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -657,56 +658,79 @@ private fun ThreadItem(
     accountLabels: Map<Long, String>,
 ) {
     val single = byId[thread.newestMessageId]?.takeIf { thread.messageCount <= 1u }
+    // A reply to a conversation of one is news to see: a fresh row at rest, as switching to a conversation row
+    // gave before one swipe served both (#1772 review), rather than one swiped away for the swipe's timeout.
+    // Only on the way up: one that becomes a conversation of one while asked about must stay away.
+    val replies = remember(thread.threadId) { Replies(thread.messageCount) }.after(thread.messageCount)
     // One swipe for the item, whichever row it shows: a conversation of one swiped away whose message left the
     // list before the conversation did turned into a conversation row for a moment, in a new swipe at rest, so
     // it showed again for a split second before it went (#1198).
-    SwipeableRow(
-        right = swipe.right,
-        left = swipe.left,
-        a11yLabel = { if (single != null) swipeA11yLabel(it, single) else threadSwipeA11yLabel(it, thread) },
-        onSwipe = { if (single != null) swipe.onSwipe(single, it) else swipe.onSwipeThread(thread, it) },
-        // Whichever row it shows now: only a conversation's swipe sets it, and a row that changed while asked
-        // must stay away (#1198 self-review).
-        keepAway = { state.deleteForGoodThread == thread.threadId },
-    ) { actions ->
-        if (single != null) {
-            MessageRow(
-                message = single,
-                now = now,
-                locale = locale,
-                modifier = Modifier.selectable(single.id, state, selection, onOpenMessage, actions),
-                selecting = state.selecting,
-                selected = single.id in state.selectedMessages,
-                onAvatarClick = { selection.onToggleMessage(single.id) },
-                accountLabel = accountLabels[single.accountId],
-            )
-        } else {
-            ThreadRow(
-                thread = thread,
-                newest = byId[thread.newestMessageId],
-                now = now,
-                locale = locale,
-                onClick = {
-                    when {
-                        state.selecting -> selection.onToggleThread(thread.threadId)
-                        thread.messageCount <= 1u -> onOpenMessage(thread.newestMessageId)
-                        else -> onOpenThread(thread.threadId, thread.subject)
-                    }
-                },
-                modifier =
-                    Modifier.selectionSemantics(
-                        RowTarget.Thread(thread.threadId),
-                        state.selecting,
-                        selection,
-                        actions,
-                    ),
-                selecting = state.selecting,
-                selected = thread.threadId in state.selectedThreads,
-                onAvatarClick = { selection.onToggleThread(thread.threadId) },
-            )
+    key(replies) {
+        SwipeableRow(
+            right = swipe.right,
+            left = swipe.left,
+            a11yLabel = { if (single != null) swipeA11yLabel(it, single) else threadSwipeA11yLabel(it, thread) },
+            onSwipe = { if (single != null) swipe.onSwipe(single, it) else swipe.onSwipeThread(thread, it) },
+            // Whichever row it shows now: only a conversation's swipe sets it, and a row that changed while asked
+            // must stay away (#1198 self-review).
+            keepAway = { state.deleteForGoodThread == thread.threadId },
+        ) { actions ->
+            if (single != null) {
+                MessageRow(
+                    message = single,
+                    now = now,
+                    locale = locale,
+                    modifier = Modifier.selectable(single.id, state, selection, onOpenMessage, actions),
+                    selecting = state.selecting,
+                    selected = single.id in state.selectedMessages,
+                    onAvatarClick = { selection.onToggleMessage(single.id) },
+                    accountLabel = accountLabels[single.accountId],
+                )
+            } else {
+                ThreadRow(
+                    thread = thread,
+                    newest = byId[thread.newestMessageId],
+                    now = now,
+                    locale = locale,
+                    onClick = {
+                        when {
+                            state.selecting -> selection.onToggleThread(thread.threadId)
+                            thread.messageCount <= 1u -> onOpenMessage(thread.newestMessageId)
+                            else -> onOpenThread(thread.threadId, thread.subject)
+                        }
+                    },
+                    modifier =
+                        Modifier.selectionSemantics(
+                            RowTarget.Thread(thread.threadId),
+                            state.selecting,
+                            selection,
+                            actions,
+                        ),
+                    selecting = state.selecting,
+                    selected = thread.threadId in state.selectedThreads,
+                    onAvatarClick = { selection.onToggleThread(thread.threadId) },
+                )
+            }
         }
     }
     RowDivider()
+}
+
+/**
+ * Counts the times a conversation grew past one message, for [ThreadItem]'s row key. Plain fields, not state:
+ * it's only read in the composition that updates it.
+ */
+private class Replies(
+    private var count: UInt,
+) {
+    private var times = 0
+
+    /** The times so far, with [now] the conversation's count. */
+    fun after(now: UInt): Int {
+        if (count <= 1u && now > 1u) times++
+        count = now
+        return times
+    }
 }
 
 /**

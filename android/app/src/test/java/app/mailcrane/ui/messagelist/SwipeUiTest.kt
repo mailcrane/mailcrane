@@ -370,6 +370,37 @@ class SwipeUiTest {
     }
 
     /**
+     * #1772 review: a conversation of one swiped away that gets a reply before the list drops it comes back at
+     * once as a conversation row, rather than staying away for the swipe's timeout.
+     */
+    @Test
+    fun aSwipedConversationOfOneThatGetsAReplyShowsAtOnce() {
+        state =
+            state.copy(
+                grouped = true,
+                threads =
+                    state.messages.map {
+                        ThreadSummary(it.id, it.subject, listOf(it.fromName), 1u, 0u, it.date, false, false, it.id)
+                    },
+            )
+        show()
+        val start = shownLeft("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose
+            .onAllNodes(subjectNode("Subject 2"), useUnmergedTree = true)
+            .onFirst()
+            .performTouchInput { swipeLeft() }
+        step(1_000)
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
+        assertTrue("swiped away", shownLeft("Subject 2") < start - 100f)
+        // A reply arrives: the conversation now holds two messages, and the list keeps it.
+        state = state.copy(threads = state.threads.map { if (it.threadId == 2L) it.copy(messageCount = 2u) else it })
+        step(500)
+        assertEquals("back well before the swipe's timeout", start, shownLeft("Subject 2"), 1f)
+        assertEquals("the action ran once", listOf(2L to SwipeAction.ARCHIVE), swiped)
+    }
+
+    /**
      * #1198 self-review: a conversation swiped to delete for good stays away while asked, even when it becomes
      * a conversation of one meanwhile (another device deleted one of its messages), and Cancel brings it back.
      */

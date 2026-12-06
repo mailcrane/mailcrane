@@ -754,6 +754,37 @@ class MessageListViewModelTest {
         }
 
     /**
+     * #1772 review: when conversations can't be read, new mail that pushes the oldest loaded messages out of the
+     * window doesn't drop their conversations of one: those messages are still in the folder.
+     */
+    @Test
+    fun whenConversationsCantBeReadNewMailKeepsTheOldestConversations() =
+        runTest {
+            val full = MessageListViewModel.PAGE_SIZE.toLong()
+            val core =
+                FakeMailbox(stored = full.toInt()).apply {
+                    threads =
+                        (full downTo 1L).map { oneMessageThread(it) }
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            // Three new messages: the window holds the newest, so messages 1 to 3 are no longer loaded.
+            core.messages = (full + 3 downTo full + 1).map { summary(it) } + core.messages
+            core.onListThreads = { throw SyncFailure.Failed(SyncErrorKind.BUSY) }
+            vm.onShown()
+            assertFalse(
+                "messages 1 to 3 are out of the window",
+                vm.state.value.messages
+                    .any { it.id <= 3L },
+            )
+            assertEquals(
+                (full downTo 1L).toList(),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /**
      * #1198 self-review: conversations read for the grouping setting, which finish after a reload, don't put
      * back a conversation that reload dropped.
      */
