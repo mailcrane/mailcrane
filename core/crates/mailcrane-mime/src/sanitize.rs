@@ -748,13 +748,13 @@ fn own_font_bound(style: &str) -> f32 {
     style
         .split(';')
         .filter_map(|d| d.split_once(':'))
-        .filter(|(name, _)| {
-            let name = name.trim();
-            name.eq_ignore_ascii_case("font-size") || name.eq_ignore_ascii_case("font")
-        })
-        .flat_map(|(_, value)| offset_lengths("font", split_important(value.trim()).0))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value))
+        .filter(|(name, _)| name == "font-size" || name == "font")
+        // Each read as its own property, as `pulls_out_of_reach` reads it: a
+        // unitless `font-size` is px (#1716 review), a unitless number in `font` a weight.
+        .flat_map(|(name, value)| offset_lengths(&name, split_important(value.trim()).0))
         .filter(|r| r.role == Role::FontSize)
-        .filter_map(|r| r.px("font", policy::REACH_FONT_PX))
+        .filter_map(|r| r.px("font-size", policy::REACH_FONT_PX))
         .fold(policy::REACH_FONT_PX, f32::max)
 }
 
@@ -812,8 +812,10 @@ impl Reach {
 /// The lengths in a declaration that place content (#1123): its numbers with
 /// their units and [`Role`], with hex colours (`#9999ff` isn't 9999 of a unit
 /// `ff`) left out. In `font`, the lengths before `/` are the size (a
-/// unitless number there is a weight, not a length) and the first after it
-/// the line height.
+/// unitless number there is a weight, not a length) and the first token
+/// after it the line height, if it is a number (`normal` is none; a number
+/// later, in a family name such as `"Univers LT 105"`, isn't one: #1716
+/// review).
 fn offset_lengths(name: &str, value: &str) -> Vec<Reach> {
     let value = without_hex_colours(value);
     let with = |role| move |d| Reach { role, d };
@@ -829,14 +831,27 @@ fn offset_lengths(name: &str, value: &str) -> Vec<Reach> {
         "font" => {
             let mut out = Vec::new();
             for (i, part) in value.split('/').enumerate() {
-                let mut dims = css_number::dimensions(part).into_iter();
-                let role = if i == 0 {
-                    Role::FontSize
+                let rest = if i == 0 {
+                    part
                 } else {
-                    out.extend(dims.next().map(with(Role::LineHeight)));
-                    Role::Offset
+                    let part = part.trim_start_matches(css_number::is_css_space);
+                    let end = part.find(css_number::is_css_space).unwrap_or(part.len());
+                    let (first, rest) = part.split_at(end);
+                    out.extend(
+                        css_number::dimensions(first)
+                            .into_iter()
+                            .take(1)
+                            .map(with(Role::LineHeight)),
+                    );
+                    rest
                 };
-                out.extend(dims.filter(|d| !d.unit.is_empty()).map(with(role)));
+                let role = if i == 0 { Role::FontSize } else { Role::Offset };
+                out.extend(
+                    css_number::dimensions(rest)
+                        .into_iter()
+                        .filter(|d| !d.unit.is_empty())
+                        .map(with(role)),
+                );
             }
             out
         }
@@ -1435,6 +1450,48 @@ fn squash_cid(src: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1716 review: the font bound reads each declaration as its own
+    /// property, as `pulls_out_of_reach` does: a unitless `font-size` is px,
+    /// a unitless number in `font` a weight.
+    #[test]
+    fn the_font_bound_reads_each_property_as_itself() {
+        assert_eq!(own_font_bound("font-size:9000"), 9000.0);
+        assert_eq!(own_font_bound("FONT-SIZE : 9000px"), 9000.0);
+        assert_eq!(own_font_bound("font:900 12px a"), policy::REACH_FONT_PX);
+        assert!(pulls_out_of_reach(
+            "padding-left",
+            "2em",
+            own_font_bound("font-size:9000")
+        ));
+    }
+
+    /// #1716 review: the line height in `font` is the first token after `/`
+    /// only, never a number in the family name.
+    #[test]
+    fn the_font_line_height_is_the_token_after_the_slash() {
+        let line_heights = |v: &str| {
+            offset_lengths("font", v)
+                .into_iter()
+                .filter(|r| r.role == Role::LineHeight)
+                .map(|r| r.d.value)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            line_heights("12px/normal \"Univers LT 105\""),
+            Vec::<f32>::new()
+        );
+        assert_eq!(line_heights("12px/normal Univers 105"), Vec::<f32>::new());
+        assert_eq!(line_heights("12px/1.5 \"Univers LT 105\""), vec![1.5]);
+        assert_eq!(line_heights("12px / 2 a"), vec![2.0]);
+        let font = policy::REACH_FONT_PX;
+        assert!(!pulls_out_of_reach(
+            "font",
+            "12px/normal \"Univers LT 105\"",
+            font
+        ));
+        assert!(pulls_out_of_reach("font", "12px/105 a", font));
+    }
 
     #[test]
     fn the_css_filter_still_strips_hiding_styles() {
