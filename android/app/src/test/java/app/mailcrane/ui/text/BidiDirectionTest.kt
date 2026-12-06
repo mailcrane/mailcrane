@@ -12,7 +12,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.unit.LayoutDirection
@@ -77,7 +77,7 @@ class BidiDirectionTest {
         }
         assertDirection(ResolvedTextDirection.Ltr, shown("ana@example.org"))
         // The menu too: the Hebrew-local address is only in the menu.
-        compose.onNodeWithTag("chip-account").performClick()
+        compose.onNodeWithTag("chip-account").performSemanticsAction(SemanticsActions.OnClick)
         assertDirection(ResolvedTextDirection.Ltr, shown(rtlAddress))
     }
 
