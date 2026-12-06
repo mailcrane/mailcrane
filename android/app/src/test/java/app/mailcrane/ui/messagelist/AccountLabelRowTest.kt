@@ -58,6 +58,9 @@ class AccountLabelRowTest {
     /** [address] between LEFT-TO-RIGHT ISOLATE and POP DIRECTIONAL ISOLATE, as a row shows it (#1728). */
     private fun lri(address: String) = "\u2066$address\u2069"
 
+    /** [text] between FIRST STRONG ISOLATE and POP DIRECTIONAL ISOLATE, as a preview after an address (#1728). */
+    private fun fsi(text: String) = "\u2068$text\u2069"
+
     private val zone = ZoneId.of("Europe/London")
     private val now = ZonedDateTime.of(LocalDateTime.of(2026, 11, 24, 15, 0), zone)
 
@@ -188,8 +191,11 @@ class AccountLabelRowTest {
     @Test
     fun aComfortableRowShowsAndReadsItsAccount() {
         showRow(MailboxDensity.COMFORTABLE)
-        assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account ${lri("test2@example.org")}."))
-        assertEquals(listOf("Dev Mail 2 · 4", "${lri("test2@example.org")} · Shall we meet at noon?"), rowLinesShown())
+        assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account test2@example.org."))
+        assertEquals(
+            listOf("Dev Mail 2 · 4", "${lri("test2@example.org")} · ${fsi("Shall we meet at noon?")}"),
+            rowLinesShown(),
+        )
     }
 
     @Test
@@ -238,12 +244,12 @@ class AccountLabelRowTest {
     @Test
     fun aCompactRowShowsItsAccountAfterTheSubject() {
         showRow(MailboxDensity.COMPACT)
-        assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account ${lri("test2@example.org")}."))
+        assertTrue(rowDescriptionShown(), rowDescriptionShown().endsWith(" Account test2@example.org."))
         assertEquals(listOf("Dev Mail 2 · 4  Shall we meet at noon?", lri("test2@example.org")), rowLinesShown())
     }
 
-    /** How the preview line, [line], is laid out: its paragraph direction, and the direction of the address in it. */
-    private fun previewLayout(line: String): Pair<ResolvedTextDirection, ResolvedTextDirection> {
+    /** The drawn preview line, [line]: found in the unmerged tree by its text, for its layout. */
+    private fun textLayout(line: String): TextLayoutResult {
         val results = mutableListOf<TextLayoutResult>()
         compose
             .onNode(hasText(line), useUnmergedTree = true)
@@ -251,7 +257,12 @@ class AccountLabelRowTest {
             .config[SemanticsActions.GetTextLayoutResult]
             .action!!
             .invoke(results)
-        val layout = results.single()
+        return results.single()
+    }
+
+    /** How the preview line, [line], is laid out: its paragraph direction, and the direction of the address in it. */
+    private fun previewLayout(line: String): Pair<ResolvedTextDirection, ResolvedTextDirection> {
+        val layout = textLayout(line)
         // An offset inside the address: past the LRI, on its first letter.
         return layout.getParagraphDirection(1) to layout.getBidiRunDirection(1)
     }
@@ -262,18 +273,42 @@ class AccountLabelRowTest {
         showRow(MailboxDensity.COMFORTABLE)
         // The preview line leads with the address in an LTR isolate (#1728).
         val preview = rowLinesShown()[1]
-        assertEquals("${lri("test2@example.org")} · Shall we meet at noon?", preview)
+        assertEquals("${lri("test2@example.org")} · ${fsi("Shall we meet at noon?")}", preview)
         // Laid out right to left, as the layout is, with the address itself left to right.
         assertEquals(ResolvedTextDirection.Rtl to ResolvedTextDirection.Ltr, previewLayout(preview))
+    }
+
+    @Test
+    @Config(qualifiers = "ar")
+    fun inAnRtlLayoutTheLtrPreviewKeepsItsTrailingPunctuationAtItsEnd() {
+        showRow(MailboxDensity.COMFORTABLE)
+        val preview = rowLinesShown()[1]
+        val layout = textLayout(preview)
+        // The "?" ends the English preview: left to right with it, drawn after "noon", not at the line's far left
+        // as a neutral between the preview and the RTL paragraph's end would be (#1728 review).
+        val mark = preview.lastIndexOf('?')
+        val lastN = preview.lastIndexOf('n')
+        assertEquals(ResolvedTextDirection.Ltr, layout.getBidiRunDirection(mark))
+        assertTrue(
+            "? at ${layout.getBoundingBox(mark)}, n at ${layout.getBoundingBox(lastN)}",
+            layout.getBoundingBox(mark).left > layout.getBoundingBox(lastN).left,
+        )
     }
 
     @Test
     fun anRtlPreviewKeepsTheAddressOnTheStartSideOfAnLtrRow() {
         showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = "שלום"))
         val preview = rowLinesShown()[1]
-        assertEquals("${lri("test2@example.org")} · שלום", preview)
+        assertEquals("${lri("test2@example.org")} · ${fsi("שלום")}", preview)
         // The isolated address doesn't set the line's direction; the layout's does, not the Hebrew preview's.
         assertEquals(ResolvedTextDirection.Ltr to ResolvedTextDirection.Ltr, previewLayout(preview))
+    }
+
+    @Test
+    fun aPreviewOfOnlyBidiControlsCountsAsNone() {
+        showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = "‮‎ "))
+        // No " · " before an empty isolate: the address follows the subject, as with no preview.
+        assertEquals(listOf("Dev Mail 2 · 4", lri("test2@example.org")), rowLinesShown())
     }
 
     @Test
@@ -364,8 +399,10 @@ class AccountLabelRowTest {
         assertEquals(3, descriptions.size)
 
         fun of(subject: String) = descriptions.single { "Subject: $subject." in it }
-        assertTrue(of("First"), of("First").endsWith(" Account ${lri("test@example.org")}."))
-        assertTrue(of("Second"), of("Second").endsWith(" Account ${lri("test2@example.org")}."))
+        assertTrue(of("First"), of("First").endsWith(" Account test@example.org."))
+        assertTrue(of("Second"), of("Second").endsWith(" Account test2@example.org."))
+        // No bidi control of ours in what TalkBack reads (#1728 review).
+        assertTrue(descriptions.toString(), descriptions.none { d -> d.any { it in '\u2066'..'\u2069' } })
         assertTrue(of("Single"), "Account" !in of("Single"))
     }
 }

@@ -52,6 +52,7 @@ import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.SenderAvatar
 import app.mailcrane.ui.components.colourFlagNames
+import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.text.withoutBidiControls
 import app.mailcrane.ui.theme.LocalMailboxDensity
@@ -114,7 +115,9 @@ fun MessageRow(
             }
         }
     val countLabel = count?.let { pluralStringResource(R.plurals.thread_a11y_count, it, it) }
-    val description = rowDescription(message, sender, subject, date, resources, selected, countLabel, account)
+    // Read without the isolate the row draws around it: what leaves the app holds none of ours (#1449, #1728).
+    val spokenAccount = account?.let(::withoutBidiControls)
+    val description = rowDescription(message, sender, subject, date, resources, selected, countLabel, spokenAccount)
     val unread = !message.isSeen
     val weight = if (unread) FontWeight.Bold else FontWeight.Normal
     val colors = MaterialTheme.colorScheme
@@ -137,10 +140,12 @@ fun MessageRow(
                 }
             }
         }
-    val hasPreview = comfortable && message.snippet.isNotBlank()
+    // Blank once its bidi controls are gone, as for the address: no empty isolate after " · ".
+    val hasPreview = comfortable && withoutBidiControls(message.snippet).isNotBlank()
     // An isolated address doesn't count for the line's direction, so a line it leads takes the layout's: it stays on
-    // the start side, as in the rows around it, even before an RTL preview in an LTR layout (#1728). A preview
-    // alone keeps the direction of its own text, as before.
+    // the start side, as in the rows around it, even before an RTL preview in an LTR layout (#1728). The preview
+    // beside it is in an isolate of its own, so its text keeps its own direction (a trailing "?" stays after "noon"
+    // in an RTL layout), wherever a translation puts it. A preview alone keeps its own text's direction, as before.
     val previewDirection =
         when {
             account == null -> TextDirection.Unspecified
@@ -149,9 +154,10 @@ fun MessageRow(
         }
     val subjectAccount = account.takeIf { !hasPreview }
     val accountTemplate = stringResource(R.string.message_row_account_preview)
+    val isolatedSnippet = remember(message.snippet) { isolate(message.snippet) }
     val accountAndPreview =
         if (hasPreview && account != null) {
-            stringResource(R.string.message_row_account_preview, account, message.snippet)
+            stringResource(R.string.message_row_account_preview, account, isolatedSnippet)
         } else {
             null
         }
@@ -168,7 +174,7 @@ fun MessageRow(
                     if (before >= 0) {
                         val start =
                             String
-                                .format(Locale.ROOT, accountTemplate.substring(0, before), account, message.snippet)
+                                .format(Locale.ROOT, accountTemplate.substring(0, before), account, isolatedSnippet)
                                 .length
                         addStyle(accountStyle, start, start + account.length)
                     }
@@ -362,8 +368,9 @@ internal var SemanticsPropertyReceiver.rowLeading by RowLeadingKey
 
 /**
  * The row's subject and preview lines as it draws them; for tests only, since TalkBack reads the description. The
- * row clears its children's semantics (one item for TalkBack), so tests can't find the drawn Texts, not even in the
- * unmerged tree. The block runs only when semantics are read (an accessibility service or a test).
+ * row clears its children's semantics (one item for TalkBack), so the drawn Texts carry no text of their own in the
+ * merged tree; a test finds one in the unmerged tree, by its text, only to read its layout. The block runs only when
+ * semantics are read (an accessibility service or a test).
  */
 internal val RowLinesKey = SemanticsPropertyKey<List<String>>("RowLines")
 internal var SemanticsPropertyReceiver.rowLines by RowLinesKey
@@ -381,7 +388,8 @@ internal fun shownAccount(
     accountLabel: String?,
     showAccount: Boolean,
 ): String? =
-    // Blank once its bidi controls are gone, which ltrIsolate drops: no empty isolate before " · ".
+    // Blank once its bidi controls are gone: no empty isolate before " · ". (ltrIsolate drops only the embeddings,
+    // overrides and isolates among them; a mark it keeps is invisible, so the check drops those too.)
     accountLabel?.takeIf { showAccount && withoutBidiControls(it).isNotBlank() }?.let(::ltrIsolate)
 
 /** The sender's name, else their address, else "Unknown sender". */
@@ -396,7 +404,7 @@ internal fun senderLabel(
 /**
  * What TalkBack reads, e.g. "Unread. From Ana. Subject: Lunch. 10:42. Has attachment.", led by "Selected.".
  * In All inboxes [accountLabel] adds "Account ana@example.org." before a conversation's count (#1420). The row passes
- * it as [shownAccount] gives it, in an LTR isolate, so the description holds U+2066 and U+2069 around it (#1728).
+ * it without the isolate it draws around it, so TalkBack and braille displays get no bidi controls of ours (#1728).
  */
 internal fun rowDescription(
     message: MessageSummary,
