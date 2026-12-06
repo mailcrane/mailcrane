@@ -192,7 +192,7 @@ class AccountSettingsViewModelTest {
         val closes = mutableListOf<Boolean>()
         vm.nameDialogChanged()
         core.nameGate = CompletableDeferred()
-        vm.saveDisplayName("Ann") { closes += it }
+        vm.saveDisplayName("Ann\tB") { closes += it }
         assertTrue(vm.state.value.savingName)
         // A second tap while it runs sends nothing.
         vm.saveDisplayName("Ann B") { closes += it }
