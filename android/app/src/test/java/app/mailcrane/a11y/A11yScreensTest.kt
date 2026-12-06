@@ -521,8 +521,8 @@ class A11yScreensTest {
         )
 
     /**
-     * Fails on main: there each address was one line, cut with no ellipsis at 200 % (#1338). The spec's name; it
-     * shows a third account too, with a long address.
+     * Each address whole at 100 % and 200 % (#1338): on main it was one line, cut with no ellipsis at 200 %. The
+     * spec's name; it shows a third account too, with a long address.
      */
     @Test
     fun drawerWithTwoAccounts() =
@@ -590,7 +590,11 @@ class A11yScreensTest {
         date = now - 400L * 24 * 3600 - id * 3600,
     )
 
-    /** Fails on main: the long date left each sender one letter at 200 % (#1485). */
+    /**
+     * The conversation with its long dates at 100 % and 200 % (#1485): no text cut off or clipped. It doesn't catch the
+     * bug itself, a sender ellipsized to one letter, since an ellipsis counts as on purpose; `MessageRowLargeTextTest`
+     * does.
+     */
     @Test
     fun conversation() =
         // The title isn't a heading yet: #1743.

@@ -244,7 +244,7 @@ class MessageRowLargeTextTest {
         return (list.bottom - list.top).value to (conversation.bottom - conversation.top).value
     }
 
-    /** Fails on main: there the conversation row kept the date beside a one-letter sender, at the list's height. */
+    /** On main the conversation row kept the date beside a one-letter sender, at the list's height (#1485). */
     @Test
     fun aConversationRowAtTwiceTheSizeGrowsForTheDateLine() {
         for (density in MailboxDensity.entries) {
