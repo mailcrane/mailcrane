@@ -1085,3 +1085,63 @@ async fn no_rules_means_no_script() {
     assert_eq!(out, SyncOutcome::UpToDate);
     assert!(server.scripts().is_empty() && server.active().is_none());
 }
+
+/// #1366: a List-Id rule compiles to a new test, so an app update changes
+/// the script's hash and the next due sync uploads it again, without any
+/// edit to the rule. Until then the server runs the old test, so the
+/// device runs the rule.
+#[tokio::test]
+async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
+    let f = fixture();
+    let id = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::ListId("shop.example".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let server = FakeSieve::builder().start().await.expect("server");
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    let on = || on_server(&f.store, f.account).expect("ids");
+    assert_eq!(on(), HashSet::from([id]));
+    let script = server.scripts()[SCRIPT_NAME].clone();
+    assert!(
+        script.contains("header :matches \"list-id\" \"*<*shop.example*>*\""),
+        "{script}"
+    );
+    // The script an older version uploaded for the same rule.
+    let old = script.replace(
+        "header :matches \"list-id\" \"*<*shop.example*>*\"",
+        "header :contains \"list-id\" \"<shop.example>\"",
+    );
+    let mut state = f
+        .store
+        .server_rules(f.account)
+        .expect("state")
+        .expect("row");
+    state.script_hash = Some(fnv(&old));
+    // And its fingerprint, which didn't hold the compiled test.
+    let ext = Extensions::from_list(&state.extensions);
+    let compiled = plan(&f.store, f.account, &ext).expect("plan").server;
+    state.deployed = compiled
+        .iter()
+        .map(|(id, r, _)| (*id, fnv(&format!("{r:?}"))))
+        .collect();
+    f.store.save_server_rules(&state).expect("save");
+    assert!(on().is_empty(), "the device runs it meanwhile");
+    let out = sync(
+        &f.store,
+        f.account,
+        &login(&server),
+        &NoDns,
+        NOW + RETRY_SECS,
+    )
+    .await
+    .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    assert_eq!(server.scripts()[SCRIPT_NAME], script);
+    assert_eq!(on(), HashSet::from([id]));
+}

@@ -21,7 +21,7 @@ pub enum RuleCondition {
     Subject(String),
     /// The message has an attachment.
     HasAttachment,
-    /// The List-Id (RFC 2919) is exactly this (any case).
+    /// The List-Id (RFC 2919) contains this (any case, #1366).
     ListId(String),
     /// Older than this many days (only meaningful when running a rule on
     /// existing mail; new mail never matches).

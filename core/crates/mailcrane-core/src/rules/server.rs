@@ -214,7 +214,10 @@ pub fn plan(store: &Store, account: AccountId, ext: &Extensions) -> Result<Plan,
                 plan.device.push(rule.id);
             }
             Some(r) => {
-                let fingerprint = fnv(&format!("{r:?}"));
+                // The compiled test too: when the app writes a rule's test
+                // differently (#1366), the server still runs the old one
+                // until the new script is up, so the device runs the rule.
+                let fingerprint = fnv(&format!("{r:?} {}", r.sieve_condition(ext)));
                 plan.server.push((rule.id, r, fingerprint));
             }
             None => {
