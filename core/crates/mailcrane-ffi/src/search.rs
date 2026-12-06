@@ -237,7 +237,7 @@ pub struct SearchFilters {
     pub before_day: Option<i64>,
     /// `account:`.
     pub account: Option<String>,
-    /// The first `label:` colour flag (#262): the first of [labels].
+    /// The first `label:` colour flag (#262): the first of `labels`.
     #[uniffi(default = None)]
     pub label: Option<crate::actions::ColourFlag>,
     /// How many `label:` colours the query has (#1059): the chip shows the

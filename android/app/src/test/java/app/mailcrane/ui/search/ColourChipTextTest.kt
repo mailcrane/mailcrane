@@ -35,5 +35,15 @@ class ColourChipTextTest {
         assertEquals(order, chosenColours(two))
         // A caller that filled only the first colour still gets its dot.
         assertEquals(listOf(ColourFlag.WORK), chosenColours(NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 1u)))
+        // But not when there are several: one dot would claim one colour.
+        assertEquals(emptyList<ColourFlag>(), chosenColours(NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 2u)))
+    }
+
+    @Test
+    fun theTextFollowsTheChosenColours() {
+        val two = NO_FILTERS.copy(labels = listOf(ColourFlag.WORK, ColourFlag.LATER))
+        assertEquals(R.string.search_chip_colours to 2, colourChipText(two))
+        val one = NO_FILTERS.copy(labels = listOf(ColourFlag.LATER))
+        assertEquals(R.string.colour_flag_later to null, colourChipText(one))
     }
 }

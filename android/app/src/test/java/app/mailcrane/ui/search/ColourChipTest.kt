@@ -48,14 +48,54 @@ class ColourChipTest {
     /** The chip's dot row is as wide as [count] 8 dp dots 2 dp apart, so it draws exactly [count] dots. */
     private fun assertDots(count: Int) = dots.assertWidthIsEqualTo((count * 8 + (count - 1) * 2).dp)
 
+    /** TalkBack's name for several colours: the chip's text first (label in name), then every colour. */
     private fun described(vararg flags: ColourFlag) =
-        context.getString(R.string.search_chip_colours_described, flags.joinToString(", ") { name(it) })
+        context.getString(
+            R.string.search_chip_colours_described,
+            context.getString(R.string.search_chip_colours, flags.size),
+            flags.joinToString(", ") { name(it) },
+        )
+
+    /** No content description replaces the chip's own text. */
+    private fun assertNamedByItsText() =
+        assertTrue(
+            "the chip's text is its name",
+            compose
+                .onAllNodes(hasTestTag("chip-colour") and hasContentDescription("", substring = true))
+                .fetchSemanticsNodes()
+                .isEmpty(),
+        )
 
     @Test
     fun twoColoursShowTwoDotsAndTalkBackNamesBoth() {
         show(chosen(ColourFlag.WORK, ColourFlag.LATER))
         assertDots(2)
         chip.assert(hasContentDescription(described(ColourFlag.WORK, ColourFlag.LATER)))
+        chip.assert(hasText(context.getString(R.string.search_chip_colours, 2)))
+    }
+
+    @Test
+    fun theSpokenNameStartsWithWhatTheChipShows() {
+        // Voice Access finds a control by its visible text, so the name must contain it (WCAG 2.5.3).
+        show(chosen(ColourFlag.WORK, ColourFlag.LATER))
+        val shown = context.getString(R.string.search_chip_colours, 2)
+        assertTrue(described(ColourFlag.WORK, ColourFlag.LATER).startsWith(shown))
+        chip.assert(hasContentDescription(shown, substring = true))
+    }
+
+    @Test
+    fun onlyLabelsFilledStillGivesMatchingTextAndDots() {
+        // The text and the dots come from the same colours, so they never disagree.
+        show(NO_FILTERS.copy(labels = listOf(ColourFlag.WORK, ColourFlag.LATER)))
+        assertDots(2)
+        chip.assert(hasText(context.getString(R.string.search_chip_colours, 2)))
+    }
+
+    @Test
+    fun severalColoursWithoutTheirListShowNoSingleDot() {
+        // One dot beside "Colours: 2" would claim one colour (#1117 review).
+        show(NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 2u))
+        dots.assertDoesNotExist()
         chip.assert(hasText(context.getString(R.string.search_chip_colours, 2)))
     }
 
@@ -72,7 +112,7 @@ class ColourChipTest {
         show(chosen(ColourFlag.WORK))
         assertDots(1)
         chip.assert(hasText(name(ColourFlag.WORK)))
-        chip.assert(hasContentDescription(described(ColourFlag.WORK)))
+        assertNamedByItsText()
     }
 
     @Test
@@ -80,12 +120,6 @@ class ColourChipTest {
         show(NO_FILTERS)
         dots.assertDoesNotExist()
         chip.assert(hasText(context.getString(R.string.search_chip_colour)))
-        assertTrue(
-            "no colour to name",
-            compose
-                .onAllNodes(hasTestTag("chip-colour") and hasContentDescription("", substring = true))
-                .fetchSemanticsNodes()
-                .isEmpty(),
-        )
+        assertNamedByItsText()
     }
 }

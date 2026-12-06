@@ -860,22 +860,23 @@ internal fun SearchChips(
         // Colour flags (#262): `label:` in the query.
         val colours = chosenColours(filters)
         Box {
-            // The dots are decorative, so the chip names every colour for TalkBack (#1126, P8).
+            val (name, count) = colourChipText(filters)
+            val shown = if (count != null) stringResource(name, count) else stringResource(name)
+            // The dots tell the colours by hue alone, and "Colours: 2" doesn't name them, so TalkBack hears
+            // the chip's text and then every name (#1126, P8). Its text first, so Voice Access still finds it
+            // by what it shows (label in name). One colour's text is already its name.
             val names = colourFlagNames(colours, LocalResources.current)
-            val describedText = stringResource(R.string.search_chip_colours_described, names)
-            val described = describedText.takeIf { colours.isNotEmpty() }
+            val describedText = stringResource(R.string.search_chip_colours_described, shown, names)
+            val described = describedText.takeIf { colours.size > 1 }
             FilterChip(
-                selected = colours.isNotEmpty(),
+                selected = colours.isNotEmpty() || filters.label != null,
                 onClick = { pickingLabel = true },
                 // A dot per chosen colour (#1126); there are only five, so all of them always show.
                 leadingIcon =
                     colours.takeIf { it.isNotEmpty() }?.let { chosen ->
                         { ColourFlagDots(chosen, max = ColourFlag.entries.size) }
                     },
-                label = {
-                    val (name, count) = colourChipText(filters)
-                    Text(if (count != null) stringResource(name, count) else stringResource(name), maxLines = 1)
-                },
+                label = { Text(shown, maxLines = 1) },
                 modifier =
                     Modifier
                         .testTag("chip-colour")
@@ -1119,12 +1120,13 @@ internal fun SearchNoResultsState(
 }
 
 /**
- * The colours the query chooses, in query order (#1126). [SearchFilters.labels] lists them all; the first
- * alone ([SearchFilters.label]) stands in should a caller have filled only that.
+ * The colours the query chooses, in query order (#1126). [SearchFilters.labels] lists them all; should a
+ * caller have filled only [SearchFilters.label], it stands in when it is the only one (one dot for several
+ * would mislead, #1117 review).
  */
 internal fun chosenColours(filters: SearchFilters): List<ColourFlag> =
     filters.labels.ifEmpty {
-        listOfNotNull(filters.label)
+        listOfNotNull(filters.label?.takeIf { filters.labelCount <= 1u })
     }
 
 /**
@@ -1132,10 +1134,13 @@ internal fun chosenColours(filters: SearchFilters): List<ColourFlag> =
  * the menu replaces them all), or "Colour" for none. The string and, for several, the count.
  */
 internal fun colourChipText(filters: SearchFilters): Pair<Int, Int?> {
-    val chosen = filters.label
+    // From the same colours as the dots, so the text and the dots never disagree (#1126 self-review).
+    val colours = chosenColours(filters)
+    val count = maxOf(colours.size, filters.labelCount.toInt())
     return when {
-        filters.labelCount > 1u -> R.string.search_chip_colours to filters.labelCount.toInt()
-        chosen != null -> colourFlagName(chosen) to null
+        count > 1 -> R.string.search_chip_colours to count
+        colours.size == 1 -> colourFlagName(colours.single()) to null
+        filters.label != null -> colourFlagName(filters.label!!) to null
         else -> R.string.search_chip_colour to null
     }
 }

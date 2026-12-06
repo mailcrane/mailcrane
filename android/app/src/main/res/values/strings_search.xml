@@ -7,8 +7,8 @@
     <string name="search_chip_any_colour">Any colour</string>
     <!-- The Colour chip when the query has several colours (#1059); picking one from its menu replaces them all. %1$d is how many (2 or more). -->
     <string name="search_chip_colours">Colours: %1$d</string>
-    <!-- What TalkBack says for the Colour chip when the search has colours (#1126): the chip's dots show them by hue alone. %1$s is their names, e.g. "Work, Later". -->
-    <string name="search_chip_colours_described">Colour filter: %1$s</string>
+    <!-- What TalkBack says for the Colour chip when the search has several colours (#1126): the chip's dots show them by hue alone. %1$s is the chip's text ("Colours: 2"), which must come first so voice control finds the chip by what it shows; %2$s is the colours' names, e.g. "Work, Later". -->
+    <string name="search_chip_colours_described">%1$s, %2$s</string>
     <!-- Search found nothing before the server was asked (#1339): only messages downloaded to this phone were searched by their text. -->
     <string name="search_no_results_on_phone">No results on this phone</string>
     <!-- Under "No results on this phone", from one account's folder; a Search the server button follows. -->
