@@ -4,6 +4,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusEventModifierNode
 import androidx.compose.ui.focus.FocusState
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -20,6 +21,7 @@ import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.currentValueOf
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 
 /**
  * Tab moves focus to the next stop and Shift+Tab to the previous one, instead of typing a tab (#1381).
@@ -37,6 +39,10 @@ import androidx.compose.ui.platform.LocalFocusManager
  *
  * The key is caught before the soft keyboard too: an input method that handles hardware keys (Gboard with a
  * physical keyboard, some CJK layouts) sees a key before the app's own handlers and could type the tab itself.
+ *
+ * The press leaves touch mode first, as the platform does for a Tab it gets to handle: used up this early, it
+ * never got there, and in touch mode buttons and chips can't take focus, so after a tap on the screen Shift+Tab
+ * from the compose body found no stop above it.
  */
 fun Modifier.tabMovesFocus(): Modifier = this then TabMovesFocusElement
 
@@ -90,6 +96,7 @@ private class TabMovesFocusNode :
                 if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) return false
                 pressed = true
                 val direction = if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next
+                currentValueOf(LocalInputModeManager).requestInputMode(InputMode.Keyboard)
                 currentValueOf(LocalFocusManager).moveFocus(direction)
                 return true
             }
