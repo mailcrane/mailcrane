@@ -179,7 +179,9 @@ pub async fn update_password(
     if let mailcrane_store::Protocol::Jmap { session_url } = protocol {
         let config = crate::account::jmap::JmapAccountConfig {
             email: d.email,
-            display_name: d.display_name,
+            // Only the login is checked: a name stored before setup refused
+            // bidi overrides (#1775) mustn't stop a new password.
+            display_name: String::new(),
             server: session_url,
             username: d.username,
         };
@@ -196,7 +198,8 @@ pub async fn update_password(
     };
     let config = setup::ManualAccountConfig {
         email: d.email,
-        display_name: d.display_name,
+        // As above: the login is checked, not the stored name (#1775).
+        display_name: String::new(),
         imap: setup::ServerConfig {
             host: d.imap_host,
             port: u32::from(d.imap_port),

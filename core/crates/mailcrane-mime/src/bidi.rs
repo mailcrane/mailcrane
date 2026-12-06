@@ -13,12 +13,20 @@ use std::borrow::Cow;
 
 /// Whether `c` is a bidi embedding, override, isolate or mark: U+202A–U+202E
 /// (LRE, RLE, PDF, LRO, RLO), U+2066–U+2069 (LRI, RLI, FSI, PDI), U+200E and
-/// U+200F (LRM, RLM) and U+061C (ALM).
+/// U+200F (LRM, RLM) and U+061C (ALM). Everything [`strip_bidi`] removes from
+/// text a sender wrote; for a name the user types, see [`is_bidi_override`].
 pub fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
-    )
+    is_bidi_override(c) || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}')
+}
+
+/// Whether `c` is a bidi embedding, override or isolate: U+202A–U+202E and
+/// U+2066–U+2069. That is [`is_bidi_control`] without the three marks. These
+/// reorder the text after them, so a sender name holding one reads
+/// differently in every recipient's client (#1775). A mark can't reorder
+/// text, it only places neutral characters, and real names in Arabic and
+/// Hebrew use them: a name the user types may keep marks, never these.
+pub fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// `text` without bidi controls ([`is_bidi_control`]), so it displays in the
@@ -71,6 +79,22 @@ mod tests {
         }
         for c in ['a', '\u{2029}', '\u{2065}', '\u{200d}', '\u{202f}'] {
             assert!(!is_bidi_control(c), "{:04X}", u32::from(c));
+        }
+    }
+
+    #[test]
+    fn overrides_are_the_controls_without_the_marks() {
+        for c in [
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ] {
+            assert!(is_bidi_override(c), "{:04X}", u32::from(c));
+            assert!(is_bidi_control(c), "{:04X}", u32::from(c));
+        }
+        for c in [
+            '\u{200e}', '\u{200f}', '\u{061c}', 'a', '\u{2065}', '\u{202f}',
+        ] {
+            assert!(!is_bidi_override(c), "{:04X}", u32::from(c));
         }
     }
 }

@@ -5,7 +5,7 @@
 //! name it was built with: it was built, and maybe signed, when it was
 //! queued (#1284, lead's decision). Edit rebuilds it with the new name.
 
-use super::setup::has_control;
+use super::setup::name_has_invalid_characters;
 use mailcrane_store::{AccountId, Store};
 
 /// The longest sender name kept, in characters.
@@ -16,9 +16,11 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 256;
 /// None of these carry the name, so they are safe to log.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DisplayNameError {
-    /// A line break, tab or other control character: it would let the name
-    /// break out of the From header. The same check as setup's.
-    #[error("the name has control characters")]
+    /// A line break, tab or other control character, which would let the
+    /// name break out of the From header, or a bidi override, embedding or
+    /// isolate, which would make From read differently for recipients
+    /// (#1775). The same check as setup's.
+    #[error("the name has control or bidi override characters")]
     InvalidCharacters,
     /// Longer than [`MAX_DISPLAY_NAME_CHARS`] once trimmed.
     #[error("the name is too long")]
@@ -35,7 +37,7 @@ pub enum DisplayNameError {
 /// allowed: From then carries the address alone.
 pub fn clean_display_name(name: &str) -> Result<&str, DisplayNameError> {
     let name = name.trim();
-    if has_control(name) {
+    if name_has_invalid_characters(name) {
         return Err(DisplayNameError::InvalidCharacters);
     }
     if name.chars().count() > MAX_DISPLAY_NAME_CHARS {
@@ -98,13 +100,5 @@ mod tests {
         assert_eq!(clean_display_name(&fits), Ok(fits.as_str()));
         let over = "a".repeat(MAX_DISPLAY_NAME_CHARS + 1);
         assert_eq!(clean_display_name(&over), Err(DisplayNameError::TooLong));
-    }
-
-    #[test]
-    fn bidi_controls_pass_as_they_do_at_setup() {
-        // U+202E is a format character, not a control one: setup lets it
-        // through too, and the two stay the same (#1284 spec; a follow-up
-        // may refuse it in both).
-        assert_eq!(clean_display_name("Ann\u{202E}"), Ok("Ann\u{202E}"));
     }
 }

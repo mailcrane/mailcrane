@@ -86,13 +86,13 @@ class AccountNameAndRowsTest {
         compose.onNodeWithTag("account-name").performClick()
         compose.onNodeWithTag("account-name-field").performTextReplacement("Ann\tExample")
         compose.onNodeWithTag("account-name-save").performClick()
-        compose.onNodeWithText("A name can’t have line breaks, tabs or other control characters.").assertIsDisplayed()
+        compose.onNodeWithText(REFUSED).assertIsDisplayed()
         compose.onNodeWithTag("account-name-field").assertIsDisplayed()
         assertEquals("Ann", core.displayName)
         // Editing again clears the message.
         compose.onNodeWithTag("account-name-field").performTextReplacement("Ann Example")
         compose
-            .onAllNodesWithText("A name can’t have line breaks, tabs or other control characters.")
+            .onAllNodesWithText(REFUSED)
             .assertCountEquals(0)
     }
 
@@ -129,7 +129,7 @@ class AccountNameAndRowsTest {
         showName(core, viewModel = viewModel)
         compose.onNodeWithTag("account-name").performClick()
         compose
-            .onAllNodesWithText("A name can’t have line breaks, tabs or other control characters.")
+            .onAllNodesWithText(REFUSED)
             .assertCountEquals(0)
     }
 
@@ -195,3 +195,7 @@ class AccountNameAndRowsTest {
         compose.onAllNodesWithText("Off").assertCountEquals(0)
     }
 }
+
+/** The Your name refusal for a control or bidi override character (#1284, #1775). */
+private const val REFUSED =
+    "A name can’t have line breaks, tabs, other control characters or characters that reverse the text."

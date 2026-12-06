@@ -5,6 +5,10 @@
 #![cfg(test)]
 
 use mailcrane_core::account::display_name::{set_display_name, DisplayNameError};
+use mailcrane_core::account::setup::{
+    validate, Field, FieldError, FieldProblem, ManualAccountConfig, Security as SetupSecurity,
+    ServerConfig,
+};
 use mailcrane_core::compose::{build_for_sending, ComposeDraft};
 use mailcrane_core::drafts::compose_of_fields;
 use mailcrane_core::outbox::{edit, enqueue};
@@ -151,4 +155,179 @@ fn a_refused_name_changes_nothing() {
         Ok(longest.clone())
     );
     assert_eq!(from_of_new_mail(&store, account), named(&longest));
+}
+
+// ---- bidi overrides in a sender name (#1775) ----------------------------
+
+/// Setup's form with `name` as the sender name, everything else valid.
+fn manual_config(name: &str) -> ManualAccountConfig {
+    ManualAccountConfig {
+        email: "ann@example.org".into(),
+        display_name: name.into(),
+        imap: ServerConfig {
+            host: "imap.example.org".into(),
+            port: 993,
+            security: SetupSecurity::Tls,
+        },
+        smtp: ServerConfig {
+            host: "smtp.example.org".into(),
+            port: 465,
+            security: SetupSecurity::Tls,
+        },
+        username: "ann@example.org".into(),
+    }
+}
+
+fn refused_at_setup() -> Result<(), Vec<FieldError>> {
+    Err(vec![FieldError {
+        field: Field::DisplayName,
+        problem: FieldProblem::InvalidCharacters,
+    }])
+}
+
+/// An override, embedding or isolate makes From read differently in every
+/// recipient's client (`moc.knab` shown as `bank.com`): both places that
+/// take a sender name refuse it, and Your name saves nothing.
+#[test]
+fn bidi_overrides_are_refused_at_setup_and_in_your_name() {
+    let (store, account) = setup();
+    for bad in [
+        "Bob \u{202E}evilcorp",
+        "\u{2067}x\u{2069}",
+        // The override alone is refused, not trimmed into an empty name.
+        " \u{202E} ",
+        "\u{202A}a",
+        "a\u{202B}",
+        "a\u{202C}",
+        "\u{202D}a",
+        "\u{2066}a",
+        "\u{2068}a",
+    ] {
+        assert_eq!(validate(&manual_config(bad)), refused_at_setup(), "{bad:?}");
+        assert_eq!(
+            set_display_name(&store, account, bad),
+            Err(DisplayNameError::InvalidCharacters),
+            "{bad:?}"
+        );
+        assert_eq!(from_of_new_mail(&store, account), named("Ann"), "{bad:?}");
+    }
+}
+
+/// JMAP setup takes a sender name too, and checks it the same way. The
+/// form is refused before any server is contacted.
+#[tokio::test]
+async fn jmap_setup_checks_the_name_the_same_way() {
+    use mailcrane_core::account::jmap::{check_jmap_account, JmapAccountConfig, JmapSetupOptions};
+    use mailcrane_core::account::setup::AddAccountError;
+    use mailcrane_core::secrets::Secret;
+    let config = |name: &str| JmapAccountConfig {
+        email: "ann@example.org".into(),
+        display_name: name.into(),
+        server: "example.invalid".into(),
+        username: "ann@example.org".into(),
+    };
+    let password = Secret::new(b"s3cret-value".to_vec());
+    for bad in ["Bob \u{202E}evilcorp", "\u{2067}x\u{2069}", "Ann\r\nBcc: x"] {
+        let got = check_jmap_account(&config(bad), &password, &JmapSetupOptions::default()).await;
+        assert_eq!(
+            got,
+            Err(AddAccountError::Invalid(vec![FieldError {
+                field: Field::DisplayName,
+                problem: FieldProblem::InvalidCharacters,
+            }])),
+            "{bad:?}"
+        );
+    }
+}
+
+/// The marks only place neutral characters, and real names in Arabic and
+/// Hebrew use them: both places accept them, and From keeps them.
+#[test]
+fn bidi_marks_pass_at_setup_and_in_your_name() {
+    let (store, account) = setup();
+    for good in [
+        "\u{200F}\u{05D3}\u{05D5}\u{05D3}",
+        "Ali\u{061C}",
+        "Ann\u{200E}",
+    ] {
+        assert_eq!(validate(&manual_config(good)), Ok(()), "{good:?}");
+        assert_eq!(
+            set_display_name(&store, account, good),
+            Ok(good.to_owned()),
+            "{good:?}"
+        );
+        assert_eq!(from_of_new_mail(&store, account), named(good), "{good:?}");
+    }
+}
+
+/// A name stored before #1775 may hold an override: it still sends, with
+/// the overrides removed and every other character, marks included, kept.
+#[test]
+fn a_stored_override_never_reaches_from() {
+    let (store, account) = setup();
+    store
+        .set_account_display_name(account, "Bob \u{202E}evil\u{2067}corp\u{2069} \u{200F}x")
+        .expect("stored");
+    assert_eq!(
+        from_of_new_mail(&store, account),
+        named("Bob evilcorp \u{200F}x")
+    );
+}
+
+/// Typing a new password checks the login only: a name stored before #1775
+/// with an override doesn't stop it. The server is unreachable here, so
+/// getting that far is the proof the form check let it through.
+#[tokio::test]
+async fn a_stored_override_doesnt_block_a_new_password() {
+    use mailcrane_core::account::setup::{AddAccountError, SetupOptions};
+    use mailcrane_core::account::stored::update_password;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let store = Store::open_in_memory().expect("store");
+    let new = |a: &str| NewAccount {
+        display_name: "Bob \u{202E}evilcorp".into(),
+        email: format!("{a}@example.org"),
+        imap_host: "imap.example.invalid".into(),
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "smtp.example.invalid".into(),
+        smtp_port: 465,
+        smtp_security: Security::Tls,
+        username: format!("{a}@example.org"),
+    };
+    let imap = store.insert_account(&new("bob")).expect("imap");
+    let jmap = store
+        .insert_jmap_account(&new("ann"), "https://jmap.example.invalid/session")
+        .expect("jmap");
+    let options = SetupOptions {
+        timeout: std::time::Duration::from_secs(5),
+        extra_root_certs: Vec::new(),
+    };
+    for account in [imap, jmap] {
+        let got = update_password(
+            &store,
+            &MemorySecretStore::new(),
+            account,
+            &Secret::new(b"s3cret-value".to_vec()),
+            &options,
+        )
+        .await;
+        assert!(
+            matches!(got, Err(AddAccountError::CannotConnect { .. })),
+            "{got:?}"
+        );
+    }
+}
+
+/// A stored name that is nothing but an override sends the address alone.
+#[test]
+fn a_stored_name_of_only_an_override_sends_the_address_alone() {
+    let (store, account) = setup();
+    store
+        .set_account_display_name(account, " \u{202E} ")
+        .expect("stored");
+    assert_eq!(
+        from_of_new_mail(&store, account),
+        vec![(None, "ann@example.org".into())]
+    );
 }
