@@ -313,8 +313,8 @@ class RichBodyFieldTest {
     }
 
     @Test
-    fun aPastedTabIsKept() {
-        // Only the key press changes: a tab in pasted text stays in the body.
+    fun aCommittedTabIsKept() {
+        // Only the key press changes: a tab in text an input method commits stays in the body.
         show()
         field().performTextInput("a\tb")
         assertEquals("a\tb", text())

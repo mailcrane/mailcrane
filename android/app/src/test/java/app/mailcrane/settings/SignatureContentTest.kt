@@ -10,6 +10,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performKeyInput
@@ -17,8 +18,10 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.withKeyDown
+import app.mailcrane.core.AccountSignature
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -60,5 +63,33 @@ class SignatureContentTest {
         compose.waitForIdle()
         field.assertIsFocused()
         assertEquals("Hello", field.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun tabLeavesAnUnchangedSignatureWithoutTypingATab() {
+        // #1755 review: with nothing changed, Save is disabled and Tab skips it.
+        val saved = AccountSignature("Hello", true)
+        var state by mutableStateOf(SignatureState(loaded = true, text = "Hello", saved = saved))
+        compose.setContent {
+            MailcraneTheme {
+                SignatureContent(
+                    state = state,
+                    onTextChange = { state = state.copy(text = it) },
+                    onEnabledChange = {},
+                    onSave = {},
+                )
+            }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.requestFocus()
+        field.performKeyInput { pressKey(Key.Tab) }
+        compose.waitForIdle()
+        assertEquals("Hello", state.text)
+        assertFalse(state.dirty)
+        field.assertIsNotFocused()
+        // Focus moved on, past the disabled Save, and wasn't just dropped.
+        compose.onNodeWithText("Save signature").assertIsNotFocused()
+        compose.onNode(isFocused()).assertExists()
     }
 }
