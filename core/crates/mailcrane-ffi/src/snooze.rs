@@ -458,7 +458,8 @@ mod tests {
             ])
         );
         // A clean draft and a Sent copy already saved are nothing to do.
-        db.execute("UPDATE drafts SET dirty = 0", []).expect("clean");
+        db.execute("UPDATE drafts SET dirty = 0", [])
+            .expect("clean");
         db.execute("UPDATE outbox SET sent_copy = 'saved'", [])
             .expect("saved");
         assert_eq!(
