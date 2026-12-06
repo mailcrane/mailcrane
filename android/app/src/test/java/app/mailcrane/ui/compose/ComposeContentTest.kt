@@ -274,8 +274,7 @@ class ComposeContentTest {
 
     private val DpRect.wide: Float get() = (right - left).value
 
-    private fun showForm(body: String = "Hello") =
-        show(ComposeUiState(accounts = one, fromAccountId = 1, body = body))
+    private fun showForm(body: String = "Hello") = show(ComposeUiState(accounts = one, fromAccountId = 1, body = body))
 
     /** #1451: on a wide screen the form keeps to a readable width, centred, every part on the same column. */
     @Test

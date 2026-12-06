@@ -41,6 +41,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.time.ZonedDateTime
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * #1450: with the list and the reader side by side, the open message's row is marked: a tint, a bar on its
@@ -216,7 +217,7 @@ class CurrentRowTest {
         x: Int,
     ): Color {
         val pixels = node.captureToImage().toPixelMap()
-        val px = with(compose.density) { kotlin.math.abs(x).dp.roundToPx() }
+        val px = with(compose.density) { abs(x).dp.roundToPx() }
         return pixels[if (x < 0) pixels.width - px else px, pixels.height / 2]
     }
 
