@@ -3,6 +3,7 @@ package app.mailcrane.ui.messagelist
 import android.app.Application
 import android.provider.Settings
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -12,6 +13,7 @@ import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.ui.message.DrawnIconKey
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -102,10 +104,32 @@ class MessageRowTest {
             .assertExists()
     }
 
-    /** #1370: a flagged row's star is the filled one, as in the reader; an unflagged row shows none. */
+    /** #1370: a flagged row's star is the filled one, as in the reader. */
     @Test
     fun aFlaggedRowDrawsTheFilledStar() {
-        assertEquals(R.drawable.ic_mc_star_filled, ROW_FLAG_ICON)
+        show(lunch.copy(isFlagged = true))
+        val drawn =
+            compose
+                .onNode(
+                    SemanticsMatcher.keyIsDefined(RowLinesKey),
+                ).fetchSemanticsNode()
+                .config
+                .getOrNull(DrawnIconKey)
+        assertEquals(R.drawable.ic_mc_star_filled, drawn)
+    }
+
+    /** An unflagged row draws no star at all. */
+    @Test
+    fun anUnflaggedRowDrawsNoStar() {
+        show(lunch.copy(isFlagged = false))
+        val drawn =
+            compose
+                .onNode(
+                    SemanticsMatcher.keyIsDefined(RowLinesKey),
+                ).fetchSemanticsNode()
+                .config
+                .getOrNull(DrawnIconKey)
+        assertEquals(null, drawn)
     }
 
     @Test

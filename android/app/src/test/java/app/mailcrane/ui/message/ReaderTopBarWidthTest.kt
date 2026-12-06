@@ -311,6 +311,14 @@ class ReaderTopBarWidthTest {
         assertEquals(0, toolbarSlots(0.dp))
     }
 
+    /** Self-review: at 2.975 (476 dpi), 48 dp rounds to 143 px, so 1167 px holds Back and six actions, not seven. */
+    @Test
+    fun slotsCountWholePixels() {
+        val density = Density(2.975f)
+        assertEquals(6, toolbarSlots(with(density) { 1167.toDp() }, density))
+        assertEquals(7, toolbarSlots(with(density) { 1168.toDp() }, density))
+    }
+
     private val all = ToolbarItem.entries.toList()
 
     @Test

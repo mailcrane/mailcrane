@@ -22,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -29,6 +30,7 @@ import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
@@ -69,12 +71,20 @@ private val BAR_BUTTON = 48.dp
 
 /**
  * How many 48 dp actions fit in a reader top bar [barWidth] wide beside a 48 dp Back button. Material's `TopAppBar`
- * measures the actions first and gives Back what's left, so one too many squeezes Back below 48 dp (#1458).
+ * measures the actions first and gives Back what's left, so one too many squeezes Back below 48 dp (#1458). Worked
+ * out in whole pixels at [density], as the layout rounds each button and edge, so a bar that fits on paper but is a
+ * pixel short (48 dp is 142.8 px at 2.975) doesn't squeeze Back by a fraction.
  */
-internal fun toolbarSlots(barWidth: Dp): Int {
-    val room = barWidth - BAR_EDGE - BAR_BUTTON - BAR_EDGE
-    return if (room < BAR_BUTTON) 0 else (room / BAR_BUTTON).toInt()
-}
+internal fun toolbarSlots(
+    barWidth: Dp,
+    density: Density = Density(1f),
+): Int =
+    with(density) {
+        val button = BAR_BUTTON.roundToPx()
+        // A hair of slack, so a width that came from whole pixels isn't floored a pixel short.
+        val room = (barWidth.toPx() + 0.01f).toInt() - 2 * BAR_EDGE.roundToPx() - button
+        if (room < button) 0 else room / button
+    }
 
 /**
  * Splits the [visible] actions (in the bar's order) between the bar and the top of the More menu, given the
@@ -161,7 +171,15 @@ fun RowScope.MessageToolbarActions(
         )
     val menuItems = listOfNotNull(moveTargets.ifEmpty { null }, actions.onColourFlags, actions.onCreateRule).size
     // Worked out again at every width (rotation, split screen, the two-pane reader), never remembered.
-    val (inBar, inMenu) = splitToolbar(toolbarSlots(barWidth), ToolbarItem.entries.filter { it in all }, menuItems)
+    val (inBar, inMenu) =
+        splitToolbar(
+            toolbarSlots(barWidth, LocalDensity.current),
+            ToolbarItem.entries.filter {
+                it in
+                    all
+            },
+            menuItems,
+        )
     for (item in inBar) {
         val action = all.getValue(item)
         IconButton(onClick = action.onClick, enabled = action.enabled) {

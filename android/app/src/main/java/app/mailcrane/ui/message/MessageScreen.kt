@@ -471,7 +471,8 @@ fun MessageContent(
         bottomBar = { if (state is MessageState.Ready) ReplyBar(onReply) },
         topBar = {
             // The bar's own width, not the screen's, so the two-pane reader's pane is right too (#1458). Less the
-            // side insets the bar pads itself by (a cutout or the navigation bar in landscape).
+            // side insets the bar pads itself by (the system bars, such as the navigation bar in landscape). Should a
+            // host ever consume them first, this counts them anyway: an action moves into More, Back is never squeezed.
             BoxWithConstraints {
                 val density = LocalDensity.current
                 val direction = LocalLayoutDirection.current
