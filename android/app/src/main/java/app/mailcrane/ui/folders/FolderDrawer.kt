@@ -10,7 +10,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.NavigationDrawerItem
@@ -42,6 +41,8 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrDirection
 
 /** Indent per nesting level. */
 private val INDENT_STEP = 16.dp
@@ -207,7 +208,7 @@ private fun FolderItem(
     val unread = folder.unreadCount.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
     // TalkBack reads one line, e.g. "Inbox, 3 unread"; the visible label and badge stay silent.
     val description =
-        if (unread > 0) pluralStringResource(R.plurals.folder_a11y_unread, unread, name, unread) else name
+        if (unread > 0) pluralStringResource(R.plurals.folder_a11y_unread, unread, isolate(name), unread) else name
     val indent = INDENT_STEP * folder.depth.coerceAtMost(MAX_INDENT_LEVELS.toUInt()).toInt()
     NavigationDrawerItem(
         label = {
@@ -311,8 +312,9 @@ internal fun AddressText(
     val laidOut = remember { arrayOfNulls<TextLayoutResult>(1) }
     Text(
         text = shown,
-        // Balanced lines: `fixtures@` over `example.org` rather than `fixtures@example` over `.org`.
-        style = LocalTextStyle.current.merge(TextStyle(lineBreak = LineBreak.Heading)),
+        // Balanced lines: `fixtures@` over `example.org` rather than `fixtures@example` over `.org`; left to right
+        // in an RTL layout too, as an address always is (#1449).
+        style = ltrDirection().merge(TextStyle(lineBreak = LineBreak.Heading)),
         maxLines = 3,
         overflow = TextOverflow.Ellipsis,
         onTextLayout = { laidOut[0] = it },
