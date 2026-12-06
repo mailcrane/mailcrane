@@ -14,6 +14,7 @@ import android.print.PageRange
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
 import android.print.PrintManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -55,23 +56,26 @@ internal fun shareIntent(
 
 /**
  * Opens the share sheet for a message (#1407). Nothing happens if no app can take it, or if the system refuses it
- * (a `TransactionTooLargeException` arrives wrapped in a `RuntimeException`).
+ * (a `TransactionTooLargeException` arrives wrapped in a `RuntimeException`). Returns whether the sheet was asked for.
  */
 internal fun shareMessage(
     context: Context,
     subject: String,
     text: String,
     chooserTitle: String,
-) {
+): Boolean {
     val intent = shareIntent(subject, text, chooserTitle)
     val activity = context.findActivity()
     if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    try {
+    return try {
         (activity ?: context).startActivity(intent)
+        true
     } catch (_: ActivityNotFoundException) {
         // No app takes text; nothing to do.
+        false
     } catch (_: RuntimeException) {
         // The system refused the intent: nothing was shared, and the reader stays open.
+        false
     }
 }
 
@@ -93,7 +97,9 @@ private val printing = mutableSetOf<WebView>()
  * activity, or a context wrapping it: the print dialog needs the activity itself, so the web view is made with that
  * (#1407 review). The web view is kept until the job ends; a rotation recreates the activity,
  * and a print still loading then is dropped with it (#1407 review: else the web view, and the activity it holds,
- * would stay in [printing] for good). Returns the web view, for tests.
+ * would stay in [printing] for good). The dialog opens only if [stillWanted] says so once the page has loaded (#1407
+ * review: not over another screen once the reader was left). [onNotStarted] runs if the print dialog wasn't asked
+ * for, whatever the reason (#1407 QA: Print then takes a tap again). Returns the web view, for tests.
  */
 internal fun printMessage(
     context: Context,
@@ -101,6 +107,8 @@ internal fun printMessage(
     jobName: String,
     allowRemote: Boolean,
     inlinePart: (contentId: String) -> InlinePart?,
+    onNotStarted: () -> Unit = {},
+    stillWanted: () -> Boolean = { true },
     startJob: (WebView, String) -> Unit = ::startPrintJob,
 ): WebView {
     val activity = context.findActivity()
@@ -112,18 +120,37 @@ internal fun printMessage(
     val owner = activity as? LifecycleOwner
     val dropIfLoading =
         LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_DESTROY) release(view)
+            if (event == Lifecycle.Event.ON_DESTROY && view in printing) {
+                release(view)
+                onNotStarted()
+            }
         }
     view.webViewClient =
-        PrintWebViewClient(inlinePart) { loaded ->
+        PrintWebViewClient(
+            inlinePart,
+            onGone = { gone ->
+                // The renderer died (killed for memory, or crashed on the page): nothing to print from.
+                owner?.lifecycle?.removeObserver(dropIfLoading)
+                if (gone in printing) {
+                    release(gone)
+                    onNotStarted()
+                }
+            },
+        ) { loaded ->
             owner?.lifecycle?.removeObserver(dropIfLoading)
             // Released already: the activity went while the page loaded.
             if (loaded !in printing) return@PrintWebViewClient
+            if (!stillWanted()) {
+                release(loaded)
+                onNotStarted()
+                return@PrintWebViewClient
+            }
             try {
                 startJob(loaded, jobName)
             } catch (_: RuntimeException) {
                 // The activity went (a rotation) or printing isn't available: nothing to print with.
                 release(loaded)
+                onNotStarted()
             }
         }.also { it.allowRemote = allowRemote }
     printing += view
@@ -133,29 +160,46 @@ internal fun printMessage(
     return view
 }
 
-/** Hands the loaded [view] to the system's print dialog as job [jobName]; the view goes when the job ends. */
+/**
+ * Hands the loaded [view] to the system's print dialog as job [jobName]; the view goes when the job ends. Throws when
+ * there's nothing to print with (no print service, or the activity went).
+ */
 internal fun startPrintJob(
     view: WebView,
     jobName: String,
 ) {
-    val manager = view.context.getSystemService(PrintManager::class.java)
-    if (manager == null || view.context.findActivity()?.isDestroyed == true) {
-        release(view)
-        return
-    }
-    manager.print(jobName, ReleasingAdapter(view.createPrintDocumentAdapter(jobName)) { release(view) }, null)
+    val manager = checkNotNull(view.context.getSystemService(PrintManager::class.java)) { "no print service" }
+    check(view.context.findActivity()?.isDestroyed != true) { "the activity went" }
+    // Null without a print service (FEATURE_PRINTING missing, or the spooler off): nothing opened.
+    checkNotNull(
+        manager.print(jobName, ReleasingAdapter(view.createPrintDocumentAdapter(jobName)) { release(view) }, null),
+    ) { "printing isn't available" }
 }
 
 private fun release(view: WebView) {
     if (printing.remove(view)) view.destroy()
 }
 
-/** Calls [onLoaded] once, when the page has loaded; otherwise the reader's client, links ignored. */
+/**
+ * Calls [onLoaded] once, when the page has loaded, or [onGone] if its renderer dies first or later; otherwise the
+ * reader's client, links ignored.
+ */
 private class PrintWebViewClient(
     inlinePart: (contentId: String) -> InlinePart?,
+    private val onGone: (WebView) -> Unit,
     private val onLoaded: (WebView) -> Unit,
 ) : SafeWebViewClient(inlinePart, onOpenLink = {}) {
     private var loaded = false
+
+    /** The view is unusable now; handled, so the app isn't taken down with it (the default). */
+    override fun onRenderProcessGone(
+        view: WebView,
+        detail: RenderProcessGoneDetail?,
+    ): Boolean {
+        loaded = true
+        onGone(view)
+        return true
+    }
 
     override fun onPageFinished(
         view: WebView,

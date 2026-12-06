@@ -1130,6 +1130,7 @@ class MessageViewModelTest {
             )
 
             vm.loadRemoteImages()
+            vm.backFromTheSheet()
             vm.print(LABELS)
             assertEquals("print($ID, remote=true)", core.calls.last())
             assertEquals(
@@ -1308,9 +1309,99 @@ class MessageViewModelTest {
                     .take(2)
                     .toList()
             assertEquals(setOf(MessageEffect.Share::class, MessageEffect.Print::class), shown.map { it::class }.toSet())
-            // Done: the next tap works again.
+            // Back from the sheet and the dialog: the next tap works again.
+            vm.backFromTheSheet()
             vm.share()
             assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
+    /**
+     * #1407 QA case 10: a second quick tap, landing after the core answered but while the sheet or print dialog
+     * opens, makes no second request: one tap, one sheet, one Back. The screen frees them when it's back in front.
+     */
+    @Test
+    fun twoQuickTapsMakeOneRequest() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.share()
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            vm.share()
+            vm.print(LABELS)
+            assertTrue(vm.effects.first() is MessageEffect.Print)
+            vm.print(LABELS)
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
+            assertEquals(1, core.calls.count { it.startsWith("print(") })
+            assertTrue(
+                "no second sheet or dialog",
+                vm.effects.items.value
+                    .isEmpty(),
+            )
+
+            vm.backFromTheSheet()
+            vm.share()
+            vm.print(LABELS)
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+            assertEquals(2, core.calls.count { it.startsWith("print(") })
+        }
+
+    /**
+     * #1407 QA review: the screen coming back while the core still reads (a rotation, an unlock, back from Home), or
+     * before the sheet it was handed has covered it, frees nothing: only a sheet it went behind does.
+     */
+    @Test
+    fun comingBackFreesOnlyASheetTheScreenWentBehind() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.backFromTheSheet()
+            vm.share()
+            assertEquals("still reading", 1, core.calls.count { it.startsWith("share(") })
+            gate.complete(Unit)
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            // Handed to the screen, the sheet not up yet: a resume alone frees nothing.
+            vm.onScreenResumed()
+            vm.share()
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
+            vm.backFromTheSheet()
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
+    /** #1407 QA review: a sheet or print that couldn't open frees its own action only. */
+    @Test
+    fun aSheetThatCouldNotOpenFreesOnlyItsOwnAction() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.effects.first()
+            vm.print(LABELS)
+            vm.effects.first()
+            vm.shareNotOpened()
+            vm.share()
+            vm.print(LABELS)
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+            assertEquals("print still held", 1, core.calls.count { it.startsWith("print(") })
+            vm.printNotStarted()
+            vm.print(LABELS)
+            assertEquals(2, core.calls.count { it.startsWith("print(") })
+        }
+
+    /** #1407 review: a print whose page loads after the reader was left for good opens no dialog; a rotation does. */
+    @Test
+    fun aPrintIsNoLongerWantedOnceTheReaderIsLeft() =
+        runTest {
+            val vm = messageViewModel(FakeMessageCore())
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.onHidden(leftForGood = false)
+            vm.onShown()
+            assertTrue(vm.printStillWanted(print))
+            vm.onHidden()
+            assertFalse(vm.printStillWanted(print))
         }
 
     /** #1407: nothing to share or print (body gone, or the core fails): nothing opens, nothing crashes. */
@@ -2326,4 +2417,10 @@ class MessageViewModelTest {
             vm.openAttachment(attachment(), cache)
             assertTrue(vm.pendingOpen.value != null || openedFiles(vm).isNotEmpty())
         }
+}
+
+/** The screen went behind the share sheet or print dialog it opened, and came back (#1407 QA). */
+private fun MessageViewModel.backFromTheSheet() {
+    onScreenPaused()
+    onScreenResumed()
 }

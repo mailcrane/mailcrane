@@ -440,9 +440,12 @@ class MessageViewModel
         /** The last read that found nothing, which the requests that waited for it share (#1377 review). */
         @Volatile private var inlineMissed: InlineParts? = null
 
-        /** A Share or a Print the core is still reading for (#1407 review): a second tap waits for it to end. */
-        private val sharing = AtomicBoolean(false)
-        private val printing = AtomicBoolean(false)
+        /**
+         * A Share or a Print the core is still reading for, or whose sheet or print dialog is up or opening (#1407
+         * review and QA): a second tap waits for it to end.
+         */
+        private val sharing = SheetGuard()
+        private val printing = SheetGuard()
 
         init {
             // Shows where a follow found it before, at once (#1120), and checks again.
@@ -570,22 +573,29 @@ class MessageViewModel
         fun share() {
             val id = messageId
             // One at a time: a second tap while the core reads doesn't open a second sheet.
-            if (!sharing.compareAndSet(false, true)) return
+            if (!sharing.take()) return
             val generation = openGeneration.get()
             viewModelScope.launch {
-                val shared =
-                    try {
-                        core.shareText(id)
-                    } catch (_: SyncFailure) {
-                        null
-                    } finally {
-                        // Free before the sheet is asked for: a tap once it's shown opens it again. Left for good,
-                        // onHidden freed it already, and a tap on the next visit may hold it now.
-                        if (generation == openGeneration.get()) sharing.set(false)
-                    } ?: return@launch
-                // Left for good while the core read (#1407 review): the sheet doesn't open by itself on a later visit.
-                if (generation != openGeneration.get()) return@launch
-                effects.post(MessageEffect.Share(shared.subject, shared.text))
+                var shown = false
+                try {
+                    val shared =
+                        try {
+                            core.shareText(id)
+                        } catch (_: SyncFailure) {
+                            null
+                        } ?: return@launch
+                    // Left for good while the core read (#1407 review): the sheet doesn't open by itself on a later
+                    // visit.
+                    if (generation != openGeneration.get()) return@launch
+                    // Held while the sheet opens and is up (#1407 QA): a second quick tap opens no second sheet.
+                    // The screen frees it when it's back from the sheet, or when the sheet couldn't open.
+                    shown = sharing.shown()
+                    effects.post(MessageEffect.Share(shared.subject, shared.text))
+                } finally {
+                    // Nothing to show: free. Left for good, onHidden freed it already, and a tap on the next visit
+                    // may hold it now.
+                    if (!shown && generation == openGeneration.get()) sharing.free()
+                }
             }
         }
 
@@ -596,35 +606,69 @@ class MessageViewModel
         fun print(labels: PrintLabels) {
             val ready = _state.value as? MessageState.Ready ?: return
             val id = messageId
-            if (!printing.compareAndSet(false, true)) return
+            if (!printing.take()) return
             val generation = openGeneration.get()
             viewModelScope.launch {
-                val print =
-                    try {
-                        val document = core.printDocument(id, ready.remoteAllowed, labels) ?: return@launch
-                        // Left for good, or closed, while the core built it: no read after the close, which for an
-                        // OpenPGP message would decrypt it again and keep it open with no view showing it (#1514).
-                        if (generation != openGeneration.get() || inlineClosed) return@launch
-                        val parts =
-                            try {
-                                withContext(Dispatchers.IO) { core.inlineParts(id) }
-                            } catch (_: SyncFailure) {
-                                null
-                            }
-                        // The core loads a trusted sender's images itself (`print_document`), so the web view must too.
-                        val remote = ready.remoteAllowed || ready.message.imagesAllowed
-                        MessageEffect.Print(document, ready.message.subject, remote, id, parts, generation)
-                    } catch (_: SyncFailure) {
-                        return@launch
-                    } finally {
-                        // Free before the job is asked for: a tap once the dialog is shown prints again. Left for good,
-                        // onHidden freed it already, and a tap on the next visit may hold it now.
-                        if (generation == openGeneration.get()) printing.set(false)
-                    }
-                // Left for good while the core read (#1407 review): no print dialog by itself on a later visit.
-                if (generation != openGeneration.get()) return@launch
-                effects.post(print)
+                var shown = false
+                try {
+                    val print =
+                        try {
+                            val document = core.printDocument(id, ready.remoteAllowed, labels) ?: return@launch
+                            // Left for good, or closed, while the core built it: no read after the close, which for an
+                            // OpenPGP message would decrypt it again and keep it open with no view showing it (#1514).
+                            if (generation != openGeneration.get() || inlineClosed) return@launch
+                            val parts =
+                                try {
+                                    withContext(Dispatchers.IO) { core.inlineParts(id) }
+                                } catch (_: SyncFailure) {
+                                    null
+                                }
+                            // The core loads a trusted sender's images itself (`print_document`), so the web view must
+                            // too.
+                            val remote = ready.remoteAllowed || ready.message.imagesAllowed
+                            MessageEffect.Print(document, ready.message.subject, remote, id, parts, generation)
+                        } catch (_: SyncFailure) {
+                            return@launch
+                        }
+                    // Left for good while the core read (#1407 review): no print dialog by itself on a later visit.
+                    if (generation != openGeneration.get()) return@launch
+                    // Held while the print loads and its dialog is up (#1407 QA): a second quick tap prints once. The
+                    // screen frees it when it's back from the dialog, or when the print couldn't start.
+                    shown = printing.shown()
+                    effects.post(print)
+                } finally {
+                    // Nothing to print: free. Left for good, onHidden freed it already, and a tap on the next visit
+                    // may hold it now.
+                    if (!shown && generation == openGeneration.get()) printing.free()
+                }
             }
+        }
+
+        /** The share sheet couldn't open (#1407 QA): Share takes a tap again. */
+        fun shareNotOpened() = sharing.free()
+
+        /** The print dialog couldn't be asked for, or the print was dropped (#1407 QA): Print takes a tap again. */
+        fun printNotStarted() = printing.free()
+
+        /**
+         * Whether [print]'s dialog may still open (#1407 review): not once the reader was left for good while its page
+         * loaded, as no dialog opens by itself over another screen. A rotation keeps it.
+         */
+        fun printStillWanted(print: MessageEffect.Print): Boolean = openGeneration.get() == print.generation
+
+        /** The screen went behind something, such as the share sheet or print dialog it opened (#1407 QA). */
+        fun onScreenPaused() {
+            sharing.paused()
+            printing.paused()
+        }
+
+        /**
+         * The screen is in front again (#1407 QA): a sheet or dialog it went behind has closed, so Share and Print take
+         * a tap again. A read still running, or a sheet not yet up, keeps its guard.
+         */
+        fun onScreenResumed() {
+            sharing.resumed()
+            printing.resumed()
         }
 
         /**
@@ -1138,8 +1182,8 @@ class MessageViewModel
                 openGeneration.incrementAndGet()
                 openingAttachment.set(false)
                 // A Share or Print still reading drops its answer (#1407 review): the next visit's tap works.
-                sharing.set(false)
-                printing.set(false)
+                sharing.free()
+                printing.free()
                 cancelOpen()
             }
             // Left with "Delete for good?" up: the question goes with the screen (#1088 review).
@@ -1291,3 +1335,28 @@ private fun LinkWarning.hidesHost(): Boolean =
         this == LinkWarning.UserInfo ||
         this == LinkWarning.MixedScript ||
         this == LinkWarning.LookalikeHost
+
+/**
+ * One of Share or Print, taken by a tap until its sheet or dialog has come and gone (#1407 QA case 10): reading,
+ * then shown (asked for), then away (the screen went behind it); the screen coming back frees it. A tap while taken
+ * does nothing, so two quick taps open one sheet and one Back closes it.
+ */
+private class SheetGuard {
+    private enum class Stage { FREE, READING, SHOWN, AWAY }
+
+    private val stage = AtomicReference(Stage.FREE)
+
+    fun take(): Boolean = stage.compareAndSet(Stage.FREE, Stage.READING)
+
+    fun shown(): Boolean = stage.compareAndSet(Stage.READING, Stage.SHOWN)
+
+    fun paused() {
+        stage.compareAndSet(Stage.SHOWN, Stage.AWAY)
+    }
+
+    fun resumed() {
+        stage.compareAndSet(Stage.AWAY, Stage.FREE)
+    }
+
+    fun free() = stage.set(Stage.FREE)
+}

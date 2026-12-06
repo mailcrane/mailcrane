@@ -113,6 +113,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -201,6 +202,10 @@ fun MessageScreen(
     val open = state as? MessageState.Ready
     // Share and Print need the body (#1407).
     val downloaded = open != null && open.message.body !is MessageBody.NotDownloaded
+    // Back from the share sheet or the print dialog (#1407 QA): Share and Print take a tap again. Until then a second
+    // quick tap, landing while the sheet opens, opens no second one.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { viewModel.onScreenPaused() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.onScreenResumed() }
     // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
     LaunchedEffect(open?.message?.id, unsubscribeSent) {
         open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
@@ -291,7 +296,15 @@ fun MessageScreen(
                     ),
                 )
             is MessageEffect.Share ->
-                shareMessage(context, effect.subject, effect.text, resources.getString(R.string.message_share_chooser))
+                if (!shareMessage(
+                        context,
+                        effect.subject,
+                        effect.text,
+                        resources.getString(R.string.message_share_chooser),
+                    )
+                ) {
+                    viewModel.shareNotOpened()
+                }
             is MessageEffect.Print ->
                 printMessage(
                     context = context,
@@ -299,6 +312,8 @@ fun MessageScreen(
                     jobName = printJobName(effect.subject, resources.getString(R.string.message_print_untitled)),
                     allowRemote = effect.allowRemote,
                     inlinePart = { contentId -> viewModel.printInlinePart(effect, contentId) },
+                    onNotStarted = viewModel::printNotStarted,
+                    stillWanted = { viewModel.printStillWanted(effect) },
                 )
         }
     }

@@ -1,6 +1,8 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import android.content.ActivityNotFoundException
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.webkit.WebView
@@ -134,27 +136,102 @@ class SharePrintTest {
         assertEquals("image/png", served.mimeType)
     }
 
+    /** #1407 QA: a job that can't start says so, so Print takes a tap again. */
     @Test
     fun aJobThatCannotStartIsDropped() {
+        var notStarted = 0
         val view =
-            printMessage(context, "<p>Hello</p>", "Lunch", false, inlinePart = { null }) { _, _ ->
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+            ) { _, _ ->
                 throw IllegalStateException("no activity")
             }
         // Doesn't crash the app.
         view.webViewClient.onPageFinished(view, null)
         assertNull(started.firstOrNull())
+        assertEquals(1, notStarted)
     }
 
     /** #1407 review: a rotation while the page loads drops the print, so the old activity isn't kept for good. */
     @Test
     fun aPrintStillLoadingGoesWithItsActivity() {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        var notStarted = 0
         val view =
-            printMessage(activity.get(), "<p>Hello</p>", "Lunch", false, inlinePart = { null }) { loaded, name ->
+            printMessage(
+                activity.get(),
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+            ) { loaded, name ->
                 started += loaded to name
             }
         activity.destroy()
         view.webViewClient.onPageFinished(view, null)
         assertTrue(started.isEmpty())
+        assertEquals(1, notStarted)
+    }
+
+    /** #1407 QA: a share sheet nothing can open says so, so Share takes a tap again. */
+    @Test
+    fun shareSaysWhetherTheSheetWasAskedFor() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        assertTrue(shareMessage(activity.get(), "Lunch", "Noon?", "Share message"))
+        for (refusal in listOf(ActivityNotFoundException(), RuntimeException("too large"))) {
+            val refusing =
+                object : ContextWrapper(context) {
+                    override fun startActivity(intent: Intent) = throw refusal
+                }
+            assertFalse(shareMessage(refusing, "Lunch", "Noon?", "Share message"))
+        }
+    }
+
+    /** #1407 review: a page that loads once the reader was left opens no print dialog, and says so. */
+    @Test
+    fun aPrintNoLongerWantedOpensNoDialog() {
+        var notStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+                stillWanted = { false },
+            ) { loaded, name ->
+                started += loaded to name
+            }
+        view.webViewClient.onPageFinished(view, null)
+        assertTrue(started.isEmpty())
+        assertEquals(1, notStarted)
+    }
+
+    /** #1407 review: a renderer that dies drops the print, without taking the app down. */
+    @Test
+    fun aPrintWhoseRendererDiesIsDropped() {
+        var notStarted = 0
+        val view =
+            printMessage(
+                context,
+                "<p>Hello</p>",
+                "Lunch",
+                false,
+                inlinePart = { null },
+                onNotStarted = { notStarted++ },
+            ) { loaded, name ->
+                started += loaded to name
+            }
+        assertTrue(view.webViewClient.onRenderProcessGone(view, null))
+        view.webViewClient.onPageFinished(view, null)
+        assertTrue(started.isEmpty())
+        assertEquals(1, notStarted)
     }
 }
