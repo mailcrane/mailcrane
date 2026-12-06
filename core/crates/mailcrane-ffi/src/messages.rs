@@ -320,7 +320,8 @@ pub fn unified_unread_count(db_path: String) -> Result<u64, SyncFailure> {
 }
 
 /// The scheme `cid:` images are rewritten to. The app serves it from
-/// [`get_inline_part`] and never from the network.
+/// [`get_inline_parts`] (one read per open, #1377) and never from the
+/// network.
 pub const CID_SCHEME: &str = "mailcrane-cid";
 
 /// What a `cid:` reference becomes: this prefix plus the percent-encoded

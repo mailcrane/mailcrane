@@ -62,6 +62,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /** One-off things the message screen does after an action. */
 sealed interface MessageEffect {
@@ -805,11 +806,8 @@ class MessageViewModel
             delete: (java.io.File) -> Unit = { f -> Thread { f.deleteRecursively() }.start() },
         ) {
             val id = messageId
-            if (!keepOpened) {
-                // A rotation keeps the images read: the new web view asks for the same ones straight away.
-                dropInlineParts()
-                release { core.closeMessage(id) }
-            }
+            dropInlineParts()
+            if (!keepOpened) release { core.closeMessage(id) }
             decryptedFolderName =
                 java.util.UUID
                     .randomUUID()
@@ -1044,7 +1042,7 @@ class MessageViewModel
         /** Held while the core reads the inline images, so parallel requests read them once. */
         private val inlineLoad = Any()
 
-        @Volatile private var inlineParts: InlineParts? = null
+        private val inlineParts = AtomicReference<InlineParts?>(null)
 
         /** Counts reloads and closes: images read before one are never kept after it. */
         private val inlineOpen = AtomicLong()
@@ -1053,31 +1051,42 @@ class MessageViewModel
          * Serves `mailcrane-cid:` images. Called on the web view's background threads, several at once: the first
          * request reads every inline image of the message in one core call, the others wait for it, and later ones
          * are served from that map until the message is reloaded or closed (#1377). Nothing is kept when the body
-         * isn't downloaded or the core fails, so the next request asks again.
+         * isn't downloaded or the core fails, so the next request asks again. A request that a reload or close
+         * overtook while it waited gets nothing: its page is gone, and reading again would keep (decrypted) images
+         * after the close.
          */
         fun inlinePart(contentId: String): InlinePart? {
             val id = messageId
             val open = inlineOpen.get()
-            inlineParts?.takeIf { it.messageId == id && it.open == open }?.let { return it.parts[contentId] }
+            inlineParts.get()?.takeIf { it.messageId == id && it.open == open }?.let { return it.parts[contentId] }
             synchronized(inlineLoad) {
-                val now = inlineOpen.get()
-                inlineParts?.takeIf { it.messageId == id && it.open == now }?.let { return it.parts[contentId] }
+                if (inlineOpen.get() != open || messageId != id) return null
+                inlineParts.get()?.takeIf { it.messageId == id && it.open == open }?.let { return it.parts[contentId] }
                 val parts =
                     try {
                         core.inlineParts(id)
                     } catch (_: SyncFailure.Failed) {
                         null
                     } ?: return null
-                // A reload, a close or a followed move while the core read: these may be another open's images.
-                if (messageId == id && inlineOpen.get() == now) inlineParts = InlineParts(id, now, parts)
+                keepInlineParts(InlineParts(id, open, parts))
                 return parts[contentId]
             }
+        }
+
+        /**
+         * Keeps [read] unless a reload, a close or a followed move came while the core read: those may be another
+         * open's images. Checked again after storing, as [dropInlineParts] doesn't wait for the lock.
+         */
+        private fun keepInlineParts(read: InlineParts) {
+            if (messageId != read.messageId || inlineOpen.get() != read.open) return
+            inlineParts.set(read)
+            if (inlineOpen.get() != read.open) inlineParts.compareAndSet(read, null)
         }
 
         /** Forgets the inline images read: the message is reloaded or closed. Never waits for a read under way. */
         private fun dropInlineParts() {
             inlineOpen.incrementAndGet()
-            inlineParts = null
+            inlineParts.set(null)
         }
 
         /**

@@ -822,10 +822,6 @@ class MessageViewModelTest {
             vm.closeDecryptedAttachments(release = {}, delete = {})
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(3, core.inlineReads.size)
-            // A rotation keeps them: the same open, shown again.
-            vm.closeDecryptedAttachments(keepOpened = true, release = {}, delete = {})
-            assertEquals(png, vm.inlinePart("logo@example.org"))
-            assertEquals(3, core.inlineReads.size)
         }
 
     @Test
@@ -862,6 +858,38 @@ class MessageViewModelTest {
                 vm.closeDecryptedAttachments(release = {}, delete = {})
             }
             assertEquals(png, vm.inlinePart("logo@example.org"))
+            assertEquals(png, vm.inlinePart("logo@example.org"))
+            assertEquals(2, core.inlineReads.size)
+        }
+
+    @Test
+    fun requests_waiting_when_the_message_closes_read_nothing() =
+        runTest {
+            // #1377 self-review: a request queued behind the read must not read again after the close and keep
+            // (decrypted) images in the view model, which the back stack keeps.
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val core = FakeMessageCore().apply { parts[ID] = mapOf("logo@example.org" to png) }
+            val vm = messageViewModel(core)
+            val reading = CountDownLatch(1)
+            val closed = CountDownLatch(1)
+            core.duringInlineRead = {
+                core.duringInlineRead = {}
+                reading.countDown()
+                closed.await()
+            }
+            val first = thread { vm.inlinePart("logo@example.org") }
+            reading.await()
+            var waiterGot: InlinePart? = png
+            val waiter = thread { waiterGot = vm.inlinePart("logo@example.org") }
+            // The waiter is queued on the read's lock before the screen closes.
+            while (waiter.state != Thread.State.BLOCKED) Thread.sleep(1)
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            closed.countDown()
+            first.join(10_000)
+            waiter.join(10_000)
+            assertNull(waiterGot)
+            assertEquals(1, core.inlineReads.size)
+            // Nothing of the closed open is kept: the next request reads again.
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(2, core.inlineReads.size)
         }
