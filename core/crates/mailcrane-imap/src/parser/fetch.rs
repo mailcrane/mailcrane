@@ -331,7 +331,9 @@ fn envelope(value: &Value) -> Result<Envelope, ()> {
 }
 
 /// Checks the shape of a `BODYSTRUCTURE`, notes in `found` whether any part
-/// is marked `ATTACHMENT`, and collects the attachments' file names.
+/// is marked `ATTACHMENT`, and collects the attachments' file names. That
+/// is only header sync's guess at the paperclip: once the body is downloaded,
+/// the flag becomes what the reader lists (#1405).
 fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Result<(), ()> {
     if depth > MAX_DEPTH {
         return Err(());

@@ -32,6 +32,8 @@ import app.mailcrane.debug.DebugTools
 import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.messagelist.TestUndoClock
+import app.mailcrane.ui.text.addressLabel
+import app.mailcrane.ui.text.withoutBidiControls
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -2274,10 +2276,13 @@ class ComposeViewModelTest {
     fun theFromPickerListsEachIdentityButNeverAWildcard() {
         val vm = started(identityCore())
         val s = vm.state.value
-        assertEquals(listOf("Ann <ann@example.org>", "Admin <admin@example.org>"), s.fromChoices.map { it.label })
+        assertEquals(
+            listOf("Ann <ann@example.org>", "Admin <admin@example.org>"),
+            s.fromChoices.map { plain(it.label) },
+        )
         assertTrue("one account, two identities", s.showFromPicker)
         assertEquals("a new message starts as the default identity", annId, s.identity)
-        assertEquals("Ann <ann@example.org>", s.selectedFrom?.label)
+        assertEquals("Ann <ann@example.org>", s.selectedFrom?.label?.let(::plain))
         assertEquals("its signature", "\n\n-- \nAnn", s.body)
     }
 
@@ -2397,16 +2402,16 @@ class ComposeViewModelTest {
         val s = vm.state.value
         assertEquals(2L, s.fromAccountId)
         assertEquals(adminId, s.identity)
-        assertEquals("Admin <admin@example.org>", s.selectedFrom?.label)
+        assertEquals("Admin <admin@example.org>", s.selectedFrom?.label?.let(::plain))
         assertTrue("its signature, above the quote: ${s.body}", s.body.startsWith("\n\n-- \nAdmin desk\n"))
         assertEquals(listOf("log@example.org"), s.bcc.chips.map { it.text })
         // Two accounts: the identities are offered under their account.
         assertEquals(
             listOf("Ann <ann@example.org>", "Ann <ann@example.org>", "Admin <admin@example.org>"),
-            s.fromChoices.map { it.label },
+            s.fromChoices.map { plain(it.label) },
         )
         assertEquals(listOf(1L, 2L, 2L), s.fromChoices.map { it.accountId })
-        assertEquals("Bo <bo@example.net>", s.fromChoices[2].group)
+        assertEquals("Bo <bo@example.net>", plain(s.fromChoices[2].group))
     }
 
     @Test
@@ -2421,19 +2426,21 @@ class ComposeViewModelTest {
         vm.start(2, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
         val s = vm.state.value
         assertEquals(sales, s.identity)
-        assertEquals("sales@example.org", s.selectedFrom?.label)
+        assertEquals("sales@example.org", s.selectedFrom?.label?.let(::plain))
         assertEquals(
             listOf("sales@example.org", "Ann <ann@example.org>", "Admin <admin@example.org>"),
-            s.fromChoices.map { it.label },
+            s.fromChoices.map { plain(it.label) },
         )
-        assertTrue(s.fromChoices.none { it.label.startsWith("*") })
+        assertTrue(s.fromChoices.none { plain(it.label).startsWith("*") })
         // Still offered after a switch away, so the reply can go back to the address it was written to.
         vm.onFromChoice(s.fromChoices[2])
         assertEquals(adminId, vm.state.value.identity)
         assertEquals(
             "sales@example.org",
-            vm.state.value.fromChoices[0]
-                .label,
+            plain(
+                vm.state.value.fromChoices[0]
+                    .label,
+            ),
         )
         vm.onFromChoice(vm.state.value.fromChoices[0])
         assertEquals(sales, vm.state.value.identity)
@@ -2664,11 +2671,17 @@ class ComposeViewModelTest {
         val ann = listOf(identity(annId, "Ann"), identity(adminId, "Admin"))
         val choices = fromChoicesOf(listOf(one, two), mapOf(1L to ann, 2L to ann), null, null)
         assertTrue(fromNeedsAccount(choices, choices[0]))
-        assertTrue("whatever the case", fromNeedsAccount(choices, choices[2].copy(label = "ANN <ann@example.org>")))
+        assertTrue(
+            "whatever the case",
+            fromNeedsAccount(choices, choices[2].copy(label = addressLabel("ANN", "ann@example.org"))),
+        )
         val single = fromChoicesOf(listOf(one, two), mapOf(1L to ann), null, null)
         assertFalse(fromNeedsAccount(single, single[0]))
         assertFalse(fromNeedsAccount(single, single[2]))
     }
+
+    /** A From label without its bidi isolates (#1449), to compare with plain text. */
+    private fun plain(label: String): String = withoutBidiControls(label)
 }
 
 private const val MB = 1_000_000

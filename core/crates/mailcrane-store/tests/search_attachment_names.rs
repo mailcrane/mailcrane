@@ -124,7 +124,8 @@ impl Fixture {
     }
 
     fn body(&self, id: MessageId, files: &[NewAttachment]) -> Result<bool, StoreError> {
-        self.store.store_parsed_body(id, RAW, 1, "", Some(files))
+        self.store
+            .store_parsed_body(id, RAW, 1, "", Some(BodyFiles::all_listed(files)))
     }
 }
 
@@ -231,7 +232,7 @@ fn identity_checked_bodies_index_their_names() -> R {
         raw: RAW,
         fetched_at: 1,
         snippet: "",
-        attachments: Some(&files),
+        attachments: Some(BodyFiles::all_listed(&files)),
         body_text: "body",
     };
     let identity = RowIdentity::Imap {
@@ -263,7 +264,7 @@ fn identity_checked_bodies_index_their_names() -> R {
         email_id: "e1",
     };
     let body = FetchedBody {
-        attachments: Some(&files),
+        attachments: Some(BodyFiles::all_listed(&files)),
         ..body
     };
     assert!(f.store.store_parsed_body_for(up.id, identity, &body)?);

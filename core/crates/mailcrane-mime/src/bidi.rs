@@ -3,8 +3,9 @@
 //! An override such as U+202E (RLO) makes everything after it display right
 //! to left, so `invoice\u{202E}fdp.exe` shows as `invoiceexe.pdf`. Text from a
 //! message that the app shows on its own line (a subject, an attachment name,
-//! a sender's name) has no use for these characters, so they are removed
-//! before display (#315, #314). Text inside a message body is left alone:
+//! a sender's name, a list preview) has no use for these characters, so they
+//! are removed before display (#315, #314, #1468). Text inside a message body,
+//! once the message is open, is left alone:
 //! right-to-left languages rely on them there, and the body renders in a
 //! sandboxed view.
 

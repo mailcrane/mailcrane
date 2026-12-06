@@ -69,6 +69,8 @@ import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.text.StripBidiOnCopy
+import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.launch
 
 /** Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. */
@@ -460,7 +462,7 @@ private fun Recipient(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FromPicker(
+internal fun FromPicker(
     choices: List<FromChoice>,
     selected: FromChoice?,
     enabled: Boolean,
@@ -474,40 +476,44 @@ private fun FromPicker(
                 stringResource(R.string.compose_from_in_account, selected.label, selected.group)
             else -> selected.label
         }
-    ExposedDropdownMenuBox(
-        expanded = expanded,
-        onExpandedChange = { if (enabled) expanded = it },
-    ) {
-        TextField(
-            value = shown,
-            onValueChange = {},
-            readOnly = true,
-            enabled = enabled,
-            // Wraps instead of cutting the address off at large text sizes.
-            maxLines = 3,
-            label = { Text(stringResource(R.string.compose_from)) },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            colors = plainFieldColors(),
-            modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled),
-        )
-        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            choices.forEachIndexed { i, choice ->
-                // Lines sit under their account's name when there is more than one account to tell apart (#1661).
-                fromHeadingAt(choices, i)?.let { heading ->
-                    Text(
-                        heading,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).semantics { heading() },
+    // Copying the From line gives it without the isolates (#1449).
+    StripBidiOnCopy {
+        ExposedDropdownMenuBox(
+            expanded = expanded,
+            onExpandedChange = { if (enabled) expanded = it },
+        ) {
+            TextField(
+                value = shown,
+                onValueChange = {},
+                readOnly = true,
+                enabled = enabled,
+                // Wraps instead of cutting the address off at large text sizes.
+                maxLines = 3,
+                label = { Text(stringResource(R.string.compose_from)) },
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                colors = plainFieldColors(),
+                modifier =
+                    Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled),
+            )
+            ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                choices.forEachIndexed { i, choice ->
+                    // Lines sit under their account's name when there is more than one account to tell apart (#1661).
+                    fromHeadingAt(choices, i)?.let { heading ->
+                        Text(
+                            heading,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).semantics { heading() },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(choice.label) },
+                        onClick = {
+                            onSelect(choice)
+                            expanded = false
+                        },
                     )
                 }
-                DropdownMenuItem(
-                    text = { Text(choice.label) },
-                    onClick = {
-                        onSelect(choice)
-                        expanded = false
-                    },
-                )
             }
         }
     }
@@ -554,7 +560,8 @@ private fun errorMessage(
     addresses: List<String>,
 ): String =
     when (error) {
-        ComposeError.ALL_REJECTED -> stringResource(R.string.compose_error_all_rejected, addresses.joinToString(", "))
+        ComposeError.ALL_REJECTED ->
+            stringResource(R.string.compose_error_all_rejected, addresses.joinToString(", ") { ltrIsolate(it) })
         else -> stringResource(errorText(error))
     }
 

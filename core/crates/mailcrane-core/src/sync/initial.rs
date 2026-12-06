@@ -11,7 +11,7 @@ use crate::events::{AccountId, CoreEvent, EventListener, FolderId, SyncErrorKind
 use mailcrane_imap::{ImapError, SelectInfo, Session};
 use mailcrane_mime::Disposition;
 use mailcrane_store::{
-    BodyState, FetchedBody, MessageId, NewAttachment, RowIdentity, Store, StoreError,
+    BodyFiles, BodyState, FetchedBody, MessageId, NewAttachment, RowIdentity, Store, StoreError,
 };
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -627,8 +627,21 @@ pub(crate) struct ParsedBody {
     snippet: String,
     /// `None` if the message couldn't be parsed: its list is unknown.
     attachments: Option<Vec<NewAttachment>>,
+    /// Whether the reader lists one of `attachments` (`mailcrane_mime::listed`): the
+    /// paperclip (#1405). An inline image the body shows isn't listed.
+    listed: bool,
     /// Plain text, or text derived from the HTML: indexed for search.
     body_text: String,
+}
+
+impl ParsedBody {
+    /// The files to store, with the paperclip; `None` when the message couldn't be parsed.
+    fn files(&self) -> Option<BodyFiles<'_>> {
+        self.attachments.as_deref().map(|parts| BodyFiles {
+            parts,
+            listed: self.listed,
+        })
+    }
 }
 
 /// Parses `raw` for storing. A message that can't be parsed is still kept
@@ -655,27 +668,30 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
             // files of the user's (#1427): a paperclip for them would show on every encrypted
             // or signed message. What's inside the encryption is never stored, so an encrypted
             // message's own attachments are listed only when it's opened.
-            let protocol = if mentions_pgp(raw) {
-                mailcrane_mime::protected::protocol_part_ids(raw)
-            } else {
-                Vec::new()
-            };
+            let protocol = mailcrane_mime::protocol_parts(raw);
+            // The paperclip is what the reader lists, by the reader's own rule (#1405).
+            let listed = mailcrane_mime::listed(&parsed);
+            let mut any_listed = false;
+            let attachments = parsed
+                .attachments
+                .into_iter()
+                .zip(listed)
+                .filter(|(a, _)| !protocol.contains(&a.part_id))
+                .map(|(a, listed)| {
+                    any_listed |= listed;
+                    NewAttachment {
+                        part_id: a.part_id,
+                        filename: a.filename,
+                        mime_type: a.mime_type,
+                        size: i64::try_from(a.size).unwrap_or(i64::MAX),
+                        content_id: a.content_id,
+                        is_inline: a.disposition == Disposition::Inline,
+                    }
+                })
+                .collect();
             ParsedBody {
-                attachments: Some(
-                    parsed
-                        .attachments
-                        .into_iter()
-                        .filter(|a| !protocol.contains(&a.part_id))
-                        .map(|a| NewAttachment {
-                            part_id: a.part_id,
-                            filename: a.filename,
-                            mime_type: a.mime_type,
-                            size: i64::try_from(a.size).unwrap_or(i64::MAX),
-                            content_id: a.content_id,
-                            is_inline: a.disposition == Disposition::Inline,
-                        })
-                        .collect(),
-                ),
+                attachments: Some(attachments),
+                listed: any_listed,
                 snippet: if encrypted {
                     String::new()
                 } else {
@@ -693,6 +709,7 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
             ParsedBody {
                 snippet: String::new(),
                 attachments: None,
+                listed: false,
                 body_text: String::new(),
             }
         }
@@ -748,12 +765,6 @@ fn repair_snippet(store: &Store, id: MessageId) -> Result<(), mailcrane_store::S
 /// The armor header of an OpenPGP message (RFC 9580 §6.2).
 pub(crate) const ARMOR_MESSAGE: &str = "-----BEGIN PGP MESSAGE-----";
 
-/// Whether `raw` says "pgp" anywhere, in any case: every PGP/MIME content type and armor line
-/// does, so without it the message isn't parsed a second time.
-fn mentions_pgp(raw: &[u8]) -> bool {
-    raw.windows(3).any(|w| w.eq_ignore_ascii_case(b"pgp"))
-}
-
 /// Whether `raw` is an OpenPGP-encrypted message: PGP/MIME (RFC 3156 §4), an
 /// inline encrypted block, or one whose PGP/MIME structure is malformed. The
 /// one test for it: sync, drafts and replies (#527) all use it, so a broken
@@ -763,7 +774,7 @@ pub(crate) fn is_encrypted(raw: &[u8]) -> bool {
     use mailcrane_mime::protected::{protection, InlineKind, Protection, ProtectionError};
     // Every one of these says "pgp" somewhere (a content type or the armor):
     // without it, skip parsing the message a second time.
-    if !mentions_pgp(raw) {
+    if !mailcrane_mime::mentions_pgp(raw) {
         return false;
     }
     match protection(raw) {
@@ -791,13 +802,8 @@ fn store_body_parts(
         .unwrap_or(0);
     let stored = match identity {
         None => {
-            store.store_parsed_body(
-                message,
-                raw,
-                fetched_at,
-                &parsed.snippet,
-                parsed.attachments.as_deref(),
-            )? && store.index_body_text(message, &parsed.body_text)?
+            store.store_parsed_body(message, raw, fetched_at, &parsed.snippet, parsed.files())?
+                && store.index_body_text(message, &parsed.body_text)?
         }
         // One transaction, so the search text can't land on another
         // message either.
@@ -808,7 +814,7 @@ fn store_body_parts(
                 raw,
                 fetched_at,
                 snippet: &parsed.snippet,
-                attachments: parsed.attachments.as_deref(),
+                attachments: parsed.files(),
                 body_text: &parsed.body_text,
             },
         )?,

@@ -127,6 +127,34 @@ mod tests {
     }
 
     #[test]
+    fn a_link_text_host_carries_no_bidi_controls() {
+        // #1468: an RLO in the visible text can't make its host read as
+        // another one.
+        let c = check_link(
+            "https://example.org/".into(),
+            Some("\u{202E}gro.elpmaxe".into()),
+        );
+        assert_eq!(c.display_host, "example.org");
+        // The reversed text names no host the link goes to, so it still warns,
+        // and the host it names carries no control.
+        let hosts: Vec<_> = c
+            .warnings
+            .iter()
+            .filter_map(|w| match w {
+                LinkWarning::TextHostMismatch { text_host } => Some(text_host),
+                _ => None,
+            })
+            .collect();
+        assert!(!hosts.is_empty(), "{:?}", c.warnings);
+        for host in hosts {
+            assert!(
+                !host.chars().any(mailcrane_mime::is_bidi_control),
+                "{host:?}"
+            );
+        }
+    }
+
+    #[test]
     fn link_text_matches_the_canonical_url() {
         let links = vec![crate::messages::LinkText {
             href: "https://пример.рф/Path?q=a b".into(),

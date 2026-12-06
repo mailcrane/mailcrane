@@ -144,7 +144,8 @@ pub(crate) fn one_line(text: &str) -> String {
 }
 
 /// [`one_line`] for text the app shows as a line of its own: subjects,
-/// attachment names, and names and addresses (#314). Bidi controls are removed too, so an override can't
+/// attachment names, names and addresses (#314), list previews and
+/// recipient lines (#1468). Bidi controls are removed too, so an override can't
 /// reverse what's shown (`invoice\u{202E}fdp.exe` showing as
 /// `invoiceexe.pdf`, #315).
 pub(crate) fn display_line(text: &str) -> String {
@@ -212,7 +213,7 @@ impl From<MessageHeader> for MessageSummary {
             ),
             from_addr: display_line(d.from_addr.as_deref().unwrap_or_default()),
             subject: display_line(&d.subject),
-            snippet: one_line(&d.snippet),
+            snippet: display_line(&d.snippet),
             date: d.date,
             is_seen: d.flags.seen,
             is_flagged: d.flags.flagged,
@@ -324,21 +325,15 @@ pub const CID_SCHEME: &str = "mailcrane-cid";
 
 /// What a `cid:` reference becomes: this prefix plus the percent-encoded
 /// content id, e.g. `mailcrane-cid://part/logo%40example.org`.
-pub const CID_URL_PREFIX: &str = "mailcrane-cid://part/";
+pub const CID_URL_PREFIX: &str = mailcrane_mime::CID_URL_PREFIX;
 
 /// The longest plain-text body passed to the apps, in chars. Longer text is
 /// cut; a phone can't usefully show more as one text block.
 const MAX_PLAIN_CHARS: usize = 1_000_000;
 
-/// Image types `get_inline_part` and `get_inline_parts` serve. SVG is not
-/// one of them.
-const INLINE_IMAGE_TYPES: &[&str] = &[
-    "image/png",
-    "image/jpeg",
-    "image/jpg",
-    "image/gif",
-    "image/webp",
-];
+/// Image types `get_inline_part` and `get_inline_parts` serve, the ones the
+/// body shows. SVG is not one of them.
+const INLINE_IMAGE_TYPES: &[&str] = mailcrane_mime::SHOWN_IMAGE_TYPES;
 
 /// A sender or recipient.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -648,26 +643,7 @@ fn message_gone() -> SyncFailure {
     }
 }
 
-/// Percent-encodes everything except RFC 3986 unreserved characters, so a
-/// content id is one safe path segment.
-fn percent_encode(text: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0f)]));
-        }
-    }
-    out
-}
-
-fn cid_url(content_id: &str) -> String {
-    format!("{CID_URL_PREFIX}{}", percent_encode(content_id))
-}
+use mailcrane_mime::cid_url;
 
 /// Wraps sanitised HTML in a document whose Content-Security-Policy allows
 /// nothing but inline styles, `cid:` and `data:` images, and, only when
@@ -826,7 +802,8 @@ fn get_message_with(
             .into_iter()
             .map(|a| a.details)
             .map(|a| Listed {
-                shown_as: shown_cid(a.is_inline, a.content_id.as_deref(), &a.mime_type),
+                inline: a.is_inline,
+                content_id: a.content_id,
                 info: AttachmentInfo {
                     name: display_filename(a.filename.as_deref().unwrap_or_default()),
                     mime_type: one_line(&a.mime_type),
@@ -836,16 +813,14 @@ fn get_message_with(
             })
             .collect()
     };
+    let stored_len = stored.len();
     let mut listed: Vec<Listed> = stored;
     // The decrypted entity's own, saved from the opened copy (`save_attachment`).
     if protected.decrypted {
         if let Some(inner) = &protected.entity {
             listed.extend(inner.attachments.iter().map(|a| Listed {
-                shown_as: shown_cid(
-                    a.disposition == mailcrane_mime::Disposition::Inline,
-                    a.content_id.as_deref(),
-                    &a.mime_type,
-                ),
+                inline: a.disposition == mailcrane_mime::Disposition::Inline,
+                content_id: a.content_id.clone(),
                 info: AttachmentInfo {
                     name: display_filename(a.filename.as_deref().unwrap_or_default()),
                     mime_type: one_line(&a.mime_type),
@@ -935,35 +910,45 @@ fn get_message_with(
     };
     // An inline image is left out of the list only when the body shows it (#1609): an
     // iPhone photo beside a plain-text body has a Content-ID too, but nothing shows it.
-    let shown_html = match &detail.body {
-        MessageBody::Html { html, .. } => Some(html.as_str()),
-        _ => None,
+    // The folded quote counts as shown: folding is only display state (#1702). The same
+    // rule sets the paperclip when the body is stored (#1405).
+    // The stored parts and the decrypted entity's are served from different sources
+    // (`with_inline_source`), so each has its own first part per Content-ID.
+    let (html, quoted) = match &detail.body {
+        MessageBody::Html {
+            html, quoted_html, ..
+        } => (Some(html.as_str()), quoted_html.as_deref()),
+        _ => (None, None),
     };
+    let flags = |parts: &[Listed], shown: Option<&str>| {
+        mailcrane_mime::listed_in_order(
+            parts
+                .iter()
+                .map(|l| (l.inline, l.content_id.as_deref(), l.info.mime_type.as_str())),
+            shown,
+        )
+    };
+    let (outer, inner) = listed.split_at(stored_len);
+    let mut keep = Vec::with_capacity(listed.len());
+    for part in [outer, inner] {
+        let in_new = flags(part, html);
+        let in_quote = flags(part, quoted);
+        keep.extend(in_new.into_iter().zip(in_quote).map(|(a, b)| a && b));
+    }
     detail.attachments = listed
         .into_iter()
-        .filter(|l| match (&l.shown_as, shown_html) {
-            // The whole attribute value, so `cid:img1` isn't shown by `cid:img10`.
-            (Some(url), Some(html)) => !html.contains(&format!("\"{url}\"")),
-            _ => true,
-        })
-        .map(|l| l.info)
+        .zip(keep)
+        .filter(|(_, keep)| *keep)
+        .map(|(l, _)| l.info)
         .collect();
     Ok(detail)
 }
 
-/// A file for the reader's list, with the URL the body would show it at.
+/// A file for the reader's list, with what `mailcrane_mime::listed_in_order` reads of it.
 struct Listed {
     info: AttachmentInfo,
-    /// For an inline image with a Content-ID: its `cid:` URL in the shown HTML.
-    shown_as: Option<String>,
-}
-
-/// Where the body would show this part: the rewritten `cid:` URL of an inline image with a
-/// Content-ID that `get_inline_part` serves; `None` for any other part, which stays
-/// listed so it can be saved.
-fn shown_cid(inline: bool, content_id: Option<&str>, mime_type: &str) -> Option<String> {
-    let id = content_id.filter(|id| !id.is_empty())?;
-    (inline && INLINE_IMAGE_TYPES.contains(&mime_type)).then(|| cid_url(id))
+    inline: bool,
+    content_id: Option<String>,
 }
 
 /// What an OpenPGP message's body is built from (#526).
@@ -1499,10 +1484,19 @@ mod tests {
     fn with_header_and_body(path: &str, row: &NewMessageHeader, raw: &[u8]) -> i64 {
         let store = Store::open(path).expect("store");
         let id = store.upsert_message_header(row).expect("insert");
-        let attachments: Vec<NewAttachment> = parse_message(raw)
-            .map(|p| p.attachments)
-            .unwrap_or_default()
+        let Ok(parsed) = parse_message(raw) else {
+            // As `parse_body` stores a body it can't parse: no file list.
+            assert!(store.store_parsed_body(id, raw, 1, "", None).expect("body"));
+            return id.0;
+        };
+        // The paperclip by the shared rule, as `parse_body` sets it (#1405),
+        // and without PGP/MIME's protocol parts, as it stores them (#1427).
+        let listed = !mailcrane_mime::listed_part_ids(raw, &parsed).is_empty();
+        let protocol = mailcrane_mime::protocol_parts(raw);
+        let attachments: Vec<NewAttachment> = parsed
+            .attachments
             .into_iter()
+            .filter(|a| !protocol.contains(&a.part_id))
             .map(|a| NewAttachment {
                 part_id: a.part_id,
                 filename: a.filename,
@@ -1512,8 +1506,12 @@ mod tests {
                 is_inline: a.disposition == mailcrane_mime::Disposition::Inline,
             })
             .collect();
+        let files = mailcrane_store::BodyFiles {
+            parts: &attachments,
+            listed,
+        };
         assert!(store
-            .store_parsed_body(id, raw, 1, "", Some(&attachments))
+            .store_parsed_body(id, raw, 1, "", Some(files))
             .expect("body"));
         id.0
     }
@@ -2351,6 +2349,332 @@ b@example.net"
         assert_eq!(names, ["one.png", "photo.heic"]);
     }
 
+    /// The paperclip stored for message `id`.
+    fn stored_paperclip(path: &str, id: i64) -> bool {
+        Store::open(path)
+            .expect("store")
+            .get_message_header(MessageId(id))
+            .expect("read")
+            .expect("row")
+            .details
+            .has_attachments
+    }
+
+    fn account_of(path: &str, folder: FolderId) -> i64 {
+        Store::open(path)
+            .expect("store")
+            .get_folder(folder)
+            .expect("folder")
+            .expect("exists")
+            .details
+            .account_id
+            .0
+    }
+
+    /// #1405: a message whose only parts are images its HTML shows has no attachment in the
+    /// list, the thread list or `has:attachment`, though header sync guessed one, as the
+    /// reader lists none. A second download keeps it so.
+    #[test]
+    fn inline_images_alone_get_no_paperclip_anywhere() {
+        let (_dir, path, folder) = setup();
+        let account = account_of(&path, folder);
+        let mut ids = Vec::new();
+        for (uid, name) in [
+            (1, "inline-cid-only.eml"),
+            (2, "inline-cid-no-disposition.eml"),
+        ] {
+            let mut row = header(folder, uid, 1_000 + i64::from(uid));
+            row.has_attachments = true;
+            let raw = fixture("mime", name);
+            let id = with_header_and_body(&path, &row, &raw);
+            assert!(!stored_paperclip(&path, id), "{name}");
+            let again = with_header_and_body(&path, &row, &raw);
+            assert_eq!(again, id);
+            assert!(!stored_paperclip(&path, id), "{name} downloaded again");
+            let m = get_message(path.clone(), id, false).expect("message");
+            assert!(m.attachments.is_empty(), "{name}: {:?}", m.attachments);
+            ids.push(id);
+        }
+        let rows = list_messages(path.clone(), folder.0, 0, 10).expect("list");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.has_attachments), "{rows:?}");
+        let threads = crate::threads::list_threads(path.clone(), folder.0, 0, 10).expect("threads");
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|t| !t.has_attachments));
+        let found = crate::search::search_messages(
+            path.clone(),
+            account,
+            None,
+            "has:attachment".into(),
+            10,
+        )
+        .expect("search");
+        assert!(found.is_empty(), "{found:?}");
+        let all = crate::search::search_messages(path, account, None, "from:ana".into(), 10)
+            .expect("search");
+        assert_eq!(all.len(), ids.len(), "both are there to find");
+    }
+
+    /// #1702: an image the folded quote shows counts as shown (folding is only display state),
+    /// so a reply chain's quoted signature logo isn't listed and stays in the quote; of two
+    /// images with one Content-ID the HTML shows the first, so the second is listed.
+    #[test]
+    fn the_folded_quote_shows_its_images_and_a_shared_id_shows_one() {
+        let (_dir, path, folder) = setup();
+        let id = with_body(
+            &path,
+            folder,
+            1,
+            &fixture("mime", "reply-chain-quoted-logo.eml"),
+        );
+        let m = get_message(path.clone(), id, false).expect("message");
+        assert!(m.attachments.is_empty(), "{:?}", m.attachments);
+        let MessageBody::Html { quoted_html, .. } = &m.body else {
+            panic!("html: {:?}", m.body);
+        };
+        let logo = cid_url("image002.png@01DB4C2A.5E3F1A70");
+        assert!(
+            quoted_html.as_deref().is_some_and(|q| q.contains(&logo)),
+            "the logo is in the folded quote: {quoted_html:?}"
+        );
+
+        let id = with_body(
+            &path,
+            folder,
+            2,
+            &fixture("mime", "inline-cid-duplicate.eml"),
+        );
+        let names: Vec<String> = get_message(path.clone(), id, false)
+            .expect("message")
+            .attachments
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["photo2.png"]);
+        assert!(stored_paperclip(&path, id));
+
+        // A file name search finds neither unlisted image: only attachment parts' names are
+        // indexed (#1438), and a part that isn't listed is always an inline one.
+        let account = account_of(&path, folder);
+        for term in ["image002", "photo1"] {
+            let found =
+                crate::search::search_messages(path.clone(), account, None, term.into(), 10)
+                    .expect("search");
+            assert!(found.is_empty(), "{term}: {found:?}");
+        }
+    }
+
+    /// #1405: the paperclip is what the reader lists, part by part (#1609's rule): a real file
+    /// beside a shown image, an inline PDF, an image with no Content-ID, one the HTML doesn't
+    /// show, and an image type the reader doesn't show (SVG, HEIC) are listed; a shown image
+    /// is not, whatever the case of its type.
+    #[test]
+    fn the_paperclip_is_what_the_reader_lists() {
+        let html = "<p><img src=\"cid:a@example.org\"></p>";
+        let cases: [(&str, &str, &[&str], bool); 8] = [
+            (
+                "shown image",
+                html,
+                &["image/png", "inline", "a@example.org"],
+                false,
+            ),
+            (
+                "upper-case type",
+                html,
+                &["IMAGE/PNG", "inline", "a@example.org"],
+                false,
+            ),
+            (
+                "svg",
+                html,
+                &["image/svg+xml", "inline", "a@example.org"],
+                true,
+            ),
+            (
+                "heic",
+                html,
+                &["image/heic", "inline", "a@example.org"],
+                true,
+            ),
+            (
+                "inline pdf",
+                html,
+                &["application/pdf", "inline", "a@example.org"],
+                true,
+            ),
+            ("no content-id", html, &["image/png", "inline", ""], true),
+            (
+                "not shown",
+                "<p>Hi</p>",
+                &["image/png", "inline", "a@example.org"],
+                true,
+            ),
+            (
+                "attached image",
+                html,
+                &["image/png", "attachment", "a@example.org"],
+                true,
+            ),
+        ];
+        let (_dir, path, folder) = setup();
+        for (uid, (what, body, part, listed)) in (1..).zip(cases) {
+            let content_id = if part[2].is_empty() {
+                String::new()
+            } else {
+                format!("Content-ID: <{}>\r\n", part[2])
+            };
+            let raw = format!(
+                "From: a@example.org\r\nTo: b@example.org\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+                 Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+                 --b\r\nContent-Type: text/html\r\n\r\n{body}\r\n\
+                 --b\r\nContent-Type: {}\r\n{content_id}\
+                 Content-Disposition: {}; filename=a.bin\r\n\r\nAAAA\r\n--b--\r\n",
+                part[0], part[1]
+            );
+            let id = with_body(&path, folder, uid, raw.as_bytes());
+            assert_eq!(stored_paperclip(&path, id), listed, "{what}");
+            let m = get_message(path.clone(), id, false).expect("message");
+            assert_eq!(
+                m.attachments.is_empty(),
+                !listed,
+                "{what}: {:?}",
+                m.attachments
+            );
+        }
+        // A real file beside a shown image.
+        let raw = fixture("mime", "attachments-and-cid-images.eml");
+        let id = with_body(&path, folder, 100, &raw);
+        assert!(stored_paperclip(&path, id));
+    }
+
+    /// #1405: a thread with one message of only shown images and one with a real file shows the
+    /// paperclip.
+    #[test]
+    fn a_thread_with_one_real_file_has_the_paperclip() {
+        let (_dir, path, folder) = setup();
+        let mut first = header(folder, 1, 1_000);
+        first.message_id_header = Some("first@example.org".into());
+        with_header_and_body(&path, &first, &fixture("mime", "inline-cid-only.eml"));
+        let mut reply = header(folder, 2, 2_000);
+        reply.subject = "Re: Message 1".into();
+        reply.message_id_header = Some("reply@example.org".into());
+        reply.in_reply_to = Some("first@example.org".into());
+        reply.references_json = "[\"first@example.org\"]".into();
+        with_header_and_body(&path, &reply, &fixture("mime", "multipart-mixed-pdf.eml"));
+        let threads = crate::threads::list_threads(path, folder.0, 0, 10).expect("threads");
+        assert_eq!(threads.len(), 1, "one conversation");
+        assert!(threads[0].has_attachments);
+    }
+
+    /// #1405 property: for every message fixture, stored through the body download's own path
+    /// (`import_fixtures` saves with `sync::initial::save_body`, as sync does), the paperclip
+    /// is there exactly when the reader lists a file. Needs `debug-fixtures`; its name holds
+    /// "fixtures", so CI's `cargo test -p mailcrane-ffi --features debug-fixtures --lib
+    /// fixtures` runs it.
+    #[cfg(feature = "debug-fixtures")]
+    #[test]
+    fn the_paperclip_matches_the_reader_for_all_fixtures() {
+        fn emls(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    emls(&path, out);
+                } else if path.extension().is_some_and(|e| e == "eml") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures");
+        let mut paths = Vec::new();
+        emls(&root, &mut paths);
+        assert!(paths.len() > 100, "{} fixtures", paths.len());
+        let files: Vec<mailcrane_core::fixtures::FixtureFile> = paths
+            .iter()
+            .map(|file| mailcrane_core::fixtures::FixtureFile {
+                path: file
+                    .strip_prefix(&root)
+                    .expect("under the fixtures")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                bytes: std::fs::read(file).expect("read"),
+            })
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let report =
+            mailcrane_core::fixtures::import_fixtures(&store, &files, 1_000_000).expect("import");
+        assert_eq!(report.skipped, 0, "every fixture is imported");
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        for folder in [report.inbox, report.sent] {
+            for row in store.list_messages(folder, 1_000, 0).expect("list") {
+                let listed = get_message(path.clone(), row.id.0, false)
+                    .expect("message")
+                    .attachments;
+                if row.details.has_attachments == listed.is_empty() {
+                    wrong.push(format!("{}: {listed:?}", row.details.subject));
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, files.len());
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Before #1427 a body was stored with rows for PGP/MIME's own parts (the control part and
+    /// the ciphertext), and no migration removed them. Once decrypted, such a message lists
+    /// only its own files; without a key it still lists the stored rows.
+    #[test]
+    fn protocol_rows_stored_before_1427_are_hidden_once_decrypted() {
+        let (_dir, path, folder) = setup();
+        let raw = fixture("pgp", "encrypted.eml");
+        let store = Store::open(&path).expect("store");
+        let id = store
+            .upsert_message_header(&from_alice(folder, 1))
+            .expect("insert");
+        let parsed = parse_message(&raw).expect("parse");
+        // Every part, the protocol parts included, as bodies were stored before #1427.
+        let attachments: Vec<NewAttachment> = parsed
+            .attachments
+            .into_iter()
+            .map(|a| NewAttachment {
+                part_id: a.part_id,
+                filename: a.filename,
+                mime_type: a.mime_type,
+                size: i64::try_from(a.size).unwrap_or(i64::MAX),
+                content_id: a.content_id,
+                is_inline: a.disposition == mailcrane_mime::Disposition::Inline,
+            })
+            .collect();
+        let protocol = mailcrane_mime::protocol_parts(&raw);
+        assert!(
+            protocol.len() >= 2,
+            "the control part and the ciphertext: {protocol:?}"
+        );
+        assert!(attachments.iter().all(|a| protocol.contains(&a.part_id)));
+        let files = mailcrane_store::BodyFiles {
+            parts: &attachments,
+            listed: true,
+        };
+        assert!(store
+            .store_parsed_body(id, &raw, 1, "", Some(files))
+            .expect("body"));
+        let locked = get_message_with(&path, id.0, false, None).expect("message");
+        assert_eq!(
+            locked.attachments.len(),
+            attachments.len(),
+            "no key: as stored (no migration)"
+        );
+        let kw = with_alice_key(&path, true);
+        let opened = get_message_with(&path, id.0, false, Some(&kw)).expect("message");
+        assert!(
+            opened.attachments.is_empty(),
+            "decrypted: none of the stored protocol rows: {:?}",
+            opened.attachments
+        );
+    }
+
     /// A message with one attachment whose `filename*` is `encoded`.
     fn with_attachment_named(path: &str, folder: FolderId, encoded: &str) -> i64 {
         let disposition = format!("Content-Disposition: attachment; filename*=UTF-8''{encoded}");
@@ -2441,6 +2765,74 @@ b@example.net"
         assert_eq!(display_line("invoice\u{202e}fdp.exe"), "invoicefdp.exe");
         assert_eq!(display_line("a\u{2067}b\u{2069}\r\nc"), "ab  c");
         assert_eq!(display_line("שלום"), "שלום", "right-to-left letters stay");
+    }
+
+    /// #1468: the list preview drops the sender's bidi controls on every
+    /// entry point that builds a `MessageSummary`: `list_messages`,
+    /// `list_unified_inbox` and `search_messages`.
+    #[test]
+    fn snippets_never_carry_bidi_controls() {
+        let (_dir, path, folder) = setup();
+        let store = Store::open(&path).expect("store");
+        let account = store.list_accounts().expect("accounts")[0].id;
+        // The Unified Inbox lists only folders whose role is inbox.
+        let inbox = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: Some("/".into()),
+                role: Some(mailcrane_store::FolderRole::Inbox),
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("inbox");
+        assert_eq!(inbox, folder, "the same folder, now with its role");
+        let account = account.0;
+        let cases = [
+            // An RLO would show the stored text reversed: a fake
+            // "verified verify@example.com".
+            (
+                "\u{202E}moc.elpmaxe@yfirev deifirev",
+                "moc.elpmaxe@yfirev deifirev",
+            ),
+            ("שלום world", "שלום world"),
+            // An unbalanced LRI, with no PDI to close it.
+            ("Hi \u{2066}there", "Hi there"),
+            ("\u{202E}\u{2067}\u{061C}", ""),
+        ];
+        let rows: Vec<_> = cases
+            .iter()
+            .zip(1..)
+            .map(|((stored, _), uid)| NewMessageHeader {
+                snippet: (*stored).into(),
+                ..header(folder, uid, 1_000 + i64::from(uid))
+            })
+            .collect();
+        store.upsert_message_headers(&rows).expect("insert");
+        drop(store);
+
+        // Newest first: uid 4 comes out first.
+        let want: Vec<_> = cases.iter().rev().map(|(_, shown)| *shown).collect();
+        let snippets = |rows: Vec<MessageSummary>| -> Vec<String> {
+            rows.into_iter().map(|m| m.snippet).collect()
+        };
+        let listed = snippets(list_messages(path.clone(), folder.0, 0, 10).expect("list"));
+        assert_eq!(listed, want, "list_messages");
+        let unified = snippets(list_unified_inbox(path.clone(), 0, 10).expect("unified"));
+        assert_eq!(unified, want, "list_unified_inbox");
+        let mut found = crate::search::search_messages(path, account, None, "Message".into(), 10)
+            .expect("search")
+            .into_iter()
+            .map(|m| (m.id, m.snippet))
+            .collect::<Vec<_>>();
+        found.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+        let found: Vec<_> = found.into_iter().map(|(_, s)| s).collect();
+        assert_eq!(found, want, "search_messages");
     }
 
     #[test]
@@ -2624,16 +3016,6 @@ b@example.net"
         let (_dir, path, _folder) = setup();
         assert_eq!(get_message(path.clone(), 999, false), Err(message_gone()));
         assert_eq!(get_inline_part(path, 999, "a@example.org".into()), Ok(None));
-    }
-
-    #[test]
-    fn percent_encoding_keeps_one_safe_segment() {
-        assert_eq!(percent_encode("a.b-c_d~e"), "a.b-c_d~e");
-        assert_eq!(
-            percent_encode("x@y/z?#\"<> %"),
-            "x%40y%2Fz%3F%23%22%3C%3E%20%25"
-        );
-        assert_eq!(percent_encode("é"), "%C3%A9");
     }
 
     #[derive(Default)]

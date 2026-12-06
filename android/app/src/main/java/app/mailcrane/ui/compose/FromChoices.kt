@@ -3,6 +3,8 @@ package app.mailcrane.ui.compose
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ComposeIdentity
 import app.mailcrane.core.IdentitySummary
+import app.mailcrane.ui.text.addressLabel
+import app.mailcrane.ui.text.ltrIsolate
 
 /**
  * One line of compose's From picker (#1661): an account's own address, or one of a JMAP account's identities
@@ -12,17 +14,17 @@ data class FromChoice(
     val accountId: Long,
     /** The identity to send as; null for the account's own address (an IMAP account, or JMAP with none stored). */
     val identity: ComposeIdentity?,
-    /** What the line shows: `Name <email>`, or the address alone. */
+    /** What the line shows: `Name <email>`, or the address alone, with bidi isolates (#1449). */
     val label: String,
     /** The account the line is under, shown above its identities when there is more than one account. */
     val group: String,
 )
 
-/** `Name <email>`, or the address alone when there is no name. */
+/** `Name <email>`, or the address alone when there is no name; each part isolated (#1449). */
 internal fun nameAndAddress(
     name: String,
     email: String,
-): String = if (name.isBlank()) email else "$name <$email>"
+): String = addressLabel(name, email)
 
 internal fun accountLabel(account: AccountSummary): String = nameAndAddress(account.displayName, account.email)
 
@@ -82,7 +84,7 @@ internal fun selectedFromOf(
     choices.firstOrNull { it.accountId == fromAccountId && same(it.identity, identity) }?.let { return it }
     val account = accounts.firstOrNull { it.id == fromAccountId } ?: return null
     val group = accountLabel(account)
-    return FromChoice(account.id, identity, identity?.email ?: group, group)
+    return FromChoice(account.id, identity, identity?.email?.let(::ltrIsolate) ?: group, group)
 }
 
 /**

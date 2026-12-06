@@ -61,7 +61,7 @@ class ComposeContentTest {
         show(ComposeUiState(accounts = one, fromAccountId = 1, to = RecipientFieldState(chips = listOf(invalid))))
         compose.onNodeWithContentDescription("Send").assertIsNotEnabled()
         // Invalid chips are announced as such, not only coloured.
-        compose.onNodeWithContentDescription("nope, not a valid email address").assertIsDisplayed()
+        compose.onNodeWithContentDescription("\u2068nope\u2069, not a valid email address").assertIsDisplayed()
     }
 
     @Test
@@ -89,7 +89,8 @@ class ComposeContentTest {
         val two = one + AccountSummary(2, "ann@example.net", "")
         show(ComposeUiState(accounts = two, fromAccountId = 2, showCcBcc = true))
         compose.onNodeWithText("From").assertIsDisplayed()
-        compose.onNodeWithText("ann@example.net").assertIsDisplayed()
+        // The address between U+2066 and U+2069 (an LTR isolate), as the From line shows it (#1449).
+        compose.onNodeWithText("\u2066ann@example.net\u2069").assertIsDisplayed()
         compose.onNodeWithText("Bcc").assertIsDisplayed()
     }
 
@@ -215,17 +216,20 @@ class ComposeContentTest {
         val limit = size(MAX_ATTACHMENT_BYTES)
         compose.onNodeWithText("3 files weren’t attached", substring = true).assertIsDisplayed()
         val exact = Formatter.formatFileSize(context, 35_300_000)
-        val huge = context.getString(R.string.compose_attach_refused_size, "huge.bin", exact, limit)
+        val huge = context.getString(R.string.compose_attach_refused_size, "\u2068huge.bin\u2069", exact, limit)
         compose.onNodeWithText(huge, substring = true).assertIsDisplayed()
         assertTrue(huge, "35.30 MB" in huge && "35 MB at most" in huge)
         compose
             .onNodeWithText(
-                context.getString(R.string.compose_attach_refused_large, "stream.bin", limit),
+                context.getString(R.string.compose_attach_refused_large, "\u2068stream.bin\u2069", limit),
                 substring = true,
             ).assertIsDisplayed()
+        // Each name between U+2068 and U+2069 (bidi isolates), as the notice shows it (#1449).
         compose
-            .onNodeWithText(context.getString(R.string.compose_attach_refused_unreadable, "gone.txt"), substring = true)
-            .assertIsDisplayed()
+            .onNodeWithText(
+                context.getString(R.string.compose_attach_refused_unreadable, "\u2068gone.txt\u2069"),
+                substring = true,
+            ).assertIsDisplayed()
         // Read out by TalkBack when it appears.
         compose
             .onNode(
