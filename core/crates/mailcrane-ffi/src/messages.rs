@@ -570,7 +570,8 @@ pub struct MessageDetail {
     pub crypto: Option<crate::crypto_status::CryptoStatus>,
     /// Row id of its account: the one its folder belongs to, which an
     /// all-accounts search may not share with the screen it opened from
-    /// (#1068). 0 only if the folder is gone.
+    /// (#1068). 0 if the folder is gone or can't be read: the app then uses
+    /// its screen's account.
     #[uniffi(default = 0)]
     pub account_id: i64,
 }

@@ -585,6 +585,8 @@ class MessageViewModel
             _confirmForGood.value = null
             if (id != messageId || leaving) return
             leaving = true
+            // Its account, read now: a reload while the core is asked may leave the state Loading (#1790 review).
+            val account = accountOf(accountId)
             viewModelScope.launch {
                 val folder = (_state.value as? MessageState.Ready)?.message?.folderId ?: 0L
                 val stillForGood =
@@ -602,7 +604,7 @@ class MessageViewModel
                 if (stillForGood) {
                     act(MessageAction.Delete, close = { MessageEffect.Left(it) })
                 } else {
-                    actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
+                    actWithUndo(MessageAction.Delete, SwipeAction.DELETE, account)
                 }
             }
         }

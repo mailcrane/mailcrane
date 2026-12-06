@@ -364,7 +364,11 @@ private class FakeMessageCore(
     /** The re-check fails with this. */
     var countFailure: ActionFailure? = null
 
+    /** Runs inside each count, while the view model waits for it (#1790 review). */
+    var duringCount: () -> Unit = {}
+
     override suspend fun countDeletedForGood(selection: BulkSelection): Int {
+        duringCount()
         countFailure?.let { throw it }
         return if (inTrash) selection.messageIds.size else 0
     }
@@ -1348,6 +1352,34 @@ class MessageViewModelTest {
             vm.archive(ACCOUNT)
             assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertTrue("no message shown by then", vm.state.value !is MessageState.Ready)
+            assertEquals(9L, handOff.pending.value?.accountId)
+        }
+
+    @Test
+    fun aConfirmedDeleteThatIsNoLongerForGoodKeepsTheAccountWhenTheScreenReloadsMeanwhile() =
+        runTest {
+            // #1790 review: confirmed "Delete for good?", but a sync moved the message out of Trash, so it takes
+            // the undoable path; a reload while the core is asked leaves no message shown by the time it hands the
+            // Undo over. The account was read before.
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 9L
+                    inTrash = true
+                }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            core.inTrash = false
+            core.duringCount = {
+                core.duringCount = {}
+                core.rowDropped = true
+                vm.load()
+            }
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertTrue("no message shown by then", vm.state.value !is MessageState.Ready)
+            assertEquals(listOf(MessageAction.Delete to true), core.swiped)
             assertEquals(9L, handOff.pending.value?.accountId)
         }
 
