@@ -46,4 +46,11 @@ class ColourChipTextTest {
         val one = NO_FILTERS.copy(labels = listOf(ColourFlag.LATER))
         assertEquals(R.string.colour_flag_later to null, colourChipText(one))
     }
+
+    @Test
+    fun aCountThatDisagreesWithTheListedColoursFollowsTheList() {
+        // #1778 review: one colour listed is one dot, so the text names it, whatever the count says.
+        val filters = NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 2u, labels = listOf(ColourFlag.WORK))
+        assertEquals(R.string.colour_flag_work to null, colourChipText(filters))
+    }
 }

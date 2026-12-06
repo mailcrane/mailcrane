@@ -1,6 +1,8 @@
 package app.mailcrane.ui.search
 
 import android.app.Application
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.hasContentDescription
@@ -79,8 +81,15 @@ class ColourChipTest {
         // Voice Access finds a control by its visible text, so the name must contain it (WCAG 2.5.3).
         show(chosen(ColourFlag.WORK, ColourFlag.LATER))
         val shown = context.getString(R.string.search_chip_colours, 2)
-        assertTrue(described(ColourFlag.WORK, ColourFlag.LATER).startsWith(shown))
-        chip.assert(hasContentDescription(shown, substring = true))
+        // The node's own name, not the test's idea of it (#1778 review).
+        val spoken =
+            chip
+                .fetchSemanticsNode()
+                .config
+                .getOrNull(SemanticsProperties.ContentDescription)
+                .orEmpty()
+                .joinToString(" ")
+        assertTrue("\"$spoken\" starts with \"$shown\"", spoken.startsWith(shown))
     }
 
     @Test
