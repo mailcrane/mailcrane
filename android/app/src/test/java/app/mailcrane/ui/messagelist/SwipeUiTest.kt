@@ -341,7 +341,9 @@ class SwipeUiTest {
             assertTrue("frame $it: the row is back on screen", shown.isEmpty())
         }
         state = state.copy(threads = state.threads.filter { it.threadId != 2L })
-        compose.mainClock.advanceTimeBy(1_000)
+        // The list takes the item out once its exit animation ends; let it run to the end.
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
         compose.onNodeWithText("Subject 2", useUnmergedTree = true).assertDoesNotExist()
         assertEquals("the action ran once", listOf(2L to SwipeAction.ARCHIVE), swiped)
     }
@@ -382,16 +384,27 @@ class SwipeUiTest {
             .onAllNodes(subjectNode("Subject 2"), useUnmergedTree = true)
             .onFirst()
             .performTouchInput { swipeLeft() }
-        compose.mainClock.advanceTimeBy(1_000)
+        // Each step lets the row's effects see the new state before the clock moves on: jumping the clock
+        // past the timeout straight after a change tested the test's timing, not the row.
+        step(1_000)
         assertEquals(listOf(2L to SwipeAction.ARCHIVE), threadSwipes)
         state = state.copy(deleteForGoodThread = 2)
-        compose.mainClock.advanceTimeBy(1_000)
+        step(1_000)
         state = state.copy(threads = listOf(two.copy(messageCount = 1u)))
-        compose.mainClock.advanceTimeBy(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
+        step(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
         assertTrue("away while asked", shownLeft("Subject 2") < start - 100f)
         state = state.copy(deleteForGoodThread = null)
-        compose.mainClock.advanceTimeBy(1_000)
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
         assertEquals("back after Cancel", start, shownLeft("Subject 2"), 1f)
+    }
+
+    /** A frame, then [millis] more, with the UI brought up to date after each. */
+    private fun step(millis: Long) {
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(millis)
+        compose.waitForIdle()
     }
 
     /** A node of the row showing [subject], as a message row (text) or a conversation row (description). */
