@@ -47,7 +47,10 @@ fn an_empty_name_is_stored_and_a_missing_account_is_reported() -> R {
     let ann = store.insert_account(&account("Ann", "ann@example.org"))?;
 
     assert!(store.set_account_display_name(ann, "")?);
-    assert_eq!(store.get_account(ann)?.ok_or("ann")?.details.display_name, "");
+    assert_eq!(
+        store.get_account(ann)?.ok_or("ann")?.details.display_name,
+        ""
+    );
 
     assert!(!store.set_account_display_name(AccountId(999), "Nobody")?);
     Ok(())
@@ -58,7 +61,14 @@ fn a_local_account_can_be_renamed_too() -> R {
     let store = Store::open_in_memory()?;
     let local = store.insert_local_account(&account("Fixtures", "fixtures@example.org"))?;
     assert!(store.set_account_display_name(local, "Test mail")?);
-    assert_eq!(store.get_account(local)?.ok_or("local")?.details.display_name, "Test mail");
+    assert_eq!(
+        store
+            .get_account(local)?
+            .ok_or("local")?
+            .details
+            .display_name,
+        "Test mail"
+    );
     // Still local only.
     assert!(store.is_local_account(local)?);
     Ok(())

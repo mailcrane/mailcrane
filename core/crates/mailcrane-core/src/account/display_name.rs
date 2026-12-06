@@ -74,7 +74,13 @@ mod tests {
 
     #[test]
     fn control_characters_are_refused_inside_the_name() {
-        for bad in ["Ann\r\nBcc: x@example.net", "Ann\nB", "Ann\tB", "Ann\u{0}B", "A\u{7f}"] {
+        for bad in [
+            "Ann\r\nBcc: x@example.net",
+            "Ann\nB",
+            "Ann\tB",
+            "Ann\u{0}B",
+            "A\u{7f}",
+        ] {
             assert_eq!(
                 clean_display_name(bad),
                 Err(DisplayNameError::InvalidCharacters),

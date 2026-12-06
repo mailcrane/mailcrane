@@ -60,7 +60,11 @@ fn from(raw: &[u8]) -> Vec<(Option<String>, String)> {
 }
 
 fn from_of_new_mail(store: &Store, account: AccountId) -> Vec<(Option<String>, String)> {
-    from(&build_for_sending(store, &draft(account)).expect("built").raw)
+    from(
+        &build_for_sending(store, &draft(account))
+            .expect("built")
+            .raw,
+    )
 }
 
 fn named(name: &str) -> Vec<(Option<String>, String)> {
@@ -142,6 +146,9 @@ fn a_refused_name_changes_nothing() {
     assert_eq!(from_of_new_mail(&store, account), named("Ann"));
     // 256 characters is the limit, and fits.
     let longest = "a".repeat(256);
-    assert_eq!(set_display_name(&store, account, &longest), Ok(longest.clone()));
+    assert_eq!(
+        set_display_name(&store, account, &longest),
+        Ok(longest.clone())
+    );
     assert_eq!(from_of_new_mail(&store, account), named(&longest));
 }
