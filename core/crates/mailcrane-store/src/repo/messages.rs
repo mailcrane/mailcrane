@@ -1,7 +1,7 @@
 use super::{narrow, unread_moving_into, HAS_QUEUED_OP};
 use crate::{
-    BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewAttachment,
-    NewMessageHeader, RemoteApplied, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
+    BodyFiles, BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewMessageHeader,
+    RemoteApplied, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
 };
 use rusqlite::{params, OptionalExtension, Row};
 
@@ -654,7 +654,8 @@ impl Store {
     }
 
     /// Like [`Store::store_body`], and in the same transaction sets the
-    /// snippet and `has_attachments` and replaces the message's attachment
+    /// snippet and `has_attachments` (whether the reader lists a file,
+    /// [`BodyFiles::listed`], #1405) and replaces the message's attachment
     /// metadata. `attachments` is `None` for a body that couldn't be
     /// parsed: its attachment list is unknown, so `has_attachments`, the
     /// list and the searchable names stay as they were. Returns whether the
@@ -665,13 +666,13 @@ impl Store {
         raw: &[u8],
         fetched_at: i64,
         snippet: &str,
-        attachments: Option<&[NewAttachment]>,
+        attachments: Option<BodyFiles<'_>>,
     ) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
         let n = tx.execute(
             "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
              has_attachments = coalesce(?3, has_attachments) WHERE id = ?1",
-            params![id.0, snippet, attachments.map(|a| !a.is_empty())],
+            params![id.0, snippet, attachments.map(|a| a.listed)],
         )?;
         if n == 0 {
             return Ok(false);
@@ -694,7 +695,7 @@ impl Store {
         body: &FetchedBody<'_>,
     ) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
-        let has_attachments = body.attachments.map(|a| !a.is_empty());
+        let has_attachments = body.attachments.map(|a| a.listed);
         let n = match identity {
             RowIdentity::Imap {
                 folder,
@@ -968,7 +969,7 @@ fn write_body_parts(
     id: MessageId,
     raw: &[u8],
     fetched_at: i64,
-    attachments: Option<&[NewAttachment]>,
+    attachments: Option<BodyFiles<'_>>,
 ) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO message_bodies (message_id, raw, fetched_at) VALUES (?1,?2,?3) \
@@ -976,7 +977,10 @@ fn write_body_parts(
          fetched_at = excluded.fetched_at",
         params![id.0, raw, fetched_at],
     )?;
-    let Some(attachments) = attachments else {
+    let Some(BodyFiles {
+        parts: attachments, ..
+    }) = attachments
+    else {
         return Ok(());
     };
     tx.execute(

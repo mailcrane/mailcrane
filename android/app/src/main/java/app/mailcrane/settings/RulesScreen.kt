@@ -89,6 +89,8 @@ import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
+import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.outlinedButtonBorder
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -562,7 +564,7 @@ internal fun RunConfirmDialog(
         onDismissRequest = onCancel,
         title = { Text(stringResource(R.string.rules_run_confirm_title)) },
         text = {
-            Text(pluralStringResource(R.plurals.rules_run_confirm_body, run.count, run.ruleName, run.count))
+            Text(pluralStringResource(R.plurals.rules_run_confirm_body, run.count, isolate(run.ruleName), run.count))
         },
         confirmButton = {
             TextButton(onClick = onConfirm) { Text(stringResource(R.string.rules_run_confirm)) }
@@ -674,7 +676,15 @@ internal fun RulesList(
         AlertDialog(
             onDismissRequest = { confirmSwitch = false },
             title = { Text(stringResource(R.string.rules_switch_title)) },
-            text = { Text(stringResource(R.string.rules_switch_body, notice.scriptName, notice.accountEmail)) },
+            text = {
+                val body =
+                    stringResource(
+                        R.string.rules_switch_body,
+                        isolate(notice.scriptName),
+                        ltrIsolate(notice.accountEmail),
+                    )
+                Text(body)
+            },
             confirmButton = {
                 TextButton(onClick = {
                     confirmSwitch = false
@@ -751,7 +761,7 @@ internal fun RulesList(
                             // Turned off because its folder was removed (#323).
                             rule.missingFolder?.let { folder ->
                                 Text(
-                                    text = stringResource(R.string.rules_missing_folder, folder),
+                                    text = stringResource(R.string.rules_missing_folder, isolate(folder)),
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.testTag("rule-missing-folder-${rule.id}"),
                                 )
@@ -760,7 +770,7 @@ internal fun RulesList(
                             // other actions still run; the user picks a real folder.
                             virtualTarget(rule, state.folders)?.let { folder ->
                                 Text(
-                                    text = stringResource(R.string.rules_virtual_target, folderName(folder)),
+                                    text = stringResource(R.string.rules_virtual_target, isolate(folderName(folder))),
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.testTag("rule-virtual-target-${rule.id}"),
                                 )
@@ -831,7 +841,7 @@ private fun ServerRulesNoticeRow(
                 if (notice.switchRequested) {
                     stringResource(R.string.rules_switch_pending)
                 } else {
-                    stringResource(R.string.rules_other_script, notice.scriptName)
+                    stringResource(R.string.rules_other_script, isolate(notice.scriptName))
                 },
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f),

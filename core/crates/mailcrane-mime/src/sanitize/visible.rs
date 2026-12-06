@@ -13,8 +13,14 @@
 //! - letters collapsed by `letter-spacing` at or below -3px or -0.3em;
 //! - a first line pushed out by `text-indent` at or beyond 100px or 5em;
 //! - content moved out of sight by `vertical-align` or a negative margin of
-//!   100px or 5em or more, or pushed right by a left margin past
-//!   `MAX_REACHABLE_PX` (#1114), where nobody scrolls.
+//!   100px or 5em or more, or pushed right or down past `MAX_REACHABLE_PX`
+//!   (#1114, #1123), where nobody scrolls, by its element's or an ancestor's
+//!   left or top margin, padding or border (top only on a block-level box, a
+//!   border only with a style that draws it), `line-height` (also in `font`)
+//!   or `border-spacing` (on a table), the last declaration that sets each
+//!   (a shorthand included), at its own element's font (`em`; a unitless line height at the
+//!   largest font it is inherited down to), the largest plausible viewport
+//!   (`vw`) and a `%` of what it is a share of, as the sanitiser reads it.
 //!
 //! Whitespace has a lower bar, since a space the reader can't see joins the
 //! words on either side. It is also dropped in a font under 8px, under any
@@ -89,42 +95,45 @@ const CAN_HIDE: &[&str] = &[
     "margin",
     "margin-left",
     "margin-right",
+    // Far right or down (#1123).
+    "margin-top",
+    "padding",
+    "padding-top",
+    "padding-left",
+    "border",
+    "border-top",
+    "border-left",
+    "border-width",
+    "border-spacing",
+    "line-height",
 ];
 
 /// Allowed properties that can't hide text, with the reason in a word:
 /// sizes and overflow leave text spilling out visibly (`overflow` is never
 /// `hidden` or `clip`); `display` is never `none`; the rest only shape or
-/// align text that stays drawn.
+/// align text that stays drawn. A right or bottom margin, padding or border,
+/// and a size, move only what follows (#1118 review), which the sanitiser
+/// caps (`pulls_out_of_reach`; #1123).
 #[cfg(test)]
 const CANT_HIDE: &[&str] = &[
     "font-family",
     "font-style",
     "font-variant",
     "font-weight",
-    "line-height",
     "text-align",
     "text-decoration",
     "text-transform",
     "white-space",
     "direction",
-    "margin-top",
     "margin-bottom",
-    "padding",
-    "padding-top",
     "padding-right",
     "padding-bottom",
-    "padding-left",
-    "border",
-    "border-top",
     "border-right",
     "border-bottom",
-    "border-left",
     "border-color",
     "border-style",
-    "border-width",
     "border-radius",
     "border-collapse",
-    "border-spacing",
     "width",
     "height",
     "min-width",
@@ -329,6 +338,176 @@ fn margin_sides(v: &str) -> (Option<Len>, Option<Len>) {
     }
 }
 
+/// Where a length moves an element's own text (#1123).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    /// Right, inline: a left margin, padding or border.
+    Left,
+    /// Down: a top margin, padding or border, which moves nothing on a
+    /// plain inline element.
+    Top,
+    /// Down, between table cells: `border-spacing`, only on a table.
+    Table,
+    /// Down the line: `line-height`.
+    Line,
+}
+
+/// One length that moves an element's own text (#1123), under the longhand
+/// it sets (`padding-left` for the left side of `padding`), so a later
+/// declaration of that longhand or of a shorthand that resets it replaces it.
+#[derive(Clone, Debug)]
+struct Offset {
+    longhand: &'static str,
+    side: Side,
+    reach: super::Reach,
+}
+
+/// A length's longhand, side and reach.
+type OwnOffset = (&'static str, Side, super::Reach);
+
+/// The lengths in one declaration that move the element's own text right or
+/// down (#1123): the top and left sides of a `margin`, `padding` or
+/// `border-width` shorthand (by CSS's 1-to-4-value rule), the width in a
+/// `border`, `border-top` or `border-left`, the line height in `font`, and
+/// every length in `margin-top`, `margin-left`, `padding-top`,
+/// `padding-left`, `line-height` and `border-spacing`. A positive
+/// `letter-spacing` or `word-spacing` moves only what follows the first
+/// letter or word, so it's not one (#1716 review).
+fn own_text_offsets(name: &str, value: &str) -> Vec<OwnOffset> {
+    let all = |longhand, side| {
+        super::offset_lengths(name, value)
+            .into_iter()
+            .map(|r| (longhand, side, r))
+            .collect()
+    };
+    match name {
+        "margin" => top_and_left(value, ["margin-top", "margin-left"]),
+        "padding" => top_and_left(value, ["padding-top", "padding-left"]),
+        "border-width" => top_and_left(value, ["border-top-width", "border-left-width"]),
+        "margin-top" => all("margin-top", Side::Top),
+        "padding-top" => all("padding-top", Side::Top),
+        "border-top" => all("border-top-width", Side::Top),
+        "border" => {
+            let mut out: Vec<_> = all("border-top-width", Side::Top);
+            out.extend(all("border-left-width", Side::Left));
+            out
+        }
+        "margin-left" => all("margin-left", Side::Left),
+        "padding-left" => all("padding-left", Side::Left),
+        "border-left" => all("border-left-width", Side::Left),
+        "border-spacing" => all("border-spacing", Side::Table),
+        "line-height" => all("line-height", Side::Line),
+        "font" => super::offset_lengths(name, value)
+            .into_iter()
+            .filter(|r| r.role == super::Role::LineHeight)
+            .map(|r| ("line-height", Side::Line, r))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The longhands of [`own_text_offsets`] a declaration of `name` sets, all
+/// of them even when its value names no length (`margin-left:auto`, `font`
+/// without a line height, which resets it to `normal`; #1716 review).
+fn resets(name: &str) -> &'static [&'static str] {
+    match name {
+        "margin" => &["margin-top", "margin-left"],
+        "padding" => &["padding-top", "padding-left"],
+        "border-width" | "border" => &["border-top-width", "border-left-width"],
+        "margin-top" => &["margin-top"],
+        "padding-top" => &["padding-top"],
+        "border-top" => &["border-top-width"],
+        "margin-left" => &["margin-left"],
+        "padding-left" => &["padding-left"],
+        "border-left" => &["border-left-width"],
+        "border-spacing" => &["border-spacing"],
+        "line-height" | "font" => &["line-height"],
+        _ => &[],
+    }
+}
+
+/// `border-style`'s keywords.
+const BORDER_STYLES: &[&str] = &[
+    "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset",
+];
+
+/// Whether a declaration with no length in it is one a browser keeps (#1716
+/// review), so it replaces what came before: only keywords (and, in a
+/// `border`, colours) the property takes. Anything else is dropped and
+/// replaces nothing: wrongly taking it as kept would call text past reach
+/// visible.
+fn kept_without_lengths(name: &str, value: &str) -> bool {
+    let tokens: Vec<&str> = value
+        .split(is_css_space)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if let [only] = tokens.as_slice() {
+        if matches!(
+            *only,
+            "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+        ) {
+            return true;
+        }
+    }
+    let each =
+        |ok: &dyn Fn(&str) -> bool| (1..=4).contains(&tokens.len()) && tokens.iter().all(|t| ok(t));
+    let is_width = |t: &str| matches!(t, "thin" | "medium" | "thick");
+    match name {
+        "margin" => each(&|t| t == "auto"),
+        "margin-top" | "margin-left" => tokens == ["auto"],
+        "border-width" => each(&is_width),
+        "border" | "border-top" | "border-left" => {
+            tokens.len() <= 3
+                && each(&|t| BORDER_STYLES.contains(&t) || is_width(t) || parse_colour(t).is_some())
+        }
+        "line-height" => tokens == ["normal"],
+        "font" => font_shorthand_size(value).is_some(),
+        _ => false,
+    }
+}
+
+/// The top and left sides of a box shorthand: 1 to 4 sides, each a length or
+/// a keyword (`auto`, `thin`...), split as the tokenizer splits them, under
+/// the `longhands` they set. Anything else, or more than 4, and a browser
+/// drops it: nothing.
+fn top_and_left(v: &str, longhands: [&'static str; 2]) -> Vec<OwnOffset> {
+    let (top, left) = top_and_left_of(v, |c| match c {
+        Component::Dimension(d) => Some(d.clone()),
+        _ => None,
+    });
+    let reach = |longhand, side, d: Dimension| {
+        (
+            longhand,
+            side,
+            super::Reach {
+                role: super::Role::Offset,
+                d,
+            },
+        )
+    };
+    top.map(|d| reach(longhands[0], Side::Top, d))
+        .into_iter()
+        .chain(left.map(|d| reach(longhands[1], Side::Left, d)))
+        .collect()
+}
+
+/// The top and left values of a 1-to-4-value box shorthand, each read by
+/// `read`; none when it isn't one.
+fn top_and_left_of<T: Clone>(
+    v: &str,
+    read: impl Fn(&Component) -> Option<T>,
+) -> (Option<T>, Option<T>) {
+    let Some(components) = components(v, &[]) else {
+        return (None, None);
+    };
+    let sides: Vec<Option<T>> = components.iter().map(read).collect();
+    match sides.as_slice() {
+        [all] => (all.clone(), all.clone()),
+        [top, left] | [top, left, _] | [top, _, _, left] => (top.clone(), left.clone()),
+        _ => (None, None),
+    }
+}
+
 /// One open element and the inline styles of its that matter here.
 #[derive(Debug, Default)]
 struct Frame {
@@ -342,9 +521,20 @@ struct Frame {
     vertical_align: Option<Len>,
     margin_left: Option<Len>,
     margin_right: Option<Len>,
-    /// `display:inline|inline-block|table-cell` or `float:left|right`: it
-    /// sits beside what's around it instead of starting a new line.
-    inline_level: bool,
+    /// Lengths that move this element's own text right or down (#1123): the
+    /// left and top sides of its margin, padding and border, `line-height`
+    /// and `border-spacing`. A later declaration that sets the same longhand
+    /// replaces an earlier one's (#1716 review).
+    reach: Vec<Offset>,
+    /// Whether the top and left borders have a style that draws them (not
+    /// `none`, the default, or `hidden`): a border without one is 0 wide
+    /// (#1716 review).
+    border_drawn: [bool; 2],
+    /// Its `display`, the last one declared.
+    display: Option<String>,
+    /// `float:left|right`: block-level whatever its `display` (#1716 review),
+    /// and beside what's around it.
+    floated: bool,
     /// The font size here, in px, inherited down the stack and set when the
     /// frame is pushed (#1530); not yet clamped at 0, as in the fold it
     /// replaced.
@@ -380,6 +570,21 @@ impl Frame {
             let name = trim_css(name).to_ascii_lowercase();
             let value = trim_css(split_important(trim_css(value)).0).to_ascii_lowercase();
             let value = value.as_str();
+            let offsets = own_text_offsets(&name, value);
+            let kept = !offsets.is_empty() || kept_without_lengths(&name, value);
+            if kept {
+                // The last declaration of a longhand wins, as in a browser, and a shorthand sets
+                // all of its longhands, to their initial values when it doesn't name them.
+                let reset = resets(&name);
+                self.reach.retain(|o| !reset.contains(&o.longhand));
+                self.reach
+                    .extend(offsets.into_iter().map(|(longhand, side, reach)| Offset {
+                        longhand,
+                        side,
+                        reach,
+                    }));
+            }
+            self.read_border_style(&name, value, kept);
             match name.as_str() {
                 "font-size" => self.font = parse_font_size(value).or(self.font),
                 "font" => self.font = font_shorthand_size(value).or(self.font),
@@ -398,13 +603,89 @@ impl Frame {
                 }
                 "margin-left" => self.margin_left = parse_len(value).or(self.margin_left),
                 "margin-right" => self.margin_right = parse_len(value).or(self.margin_right),
-                "display" => {
-                    self.inline_level = matches!(value, "inline" | "inline-block" | "table-cell");
+                "display" => self.display = Some(value.to_owned()),
+                "float" if matches!(value, "left" | "right" | "none") => {
+                    self.floated = value != "none"
                 }
-                "float" if matches!(value, "left" | "right") => self.inline_level = true,
                 _ => {}
             }
         }
+    }
+
+    /// Whether the top and left borders are drawn, from `border-style` and the
+    /// `border` shorthands, which reset the style to `none` when they name
+    /// none (#1716 review). `kept`: a browser keeps the declaration.
+    fn read_border_style(&mut self, name: &str, value: &str, kept: bool) {
+        let drawn = |t: &str| BORDER_STYLES.contains(&t) && !matches!(t, "none" | "hidden");
+        let named = || value.split(is_css_space).any(drawn);
+        match name {
+            "border-style" => {
+                let (top, left) = top_and_left_of(value, |c| match c {
+                    Component::Ident(s) if BORDER_STYLES.contains(&s.as_str()) => {
+                        Some(drawn(s.as_str()))
+                    }
+                    _ => None,
+                });
+                if let (Some(top), Some(left)) = (top, left) {
+                    self.border_drawn = [top, left];
+                }
+            }
+            "border" if kept => self.border_drawn = [named(); 2],
+            "border-top" if kept => self.border_drawn[0] = named(),
+            "border-left" if kept => self.border_drawn[1] = named(),
+            _ => {}
+        }
+    }
+
+    /// It sits beside what's around it instead of starting a new line:
+    /// `display:inline|inline-block|table-cell` or `float:left|right`.
+    fn inline_level(&self) -> bool {
+        self.floated
+            || self
+                .display
+                .as_deref()
+                .is_some_and(|d| matches!(d, "inline" | "inline-block" | "table-cell"))
+    }
+
+    /// Whether a top margin, padding or border moves its text down (#1123
+    /// self-review): a float always (#1716 review), else by its `display`,
+    /// else a [`BLOCK`] element; not on a plain inline element.
+    fn boxed(&self) -> bool {
+        self.floated
+            || self
+                .display
+                .as_deref()
+                .map_or_else(|| BLOCK.contains(&self.name.as_str()), |d| d != "inline")
+    }
+
+    /// Whether `border-spacing` applies: a `<table>`, or by its `display`
+    /// (`table`, `inline-table`; #1716 review).
+    fn is_table(&self) -> bool {
+        self.display.as_deref().map_or(self.name == "table", |d| {
+            matches!(d, "table" | "inline-table")
+        })
+    }
+
+    /// This element's font size in px, not below 0.
+    fn own_font_px(&self) -> f32 {
+        self.font_px.max(0.0)
+    }
+
+    /// Whether this offset moves the element's own text (#1123 self-review):
+    /// a top side only on a block-level box, `border-spacing` only on a
+    /// table, a border width only where its style draws it (#1716 review).
+    fn moves_text(&self, o: &Offset) -> bool {
+        let drawn = match o.longhand {
+            "border-top-width" => self.border_drawn[0],
+            "border-left-width" => self.border_drawn[1],
+            _ => true,
+        };
+        drawn
+            && match o.side {
+                Side::Top => self.boxed(),
+                Side::Table => self.is_table(),
+                Side::Left | Side::Line => true,
+            }
     }
 
     fn negative_margin(&self) -> bool {
@@ -535,20 +816,35 @@ impl Visibility {
             .rev()
             .find(|(_, f)| f.text_indent.is_some())
             .is_some_and(|(i, f)| {
-                i >= self.past_first_line && f.text_indent.is_some_and(|t| t.far(font_px))
+                // An `em` is the declaring element's (#1123): its computed length is inherited.
+                i >= self.past_first_line && f.text_indent.is_some_and(|t| t.far(f.own_font_px()))
             });
-        let moved_away = self.stack.iter().any(|f| {
-            f.vertical_align.is_some_and(|v| v.far(font_px))
+        let moved_away = self.stack.iter().enumerate().any(|(i, f)| {
+            let own = f.own_font_px();
+            // A unitless line height is inherited as a multiple: the largest font from here
+            // down sets it (#1123 self-review).
+            let largest_below = || {
+                self.stack
+                    .get(i..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(Frame::own_font_px)
+                    .fold(own, f32::max)
+            };
+            f.vertical_align.is_some_and(|v| v.far(own))
                 || [f.margin_left, f.margin_right]
                     .iter()
                     .flatten()
-                    .any(|m| m.px(font_px) < 0.0 && m.far(font_px))
-                // A left margin past reach pushes the element's own text right, where nobody
-                // scrolls (#1114); a right margin moves only what follows it (left-to-right text,
-                // #1118 review).
-                || f
-                    .margin_left
-                    .is_some_and(|m| m.px(font_px) > super::policy::MAX_REACHABLE_PX)
+                    .any(|m| m.px(own) < 0.0 && m.far(own))
+                // Past reach right or down, where nobody scrolls (#1114, #1123); a right margin
+                // moves only what follows it (left-to-right text, #1118 review). At the largest
+                // plausible viewport, as the sanitiser caps it.
+                || f.reach.iter().filter(|o| f.moves_text(o)).any(|o| {
+                    let font = if o.reach.is_factor() { largest_below() } else { own };
+                    o.reach
+                        .px(o.longhand, font)
+                        .is_some_and(|px| px > super::policy::MAX_REACHABLE_PX)
+                })
         });
         let collapsed = letter.is_some_and(|l| l.px(font_px) <= -3.0 || l.em(font_px) <= -0.3);
         let hidden = font_px < TINY_FONT_PX
@@ -624,7 +920,7 @@ pub(super) fn push_break(out: &mut String) {
 fn breaks_line(frame: &Frame) -> bool {
     frame.name == "br"
         || (BLOCK.contains(&frame.name.as_str())
-            && !frame.inline_level
+            && !frame.inline_level()
             && !matches!(frame.name.as_str(), "td" | "th"))
 }
 
@@ -1037,7 +1333,7 @@ mod tests {
             let (left, right) = margin_sides(&v);
             let negative = [left, right].into_iter().flatten().any(|l| l.px(DEFAULT_FONT_PX) < 0.0);
             if negative {
-                prop_assert!(super::super::pulls_out_of_reach("margin", &v), "{:?}", v);
+                prop_assert!(super::super::pulls_out_of_reach("margin", &v, super::super::policy::REACH_FONT_PX), "{:?}", v);
             }
         }
 
@@ -1203,5 +1499,232 @@ mod tests {
         // A space too narrow to see.
         assert_eq!(visible(&[("span", "word-spacing:-1em")], " "), "");
         assert_eq!(visible(&[("span", "font-size:6px")], " x "), "x");
+    }
+
+    /// #1123: text pushed past reach right or down by anything that moves it, not only a left
+    /// margin, at the declaring element's own font and the largest plausible viewport.
+    #[test]
+    fn text_pushed_past_reach_by_any_offset_is_hidden() {
+        // Every wrong case is listed, not just the first.
+        let mut wrong = Vec::new();
+        for html in [
+            &[("p", "padding-left:20000px")][..],
+            &[("p", "padding:0 0 0 20000px")],
+            &[("p", "padding:20000px 0 0")],
+            &[("p", "margin-top:20000px")],
+            &[("p", "border-left:20000px solid")],
+            &[("p", "border-top:solid #9999ff 20000px")],
+            &[("p", "border-width:0 0 0 20000px;border-style:solid")],
+            &[("table", "border-spacing:20000px"), ("td", "")],
+            &[("p", "line-height:20000px")],
+            &[("p", "font-size:96px;line-height:105")],
+            // Item 3: the spec's example, read at its own font (12,000 px).
+            &[("span", "font-size:200px;padding-left:60em")],
+            // An ancestor's `em` is its own font's, not the innermost one's.
+            &[
+                ("div", "font-size:200px;margin-left:60em"),
+                ("span", "font-size:16px"),
+            ],
+            &[
+                ("div", "font-size:50px;text-indent:3em"),
+                ("span", "font-size:10px"),
+            ],
+            &[("p", "margin-left:800vw")],
+            &[("p", "padding-left:1000svw")],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[("p", "padding-left:9000px")][..],
+            &[("p", "padding:10px 20px")],
+            &[("p", "margin-right:20000px")],
+            &[("p", "padding-right:20000px")],
+            &[("p", "padding:0 20000px 20000px 0")],
+            &[("p", "border:2px solid #9999ff")],
+            &[("p", "line-height:1.5")],
+            &[("p", "letter-spacing:2px")],
+            &[
+                ("div", "font-size:10px;margin-left:60em"),
+                ("span", "font-size:200px"),
+            ],
+            &[("p", "margin-left:700vw")],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1123 self-review: each offset read as a browser reads it. The line
+    /// height in `font`; a unitless line height at the font it's inherited
+    /// down to; `lh` and a `%` at what they are; only the last declaration of
+    /// a property; no top side on a plain inline element; `border-spacing`
+    /// only on a table.
+    #[test]
+    fn reach_reads_each_offset_as_a_browser_does() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[("p", "font:200px/60 a")][..],
+            &[("div", "line-height:60"), ("span", "font-size:200px")],
+            &[("p", "line-height:9000px;padding-left:100lh")],
+            &[("div", "width:9000px"), ("p", "padding-left:500%")],
+            &[("p", "font-size:200px;line-height:6000%")],
+            &[("span", "display:block;font-size:200px;margin-top:60em")],
+            &[("p", "padding-left:0;padding-left:20000px")],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[("p", "font:16px/60 a")][..],
+            &[("div", "line-height:60"), ("span", "font-size:16px")],
+            &[("p", "padding-left:1lh")],
+            &[("p", "padding-left:100%")],
+            &[("span", "font-size:200px;margin-top:60em")],
+            &[("a", "padding:20000px 0 0")],
+            &[("p", "font-size:200px;padding-left:60em;padding-left:0")],
+            &[("p", "border-spacing:20000px")],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1716 review: a declaration replaces every longhand it sets, a
+    /// shorthand's and a keyword's included, and one a browser drops
+    /// replaces nothing.
+    #[test]
+    fn a_later_declaration_replaces_every_offset_it_sets() {
+        let mut wrong = Vec::new();
+        for html in [
+            // The review's example: 2em at an inherited 9000px font, then the left side reset.
+            &[
+                ("div", "font-size:9000px"),
+                ("p", "padding:0 0 0 2em;padding-left:0"),
+            ][..],
+            &[("p", "padding-left:20000px;padding:0")],
+            &[("p", "margin-left:20000px;margin-left:auto")],
+            &[("p", "margin:20000px;margin:auto")],
+            &[("p", "margin-top:20000px;margin:0 auto")],
+            &[("p", "border-left:20000px solid;border:none")],
+            &[(
+                "p",
+                "border-width:20000px;border-style:solid;border-width:thin",
+            )],
+            &[("p", "line-height:20000px;line-height:normal")],
+            // `font` resets the line height to `normal` when it names none.
+            &[("p", "line-height:20000px;font:16px a")],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        for html in [
+            // Dropped by a browser, so the length before stands.
+            &[("p", "padding-left:20000px;padding-left:wide")][..],
+            &[("p", "margin-left:20000px;margin-left:auto auto")],
+            &[("p", "line-height:20000px;line-height:tall")],
+            &[("p", "border-left:20000px solid;border:wide")],
+            // A longhand after its shorthand replaces only its own side.
+            &[("p", "padding:20000px 0 0;padding-left:0")],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1716 review: a border is 0 wide unless its style draws it, as a
+    /// browser computes it; `border`, `border-top` and `border-left` reset the
+    /// style they don't name to `none`.
+    #[test]
+    fn a_border_moves_text_only_when_drawn() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[("p", "border-width:0 0 0 20000px")][..],
+            &[("p", "border-left:20000px")],
+            &[("p", "border-left:20000px none")],
+            &[("p", "border-left:20000px hidden")],
+            &[("p", "border-style:solid;border:20000px")],
+            &[("p", "border-left:20000px solid;border-style:none")],
+            &[("p", "border-style:solid none;border-width:0 0 0 20000px")],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        for html in [
+            &[("p", "border-style:solid;border-width:0 0 0 20000px")][..],
+            &[("p", "border-style:none solid;border-width:0 0 0 20000px")],
+            &[(
+                "p",
+                "border-style:none none none dotted;border-left-width:0;border-width:0 0 0 20000px",
+            )],
+            &[("p", "border:20000px double")],
+            &[("p", "border-top:groove 20000px")],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1716 review: a positive `letter-spacing` or `word-spacing` leaves the
+    /// first letter or word in place, so the text is still seen.
+    #[test]
+    fn positive_spacing_leaves_the_text_start_in_place() {
+        for html in [
+            &[("p", "letter-spacing:20000px")][..],
+            &[("p", "word-spacing:20000px")],
+            &[("span", "font-size:200px;letter-spacing:60em")],
+        ] {
+            assert_eq!(visible(html, "evil.example"), "evil.example", "{html:?}");
+        }
+    }
+
+    /// #1716 review: a float is block-level whatever its `display`, and
+    /// `border-spacing` applies to anything displayed as a table.
+    #[test]
+    fn floats_and_display_tables_are_read_as_a_browser_does() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[(
+                "span",
+                "float:left;display:inline;font-size:200px;margin-top:60em",
+            )][..],
+            &[("span", "display:inline;float:right;padding-top:20000px")],
+            &[
+                ("div", "display:table;border-spacing:20000px"),
+                ("span", ""),
+            ],
+            &[("span", "display:inline-table;border-spacing:20000px")],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[(
+                "span",
+                "float:left;float:none;display:inline;padding-top:20000px",
+            )][..],
+            &[
+                ("table", "display:block;border-spacing:20000px"),
+                ("td", ""),
+            ],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -269,7 +269,7 @@ class SetupStepsTest {
             }
         }
         compose
-            .onNodeWithText("Message from the server: Sign in at https://example.org/app-passwords")
+            .onNodeWithText("Message from the server: \u2068Sign in at https://example.org/app-passwords\u2069")
             .assertExists()
         // Not tappable: no link, no click.
         compose.onNodeWithTag("setup-server-message").assertHasNoClickAction()

@@ -9,6 +9,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.ui.text.ltrIsolate
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -69,7 +70,7 @@ internal fun StartViewContent(
                     is StartView.Account ->
                         stringResource(
                             R.string.start_view_account,
-                            accounts.firstOrNull { it.id == choice.accountId }?.email.orEmpty(),
+                            ltrIsolate(accounts.firstOrNull { it.id == choice.accountId }?.email.orEmpty()),
                         )
                 },
             )
