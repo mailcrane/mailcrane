@@ -81,6 +81,11 @@ pub enum ProtectError {
     /// (revoked, expired, or it can't sign or encrypt as asked).
     #[error("no usable OpenPGP key of your own for the sender's address")]
     NoOwnKey,
+    /// Signing was asked for a From that is an identity alias with no
+    /// signing key of its own. The account's key isn't used: its signature
+    /// would tie the alias to the account's address (#1677 decision).
+    #[error("the sender's address has no OpenPGP signing key of its own")]
+    NoKeyForAlias,
     /// The stored keys couldn't be read or unwrapped.
     #[error(transparent)]
     Pgp(#[from] PgpError),
@@ -225,9 +230,17 @@ pub fn protect(
         return Ok(None);
     }
     let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
+    // The key for From; for an identity address with none of its own (an
+    // alias, #1661), the account's. Encrypting only: signing doesn't fall
+    // back (below).
+    let account_own = super::autocrypt::own_address(store, account).ok().flatten();
     let own_for = |test: fn(&Usable) -> bool| {
         let fit: Vec<&Usable> = rows.iter().filter(|u| test(u)).collect();
-        newest_for(&fit, &draft.from.email, true)
+        newest_for(&fit, &draft.from.email, true).or_else(|| {
+            account_own
+                .as_deref()
+                .and_then(|own| newest_for(&fit, own, true))
+        })
     };
     // Unwraps the signing key, which may ask for the screen lock: only once everything else
     // that can refuse the send has been checked.
@@ -243,8 +256,21 @@ pub fn protect(
             None => Ok(None),
         }
     };
+    // Signing takes From's own key only, never the account's under an alias
+    // (#1677 decision): that is refused with its own error. Encrypting to
+    // self above may still use the account's key.
     let sign_row = if security.sign {
-        Some(own_for(|u| u.sign).ok_or(ProtectError::NoOwnKey)?)
+        let fit: Vec<&Usable> = rows.iter().filter(|u| u.sign).collect();
+        match newest_for(&fit, &draft.from.email, true) {
+            Some(row) => Some(row),
+            // Only an identity the server lists, other than the account's
+            // own address, is an alias (#1675 self-review): any other From
+            // simply has no key.
+            None if is_alias(store, account, account_own.as_deref(), &draft.from.email) => {
+                return Err(ProtectError::NoKeyForAlias);
+            }
+            None => return Err(ProtectError::NoOwnKey),
+        }
     } else {
         None
     };
@@ -258,10 +284,13 @@ pub fn protect(
     {
         None
     } else {
-        super::autocrypt::outgoing_header(store, account, now).unwrap_or_else(|e| {
-            tracing::debug!(error = %e, "no Autocrypt header on a protected message");
-            None
-        })
+        // From's own key only: never the account's under an alias (#1675 review).
+        super::autocrypt::outgoing_header(store, account, &draft.from.email, now).unwrap_or_else(
+            |e| {
+                tracing::debug!(error = %e, "no Autocrypt header on a protected message");
+                None
+            },
+        )
     };
     let parts_for = |draft: &OutgoingMessage| -> Result<_, ProtectError> {
         let mut parts = build_parts(draft)?;
@@ -408,12 +437,21 @@ pub fn protect(
 /// the draft on the device rather than upload it in the clear.
 pub fn encrypt_to_self(
     store: &Store,
+    account: AccountId,
     draft: &OutgoingMessage,
     now: i64,
 ) -> Result<Vec<u8>, ProtectError> {
     let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
     let fit: Vec<&Usable> = rows.iter().filter(|u| u.encrypt).collect();
-    let own = newest_for(&fit, &draft.from.email, true).ok_or(ProtectError::NoOwnKey)?;
+    // From's own key, else the account's (an identity alias, #1661).
+    let own = newest_for(&fit, &draft.from.email, true)
+        .or_else(|| {
+            super::autocrypt::own_address(store, account)
+                .ok()
+                .flatten()
+                .and_then(|own| newest_for(&fit, &own, true))
+        })
+        .ok_or(ProtectError::NoOwnKey)?;
     let mut parts = build_parts(draft)?;
     protect_subject(&mut parts);
     if parts.entity.len() > MAX_ENCRYPT_BYTES {
@@ -516,4 +554,17 @@ pub(super) fn newest_for<'r>(
 
 fn same_address(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Whether `from` is one of `account`'s identity aliases (#1661): an
+/// address a stored JMAP identity covers, other than the account's own.
+/// An unreadable list counts as none.
+fn is_alias(store: &Store, account: AccountId, account_own: Option<&str>, from: &str) -> bool {
+    if account_own.is_some_and(|own| same_address(own, from)) {
+        return false;
+    }
+    store.jmap_identities(account).is_ok_and(|list| {
+        list.iter()
+            .any(|i| crate::compose::identity::identity_covers(&i.email, from.trim()))
+    })
 }

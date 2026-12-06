@@ -88,6 +88,7 @@ pub fn error_code(error: &SendError) -> &'static str {
         SendError::RecipientsRejected { .. } => "recipients_rejected",
         SendError::MissingKeys { .. } => "missing_keys",
         SendError::NoOwnKey => "no_own_key",
+        SendError::NoKeyForAlias => "no_key_for_alias",
         SendError::KeyUnavailable => "key_unavailable",
         SendError::Refused { temporary: true } => "refused_temporary",
         SendError::Refused { temporary: false } => "refused",
@@ -183,6 +184,26 @@ fn insert(
     // Every compose field but the attachments, which are in `raw` with a
     // forward's original ones (#975). Encrypted: no plaintext at rest.
     let mut fields = crate::drafts::text_fields_of_compose(draft);
+    // The identity it is sent as (#1661): the one the build settled on,
+    // which a send checks against the server's list again. A From chosen
+    // without an id (no identities stored yet, or a server copy's From)
+    // keeps its address, so Undo and Edit don't fall back to the account's
+    // (#1680 review).
+    let from = built.envelope.from.clone();
+    match &built.identity_id {
+        Some(id) => {
+            fields.identity_id = Some(id.clone());
+            fields.identity_email = Some(from);
+        }
+        None => {
+            let kept = draft
+                .identity
+                .as_ref()
+                .filter(|c| c.email.eq_ignore_ascii_case(&from));
+            fields.identity_id = kept.map(|c| c.identity_id.clone());
+            fields.identity_email = kept.map(|_| from);
+        }
+    }
     if encrypted {
         fields.body = String::new();
         fields.rich_json = None;
@@ -278,7 +299,8 @@ pub fn prepare(
                 },
                 message.raw,
             )
-            .with_bcc(bcc, before),
+            .with_bcc(bcc, before)
+            .with_identity(message.fields.identity_id),
         )),
         // Recorded as a send that failed this way: a sign-out (#766) keeps it
         // queued with the reason, not as an attempt; a temporary error (no

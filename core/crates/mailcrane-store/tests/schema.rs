@@ -38,6 +38,9 @@ fn every_table_and_index_exists() -> R {
             "invite_replies",
             // JMAP (M3-04).
             "jmap_emails",
+            // JMAP identities (#1661).
+            "jmap_identities",
+            "jmap_identity_state",
             "jmap_mailboxes",
             // JMAP push subscriptions (M4-27).
             "jmap_push_subscriptions",
@@ -134,7 +137,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 54);
+    assert_eq!(store.schema_version()?, 55);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -145,7 +148,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 54);
+    assert_eq!(store.schema_version()?, 55);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

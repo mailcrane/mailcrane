@@ -164,9 +164,73 @@ struct State {
     /// Mailbox changes made elsewhere; the Mailbox state string is
     /// `mb-state-<1 + this>` (#1431).
     mailbox_changes: u64,
+    /// The identities (RFC 8621 §6), as JSON objects.
+    identities: Vec<Value>,
+    /// The Identity state number; the state string is `i<version>`.
+    identity_version: u64,
+    /// Identity changes: (version it led to, id, what).
+    identity_log: Vec<(u64, String, Change)>,
+    /// `Identity/changes` from a state older than this is
+    /// `cannotCalculateChanges`.
+    identity_log_from: u64,
+    /// The session leaves out the submission capability (#1661).
+    no_submission: bool,
+    /// `Identity/get` answers with an empty `state`, as a server that
+    /// can't give one might (#1680 review).
+    blank_identity_state: bool,
+}
+
+/// The identity every fake server starts with.
+fn alice_identity() -> Value {
+    json!({"id": "id-1", "name": "Alice", "email": "alice@example.org", "replyTo": null,
+        "bcc": null, "textSignature": "", "htmlSignature": "", "mayDelete": false})
 }
 
 impl State {
+    fn identity_state(&self) -> String {
+        format!("i{}", self.identity_version)
+    }
+    fn bump_identity(&mut self, change: Change, id: &str) {
+        self.identity_version += 1;
+        self.identity_log
+            .push((self.identity_version, id.to_owned(), change));
+    }
+    /// `Identity/changes` arguments since `since` (RFC 8620 §5.2), or
+    /// `None` for `cannotCalculateChanges`.
+    fn identity_changes_since(&self, since: &str) -> Option<Value> {
+        let n: u64 = since.strip_prefix('i')?.parse().ok()?;
+        if n > self.identity_version || n < self.identity_log_from {
+            return None;
+        }
+        let (mut created, mut updated, mut destroyed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut seen: Vec<&str> = Vec::new();
+        for (_, id, _) in self.identity_log.iter().filter(|(v, _, _)| *v > n) {
+            if seen.contains(&id.as_str()) {
+                continue;
+            }
+            seen.push(id);
+            let kinds: Vec<Change> = self
+                .identity_log
+                .iter()
+                .filter(|(v, i, _)| *v > n && i == id)
+                .map(|(_, _, c)| *c)
+                .collect();
+            match (
+                kinds.contains(&Change::Created),
+                kinds.contains(&Change::Destroyed),
+            ) {
+                (true, true) => {}
+                (true, false) => created.push(id.clone()),
+                (false, true) => destroyed.push(id.clone()),
+                (false, false) => updated.push(id.clone()),
+            }
+        }
+        Some(json!({
+            "accountId": "A1", "oldState": since, "newState": self.identity_state(),
+            "hasMoreChanges": false,
+            "created": created, "updated": updated, "destroyed": destroyed
+        }))
+    }
     fn mailbox_state(&self) -> String {
         format!("mb-state-{}", self.mailbox_changes.saturating_add(1))
     }
@@ -215,6 +279,28 @@ impl State {
             "hasMoreChanges": false,
             "created": created, "updated": updated, "destroyed": destroyed
         }))
+    }
+    /// RFC 8620 §7.1: tells every verified subscription that asked for
+    /// `kind` that it changed (Email, as before #1661, goes to all).
+    fn push_state_change(&mut self, kind: &str) {
+        let new_state = match kind {
+            "Identity" => self.identity_state(),
+            _ => self.email_state(),
+        };
+        let body =
+            json!({"@type": "StateChange", "changed": {"A1": {kind: new_state}}}).to_string();
+        let urls: Vec<String> = self
+            .push_subscriptions
+            .iter()
+            .filter(|p| p.verified && (kind == "Email" || p.types.iter().any(|t| t == kind)))
+            .map(|p| p.url.clone())
+            .collect();
+        for url in urls {
+            self.pushes.push(FakePush {
+                url,
+                body: body.clone(),
+            });
+        }
     }
     fn next_id(&mut self, prefix: &str) -> String {
         self.next += 1;
@@ -380,6 +466,9 @@ impl FakeJmapBuilder {
                 })
                 .collect(),
             version: 1,
+            identities: vec![alice_identity()],
+            identity_version: 1,
+            identity_log_from: 1,
             refuse_submissions: self
                 .faults
                 .iter()
@@ -565,22 +654,7 @@ impl FakeJmap {
             from: e.from,
         });
         state.bump(Change::Created, &e.id);
-        // RFC 8620 §7.1: tell every verified subscription.
-        let body =
-            json!({"@type": "StateChange", "changed": {"A1": {"Email": state.email_state()}}})
-                .to_string();
-        let urls: Vec<String> = state
-            .push_subscriptions
-            .iter()
-            .filter(|p| p.verified)
-            .map(|p| p.url.clone())
-            .collect();
-        for url in urls {
-            state.pushes.push(FakePush {
-                url,
-                body: body.clone(),
-            });
-        }
+        state.push_state_change("Email");
     }
 
     /// The push subscriptions as they are now.
@@ -695,7 +769,8 @@ impl FakeJmap {
     }
 
     /// Advertises `maxObjectsInGet` = `n` in the session and refuses a
-    /// larger `Email/get` with `requestTooLarge` (RFC 8620 §3.6.2).
+    /// larger `Email/get` or `Identity/get` with `requestTooLarge` (RFC 8620
+    /// §3.6.2).
     pub fn set_max_objects_in_get(&self, n: usize) {
         lock(&self.state).max_objects_in_get = Some(n);
     }
@@ -710,6 +785,69 @@ impl FakeJmap {
     /// `invalidArguments`, although RFC 8620 §5.1 allows it (#1325 review).
     pub fn refuse_empty_get(&self) {
         lock(&self.state).refuse_empty_get = true;
+    }
+
+    /// Adds an identity (a JSON object with at least `id` and `email`), as
+    /// if the user had made it in the provider's settings (#1661). An
+    /// identity with the same id is replaced and counts as updated.
+    pub fn put_identity(&self, identity: Value) {
+        let mut state = lock(&self.state);
+        let Some(id) = identity
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let change = match state
+            .identities
+            .iter_mut()
+            .find(|i| i.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        {
+            Some(old) => {
+                *old = identity;
+                Change::Updated
+            }
+            None => {
+                state.identities.push(identity);
+                Change::Created
+            }
+        };
+        state.bump_identity(change, &id);
+        state.push_state_change("Identity");
+    }
+
+    /// Removes an identity (#1661).
+    pub fn remove_identity(&self, id: &str) {
+        let mut state = lock(&self.state);
+        state
+            .identities
+            .retain(|i| i.get("id").and_then(Value::as_str) != Some(id));
+        state.bump_identity(Change::Destroyed, id);
+        state.push_state_change("Identity");
+    }
+
+    /// From now on, `Identity/changes` from any earlier state is
+    /// `cannotCalculateChanges` (RFC 8620 §5.2).
+    pub fn forget_identity_changes(&self) {
+        let mut state = lock(&self.state);
+        state.identity_log_from = state.identity_version;
+    }
+
+    /// The session leaves out the submission capability from now on, as a
+    /// read-only account's server would (#1661).
+    pub fn drop_submission(&self) {
+        lock(&self.state).no_submission = true;
+    }
+
+    /// From now on `Identity/get` gives an empty `state` (#1680 review).
+    pub fn blank_identity_state(&self) {
+        lock(&self.state).blank_identity_state = true;
+    }
+
+    /// The identity state string, `i<n>`.
+    pub fn identity_state(&self) -> String {
+        lock(&self.state).identity_state()
     }
 
     /// The submissions accepted so far.
@@ -825,17 +963,26 @@ fn authorized(value: Option<&str>, config: &Config) -> bool {
 fn session(config: &Config) -> String {
     let base = format!("https://{}:{}", config.session_host, config.port);
     let mut core_caps = json!({"maxSizeRequest": 10_000_000, "maxSizeUpload": 50_000_000});
-    if let Some(n) = lock(&config.state).max_objects_in_get {
+    let (max_get, no_submission) = {
+        let state = lock(&config.state);
+        (state.max_objects_in_get, state.no_submission)
+    };
+    if let Some(n) = max_get {
         core_caps["maxObjectsInGet"] = json!(n);
     }
+    let mut caps = json!({
+        "urn:ietf:params:jmap:core": core_caps,
+        "urn:ietf:params:jmap:mail": {},
+    });
+    let mut primary = json!({"urn:ietf:params:jmap:mail": "A1"});
+    if !no_submission {
+        caps[CAP_SUBMISSION] = json!({});
+        primary[CAP_SUBMISSION] = json!("A1");
+    }
     json!({
-        "capabilities": {
-            "urn:ietf:params:jmap:core": core_caps,
-            "urn:ietf:params:jmap:mail": {},
-            CAP_SUBMISSION: {}
-        },
+        "capabilities": caps,
         "accounts": {"A1": {"name": "alice@example.org", "isPersonal": true}},
-        "primaryAccounts": {"urn:ietf:params:jmap:mail": "A1", CAP_SUBMISSION: "A1"},
+        "primaryAccounts": primary,
         "username": "alice@example.org",
         "apiUrl": format!("{base}/api"),
         "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
@@ -1109,8 +1256,29 @@ fn submission_set(
                 not_created.insert(cid.clone(), json!({"type": "forbiddenToSend"}));
                 continue;
             }
+            // RFC 8621 §7.5: the identity must exist, and the envelope's
+            // From must be its address (or under its `*@domain`).
+            let known = state
+                .identities
+                .iter()
+                .find(|i| i.get("id").and_then(Value::as_str) == Some(identity))
+                .and_then(|i| i.get("email").and_then(Value::as_str))
+                .map(str::to_ascii_lowercase);
+            let from = mail_from.to_ascii_lowercase();
+            let allowed = known
+                .as_deref()
+                .is_some_and(|e| match e.strip_prefix("*@") {
+                    Some(domain) => from.rsplit_once('@').is_some_and(|(_, d)| d == domain),
+                    None => e == from,
+                });
+            // An unknown identity is `invalidProperties` below; a known one
+            // with another address is `forbiddenFrom`.
+            if email.is_some() && known.is_some() && !allowed {
+                not_created.insert(cid.clone(), json!({"type": "forbiddenFrom"}));
+                continue;
+            }
             match email {
-                Some(email_id) if identity == "id-1" && !rcpt_to.is_empty() => {
+                Some(email_id) if allowed && !rcpt_to.is_empty() => {
                     let sub_id = state.next_id("sub");
                     state.submissions.push(FakeSubmission {
                         id: sub_id.clone(),
@@ -1178,7 +1346,10 @@ fn method_responses(
     created_ids: &mut HashMap<String, String>,
 ) -> Vec<Value> {
     // RFC 8620 §3.6.2: a method from a capability not in `using` is unknown.
-    let needs_submission = matches!(name, "Identity/get" | "EmailSubmission/set");
+    let needs_submission = matches!(
+        name,
+        "Identity/get" | "Identity/changes" | "EmailSubmission/set"
+    );
     if needs_submission && !using.contains(&CAP_SUBMISSION) {
         return vec![json!(["error", {"type": "unknownMethod"}, id])];
     }
@@ -1200,10 +1371,63 @@ fn method_responses(
                 .collect();
             json!(["Mailbox/get", {"accountId": "A1", "state": state.mailbox_state(), "list": list, "notFound": []}, id])
         }
-        "Identity/get" => json!(["Identity/get", {
-            "accountId": "A1", "state": "i1", "notFound": [],
-            "list": [{"id": "id-1", "name": "Alice", "email": "alice@example.org", "mayDelete": false}]
-        }, id]),
+        "Identity/get" | "Identity/changes" if state.no_submission => {
+            json!(["error", {"type": "accountNotSupportedByMethod"}, id])
+        }
+        "Identity/get" => {
+            // RFC 8620 §5.1: `ids` null means every identity.
+            let wanted: Option<Vec<&str>> = args
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect());
+            // RFC 8620 §5.1: more ids than maxObjectsInGet is refused.
+            if let (Some(w), Some(n)) = (&wanted, state.max_objects_in_get) {
+                if w.len() > n {
+                    return vec![json!(["error", {"type": "requestTooLarge"}, id])];
+                }
+            }
+            let id_of = |i: &Value| {
+                i.get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let list: Vec<Value> = state
+                .identities
+                .iter()
+                .filter(|i| {
+                    wanted
+                        .as_ref()
+                        .is_none_or(|w| w.contains(&id_of(i).as_str()))
+                })
+                .cloned()
+                .collect();
+            let not_found: Vec<&str> = wanted
+                .iter()
+                .flatten()
+                .filter(|w| !state.identities.iter().any(|i| id_of(i) == **w))
+                .copied()
+                .collect();
+            let get_state = if state.blank_identity_state {
+                String::new()
+            } else {
+                state.identity_state()
+            };
+            json!(["Identity/get", {
+                "accountId": "A1", "state": get_state, "notFound": not_found,
+                "list": list
+            }, id])
+        }
+        "Identity/changes" => {
+            let since = args
+                .get("sinceState")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match state.identity_changes_since(since) {
+                Some(changes) => json!(["Identity/changes", changes, id]),
+                None => json!(["error", {"type": "cannotCalculateChanges"}, id]),
+            }
+        }
         "Email/query" if state.emails.is_empty() => {
             json!(["Email/query", {"ids": [], "position": 0, "total": 0}, id])
         }
@@ -1605,6 +1829,13 @@ fn push_set(state: &mut State, args: &Value, id: &str) -> Value {
                 continue;
             }
             sub.verified = true;
+        }
+        if let Some(types) = patch.get("types").and_then(Value::as_array) {
+            sub.types = types
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
         }
         let mut echo = Value::Null;
         if let Some(asked) = patch.get("expires").and_then(Value::as_str) {

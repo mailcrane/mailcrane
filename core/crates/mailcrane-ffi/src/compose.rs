@@ -212,6 +212,11 @@ pub struct ComposeDraft {
     /// (`send_via_outbox`, `enqueue_with_delay`, `schedule_message`).
     #[uniffi(default = None)]
     pub security: Option<ComposeSecurity>,
+    /// The JMAP identity to send as (#1661): from `prepare_reply` or
+    /// `default_identity`, or the user's pick in the From picker. `None`
+    /// sends from the account's address. Kept on a saved draft.
+    #[uniffi(default = None)]
+    pub identity: Option<crate::identities::ComposeIdentity>,
 }
 
 /// The OpenPGP choices for a message being sent (#527).
@@ -388,6 +393,7 @@ impl From<ComposeDraft> for core::ComposeDraft {
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
             security: d.security.map(Into::into).unwrap_or_default(),
+            identity: d.identity.map(Into::into),
         }
     }
 }
@@ -417,6 +423,7 @@ impl From<core::ComposeDraft> for ComposeDraft {
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
             security: d.security.any().then(|| d.security.into()),
+            identity: d.identity.map(Into::into),
         }
     }
 }
@@ -605,6 +612,11 @@ pub enum SendFailure {
     /// key wrap isn't installed yet).
     #[error("the key is unavailable")]
     KeyUnavailable,
+    /// Signing was asked for a From that is an identity alias with no
+    /// signing key of its own (#1677 decision): send it unsigned, or from the
+    /// account's address.
+    #[error("no signing key for this From address")]
+    NoKeyForAlias,
 }
 
 impl From<core::SendError> for SendFailure {
@@ -634,6 +646,7 @@ impl From<core::SendError> for SendFailure {
             E::Internal => Self::Internal,
             E::MissingKeys { addresses } => Self::MissingKeys { addresses },
             E::NoOwnKey => Self::NoOwnKey,
+            E::NoKeyForAlias => Self::NoKeyForAlias,
             E::KeyUnavailable => Self::KeyUnavailable,
         }
     }
@@ -729,7 +742,24 @@ mod tests {
             attachments: Vec::new(),
             forward_attachments_of: None,
             rich: None,
+            identity: None,
         }
+    }
+
+    /// The chosen identity crosses the boundary both ways, so a saved
+    /// draft and a send keep it (#1661).
+    #[test]
+    fn the_chosen_identity_survives_the_conversion() {
+        let chosen = crate::identities::ComposeIdentity {
+            identity_id: "id-admin".into(),
+            email: "admin@example.org".into(),
+        };
+        let d = ComposeDraft {
+            identity: Some(chosen.clone()),
+            ..draft(1)
+        };
+        let back = ComposeDraft::from(core::ComposeDraft::from(d));
+        assert_eq!(back.identity, Some(chosen));
     }
 
     #[test]

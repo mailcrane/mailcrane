@@ -10,7 +10,7 @@
 //!
 //! Push bodies come from the network through a third party (the Web Push
 //! service), so [`parse_push`] treats them as hostile: a size limit, and
-//! only the two object types this client acts on.
+//! only the two push object types this client acts on.
 
 use crate::http::{Auth, ClientConfig};
 use crate::request::{call_using, take, MethodCall};
@@ -24,7 +24,19 @@ pub const MAX_PUSH_BYTES: usize = 16 * 1024;
 
 /// The data types a subscription asks to be told about (RFC 8620 §7.2:
 /// `types`). Mailbox and Email cover new mail and moved or read mail.
-pub const PUSH_TYPES: [&str; 2] = ["Email", "Mailbox"];
+/// Identity keeps the From picker current (RFC 8621 §6, #1661).
+pub const PUSH_TYPES: [&str; 3] = ["Email", "Mailbox", "Identity"];
+
+/// The types to ask `session`'s server for: Identity only when it offers
+/// sending (`urn:ietf:params:jmap:submission`, RFC 8621 §1.3.2), so a
+/// server without identities never sees a type it doesn't know.
+pub fn push_types(session: &Session) -> &'static [&'static str] {
+    if session.submission {
+        &PUSH_TYPES
+    } else {
+        &PUSH_TYPES[..2]
+    }
+}
 
 /// Keys for encrypting pushes (RFC 8291, RFC 8620 §7.2 `keys`), both
 /// base64url without padding: the client's P-256 public key and its
@@ -53,7 +65,13 @@ pub enum PushObject {
         code: String,
     },
     /// Something changed in these accounts (RFC 8620 §7.1): sync them.
-    StateChange { account_ids: Vec<String> },
+    StateChange {
+        account_ids: Vec<String>,
+        /// The types that changed, per account, in the same order as
+        /// `account_ids` (#1661): `Identity` among them asks for the
+        /// identities to be read again. Only trusted to trigger a refresh.
+        changed_types: Vec<(String, Vec<String>)>,
+    },
 }
 
 /// Creates a subscription for `url` (RFC 8620 §7.2.1). `device_client_id`
@@ -75,7 +93,7 @@ pub async fn create_push_subscription(
     let mut sub = Map::new();
     sub.insert("deviceClientId".into(), json!(device_client_id));
     sub.insert("url".into(), json!(url));
-    sub.insert("types".into(), json!(PUSH_TYPES));
+    sub.insert("types".into(), json!(push_types(session)));
     if let Some(k) = keys {
         sub.insert("keys".into(), json!({"p256dh": k.p256dh, "auth": k.auth}));
     }
@@ -129,7 +147,10 @@ pub async fn refresh_push_subscription(
         auth,
         config,
         id,
-        json!({"expires": utc_date(expires)}),
+        // The types go along, so a subscription made before a type was
+        // added (Identity, #1661) asks for it from its next refresh
+        // (RFC 8620 §7.2: `types` may be updated).
+        json!({"expires": utc_date(expires), "types": push_types(session)}),
     )
     .await?;
     Ok(updated
@@ -186,12 +207,28 @@ pub fn parse_push(body: &[u8]) -> Result<PushObject, JmapError> {
                 .get("changed")
                 .and_then(Value::as_object)
                 .ok_or(JmapError::Malformed)?;
+            let accounts: Vec<(&String, &Value)> = changed
+                .iter()
+                .filter(|(k, _)| valid_id(k))
+                .take(64)
+                .collect();
             Ok(PushObject::StateChange {
-                account_ids: changed
-                    .keys()
-                    .filter(|k| valid_id(k))
-                    .take(64)
-                    .cloned()
+                account_ids: accounts.iter().map(|(k, _)| (*k).clone()).collect(),
+                changed_types: accounts
+                    .iter()
+                    .map(|(k, types)| {
+                        let names = types
+                            .as_object()
+                            .map(|o| {
+                                o.keys()
+                                    .filter(|t| valid_id(t) && t.len() <= 64)
+                                    .take(32)
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        ((*k).clone(), names)
+                    })
                     .collect(),
             })
         }
@@ -294,11 +331,44 @@ mod tests {
             })
         );
         let s = br#"{"@type":"StateChange","changed":{"A1":{"Email":"e2","Mailbox":"m9"},"A2":{"Email":"x"}}}"#;
-        let Ok(PushObject::StateChange { mut account_ids }) = parse_push(s) else {
+        let Ok(PushObject::StateChange {
+            mut account_ids,
+            changed_types,
+        }) = parse_push(s)
+        else {
             panic!("state change");
         };
         account_ids.sort();
         assert_eq!(account_ids, ["A1", "A2"]);
+        let a1 = changed_types
+            .iter()
+            .find(|(a, _)| a == "A1")
+            .map(|(_, t)| t);
+        assert_eq!(
+            a1.map(|t| t.contains(&"Mailbox".to_owned())),
+            Some(true),
+            "{changed_types:?}"
+        );
+    }
+
+    /// #1661: a push naming Identity says so for its account, so the
+    /// identities are read again.
+    #[test]
+    fn a_state_change_names_identity_among_its_types() {
+        assert!(PUSH_TYPES.contains(&"Identity"));
+        let s = br#"{"@type":"StateChange","changed":{"A1":{"Identity":"i2"},"A2":{"Email":"x"}}}"#;
+        let Ok(PushObject::StateChange { changed_types, .. }) = parse_push(s) else {
+            panic!("state change");
+        };
+        let types = |acc: &str| {
+            changed_types
+                .iter()
+                .find(|(a, _)| a == acc)
+                .map(|(_, t)| t.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(types("A1"), ["Identity"]);
+        assert_eq!(types("A2"), ["Email"]);
     }
 
     #[test]

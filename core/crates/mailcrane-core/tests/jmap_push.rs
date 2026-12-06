@@ -128,7 +128,7 @@ async fn a_subscription_is_created_with_keys_and_verified() {
     let subs = s.server.push_subscriptions();
     assert_eq!(subs.len(), 1);
     assert_eq!(subs[0].url, URL);
-    assert_eq!(subs[0].types, ["Email", "Mailbox"]);
+    assert_eq!(subs[0].types, ["Email", "Mailbox", "Identity"]);
     assert_eq!(
         subs[0].keys,
         Some(("BPublicKeyExample".into(), "authSecretExample".into()))
@@ -138,6 +138,12 @@ async fn a_subscription_is_created_with_keys_and_verified() {
         Some(utc_date(NOW + LIFETIME).as_str())
     );
     assert!(!subs[0].verified);
+
+    // #1661 review: a server that can't send has no identities to push.
+    let mut s = setup().await;
+    s.session.submission = false;
+    s.register(&target(URL), NOW).await.expect("register");
+    assert_eq!(s.server.push_subscriptions()[0].types, ["Email", "Mailbox"]);
     // Waiting for the verification: nothing sent again.
     assert_eq!(
         s.register(&target(URL), NOW + 60).await.expect("again"),
@@ -172,7 +178,8 @@ async fn a_subscription_is_created_with_keys_and_verified() {
     assert_eq!(
         parse_push(pushes[0].body.as_bytes()),
         Ok(PushObject::StateChange {
-            account_ids: vec!["A1".into()]
+            account_ids: vec!["A1".into()],
+            changed_types: vec![("A1".into(), vec!["Email".into()])],
         })
     );
     // And with nothing to do, registering again sends nothing.

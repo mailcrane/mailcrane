@@ -263,7 +263,7 @@ const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, schedule_mode, priority, rich_json, draft_message_id, draft_server_folder_id, \
-    draft_server_uid, encrypted, pgp_sign, pgp_encrypt";
+    draft_server_uid, encrypted, pgp_sign, pgp_encrypt, identity_id, identity_email";
 
 /// Every column of `outbox`, which `outbox_deleted` holds too (#1364): a
 /// deleted message moves there and back with nothing lost. A column added
@@ -272,7 +272,8 @@ const MOVED_COLS: &str = "id, account_id, raw, envelope_from, envelope_to, messa
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, copy_next_attempt_at, schedule_mode, priority, rich_json, draft_message_id, \
-    draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, pgp_encrypt";
+    draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, pgp_encrypt, identity_id, \
+    identity_email";
 
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
@@ -301,6 +302,8 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
                 sign: r.get(30)?,
                 encrypt: r.get(31)?,
             },
+            identity_id: r.get(32)?,
+            identity_email: r.get(33)?,
         },
         state: OutboxState::parse(&r.get::<_, String>(13)?)?,
         attempts: narrow(r.get(14)?, "attempts")?,
@@ -428,9 +431,9 @@ fn insert_row(
              to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, \
              next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json, \
              draft_message_id, draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, \
-             pgp_encrypt) \
+             pgp_encrypt, identity_id, identity_email) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             m.account_id.0,
             m.raw,
@@ -455,7 +458,9 @@ fn insert_row(
             m.draft_server_copy.map(|c| c.uid),
             encrypted,
             f.security.sign,
-            f.security.encrypt
+            f.security.encrypt,
+            f.identity_id,
+            f.identity_email
         ],
     )?;
     Ok(OutboxId(conn.last_insert_rowid()))
