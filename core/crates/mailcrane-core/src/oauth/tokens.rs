@@ -3,7 +3,7 @@
 //! their expiry, refreshed 5 minutes early.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::flow::{refresh, Tokens};
@@ -52,6 +52,75 @@ struct Inner {
     /// are AUTOINCREMENT and never reused (migration 0026), so one never
     /// blocks a later account. A few bytes per removed account.
     removed: HashSet<(String, i64)>,
+    /// One refresh at a time per account (#1639): the lock a refresh holds
+    /// from reading the refresh token to saving the answer. Only accounts
+    /// with a refresh out or waiting have one: the last to finish takes it
+    /// out again ([`Flight`]), so the map stays as small as the refreshes
+    /// running. A removal leaves it: a refresh still out must keep the
+    /// account's one lock until it finishes.
+    flights: HashMap<(String, i64), FlightLock>,
+}
+
+/// One account's refresh lock. It holds why the last refresh failed, for the
+/// callers that waited for it (#1639 review): they take that answer instead
+/// of each trying again in turn, one timeout after another.
+type FlightLock = Arc<tokio::sync::Mutex<Option<OAuthError>>>;
+
+/// The right to refresh one account's token, held by one
+/// [`TokenCache::access_token`] at a time (#1639). Released when dropped,
+/// also when the call is cancelled or fails, so a waiter never waits for
+/// ever.
+struct Flight<'a> {
+    cache: &'a TokenCache,
+    key: (String, i64),
+    lock: FlightLock,
+    guard: Option<tokio::sync::OwnedMutexGuard<Option<OAuthError>>>,
+}
+
+impl Flight<'_> {
+    /// Why the refresh this caller waited for failed, if it did.
+    fn earlier_failure(&self) -> Option<OAuthError> {
+        self.guard.as_ref().and_then(|failure| (**failure).clone())
+    }
+
+    /// Leaves `failure` for the callers waiting behind this one.
+    fn failed(&mut self, failure: OAuthError) {
+        if let Some(kept) = self.guard.as_mut() {
+            **kept = Some(failure);
+        }
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        // Released first, so the next caller can go on.
+        self.guard.take();
+        let mut inner = self.cache.lock();
+        // Nobody else holds or waits for it (the map and this one are the
+        // only owners; new owners only clone it under this lock), so the
+        // map doesn't keep it.
+        let unused = Arc::strong_count(&self.lock) == 2
+            && inner
+                .flights
+                .get(&self.key)
+                .is_some_and(|kept| Arc::ptr_eq(kept, &self.lock));
+        // A waiter cancelled while it waits drops its own `Flight` (built
+        // before the wait), so it takes the entry out too when it's last.
+        if unused {
+            inner.flights.remove(&self.key);
+        }
+    }
+}
+
+/// Whether two secrets are equal, taking the same time whichever byte
+/// differs (only the length shows), so the comparison can't be timed to
+/// guess a stored refresh token (#1639).
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
 }
 
 impl std::fmt::Debug for TokenCache {
@@ -137,9 +206,18 @@ impl TokenCache {
 
     /// A usable access token for `account`: the cached one if it's good for
     /// more than 5 minutes, otherwise a fresh one from the refresh token in
-    /// `secrets`. `ReauthRequired` if there is no refresh token or the
-    /// provider no longer accepts it (the stored one is then deleted), or the
-    /// account was removed while the refresh was out ([`TokenCache::save`]).
+    /// `secrets`. `ReauthRequired` if there is no refresh token, or the
+    /// provider no longer accepts the stored one (it's then deleted, unless
+    /// the store couldn't be read to tell), or the account was removed while
+    /// the refresh was out ([`TokenCache::save`]). A refusal of a token that
+    /// was replaced meanwhile deletes nothing.
+    ///
+    /// One refresh per account at a time (#1639): a second caller waits for
+    /// the first and takes the token it saved. A provider that rotates
+    /// refresh tokens takes the old one back once it has answered, so two
+    /// refreshes with the same one would have the second refused, and the
+    /// account signed out. Other accounts, and the same account ID in another
+    /// database, don't wait.
     #[allow(clippy::too_many_arguments)]
     pub async fn access_token(
         &self,
@@ -151,27 +229,126 @@ impl TokenCache {
         extra_roots: &[Vec<u8>],
         timeout: Duration,
     ) -> Result<AccessToken, OAuthError> {
-        if let Some((token, expires_at)) = self.lock().tokens.get(&(scope.to_owned(), account)) {
-            if expires_at.saturating_sub(EARLY_SECS) > now {
-                return Ok(token.clone());
-            }
+        let key = (scope.to_owned(), account);
+        if let Some(token) = self.fresh(&key, now) {
+            return Ok(token);
         }
-        let stored = secrets
-            .get(&SecretKey::oauth_refresh_token(account))
-            .map_err(|_| OAuthError::Storage)?
-            .ok_or(OAuthError::ReauthRequired)?;
-        let refresh_token = std::str::from_utf8(stored.expose())
-            .map_err(|_| OAuthError::ReauthRequired)?
-            .to_owned();
-        match refresh(provider, &refresh_token, extra_roots, timeout).await {
-            Ok(tokens) => self.save(secrets, scope, account, &tokens, now),
-            Err(OAuthError::ReauthRequired) => {
+        // The caller ahead makes at most two requests of `timeout` each; one
+        // that is never finished nor dropped doesn't hold this one for ever.
+        let Ok(mut flight) =
+            tokio::time::timeout(timeout.saturating_mul(3), self.flight(key.clone())).await
+        else {
+            return Err(OAuthError::Network);
+        };
+        // Refreshed by the caller this one waited for.
+        if let Some(token) = self.fresh(&key, now) {
+            return Ok(token);
+        }
+        // Or that caller failed (an outage, say): so does this one, at once.
+        if let Some(failure) = flight.earlier_failure() {
+            return Err(failure);
+        }
+        // Removed while this one waited: it keeps nothing (#1508), and needn't ask.
+        if self.lock().removed.contains(&key) {
+            return Err(OAuthError::ReauthRequired);
+        }
+        let result = self
+            .refresh_held(secrets, scope, account, provider, now, extra_roots, timeout)
+            .await;
+        match &result {
+            // Each waiter checks the stored token again itself.
+            Ok(_) | Err(OAuthError::ReauthRequired) => {}
+            Err(failure) => flight.failed(failure.clone()),
+        }
+        result
+    }
+
+    /// [`TokenCache::access_token`]'s read, refresh and save, with the
+    /// account's flight held.
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_held(
+        &self,
+        secrets: &dyn SecretStore,
+        scope: &str,
+        account: i64,
+        provider: &OAuthProvider,
+        now: i64,
+        extra_roots: &[Vec<u8>],
+        timeout: Duration,
+    ) -> Result<AccessToken, OAuthError> {
+        let key = (scope.to_owned(), account);
+        let mut sent = stored_refresh_token(secrets, account)?.ok_or(OAuthError::ReauthRequired)?;
+        // A refused token that is no longer the stored one gives way to the
+        // stored one, once.
+        for _ in 0..2 {
+            match refresh(provider, &sent, extra_roots, timeout).await {
+                Ok(tokens) => return self.save(secrets, scope, account, &tokens, now),
+                Err(OAuthError::ReauthRequired) => {}
+                Err(e) => return Err(e),
+            }
+            let Ok(now_stored) = stored_refresh_token(secrets, account) else {
+                // Refused, and the store can't say whether the refused token
+                // is still the stored one: nothing is deleted, but the account
+                // is asked to sign in, as before #1639 (#1639 review).
                 self.forget(scope, account);
-                let _ = secrets.delete(&SecretKey::oauth_refresh_token(account));
-                Err(OAuthError::ReauthRequired)
+                return Err(OAuthError::ReauthRequired);
+            };
+            match now_stored {
+                // Still the refused one: it's dead. Deleted, so the app asks
+                // once, not on every sync. (A save between this read and the
+                // delete is a sign-in racing a refusal; the store can't
+                // compare and delete in one step.)
+                Some(stored) if same_secret(stored.as_bytes(), sent.as_bytes()) => {
+                    self.forget(scope, account);
+                    let _ = secrets.delete(&SecretKey::oauth_refresh_token(account));
+                    return Err(OAuthError::ReauthRequired);
+                }
+                None => {
+                    self.forget(scope, account);
+                    return Err(OAuthError::ReauthRequired);
+                }
+                // A newer one was saved meanwhile (a sign-in, or another
+                // process): the refusal was about the old one, so the newer
+                // one stays.
+                Some(newer) => {
+                    if let Some(token) = self.fresh(&key, now) {
+                        return Ok(token);
+                    }
+                    sent = newer;
+                }
             }
-            Err(e) => Err(e),
         }
+        // Refused twice, each time with a token replaced meanwhile: the
+        // stored one was never refused, so it stays, and the next try should
+        // work. A passing failure, not a sign-out (#1639 review).
+        Err(OAuthError::Network)
+    }
+
+    /// The cached access token for `key` if it's good for more than 5 minutes.
+    fn fresh(&self, key: &(String, i64), now: i64) -> Option<AccessToken> {
+        self.lock()
+            .tokens
+            .get(key)
+            .filter(|(_, expires_at)| expires_at.saturating_sub(EARLY_SECS) > now)
+            .map(|(token, _)| token.clone())
+    }
+
+    /// Waits for, then holds, the right to refresh `key`'s token.
+    ///
+    /// Keyed by database and account, as the spec for #1639 asks, so the same
+    /// account ID in another database doesn't wait. The refresh token is
+    /// keyed by account ID alone until #437, so two databases with the same
+    /// account ID can still race on it.
+    async fn flight(&self, key: (String, i64)) -> Flight<'_> {
+        let lock = self.lock().flights.entry(key.clone()).or_default().clone();
+        let mut flight = Flight {
+            cache: self,
+            key,
+            lock,
+            guard: None,
+        };
+        flight.guard = Some(flight.lock.clone().lock_owned().await);
+        flight
     }
 
     /// The cached access token for `account` if it hasn't expired, without
@@ -193,5 +370,36 @@ impl TokenCache {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// The account's stored refresh token, or `None` if there is none.
+/// `ReauthRequired` for one that isn't text (no provider would take it).
+fn stored_refresh_token(
+    secrets: &dyn SecretStore,
+    account: i64,
+) -> Result<Option<zeroize::Zeroizing<String>>, OAuthError> {
+    let Some(stored) = secrets
+        .get(&SecretKey::oauth_refresh_token(account))
+        .map_err(|_| OAuthError::Storage)?
+    else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(stored.expose()).map_err(|_| OAuthError::ReauthRequired)?;
+    Ok(Some(zeroize::Zeroizing::new(text.to_owned())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_secret;
+
+    #[test]
+    fn secrets_are_equal_only_byte_for_byte() {
+        assert!(same_secret(b"refresh-2", b"refresh-2"));
+        assert!(same_secret(b"", b""));
+        assert!(!same_secret(b"refresh-2", b"refresh-3"));
+        assert!(!same_secret(b"refresh-2", b"Refresh-2"));
+        assert!(!same_secret(b"refresh-2", b"refresh-22"));
+        assert!(!same_secret(b"refresh-2", b""));
     }
 }
