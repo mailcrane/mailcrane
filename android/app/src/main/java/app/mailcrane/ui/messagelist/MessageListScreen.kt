@@ -596,7 +596,7 @@ private fun Messages(
                                     left = swipe.left,
                                     a11yLabel = { swipeA11yLabel(it, message) },
                                     onSwipe = { swipe.onSwipe(message, it) },
-                                ) { swipeActions ->
+                                ) { actions ->
                                     MessageRow(
                                         message = message,
                                         now = now,
@@ -607,7 +607,7 @@ private fun Messages(
                                                 state,
                                                 selection,
                                                 onOpenMessage,
-                                                swipeActions,
+                                                actions,
                                             ),
                                         selecting = state.selecting,
                                         selected = message.id in state.selectedMessages,
@@ -651,12 +651,12 @@ private fun ThreadItem(
             left = swipe.left,
             a11yLabel = { swipeA11yLabel(it, single) },
             onSwipe = { swipe.onSwipe(single, it) },
-        ) { swipeActions ->
+        ) { actions ->
             MessageRow(
                 message = single,
                 now = now,
                 locale = locale,
-                modifier = Modifier.selectable(single.id, state, selection, onOpenMessage, swipeActions),
+                modifier = Modifier.selectable(single.id, state, selection, onOpenMessage, actions),
                 selecting = state.selecting,
                 selected = single.id in state.selectedMessages,
                 onAvatarClick = { selection.onToggleMessage(single.id) },
@@ -669,7 +669,7 @@ private fun ThreadItem(
             a11yLabel = { threadSwipeA11yLabel(it, thread) },
             onSwipe = { swipe.onSwipeThread(thread, it) },
             keepAway = { state.deleteForGoodThread == thread.threadId },
-        ) { swipeActions ->
+        ) { actions ->
             ThreadRow(
                 thread = thread,
                 newest = byId[thread.newestMessageId],
@@ -687,7 +687,7 @@ private fun ThreadItem(
                         RowTarget.Thread(thread.threadId),
                         state.selecting,
                         selection,
-                        swipeActions,
+                        actions,
                     ),
                 selecting = state.selecting,
                 selected = thread.threadId in state.selectedThreads,
@@ -874,25 +874,19 @@ internal fun SwipeableRow(
     val state = remember { SwipeToDismissBoxState(SwipeToDismissBoxValue.Settled, threshold) }
     val scope = rememberCoroutineScope()
     val resources = LocalResources.current
-    val actions =
+    // TalkBack's actions: (swipe direction, action, label). The same condition as a swipe's (onDismiss
+    // below): with onSwipeToward set, TalkBack never runs a mail action either (#594 review).
+    val offered =
         if (onSwipeToward != null) {
-            // The same condition as a swipe's (onDismiss below): with onSwipeToward set, TalkBack
-            // never runs a mail action either (#594 review).
             listOf(true to right, false to left)
                 .filter { it.second != SwipeAction.NONE }
                 .map { (startToEnd, action) ->
                     val label = directionLabel?.invoke(startToEnd) ?: resources.getString(a11yLabel(action))
-                    CustomAccessibilityAction(label) {
-                        onSwipeToward(startToEnd)
-                        true
-                    }
+                    Triple(startToEnd, action, label)
                 }
         } else {
             listOf(right, left).distinct().filter { it != SwipeAction.NONE }.map { action ->
-                CustomAccessibilityAction(resources.getString(a11yLabel(action))) {
-                    onSwipe(action)
-                    true
-                }
+                Triple(action == right, action, resources.getString(a11yLabel(action)))
             }
         }
     // SwipeToDismissBox keys its dismiss effect on this callback as well as on the settled value, so a
@@ -907,6 +901,18 @@ internal fun SwipeableRow(
     val currentRemovesRow by rememberUpdatedState(removesRow)
     val currentKeepAway by rememberUpdatedState(keepAway)
     val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
+    // Kept while the labels are, so [content] gets the same list and an unchanged row skips
+    // recomposing; each action calls the latest handler.
+    val actions =
+        remember(offered) {
+            offered.map { (startToEnd, action, label) ->
+                CustomAccessibilityAction(label) {
+                    val toward = currentOnSwipeToward
+                    if (toward != null) toward(startToEnd) else currentOnSwipe(action)
+                    true
+                }
+            }
+        }
     val onDismiss: (SwipeToDismissBoxValue) -> Unit =
         remember(state, scope) {
             { value ->

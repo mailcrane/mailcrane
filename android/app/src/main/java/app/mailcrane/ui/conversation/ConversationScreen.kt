@@ -534,12 +534,12 @@ fun ConversationContent(
                         a11yLabel = { swipeA11yLabel(it, message) },
                         onSwipe = { swipe.onSwipe(message, it) },
                         removesRow = ::conversationSwipeRemovesRow,
-                    ) { swipeActions ->
+                    ) { actions ->
                         MessageRow(
                             message = message,
                             now = now,
                             locale = locale,
-                            modifier = Modifier.clickable { onOpenMessage(message.id) }.swipeActions(swipeActions),
+                            modifier = Modifier.clickable { onOpenMessage(message.id) }.swipeActions(actions),
                             showAccount = false,
                             // Inside a conversation each message shows its time too (#399).
                             dateStyle = RowDateStyle.CONVERSATION,
