@@ -14,6 +14,7 @@ import app.mailcrane.core.MailServer
 import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SignInKind
 import app.mailcrane.ui.account.SetupError
+import app.mailcrane.ui.account.SetupFailure
 import app.mailcrane.ui.account.toSetupError
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -81,7 +82,7 @@ data class ServerEditState(
     val confirmingNewServer: Boolean = false,
     /** Asking before Back drops the edits (P7). */
     val confirmingDiscard: Boolean = false,
-    /** Saved since the form last opened: the page re-reads the details and says so. */
+    /** Saved since the form last opened or the page was left: the page re-reads the details and says so. */
     val saved: Boolean = false,
 ) {
     /** The incoming host differs from the saved one: a new mailbox, downloaded again. */
@@ -130,9 +131,19 @@ class ServerEditViewModel
         private val _state = MutableStateFlow(ServerEditState())
         val state: StateFlow<ServerEditState> = _state.asStateFlow()
 
-        /** Opens the form on [details]' servers, with an empty password. Only for an editable account. */
-        fun startEditing(details: AccountDetails) {
-            if (details.serversLocked() != null || _state.value.checking) return
+        /**
+         * The servers this view model last saved. Only it changes them, so they are newer than any details read
+         * before the page's refresh finished (#1747 review): a second edit starts from them, never from the old ones.
+         */
+        private var lastSaved: AccountDetails? = null
+
+        /**
+         * Opens the form on [given]'s servers (or the ones just saved), with an empty password. Only for an editable
+         * account.
+         */
+        fun startEditing(given: AccountDetails) {
+            if (given.serversLocked() != null || _state.value.checking) return
+            val details = lastSaved ?: given
             val out = details.outgoing ?: return
             _state.value =
                 ServerEditState(
@@ -172,13 +183,14 @@ class ServerEditViewModel
 
         /**
          * Back: closes the form, asking first when something was typed (P7). Returns whether the form handled it;
-         * false means the screen itself should close. During a check Back waits: the save may already be under way.
+         * false means the screen itself should close. During a check the screen closes too: the check finishes on its
+         * own, and its result shows when the page opens again.
          */
         fun onBack(): Boolean {
             val s = _state.value
             return when {
                 !s.editing -> false
-                s.checking -> true
+                s.checking -> false
                 s.changed -> {
                     _state.update { it.copy(confirmingDiscard = true) }
                     true
@@ -197,6 +209,9 @@ class ServerEditViewModel
             }
 
         fun keepEditing() = _state.update { it.copy(confirmingDiscard = false, confirmingNewServer = false) }
+
+        /** The page was left: the saved confirmation has been seen, and doesn't show on a later visit. */
+        fun leave() = _state.update { it.copy(saved = false) }
 
         /**
          * Check and save. A host change without a password is refused here before any connection (the core refuses
@@ -247,15 +262,24 @@ class ServerEditViewModel
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: AddAccountException.Invalid) {
+                        val shown = e.errors.filter { it.field in FORM_FIELDS }
                         _state.update { st ->
-                            st.copy(checking = false, fieldErrors = e.errors.associate { it.field to it.problem })
+                            st.copy(
+                                checking = false,
+                                fieldErrors = shown.associate { it.field to it.problem },
+                                // A stored detail the form doesn't show (an account added under older rules, #1747
+                                // review): said above the form, never a silent stop.
+                                error = if (shown.size < e.errors.size) SetupError(SetupFailure.UNEXPECTED) else null,
+                            )
                         }
                         return@withContext
                     } catch (e: Exception) {
                         _state.update { it.copy(checking = false, error = e.toSetupError()) }
                         return@withContext
                     }
-                    _state.update { ServerEditState(original = it.original, saved = true) }
+                    val saved = s.original?.copy(incoming = incoming, outgoing = outgoing)
+                    lastSaved = saved ?: lastSaved
+                    _state.update { ServerEditState(original = saved, saved = true) }
                 }
             }
         }
@@ -278,6 +302,9 @@ class ServerEditViewModel
 
         private fun digits(value: String) = value.filter { it.isDigit() }.take(5)
     }
+
+/** The fields the form shows; the core's errors on any other are a general error. */
+private val FORM_FIELDS = setOf(Field.IMAP_HOST, Field.IMAP_PORT, Field.SMTP_HOST, Field.SMTP_PORT, Field.PASSWORD)
 
 /** Ports that are empty or not a number reach the core as 0, which it reports as out of range. */
 private fun String.toPort(): UInt = toUIntOrNull() ?: 0u

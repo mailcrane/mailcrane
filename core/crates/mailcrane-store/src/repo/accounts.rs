@@ -131,8 +131,8 @@ impl Store {
     /// goes too, so none is ever used on the new one: a draft's uploaded
     /// copy (the draft is uploaded again), the Outbox's draft copy, and a
     /// snooze's half-done copy (the snooze starts again from the beginning).
-    /// The new-mail baseline is forgotten, so the first sync notifies
-    /// nothing; the server rules state goes, so Sieve is probed on the new
+    /// The new-mail baseline and the messages remembered by UID are
+    /// forgotten, so the first sync notifies nothing; the server rules state goes, so Sieve is probed on the new
     /// server; and the trusted authentication server name goes, as the new
     /// provider doesn't remove headers that carry the old one's.
     pub fn update_account_servers(
@@ -209,6 +209,14 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM notify_accounts WHERE account_id = ?1",
+                params![id.0],
+            )?;
+            // A message without a Message-ID is remembered by its folder and
+            // UID (`uid:<folder>:<uid>`): the folders keep their ids, so the
+            // new server's message under an old UID would never be notified.
+            tx.execute(
+                // Case-sensitive: `LIKE` would match a Message-ID `UID:…`.
+                "DELETE FROM notified WHERE account_id = ?1 AND substr(key, 1, 4) = 'uid:'",
                 params![id.0],
             )?;
             tx.execute(

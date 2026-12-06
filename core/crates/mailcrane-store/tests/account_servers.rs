@@ -328,3 +328,40 @@ fn a_new_incoming_server_forgets_every_uid_and_name_of_the_old_one() -> R {
     assert_eq!(f.store.get_provider_authserv_id(f.id)?, None);
     Ok(())
 }
+
+#[test]
+fn a_new_incoming_server_forgets_the_old_uid_keys() -> R {
+    // #1747 review: a message without a Message-ID is remembered by its
+    // folder and UID, which mean nothing on the new server.
+    let f = fixture()?;
+    let mut bare = header(f.inbox, 11);
+    bare.message_id_header = None;
+    f.store.upsert_message_header(&bare)?;
+    let taken = f
+        .store
+        .take_new_mail(f.id, f.inbox, "alice@example.org", 0, NOW, 10)?;
+    assert_eq!(taken.len(), 1);
+    assert_eq!(f.store.ack_new_mail(taken.iter().map(NewMail::ack_key))?, 1);
+    let mut new = account("alice");
+    new.imap_host = "mail.example.net".into();
+    assert!(f
+        .store
+        .update_account_servers(f.id, &account("alice"), &new, true)?
+        .is_some());
+
+    // The new server's first sync, then a new message it numbers 11 too.
+    assert!(f.store.reset_folder(f.inbox, 77, 50)?);
+    assert!(f
+        .store
+        .take_new_mail(f.id, f.inbox, "alice@example.org", 0, NOW, 10)?
+        .is_empty());
+    f.store.upsert_message_header(&bare)?;
+    assert_eq!(
+        f.store
+            .take_new_mail(f.id, f.inbox, "alice@example.org", 0, NOW, 10)?
+            .len(),
+        1,
+        "notified: the old server's key is gone"
+    );
+    Ok(())
+}

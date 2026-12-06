@@ -140,7 +140,6 @@ internal fun AccountSettingsPage(
                 return@PageViewModels
             }
             AccountSubPage.SERVER -> {
-                BackHandler { subPage = null }
                 val pageViewModel = accountPageViewModel(account.id)
                 val page by pageViewModel.state.collectAsStateWithLifecycle()
                 // Server settings edits (#1460), in this page's store, so a check still running after Back
@@ -151,12 +150,18 @@ internal fun AccountSettingsPage(
                         creationCallback = { factory -> factory.create(account.id) },
                     )
                 val edit by editor.state.collectAsStateWithLifecycle()
+                // Leaving: the saved confirmation has been seen (#1747 review).
+                val leave = {
+                    editor.leave()
+                    subPage = null
+                }
+                BackHandler { leave() }
                 // Saved: show the servers as stored now.
                 LaunchedEffect(edit.saved) { if (edit.saved) pageViewModel.refresh() }
                 ServerSettingsView(
                     details = page.details,
                     failed = page.detailsFailed,
-                    onBack = { subPage = null },
+                    onBack = leave,
                     edit = edit,
                     actions =
                         ServerEditActions(

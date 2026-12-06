@@ -114,9 +114,11 @@ impl SyncEngine {
                 .map_err(|_| mailcrane_core::account::setup::AddAccountError::SaveFailed)
                 .and_then(|store| stored::save_server_move(&store, secrets, planned));
             if saved.is_ok() {
-                // Under the lock, so no call is using it: closing never
-                // waits behind one, and the next call connects to the new
-                // servers. No `LOGOUT` wait: the old server may be gone.
+                // Under the lock, so no sync is using it, and the next call
+                // connects to the new servers. A body fetch doesn't take this
+                // lock (`fetch_body`): one already running can still finish
+                // on the old server, and closing waits for its connection.
+                // No `LOGOUT` wait: the old server may be gone.
                 self.pool
                     .close_account(account, CloseReason::NetworkChanged);
             }

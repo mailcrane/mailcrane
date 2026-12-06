@@ -22,11 +22,13 @@ const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 type R = Result<(), Box<dyn std::error::Error>>;
 
 /// Secrets in memory. `put` can be made to fail, or to run `then` right after
-/// storing (a removal or a second save finishing then).
+/// storing (a removal or a second save finishing then), or to fail every put
+/// after the next one (`fail_later`).
 #[derive(Default)]
 struct Secrets {
     values: Mutex<Vec<(String, Vec<u8>)>>,
     fail_puts: Mutex<bool>,
+    fail_later: Mutex<bool>,
     #[allow(clippy::type_complexity)]
     then: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -63,6 +65,9 @@ impl SecretStore for Secrets {
         }
         if let Some(then) = self.then.lock().expect("lock").take() {
             then();
+        }
+        if *self.fail_later.lock().expect("lock") {
+            *self.fail_puts.lock().expect("lock") = true;
         }
         Ok(())
     }
@@ -691,6 +696,10 @@ async fn update_servers_a_failed_secret_write_keeps_the_old_servers_and_password
     assert_eq!(f.details(), row(&old_imap(), &old_smtp()));
     assert_eq!(f.cached(), (1, 1));
     assert_eq!(f.secrets.password(f.id), Some(b"an-old-password".to_vec()));
+    assert!(
+        f.store.sign_in_needed(f.id)?.is_empty(),
+        "not left signed out"
+    );
     Ok(())
 }
 
@@ -701,13 +710,25 @@ async fn update_servers_a_failed_row_write_puts_the_old_password_back() -> R {
     let s = Servers::start(&[]).await;
     let f = Fixture::new(&old_imap(), &old_smtp(), "an-old-password");
     let plan = planned(&f, &s, Some(PASSWORD));
+    // Signed out of sending before: still so after.
+    f.store.set_sign_in_needed(
+        f.id,
+        SignInScope::Sending,
+        mailcrane_store::SignInMethod::Password,
+        5,
+    )?;
+    let earlier = f.store.sign_in_needed(f.id)?;
     let (path, id) = (f.path.clone(), f.id);
     let mut elsewhere = row(&old_imap(), &old_smtp());
     elsewhere.smtp_port = 2525;
     let expected = elsewhere.clone();
     *f.secrets.then.lock().expect("lock") = Some(Box::new(move || {
-        assert!(Store::open(&path)
-            .expect("store")
+        let store = Store::open(&path).expect("store");
+        // #1747 review: no login while the new password is stored.
+        assert!(store
+            .needs_sign_in_for(id, SignInScope::Receiving)
+            .expect("read"));
+        assert!(store
             .update_account_servers(id, &row(&old_imap(), &old_smtp()), &elsewhere, false)
             .expect("write")
             .is_some());
@@ -720,6 +741,61 @@ async fn update_servers_a_failed_row_write_puts_the_old_password_back() -> R {
     assert_eq!(f.details(), expected);
     assert_eq!(f.cached(), (1, 1));
     assert_eq!(f.secrets.password(f.id), Some(b"an-old-password".to_vec()));
+    assert_eq!(f.store.sign_in_needed(f.id)?, earlier);
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_servers_a_password_that_cant_be_put_back_signs_the_account_out() -> R {
+    // #1747 review: the row write and the put back both fail, leaving the old
+    // servers with the new password. It must never be sent to them.
+    let s = Servers::start(&[]).await;
+    let f = Fixture::new(&old_imap(), &old_smtp(), "an-old-password");
+    let plan = planned(&f, &s, Some(PASSWORD));
+    let (path, id) = (f.path.clone(), f.id);
+    let mut elsewhere = row(&old_imap(), &old_smtp());
+    elsewhere.smtp_port = 2525;
+    *f.secrets.then.lock().expect("lock") = Some(Box::new(move || {
+        assert!(Store::open(&path)
+            .expect("store")
+            .update_account_servers(id, &row(&old_imap(), &old_smtp()), &elsewhere, false)
+            .expect("write")
+            .is_some());
+    }));
+    *f.secrets.fail_later.lock().expect("lock") = true;
+
+    assert_eq!(
+        save_server_move(&f.store, &f.secrets, &plan),
+        Err(AddAccountError::SaveFailed)
+    );
+    assert_eq!(f.secrets.password(f.id), Some(PASSWORD.as_bytes().to_vec()));
+    for scope in [SignInScope::Receiving, SignInScope::Sending] {
+        assert!(
+            f.store.needs_sign_in_for(f.id, scope)?,
+            "asked to sign in again: {scope:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn update_servers_a_port_change_is_allowed_for_an_account_added_twice() -> R {
+    // #1747 review: added twice before the check existed; only a new
+    // incoming host is checked against the other accounts.
+    let f = Fixture::new(&old_imap(), &old_smtp(), PASSWORD);
+    let mut twin = row(&old_imap(), &old_smtp());
+    twin.email = "someone@example.org".into();
+    f.store.insert_account(&twin)?;
+
+    let plan = plan_server_move(
+        &f.store,
+        &f.secrets,
+        f.id,
+        server(OLD_HOST, 143, SetupSecurity::StartTls),
+        old_smtp(),
+        None,
+    );
+    assert!(matches!(plan, Ok(Some(_))), "planned: {:?}", plan.err());
     Ok(())
 }
 

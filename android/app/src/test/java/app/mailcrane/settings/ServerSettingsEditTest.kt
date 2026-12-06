@@ -271,6 +271,63 @@ class ServerSettingsEditTest {
     }
 
     @Test
+    fun anErrorOnADetailTheFormDoesntShowIsAGeneralError() {
+        // #1747 review: the core checks the stored email, name and username too.
+        for (field in listOf(Field.EMAIL, Field.DISPLAY_NAME, Field.USERNAME)) {
+            servers.failure =
+                AddAccountException.Invalid(
+                    listOf(
+                        FieldError(field, FieldProblem.INVALID_CHARACTERS),
+                        FieldError(Field.IMAP_PORT, FieldProblem.PORT_OUT_OF_RANGE),
+                    ),
+                )
+            val vm = editor()
+            vm.onImapPortChange("1143")
+            vm.save()
+            val s = vm.state.value
+            assertEquals(SetupError(SetupFailure.UNEXPECTED), s.error)
+            assertEquals(mapOf(Field.IMAP_PORT to FieldProblem.PORT_OUT_OF_RANGE), s.fieldErrors)
+            assertFalse(s.checking)
+            assertTrue(s.editing)
+            assertFalse(s.saved)
+        }
+    }
+
+    @Test
+    fun aSecondEditStartsFromTheServersJustSaved() {
+        // #1747 review: the page's details are re-read after a save; Change may come first.
+        val vm = editor()
+        vm.onImapHostChange("imap.example.net")
+        vm.onPasswordChange("secret")
+        vm.save()
+        vm.confirmNewServer()
+        assertTrue(vm.state.value.saved)
+
+        vm.startEditing(IMAP_DETAILS)
+        val s = vm.state.value
+        assertEquals("imap.example.net", s.imapHost)
+        assertFalse(s.saved)
+        // A port alone: no host change, no password, no new mailbox.
+        vm.onImapPortChange("1993")
+        assertFalse(vm.state.value.hostChanged)
+        vm.save()
+        assertFalse(vm.state.value.confirmingNewServer)
+        val second = servers.calls.last()
+        assertEquals(ServerConfig("imap.example.net", 1993u, ConnectionSecurity.TLS), second.incoming)
+        assertNull(second.password)
+    }
+
+    @Test
+    fun theSavedConfirmationIsClearedOnLeaving() {
+        val vm = editor()
+        vm.onImapPortChange("1143")
+        vm.save()
+        assertTrue(vm.state.value.saved)
+        vm.leave()
+        assertFalse(vm.state.value.saved)
+    }
+
+    @Test
     fun backAsksBeforeDroppingEditsAndClosesAnUntouchedForm() {
         val vm = editor()
         assertTrue(vm.onBack())
@@ -303,8 +360,8 @@ class ServerSettingsEditTest {
         vm.save()
         vm.confirmNewServer()
         assertEquals(1, servers.calls.size)
-        // Back waits for the result: no question, and the form stays.
-        assertTrue(vm.onBack())
+        // Back leaves the screen (#1747 review): no question, and the check carries on.
+        assertFalse(vm.onBack())
         assertFalse(vm.state.value.confirmingDiscard)
         vm.discard()
         vm.startEditing(IMAP_DETAILS)

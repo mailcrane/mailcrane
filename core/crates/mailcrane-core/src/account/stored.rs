@@ -395,13 +395,17 @@ pub fn plan_server_move(
     }
     let new_incoming_server = !setup::same_server(&old.imap_host, &new.imap_host);
     let new_host = new_incoming_server || !setup::same_server(&old.smtp_host, &new.smtp_host);
-    setup::ensure_not_added_except(
-        store,
-        setup::IncomingServer::Imap(&new.imap_host),
-        &new.username,
-        &new.email,
-        Some(account),
-    )?;
+    // Only for a new mailbox (the username stays): an account added twice
+    // before the check existed can still change a port (#1747 review).
+    if new_incoming_server {
+        setup::ensure_not_added_except(
+            store,
+            setup::IncomingServer::Imap(&new.imap_host),
+            &new.username,
+            &new.email,
+            Some(account),
+        )?;
+    }
     let password_needed = || {
         AddAccountError::Invalid(vec![FieldError {
             field: Field::Password,
@@ -451,8 +455,15 @@ pub fn save_server_move(
     let replaced = if planned.typed {
         // Kept to put back; unreadable means it couldn't be put back.
         let before = secrets.get(&key).map_err(|_| AddAccountError::SaveFailed)?;
-        put_checked_password(store, secrets, account, &planned.password)?;
-        Some(before)
+        // Signed out while the typed password sits beside the old servers
+        // (#1747 review): a body fetch takes no writer lock, and its login
+        // would send it there. A save that stops half way stays signed out.
+        let signed_out = sign_out_for_the_move(store, account)?;
+        if let Err(e) = put_checked_password(store, secrets, account, &planned.password) {
+            put_back_sign_ins(store, account, &signed_out);
+            return Err(e);
+        }
+        Some((before, signed_out))
     } else {
         None
     };
@@ -463,8 +474,13 @@ pub fn save_server_move(
         planned.new_incoming_server,
     );
     let Ok(Some(resets)) = saved else {
-        if let Some(before) = replaced {
-            put_back_password(store, secrets, account, before);
+        if let Some((before, signed_out)) = replaced {
+            // Not put back, the old servers keep the password checked
+            // against the new ones: the account stays signed out, so it is
+            // never sent to them, and the user is asked for theirs.
+            if put_back_password(store, secrets, account, before) {
+                put_back_sign_ins(store, account, &signed_out);
+            }
         }
         return Err(AddAccountError::SaveFailed);
     };
@@ -477,14 +493,58 @@ pub fn save_server_move(
     Ok(resets)
 }
 
+/// The scopes [`save_server_move`] signs out while it writes a typed password.
+const MOVE_SCOPES: [SignInScope; 3] = [
+    SignInScope::Receiving,
+    SignInScope::Sending,
+    SignInScope::Rules,
+];
+
+/// Signs `account` out of every scope for [`save_server_move`], returning
+/// the sign-outs it had before. Refused if that can't be recorded, or the
+/// account is gone: nothing was written.
+fn sign_out_for_the_move(
+    store: &Store,
+    account: AccountId,
+) -> Result<Vec<mailcrane_store::SignInNeeded>, crate::account::setup::AddAccountError> {
+    use crate::account::setup::AddAccountError;
+    let before = store
+        .sign_in_needed(account)
+        .map_err(|_| AddAccountError::SaveFailed)?;
+    for scope in MOVE_SCOPES {
+        let recorded = store.set_sign_in_needed(account, scope, SignInMethod::Password, unix_now());
+        if !matches!(recorded, Ok(true)) {
+            put_back_sign_ins(store, account, &before);
+            return Err(AddAccountError::SaveFailed);
+        }
+    }
+    Ok(before)
+}
+
+/// Puts back the sign-outs `account` had before [`sign_out_for_the_move`].
+/// Best effort: if it fails, the account stays signed out, which sends no
+/// password anywhere.
+fn put_back_sign_ins(store: &Store, account: AccountId, before: &[mailcrane_store::SignInNeeded]) {
+    let restored = store.clear_sign_in_needed(account).is_ok()
+        && before.iter().all(|s| {
+            store
+                .set_sign_in_needed(account, s.scope, s.method, s.since)
+                .is_ok()
+        });
+    if !restored {
+        tracing::warn!(account = account.0, "couldn't put the sign-outs back");
+    }
+}
+
 /// Puts back the password a failed [`save_server_move`] replaced: the old
-/// one, or none if there was none or the account is gone.
+/// one, or none if there was none or the account is gone. Returns whether
+/// it was put back.
 fn put_back_password(
     store: &Store,
     secrets: &dyn SecretStore,
     account: AccountId,
     before: Option<crate::secrets::Secret>,
-) {
+) -> bool {
     let key = crate::secrets::SecretKey::account_password(account.0);
     let still_there = matches!(store.get_account(account), Ok(Some(_)));
     let restored = match before {
@@ -494,6 +554,7 @@ fn put_back_password(
     if restored.is_err() {
         tracing::warn!(account = account.0, "couldn't put the old password back");
     }
+    restored.is_ok()
 }
 
 /// [`connect`]'s login, once the account may be tried.
