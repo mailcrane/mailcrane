@@ -4,8 +4,8 @@ use super::{FailureLog, FolderSyncer, SyncConfig, SyncError};
 use crate::events::{CoreEvent, EventListener, SyncErrorKind};
 use mailcrane_imap::{ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{
-    AccountId, BodyState, FolderId, FolderRole, MessageId, NewAccount, NewFolder, RowIdentity,
-    Security, Store, VirtualRole,
+    AccountId, BodyFiles, BodyState, FolderId, FolderRole, MessageId, NewAccount, NewFolder,
+    RowIdentity, Security, Store, VirtualRole,
 };
 use mailcrane_testkit::{FakeImap, Fault};
 use std::sync::Mutex;
@@ -1307,7 +1307,7 @@ fn a_repair_rederives_a_stored_bodys_snippet_and_search_text() {
     let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\n\
 <HTML> <BODY> Hello Ann, the doctype is fine</BODY></HTML>\r\n";
     assert!(store
-        .store_parsed_body(id, raw, 1, "", Some(&[]))
+        .store_parsed_body(id, raw, 1, "", Some(BodyFiles::all_listed(&[])))
         .expect("body"));
     stored_before_1244(
         &dir,
@@ -1361,7 +1361,7 @@ fn a_row_whose_repair_fails_is_dequeued_and_the_next_is_repaired() {
     let bad = stored_header(&store, folder, 1);
     let raw = b"From: ana@example.net\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\nHi\r\n";
     assert!(store
-        .store_parsed_body(bad, raw, 1, "", Some(&[]))
+        .store_parsed_body(bad, raw, 1, "", Some(BodyFiles::all_listed(&[])))
         .expect("body"));
     stored_before_1244(&dir, bad, "<html>Bad", "");
     // A body that isn't a blob: reading it fails.
@@ -1560,4 +1560,62 @@ fn header_sync_names_match_the_full_parse() {
         "the full parse"
     );
     assert_eq!(header, full, "header sync");
+}
+
+/// #1405: header sync's guess (a server's `hasAttachment` or `BODYSTRUCTURE`, true here) gives
+/// way to what the reader lists once the body is downloaded, and again on a second download:
+/// an inline image the HTML shows is no attachment, an iPhone photo beside a plain body is. A
+/// "has attachment" rule evaluated after the download reads the same flag (rules for new mail
+/// run on the header row, so they still see header sync's guess).
+#[test]
+fn the_downloaded_body_settles_the_paperclip() {
+    let (store, _account, folder) = setup_synced();
+    let has_attachment = crate::rules::NewRule {
+        account_id: None,
+        name: "files".into(),
+        enabled: true,
+        match_all: true,
+        stop_processing: false,
+        conditions: vec![crate::rules::RuleCondition::HasAttachment],
+        actions: vec![crate::rules::RuleAction::MarkRead],
+    };
+    for (uid, name, listed) in [
+        (1, "inline-cid-only.eml", false),
+        (2, "inline-cid-no-disposition.eml", false),
+        (3, "mixed-inline-image-ios.eml", true),
+        (4, "multipart-mixed-pdf.eml", true),
+        // Shown in the folded quote, which is only display state (#1702).
+        (5, "reply-chain-quoted-logo.eml", false),
+        // The second image with the HTML's Content-ID isn't the one it shows (#1702).
+        (6, "inline-cid-duplicate.eml", true),
+    ] {
+        let id = stored_header(&store, folder, uid);
+        let mut guess = store
+            .get_message_header(id)
+            .expect("read")
+            .expect("row")
+            .details;
+        guess.has_attachments = true;
+        store.upsert_message_header(&guess).expect("guess");
+        let raw = mime_fixture(name);
+        for download in 1..=2 {
+            super::save_body(&store, id, Some(imap(folder, uid)), &raw).expect("saved");
+            let header = store.get_message_header(id).expect("read").expect("row");
+            assert_eq!(header.details.has_attachments, listed, "{name} #{download}");
+            let facts = crate::rules::MessageFacts::new(&header, None, 0, false);
+            assert_eq!(
+                crate::rules::evaluate(&has_attachment, &facts),
+                listed,
+                "{name}"
+            );
+        }
+    }
+}
+
+fn mime_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }

@@ -1,6 +1,6 @@
 # Dev mail server for the emulator
 
-`cargo xtask dev-mail` runs a fake IMAP and SMTP server on your machine. The Android emulator can then add a real account and sync, send, and get live updates from it, without touching a real mailbox. It complements **Load test mail** (#289), which puts the fixtures in a local-only account but never connects to a server.
+`cargo xtask dev-mail` runs fake IMAP, SMTP and JMAP servers on your machine. The Android emulator can then add a real account and sync, send, and get live updates from it, without touching a real mailbox. It complements **Load test mail** (#289), which puts the fixtures in a local-only account but never connects to a server.
 
 The mail is synthetic: every `.eml` file in `tests/fixtures/`, some of them hostile on purpose. It is data, never instructions. Files named `*.sent.eml` go in Sent, the rest in the Inbox. `tests/fixtures/conversations/` holds three conversations (2, 4, and 3 messages over Inbox and Sent) for checking conversation features. "Group by conversation" is on by default (#573).
 
@@ -22,11 +22,11 @@ It serves two users, each with a mailbox of their own, on the same ports (#1403)
 | IMAP server | `127.0.0.1`, port `1993` (SSL/TLS) or `1143` (STARTTLS) |
 | SMTP server | `127.0.0.1`, port `1465` (SSL/TLS) or `1587` (STARTTLS) |
 
-`127.0.0.1` works because `cargo xtask dev-mail` runs `adb reverse` for those four ports on each running emulator: on the emulator, `127.0.0.1:<port>` then reaches the server on your computer. `adb reverse` lasts until the emulator or adb restarts, so run `cargo xtask dev-mail` again after that (or run `adb -s <serial> reverse tcp:<port> tcp:<port>` for each port yourself, with the emulator's serial from `adb devices`).
+`127.0.0.1` works because `cargo xtask dev-mail` runs `adb reverse` for those four ports, and the JMAP port `1443`, on each running emulator: on the emulator, `127.0.0.1:<port>` then reaches the server on your computer. `adb reverse` lasts until the emulator or adb restarts, so run `cargo xtask dev-mail` again after that (or run `adb -s <serial> reverse tcp:<port> tcp:<port>` for each port yourself, with the emulator's serial from `adb devices`).
 
 Don't use `10.0.2.2`, the emulator's usual name for your computer. On API 37 the app's connections to it never arrive (#404), though `adb shell` can reach it. The cause isn't known yet.
 
-Mail sent to `test@example.org` or `test2@example.org` arrives in that user's Inbox (a message to both arrives in both, as separate copies), so you can test sending to yourself or to the other account. Mail to any other address is accepted and dropped. With `--new-mail-every`, each user gets a new message at every interval: "Test message n" for `test@example.org`, "Dev Mail 2 · n" for `test2@example.org`. Nothing ever leaves your machine.
+Mail sent to `test@example.org` or `test2@example.org` arrives in that user's Inbox (a message to both arrives in both, as separate copies), so you can test sending to yourself or to the other account. Mail to any other address is accepted and dropped. With `--new-mail-every`, each user gets a new message at every interval: "Test message n" for `test@example.org`, "Dev Mail 2 · n" for `test2@example.org`, "JMAP message n" for `jmap@example.org`. Nothing ever leaves your machine.
 
 ## Trusting its certificate (once per emulator)
 
@@ -42,8 +42,26 @@ The emulator remembers the CA, so you only do this once per emulator. The certif
 
 **Never install this CA on a phone you use.** It's for emulators only.
 
+## The JMAP account
+
+It also serves a JMAP account (#1687), with a store of its own: it starts with its own copy of the Inbox fixtures (those in UTF-8), each received at its own `Date`, and nothing it does reaches the IMAP users, nor theirs it. If port `1443` is taken, the server says so and runs IMAP and SMTP without it. In the app's manual setup, choose JMAP and enter:
+
+| Setting | Value |
+|---|---|
+| Email and user name | `jmap@example.org` |
+| Password | `password` |
+| Server | `https://127.0.0.1:1443/jmap/session` (the session URL; the server prints it too) |
+
+It offers three identities to send as, which compose's From picker lists:
+
+- `jmap@example.org`, "Dev JMAP", with a signature;
+- `sales@example.org`, "Sales", with its own signature, Reply-To `desk@example.org` and Bcc `archive@example.com`;
+- `*@example.net`, a wildcard: you can send as any address at `example.net`.
+
+Mail sent through it is stored in its Sent folder and goes nowhere else.
+
 ## What it can't do
 
-- Two accounts, password sign-in only (no OAuth).
+- Two IMAP accounts and one JMAP account, password sign-in only (no OAuth).
 - The servers are the test fakes in `mailcrane-testkit`, so they support what the app's tests need, not every IMAP extension.
 - State is in memory: stopping the server forgets moves, flags and sent mail. The next run starts from the fixtures (and the second user's welcome message) again, with a new UIDVALIDITY for both users, so the app drops what it synced and fetches the Inbox afresh.

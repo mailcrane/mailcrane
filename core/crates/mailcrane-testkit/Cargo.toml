@@ -18,6 +18,10 @@ getrandom = "0.4.3"
 zeroize = "1.9.2"
 mailcrane-core = { path = "../mailcrane-core" }
 mailcrane-mime = { path = "../mailcrane-mime" }
+# dev-mail's JMAP account dates its messages with it, and its tests sign in
+# and send through the client the core uses (#1687). Already in the tree
+# through mailcrane-core.
+mailcrane-jmap = { path = "../mailcrane-jmap" }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["server", "http1", "tokio"] }

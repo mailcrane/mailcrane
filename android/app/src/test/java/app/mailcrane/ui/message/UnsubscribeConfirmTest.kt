@@ -52,11 +52,13 @@ class UnsubscribeConfirmTest {
         }
         compose
             .onNodeWithText(
-                "Mailcrane will send an unsubscribe email to unsub@lists.example.org from me@example.com.",
+                "Mailcrane will send an unsubscribe email to \u2066unsub@lists.example.org\u2069 from " +
+                    "\u2066me@example.com\u2069.",
                 substring = true,
             ).assertIsDisplayed()
         // What will be sent is shown (#1089 review).
-        compose.onNodeWithText("Subject: unsubscribe", substring = true).assertIsDisplayed()
+        // The addresses and subject each in their own isolate (#1449).
+        compose.onNodeWithText("Subject: \u2068unsubscribe\u2069", substring = true).assertIsDisplayed()
         compose.onNodeWithText("Remove me", substring = true).assertIsDisplayed()
         compose.onNodeWithTag("unsubscribe-edit").performClick()
         compose.onNodeWithTag("unsubscribe-send").performClick()

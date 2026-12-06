@@ -17,6 +17,7 @@ pub mod filename;
 mod headers;
 pub mod joiner;
 pub mod limits;
+pub mod listed;
 mod model;
 pub mod org;
 pub mod protected;
@@ -43,6 +44,10 @@ pub use build::{
 pub use filename::is_invisible;
 pub use filename::safe_filename;
 pub use joiner::is_kept_joiner;
+pub use listed::{
+    cid_url, is_listed, listed, listed_in_order, listed_part_ids, mentions_pgp, protocol_parts,
+    shown_html, CID_URL_PREFIX, SHOWN_IMAGE_TYPES,
+};
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 pub use quote::{split_html_quote, split_plain_quote};
 pub use snippet::{html_snippet, looks_like_html};
@@ -509,6 +514,26 @@ pub fn attachments_of(raw: &[u8]) -> Result<Vec<AttachmentData>, MimeError> {
     let out = file_parts(&message.root())
         .into_iter()
         .filter(|f| !f.inline)
+        .map(|f| data_of(&f.part))
+        .collect();
+    Ok(out)
+}
+
+/// Every part the reader lists ([`listed_part_ids`]), decoded, in message
+/// order: the files a forward takes along (#1405). An inline PDF or an iPhone
+/// photo beside a plain body goes; an image the body shows (its folded quote
+/// included) doesn't, and neither do PGP/MIME's protocol parts, such as a
+/// signature. The forward's body is plain text, so a shown image isn't sent.
+pub fn listed_attachments_of(raw: &[u8]) -> Result<Vec<AttachmentData>, MimeError> {
+    let parsed = parse_message(raw)?;
+    let ids = listed_part_ids(raw, &parsed);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let message = parse_limited(raw)?;
+    let out = file_parts(&message.root())
+        .into_iter()
+        .filter(|f| ids.contains(&f.part.id().to_string()))
         .map(|f| data_of(&f.part))
         .collect();
     Ok(out)
