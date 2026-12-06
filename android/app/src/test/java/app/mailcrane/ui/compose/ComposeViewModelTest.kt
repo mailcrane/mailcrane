@@ -1968,7 +1968,9 @@ class ComposeViewModelTest {
         val core = FakeCore().apply { contacts = listOf(ContactSuggestion(stored, "Mallory", shown)) }
         val vm = ComposeViewModel(core, FakeAppSettings(), FakeDevice(true)).apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "mal")
-        val suggestion = vm.state.value.suggestions.single()
+        val suggestion =
+            vm.state.value.suggestions
+                .single()
         assertEquals(stored, suggestion.email)
         assertEquals(shown, suggestion.shownEmail)
     }
