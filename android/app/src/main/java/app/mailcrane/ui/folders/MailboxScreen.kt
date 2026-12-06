@@ -682,7 +682,7 @@ internal fun markedMessages(
 
 /**
  * [markedMessages], the same set until one of its inputs changes (#1768 review): a new one on every recomposition
- * (the outbox's countdown recomposes the mailbox each second) redraws every row of the list with it.
+ * of the mailbox would make every row of the list redraw with it.
  */
 @Composable
 internal fun rememberMarkedMessages(

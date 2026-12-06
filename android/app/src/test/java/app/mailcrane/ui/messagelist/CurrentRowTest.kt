@@ -237,17 +237,22 @@ class CurrentRowTest {
 
     @Test
     fun theMarkedSetStaysTheSameAcrossRecompositions() {
-        // #1768 review: a new set on each recomposition (the outbox counts down every second) redraws the list.
+        // #1768 review: a new set on each recomposition of the mailbox redraws every row of the list.
         var tick by mutableStateOf(0)
+        var shown by mutableStateOf(5L)
         val sets = mutableListOf<Set<Long>>()
         compose.setContent {
-            // Read here, so a new tick recomposes this content as the outbox's countdown does.
-            if (tick >= 0) sets += rememberMarkedMessages(MailLayout.TWO_PANES, 5, 4)
+            // Read here, so a new tick recomposes this content as any other change to the mailbox does.
+            if (tick >= 0) sets += rememberMarkedMessages(MailLayout.TWO_PANES, shown, 4)
         }
         compose.runOnIdle { tick = 1 }
         compose.waitForIdle()
         assertEquals(2, sets.size)
         assertSame(sets[0], sets[1])
+        // But a new message shown is a new set: the old row must not stay marked.
+        compose.runOnIdle { shown = 7L }
+        compose.waitForIdle()
+        assertEquals(setOf(7L, 4L), sets.last())
     }
 
     @Test
