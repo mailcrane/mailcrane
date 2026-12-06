@@ -19,8 +19,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -187,12 +185,7 @@ fun DebugToolsSection(
     if (!viewModel.available) return
     val state by viewModel.state.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.settings_debug_header),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
+        SectionHeading(R.string.settings_debug_header)
         ListItem(
             headlineContent = { Text(stringResource(R.string.settings_load_test_mail)) },
             supportingContent = {

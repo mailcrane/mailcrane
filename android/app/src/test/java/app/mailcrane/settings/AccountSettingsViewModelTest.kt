@@ -37,7 +37,13 @@ internal class FakeSettings : AccountSettingsCore {
     var stored = AccountSignature("Ann", true)
     var failure: SettingsFailure? = null
 
-    override suspend fun getSignature(accountId: Long): AccountSignature = stored
+    /** Thrown when the settings are read, as a failed database would. */
+    var readFailure: SettingsFailure? = null
+
+    override suspend fun getSignature(accountId: Long): AccountSignature {
+        readFailure?.let { throw it }
+        return stored
+    }
 
     override suspend fun setSignature(
         accountId: Long,
@@ -133,6 +139,41 @@ class AccountSettingsViewModelTest {
         assertEquals(AccountSignature("Ann\nExample Ltd", false), core.stored)
         assertEquals(SaveStatus.SAVED, vm.state.value.status)
         assertFalse(vm.state.value.dirty)
+    }
+
+    /** #1284: the name is saved trimmed for this account, and the page is told so it reloads the account. */
+    @Test
+    fun savesTheNameAndSaysSo() {
+        val core = FakeSettings()
+        val vm = AccountSettingsViewModel(core, 3)
+        var told = 0
+        vm.saveDisplayName("  Ann Example  ") { told++ }
+        assertEquals("Ann Example", core.displayName)
+        assertEquals(listOf(3L), core.namesSavedFor)
+        assertEquals("Ann Example", vm.state.value.savedName)
+        assertEquals(null, vm.state.value.nameError)
+        assertEquals(1, told)
+    }
+
+    /** #1284: each refusal has its own message, nothing is saved, and the dialog isn't closed. */
+    @Test
+    fun aRefusedNameSaysWhyAndChangesNothing() {
+        val core = FakeSettings()
+        val vm = AccountSettingsViewModel(core, 3)
+        var told = 0
+        vm.saveDisplayName("Ann\u0007") { told++ }
+        assertEquals(NameError.INVALID_CHARACTERS, vm.state.value.nameError)
+        vm.saveDisplayName("x".repeat(257)) { told++ }
+        assertEquals(NameError.TOO_LONG, vm.state.value.nameError)
+        core.nameFailure = SettingsFailure.Storage()
+        vm.saveDisplayName("Ann Example") { told++ }
+        assertEquals(NameError.FAILED, vm.state.value.nameError)
+        assertEquals("Ann", core.displayName)
+        assertEquals(null, vm.state.value.savedName)
+        assertEquals(0, told)
+        // Typing again, or closing the dialog, clears it.
+        vm.clearNameError()
+        assertEquals(null, vm.state.value.nameError)
     }
 
     @Test

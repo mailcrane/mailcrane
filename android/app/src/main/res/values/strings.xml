@@ -311,9 +311,9 @@
     <string name="settings_title">Settings</string>
     <string name="settings_back">Back</string>
     <string name="settings_clean_links">Remove tracking from links</string>
-    <string name="settings_clean_links_summary">Strip tracking parameters such as utm_source from links before opening them</string>
+    <string name="settings_clean_links_summary">Remove tracking parts from links</string>
     <string name="settings_confirm_links">Confirm links before opening</string>
-    <string name="settings_confirm_links_summary">Show where a link goes before opening it. Links with a warning are always confirmed.</string>
+    <string name="settings_confirm_links_summary">Show where a link goes first</string>
 
     <!-- Link preview (M5-07) -->
     <string name="link_preview_title">Open this link?</string>
@@ -347,7 +347,7 @@
     <string name="widget_description">Unread mail and the latest messages from all your inboxes</string>
     <string name="widget_unread">unread</string>
     <string name="settings_hide_outside">Hide message content outside the app</string>
-    <string name="settings_hide_outside_summary">Widgets show only how many messages are unread, not who sent them or their subjects</string>
+    <string name="settings_hide_outside_summary">Widgets show only the unread count</string>
 
     <!-- Tablet layouts (M4-13) -->
     <string name="no_message_selected">Choose a message to read it here</string>
@@ -641,9 +641,9 @@
     <string name="settings_theme_light">Light</string>
     <string name="settings_theme_dark">Dark</string>
     <string name="settings_dynamic_color">Use wallpaper colours</string>
-    <string name="settings_dynamic_color_summary">Take the app’s colours from your wallpaper</string>
+    <string name="settings_dynamic_color_summary">Use colours from your wallpaper</string>
     <string name="settings_group_threads">Group by conversation</string>
-    <string name="settings_group_threads_summary">Show replies together with the message they answer</string>
+    <string name="settings_group_threads_summary">Show replies with their message</string>
     <!-- Mailbox density and sender pictures (M4-24). -->
     <string name="settings_density">Mailbox density</string>
     <string name="settings_density_comfortable">Comfortable</string>
@@ -651,14 +651,14 @@
     <string name="settings_density_compact">Compact</string>
     <string name="settings_density_compact_summary">No pictures and tighter rows, so more messages fit on screen</string>
     <string name="settings_contact_photos">Use photos from your contacts</string>
-    <string name="settings_contact_photos_summary">Show a sender\'s contact photo in place of their initials. Photos are read on this device only and never sent anywhere.</string>
+    <string name="settings_contact_photos_summary">Show photos from your contacts</string>
     <string name="thread_back">Back</string>
     <plurals name="thread_a11y_count">
         <item quantity="one">%1$d message</item>
         <item quantity="other">%1$d messages</item>
     </plurals>
     <string name="settings_dark_bodies">Dark message bodies</string>
-    <string name="settings_dark_bodies_summary">In dark mode, darken HTML mail instead of showing it on a light page (Android 13 and later)</string>
+    <string name="settings_dark_bodies_summary">Darken HTML mail (Android 13 and later)</string>
 
     <!-- Scheduled send (M4-07) -->
     <string name="schedule_send">Schedule send</string>
@@ -733,7 +733,7 @@
     <!-- App lock (M5-03) -->
     <string name="app_lock_header">Security</string>
     <string name="app_lock_title">App lock</string>
-    <string name="app_lock_summary">Unlock Mailcrane with your fingerprint, face or screen lock. Widgets show only how many messages are unread while it’s on.</string>
+    <string name="app_lock_summary">Unlock with biometrics or screen lock</string>
     <string name="app_lock_no_credential">Set up a screen lock (PIN, pattern or password) in your phone’s settings first.</string>
     <string name="app_lock_confirm_title">Confirm it’s you</string>
     <string name="app_lock_after">Lock after</string>
@@ -747,7 +747,7 @@
         <item quantity="other">%d hours</item>
     </plurals>
     <string name="app_lock_screenshots">Allow screenshots</string>
-    <string name="app_lock_screenshots_summary">Let screenshots and the recent apps screen show your mail while App lock is on</string>
+    <string name="app_lock_screenshots_summary">Show mail in screenshots and recent apps</string>
     <string name="app_lock_prompt_title">Unlock Mailcrane</string>
     <string name="app_lock_locked_title">Mailcrane is locked</string>
     <string name="app_lock_locked_body">Unlock with your fingerprint, face or screen lock.</string>
@@ -779,10 +779,10 @@
     <string name="settings_background_download_never">Never</string>
     <string name="settings_notifications_header">Notifications</string>
     <string name="settings_notifications">New mail notifications</string>
-    <string name="settings_notifications_summary">Tell me about new messages in my inboxes</string>
+    <string name="settings_notifications_summary">Tell me about new mail</string>
     <string name="settings_notifications_blocked">Notifications are turned off for Mailcrane in your phone’s settings</string>
     <string name="settings_always_on">Always-on sync</string>
-    <string name="settings_always_on_summary">Notify within a minute of new mail by keeping a connection open. Uses more battery and shows a permanent notification. When off, Mailcrane checks about every 15 minutes.</string>
+    <string name="settings_always_on_summary">Notify within a minute, uses more battery</string>
     <!-- Battery optimisation and always-on sync (M4-05). -->
     <string name="settings_battery_warning">Battery optimisation may delay notifications</string>
     <string name="settings_battery_warning_summary">Tap to see why and how to turn it off for Mailcrane</string>
@@ -807,7 +807,7 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="setup_jmap_server_hint">Your provider’s domain (such as example.org) or its JMAP session URL. Use an app password if your provider has them.</string>
     <!-- Push wake-ups (UnifiedPush, M4-05). -->
     <string name="push_title">Push wake-ups (UnifiedPush)</string>
-    <string name="push_summary">Let a UnifiedPush distributor app wake Mailcrane to check for mail, without a permanent connection. JMAP accounts are told the address below and push by themselves. IMAP servers don’t: they need a push gateway on your side that watches your mailbox and sends to that address.</string>
+    <string name="push_summary">Let a UnifiedPush distributor app wake Mailcrane to check for mail</string>
     <string name="push_no_distributor">Needs a UnifiedPush distributor app on this phone</string>
     <string name="push_registering">Asking the distributor for an address…</string>
     <string name="push_ready">Ready. Give this address to your push gateway:</string>

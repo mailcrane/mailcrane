@@ -164,7 +164,7 @@ val settingsRegistry: List<SettingEntry> =
             "always_on_sync",
             R.string.settings_always_on,
             R.string.settings_always_on_summary,
-            listOf(R.string.search_syn_battery, R.string.search_syn_push),
+            listOf(R.string.search_syn_battery, R.string.search_syn_push, R.string.search_syn_always_on),
             SettingsScreenId.Notifications,
             available = { it.notificationsOn },
         ),
@@ -179,7 +179,7 @@ val settingsRegistry: List<SettingEntry> =
             "unifiedpush.enabled",
             R.string.push_title,
             R.string.push_summary,
-            listOf(R.string.search_syn_push),
+            listOf(R.string.search_syn_push, R.string.search_syn_push_gateway),
             SettingsScreenId.PushWakeUps,
         ),
         // Appearance.
@@ -215,7 +215,7 @@ val settingsRegistry: List<SettingEntry> =
             "contact_photos",
             R.string.settings_contact_photos,
             R.string.settings_contact_photos_summary,
-            listOf(R.string.search_syn_avatars),
+            listOf(R.string.search_syn_avatars, R.string.search_syn_initials),
             SettingsScreenId.Appearance,
         ),
         // Privacy and security.
@@ -223,7 +223,7 @@ val settingsRegistry: List<SettingEntry> =
             "clean_links",
             R.string.settings_clean_links,
             R.string.settings_clean_links_summary,
-            listOf(R.string.search_syn_tracking),
+            listOf(R.string.search_syn_tracking, R.string.search_syn_utm),
             SettingsScreenId.PrivacyAndSecurity,
         ),
         SettingEntry(
@@ -242,7 +242,7 @@ val settingsRegistry: List<SettingEntry> =
             "app_lock_enabled",
             R.string.app_lock_title,
             R.string.app_lock_summary,
-            listOf(R.string.search_syn_pin, R.string.search_syn_fingerprint),
+            listOf(R.string.search_syn_pin, R.string.search_syn_fingerprint, R.string.search_syn_face),
             SettingsScreenId.PrivacyAndSecurity,
         ),
         SettingEntry(

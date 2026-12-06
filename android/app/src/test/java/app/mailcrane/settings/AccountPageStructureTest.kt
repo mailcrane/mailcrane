@@ -64,6 +64,7 @@ class AccountPageStructureTest {
                     onNotifications = { shown += "notifications" },
                     onOpen = { opened += it },
                     signInAgain = { Text("SIGN-IN-AGAIN-FLOW") },
+                    yourName = { Text("YOUR-NAME") },
                     signature = { Text("SIGNATURE") },
                     sentCopies = { Text("SENT-COPIES") },
                     colour = { Text("COLOUR") },
@@ -88,6 +89,7 @@ class AccountPageStructureTest {
                             onNotifications = {},
                             onOpen = {},
                             signInAgain = { Text("SIGN-IN-AGAIN-FLOW") },
+                            yourName = { Text("YOUR-NAME") },
                             signature = { Text("SIGNATURE") },
                             sentCopies = { Text("SENT-COPIES") },
                             colour = { Text("COLOUR") },
@@ -99,9 +101,13 @@ class AccountPageStructureTest {
         }
         val onThePage =
             settingsRegistry.filter { it.scope == SettingScope.Account && it.key != "rules" }.map { it.key }
-        assertEquals(listOf("signature", "save_sent", "account_color", "authserv_id", "sign_in"), onThePage)
+        assertEquals(
+            listOf("display_name", "signature", "save_sent", "account_color", "authserv_id", "sign_in"),
+            onThePage,
+        )
         val shownAs =
             mapOf(
+                "display_name" to "YOUR-NAME",
                 "signature" to "SIGNATURE",
                 "save_sent" to "SENT-COPIES",
                 "account_color" to "COLOUR",
@@ -125,12 +131,13 @@ class AccountPageStructureTest {
     }
 
     @Test
-    fun theRowsComeInTheOrderOf772() {
+    fun theRowsComeInTheOrderOf1284() {
         showRows()
         val order =
             listOf(
                 "IMAP · Signed in",
                 "Sign-in",
+                "YOUR-NAME",
                 "SIGNATURE",
                 "Notifications",
                 "SENT-COPIES",

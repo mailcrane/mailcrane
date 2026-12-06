@@ -72,4 +72,14 @@
     <string name="accounts_remove_unsent_unknown">Messages in its Outbox that haven\'t been sent yet are deleted too and never sent.</string>
     <!-- #1324: a toast when a notification or widget row of a removed account is tapped. -->
     <string name="open_request_account_removed">That account was removed from this device.</string>
+    <!-- #1283: under Push wake-ups, the explanation that used to be its switch's summary. -->
+    <string name="push_footer">Mailcrane is woken without keeping a connection open. JMAP accounts are told the push address and push by themselves. IMAP servers don\'t: they need a push gateway on your side that watches your mailbox and sends to that address.</string>
+    <!-- #1283 self-review: search words the shortened switch summaries no longer carry, comma-separated. -->
+    <string name="search_syn_utm">utm, parameters</string>
+    <string name="search_syn_face">face, face unlock, widgets</string>
+    <string name="search_syn_push_gateway">IMAP, JMAP, gateway</string>
+    <string name="search_syn_always_on">permanent notification, connection, 15 minutes</string>
+    <string name="search_syn_initials">initials</string>
+    <!-- #1284 self-review: added under account_name_help on a JMAP account, whose server addresses may carry names of their own. -->
+    <string name="account_name_help_jmap">An address that has its own name on the server sends with that name instead.</string>
 </resources>

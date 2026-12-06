@@ -337,7 +337,9 @@ private fun AccountPageScope.AccountRows(
         onOpen = { open(it) },
         onUpdatePassword = { updatingPassword = true },
         signInAgain = { SignInAgainBanner(account, onSignedIn = onChanged) },
-        yourName = { DisplayNameSection(account, onChanged = onChanged) },
+        yourName = {
+            DisplayNameSection(account, onChanged = onChanged, jmap = state.details?.protocol == AccountProtocol.JMAP)
+        },
         signature = { SignatureRow(account.id, onOpen = { open(AccountSubPage.SIGNATURE) }) },
         sentCopies = { SaveSentSection(account.id) },
         colour = { AccountColorSection(account.id, onChanged = onChanged) },

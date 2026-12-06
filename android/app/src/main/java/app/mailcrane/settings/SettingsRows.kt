@@ -26,7 +26,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
@@ -77,7 +76,7 @@ internal fun Chevron() {
 }
 
 /**
- * A row that opens another screen (#1283): its [title], an optional one-line [summary], an optional leading [icon] and
+ * A row that opens another screen (#1283): its [title], an optional short [summary], an optional leading [icon] and
  * the chevron. TalkBack reads it as a button.
  */
 @Composable
@@ -92,11 +91,18 @@ internal fun OpeningRow(
         headlineContent = { Text(title) },
         supportingContent =
             summary?.let {
-                { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                // Short by design, but wrapped rather than cut at 200 %.
+                { Text(it) }
             },
         leadingContent =
             icon?.let {
-                { Icon(painterResource(it), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+                {
+                    Icon(
+                        painterResource(it),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             },
         trailingContent = { Chevron() },
         modifier = modifier.clickable(role = Role.Button, onClick = onClick),

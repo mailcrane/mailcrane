@@ -25,7 +25,6 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -75,6 +74,8 @@ data class SignatureState(
     val savedName: String? = null,
     /** Why the last sender name wasn't saved, or null. */
     val nameError: NameError? = null,
+    /** The settings couldn't be read: the Signature row is hidden, as the section was before #1284. */
+    val loadFailed: Boolean = false,
 ) {
     val dirty: Boolean get() = loaded && saved != AccountSignature(text, enabled)
 }
@@ -122,7 +123,8 @@ class AccountSettingsViewModel
                         )
                     }
                 } catch (_: SettingsFailure) {
-                    // Nothing to edit; the section stays hidden.
+                    // Nothing to edit; the Signature row stays hidden rather than opening an empty page.
+                    _state.update { it.copy(loadFailed = true) }
                 }
             }
         }
@@ -275,6 +277,8 @@ private val SAVE_SENT_OPTIONS =
 fun DisplayNameSection(
     account: AccountSummary,
     onChanged: () -> Unit = {},
+    /** A JMAP account, whose server identities may carry names of their own that win over this one. */
+    jmap: Boolean = false,
     viewModel: AccountSettingsViewModel =
         hiltViewModel<AccountSettingsViewModel, AccountSettingsViewModel.Factory>(
             key = "account-settings-${account.id}",
@@ -285,16 +289,26 @@ fun DisplayNameSection(
     // What this page saved, until the reloaded account says the same.
     val name = state.savedName ?: account.displayName
     var editing by rememberSaveable { mutableStateOf(false) }
-    DisplayNameRowContent(name) { editing = true }
+    DisplayNameRowContent(name) {
+        // A refusal that came back after the last dialog closed doesn't belong to this one.
+        viewModel.clearNameError()
+        editing = true
+    }
     if (editing) {
         DisplayNameDialog(
             current = name,
             error = state.nameError,
+            jmap = jmap,
             onEdit = viewModel::clearNameError,
             onSave = { typed ->
-                viewModel.saveDisplayName(typed) {
+                if (typed.trim() == name) {
+                    // Nothing changed: a name stored before the length limit still closes without a refusal.
                     editing = false
-                    onChanged()
+                } else {
+                    viewModel.saveDisplayName(typed) {
+                        editing = false
+                        onChanged()
+                    }
                 }
             },
             onDismiss = {
@@ -314,11 +328,8 @@ fun DisplayNameRowContent(
     ListItem(
         headlineContent = { Text(stringResource(R.string.account_page_name_header)) },
         supportingContent = {
-            Text(
-                name.ifBlank { stringResource(R.string.account_page_name_not_set) },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            // Wraps rather than ellipsizes, so a long name is read whole at 200 % (#1338).
+            Text(name.ifBlank { stringResource(R.string.account_page_name_not_set) })
         },
         // Opens a dialog on this page, so no chevron (#1283: a chevron opens a screen).
         modifier = Modifier.clickable(role = Role.Button, onClick = onClick).testTag("account-name"),
@@ -333,6 +344,7 @@ fun DisplayNameRowContent(
 fun DisplayNameDialog(
     current: String,
     error: NameError?,
+    jmap: Boolean = false,
     onEdit: () -> Unit,
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -377,6 +389,15 @@ fun DisplayNameDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 8.dp),
                 )
+                if (jmap) {
+                    // A JMAP identity's own name wins over the account's (compose/identity.rs, sender).
+                    Text(
+                        stringResource(R.string.account_name_help_jmap),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp).testTag("account-name-jmap"),
+                    )
+                }
             }
         },
         confirmButton = {
@@ -402,6 +423,8 @@ fun SignatureRow(
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // Unreadable: no row leading to an empty page.
+    if (state.loadFailed) return
     // As saved, not as typed: the row says what new mail gets.
     SignatureRowContent(state.saved?.enabled, onOpen)
 }

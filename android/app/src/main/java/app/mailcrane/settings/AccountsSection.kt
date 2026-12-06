@@ -13,7 +13,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.ui.components.AccountDot
@@ -53,7 +52,7 @@ internal fun AccountsSection(
 
 /**
  * "Add account" as a full-width row with the account icon (#1283), as other mail apps have it. It starts setup, a
- * screen of its own, so it has no chevron but reads as a button.
+ * screen of its own, so it has the chevron (#1283) and reads as a button.
  */
 @Composable
 internal fun AddAccountRow(onAdd: () -> Unit) {
@@ -66,6 +65,7 @@ internal fun AddAccountRow(onAdd: () -> Unit) {
             )
         },
         headlineContent = { Text(stringResource(R.string.accounts_add)) },
+        trailingContent = { Chevron() },
         modifier = Modifier.clickable(role = Role.Button, onClick = onAdd).testTag("accounts-add"),
     )
 }
@@ -85,13 +85,12 @@ internal fun AccountRows(
                 Text(
                     accountName(account),
                     style = if (showsAddressApart(account)) ownDirection() else ltrDirection(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             },
             supportingContent =
                 if (showsAddressApart(account)) {
-                    { Text(account.email, style = ltrDirection(), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    // Wraps, so two long addresses at one domain stay told apart at 200 % (#1338).
+                    { Text(account.email, style = ltrDirection()) }
                 } else {
                     null
                 },

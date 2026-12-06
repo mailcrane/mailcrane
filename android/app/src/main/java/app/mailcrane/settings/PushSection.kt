@@ -114,6 +114,13 @@ fun PushSettings(
                 }
             }
         }
+        // The switch's summary is one line (#1283); how JMAP and IMAP are woken goes under everything.
+        Text(
+            stringResource(R.string.push_footer),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+        )
     }
 }
 
