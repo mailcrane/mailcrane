@@ -442,6 +442,61 @@ fn file_names_and_the_identity_address_are_searched() {
         ("from:ann@example.org", &[plain, file]),
         ("from:bob", none),
         ("from:budget", none),
+        // #1740 self-review: a `from:` with no letters narrows to nothing,
+        // as it would if it were read, and doesn't widen the list.
+        ("zebra from:@", none),
+        ("zebra to:--", none),
+        ("zebra subject:!", none),
+        // `has:attachment` keeps a draft with files.
+        ("has:attachment budget", &[file]),
+        ("has:attachment zebra", &[file]),
+    ] {
+        let got = f.found(Some(f.ann), query, &[]);
+        if got != want {
+            wrong.push(format!("{query}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1740 self-review: a draft sent as a JMAP identity with a name of its
+/// own is found by that name, the one it goes out with, as its sent copy is.
+#[test]
+fn from_reads_the_identitys_name_when_it_has_one() {
+    use mailcrane_store::{IdentityChange, StoredIdentity};
+    let f = fixture();
+    let identity = |id: &str, name: &str| StoredIdentity {
+        identity_id: id.into(),
+        name: name.into(),
+        email: "sales@shop.example.org".into(),
+        ..StoredIdentity::default()
+    };
+    f.store
+        .apply_jmap_identities(
+            f.ann,
+            &IdentityChange::Full(vec![identity("i1", "Sales Team"), identity("i2", "")]),
+            "s1",
+        )
+        .expect("identities");
+    let as_identity = |id: &str| {
+        let mut d = fields("Zebra", "", &[]);
+        d.identity_id = Some(id.into());
+        d.identity_email = Some("sales@shop.example.org".into());
+        d
+    };
+    let named = f.draft(f.ann, &as_identity("i1"), 1);
+    let unnamed = f.draft(f.ann, &as_identity("i2"), 2);
+    let gone = f.draft(f.ann, &as_identity("i3"), 3);
+    let none: &[DraftId] = &[];
+    let mut wrong = Vec::new();
+    for (query, want) in [
+        ("from:team", &[named][..]),
+        ("from:\"sales team\"", &[named]),
+        // No name of its own: the account's, as sending falls back to it;
+        // an identity no longer stored: the account's too.
+        ("from:ann", &[gone, unnamed]),
+        ("from:sales", &[gone, unnamed, named]),
+        ("from:bob", none),
     ] {
         let got = f.found(Some(f.ann), query, &[]);
         if got != want {

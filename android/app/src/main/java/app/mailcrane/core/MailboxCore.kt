@@ -140,9 +140,9 @@ interface MailboxCore {
 
     /**
      * The drafts saved on this device that match [query] (#1300): [accountId]'s, or every account's for null. Ones
-     * whose server copy is one of [shownIds] (the message results) are left out. `from:` matches the account's name
-     * and the address a draft is sent from; `in:` keeps drafts when it names the Drafts folder's role or part of its
-     * name (`in:drafts`, `in:Entwürfe`); a query with a filter a draft can't meet (`is:`, `has:attachment`, `label:`,
+     * whose server copy is one of [shownIds] (the message results) are left out. `from:` matches the name and address a
+     * draft goes out with; `in:` keeps drafts when it names the Drafts folder's role or part of its name (`in:drafts`,
+     * `in:Entwürfe`), and `has:attachment` those with files; a query with a filter a draft can't meet (`is:`, `label:`,
      * dates, any other `in:`) finds none. Most recently changed first.
      * @throws SyncFailure
      */

@@ -242,11 +242,11 @@ pub struct DraftSearchResult {
 /// Searches the drafts saved on this device for `query` (#1300): those of
 /// `account_id`, or of every account for `None` (`account:` narrows it).
 /// Words, phrases, `from:`, `to:` and `subject:` match as in
-/// `search_messages` (`from:` on the account's name and the address the
-/// draft is sent from); `in:` keeps drafts when it names the Drafts role or
-/// part of that folder's name; a query with a filter a draft can't meet
-/// (another `in:`, `is:`, `has:attachment`, `label:`, `before:`, `after:`)
-/// finds no drafts. A draft
+/// `search_messages` (`from:` on the name and address the draft goes out
+/// with); `in:` keeps drafts when it names the Drafts role or part of that
+/// folder's name, and `has:attachment` those with files; a query with a
+/// filter a draft can't meet (another `in:`, `is:`, `label:`, `before:`,
+/// `after:`) finds no drafts. A draft
 /// whose stored server copy is one of `shown_message_ids` (the message
 /// results already on screen) is left out, so it isn't listed twice; so is
 /// one going with a queued delete, as in `list_drafts`. Most recently

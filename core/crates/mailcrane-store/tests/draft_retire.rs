@@ -478,7 +478,7 @@ fn search_leaves_out_a_retiring_draft() -> R {
     let found = |f: &Fixture| -> Result<Vec<DraftId>, Box<dyn std::error::Error>> {
         let mut ids: Vec<DraftId> = f
             .store
-            .search_drafts(Some(f.account), None, None, "\"plans\"", &[], 50)?
+            .search_drafts(Some(f.account), None, None, "\"plans\"", false, &[], 50)?
             .iter()
             .map(|d| d.id)
             .collect();

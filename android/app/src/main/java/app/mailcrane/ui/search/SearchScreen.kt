@@ -809,9 +809,8 @@ fun SearchContent(
                         onOpenDraft = onOpenDraft,
                         accounts = chips.accounts,
                         // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
-                        // Not while the messages couldn't be read: "no messages match" would be untrue (#1740 review).
                         noMessages =
-                            if (results.isEmpty() && !state.searchingServer && !state.failed) {
+                            if (results.isEmpty() && !state.searchingServer) {
                                 {
                                     NoMessagesFound(
                                         state = state,
@@ -891,7 +890,9 @@ private fun Results(
             }
             items(drafts, key = { "draft-${it.draft.id}" }) { found ->
                 // The all-accounts search says whose draft it is (P5).
-                DraftRow(found.draft, account = found.accountEmail.takeIf { everyAccount }) {
+                // Named as a message's account is, by the account list (#1740 self-review).
+                val account = accountLabels[found.accountId] ?: found.accountEmail
+                DraftRow(found.draft, account = account.takeIf { everyAccount }) {
                     onOpenDraft(found.draft.id)
                 }
                 HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
@@ -923,7 +924,9 @@ private fun NoMessagesFound(
     onSearchServer: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp)) {
-        if (!datesUnread) {
+        // While the messages couldn't be read, "no messages match" would be untrue (#1740 review); the server can
+        // still be asked.
+        if (!datesUnread && !state.failed) {
             Text(
                 stringResource(
                     if (state.serverSearched) {

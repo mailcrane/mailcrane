@@ -1,19 +1,22 @@
 package app.mailcrane.ui.search
 
 import android.app.Application
-import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
+import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.DraftSearchResult
 import app.mailcrane.core.DraftSummary
 import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -125,20 +128,60 @@ class SearchNoResultsTest {
     @Test
     fun whenMessagesCouldNotBeReadADraftFoundDoesNotSayNoMessageMatched() {
         // #1740 review: the messages weren't read, so "no messages match" would be untrue (#792).
-        show(onlyADraft.copy(failed = true))
+        var serverSearches = 0
+        show(onlyADraft.copy(failed = true), onSearchServer = { serverSearches++ })
         compose.onNodeWithText("Zebrafish").assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_failed)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_no_messages_on_phone)).assertDoesNotExist()
         compose.onNodeWithText(string(R.string.search_only_downloaded)).assertDoesNotExist()
+        // The server doesn't depend on this phone's read: it is still offered (#1740 self-review).
+        compose.onNodeWithText(string(R.string.search_the_server)).performClick()
+        compose.runOnIdle { assertEquals(1, serverSearches) }
     }
+
+    /** The lines of the draft row showing [subject], as TalkBack reads them. */
+    private fun draftRowLines(subject: String): List<String> =
+        compose
+            .onNode(hasText(subject) and hasClickAction())
+            .fetchSemanticsNode()
+            .config[SemanticsProperties.Text]
+            .map { it.text }
 
     @Test
     fun aDraftWhoseAccountIsUnknownShowsNoBlankAccountLine() {
         // #1740 review: an account that isn't found gives "", not an empty line in the row.
-        val unknown = onlyADraft.drafts.single().copy(accountEmail = "")
-        show(onlyADraft.copy(everyAccount = true, drafts = listOf(unknown)))
-        compose.onNodeWithText("Zebrafish").assertIsDisplayed()
-        compose.onAllNodes(hasText(""), useUnmergedTree = true).assertCountEquals(0)
+        for (blank in listOf("", "  ")) {
+            val unknown = onlyADraft.drafts.single().copy(accountEmail = blank)
+            show(onlyADraft.copy(everyAccount = true, drafts = listOf(unknown)))
+            val lines = draftRowLines("Zebrafish")
+            assertEquals("$blank: $lines", 3, lines.size)
+            assertTrue("$blank: $lines", lines.none { it.isBlank() })
+        }
+    }
+
+    @Test
+    fun aDraftIsLabelledWithItsAccountAsMessagesAre() {
+        // #1740 self-review: the account list names it, as it names a message's account; the address the
+        // search gave only when the list doesn't have it.
+        val found = onlyADraft.drafts.single().copy(accountEmail = "")
+        compose.setContent {
+            MailcraneTheme {
+                SearchContent(
+                    state = onlyADraft.copy(everyAccount = true, drafts = listOf(found)),
+                    recent = emptyList(),
+                    onQueryChange = {},
+                    onSubmit = {},
+                    onSearchServer = {},
+                    onRecent = {},
+                    onClearRecent = {},
+                    onOpenMessage = {},
+                    onOpenDraft = {},
+                    onBack = {},
+                    chips = SearchChipActions(accounts = listOf(AccountSummary(1, "ana@example.org", "Ana"))),
+                )
+            }
+        }
+        assertTrue(draftRowLines("Zebrafish").toString(), "ana@example.org" in draftRowLines("Zebrafish"))
     }
 
     @Test
