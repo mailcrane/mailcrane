@@ -148,7 +148,11 @@ internal fun UnsubscribeDialog(
                 )
             UnsubscribeMethod.EMAIL ->
                 stringResource(R.string.unsubscribe_how_email, ltrIsolate(info.mailto?.address.orEmpty()))
-            UnsubscribeMethod.WEB -> stringResource(R.string.unsubscribe_how_web, ltrIsolate(unsubscribeHost(info.webUrl)))
+            UnsubscribeMethod.WEB ->
+                stringResource(
+                    R.string.unsubscribe_how_web,
+                    ltrIsolate(unsubscribeHost(info.webUrl)),
+                )
         }
     AlertDialog(
         onDismissRequest = onDismiss,

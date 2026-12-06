@@ -678,7 +678,11 @@ internal fun RulesList(
             title = { Text(stringResource(R.string.rules_switch_title)) },
             text = {
                 val body =
-                    stringResource(R.string.rules_switch_body, isolate(notice.scriptName), ltrIsolate(notice.accountEmail))
+                    stringResource(
+                        R.string.rules_switch_body,
+                        isolate(notice.scriptName),
+                        ltrIsolate(notice.accountEmail),
+                    )
                 Text(body)
             },
             confirmButton = {

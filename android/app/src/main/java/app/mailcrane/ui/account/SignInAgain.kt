@@ -49,7 +49,6 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import app.mailcrane.oauth.PendingOAuth
-import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException

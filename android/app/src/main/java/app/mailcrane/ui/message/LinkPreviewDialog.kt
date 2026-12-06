@@ -21,7 +21,6 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.LinkWarning
-import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.ltrIsolate
 
 /**

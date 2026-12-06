@@ -137,7 +137,8 @@ private fun RecipientChipView(
         if (invalid) {
             stringResource(R.string.compose_recipient_invalid, isolate(chip.label))
         } else {
-            chip.email.takeIf { chip.name.isNotBlank() }?.let { "${isolate(chip.name)}, ${ltrIsolate(it)}" } ?: chip.label
+            chip.email.takeIf { chip.name.isNotBlank() }?.let { "${isolate(chip.name)}, ${ltrIsolate(it)}" }
+                ?: chip.label
         }
     val removeLabel = stringResource(R.string.compose_remove_recipient, isolate(chip.label))
     InputChip(
