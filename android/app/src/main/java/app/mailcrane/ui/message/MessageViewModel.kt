@@ -593,9 +593,9 @@ class MessageViewModel
             askedAbout = null
             if (id != messageId || leaving) return
             leaving = true
-            // Its account, as read when the question was asked, else now: a reload while the dialog shows or while
-            // the core is asked again may leave no message shown (#1790 review).
-            val account = asked?.takeIf { it.first == id }?.second ?: accountOf(accountId)
+            // Its account: the shown message's if there is one, else as read when the question was asked, as a
+            // reload while the dialog shows or while the core is asked again may leave none shown (#1790 review).
+            val account = accountOf(asked?.takeIf { it.first == id }?.second ?: accountId)
             viewModelScope.launch {
                 val folder = (_state.value as? MessageState.Ready)?.message?.folderId ?: 0L
                 val stillForGood =
@@ -621,6 +621,7 @@ class MessageViewModel
         /** The "Delete for good?" question was dismissed: the message stays (#1068). */
         fun cancelDeleteForGood() {
             _confirmForGood.value = null
+            askedAbout = null
         }
 
         /**
@@ -1049,6 +1050,7 @@ class MessageViewModel
             }
             // Left with "Delete for good?" up: the question goes with the screen (#1088 review).
             _confirmForGood.value = null
+            askedAbout = null
         }
 
         private suspend fun decideLink(

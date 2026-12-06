@@ -1412,6 +1412,55 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aConfirmedDeleteKeepsTheAccountItWasAskedWithWhenTheScreenReloadsWhileTheQuestionShows() =
+        runTest {
+            // #1790 self-review: asked while account 9's message was shown; a reload while the question shows
+            // leaves none shown by the yes, which hands the Undo over as account 9 still.
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 9L
+                    inTrash = true
+                }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            core.rowDropped = true
+            vm.load()
+            assertTrue("no message shown", vm.state.value !is MessageState.Ready)
+            core.inTrash = false
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(9L, handOff.pending.value?.accountId)
+        }
+
+    @Test
+    fun aConfirmedDeletePrefersTheShownMessagesAccountToTheScreensReadWhenItAsked() =
+        runTest {
+            // #1790 self-review: asked while no message was shown (so with the screen's account), answered once
+            // account 9's message is shown again: account 9 wins.
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 9L
+                    inTrash = true
+                }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            core.rowDropped = true
+            vm.load()
+            assertTrue("no message shown", vm.state.value !is MessageState.Ready)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            core.rowDropped = false
+            vm.load()
+            assertTrue("shown again", vm.state.value is MessageState.Ready)
+            core.inTrash = false
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(9L, handOff.pending.value?.accountId)
+        }
+
+    @Test
     fun deleteFromTrashAsksFirstAndCancelKeepsTheMessage() =
         runTest {
             // #1068: a Delete that would be for good asks first, as the list does; nothing is deleted until the
