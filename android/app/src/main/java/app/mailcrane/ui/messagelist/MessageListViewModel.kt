@@ -76,12 +76,14 @@ data class MessageListState(
     /** Every row loaded in the list is selected, so More hides Select all (#1340). */
     val allRowsSelected: Boolean
         get() =
-            rowTargets(this).all {
-                when (it) {
-                    is RowTarget.Message -> it.id in selectedMessages
-                    is RowTarget.Thread -> it.id in selectedThreads
+            // Fewer selected than rows shown can't be all of them: no need to list the rows on every drag step.
+            selectedCount >= (if (grouped && threads.isNotEmpty()) threads.size else messages.size) &&
+                rowTargets(this).all {
+                    when (it) {
+                        is RowTarget.Message -> it.id in selectedMessages
+                        is RowTarget.Thread -> it.id in selectedThreads
+                    }
                 }
-            }
 
     /** Every selected row is read, so the top bar offers Mark unread. */
     val allSelectedRead: Boolean

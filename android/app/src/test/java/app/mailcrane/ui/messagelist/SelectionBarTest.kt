@@ -198,6 +198,20 @@ class SelectionBarTest {
         assertEquals(listOf("ARCHIVE", "DELETE", "UNREAD", "FLAG", "move", "colours", "all"), calls)
     }
 
+    /**
+     * Whole pixels, as the layout rounds them: at 2.625 the title's 4 dp each side is 11 px, not 10.5, so a bar one
+     * pixel short of Clear, the edges, the padding and one slot gets none.
+     */
+    @Test
+    fun slotsCountTheTitlePaddingInWholePixels() {
+        val density = Density(2.625f)
+        // 11 px edge + 126 px Clear + 11 + 11 px title padding + 126 px slot + 11 px edge = 296 px.
+        assertEquals(1, selectionSlots((296 / 2.625f).dp, titlePx = 0, density))
+        assertEquals(0, selectionSlots((295 / 2.625f).dp, titlePx = 0, density))
+        assertEquals(1, selectionSlots((396 / 2.625f).dp, titlePx = 100, density))
+        assertEquals(0, selectionSlots((395 / 2.625f).dp, titlePx = 100, density))
+    }
+
     @Test
     fun selectAllIsHiddenWhenEveryLoadedRowIsSelected() {
         select(3, loaded = 3)

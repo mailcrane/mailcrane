@@ -12,7 +12,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -64,19 +63,23 @@ data class SelectionHandlers(
 /** The selection bar's own actions, in the bar's order; they move into More when the count needs the room (#1340). */
 private val SELECTION_ITEMS = listOf(ToolbarItem.ARCHIVE, ToolbarItem.DELETE, ToolbarItem.READ)
 
-/** The title's own padding in Material's `TopAppBar`: 4 dp each side of the text. */
-private val TITLE_PADDING = 8.dp
+/** The title's own padding in Material's `TopAppBar`, each side of the text. */
+private val TITLE_PADDING = 4.dp
 
 /**
  * How many 48 dp actions (More among them) fit in a selection bar [barWidth] wide beside Clear, once the count's
- * text, [titleWidth] wide, has its room (#1340). The count comes first: an action moves into More before the
- * count is cut.
+ * text, [titlePx] pixels wide, has its room (#1340). The count comes first: an action moves into More before the
+ * count is cut. In whole pixels, as the layout rounds each side's padding on its own (4 dp is 10.5 px at 2.625).
  */
 internal fun selectionSlots(
     barWidth: Dp,
-    titleWidth: Dp,
+    titlePx: Int,
     density: Density,
-): Int = toolbarSlots(barWidth - titleWidth - TITLE_PADDING, density)
+): Int =
+    with(density) {
+        val rest = (barWidth.toPx() + 0.01f).toInt() - titlePx - 2 * TITLE_PADDING.roundToPx()
+        toolbarSlots(rest.toDp(), density)
+    }
 
 /**
  * The top bar while rows are selected: the count (announced by TalkBack as it changes), Clear, and the
@@ -101,16 +104,10 @@ internal fun SelectionTopBar(
     BoxWithConstraints {
         val insets = TopAppBarDefaults.windowInsets
         val sides = with(density) { (insets.getLeft(density, direction) + insets.getRight(density, direction)).toDp() }
-        val titleWidth =
-            with(density) {
-                measurer
-                    .measure(title, titleStyle, maxLines = 1, softWrap = false)
-                    .size.width
-                    .toDp()
-            }
+        val titlePx = measurer.measure(title, titleStyle, maxLines = 1, softWrap = false).size.width
         // Archive, Delete and Read stay while the count has room; the rest of the actions live in More (#1340).
         val (inBar, inMenu) =
-            splitToolbar(selectionSlots(maxWidth - sides, titleWidth, density), SELECTION_ITEMS, menuItems = 1)
+            splitToolbar(selectionSlots(maxWidth - sides, titlePx, density), SELECTION_ITEMS, menuItems = 1)
         val actions =
             mapOf(
                 ToolbarItem.ARCHIVE to
@@ -193,8 +190,6 @@ internal fun SelectionTopBar(
             },
         )
     }
-    // Selection ended (Clear, Back, an action): a menu left open doesn't come back with the next selection.
-    LaunchedEffect(state.selecting) { if (!state.selecting) menuOpen = false }
 }
 
 /** One selection action, as the bar or the More menu shows it; [icon] null shows none in the menu. */
@@ -207,7 +202,8 @@ private class BulkItem(
 @Composable
 private fun BarAction(item: BulkItem) {
     IconButton(onClick = item.onClick) {
-        val icon = item.icon ?: return@IconButton
+        // Only the menu shows an item without an icon (Select all); the bar's three all have one.
+        val icon = requireNotNull(item.icon) { "a bar action needs an icon" }
         Icon(
             painter = painterResource(icon),
             contentDescription = stringResource(item.label),
