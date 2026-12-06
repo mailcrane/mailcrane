@@ -312,8 +312,11 @@ async fn a_stored_override_doesnt_block_a_new_password() {
             &options,
         )
         .await;
+        // It gets past the form's checks to the servers, which don't exist
+        // here; how that fails depends on the resolver, so only the form's
+        // refusal is ruled out.
         assert!(
-            matches!(got, Err(AddAccountError::CannotConnect { .. })),
+            !matches!(got, Err(AddAccountError::Invalid(_))),
             "{got:?}"
         );
     }

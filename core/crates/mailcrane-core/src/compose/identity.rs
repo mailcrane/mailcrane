@@ -144,14 +144,13 @@ fn addresses(list: &[mailcrane_store::IdentityAddress]) -> Vec<Address> {
         .collect()
 }
 
-/// The sender for a message of `account` (whose details are `name` and
-/// `email`) sent as `choice` (#1661).
-///
-/// A name as From carries it: without bidi overrides, embeddings and
-/// isolates, trimmed, `None` when nothing is left. Setup and Your name
-/// refuse them now, but a name stored before #1775, or a JMAP identity's
-/// name from the server, may hold one, and it would make From read
-/// differently for every recipient. Marks are kept.
+/// A name as From carries it (#1775): without bidi overrides, embeddings
+/// and isolates, trimmed, `None` when nothing is left. Setup and Your name
+/// refuse them now, but a name stored before #1775 may hold one, and it
+/// would make From read differently for every recipient. Marks are kept.
+/// A JMAP identity's name has every bidi control, marks included, removed
+/// as it is read from the server (mailcrane-jmap `submission.rs`
+/// `clean_text`); this covers it again if one was stored another way.
 fn from_name(name: &str) -> Option<String> {
     let clean: String = name
         .chars()
@@ -160,6 +159,9 @@ fn from_name(name: &str) -> Option<String> {
     Some(clean.trim().to_owned()).filter(|n| !n.is_empty())
 }
 
+/// The sender for a message of `account` (whose details are `name` and
+/// `email`) sent as `choice` (#1661).
+///
 /// No choice, or an IMAP account: the account's own name and address, as
 /// before. Otherwise the stored identity with the chosen id, if it still
 /// covers the chosen address, else one that covers it (RFC 8621 §7.5: the
