@@ -2,7 +2,8 @@
 //!
 //! The rules keep their local meaning (M4-09):
 //!
-//! - they run in order; a rule's text tests are "contains", ignoring case;
+//! - they run in order; a rule's text tests are "contains", ignoring case
+//!   (a List-Id test looks only inside the id's angle brackets, #1366);
 //! - flag actions (mark read, flag) add up;
 //! - of the moving actions (move, archive, delete) the first matching rule's
 //!   wins;
@@ -91,6 +92,13 @@ pub struct ScriptRule {
 }
 
 impl ScriptRule {
+    /// The Sieve test this rule compiles to. It can change with the app
+    /// (#1366), not only with the rule, so what runs where is decided by
+    /// it too.
+    pub fn sieve_condition(&self, ext: &Extensions) -> String {
+        condition(self, ext)
+    }
+
     /// Whether the server's extensions can express this rule.
     pub fn supported(&self, ext: &Extensions) -> bool {
         let flags_ok = self.flags.is_empty() || ext.imap4flags;
@@ -158,20 +166,43 @@ fn test_text(t: &Test, ext: &Extensions) -> String {
         Field::Subject => "\"subject\"",
         Field::ListId => "\"list-id\"",
     };
-    let value = match t.field {
-        Field::ListId => {
-            let id = text.trim_start_matches('<').trim_end_matches('>');
-            quote(&format!("<{id}>"))
-        }
-        _ => quote(text),
-    };
     let comparator = if ext.unicode_casemap {
         " :comparator \"i;unicode-casemap\""
     } else {
         ""
     };
+    if t.field == Field::ListId {
+        return list_id_test(text, comparator);
+    }
     // RFC 5228 §5.7; `:contains` has no wildcards, so the text is literal.
-    format!("header :contains{comparator} {headers} {value}")
+    format!("header :contains{comparator} {headers} {}", quote(text))
+}
+
+/// A List-Id test (#1366): the text is somewhere inside the id's angle
+/// brackets (RFC 2919), as on the device, which stores only the id. Sieve
+/// can't pick the last bracket pair, so a description phrase that holds
+/// `<…>` itself can still match here, and the server reads every List-Id
+/// header: rare gaps the old `:contains "<id>"` had as well. A lone `<` in
+/// the phrase widens the first: `List-Id: a<b news <x.example>` matches
+/// "news" here but not on the device, since Sieve can't keep `*` from
+/// crossing a space or a `<` (#1366 review). `:matches` (RFC 5228 §2.7.1)
+/// gives `*`, `?` and `\` a meaning, and an id holds only
+/// `[A-Za-z0-9._+=-]` (`list_id_of` in mailcrane-mime): text with any other
+/// character can't match on the device either, so it is `false`, never a
+/// live wildcard. A List-Id without brackets matches nowhere once the rule
+/// is on the server: the server needs the brackets, as the old
+/// `:contains "<id>"` did, and the device skips a rule the server runs
+/// (#1734).
+fn list_id_test(text: &str, comparator: &str) -> String {
+    let id = text.trim_start_matches('<').trim_end_matches('>');
+    let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '=');
+    if id.is_empty() || !id.chars().all(id_char) {
+        return "false".into();
+    }
+    format!(
+        "header :matches{comparator} \"list-id\" {}",
+        quote(&format!("*<*{id}*>*"))
+    )
 }
 
 fn condition(rule: &ScriptRule, ext: &Extensions) -> String {
@@ -349,7 +380,7 @@ mod tests {
              if header :contains \"from\" \"boss@example.org\" {{\r\n  addflag [\"\\\\Flagged\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  addflag [\"\\\\Seen\"];\r\n}}\r\n\
              if anyof(header :contains \"subject\" \"Invoice\", header :contains [\"to\", \"cc\"] \"billing\") {{\r\n  fileinto \"Bills\";\r\n}}\r\n\
-             elsif header :contains \"list-id\" \"<news.example.net>\" {{\r\n  discard;\r\n}}\r\n"
+             elsif header :matches \"list-id\" \"*<*news.example.net*>*\" {{\r\n  discard;\r\n}}\r\n"
         );
         assert_eq!(script, want);
     }
@@ -441,6 +472,59 @@ mod tests {
         )
         .expect("ok");
         assert!(script.contains("if false {"));
+    }
+
+    fn list_id(text: &str) -> Test {
+        Test {
+            field: Field::ListId,
+            text: text.into(),
+        }
+    }
+
+    /// #1366: a List-Id test is "contains" inside the brackets, written
+    /// from RFC 5228 §2.7.1.
+    #[test]
+    fn a_list_id_test_matches_inside_the_brackets() {
+        let none = Extensions::default();
+        for (text, want) in [
+            ("qalist", "header :matches \"list-id\" \"*<*qalist*>*\""),
+            (
+                "<news.example.net>",
+                "header :matches \"list-id\" \"*<*news.example.net*>*\"",
+            ),
+            (
+                " a-b_c+d=e.NET ",
+                "header :matches \"list-id\" \"*<*a-b_c+d=e.NET*>*\"",
+            ),
+        ] {
+            assert_eq!(test_text(&list_id(text), &none), want, "{text:?}");
+        }
+        let casemap = Extensions {
+            unicode_casemap: true,
+            ..ALL
+        };
+        assert_eq!(
+            test_text(&list_id("qalist"), &casemap),
+            "header :matches :comparator \"i;unicode-casemap\" \"list-id\" \"*<*qalist*>*\""
+        );
+    }
+
+    /// #1366: text no id can hold is `false`, never a wildcard.
+    #[test]
+    fn a_list_id_test_with_other_characters_never_matches() {
+        for text in [
+            "a*b",
+            "a?b",
+            "a\\b",
+            "a\"b",
+            "a b",
+            "é.example",
+            "<>",
+            "<",
+            "  ",
+        ] {
+            assert_eq!(test_text(&list_id(text), &ALL), "false", "{text:?}");
+        }
     }
 
     #[test]

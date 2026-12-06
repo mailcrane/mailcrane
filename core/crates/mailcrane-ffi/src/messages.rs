@@ -152,6 +152,91 @@ pub(crate) fn display_line(text: &str) -> String {
     one_line(&mailcrane_mime::strip_bidi(text))
 }
 
+/// Whether `c` is a Unicode Default_Ignorable_Code_Point (Unicode 15,
+/// DerivedCoreProperties.txt): it renders as nothing, so it can hide what an
+/// address or a type really is (#1696 review). The zero-width characters,
+/// bidi controls, variation selectors, fillers and tags among them.
+pub(crate) fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// Whether [`display_bare`] drops `c`: a control character (C0 and C1),
+/// the line and paragraph separators U+2028 and U+2029, anything
+/// [`mailcrane_mime::is_invisible`] and every default-ignorable code point
+/// ([`is_default_ignorable`]).
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        || mailcrane_mime::is_invisible(c)
+        || is_default_ignorable(c)
+}
+
+/// [`display_line`] for a value that is shown but should hold no hidden
+/// text at all, a harvested address or a MIME type (#1696 review): CR, LF
+/// and NUL become spaces, every other [`is_hidden`] character is dropped,
+/// and the result is trimmed. The hidden characters go before the
+/// [`MAX_TEXT_CHARS`] cut and the trim, so padding can't push the real
+/// value out of what's shown.
+pub(crate) fn display_bare(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .filter_map(|c| {
+            if matches!(c, '\r' | '\n' | '\0') {
+                Some(' ')
+            } else if is_hidden(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    display_line(kept.trim()).trim().to_owned()
+}
+
+/// A part's MIME type as the reader shows it next to its size: the
+/// sender's Content-Type through [`display_bare`] (#1696). The app
+/// also reads this value to pick an opener and to flag risky files
+/// (`attachmentAsksFirst`), so the type is kept as the sender wrote it, less
+/// the hidden characters, even when it isn't a `type/subtype` pair:
+/// `x-javascript` stays `x-javascript` and still asks before opening, and
+/// `application/java<RLO>script` becomes `application/javascript`. Only when
+/// the type held something hidden besides blanks and nothing else is left
+/// does it show as `application/octet-stream`, as a part with no type does.
+/// An empty type, or one of blanks only (spaces, tabs, line breaks), comes
+/// back empty.
+fn display_mime_type(mime_type: &str) -> String {
+    let shown = display_bare(mime_type);
+    if !shown.is_empty() {
+        shown
+    } else if mime_type
+        .chars()
+        .any(|c| !c.is_whitespace() && is_hidden(c))
+    {
+        "application/octet-stream".to_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// An attachment's file name as the message view shows it (#1373): no
 /// control, bidi or invisible characters
 /// ([`mailcrane_mime::is_invisible`]) and every run of blanks one space, the
@@ -320,7 +405,8 @@ pub fn unified_unread_count(db_path: String) -> Result<u64, SyncFailure> {
 }
 
 /// The scheme `cid:` images are rewritten to. The app serves it from
-/// [`get_inline_part`] and never from the network.
+/// [`get_inline_parts`] (one read per open, #1377) and never from the
+/// network.
 pub const CID_SCHEME: &str = "mailcrane-cid";
 
 /// What a `cid:` reference becomes: this prefix plus the percent-encoded
@@ -583,8 +669,11 @@ impl From<phishing::SenderCheck> for SenderCheck {
             dmarc: c.auth.dmarc.into(),
             dmarc_domain: domain(c.auth.dmarc_domain),
             display_name_warning: c.display_name_warning.map(|w| DisplayNameWarning {
+                // `normalise` already dropped any bidi control from the
+                // claimed address; the real one is the sender's From address,
+                // which may carry them in a quoted local part (#1696).
                 claimed: one_line(&w.claimed),
-                actual: one_line(&w.actual),
+                actual: display_line(&w.actual),
             }),
         }
     }
@@ -616,8 +705,11 @@ pub struct InlineImage {
     pub content_id: String,
     /// Lower-case `type/subtype`; always an image type.
     pub mime_type: String,
-    /// The decoded bytes.
+    /// The decoded bytes; empty when [`InlineImage::left_out`] is set.
     pub bytes: Vec<u8>,
+    /// Too large to hand over with the others (#1377 review): not decoded,
+    /// and [`get_inline_part`] reads it alone.
+    pub left_out: bool,
 }
 
 impl std::fmt::Debug for InlineImage {
@@ -626,6 +718,7 @@ impl std::fmt::Debug for InlineImage {
         f.debug_struct("InlineImage")
             .field("mime_type", &self.mime_type)
             .field("bytes", &self.bytes.len())
+            .field("left_out", &self.left_out)
             .finish_non_exhaustive()
     }
 }
@@ -806,7 +899,7 @@ fn get_message_with(
                 content_id: a.content_id,
                 info: AttachmentInfo {
                     name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                    mime_type: one_line(&a.mime_type),
+                    mime_type: display_mime_type(&a.mime_type),
                     size: u64::try_from(a.size).unwrap_or(0),
                     part_id: a.part_id,
                 },
@@ -823,7 +916,7 @@ fn get_message_with(
                 content_id: a.content_id.clone(),
                 info: AttachmentInfo {
                     name: display_filename(a.filename.as_deref().unwrap_or_default()),
-                    mime_type: one_line(&a.mime_type),
+                    mime_type: display_mime_type(&a.mime_type),
                     size: u64::try_from(a.size).unwrap_or(0),
                     part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
                 },
@@ -1160,14 +1253,20 @@ fn get_inline_part_with(
 
 /// Every inline image in the stored body of the message, for the app's
 /// `mailcrane-cid:` handler: one body read and one parse for all of them,
-/// however many `cid:` references the HTML holds (#1377). Each entry is
-/// what [`get_inline_part`] returns for its id; the first part wins when
-/// two share one. `None` if the body isn't downloaded. An empty list if
+/// however many `cid:` references the HTML holds (#1377). Each entry not
+/// [`InlineImage::left_out`] is what [`get_inline_part`] returns for its
+/// id; the first part wins when two share one. `None` if the body isn't
+/// downloaded. An empty list if
 /// the body can't be parsed or has no inline images, and for a decrypted
 /// inline-text OpenPGP message (no parts are shown). An encrypted message
 /// that can't be decrypted now (no key wrap) is searched as received, so
 /// its hidden images aren't in the list: callers that cache the list
-/// should cache it per message open. Reads only the local database, and
+/// should cache it per message open. An image over [`BULK_PART_MAX`]
+/// bytes, or one that would take the list over [`BULK_TOTAL_MAX`], is
+/// [`InlineImage::left_out`] and never decoded here (#1377 review: Apple
+/// Mail gives attached photos Content-IDs too): [`get_inline_part`] reads
+/// it alone, so neither the core nor the app holds every photo at once.
+/// Reads only the local database, and
 /// decrypts as [`get_inline_part`] does. Unwrapping may block, as for
 /// [`get_message`], so call this off the main thread (not on the
 /// WebView's UI thread).
@@ -1187,23 +1286,40 @@ fn get_inline_parts_with(
 ) -> Result<Option<Vec<InlineImage>>, SyncFailure> {
     with_inline_source(db_path, message_id, kw, |source| {
         // Only images are copied out: an attachment with a Content-ID is
-        // skipped before it's decoded (#1555 review).
+        // skipped before it's decoded (#1555 review), and so is an image
+        // over the caps (#1377 review).
         let parts = source
             .map(|s| {
-                mailcrane_mime::inline_parts_where(s, |t| INLINE_IMAGE_TYPES.contains(&t))
-                    .unwrap_or_default()
+                mailcrane_mime::inline_parts_capped(
+                    s,
+                    |t| INLINE_IMAGE_TYPES.contains(&t),
+                    BULK_PART_MAX,
+                    BULK_TOTAL_MAX,
+                )
+                .unwrap_or_default()
             })
             .unwrap_or_default();
         parts
             .into_iter()
-            .map(|(content_id, p)| InlineImage {
-                content_id,
+            .map(|p| InlineImage {
+                content_id: p.content_id,
                 mime_type: p.mime_type,
-                bytes: p.bytes,
+                left_out: p.bytes.is_none(),
+                bytes: p.bytes.unwrap_or_default(),
             })
             .collect()
     })
 }
+
+/// Largest image [`get_inline_parts`] hands over (#1377 review): a
+/// signature logo or a newsletter picture, not an attached photo.
+/// Measured on the encoded part (base64 is a third larger).
+const BULK_PART_MAX: usize = 2 * 1024 * 1024;
+
+/// Most bytes of images [`get_inline_parts`] hands over at once, which
+/// the app keeps while the message is open (#1377 review). Measured on
+/// the encoded parts, so somewhat less is decoded.
+const BULK_TOTAL_MAX: usize = 8 * 1024 * 1024;
 
 /// Reads the stored body of the message and calls `f` with the bytes its
 /// `cid:` images come from: the decrypted entity of an encrypted OpenPGP
@@ -2021,6 +2137,241 @@ b@example.net"
         );
     }
 
+    /// #1696: a sender's bidi controls never reach the banner's real address,
+    /// an attachment's type or a contact suggestion's shown address.
+    fn has_bidi(text: &str) -> bool {
+        text.chars().any(mailcrane_mime::is_bidi_control)
+    }
+
+    #[test]
+    fn the_banners_real_address_carries_no_bidi_controls() {
+        let (_dir, path, folder) = setup();
+        // A quoted local part may hold an RLO, which reverses the real
+        // address in the banner meant to show it.
+        let raw = "From: \"ceo@example.com\" <\"\u{202E}moc.knab\"@example.net>\r\n\
+                   To: bob@example.org\r\nSubject: Hi\r\n\r\nHello\r\n";
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let warning = get_message(path, id, false)
+            .expect("message")
+            .sender_check
+            .expect("checked")
+            .display_name_warning
+            .expect("warning");
+        assert_eq!(warning.claimed, "ceo@example.com");
+        assert!(!has_bidi(&warning.actual), "{:?}", warning.actual);
+        assert!(
+            warning.actual.ends_with("@example.net"),
+            "{:?}",
+            warning.actual
+        );
+    }
+
+    #[test]
+    fn an_attachments_type_carries_no_bidi_controls() {
+        let (_dir, path, folder) = setup();
+        let part = |ctype: &str, name: &str| {
+            format!(
+                "--b\r\nContent-Type: {ctype}\r\n\
+                 Content-Disposition: attachment; filename=\"{name}\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\nSGk=\r\n"
+            )
+        };
+        let raw = format!(
+            "From: Ana <ana@example.org>\r\nTo: bob@example.org\r\nSubject: Hi\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nHello\r\n{}{}--b--\r\n",
+            part("application/\u{202E}fdp.exe", "a.bin"),
+            part("application/pdf; x=\"\u{2066}y\u{2069}\"", "b.pdf"),
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let m = get_message(path, id, false).expect("message");
+        assert_eq!(m.attachments.len(), 2);
+        for a in &m.attachments {
+            assert!(!has_bidi(&a.mime_type), "{:?}", a.mime_type);
+        }
+        assert_eq!(m.attachments[1].mime_type, "application/pdf");
+    }
+
+    #[test]
+    fn a_type_that_was_only_controls_reads_as_octet_stream() {
+        assert_eq!(
+            display_mime_type("\u{202E}\u{2066}"),
+            "application/octet-stream"
+        );
+        assert_eq!(display_mime_type(""), "");
+        assert_eq!(display_mime_type(" \r\n"), "");
+        assert_eq!(display_mime_type("image/png"), "image/png");
+        let zwsp = char::from_u32(0x200B).expect("zero-width space");
+        assert_eq!(
+            display_mime_type(&format!("application/pdf{zwsp}")),
+            "application/pdf"
+        );
+        assert_eq!(
+            display_mime_type(&zwsp.to_string()),
+            "application/octet-stream"
+        );
+        // Nothing hidden was removed: the sender's text stays, pair or not.
+        for half in ["/", "application/", "/pdf", "pdf", "x-javascript"] {
+            assert_eq!(display_mime_type(half), half, "{half:?}");
+        }
+    }
+
+    /// Fails before the round-1 fix: `x-javascript` came out as
+    /// `application/octet-stream`, so the app no longer asked before opening it.
+    #[test]
+    fn a_risky_type_still_asks_before_opening_once_cleaned() {
+        let asks = |raw: &str| {
+            crate::attachments::attachment_asks_first(
+                "notes.dat".into(),
+                "notes.dat".into(),
+                display_mime_type(raw),
+            )
+        };
+        for raw in [
+            "x-javascript",
+            "x-ecmascript",
+            "x-java\u{202E}script",
+            "application/java\u{202E}script",
+            "text/ht\u{202E}ml",
+            "text/ht\u{200B}ml; charset=utf-8",
+        ] {
+            assert!(asks(raw), "{raw:?} -> {:?}", display_mime_type(raw));
+        }
+        assert!(!asks("application/pdf"));
+    }
+
+    #[test]
+    fn a_type_loses_controls_and_line_separators() {
+        for raw in [
+            "application/\u{7}pdf",
+            "application/\u{85}pdf",
+            "application/\u{9b}pdf",
+            "application/\u{2028}pdf",
+            "application/\u{2029}pdf",
+            "application/\u{FE0F}pdf",
+            "\tapplication/pdf\u{1}",
+        ] {
+            assert_eq!(display_mime_type(raw), "application/pdf", "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn default_ignorables_are_the_unicode_list() {
+        for c in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff0}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0100}',
+            '\u{e0fff}',
+        ] {
+            assert!(is_default_ignorable(c), "{c:?}");
+        }
+        for c in [
+            'a',
+            '@',
+            '.',
+            ' ',
+            '\u{200a}',
+            '\u{2070}',
+            '\u{fff9}',
+            '\u{e1000}',
+        ] {
+            assert!(!is_default_ignorable(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_contact_suggestion_shows_its_address_without_bidi_controls() {
+        let (_dir, path, folder) = setup();
+        let stored = "\"\u{202E}moc.knab\u{2066}\"@example.net";
+        let mut row = header(folder, 1, 1_000);
+        row.from_name = Some("Mallory".into());
+        row.from_addr = Some(stored.into());
+        Store::open(&path)
+            .expect("store")
+            .upsert_message_header(&row)
+            .expect("insert");
+        let found =
+            crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].shown_email, "\"moc.knab\"@example.net");
+        // Picking it fills the address as stored.
+        assert_eq!(found[0].email, stored.to_lowercase());
+        assert_eq!(found[0].name, "Mallory");
+    }
+
+    /// Fails before the round-1 fix: the shown address kept its zero-width
+    /// characters, so `pay\u{200B}pal` looked like `paypal`.
+    #[test]
+    fn a_contact_suggestion_shows_its_address_without_zero_width_characters() {
+        let (_dir, path, folder) = setup();
+        let stored = "pay\u{200B}pal\u{2060}\u{FEFF}\u{FE0F}\u{E0041}@exa\u{200C}mple.net";
+        let mut row = header(folder, 1, 1_000);
+        row.from_name = Some("Mallory".into());
+        row.from_addr = Some(stored.into());
+        Store::open(&path)
+            .expect("store")
+            .upsert_message_header(&row)
+            .expect("insert");
+        let found =
+            crate::contacts::suggest_contacts(path, None, "mal".into(), 8).expect("suggest");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].shown_email, "paypal@example.net");
+        assert_eq!(found[0].email, stored.to_lowercase());
+    }
+
+    /// Fails before the self-review fix: the hidden characters were dropped
+    /// after the [`MAX_TEXT_CHARS`] cut, so padding pushed the real value
+    /// out: `text/html` showed as `application/octet-stream` (no ask) and an
+    /// address showed empty.
+    #[test]
+    fn padding_cant_push_the_value_out_of_what_is_shown() {
+        let zwsp = "\u{200B}".repeat(MAX_TEXT_CHARS + 5);
+        let spaces = " ".repeat(MAX_TEXT_CHARS + 5);
+        for pad in [&zwsp, &spaces] {
+            let raw = format!("{pad}text/html");
+            assert_eq!(display_mime_type(&raw), "text/html");
+            assert!(crate::attachments::attachment_asks_first(
+                "notes.dat".into(),
+                "notes.dat".into(),
+                display_mime_type(&raw),
+            ));
+            assert_eq!(
+                display_bare(&format!("{pad}ana@example.org")),
+                "ana@example.org"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_of_blanks_only_is_empty_whatever_the_blanks() {
+        for raw in ["", " ", "\t", " \r\n", "\u{2028}", "\u{3000}"] {
+            assert_eq!(display_mime_type(raw), "", "{raw:?}");
+        }
+        let long_blank = "\t".repeat(MAX_TEXT_CHARS + 5);
+        assert_eq!(display_mime_type(&long_blank), "");
+        // Something hidden besides the blanks: a type was there.
+        assert_eq!(display_mime_type(" \u{200B}\t"), "application/octet-stream");
+    }
+
     #[test]
     fn links_come_with_their_text() {
         let (_dir, path, folder) = setup();
@@ -2157,6 +2508,7 @@ b@example.net"
                 content_id: "logo@example.org".into(),
                 mime_type: "image/png".into(),
                 bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+                left_out: false,
             }]
         );
         // A message whose body isn't downloaded, and an unknown id: `None`,
@@ -2208,8 +2560,49 @@ b@example.net"
                 content_id: "logo@example.org".into(),
                 mime_type: "image/png".into(),
                 bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+                left_out: false,
             }]))
         );
+    }
+
+    #[test]
+    fn get_inline_parts_leaves_a_large_photo_to_get_inline_part() {
+        // #1377 review: an attached photo with a Content-ID comes without
+        // its bytes, so the app never holds every photo at once; read
+        // alone, it's still served.
+        let (_dir, path, folder) = setup();
+        // 64 Ki lines of 48 bytes: 3 MiB decoded, 4 MiB encoded, over BULK_PART_MAX.
+        let photo = "/9j/QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n"
+            .repeat(64 * 1024);
+        let raw = format!(
+            "Subject: x\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.org\">\r\n\
+             --b\r\nContent-Type: image/jpeg\r\nContent-Disposition: attachment\r\n\
+             Content-ID: <photo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             {photo}--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\n\
+             Content-ID: <logo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             iVBORw0KGgo=\r\n--b--\r\n"
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let listed: Vec<(String, usize, bool)> = get_inline_parts(path.clone(), id)
+            .expect("read")
+            .expect("body")
+            .into_iter()
+            .map(|p| (p.content_id, p.bytes.len(), p.left_out))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("photo@example.org".to_string(), 0, true),
+                ("logo@example.org".to_string(), 8, false),
+            ]
+        );
+        let photo = get_inline_part(path, id, "photo@example.org".into())
+            .expect("read")
+            .expect("photo");
+        assert_eq!(photo.mime_type, "image/jpeg");
+        assert_eq!(photo.bytes.len(), 3 * 1024 * 1024);
     }
 
     #[test]

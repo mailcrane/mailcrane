@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -26,6 +27,7 @@ import app.mailcrane.core.Priority
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.SwipeableRow
 import app.mailcrane.ui.messagelist.swipeA11yLabel
+import app.mailcrane.ui.messagelist.swipeActions
 import java.time.ZonedDateTime
 
 /** The tag of Settings' sample row, for tests. */
@@ -70,17 +72,18 @@ internal fun SwipePreviewSection(swipe: SwipeSettings) {
         )
         val right = swipe.right
         val left = swipe.left
-        val row: @Composable () -> Unit = {
+        // The actions go on the sample's own node, the one TalkBack reads (#1459).
+        val row: @Composable (List<CustomAccessibilityAction>) -> Unit = { actions ->
             MessageRow(
                 message = sample,
                 now = now,
                 locale = locale,
-                modifier = Modifier.testTag(SWIPE_PREVIEW_TAG),
+                modifier = Modifier.testTag(SWIPE_PREVIEW_TAG).swipeActions(actions),
             )
         }
         // Until both swipes are read, the sample doesn't swipe: no action shows before the stored one (#921).
         if (right == null || left == null) {
-            row()
+            row(emptyList())
             return@Column
         }
         SwipeableRow(

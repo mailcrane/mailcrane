@@ -43,4 +43,7 @@
     <string name="message_show_quoted">Show quoted text</string>
     <!-- The same button once the quoted text is shown: folds it again (#1376). -->
     <string name="message_hide_quoted">Hide quoted text</string>
+    <!-- A change to a message (archive, mark read, move...) was undone because the message's own folder no longer
+         exists: it was deleted on the server (#1447). -->
+    <string name="action_undone_folder_gone">The folder no longer exists, so the change was undone</string>
 </resources>

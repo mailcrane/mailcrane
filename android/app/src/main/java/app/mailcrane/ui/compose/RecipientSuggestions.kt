@@ -33,15 +33,17 @@ internal fun RecipientSuggestions(
     ) {
         Column {
             suggestions.forEach { s ->
+                // The cleaned address for display (#1696); a pick still fills the stored one.
+                val email = s.shownEmail
                 ListItem(
                     // Without a name, the headline is the address: LTR (#1449).
                     headlineContent = {
                         Text(
-                            s.name.ifBlank { s.email },
+                            s.name.ifBlank { email },
                             style = if (s.name.isBlank()) ltrDirection() else ownDirection(),
                         )
                     },
-                    supportingContent = if (s.name.isBlank()) null else ({ Text(s.email, style = ltrDirection()) }),
+                    supportingContent = if (s.name.isBlank()) null else ({ Text(email, style = ltrDirection()) }),
                     modifier = Modifier.clickable { onPick(s) },
                 )
             }

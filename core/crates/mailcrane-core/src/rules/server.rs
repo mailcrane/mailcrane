@@ -171,6 +171,28 @@ fn to_script_rule(rule: &NewRule, folders: &Folders) -> Option<ScriptRule> {
     })
 }
 
+/// Whether `r` has a List-Id test, which the app wrote differently before
+/// #1366.
+fn has_list_id(r: &ScriptRule) -> bool {
+    r.tests.iter().any(|t| t.field == Field::ListId)
+}
+
+/// What a deployed rule is known by. A List-Id rule's also holds its
+/// compiled test: the server runs the old one until the new script is up,
+/// so meanwhile the device runs the rule. So does a rule after a List-Id
+/// rule that stops processing or moves mail, since the old script guards
+/// it with the old test, through `stop` or the elsif chain of moving rules
+/// (`after_list_id_stop`). Other rules keep the fingerprint they had,
+/// so an update doesn't move them all back to the device until the next
+/// upload.
+fn fingerprint(r: &ScriptRule, ext: &Extensions, after_list_id_stop: bool) -> String {
+    if has_list_id(r) || after_list_id_stop {
+        fnv(&format!("{r:?} {}", r.sieve_condition(ext)))
+    } else {
+        fnv(&format!("{r:?}"))
+    }
+}
+
 /// Decides, for `account`'s enabled rules in order, which go to the server.
 ///
 /// A rule stays on the device if the server can't express it. After a
@@ -192,6 +214,7 @@ pub fn plan(store: &Store, account: AccountId, ext: &Extensions) -> Result<Plan,
     }
     let mut plan = Plan::default();
     let mut rest_local = false;
+    let mut after_list_id_stop = false;
     for rule in rules {
         if !rule.rule.enabled || rule.rule.conditions.is_empty() || rule.rule.actions.is_empty() {
             continue;
@@ -214,7 +237,8 @@ pub fn plan(store: &Store, account: AccountId, ext: &Extensions) -> Result<Plan,
                 plan.device.push(rule.id);
             }
             Some(r) => {
-                let fingerprint = fnv(&format!("{r:?}"));
+                let fingerprint = fingerprint(&r, ext, after_list_id_stop);
+                after_list_id_stop |= (r.stop || r.moving.is_some()) && has_list_id(&r);
                 plan.server.push((rule.id, r, fingerprint));
             }
             None => {

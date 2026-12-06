@@ -110,6 +110,13 @@ pub enum Fault {
         folder: Option<String>,
         text: String,
     },
+    /// IMAP: every command whose line contains `text`, ignoring case, is
+    /// answered `NO [<code>] ...` with this RFC 5530 response code
+    /// (`UNAVAILABLE`, `INUSE`, `NONEXISTENT`, ...) and not carried out.
+    RefuseCommandWithCode {
+        text: String,
+        code: String,
+    },
     DropMidResponse,
     /// SMTP only: close the connection right after `354`, before the message ends.
     DropMidData,

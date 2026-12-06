@@ -1641,6 +1641,7 @@ mod jmap;
 mod pool;
 mod prefetch;
 mod push;
+mod servers;
 
 pub(crate) use jmap::jmap_auth;
 pub use pool::CloseReason;
@@ -1663,6 +1664,8 @@ pub(crate) use prefetch::{gate_for, AccountGate, PrefetchJob, PrefetchOnChange, 
 pub use prefetch::{BackgroundDownload, DeviceConditions};
 
 #[cfg(test)]
+mod gone_tests;
+#[cfg(test)]
 mod moved_tests;
 #[cfg(test)]
 mod poison_tests;
@@ -1678,6 +1681,8 @@ mod refresh_tests;
 mod remove_tests;
 #[cfg(test)]
 mod search_names_tests;
+#[cfg(test)]
+mod servers_changed_tests;
 #[cfg(test)]
 mod stack_tests;
 #[cfg(test)]

@@ -12,9 +12,11 @@ import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ComposeAttachment
 import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ComposeDraft
+import app.mailcrane.core.ComposeIdentity
 import app.mailcrane.core.CoreLog
 import app.mailcrane.core.DraftFailure
 import app.mailcrane.core.DraftKind
+import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientEntry
 import app.mailcrane.core.RecipientField
@@ -77,6 +79,12 @@ enum class ComposeError {
     TOO_LARGE,
     ACCOUNT_NOT_FOUND,
     INVALID_SENDER,
+
+    /** The From address is no identity of the account, so the core won't send from it (#1661). */
+    SENDER_NOT_IDENTITY,
+
+    /** Signing was asked for From, an identity alias with no OpenPGP key of its own (#1661, #1677). */
+    NO_KEY_FOR_ALIAS,
     MISSING_CREDENTIALS,
 
     /** The account is kept on this device only and has no mail server to send through (#1493). */
@@ -214,6 +222,21 @@ data class ComposeUiState(
     val bodyStyles: List<CharStyle> = emptyList(),
     /** Send plain text only, even with formatting. Replies start this way. */
     val plainTextOnly: Boolean = false,
+    /**
+     * The JMAP identity to send as (#1661), of [fromAccountId]; null sends from the account's address. Kept with a
+     * saved draft and through Undo send.
+     */
+    val identity: ComposeIdentity? = null,
+    /** Each JMAP account's identities as last stored (#1661), for the From picker; IMAP accounts have none. */
+    val identities: Map<Long, List<IdentitySummary>> = emptyMap(),
+    /**
+     * The identity a reply or draft started with, of [matchedAccountId] (#1661): when it is an address under a
+     * wildcard, the picker keeps offering it after a switch away.
+     */
+    val matchedAddress: ComposeIdentity? = null,
+    val matchedAccountId: Long? = null,
+    /** The Bcc entries the chosen identity put in the Bcc field (#1661), by [bccKey]: a switch takes only these out. */
+    val identityBcc: Set<String> = emptySet(),
 ) {
     fun field(which: RecipientField) =
         when (which) {
@@ -240,12 +263,32 @@ data class ComposeUiState(
         // A draft with only a file is kept too (#1554 review).
         get() = hasText || attachments.isNotEmpty()
 
+    // The identity's own Bcc entries aren't typed content (#1680 review): a new message with only them is empty.
     private val hasText: Boolean
-        get() = !to.isEmpty || !cc.isEmpty || !bcc.isEmpty || subject.isNotBlank() || body.isNotBlank()
+        get() =
+            !to.isEmpty ||
+                !cc.isEmpty ||
+                bcc.input.isNotBlank() ||
+                bcc.chips.any { bccKey(it) !in identityBcc } ||
+                subject.isNotBlank() ||
+                body.isNotBlank()
 
-    /** The From picker is hidden when there is only one account to send from, and From is it. */
+    /** The From picker's lines (#1661): each account that can send, or each of its identities, grouped by account. */
+    val fromChoices: List<FromChoice>
+        get() =
+            if (matchedAddress != null) {
+                fromChoicesOf(sendableAccounts, identities, matchedAccountId, matchedAddress)
+            } else {
+                fromChoicesOf(sendableAccounts, identities, fromAccountId, identity)
+            }
+
+    /** The line for what From is now. */
+    val selectedFrom: FromChoice?
+        get() = selectedFromOf(fromChoices, accounts, fromAccountId, identity)
+
+    /** The From picker is hidden when there is only one choice to send from (#1661), and From is it. */
     val showFromPicker: Boolean
-        get() = sendableAccounts.size > 1 || (fromHasNoServer && sendableAccounts.isNotEmpty())
+        get() = fromChoices.size > 1 || (fromHasNoServer && sendableAccounts.isNotEmpty())
 }
 
 @HiltViewModel
@@ -317,9 +360,15 @@ class ComposeViewModel
             }
             if (draft != null) {
                 if (_state.value.openedDraft != draft) openDraft(draft)
-            } else if (prefill == null) {
+            } else if (prefill != null) {
+                // Starts as the default identity too, like any new message, but with no signature (#1680 review).
+                if (_state.value.identity == null) pickDefaultIdentity(accountId)
+            } else {
                 if (reply != null && _state.value.prefilledFor != reply) prefill(reply)
-                if (reply == null && !_state.value.signatureAdded) addSignature(accountId)
+                if (reply == null && !_state.value.signatureAdded) {
+                    // A new message starts as the account's default identity, with its signature (#1661).
+                    addSignature(accountId, pickDefault = true)
+                }
             }
             viewModelScope.launch {
                 val accounts =
@@ -347,17 +396,108 @@ class ComposeViewModel
                         accounts.firstOrNull { it.canSend }?.id
                             ?: s.fromAccountId?.takeIf { id -> accounts.any { it.id == id } }
                             ?: accounts.firstOrNull()?.id
-                    s.copy(accounts = accounts, fromAccountId = from ?: fallback)
+                    val next = from ?: fallback
+                    // Another account's identity can't stay (#1661).
+                    val kept = if (next != s.fromAccountId) s.withIdentity(next, null) else s
+                    kept.copy(accounts = accounts, fromAccountId = next)
                 }
                 // A fallback is a change of From too (#449 review): the fallback account's signature goes in
                 // through the same latest-wins lookup, and the removed account's late result is dropped. A draft
-                // or reply still loading sets From itself.
+                // or reply still loading sets From itself. Decided before the identities are read below, so a From
+                // picked or loaded during that read isn't taken for a fallback and reset (#1680 review).
                 val now = _state.value
                 val fellBack = now.fromAccountId
                 if (fellBack != null && fellBack != before && now.signatureAdded && !now.loadingContent) {
-                    lookUpSignature(fellBack)
+                    // A prefill (a message to a machine) still gets no signature, only the default identity; as
+                    // above, a prefill is any message with one that isn't a draft.
+                    if (prefill != null && draft == null) {
+                        pickDefaultIdentity(fellBack)
+                    } else {
+                        lookUpSignature(fellBack, pickDefault = true)
+                    }
                 }
+                // Each account's identities for the picker, read again each time the screen opens, so one added,
+                // renamed or removed on the server since shows (#1661).
+                accounts.forEach { identitiesOf(it.id, refresh = true) }
             }
+        }
+
+        /**
+         * [accountId]'s identities (#1661), read from the core once and kept in the state for the picker; with
+         * [refresh], read again. A read that fails keeps the last list read and isn't kept itself, so the next one
+         * tries again (#1680 review); with none read yet, the message is sent from the account's address.
+         */
+        private suspend fun identitiesOf(
+            accountId: Long,
+            refresh: Boolean = false,
+        ): List<IdentitySummary> {
+            val known = _state.value.identities[accountId]
+            if (!refresh && known != null) return known
+            val list =
+                try {
+                    core.listIdentities(accountId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    runCatching { Log.w(CoreLog.TAG, "compose: no identities for account $accountId") }
+                    return known.orEmpty()
+                }
+            _state.update { it.copy(identities = it.identities + (accountId to list)) }
+            return list
+        }
+
+        /** The identity a new message from [accountId] starts with (#1661); null when it can't be read. */
+        private suspend fun defaultIdentityOf(accountId: Long): ComposeIdentity? =
+            try {
+                core.defaultIdentity(accountId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                runCatching { Log.w(CoreLog.TAG, "compose: no default identity for account $accountId") }
+                null
+            }
+
+        /**
+         * This state with [next] as the identity of [accountId] (#1661): the Bcc entries the old identity added
+         * leave the Bcc field and the new one's are shown there, so no copy goes out unseen. The caller sets From.
+         */
+        private fun ComposeUiState.withIdentity(
+            accountId: Long?,
+            next: ComposeIdentity?,
+        ): ComposeUiState {
+            val (chips, owned) = swapIdentityBcc(bcc.chips, identityBcc, identityBccOf(accountId, next))
+            return copy(
+                identity = next,
+                bcc = bcc.copy(chips = chips),
+                identityBcc = owned,
+                showCcBcc = showCcBcc || chips.isNotEmpty(),
+            )
+        }
+
+        /** The Bcc entries of [chosen], an identity of [account], as chips; none when it isn't stored. */
+        private fun ComposeUiState.identityBccOf(
+            account: Long?,
+            chosen: ComposeIdentity?,
+        ): List<RecipientChip> {
+            val entries =
+                chosen
+                    ?.let { c -> identities[account]?.firstOrNull { it.identityId == c.identityId } }
+                    ?.bcc
+                    .orEmpty()
+            return if (entries.isEmpty()) emptyList() else chipsOf(entries).chips
+        }
+
+        /**
+         * The signature for [identity] of [accountId] (#1661): the identity's own when it has one, else the
+         * account's. A failure to read it is [readSignature]'s.
+         */
+        private suspend fun signatureOf(
+            accountId: Long,
+            identity: ComposeIdentity?,
+        ): Result<String?> {
+            val own =
+                identity?.let { c -> identitiesOf(accountId).firstOrNull { it.identityId == c.identityId } }?.signature
+            return if (!own.isNullOrBlank()) Result.success(own) else readSignature(accountId)
         }
 
         /** The running draft or reply load, if any, and which one it is (#435). */
@@ -410,7 +550,15 @@ class ComposeViewModel
             val (id, draft) = loaded
             val cc = chipsOf(draft.cc)
             val bcc = chipsOf(draft.bcc)
+            // Its identity's Bcc entries, so a switch takes them out (#1661).
+            draft.identity?.let { identitiesOf(draft.accountId) }
             _state.update {
+                val saved = bcc.chips.map(::bccKey).toSet()
+                val identityBcc =
+                    it.identityBccOf(draft.accountId, draft.identity).map(::bccKey).filter { k ->
+                        k in
+                            saved
+                    }
                 // Back to a saved draft: carry on writing at its end (#419).
                 it.withOutsideBody(draft.bodyText, cursorAtEnd = true).copy(
                     draftId = id,
@@ -425,6 +573,11 @@ class ComposeViewModel
                     references = draft.references,
                     forwardAttachmentsOf = draft.forwardAttachmentsOf,
                     priority = draft.priority,
+                    // Its identity too (#1661); its Bcc is in the saved Bcc field already.
+                    identity = draft.identity,
+                    identityBcc = identityBcc.toSet(),
+                    matchedAddress = draft.identity,
+                    matchedAccountId = draft.accountId,
                     // A saved draft, or one back from Undo send, keeps its files and formatting (#975).
                     attachments = draft.attachments,
                     bodyStyles = draft.rich?.let { rich -> stylesFromRichDoc(draft.bodyText, rich) }.orEmpty(),
@@ -556,6 +709,7 @@ class ComposeViewModel
                 attachments = attachments,
                 forwardAttachmentsOf = forwardAttachmentsOf,
                 rich = richDoc(),
+                identity = identity,
             )
         }
 
@@ -579,11 +733,14 @@ class ComposeViewModel
         /** A new message's first signature hasn't been put in yet: the next lookup to land adds it (#449). */
         private var signatureToAdd = false
 
-        /** Adds the From account's signature to a new message, once. */
-        private fun addSignature(accountId: Long) {
+        /** Adds the From account's signature to a new message, once; [pickDefault] as in [lookUpSignature]. */
+        private fun addSignature(
+            accountId: Long,
+            pickDefault: Boolean = false,
+        ) {
             _state.update { it.copy(signatureAdded = true) }
             signatureToAdd = true
-            lookUpSignature(accountId)
+            lookUpSignature(accountId, pickDefault)
         }
 
         /**
@@ -591,13 +748,27 @@ class ComposeViewModel
          * otherwise swapped for the current one. Latest wins (#449): the result applies only if no newer lookup
          * started meanwhile and From is still [accountId], so lookups finishing out of order (a slow first
          * signature, fast From switches) can't add a second signature or one for the wrong account.
+         *
+         * The signature is the chosen identity's when it has one (#1661). With [pickDefault], From has just moved to
+         * [accountId] and its default identity is chosen first.
          */
-        private fun lookUpSignature(accountId: Long) {
+        private fun lookUpSignature(
+            accountId: Long,
+            pickDefault: Boolean = false,
+        ) {
             val generation = ++signatureGeneration
             viewModelScope.launch {
+                fun stale() = generation != signatureGeneration || _state.value.fromAccountId != accountId
+                if (pickDefault) {
+                    identitiesOf(accountId)
+                    val chosen = defaultIdentityOf(accountId)
+                    if (stale()) return@launch
+                    _state.update { it.withIdentity(accountId, chosen) }
+                }
+                val identity = _state.value.identity
                 // One that can't be read: the message keeps the signature it has.
-                val signature = readSignature(accountId).getOrElse { return@launch }
-                if (generation != signatureGeneration || _state.value.fromAccountId != accountId) return@launch
+                val signature = signatureOf(accountId, identity).getOrElse { return@launch }
+                if (stale() || _state.value.identity != identity) return@launch
                 val adding = signatureToAdd
                 signatureToAdd = false
                 _state.update {
@@ -633,6 +804,20 @@ class ComposeViewModel
             }
         }
 
+        /**
+         * Chooses [accountId]'s default identity without touching the signature (#1661), for a prefilled message.
+         * Dropped if From or the identity changed meanwhile (any newer lookup).
+         */
+        private fun pickDefaultIdentity(accountId: Long) {
+            val generation = signatureGeneration
+            viewModelScope.launch {
+                identitiesOf(accountId)
+                val chosen = defaultIdentityOf(accountId) ?: return@launch
+                if (generation != signatureGeneration || _state.value.fromAccountId != accountId) return@launch
+                _state.update { if (it.identity == null) it.withIdentity(accountId, chosen) else it }
+            }
+        }
+
         /** Fills the screen with the core's reply draft: recipients as chips, subject, quoted body. */
         private fun prefill(reply: ReplyRequest) {
             _state.update { it.copy(prefilledFor = reply, signatureAdded = true) }
@@ -650,16 +835,27 @@ class ComposeViewModel
                     return
                 }
             val cc = chipsOf(draft.cc)
+            // The identity the original was sent to, from the core (#1661), with its signature and Bcc.
+            identitiesOf(draft.accountId)
             // One that can't be read: the reply goes without it.
-            val signature = readSignature(draft.accountId).getOrNull()
+            val signature = signatureOf(draft.accountId, draft.identity).getOrNull()
             val kind = if (reply.kind == ReplyKind.FORWARD) DraftKind.FORWARD else DraftKind.REPLY
             val body = core.applySignature(draft.bodyText, signature, kind)
             _state.update {
-                it.withOutsideBody(body).copy(
-                    fromAccountId = draft.accountId,
+                val from =
+                    it
+                        .copy(
+                            fromAccountId = draft.accountId,
+                            identity = null,
+                            identityBcc = emptySet(),
+                            bcc = chipsOf(draft.bcc),
+                            matchedAddress = draft.identity,
+                            matchedAccountId = draft.accountId,
+                        ).withIdentity(draft.accountId, draft.identity)
+                from.withOutsideBody(body).copy(
                     to = chipsOf(draft.to),
                     cc = cc,
-                    showCcBcc = it.showCcBcc || !cc.isEmpty,
+                    showCcBcc = from.showCcBcc || !cc.isEmpty,
                     subject = draft.subject,
                     subjectRevision = it.subjectRevision + 1,
                     signature = signature,
@@ -676,16 +872,45 @@ class ComposeViewModel
                 entries.flatMap { entry -> parse(entry, whole = true)?.entries?.map { it.toChip() }.orEmpty() },
             )
 
-        /** Picks the sender, swapping in its signature if the old one wasn't edited. */
+        /**
+         * Picks the sending account, swapping in its signature if the old one wasn't edited. It starts as the account's
+         * default identity (#1661).
+         */
         fun onFromChange(accountId: Long) {
+            if (_state.value.fromAccountId == accountId) {
+                _state.update { it.copy(error = null) }
+                return
+            }
+            switchFrom(accountId, null, pickDefault = true)
+        }
+
+        /**
+         * Picks a line of the From picker (#1661): an account, or one of its identities. The old identity's Bcc
+         * leaves the Bcc field and the new one's comes in, and an unedited signature is swapped for the new one's.
+         */
+        fun onFromChoice(choice: FromChoice) {
+            val s = _state.value
+            if (choice.accountId == s.fromAccountId && same(choice.identity, s.identity)) {
+                _state.update { it.copy(error = null) }
+                return
+            }
+            // A line without an identity is an account with none stored: its default, if one comes, is picked.
+            switchFrom(choice.accountId, choice.identity, pickDefault = choice.identity == null)
+        }
+
+        /** The one way From changes, by account or by identity; [pickDefault] as in [lookUpSignature]. */
+        private fun switchFrom(
+            accountId: Long,
+            identity: ComposeIdentity?,
+            pickDefault: Boolean,
+        ) {
             val before = _state.value.fromAccountId
-            _state.update { it.copy(fromAccountId = accountId, error = null) }
-            if (before == accountId) return
-            // Saved like any edit (#1254): the draft moves to the new account. Only a saved draft leaves
-            // anything on the old one (#1554 review).
-            if (_state.value.draftId != null) before?.let { movedOff += it }
+            _state.update { it.withIdentity(accountId, identity).copy(fromAccountId = accountId, error = null) }
+            // Saved like any edit (#1254): the draft moves to the new account, and keeps the new identity (#1661).
+            // Only a saved draft leaves anything on the old one (#1554 review).
+            if (before != accountId && _state.value.draftId != null) before?.let { movedOff += it }
             scheduleSave()
-            lookUpSignature(accountId)
+            lookUpSignature(accountId, pickDefault)
         }
 
         /** Text typed into a recipient field. Finished entries (followed by a comma or semicolon) become chips. */
@@ -722,7 +947,7 @@ class ComposeViewModel
                     val account = _state.value.fromAccountId
                     val past =
                         core.suggestContacts(account, prefix, MAX_SUGGESTIONS).map {
-                            RecipientSuggestion(it.name, it.email)
+                            RecipientSuggestion(it.name, it.email, shownEmail = it.shownEmail)
                         }
                     val device = deviceContacts.search(prefix, MAX_SUGGESTIONS)
                     val merged = mergeSuggestions(past, device, MAX_SUGGESTIONS)
@@ -975,6 +1200,7 @@ class ComposeViewModel
                     attachments = committed.attachments,
                     forwardAttachmentsOf = committed.forwardAttachmentsOf,
                     rich = committed.richDoc(),
+                    identity = committed.identity,
                 )
             viewModelScope.launch {
                 val delay = settings.undoSendSeconds.first()
@@ -1045,6 +1271,7 @@ class ComposeViewModel
                     attachments = committed.attachments,
                     forwardAttachmentsOf = committed.forwardAttachmentsOf,
                     rich = committed.richDoc(),
+                    identity = committed.identity,
                 )
             viewModelScope.launch {
                 try {
@@ -1186,6 +1413,7 @@ class ComposeViewModel
                 rememberBody(it.bodyRevision, it.body)
                 ComposeUiState(
                     accounts = it.accounts,
+                    identities = it.identities,
                     bodyRevision = it.bodyRevision + 1,
                     subjectRevision = it.subjectRevision + 1,
                 )
@@ -1212,6 +1440,11 @@ class ComposeViewModel
                 is SendFailure.Refused ->
                     base.copy(
                         error = if (e.temporary) ComposeError.REFUSED_TEMPORARY else ComposeError.REFUSED_PERMANENT,
+                    )
+                // With an identity chosen, the refused From is that identity's address, not the account's (#1661).
+                is SendFailure.InvalidSender ->
+                    base.copy(
+                        error = if (identity != null) ComposeError.SENDER_NOT_IDENTITY else ComposeError.INVALID_SENDER,
                     )
                 else -> base.copy(error = e.toComposeError())
             }
@@ -1253,7 +1486,13 @@ class ComposeViewModel
                     when (which) {
                         RecipientField.TO -> s.copy(to = change(s.to))
                         RecipientField.CC -> s.copy(cc = change(s.cc))
-                        RecipientField.BCC -> s.copy(bcc = change(s.bcc))
+                        RecipientField.BCC -> {
+                            val bcc = change(s.bcc)
+                            // A chip the user removed or took back to edit is no longer the identity's: typed in again,
+                            // it is the user's own and stays on a switch (#1680 review).
+                            val present = bcc.chips.map(::bccKey).toSet()
+                            s.copy(bcc = bcc, identityBcc = s.identityBcc intersect present)
+                        }
                     }
                 // The "some addresses aren't valid" banner goes once every address is valid (#1461), rather than at
                 // the next Send: chips and anything typed, so a bad chip put back as text keeps it until fixed.
@@ -1326,7 +1565,9 @@ internal fun SendFailure.toComposeError(): ComposeError =
         // come back; the security controls bring their own messages.
         is SendFailure.MissingKeys, is SendFailure.NoOwnKey, is SendFailure.KeyUnavailable ->
             ComposeError.UNEXPECTED
-        is SendFailure.NoKeyForAlias -> ComposeError.UNEXPECTED
+        // Can't come back yet either; mapped for when signing as an alias lands (#1677), with words that point
+        // only at the From picker, the one control compose has for it.
+        is SendFailure.NoKeyForAlias -> ComposeError.NO_KEY_FOR_ALIAS
     }
 
 /** Most recipient suggestions shown at once. */

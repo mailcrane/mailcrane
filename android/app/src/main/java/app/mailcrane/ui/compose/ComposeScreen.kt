@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -59,19 +58,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.contacts.RecipientSuggestion
-import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.text.StripBidiOnCopy
-import app.mailcrane.ui.text.addressLabel
 import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.launch
 
@@ -111,7 +106,7 @@ fun ComposeScreen(
         state = state,
         actions =
             ComposeActions(
-                onFromChange = viewModel::onFromChange,
+                onFromChoice = viewModel::onFromChoice,
                 onRecipientInput = viewModel::onRecipientInput,
                 onCommitRecipient = viewModel::commitRecipient,
                 onRemoveRecipient = viewModel::removeRecipient,
@@ -147,7 +142,7 @@ fun ComposeScreen(
 
 /** What the compose screen can ask its view model to do. */
 data class ComposeActions(
-    val onFromChange: (Long) -> Unit = {},
+    val onFromChoice: (FromChoice) -> Unit = {},
     val onRecipientInput: (RecipientField, String) -> Unit = { _, _ -> },
     val onCommitRecipient: (RecipientField) -> Unit = {},
     val onRemoveRecipient: (RecipientField, Int) -> Unit = { _, _ -> },
@@ -205,22 +200,10 @@ fun ComposeContent(
         topBar = {
             Column {
                 MailcraneTopBar(
-                    title = {
-                        // One line, never broken mid-word under the actions (#340). At large text "New message" doesn't
-                        // fit beside them, so it shrinks just enough to show whole (#1084, #1106 QA), never below 16 sp
-                        // (still larger than the normal-size title at 2.0); only past that is it shortened.
-                        Text(
-                            stringResource(composeTitle(state)),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            autoSize =
-                                TextAutoSize.StepBased(
-                                    minFontSize = 16.sp,
-                                    maxFontSize = MaterialTheme.typography.titleLarge.fontSize,
-                                ),
-                            modifier = Modifier.semantics { heading() },
-                        )
-                    },
+                    // One line, never broken mid-word under the actions (#340). At large text "New message" shrinks just
+                    // enough to show whole beside them (#1084, #1106 QA), down to 16 sp; past that it goes whole on a
+                    // line under them rather than "New …" (#1379).
+                    title = stringResource(composeTitle(state)),
                     navigationIcon = {
                         IconButton(onClick = actions.onClose, enabled = !state.sending) {
                             Icon(
@@ -261,10 +244,10 @@ fun ComposeContent(
             val editable = !state.sending && !state.loadingContent
             if (state.showFromPicker) {
                 FromPicker(
-                    state.sendableAccounts,
-                    state.accounts.firstOrNull { it.id == state.fromAccountId },
+                    state.fromChoices,
+                    state.selectedFrom,
                     editable,
-                    actions.onFromChange,
+                    actions.onFromChoice,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
@@ -465,12 +448,19 @@ private fun Recipient(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FromPicker(
-    accounts: List<AccountSummary>,
-    selected: AccountSummary?,
+    choices: List<FromChoice>,
+    selected: FromChoice?,
     enabled: Boolean,
-    onSelect: (Long) -> Unit,
+    onSelect: (FromChoice) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val shown =
+        when {
+            selected == null -> ""
+            fromNeedsAccount(choices, selected) ->
+                stringResource(R.string.compose_from_in_account, selected.label, selected.group)
+            else -> selected.label
+        }
     // Copying the From line gives it without the isolates (#1449).
     StripBidiOnCopy {
         ExposedDropdownMenuBox(
@@ -478,7 +468,7 @@ internal fun FromPicker(
             onExpandedChange = { if (enabled) expanded = it },
         ) {
             TextField(
-                value = selected?.let(::accountLabel).orEmpty(),
+                value = shown,
                 onValueChange = {},
                 readOnly = true,
                 enabled = enabled,
@@ -491,11 +481,20 @@ internal fun FromPicker(
                     Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled),
             )
             ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                accounts.forEach { account ->
+                choices.forEachIndexed { i, choice ->
+                    // Lines sit under their account's name when there is more than one account to tell apart (#1661).
+                    fromHeadingAt(choices, i)?.let { heading ->
+                        Text(
+                            heading,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).semantics { heading() },
+                        )
+                    }
                     DropdownMenuItem(
-                        text = { Text(accountLabel(account)) },
+                        text = { Text(choice.label) },
                         onClick = {
-                            onSelect(account.id)
+                            onSelect(choice)
                             expanded = false
                         },
                     )
@@ -504,9 +503,6 @@ internal fun FromPicker(
         }
     }
 }
-
-/** The account's name and address, each isolated (#1449). Shown only: what is sent is built in the core. */
-internal fun accountLabel(account: AccountSummary): String = addressLabel(account.displayName, account.email)
 
 @Composable
 private fun ErrorBanner(
@@ -562,6 +558,8 @@ internal fun errorText(error: ComposeError): Int =
         ComposeError.TOO_LARGE -> R.string.compose_error_too_large
         ComposeError.ACCOUNT_NOT_FOUND -> R.string.compose_error_account_not_found
         ComposeError.INVALID_SENDER -> R.string.compose_error_invalid_sender
+        ComposeError.SENDER_NOT_IDENTITY -> R.string.compose_error_sender_not_identity
+        ComposeError.NO_KEY_FOR_ALIAS -> R.string.compose_error_no_key_for_alias
         ComposeError.MISSING_CREDENTIALS -> R.string.compose_error_missing_credentials
         ComposeError.NO_SERVER -> R.string.compose_error_no_server
         ComposeError.SIGN_IN_AGAIN -> R.string.compose_error_sign_in_again

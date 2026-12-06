@@ -177,6 +177,22 @@ pub fn list_folders(db_path: String, account_id: i64) -> Result<Vec<FolderSummar
     list_folders_with(db_path, account_id, ROLE_NAMES)
 }
 
+/// Whether the folder is still stored. A sync that finds a folder gone from
+/// the server removes it and fails with `NotFound`; a JMAP folder with no
+/// mailbox fails with `NotFound` too but is kept. The app tells them apart
+/// with this (#1447 review). Reads only the local database.
+#[uniffi::export]
+pub fn folder_exists(db_path: String, folder_id: i64) -> Result<bool, SyncFailure> {
+    let storage = |_| SyncFailure::Failed {
+        kind: SyncErrorKind::Storage,
+    };
+    let store = Store::open(&db_path).map_err(storage)?;
+    Ok(store
+        .get_folder(mailcrane_store::FolderId(folder_id))
+        .map_err(storage)?
+        .is_some())
+}
+
 /// [`list_folders`], telling rows apart from the standard folders' names in
 /// `role_names` ([`tell_apart`]).
 fn list_folders_with(
@@ -816,6 +832,21 @@ fn imap_namespace(store: &Store, folders: &[Folder]) -> Option<String> {
 mod tests {
     use super::*;
     use mailcrane_store::{Flags, FolderId, NewAccount, NewFolder, NewMessageHeader, Security};
+
+    #[test]
+    fn folder_exists_until_the_folder_is_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = new_account(&store);
+        let work = store
+            .upsert_folder(&folder(account, "Work", None))
+            .expect("folder");
+        assert_eq!(folder_exists(path.clone(), work.0), Ok(true));
+        assert!(store.delete_folder(work).expect("delete"));
+        assert_eq!(folder_exists(path.clone(), work.0), Ok(false));
+        assert_eq!(folder_exists(path, 9999), Ok(false));
+    }
 
     fn new_account(store: &Store) -> AccountId {
         store

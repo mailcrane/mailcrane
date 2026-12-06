@@ -205,29 +205,10 @@ impl Store {
         uidnext: i64,
     ) -> Result<Option<Vec<crate::DroppedOp>>, StoreError> {
         let tx = self.write_tx()?;
-        let dropped = super::pending_ops::take_folder_ops(&tx, id)?;
-        // A refill may not load its message again (older than the newest), and it can't be told
-        // from a delete: those colour hides go after the age limit only, and aren't taken over
-        // by a copy in another folder (#1261). Hides orphaned before keep their stamp.
-        tx.execute(
-        "UPDATE local_colour_hidden SET reset_orphan = 1 WHERE folder_id = ?1 AND orphaned_at IS NULL",
-        params![id.0],
-    )?;
-        tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![id.0])?;
-        tx.execute(
-            "UPDATE local_colour_hidden SET orphaned_at = CAST(strftime('%s', 'now') AS INTEGER) \
-         WHERE folder_id = ?1 AND orphaned_at IS NULL",
-            params![id.0],
-        )?;
-        let n = tx.execute(
-            "UPDATE folders SET uidvalidity = ?2, uidnext = ?3, highestmodseq = NULL \
-             WHERE id = ?1",
-            params![id.0, uidvalidity, uidnext],
-        )?;
-        if n == 0 {
+        let Some(dropped) = reset_folder_in(&tx, id, Some(uidvalidity), Some(uidnext))? else {
             // Rolled back: no folder, nothing changed.
             return Ok(None);
-        }
+        };
         tx.commit()?;
         Ok(Some(dropped))
     }
@@ -292,4 +273,36 @@ impl Store {
         )?;
         narrow(n, "count")
     }
+}
+
+/// [`Store::reset_folder_reporting`] inside `tx`: the folder's queued actions
+/// and cached messages go, and `uidvalidity`/`uidnext` are recorded (`None`
+/// for both: the folder counts as never synced, #1460). `None` if the folder
+/// doesn't exist; the caller then rolls back.
+pub(crate) fn reset_folder_in(
+    tx: &rusqlite::Transaction<'_>,
+    id: FolderId,
+    uidvalidity: Option<i64>,
+    uidnext: Option<i64>,
+) -> Result<Option<Vec<crate::DroppedOp>>, StoreError> {
+    let dropped = super::pending_ops::take_folder_ops(tx, id)?;
+    // A refill may not load its message again (older than the newest), and it can't be told
+    // from a delete: those colour hides go after the age limit only, and aren't taken over
+    // by a copy in another folder (#1261). Hides orphaned before keep their stamp.
+    tx.execute(
+        "UPDATE local_colour_hidden SET reset_orphan = 1 WHERE folder_id = ?1 AND orphaned_at IS NULL",
+        params![id.0],
+    )?;
+    tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![id.0])?;
+    tx.execute(
+        "UPDATE local_colour_hidden SET orphaned_at = CAST(strftime('%s', 'now') AS INTEGER) \
+         WHERE folder_id = ?1 AND orphaned_at IS NULL",
+        params![id.0],
+    )?;
+    let n = tx.execute(
+        "UPDATE folders SET uidvalidity = ?2, uidnext = ?3, highestmodseq = NULL \
+         WHERE id = ?1",
+        params![id.0, uidvalidity, uidnext],
+    )?;
+    Ok((n > 0).then_some(dropped))
 }
