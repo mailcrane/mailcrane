@@ -163,7 +163,7 @@ class ScreenshotTest {
                 onLoadMore = {},
                 onCompose = {},
                 onOpenSearch = {},
-                openMessageId = 2,
+                openMessageIds = setOf(2),
             )
         }
 

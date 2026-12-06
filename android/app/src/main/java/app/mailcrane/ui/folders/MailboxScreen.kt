@@ -514,7 +514,7 @@ fun MailboxScreen(
             }
             val list: @Composable () -> Unit = {
                 val thread = openThread
-                val openMessageId = markedMessage(layout, shownId, messageId)
+                val openMessageIds = markedMessages(layout, shownId, messageId)
                 when {
                     layout != MailLayout.ONE_PANE && showSearch ->
                         saved.SaveableStateProvider(SEARCH_KEY) {
@@ -525,7 +525,7 @@ fun MailboxScreen(
                                 onBack = { showSearch = false },
                                 accounts = accounts,
                                 opening = searchOpenings,
-                                openMessageId = openMessageId,
+                                openMessageIds = openMessageIds,
                             )
                         }
                     layout != MailLayout.ONE_PANE && thread != null ->
@@ -537,7 +537,7 @@ fun MailboxScreen(
                                 onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                                 onShownMessages = { threadOrder = it },
                                 closing = { openThread == null || openMessage == null },
-                                openMessageId = openMessageId,
+                                openMessageIds = openMessageIds,
                             )
                         }
                     else ->
@@ -563,7 +563,7 @@ fun MailboxScreen(
                                     },
                                 onSignInExpired = onAccountsChanged,
                                 accountLabels = accountLabels,
-                                openMessageId = openMessageId,
+                                openMessageIds = openMessageIds,
                                 folderId = selected.id,
                                 title =
                                     if (selected.id == UNIFIED_FOLDER_ID) {
@@ -670,14 +670,15 @@ internal fun openRequestFolder(
 }
 
 /**
- * The message the list marks as open beside it (#1450): the one the reader shows ([shownId], the copy once it
- * followed a move, #1025), else the one asked for ([messageId]). None in one pane, where the list isn't shown with it.
+ * The messages the list marks as open beside it (#1450): the one the reader shows ([shownId], the copy once it
+ * followed a move, #1025) and the one asked for ([messageId]). Both, as the list may still hold either row after a
+ * move (#1450 self-review); they're the same message. None in one pane, where the list isn't shown with it.
  */
-internal fun markedMessage(
+internal fun markedMessages(
     layout: MailLayout,
     shownId: Long?,
     messageId: Long?,
-): Long? = if (layout == MailLayout.ONE_PANE) null else (shownId ?: messageId)
+): Set<Long> = if (layout == MailLayout.ONE_PANE) emptySet() else setOfNotNull(shownId, messageId)
 
 /** The key of the search results' saved state; there is one search at a time (#1312). */
 private const val SEARCH_KEY = "search"

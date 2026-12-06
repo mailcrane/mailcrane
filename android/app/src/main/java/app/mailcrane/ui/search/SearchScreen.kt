@@ -512,8 +512,8 @@ fun SearchScreen(
     accounts: List<AccountSummary> = emptyList(),
     /** How many times search has been opened; a new value means a fresh search (#397, #481 review). */
     opening: Int = 0,
-    /** The message open in the other pane, marked in the list (#1450); null in one pane. */
-    openMessageId: Long? = null,
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
     viewModel: SearchViewModel =
         hiltViewModel<SearchViewModel, SearchViewModel.Factory>(
             key = "search-$accountId",
@@ -581,7 +581,7 @@ fun SearchScreen(
                 onAccount = viewModel::onAccount,
                 onLabel = viewModel::onLabel,
             ),
-        openMessageId = openMessageId,
+        openMessageIds = openMessageIds,
     )
 }
 
@@ -624,8 +624,8 @@ fun SearchContent(
     snackbar: SnackbarHostState = remember { SnackbarHostState() },
     /** An Undo tapped, told at the click so a rotation in the same frame can't lose it (#1135). */
     onUndoTapped: (offer: Any) -> Unit = {},
-    /** The message open in the other pane, marked in the list (#1450); null in one pane. */
-    openMessageId: Long? = null,
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
 ) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -743,7 +743,7 @@ fun SearchContent(
                 else -> {
                     if (state.failed) SearchFailed(onRetry)
                     DateNotUnderstood(badDates)
-                    Results(results, onOpenMessage, chips.accounts, openMessageId)
+                    Results(results, onOpenMessage, chips.accounts, openMessageIds)
                 }
             }
         }
@@ -784,7 +784,7 @@ private fun Results(
     onOpenMessage: (Long) -> Unit,
     /** Every account, to name a result's account when search spans them all (#1420). */
     accounts: List<AccountSummary>,
-    openMessageId: Long? = null,
+    openMessageIds: Set<Long> = emptySet(),
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val accountLabels = remember(accounts) { accountLabels(accounts) }
@@ -797,7 +797,7 @@ private fun Results(
                 locale = locale,
                 modifier = Modifier.clickable { onOpenMessage(message.id) },
                 accountLabel = accountLabels[message.accountId],
-                current = message.id == openMessageId,
+                current = message.id in openMessageIds,
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }

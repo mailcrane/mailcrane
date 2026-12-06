@@ -185,7 +185,13 @@ fun MessageRow(
                 .fillMaxWidth()
                 .clearAndSetSemantics {
                     contentDescription = description
-                    this.selected = if (selecting) selected else current
+                    // Selecting: picked or not. Otherwise only the open row says so; a "selected" of false on every
+                    // other row would have TalkBack read "not selected" on each (#1450 self-review).
+                    if (selecting) {
+                        this.selected = selected
+                    } else if (current) {
+                        this.selected = true
+                    }
                     rowLeading =
                         when {
                             comfortable && selected -> RowLeading.CHECK_MARK
@@ -197,7 +203,8 @@ fun MessageRow(
                 }.then(
                     when {
                         selected -> Modifier.background(colors.secondaryContainer)
-                        current -> Modifier.background(colors.surfaceContainerHighest)
+                        // While selecting, only the picked rows are tinted, so the open one doesn't look picked.
+                        current && !selecting -> Modifier.background(colors.surfaceContainerHighest)
                         else -> Modifier
                     },
                 ).then(if (current) Modifier.currentBar(colors.primary) else Modifier)

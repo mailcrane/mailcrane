@@ -65,11 +65,11 @@ internal fun ThreadRow(
 }
 
 /**
- * Whether [thread] is the one whose message [openMessageId] is open in the other pane (#1450). Only a thread of one
- * can tell: [ThreadSummary] carries its newest message's id, not its members', so a longer thread is never marked
- * (a non-goal of #1450).
+ * Whether [thread] holds a message of [openMessageIds], open in the other pane (#1450). Only a thread of one can
+ * tell: [ThreadSummary] carries its newest message's id, not its members', so a longer thread is never marked (a
+ * non-goal of #1450).
  */
 internal fun isCurrentThread(
     thread: ThreadSummary,
-    openMessageId: Long?,
-): Boolean = openMessageId != null && thread.messageCount == 1u && thread.newestMessageId == openMessageId
+    openMessageIds: Set<Long>,
+): Boolean = thread.messageCount == 1u && thread.newestMessageId in openMessageIds

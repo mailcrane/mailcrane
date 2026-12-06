@@ -12,6 +12,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
@@ -25,14 +27,14 @@ import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.ui.MailLayout
 import app.mailcrane.ui.conversation.ConversationContent
-import app.mailcrane.ui.folders.markedMessage
+import app.mailcrane.ui.folders.markedMessages
 import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.search.SearchContent
 import app.mailcrane.ui.search.SearchState
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -93,6 +95,9 @@ class CurrentRowTest {
     /** The message the reader shows, as MailboxScreen holds it. */
     private var shown by mutableStateOf<Long?>(2)
 
+    /** The message asked for, when the reader shows another (the copy after a followed move, #1025). */
+    private var asked by mutableStateOf<Long?>(null)
+
     /** The list as MailboxScreen shows it beside the reader: the layout from the screen's width. */
     private fun showList() {
         compose.setContent {
@@ -105,7 +110,7 @@ class CurrentRowTest {
                     onRefresh = {},
                     onLoadMore = {},
                     onOpenMessage = {},
-                    openMessageId = markedMessage(layout, shown, shown),
+                    openMessageIds = markedMessages(layout, shown, asked ?: shown),
                 )
             }
         }
@@ -115,24 +120,42 @@ class CurrentRowTest {
 
     private fun thread(id: Long) = compose.onNodeWithContentDescription("Thread $id", substring = true)
 
+    /**
+     * Not marked, and nothing for TalkBack to say about it: outside selection a row that isn't open carries no
+     * "selected" state at all, so TalkBack doesn't read "not selected" on every row (#1450 self-review).
+     */
+    private fun SemanticsNodeInteraction.assertNotMarked() = assert(notMarked)
+
+    private val notMarked = SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected)
+
     @Test
     fun theOpenMessagesRowIsMarkedAndTheMarkFollowsTheReader() {
         showList()
         row(2).assertIsSelected()
-        row(1).assertIsNotSelected()
-        row(3).assertIsNotSelected()
+        row(1).assertNotMarked()
+        row(3).assertNotMarked()
         // J or K, or a message that followed a move (#1025): the reader shows another one.
         shown = 3
         compose.waitForIdle()
         row(3).assertIsSelected()
-        row(2).assertIsNotSelected()
+        row(2).assertNotMarked()
+    }
+
+    @Test
+    fun theRowOpenedStaysMarkedWhenTheReaderShowsItsMovedCopy() {
+        // The reader followed a move (#1025): it shows the copy, 99, while the list still holds the row opened.
+        asked = 2
+        shown = 99
+        showList()
+        row(2).assertIsSelected()
+        row(1).assertNotMarked()
     }
 
     @Test
     @Config(qualifiers = "w360dp-h800dp")
     fun inOnePaneNothingIsMarked() {
         showList()
-        for (id in 1L..3L) row(id).assertIsNotSelected()
+        for (id in 1L..3L) row(id).assertNotMarked()
     }
 
     @Test
@@ -145,7 +168,7 @@ class CurrentRowTest {
             )
         shown = 2
         showList()
-        thread(10).assertIsNotSelected()
+        thread(10).assertNotMarked()
         shown = 7
         compose.waitForIdle()
         thread(20).assertIsSelected()
@@ -170,12 +193,12 @@ class CurrentRowTest {
                     messages = messages,
                     onBack = {},
                     onOpenMessage = {},
-                    openMessageId = 3,
+                    openMessageIds = setOf(3),
                 )
             }
         }
         row(3).assertIsSelected()
-        row(1).assertIsNotSelected()
+        row(1).assertNotMarked()
     }
 
     @Test
@@ -191,21 +214,21 @@ class CurrentRowTest {
                     onClearRecent = {},
                     onOpenMessage = {},
                     onBack = {},
-                    openMessageId = 1,
+                    openMessageIds = setOf(1),
                 )
             }
         }
         row(1).assertIsSelected()
-        row(2).assertIsNotSelected()
+        row(2).assertNotMarked()
     }
 
     @Test
     fun theLayoutDecidesWhetherAnythingIsMarked() {
-        assertNull(markedMessage(MailLayout.ONE_PANE, 5, 4))
-        // The copy the reader shows once it followed a move (#1025), else the one asked for.
-        assertEquals(5L, markedMessage(MailLayout.TWO_PANES, 5, 4))
-        assertEquals(4L, markedMessage(MailLayout.THREE_PANES, null, 4))
-        assertNull(markedMessage(MailLayout.TWO_PANES, null, null))
+        assertTrue(markedMessages(MailLayout.ONE_PANE, 5, 4).isEmpty())
+        // The copy the reader shows once it followed a move (#1025), and the one asked for.
+        assertEquals(setOf(5L, 4L), markedMessages(MailLayout.TWO_PANES, 5, 4))
+        assertEquals(setOf(4L), markedMessages(MailLayout.THREE_PANES, null, 4))
+        assertTrue(markedMessages(MailLayout.TWO_PANES, null, null).isEmpty())
     }
 
     /**
@@ -224,6 +247,7 @@ class CurrentRowTest {
     private fun showRow(
         current: Boolean,
         selected: Boolean = false,
+        selecting: Boolean = selected,
         direction: LayoutDirection = LayoutDirection.Ltr,
         colours: (primary: Color, tint: Color, picked: Color) -> Unit = { _, _, _ -> },
     ) {
@@ -236,7 +260,7 @@ class CurrentRowTest {
                         message = message(1),
                         now = ZonedDateTime.now(),
                         locale = Locale.UK,
-                        selecting = selected,
+                        selecting = selecting,
                         selected = selected,
                         current = current,
                     )
@@ -296,5 +320,20 @@ class CurrentRowTest {
         row(1).assertIsSelected()
         assertEquals(primary, colourAt(row(1), 2))
         assertEquals(picked, colourAt(row(1), -2))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun whileSelectingAnOpenRowNotPickedHasNoTintSoItDoesntLookPicked() {
+        var tint = Color.Unspecified
+        var picked = Color.Unspecified
+        showRow(current = true, selecting = true, colours = { _, t, s ->
+            tint = t
+            picked = s
+        })
+        row(1).assertIsNotSelected()
+        val background = colourAt(row(1), -2)
+        assertNotEquals(tint, background)
+        assertNotEquals(picked, background)
     }
 }

@@ -128,8 +128,8 @@ fun MessageListScreen(
     onSignInExpired: () -> Unit = {},
     /** Each account's address by id, to name a row's account in All inboxes (#1420). */
     accountLabels: Map<Long, String> = emptyMap(),
-    /** The message open in the other pane, marked in the list (#1450); null in one pane. */
-    openMessageId: Long? = null,
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
     /** An Undo handed over by a conversation that closed while offering it (#571), and its "shown". */
     viewModel: MessageListViewModel =
         hiltViewModel<MessageListViewModel, MessageListViewModel.Factory>(
@@ -318,7 +318,7 @@ fun MessageListScreen(
         onOpenThread = onOpenThread,
         selection = selection,
         accountLabels = accountLabels,
-        openMessageId = openMessageId,
+        openMessageIds = openMessageIds,
     )
 }
 
@@ -353,8 +353,8 @@ fun MessageListContent(
     banner: (@Composable () -> Unit)? = null,
     /** Each account's address by id, to name a row's account in All inboxes (#1420). */
     accountLabels: Map<Long, String> = emptyMap(),
-    /** The message open in the other pane, marked in the list (#1450); null in one pane. */
-    openMessageId: Long? = null,
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
 ) {
     // Back ends selection before it leaves the screen (M4-14).
     BackHandler(enabled = state.selecting) { selection.onClear() }
@@ -469,7 +469,7 @@ fun MessageListContent(
                             selection = selection,
                             endPadding = listEndPadding,
                             accountLabels = accountLabels,
-                            openMessageId = openMessageId,
+                            openMessageIds = openMessageIds,
                         )
                 }
             }
@@ -505,8 +505,8 @@ private fun Messages(
     endPadding: Dp = 0.dp,
     /** Each account's address by id, to name a row's account in All inboxes (#1420). */
     accountLabels: Map<Long, String> = emptyMap(),
-    /** The message open in the other pane, marked in the list (#1450); null in one pane. */
-    openMessageId: Long? = null,
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -592,7 +592,7 @@ private fun Messages(
                                     state,
                                     selection,
                                     accountLabels,
-                                    openMessageId,
+                                    openMessageIds,
                                 )
                             }
                         }
@@ -625,7 +625,7 @@ private fun Messages(
                                         selected = message.id in state.selectedMessages,
                                         onAvatarClick = { selection.onToggleMessage(message.id) },
                                         accountLabel = accountLabels[message.accountId],
-                                        current = message.id == openMessageId,
+                                        current = message.id in openMessageIds,
                                     )
                                 }
                                 RowDivider()
@@ -658,7 +658,7 @@ private fun ThreadItem(
     state: MessageListState,
     selection: SelectionHandlers,
     accountLabels: Map<Long, String>,
-    openMessageId: Long?,
+    openMessageIds: Set<Long>,
 ) {
     val single = byId[thread.newestMessageId]?.takeIf { thread.messageCount <= 1u }
     if (single != null) {
@@ -677,7 +677,7 @@ private fun ThreadItem(
                 selected = single.id in state.selectedMessages,
                 onAvatarClick = { selection.onToggleMessage(single.id) },
                 accountLabel = accountLabels[single.accountId],
-                current = single.id == openMessageId,
+                current = single.id in openMessageIds,
             )
         }
     } else {
@@ -704,7 +704,7 @@ private fun ThreadItem(
                 selecting = state.selecting,
                 selected = thread.threadId in state.selectedThreads,
                 onAvatarClick = { selection.onToggleThread(thread.threadId) },
-                current = isCurrentThread(thread, openMessageId),
+                current = isCurrentThread(thread, openMessageIds),
             )
         }
     }
