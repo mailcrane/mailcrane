@@ -2188,12 +2188,19 @@ impl Depth {
                     // under specials below: a boundary the model keeps
                     // inert may be gone, so then it takes both sides that
                     // err high, counted but inert above, and still pending.
-                    // Only where the model knows the copy's place: with no
-                    // copy, html5ever drops the entry without a scope check,
-                    // and with one somewhere above `after_pop` a boundary
-                    // may be under it (#1745 self-review).
-                    let scope = copy_at.and_then(|_| self.last(SCOPE).filter(|&s| s >= from));
-                    if scope.is_some_and(|s| !self.is_inert(s)) {
+                    // With no copy, html5ever drops the entry without a
+                    // scope check. A copy whose place the model lost (a
+                    // formatting element gone pending since, `not_yet`) is
+                    // somewhere above `after_pop`, so a boundary there may
+                    // be under it or over it: it takes both sides, as for
+                    // an inert one (#1745 self-review).
+                    let unplaced = copy.is_none()
+                        && self.not_yet
+                        && self.reopened.iter().any(|&r| after_pop <= r);
+                    let scope = (copy_at.is_some() || unplaced)
+                        .then(|| self.last(SCOPE).filter(|&s| s >= from))
+                        .flatten();
+                    if copy_at.is_some() && scope.is_some_and(|s| !self.is_inert(s)) {
                         return Adoption::Done;
                     }
                     self.popped_inert(from);
@@ -4511,7 +4518,10 @@ mod tests {
             ("<p><b><div><svg><desc></b><span>", 5),
             ("<p><b><div><svg><foreignObject></b><style>x", 5),
             ("<p><b><div><svg><title></b><b>", 5),
-            // The `<a>` and `<nobr>` start tags run the same adoption.
+            // The `<a>` start tag runs the same adoption. The scan's `<nobr>`
+            // doesn't: it adopts only for a `nobr` in `open`, and the copy
+            // html5ever opens again under `<mi>` is still pending there, so
+            // this case pins that the plain open it takes instead bounds it.
             ("<p><a><div><math><mi><a><span>", 6),
             ("<p><nobr><div><math><mi><nobr><span>", 6),
         ] {
@@ -4525,6 +4535,83 @@ mod tests {
                     estimate(&html)
                 );
             }
+        }
+    }
+
+    /// #1745 review: the copy's place isn't known yet (`not_yet`), so the scan
+    /// skips the scope check there. Review found the estimate equal to the real
+    /// depth at each count; this pins it. Distinct attributes keep the Noah's
+    /// Ark clause from merging the entries.
+    #[test]
+    fn an_end_tag_for_a_copy_not_yet_placed_bounds_the_depth() {
+        for n in [1, 3, 10, 30] {
+            let html: String = (0..n)
+                .map(|k| {
+                    format!("<span><p><i class=k{k}></p><math><mtext><s></mtext><mtext></i></math></span><b>")
+                })
+                .collect();
+            let real = oracle(&html);
+            assert!(
+                estimate(&html) >= real,
+                "x{n}: {} < {real}",
+                estimate(&html)
+            );
+        }
+    }
+
+    /// #1745 self-review: a formatting element gone pending inside the
+    /// integration point (`not_yet`) hides where the copy went. The scan took
+    /// it off the list and popped its span, while html5ever ignores the end
+    /// tag out of scope; that fell one level short per round.
+    #[test]
+    fn an_end_tag_for_a_copy_hidden_by_a_later_pending_element_bounds_the_depth() {
+        let divs = "<div>".repeat(8);
+        for case in [
+            "<span><p><i class=k></p><math><mtext><p><b></p></i>x",
+            "<span><p><i class=k></p><math><mtext><span><b></span></i>x",
+        ] {
+            for n in [1, 10, 30] {
+                let html = format!("{}{divs}", repeat(case, n));
+                let real = oracle(&html);
+                assert!(
+                    estimate(&html) >= real,
+                    "{case} x{n}: {} < {real}",
+                    estimate(&html)
+                );
+            }
+        }
+    }
+
+    /// #1745 review: a scope boundary above the copy that an earlier adoption
+    /// left inert may be gone in html5ever, so the scan takes both sides that
+    /// err high and returns `Cloned`. Both inputs reach that return (found by
+    /// a random search of these tags, 6 million inputs); the estimate equals
+    /// the real depth.
+    #[test]
+    fn an_end_tag_for_a_copy_behind_an_inert_scope_boundary_bounds_the_depth() {
+        for html in [
+            "<desc><svg><mi></svg></svg><div><a><span></math><mi></i><i><mtext><b><nobr></span></math><a></svg><svg><i><foreignObject></b><a></div><svg><desc><b>x<div><b></div></mi></i></a><b></div></i></div>",
+            "<td><svg><div><span>x<i><b><b></svg><a></p><span></span></p><td></div><math><mtext></i></b><foreignObject><div>x<li><foreignObject><b></div><a></i><li><td>x<table><table></mi><td><nobr>",
+        ] {
+            let real = oracle(html);
+            assert!(estimate(html) >= real, "{html}: {} < {real}", estimate(html));
+        }
+    }
+
+    /// #1745 review: the misnested `<a>` copied under `<math><mi>`, round
+    /// after round. Every adoption here returns `Done`; the estimate errs high
+    /// (68 against 50 at ten rounds), and #1765 tracks that slack.
+    #[test]
+    fn an_a_copy_reopened_under_mi_round_after_round_bounds_the_depth() {
+        let divs = "<div>".repeat(8);
+        for n in [2, 10, 30] {
+            let html = format!("{}{divs}", repeat("<p><a><div><math><mi><a><span>", n));
+            let real = oracle(&html);
+            assert!(
+                estimate(&html) >= real,
+                "x{n}: {} < {real}",
+                estimate(&html)
+            );
         }
     }
 
