@@ -385,10 +385,34 @@ pub struct FetchedBody<'a> {
     pub fetched_at: i64,
     pub snippet: &'a str,
     /// `None` for a body that couldn't be parsed: the stored attachment
-    /// list and the searchable names stay (#1438).
-    pub attachments: Option<&'a [NewAttachment]>,
+    /// list, the searchable names and the paperclip stay (#1438).
+    pub attachments: Option<BodyFiles<'a>>,
     /// Text indexed for search.
     pub body_text: &'a str,
+}
+
+/// A parsed body's files: every part, for the attachments table, and
+/// whether the reader lists any of them, which is the paperclip
+/// (`has_attachments`, #1405). Whether a part is listed can depend on the
+/// body's HTML (`mailcrane_mime::listed`), so the parser decides it.
+#[derive(Debug, Clone, Copy)]
+pub struct BodyFiles<'a> {
+    pub parts: &'a [NewAttachment],
+    /// Whether the reader lists at least one of `parts`.
+    pub listed: bool,
+}
+
+impl<'a> BodyFiles<'a> {
+    /// `parts`, every one of them listed. Only for parts known to hold no
+    /// inline image the body shows, as in tests: a downloaded body's
+    /// paperclip comes from `mailcrane_mime::listed_part_ids`.
+    #[must_use]
+    pub fn all_listed(parts: &'a [NewAttachment]) -> Self {
+        Self {
+            parts,
+            listed: !parts.is_empty(),
+        }
+    }
 }
 
 /// Attachment metadata to insert.
