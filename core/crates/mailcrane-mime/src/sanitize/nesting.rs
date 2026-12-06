@@ -2182,7 +2182,24 @@ impl Depth {
                     // where the copy went, so all of that stays counted but
                     // inert. `open` is in `seq` order.
                     let from = copy_at.unwrap_or(after_pop);
+                    // A scope boundary above the copy (the `<mi>` of
+                    // `<math><mi>`, a cell) leaves it out of scope, and
+                    // html5ever ignores the end tag (#1745). As for a copy
+                    // under specials below: a boundary the model keeps
+                    // inert may be gone, so then it takes both sides that
+                    // err high, counted but inert above, and still pending.
+                    // Only where the model knows the copy's place: with no
+                    // copy, html5ever drops the entry without a scope check,
+                    // and with one somewhere above `after_pop` a boundary
+                    // may be under it (#1745 self-review).
+                    let scope = copy_at.and_then(|_| self.last(SCOPE).filter(|&s| s >= from));
+                    if scope.is_some_and(|s| !self.is_inert(s)) {
+                        return Adoption::Done;
+                    }
                     self.popped_inert(from);
+                    if scope.is_some() {
+                        return Adoption::Cloned;
+                    }
                     if let Some(segment) = self.segments.last_mut() {
                         segment.take_pending(name);
                         self.pending = self.pending.saturating_sub(1);
@@ -4457,6 +4474,48 @@ mod tests {
             "<button><nobr><button><svg><foreignObject><nobr><template><td><p>",
             "<a><button><a><div><svg></a><template><td><p>",
         ] {
+            for n in [1, 30] {
+                let html = format!("{}{divs}", repeat(case, n));
+                let real = oracle(&html);
+                assert!(
+                    estimate(&html) >= real,
+                    "{case} x{n}: {} < {real}",
+                    estimate(&html)
+                );
+            }
+        }
+    }
+
+    /// #1745: the proptest seed, under a MathML text integration point.
+    #[test]
+    fn mixed_raw_text_under_mi_bounds_the_depth() {
+        let html = "<math><mi></stylex><dt></script></scripts><p><i></noframes\t<Script><div><math><mi></i><style>";
+        let real = oracle(html);
+        assert!(
+            estimate(html) >= real,
+            "estimate {} < {real}",
+            estimate(html)
+        );
+    }
+
+    /// #1745: a copy of a pending formatting element, opened again under
+    /// `<math>` or `<svg>`, with an integration point above it, is out of
+    /// html5ever's default scope, so its end tag is ignored and what follows
+    /// nests inside the integration point. The scan popped it all.
+    #[test]
+    fn an_end_tag_for_a_copy_out_of_scope_closes_nothing() {
+        let divs = "<div>".repeat(8);
+        for (case, want) in [
+            ("<p><i><div><math><mi></i><span>", 5),
+            ("<p><i><div><math><mtext></i><span>", 5),
+            ("<p><b><div><svg><desc></b><span>", 5),
+            ("<p><b><div><svg><foreignObject></b><style>x", 5),
+            ("<p><b><div><svg><title></b><b>", 5),
+            // The `<a>` and `<nobr>` start tags run the same adoption.
+            ("<p><a><div><math><mi><a><span>", 6),
+            ("<p><nobr><div><math><mi><nobr><span>", 6),
+        ] {
+            assert_eq!(oracle(case), want, "{case}");
             for n in [1, 30] {
                 let html = format!("{}{divs}", repeat(case, n));
                 let real = oracle(&html);
