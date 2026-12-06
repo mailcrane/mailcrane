@@ -438,6 +438,10 @@ class MessageViewModel
         /** The last read that found nothing, which the requests that waited for it share (#1377 review). */
         @Volatile private var inlineMissed: InlineParts? = null
 
+        /** A Share or a Print the core is still reading for (#1407 review): a second tap waits for it to end. */
+        private val sharing = AtomicBoolean(false)
+        private val printing = AtomicBoolean(false)
+
         init {
             // Shows where a follow found it before, at once (#1120), and checks again.
             reload()
@@ -579,9 +583,6 @@ class MessageViewModel
                 }
             }
         }
-
-        private val sharing = AtomicBoolean(false)
-        private val printing = AtomicBoolean(false)
 
         /**
          * Print (#1407): the core's print document, headed with [labels], with remote images only if the reader shows
