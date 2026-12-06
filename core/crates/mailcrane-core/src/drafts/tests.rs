@@ -1176,3 +1176,44 @@ async fn saving_unchanged_fields_keeps_the_version() {
     let after = store.get_draft(id).expect("read").expect("kept");
     assert_eq!((after.version, after.dirty), (before.version + 1, true));
 }
+
+/// #1284: a draft's server copy carries the sender name as it is now, so
+/// a name changed in settings reaches the copy on its next upload.
+#[test]
+fn a_draft_copy_takes_the_new_sender_name() {
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: "alice@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "alice@example.org".into(),
+        })
+        .expect("account");
+    let id = save_draft(&store, account, None, &fields("Hi"), NOW).expect("saved");
+    let from = |store: &Store| {
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        let raw = message_bytes(store, &draft, NOW).expect("built");
+        let parsed = mailcrane_mime::parse_message(&raw).expect("parsed");
+        parsed
+            .from
+            .into_iter()
+            .map(|a| (a.name, a.email))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        from(&store),
+        vec![(Some("Alice".into()), "alice@example.org".into())]
+    );
+    crate::account::display_name::set_display_name(&store, account, "Alice Example")
+        .expect("renamed");
+    assert_eq!(
+        from(&store),
+        vec![(Some("Alice Example".into()), "alice@example.org".into())]
+    );
+}

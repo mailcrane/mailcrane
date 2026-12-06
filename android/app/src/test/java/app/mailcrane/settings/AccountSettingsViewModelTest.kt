@@ -91,6 +91,24 @@ internal class FakeSettings : AccountSettingsCore {
         authservId = cleaned
         return cleaned
     }
+
+    var displayName = "Ann"
+    var nameFailure: SettingsFailure? = null
+    val namesSavedFor = mutableListOf<Long>()
+
+    override suspend fun setDisplayName(
+        accountId: Long,
+        name: String,
+    ): String {
+        nameFailure?.let { throw it }
+        // Like the core (#1284): trimmed, and a control character or more than 256 characters is refused.
+        val cleaned = name.trim()
+        if (cleaned.any { it.isISOControl() }) throw SettingsFailure.InvalidName()
+        if (cleaned.codePointCount(0, cleaned.length) > 256) throw SettingsFailure.NameTooLong()
+        namesSavedFor += accountId
+        displayName = cleaned
+        return cleaned
+    }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

@@ -6,19 +6,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -36,7 +29,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -57,7 +49,6 @@ import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.settings.groups.THEME_CHOICES
 import app.mailcrane.settings.groups.undoSendLabel
 import app.mailcrane.ui.components.MailcraneTopBar
-import app.mailcrane.ui.components.tapThroughFling
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
@@ -427,21 +418,24 @@ fun SettingsContent(
             )
         },
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll, flingBehavior = tapThroughFling())) {
+        // One divider, between the accounts and the app's settings; the groups and About are one section (#1283).
+        SettingsList(padding, scroll) {
             accountSection()
             HorizontalDivider(Modifier.padding(top = 8.dp))
             for (group in SETTINGS_GROUPS) {
-                ListItem(
-                    headlineContent = { Text(stringResource(group.title)) },
-                    supportingContent = { Text(groupStatus(group, status)) },
-                    modifier = Modifier.clickable { onOpenGroup(group) }.testTag("group-${group.name}"),
+                OpeningRow(
+                    title = stringResource(group.title),
+                    // Empty until read (#921), holding the line's place so the rows don't move when it comes.
+                    summary = groupStatus(group, status),
+                    onClick = { onOpenGroup(group) },
+                    modifier = Modifier.testTag("group-${group.name}"),
                 )
             }
-            HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.about_title)) },
-                supportingContent = { Text(stringResource(R.string.about_settings_summary)) },
-                modifier = Modifier.clickable(onClick = onAbout).testTag("group-About"),
+            OpeningRow(
+                title = stringResource(R.string.about_title),
+                summary = stringResource(R.string.about_settings_summary),
+                onClick = onAbout,
+                modifier = Modifier.testTag("group-About"),
             )
         }
     }
@@ -529,44 +523,6 @@ data class AppearanceSettings(
     val contactPhotos: Boolean? = false,
     val onContactPhotosChange: (Boolean) -> Unit = {},
 )
-
-/** A settings section's heading: the same look and TalkBack heading as every other group's. */
-@Composable
-internal fun SectionHeading(
-    text: Int,
-    modifier: Modifier = Modifier,
-) {
-    Text(
-        text = stringResource(text),
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier =
-            modifier
-                .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp)
-                .semantics { heading() },
-    )
-}
-
-/**
- * One switch as a whole row, for touch and TalkBack; the Switch itself stays silent. [checked] is null until the
- * setting is read: the row then shows an invisible switch and a tap does nothing, so no default reads as the user's (#921).
- */
-@Composable
-internal fun SwitchRow(
-    title: Int,
-    summary: Int,
-    checked: Boolean?,
-    onChange: (Boolean) -> Unit,
-) {
-    ListItem(
-        supportingContent = { Text(stringResource(summary)) },
-        trailingContent = { LoadingSwitch(checked) },
-        modifier =
-            checked?.let { Modifier.toggleable(value = it, role = Role.Switch, onValueChange = onChange) } ?: Modifier,
-    ) {
-        Text(stringResource(title))
-    }
-}
 
 /** The two swipe settings and what changing them does; null for one not yet read (#921), the defaults for previews. */
 data class SwipeSettings(

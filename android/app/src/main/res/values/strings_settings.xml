@@ -48,6 +48,21 @@
     <string name="settings_notifications_account_open">open notification sound and vibration</string>
     <!-- #1503: more words Settings search finds each account's sound and vibration rows by, comma-separated like the other search_syn strings. -->
     <string name="search_syn_notification_sound">notification, ringtone, tone</string>
+    <!-- #1284: the sender name on each account's page, and the dialog that edits it. -->
+    <string name="account_page_name_header">Your name</string>
+    <string name="account_page_name_not_set">Not set</string>
+    <string name="account_name_field">Name</string>
+    <string name="account_name_help">People see this name on the mail you send from this account. Mail already waiting in the Outbox keeps the name it had.</string>
+    <string name="account_name_save">Save</string>
+    <string name="account_name_cancel">Cancel</string>
+    <string name="account_name_invalid">A name can’t have line breaks, tabs or other control characters.</string>
+    <string name="account_name_too_long">That name is too long. Keep it to 256 characters.</string>
+    <string name="account_name_failed">The name couldn’t be saved.</string>
+    <!-- #1284: more words Settings search finds Your name by, comma-separated like the other search_syn strings. -->
+    <string name="search_syn_sender_name">sender name, from name</string>
+    <!-- #1284: the Signature row's value on each account's page; it opens the signature's own page. -->
+    <string name="account_page_signature_on">On</string>
+    <string name="account_page_signature_off">Off</string>
     <!-- #1462: added below accounts_remove_text in the Remove account dialog when the account's Outbox holds messages that haven't gone yet. -->
     <plurals name="accounts_remove_unsent">
         <item quantity="one">%d message in its Outbox hasn\'t been sent yet. It is deleted too and never sent.</item>

@@ -219,7 +219,7 @@ pub fn default_port(protocol: Protocol, security: Security) -> u16 {
     }
 }
 
-fn has_control(value: &str) -> bool {
+pub(crate) fn has_control(value: &str) -> bool {
     value.chars().any(char::is_control)
 }
 

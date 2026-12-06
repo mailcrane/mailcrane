@@ -118,4 +118,14 @@ impl Store {
             .execute("DELETE FROM accounts WHERE id = ?1", params![id.0])?;
         Ok(n > 0)
     }
+
+    /// Changes the account's sender name (#1284), as given: the core checks
+    /// and trims it first. Returns whether the account exists.
+    pub fn set_account_display_name(&self, id: AccountId, name: &str) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE accounts SET display_name = ?1 WHERE id = ?2",
+            params![name, id.0],
+        )?;
+        Ok(n > 0)
+    }
 }

@@ -277,6 +277,14 @@ val settingsRegistry: List<SettingEntry> =
         ),
         // Each account's page.
         SettingEntry(
+            "display_name",
+            R.string.account_page_name_header,
+            synonyms = listOf(R.string.search_syn_sender_name),
+            screen = SettingsScreenId.Account,
+            scope = SettingScope.Account,
+        ),
+        // Opens the account's Signature page (#1284).
+        SettingEntry(
             "signature",
             R.string.settings_signature_header,
             synonyms = listOf(R.string.search_syn_sign_off),
