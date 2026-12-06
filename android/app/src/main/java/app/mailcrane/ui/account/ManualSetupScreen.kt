@@ -178,7 +178,7 @@ internal fun ManualFormContent(
 ) {
     val enabled = !state.checking
     Scaffold(
-        topBar = { MailcraneTopBar(title = { Text(stringResource(R.string.setup_title)) }) },
+        topBar = { MailcraneTopBar(title = stringResource(R.string.setup_title)) },
     ) { padding ->
         Column(
             modifier =

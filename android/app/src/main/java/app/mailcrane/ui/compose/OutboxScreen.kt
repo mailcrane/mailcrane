@@ -304,7 +304,7 @@ fun OutboxContent(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
             MailcraneTopBar(
-                title = { Text(stringResource(R.string.outbox_title)) },
+                title = stringResource(R.string.outbox_title),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
