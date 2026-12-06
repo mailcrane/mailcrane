@@ -7,6 +7,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
+import app.mailcrane.core.DraftSummary
+import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -40,6 +42,7 @@ class SearchNoResultsTest {
                     onRecent = {},
                     onClearRecent = {},
                     onOpenMessage = {},
+                    onOpenDraft = {},
                     onBack = {},
                 )
             }
@@ -90,6 +93,51 @@ class SearchNoResultsTest {
         compose.onNodeWithText(string(R.string.search_only_downloaded)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
         compose.onNodeWithText(string(R.string.search_only_downloaded_every_account)).assertDoesNotExist()
+    }
+
+    private val onlyADraft =
+        nothingFound.copy(
+            drafts =
+                listOf(
+                    DraftSearchResult(
+                        DraftSummary(1, "bob@example.net", "Zebrafish", "", 0, false, false),
+                        1,
+                        "ana@example.org",
+                    ),
+                ),
+        )
+
+    @Test
+    fun withOnlyDraftsFoundItStillSaysNoMessageMatchedAndOffersTheServer() {
+        // #1300 self-review: a draft found must not hide that no message was, nor the server search.
+        var serverSearches = 0
+        show(onlyADraft, onSearchServer = { serverSearches++ })
+        compose.onNodeWithText("Zebrafish").assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_no_messages_on_phone)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_only_downloaded)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).performClick()
+        compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun withOnlyDraftsAndAnUnreadDateTheServerIsStillOffered() {
+        show(
+            onlyADraft.copy(
+                query = "zebrafish before:soon",
+                resultsQuery = "zebrafish before:soon",
+                filters = NO_FILTERS.copy(unreadableDates = listOf("soon")),
+            ),
+        )
+        compose.onNodeWithText("Zebrafish").assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_no_messages_on_phone)).assertDoesNotExist()
+    }
+
+    @Test
+    fun withOnlyDraftsAfterTheServerFoundNothingItSaysSoWithNoButton() {
+        show(onlyADraft.copy(serverSearched = true))
+        compose.onNodeWithText(string(R.string.search_no_messages_anywhere)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
     }
 
     @Test

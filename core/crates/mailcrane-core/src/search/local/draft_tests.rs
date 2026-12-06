@@ -382,23 +382,28 @@ fn drafts_with_empty_fields_are_found_by_what_they_hold() {
     assert!(!got.contains(&blank));
 }
 
-/// #1300 self-review: `in:drafts` keeps the drafts, as it keeps the
-/// messages in Drafts; any other folder still finds none.
+/// #1300 self-review: `in:` keeps a draft when it would keep a message in
+/// its account's Drafts folder: by the role's keyword, or by part of that
+/// folder's name (Ann's is "Drafts"; Ben has none, so only the keyword).
 #[test]
 fn in_drafts_keeps_the_drafts() {
     let f = fixture();
     let d = f.draft(f.ann, &fields("Zebra", "zebra", &[]), 1);
+    let b = f.draft(f.ben, &fields("Zebra", "zebra", &[]), 2);
     let none: &[DraftId] = &[];
     let mut wrong = Vec::new();
     for (query, want) in [
-        ("in:drafts zebra", &[d][..]),
-        ("in:Drafts zebra", &[d]),
-        ("in:draft zebra", &[d]),
+        ("in:drafts zebra", &[b, d][..]),
+        ("in:Drafts zebra", &[b, d]),
+        ("in:draft zebra", &[b, d]),
+        ("in:draf zebra", &[d]),
+        ("in:RAFTS zebra", &[d]),
         ("in:inbox zebra", none),
         ("in:work zebra", none),
+        ("in:% zebra", none),
         ("in:drafts", none),
     ] {
-        let got = f.found(Some(f.ann), query, &[]);
+        let got = f.found(None, query, &[]);
         if got != want {
             wrong.push(format!("{query}: got {got:?}, want {want:?}"));
         }
@@ -465,6 +470,87 @@ fn a_shown_copy_with_no_known_uid_is_matched_by_message_id() {
         (vec![], vec![draft]),
         (vec![other], vec![draft]),
         (vec![copy], vec![]),
+    ] {
+        let got = f.found(Some(f.ann), "zebra", &shown);
+        if got != want {
+            wrong.push(format!("{shown:?}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1300 self-review: a draft is left out when another copy of it is shown,
+/// as message search keeps one copy of each message, wherever it is: a
+/// shown message of the same account with the draft's `Message-ID`.
+#[test]
+fn a_shown_copy_in_another_folder_is_matched_by_message_id() {
+    let f = fixture();
+    let work = |account: AccountId, name: &str| {
+        f.store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: name.into(),
+                display_name: name.into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: Some(1),
+                uidnext: Some(100),
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder")
+    };
+    let copy_in = |folder: FolderId, header: &str| {
+        f.store
+            .upsert_message_header(&NewMessageHeader {
+                folder_id: folder,
+                uid: 1,
+                message_id_header: Some(header.into()),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: "Zebra".into(),
+                from_name: None,
+                from_addr: None,
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: NOW,
+                internal_date: NOW,
+                size: 10,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: false,
+                snippet: String::new(),
+                attachment_names: None,
+            })
+            .expect("message")
+    };
+    let _in_drafts = f.message(7, "Zebra", "", "[]");
+    let draft = f
+        .store
+        .import_draft(
+            f.ann,
+            &fields("Zebra", "", &[]),
+            "m7@example.org",
+            ServerCopy {
+                folder: f.drafts,
+                uid: 7,
+            },
+            false,
+            NOW,
+        )
+        .expect("import");
+    let labelled = copy_in(work(f.ann, "Work"), "m7@example.org");
+    let unrelated = copy_in(work(f.ann, "Other"), "x@example.org");
+    // Ben's message with the same Message-ID is another account's mail.
+    let bens = copy_in(work(f.ben, "Work"), "m7@example.org");
+    let mut wrong = Vec::new();
+    for (shown, want) in [
+        (vec![labelled], vec![]),
+        (vec![unrelated], vec![draft]),
+        (vec![bens], vec![draft]),
     ] {
         let got = f.found(Some(f.ann), "zebra", &shown);
         if got != want {

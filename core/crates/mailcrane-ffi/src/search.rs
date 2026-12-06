@@ -224,6 +224,11 @@ pub fn search_all_accounts(
         .collect())
 }
 
+/// Most `shown_message_ids` [`search_drafts`] reads (#1300): far more than
+/// a search lists (its local results and the server's matches), so every id
+/// shown counts, but bounded, as the app's input is.
+const MAX_SHOWN_IDS: usize = 10_000;
+
 /// A draft saved on this device that a search found (#1300).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DraftSearchResult {
@@ -254,9 +259,13 @@ pub fn search_drafts(
 ) -> Result<Vec<DraftSearchResult>, SyncFailure> {
     let storage = |_| failed(events::SyncErrorKind::Storage);
     let store = Store::open(&db_path).map_err(storage)?;
-    // Every shown id counts, however many the app passes: one left out would
-    // list its draft twice (#1300 self-review).
-    let shown: Vec<MessageId> = shown_message_ids.into_iter().map(MessageId).collect();
+    // Every shown id counts, up to a bound no screen reaches: one left out
+    // would list its draft twice (#1300 self-review).
+    let shown: Vec<MessageId> = shown_message_ids
+        .into_iter()
+        .take(MAX_SHOWN_IDS)
+        .map(MessageId)
+        .collect();
     let found = mailcrane_core::search::search_drafts(
         &store,
         account_id.map(AccountId),
@@ -589,6 +598,14 @@ mod tests {
                 (10_000..10_600).chain([copy.0]).collect(),
                 50,
                 vec![b.clone(), a(local)],
+            ),
+            // Past the bound, ids aren't read.
+            (
+                None,
+                "zebra",
+                (100_000..100_000 + 10_000).chain([copy.0]).collect(),
+                50,
+                vec![b.clone(), a(local), a(uploaded)],
             ),
             (None, "zebra account:ben", vec![], 50, vec![b.clone()]),
             (None, "zebra", vec![], 1, vec![b.clone()]),

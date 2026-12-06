@@ -104,11 +104,12 @@ pub const MAX_DRAFT_RESULTS: u32 = 50;
 /// account's for `None`, most recently changed first, at most `limit` (capped
 /// at [`MAX_DRAFT_RESULTS`]). Words, phrases, `to:` and `subject:` match as
 /// in [`local_search`] (the same FTS5 expression and tokenizer); `account:`
-/// narrows by account, and `in:drafts` (or another name for the Drafts role)
-/// keeps them. A draft has no sender, other folder, flags, date or files to
-/// filter on, so a query with `from:`, any other `in:`, `is:`,
-/// `has:attachment`, `label:`, `before:` or `after:` finds no drafts, and
-/// neither does one with no text terms. A draft whose stored server copy is one of `shown`
+/// narrows by account. A draft counts as in its account's Drafts folder, so
+/// `in:` keeps it when it names that role (`in:drafts`) or is part of that
+/// folder's name (`in:Entwürfe`), as it keeps the messages there. A draft has
+/// no sender, flags, date or files to filter on, so a query with `from:`,
+/// `is:`, `has:attachment`, `label:`, `before:` or `after:` finds no
+/// drafts, and neither does one with no text terms. A draft whose stored server copy is one of `shown`
 /// (already in the message results) is left out. Works offline.
 pub fn search_drafts(
     store: &Store,
@@ -126,6 +127,9 @@ pub fn search_drafts(
     store.search_drafts(
         account,
         q.account.as_deref(),
+        q.folder
+            .as_deref()
+            .map(|f| (f, role_for_keyword(f) == Some(FolderRole::Drafts))),
         &fts,
         shown,
         limit.min(MAX_DRAFT_RESULTS),
@@ -146,7 +150,8 @@ fn drafts_can_match(q: &SearchQuery) -> bool {
         flagged,
         after,
         before,
-        folder,
+        // The store reads `in:` (#1300 self-review).
+        folder: _,
         account: _,
         labels,
         unreadable_dates: _,
@@ -157,9 +162,6 @@ fn drafts_can_match(q: &SearchQuery) -> bool {
         && !flagged
         && after.is_none()
         && before.is_none()
-        && folder
-            .as_deref()
-            .is_none_or(|f| role_for_keyword(f) == Some(FolderRole::Drafts))
         && labels.is_empty()
 }
 

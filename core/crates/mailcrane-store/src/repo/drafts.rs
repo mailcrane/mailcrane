@@ -654,10 +654,15 @@ impl Store {
     /// as message search builds it (#1300), most recently changed first, at
     /// most `limit`, **without their attachments**. Only `account`'s drafts
     /// if set, and only those of accounts whose address or name contains
-    /// `account_name` (`account:`, as message search reads it). Drafts that
-    /// go with a queued delete or move are left out, as the Local drafts list
-    /// leaves them out, and so is a draft whose stored server copy is one of
-    /// `shown` (already listed as a message).
+    /// `account_name` (`account:`, as message search reads it). With
+    /// `folder` (`in:`, its value and whether it names the Drafts role), a
+    /// draft counts as in its account's Drafts folder: it is kept when the
+    /// value names that role or is part of that folder's name, as message
+    /// search reads `in:`. Drafts that go with a queued delete or move are
+    /// left out, as the Local drafts list leaves them out, and so is a draft
+    /// already listed as a message: one of `shown` in its account is its
+    /// stored server copy, or has its `Message-ID` (another copy of it, as
+    /// message search keeps one copy of each message).
     ///
     /// Drafts have no index: the in-scope ones are put in a `TEMP` FTS5 table
     /// with `messages_fts`'s tokenizer and columns, so a draft matches exactly
@@ -665,14 +670,13 @@ impl Store {
     /// phrases, column filters). `to_text` holds the To, Cc and Bcc lines,
     /// `from_text` the account's name and the address it is sent from (the
     /// chosen identity's, else the account's), `attachment_names` the names
-    /// of its files, as `messages_fts` holds a message's. A draft whose copy
-    /// has no known UID is matched to a shown message by its `Message-ID`
-    /// in the copy's folder. The table lives only in
-    /// this call's transaction: the schema doesn't change.
+    /// of its files, as `messages_fts` holds a message's. The table lives
+    /// only in this call's transaction: the schema doesn't change.
     pub fn search_drafts(
         &self,
         account: Option<AccountId>,
         account_name: Option<&str>,
+        folder: Option<(&str, bool)>,
         fts: &str,
         shown: &[crate::MessageId],
         limit: u32,
@@ -709,17 +713,24 @@ impl Store {
                      OR lower(a.display_name) LIKE '%' || lower(?2) || '%' ESCAPE '\\') \
                  AND NOT EXISTS (SELECT 1 FROM pending_ops o WHERE o.id = d.retired_by_op \
                      AND {owns}) \
-                 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.folder_id = d.server_folder_id \
-                     AND (m.uid = d.server_uid OR (d.server_uid IS NULL \
-                         AND d.message_id_header <> '' \
-                         AND m.message_id_header = d.message_id_header)) \
-                     AND m.id IN (SELECT value FROM json_each(?3)))",
+                 AND (?4 IS NULL OR ?5 \
+                     OR EXISTS (SELECT 1 FROM folders f WHERE f.account_id = d.account_id \
+                         AND f.role = 'drafts' \
+                         AND lower(f.display_name) LIKE '%' || lower(?4) || '%' ESCAPE '\\')) \
+                 AND NOT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+                     WHERE f.account_id = d.account_id \
+                     AND m.id IN (SELECT value FROM json_each(?3)) \
+                     AND ((m.folder_id = d.server_folder_id AND m.uid = d.server_uid) \
+                         OR (d.message_id_header <> '' \
+                             AND m.message_id_header = d.message_id_header)))",
                 owns = owns_op_copy("1")
             ),
             params![
                 account.map(|a| a.0),
                 account_name.map(super::search::like_literal),
-                shown
+                shown,
+                folder.map(|(name, _)| super::search::like_literal(name)),
+                folder.is_some_and(|(_, drafts)| drafts),
             ],
         )?;
         let sql = format!(

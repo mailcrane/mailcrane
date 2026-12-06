@@ -806,6 +806,23 @@ fun SearchContent(
                         everyAccount = state.everyAccount,
                         onOpenMessage = onOpenMessage,
                         onOpenDraft = onOpenDraft,
+                        // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
+                        noMessages =
+                            if (results.isEmpty() && !state.searchingServer) {
+                                {
+                                    NoMessagesFound(
+                                        state = state,
+                                        datesUnread = badDates.isNotEmpty(),
+                                        onSearchServer = {
+                                            onSearchServer()
+                                            keyboard?.hide()
+                                            focusManager.clearFocus()
+                                        },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                     )
                 }
             }
@@ -849,6 +866,7 @@ private fun Results(
     everyAccount: Boolean,
     onOpenMessage: (Long) -> Unit,
     onOpenDraft: (Long) -> Unit,
+    noMessages: (@Composable () -> Unit)? = null,
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now = remember { ZonedDateTime.now() }
@@ -881,6 +899,49 @@ private fun Results(
                 modifier = Modifier.clickable { onOpenMessage(message.id) },
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        if (noMessages != null) item(key = "no-messages") { noMessages() }
+    }
+}
+
+/**
+ * Under the drafts a search found, when no message matched (#1300 self-review): what [SearchNoResultsState] says
+ * without drafts, as a list item, with Search the server while it can still be asked. When a date wasn't read, the
+ * note above already says why, so only the button shows.
+ */
+@Composable
+private fun NoMessagesFound(
+    state: SearchState,
+    datesUnread: Boolean,
+    onSearchServer: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp)) {
+        if (!datesUnread) {
+            Text(
+                stringResource(
+                    if (state.serverSearched) R.string.search_no_messages_anywhere else R.string.search_no_messages_on_phone,
+                ),
+                style = MaterialTheme.typography.titleSmall,
+            )
+            if (!state.serverSearched) {
+                Text(
+                    stringResource(
+                        if (state.everyAccount && !state.canSearchServer) {
+                            R.string.search_only_downloaded_every_account
+                        } else {
+                            R.string.search_only_downloaded
+                        },
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        if (state.canSearchServer && !state.serverSearched) {
+            Button(onClick = onSearchServer, modifier = Modifier.padding(top = 12.dp)) {
+                Text(stringResource(R.string.search_the_server))
+            }
         }
     }
 }
