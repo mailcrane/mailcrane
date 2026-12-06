@@ -307,6 +307,7 @@ class UniffiMailboxCore(
     MessageCore,
     LiveUpdatesEngine,
     AccountRemoval,
+    AccountServers,
     NotificationsCore,
     JmapPushCore {
     private val hub = EventHub()
@@ -798,6 +799,14 @@ class UniffiMailboxCore(
         }
 
     override fun stop(accountId: Long) = engine.stopLiveUpdates(accountId)
+
+    // Checked, then saved while the account's syncs wait; only its connections move (#1460).
+    override suspend fun updateServers(
+        accountId: Long,
+        incoming: ServerConfig,
+        outgoing: ServerConfig,
+        password: String?,
+    ) = withContext(io) { engine.updateAccountServers(accountId, incoming, outgoing, password) }
 
     // Stops the account's live updates and closes its connections, then removes it (#1452).
     override suspend fun remove(accountId: Long) = withContext(io) { engine.removeAccount(accountId) }

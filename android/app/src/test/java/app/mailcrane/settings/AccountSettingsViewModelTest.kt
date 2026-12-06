@@ -314,6 +314,7 @@ internal val IMAP_DETAILS =
         username = "ann@example.com",
         incoming = ServerConfig("imap.example.com", 993u, ConnectionSecurity.TLS),
         outgoing = ServerConfig("smtp.example.com", 587u, ConnectionSecurity.START_TLS),
+        localOnly = false,
     )
 
 private fun rule(

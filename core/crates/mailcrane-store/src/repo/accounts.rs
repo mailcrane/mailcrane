@@ -1,5 +1,9 @@
 use super::narrow;
-use crate::{Account, AccountId, NewAccount, Security, Store, StoreError};
+use crate::{Account, AccountId, DroppedOp, FolderId, NewAccount, Security, Store, StoreError};
+
+/// The folders a new incoming server reset (#1460), each with the queued
+/// actions that went with it, to report as a `UIDVALIDITY` reset is.
+pub type FolderResets = Vec<(FolderId, Vec<DroppedOp>)>;
 use rusqlite::{params, Row};
 
 const COLS: &str = "id, display_name, email, imap_host, imap_port, imap_security, \
@@ -108,6 +112,124 @@ impl Store {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
                 e => Err(e.into()),
             })
+    }
+
+    /// Moves an account to new servers (#1460): `new`'s IMAP and SMTP host,
+    /// port and security replace the stored ones, and nothing else of `new`
+    /// is read. Only if the row still holds `expected`'s servers and
+    /// username (the values a check started from): otherwise, or if the
+    /// account is gone, local-only, JMAP or OAuth, nothing changes and this returns
+    /// `None`. Saved, it returns each reset folder with the queued actions
+    /// that went with it, to report as a `UIDVALIDITY` reset is (empty
+    /// without `new_incoming_server`).
+    ///
+    /// With `new_incoming_server`, the same transaction treats the account
+    /// as a new mailbox. Every folder is reset as for a `UIDVALIDITY` change,
+    /// with no numbering recorded, so its cached messages and queued actions
+    /// go and the next sync downloads again (UIDs only mean something on one
+    /// server, RFC 9051 §2.3.1.1). Every other UID kept for the old server
+    /// goes too, so none is ever used on the new one: a draft's uploaded
+    /// copy (the draft is uploaded again), the Outbox's draft copy, and a
+    /// snooze's half-done copy (the snooze starts again from the beginning).
+    /// The new-mail baseline and the messages remembered by UID are
+    /// forgotten, so the first sync notifies nothing; the server rules state goes, so Sieve is probed on the new
+    /// server; and the trusted authentication server name goes, as the new
+    /// provider doesn't remove headers that carry the old one's.
+    pub fn update_account_servers(
+        &self,
+        id: AccountId,
+        expected: &NewAccount,
+        new: &NewAccount,
+        new_incoming_server: bool,
+    ) -> Result<Option<FolderResets>, StoreError> {
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "UPDATE accounts SET imap_host = ?9, imap_port = ?10, imap_security = ?11, \
+             smtp_host = ?12, smtp_port = ?13, smtp_security = ?14 \
+             WHERE id = ?1 AND local_only = 0 AND protocol = 'imap' \
+             AND oauth_provider IS NULL AND imap_host = ?2 AND imap_port = ?3 \
+             AND imap_security = ?4 AND smtp_host = ?5 AND smtp_port = ?6 \
+             AND smtp_security = ?7 AND username = ?8",
+            params![
+                id.0,
+                expected.imap_host,
+                expected.imap_port,
+                expected.imap_security.as_str(),
+                expected.smtp_host,
+                expected.smtp_port,
+                expected.smtp_security.as_str(),
+                expected.username,
+                new.imap_host,
+                new.imap_port,
+                new.imap_security.as_str(),
+                new.smtp_host,
+                new.smtp_port,
+                new.smtp_security.as_str(),
+            ],
+        )?;
+        if n == 0 {
+            // Rolled back on drop: nothing changed.
+            return Ok(None);
+        }
+        let mut resets = Vec::new();
+        if new_incoming_server {
+            let folders: Vec<i64> = {
+                let mut stmt = tx.prepare("SELECT id FROM folders WHERE account_id = ?1")?;
+                let rows = stmt.query_map(params![id.0], |r| r.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for folder in folders {
+                let folder = FolderId(folder);
+                if let Some(dropped) = super::folders::reset_folder_in(&tx, folder, None, None)? {
+                    resets.push((folder, dropped));
+                }
+            }
+            tx.execute(
+                "UPDATE drafts SET server_folder_id = NULL, server_uid = NULL, dirty = 1, \
+                 attempts = 0, next_attempt_at = 0 WHERE account_id = ?1",
+                params![id.0],
+            )?;
+            for table in ["outbox", "outbox_deleted"] {
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET draft_server_folder_id = NULL, \
+                         draft_server_uid = NULL WHERE account_id = ?1"
+                    ),
+                    params![id.0],
+                )?;
+            }
+            tx.execute(
+                "UPDATE snoozes SET step = 0, target_uidnext = NULL, copy_uid = NULL, \
+                 rollback_since = NULL WHERE account_id = ?1",
+                params![id.0],
+            )?;
+            tx.execute(
+                "UPDATE accounts SET provider_authserv_id = NULL WHERE id = ?1",
+                params![id.0],
+            )?;
+            tx.execute(
+                "DELETE FROM notify_accounts WHERE account_id = ?1",
+                params![id.0],
+            )?;
+            // A message without a Message-ID is remembered by its folder and
+            // UID (`uid:<folder>:<uid>`): the folders keep their ids, so the
+            // new server's message under an old UID would never be notified.
+            tx.execute(
+                // Case-sensitive: `LIKE` would match a Message-ID `UID:…`.
+                "DELETE FROM notified WHERE account_id = ?1 AND substr(key, 1, 4) = 'uid:'",
+                params![id.0],
+            )?;
+            tx.execute(
+                "DELETE FROM server_rules_deployed WHERE account_id = ?1",
+                params![id.0],
+            )?;
+            tx.execute(
+                "DELETE FROM server_rules WHERE account_id = ?1",
+                params![id.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(resets))
     }
 
     /// Deletes an account and, by cascade, everything under it. Returns

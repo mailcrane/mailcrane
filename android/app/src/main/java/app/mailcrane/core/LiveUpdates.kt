@@ -32,6 +32,26 @@ fun interface AccountsChanged {
 }
 
 /**
+ * Moves an account to new servers through the engine that runs its syncs and live updates (#1460), so the save
+ * waits for a running sync and its connections move with it. An interface so view models can be tested with a fake.
+ */
+fun interface AccountServers {
+    /**
+     * Moves password account [accountId] to [incoming] and [outgoing] once both log in, as setup checks them. A
+     * host change needs [password] typed again: the saved one only ever goes to the servers it was saved for. With
+     * only a port or security change, null checks with the saved one. A typed password replaces the saved one once
+     * saved. A refusal changes nothing; on success the account's live updates, if they were on, start again on the
+     * new servers. @throws AddAccountException
+     */
+    suspend fun updateServers(
+        accountId: Long,
+        incoming: ServerConfig,
+        outgoing: ServerConfig,
+        password: String?,
+    )
+}
+
+/**
  * Removes an account through the engine that runs its live updates (#1452), so they stop and its
  * connections close with it. An interface so view models can be tested with a fake.
  */
