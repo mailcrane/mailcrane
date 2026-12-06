@@ -93,7 +93,9 @@ class AccountServerPageTest {
                 )
             }
         }
-        compose.onNodeWithText("imap.example.com").assertIsDisplayed()
+        // The servers loaded. Search's highlight has scrolled the list down to the lit row, so the
+        // host is above the view, and is scrolled back to.
+        compose.onNodeWithText("imap.example.com").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("server-edit").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("settings-highlight").performScrollTo().assertIsDisplayed()
         assertEquals(1, details.reads)
