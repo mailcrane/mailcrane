@@ -17,6 +17,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasText
@@ -29,6 +30,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -113,6 +115,24 @@ class ComposeContentTest {
         compose.waitForIdle()
         from.assertIsNotFocused()
     }
+
+    /** Shift+Tab from the body in the whole screen, with formatting on or off: the chip just above it (#1381). */
+    @OptIn(ExperimentalTestApi::class)
+    private fun shiftTabFromTheBodyGoesToTheChip(plainTextOnly: Boolean) {
+        show(ComposeUiState(accounts = one, fromAccountId = 1, subject = "Hi", plainTextOnly = plainTextOnly))
+        val body = compose.onNodeWithTag("compose-body")
+        body.requestFocus()
+        body.performKeyInput { withKeyDown(Key.ShiftLeft) { pressKey(Key.Tab) } }
+        compose.waitForIdle()
+        compose.onNodeWithTag("compose-subject").assertIsNotFocused()
+        compose.onNodeWithText("Plain text").assertIsFocused()
+    }
+
+    @Test
+    fun shiftTabFromTheBodyGoesBackToThePlainTextChip() = shiftTabFromTheBodyGoesToTheChip(plainTextOnly = false)
+
+    @Test
+    fun shiftTabFromThePlainBodyGoesBackToThePlainTextChip() = shiftTabFromTheBodyGoesToTheChip(plainTextOnly = true)
 
     @Test
     fun discardDialogAsksBeforeLosingContent() {
