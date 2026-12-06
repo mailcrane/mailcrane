@@ -1085,3 +1085,165 @@ async fn no_rules_means_no_script() {
     assert_eq!(out, SyncOutcome::UpToDate);
     assert!(server.scripts().is_empty() && server.active().is_none());
 }
+
+/// #1366: a List-Id rule compiles to a new test, so an app update changes
+/// the script's hash and the next due sync uploads it again, without any
+/// edit to the rule. Until then the server runs the old test, so the
+/// device runs the rule.
+#[tokio::test]
+async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
+    let f = fixture();
+    let id = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::ListId("shop.example".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let server = FakeSieve::builder().start().await.expect("server");
+    let out = sync(&f.store, f.account, &login(&server), &NoDns, NOW)
+        .await
+        .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    let on = || on_server(&f.store, f.account).expect("ids");
+    assert_eq!(on(), HashSet::from([id]));
+    let script = server.scripts()[SCRIPT_NAME].clone();
+    assert!(
+        script.contains("header :matches \"list-id\" \"*<*shop.example*>*\""),
+        "{script}"
+    );
+    // The script an older version uploaded for the same rule.
+    let old = script.replace(
+        "header :matches \"list-id\" \"*<*shop.example*>*\"",
+        "header :contains \"list-id\" \"<shop.example>\"",
+    );
+    let mut state = f
+        .store
+        .server_rules(f.account)
+        .expect("state")
+        .expect("row");
+    state.script_hash = Some(fnv(&old));
+    // And its fingerprint, which didn't hold the compiled test.
+    let ext = Extensions::from_list(&state.extensions);
+    let compiled = plan(&f.store, f.account, &ext).expect("plan").server;
+    state.deployed = compiled
+        .iter()
+        .map(|(id, r, _)| (*id, fnv(&format!("{r:?}"))))
+        .collect();
+    f.store.save_server_rules(&state).expect("save");
+    assert!(on().is_empty(), "the device runs it meanwhile");
+    let out = sync(
+        &f.store,
+        f.account,
+        &login(&server),
+        &NoDns,
+        NOW + RETRY_SECS,
+    )
+    .await
+    .expect("sync");
+    assert_eq!(out, SyncOutcome::Uploaded);
+    assert_eq!(server.scripts()[SCRIPT_NAME], script);
+    assert_eq!(on(), HashSet::from([id]));
+}
+
+/// #1366 review: only a List-Id rule's fingerprint holds its compiled
+/// test, and a later rule's once a List-Id rule stops processing (the old
+/// script guards it with the old test). Every other rule keeps the one
+/// released builds stored, so it stays on the server instead of running
+/// on the device until an upload.
+#[test]
+fn only_a_list_id_rules_fingerprint_changes() {
+    let f = fixture();
+    let from = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::From("boss@example.org".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let list = f
+        .store
+        .insert_rule(&NewRule {
+            stop_processing: true,
+            ..rule(
+                vec![RuleCondition::ListId("shop.example".into())],
+                vec![RuleAction::Flag],
+            )
+        })
+        .expect("rule");
+    let after = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::Subject("sale".into())],
+            vec![RuleAction::MarkRead],
+        ))
+        .expect("rule");
+    let p = plan(&f.store, f.account, &ALL).expect("plan");
+    let fingerprint = |id| {
+        p.server
+            .iter()
+            .find(|(i, ..)| *i == id)
+            .map(|(_, _, f)| f.clone())
+            .expect("on the server")
+    };
+    // What released builds hashed for the From rule: pinned as text, so
+    // a change to `ScriptRule`'s Debug output fails here too.
+    let released = fnv(
+        "ScriptRule { match_all: true, tests: [Test { field: From, text: \"boss@example.org\" }], \
+         flags: [], moving: Some(FileInto(\"Bills\")), stop: false }",
+    );
+    assert_eq!(
+        fingerprint(from),
+        released,
+        "a From rule keeps its fingerprint"
+    );
+    let unchanged = |id| {
+        let (_, r, _) = p
+            .server
+            .iter()
+            .find(|(i, ..)| *i == id)
+            .expect("on the server");
+        fnv(&format!("{r:?}"))
+    };
+    assert_ne!(
+        fingerprint(list),
+        unchanged(list),
+        "a List-Id rule's changes"
+    );
+    assert_ne!(
+        fingerprint(after),
+        unchanged(after),
+        "so does a rule after a List-Id rule that stops"
+    );
+}
+
+#[test]
+fn a_rule_after_a_moving_list_id_rule_is_fingerprinted_anew() {
+    // A List-Id rule that moves mail gates later moving rules through the
+    // elsif chain, as a stop rule does (#1730 review).
+    let f = fixture();
+    f.store
+        .insert_rule(&rule(
+            vec![RuleCondition::ListId("shop.example".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let after = f
+        .store
+        .insert_rule(&rule(
+            vec![RuleCondition::Subject("sale".into())],
+            vec![RuleAction::Move(f.bills)],
+        ))
+        .expect("rule");
+    let p = plan(&f.store, f.account, &ALL).expect("plan");
+    let (_, r, fingerprint) = p
+        .server
+        .iter()
+        .find(|(i, ..)| *i == after)
+        .expect("on the server");
+    assert_ne!(
+        *fingerprint,
+        fnv(&format!("{r:?}")),
+        "a rule after a List-Id rule that moves mail"
+    );
+}
