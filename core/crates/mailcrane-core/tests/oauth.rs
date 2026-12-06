@@ -323,7 +323,11 @@ async fn two_callers_at_once_share_one_refresh_with_rotation() {
     };
     let (first, second) = tokio::join!(first, second_after_the_first_is_out);
     let first = first.expect("first caller");
-    assert_eq!(second, Ok(first.clone()), "the second takes the first's token");
+    assert_eq!(
+        second,
+        Ok(first.clone()),
+        "the second takes the first's token"
+    );
     assert_eq!(
         server.grants(),
         ["authorization_code", "refresh_token"],
@@ -364,7 +368,11 @@ async fn a_refusal_of_a_replaced_token_keeps_the_newer_one_and_its_access_token(
         (r2, saved)
     };
     let (result, (r2, saved)) = tokio::join!(refreshing, elsewhere);
-    assert_eq!(result, Ok(saved), "the newer access token, not ReauthRequired");
+    assert_eq!(
+        result,
+        Ok(saved),
+        "the newer access token, not ReauthRequired"
+    );
     assert_eq!(stored(&secrets, 7), Some(r2), "R2 stays stored");
     assert_eq!(
         server.grants(),
@@ -547,7 +555,10 @@ async fn callers_waiting_behind_a_failed_refresh_take_its_answer() {
     assert_ne!(failure, OAuthError::ReauthRequired);
     assert_eq!(waiter, Err(failure), "the same answer");
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
-    assert!(stored(&secrets, 7).is_some(), "a passing failure signs nobody out");
+    assert!(
+        stored(&secrets, 7).is_some(),
+        "a passing failure signs nobody out"
+    );
 }
 
 /// #1639 review: refused twice, each time because another process had
@@ -598,7 +609,11 @@ async fn refused_twice_for_replaced_tokens_is_a_passing_failure() {
     };
     let (result, r3) = tokio::join!(refreshing, elsewhere);
     assert_eq!(result, Err(OAuthError::Network));
-    assert_eq!(stored(&secrets, 7), Some(r3), "the never-refused token stays");
+    assert_eq!(
+        stored(&secrets, 7),
+        Some(r3),
+        "the never-refused token stays"
+    );
 }
 
 /// A secret store whose reads fail once the first `good_reads` are used.
@@ -653,7 +668,11 @@ async fn a_refusal_with_the_store_unreadable_still_asks_to_sign_in() {
         Err(OAuthError::ReauthRequired)
     );
     assert_eq!(cache.cached(DB, 7, 0), None);
-    assert_eq!(secrets.inner.keys().len(), 1, "not compared, so not deleted");
+    assert_eq!(
+        secrets.inner.keys().len(),
+        1,
+        "not compared, so not deleted"
+    );
 }
 
 /// #1639: a caller cancelled with its refresh out lets the next one refresh.
