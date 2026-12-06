@@ -51,3 +51,5 @@ mailcrane-testkit = { path = "../mailcrane-testkit" }
 # Already in the tree (mailcrane-store); tests use it to damage a database.
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tempfile = "3.27.0"
+# Already in the tree (mailcrane-core and others use it for property tests).
+proptest = "1"

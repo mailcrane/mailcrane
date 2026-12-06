@@ -1,5 +1,5 @@
-//! `cargo xtask dev-mail`: the fake IMAP and SMTP server for the Android
-//! emulator (#403, docs/dev-mail.md). The server itself is the testkit's
+//! `cargo xtask dev-mail`: the fake IMAP, SMTP and JMAP (#1687) servers for
+//! the Android emulator (#403, docs/dev-mail.md). The server itself is the testkit's
 //! `dev-mail` binary; this finds the paths, copies the CA certificate to any
 //! running emulator, and starts it.
 
@@ -13,9 +13,10 @@ use crate::{cargo, run, say, Ctx, Error};
 const DEVICE_CA: &str = "/sdcard/Download/mailcrane-dev-ca.crt";
 
 /// The fixed ports of the `dev-mail` binary (IMAP TLS and STARTTLS, SMTP
-/// TLS and submission). They must match `IMAP_PORTS` and `SMTP_PORTS` in
+/// TLS and submission, JMAP over HTTPS since #1687). They must match
+/// `IMAP_PORTS`, `SMTP_PORTS` and `JMAP_PORT` in
 /// `mailcrane-testkit/src/bin/dev-mail.rs`; a test checks they do.
-const PORTS: [u16; 4] = [1993, 1143, 1465, 1587];
+const PORTS: [u16; 5] = [1993, 1143, 1465, 1587, 1443];
 
 pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitCode, Error> {
     let mut extra = Vec::new();
@@ -350,6 +351,7 @@ mod tests {
                 "adb -s emulator-5556 reverse tcp:1143 tcp:1143",
                 "adb -s emulator-5556 reverse tcp:1465 tcp:1465",
                 "adb -s emulator-5556 reverse tcp:1587 tcp:1587",
+                "adb -s emulator-5556 reverse tcp:1443 tcp:1443",
             ]
         );
     }
@@ -359,8 +361,10 @@ mod tests {
         let server = include_str!("../../crates/mailcrane-testkit/src/bin/dev-mail.rs");
         let imap = format!("IMAP_PORTS: (u16, u16) = ({}, {});", PORTS[0], PORTS[1]);
         let smtp = format!("SMTP_PORTS: (u16, u16) = ({}, {});", PORTS[2], PORTS[3]);
+        let jmap = format!("JMAP_PORT: u16 = {};", PORTS[4]);
         assert!(server.contains(&imap), "{imap}");
         assert!(server.contains(&smtp), "{smtp}");
+        assert!(server.contains(&jmap), "{jmap}");
     }
 
     #[test]

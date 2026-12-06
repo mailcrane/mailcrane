@@ -318,9 +318,9 @@ fn needs_check(state: Option<&ServerRules>, script_hash: Option<&str>, now: i64)
 /// 3. a host at or under the IMAP host's parent that has the same
 ///    registrable domain as the IMAP host, when the public suffix above it
 ///    is positively known ([`site`]:
-///    [`mailcrane_mime::org::known_registrable_domain`], the rule JMAP
-///    credentials use, or the Public Suffix List's when it knows a deeper
-///    suffix, #1651): `sieve.example.co.uk` for `imap.example.co.uk` and
+///    [`mailcrane_mime::org::known_registrable_domain`], or the Public
+///    Suffix List's when it knows a deeper suffix, #1651, the same rule
+///    JMAP credentials use, #1678): `sieve.example.co.uk` for `imap.example.co.uk` and
 ///    `sieve.alice.pythonanywhere.com` for `mail.alice.pythonanywhere.com`,
 ///    but never `evil.co.uk`, nor another tenant of a hosting suffix
 ///    (`mallory.herokuapp.com` for `tenant.herokuapp.com`), nor of a
