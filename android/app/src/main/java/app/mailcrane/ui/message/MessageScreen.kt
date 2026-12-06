@@ -52,6 +52,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -84,6 +85,7 @@ import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -468,30 +470,42 @@ fun MessageContent(
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = { if (state is MessageState.Ready) ReplyBar(onReply) },
         topBar = {
-            MailcraneTopBar(
-                title = {},
-                actions = {
-                    if (state is MessageState.Ready) {
-                        MessageToolbarActions(
-                            flagged = state.message.isFlagged,
-                            moveTargets = folders.filter { it.id != state.message.folderId && it.takesMoves },
-                            actions = actions,
-                            // Coming back from snooze: it can be snoozed again once it lands (#431); if this
-                            // is the copy the wake moves, it can be moved, archived or deleted then too (#504).
-                            waking = state.snooze?.waking == true,
-                            locked = state.snooze?.copyLocked == true,
-                        )
+            // The bar's own width, not the screen's, so the two-pane reader's pane is right too (#1458). Less the
+            // side insets the bar pads itself by (a cutout or the navigation bar in landscape).
+            BoxWithConstraints {
+                val density = LocalDensity.current
+                val direction = LocalLayoutDirection.current
+                val insets = TopAppBarDefaults.windowInsets
+                val sides =
+                    with(density) {
+                        (insets.getLeft(density, direction) + insets.getRight(density, direction)).toDp()
                     }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_mc_back),
-                            contentDescription = stringResource(R.string.message_back),
-                        )
-                    }
-                },
-            )
+                MailcraneTopBar(
+                    title = {},
+                    actions = {
+                        if (state is MessageState.Ready) {
+                            MessageToolbarActions(
+                                flagged = state.message.isFlagged,
+                                moveTargets = folders.filter { it.id != state.message.folderId && it.takesMoves },
+                                actions = actions,
+                                barWidth = maxWidth - sides,
+                                // Coming back from snooze: it can be snoozed again once it lands (#431); if this
+                                // is the copy the wake moves, it can be moved, archived or deleted then too (#504).
+                                waking = state.snooze?.waking == true,
+                                locked = state.snooze?.copyLocked == true,
+                            )
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mc_back),
+                                contentDescription = stringResource(R.string.message_back),
+                            )
+                        }
+                    },
+                )
+            }
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {

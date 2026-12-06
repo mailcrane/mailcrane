@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onRoot
 import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -99,6 +100,12 @@ class MessageRowTest {
         compose
             .onNodeWithContentDescription("Flagged. From Unknown sender. Subject: (No subject). 10:42.")
             .assertExists()
+    }
+
+    /** #1370: a flagged row's star is the filled one, as in the reader; an unflagged row shows none. */
+    @Test
+    fun aFlaggedRowDrawsTheFilledStar() {
+        assertEquals(R.drawable.ic_mc_star_filled, ROW_FLAG_ICON)
     }
 
     @Test

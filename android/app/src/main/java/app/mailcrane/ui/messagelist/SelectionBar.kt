@@ -20,6 +20,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import app.mailcrane.R
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.message.drawnIcon
+import app.mailcrane.ui.message.flagIcon
+import app.mailcrane.ui.message.readIcon
 
 /** What tapping and long-pressing rows, and the selection top bar, do (M4-14). */
 data class SelectionHandlers(
@@ -76,12 +79,14 @@ internal fun SelectionTopBar(
             }
         },
         actions = {
+            // The same icons as the reader's: an open envelope for "Mark as read", a filled star for "Remove flag"
+            // (#511, #1370).
             BarAction(
-                icon = R.drawable.ic_mc_mail,
+                icon = readIcon(offersMarkRead = !allRead),
                 label = if (allRead) R.string.message_mark_unread else R.string.message_mark_read,
             ) { handlers.onAction(if (allRead) BulkAction.UNREAD else BulkAction.READ) }
             BarAction(
-                icon = R.drawable.ic_mc_star,
+                icon = flagIcon(allFlagged),
                 label = if (allFlagged) R.string.message_unflag else R.string.message_flag,
             ) { handlers.onAction(if (allFlagged) BulkAction.UNFLAG else BulkAction.FLAG) }
             BarAction(R.drawable.ic_mc_archive, R.string.message_archive) { handlers.onAction(BulkAction.ARCHIVE) }
@@ -99,7 +104,11 @@ private fun BarAction(
     onClick: () -> Unit,
 ) {
     IconButton(onClick = onClick) {
-        Icon(painterResource(icon), contentDescription = stringResource(label))
+        Icon(
+            painter = painterResource(icon),
+            contentDescription = stringResource(label),
+            modifier = Modifier.semantics { drawnIcon = icon },
+        )
     }
 }
 

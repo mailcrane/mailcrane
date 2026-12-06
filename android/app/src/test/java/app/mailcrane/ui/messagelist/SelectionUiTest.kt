@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -21,8 +22,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
+import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.ui.message.DrawnIconKey
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -172,6 +175,31 @@ class SelectionUiTest {
         compose.onNodeWithContentDescription("Mark as read").assertExists()
         compose.onNodeWithContentDescription("Clear selection").performClick()
         compose.onAllNodesWithTag("selection-bar").assertCountEquals(0)
+    }
+
+    private fun draws(icon: Int) = SemanticsMatcher.expectValue(DrawnIconKey, icon)
+
+    /**
+     * #1370: the bar's Flag and read actions draw what they offer, as the reader does: a filled star for "Remove
+     * flag", an outline one for "Flag"; an open envelope for "Mark as read", a closed one for "Mark as unread".
+     */
+    @Test
+    fun theBarsIconsShowWhatTheyOffer() {
+        val flagged = listOf(message(1).copy(isFlagged = true), message(2).copy(isFlagged = true), message(3))
+        // Message 1 is unread and flagged, message 2 read and flagged, message 3 read and not flagged.
+        state = MessageListState(messages = flagged, isLoading = false, selectedMessages = setOf(1L, 2L))
+        show()
+        compose.onNodeWithContentDescription("Remove flag").assert(draws(R.drawable.ic_mc_star_filled))
+        compose.onNodeWithContentDescription("Mark as read").assert(draws(R.drawable.ic_mc_mail_open))
+
+        state = state.copy(selectedMessages = setOf(2L))
+        compose.onNodeWithContentDescription("Remove flag").assert(draws(R.drawable.ic_mc_star_filled))
+        compose.onNodeWithContentDescription("Mark as unread").assert(draws(R.drawable.ic_mc_mail))
+
+        // A mix of flagged and not: the outline star, "Flag".
+        state = state.copy(selectedMessages = setOf(2L, 3L))
+        compose.onNodeWithContentDescription("Flag").assert(draws(R.drawable.ic_mc_star))
+        compose.onNodeWithContentDescription("Remove flag").assertDoesNotExist()
     }
 
     @Test

@@ -50,6 +50,7 @@ import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.SenderAvatar
 import app.mailcrane.ui.components.colourFlagNames
+import app.mailcrane.ui.message.flagIcon
 import app.mailcrane.ui.theme.LocalMailboxDensity
 import java.time.DateTimeException
 import java.time.Instant
@@ -297,7 +298,7 @@ fun MessageRow(
                 }
                 if (message.isFlagged) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_mc_star),
+                        painter = painterResource(ROW_FLAG_ICON),
                         contentDescription = null,
                         modifier = Modifier.padding(start = 6.dp).size(iconSize),
                         tint = colors.primary,
@@ -340,6 +341,9 @@ private val COMPACT_ACCOUNT_MAX = 120.dp
 
 /** Which date a row shows: the list's short one, or a conversation's with the time (#399). */
 enum class RowDateStyle { LIST, CONVERSATION }
+
+/** A flagged row's star: filled, as the reader shows a flagged message (#1370). An unflagged row shows none. */
+internal val ROW_FLAG_ICON = flagIcon(flagged = true)
 
 /** What leads a message row (M4-24); for tests only, since TalkBack reads the row as one item. */
 enum class RowLeading { PICTURE, CHECK_MARK, CHECKBOX, UNREAD_DOT }
