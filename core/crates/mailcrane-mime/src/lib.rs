@@ -509,14 +509,14 @@ pub fn inline_parts_capped(
             continue;
         }
         let encoded = part.raw_body().len();
-        let fits = encoded <= part_max
-            && total
-                .checked_add(encoded)
-                .is_some_and(|sum| sum <= total_max);
-        let bytes = fits.then(|| part.decoded().into_owned());
-        if let Some(b) = &bytes {
-            total = total.saturating_add(b.len());
-        }
+        // Both caps, and the running total, count encoded bytes.
+        let fits = total
+            .checked_add(encoded)
+            .filter(|&sum| encoded <= part_max && sum <= total_max);
+        let bytes = fits.map(|sum| {
+            total = sum;
+            part.decoded().into_owned()
+        });
         out.push(CappedInlinePart {
             content_id: id,
             mime_type,
