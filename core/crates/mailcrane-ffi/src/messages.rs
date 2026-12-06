@@ -2123,7 +2123,11 @@ b@example.net"
             "application/pdf"
         );
         for half in ["/", "application/", "/pdf", "pdf", &zwsp.to_string()] {
-            assert_eq!(display_mime_type(half), "application/octet-stream", "{half:?}");
+            assert_eq!(
+                display_mime_type(half),
+                "application/octet-stream",
+                "{half:?}"
+            );
         }
     }
 
