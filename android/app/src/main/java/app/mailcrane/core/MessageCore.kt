@@ -114,10 +114,21 @@ interface MessageCore {
 
     /**
      * Every inline image in this message's stored body, by Content-ID (#1377): one body read and one parse for all
-     * of them. When two parts share an id, the first wins. Null when the body isn't downloaded. Blocking: called on
-     * the web view's background thread.
+     * of them. When two parts share an id, the first wins. Null when the body isn't downloaded. An image too large to
+     * hand over with the others maps to null (#1377 review): [inlinePart] reads it alone. Blocking: called on the web
+     * view's background thread.
      */
-    fun inlineParts(messageId: Long): Map<String, InlinePart>?
+    fun inlineParts(messageId: Long): Map<String, InlinePart?>?
+
+    /**
+     * The inline image with Content-ID [contentId] from this message's stored body, or null: one body read and one
+     * parse for this image alone. For an image [inlineParts] maps to null for its size. Blocking: called on the web
+     * view's background thread.
+     */
+    fun inlinePart(
+        messageId: Long,
+        contentId: String,
+    ): InlinePart?
 
     /**
      * The message left the screen (#1514): the core drops the decrypted copy it keeps while an encrypted

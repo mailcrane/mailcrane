@@ -389,11 +389,14 @@ class MessageViewModel
         // ticks run on IO threads and could otherwise reach the core in either order.
         private val colourOrder = Mutex()
 
-        /** A message's inline images by Content-ID, and the open of it they were read for (#1377). */
+        /**
+         * A message's inline images by Content-ID, and the open of it they were read for (#1377). [parts] is null
+         * when the body isn't downloaded or the core failed: this open doesn't ask again (#1377 review).
+         */
         private class InlineParts(
             val messageId: Long,
             val open: Long,
-            val parts: Map<String, InlinePart>,
+            val parts: Map<String, InlinePart?>?,
         )
 
         /** Held while the core reads the inline images, so parallel requests read them once. */
@@ -403,6 +406,9 @@ class MessageViewModel
 
         /** Counts reloads and closes: images read before one are never kept after it. */
         private val inlineOpen = AtomicLong()
+
+        /** The message left the screen: no image is read or kept until it's loaded again (#1377 review). */
+        @Volatile private var inlineClosed = false
 
         init {
             // Shows where a follow found it before, at once (#1120), and checks again.
@@ -472,6 +478,7 @@ class MessageViewModel
         private fun loadFrom(savedFailure: MessageState.Failed?) {
             loading?.cancel()
             dropInlineParts()
+            inlineClosed = false
             _state.value = savedFailure ?: MessageState.Loading
             loading =
                 viewModelScope.launch {
@@ -821,6 +828,9 @@ class MessageViewModel
             delete: (java.io.File) -> Unit = { f -> Thread { f.deleteRecursively() }.start() },
         ) {
             val id = messageId
+            // Set before the drop, so a request that sees the new open also sees the close. A rotation keeps the
+            // message open: the new screen asks for its images straight away.
+            if (!keepOpened) inlineClosed = true
             dropInlineParts()
             if (!keepOpened) release { core.closeMessage(id) }
             decryptedFolderName =
@@ -1050,37 +1060,72 @@ class MessageViewModel
         /**
          * Serves `mailcrane-cid:` images. Called on the web view's background threads, several at once: the first
          * request reads every inline image of the message in one core call, the others wait for it, and later ones
-         * are served from that map until the message is reloaded or closed (#1377). Nothing is kept when the body
-         * isn't downloaded or the core fails, so the next request asks again. A request that a reload or close
-         * overtook while it waited gets nothing: its page is gone, and reading again would keep (decrypted) images
-         * after the close.
+         * are served from that map until the message is reloaded or closed (#1377). When the body isn't downloaded
+         * or the core fails, that is kept too: this open doesn't ask again, and a reload does. An image the core
+         * handed over without its bytes, for its size, is read alone and never kept, so at most the core's cap is
+         * held. After a close, and for a request that a reload or close overtook while it waited, nothing is read or
+         * kept: its page is gone, and reading would hold (decrypted) images after the close.
          */
         fun inlinePart(contentId: String): InlinePart? {
             val id = messageId
             val open = inlineOpen.get()
-            inlineParts.get()?.takeIf { it.messageId == id && it.open == open }?.let { return it.parts[contentId] }
+            if (inlineClosed) return null
+            val parts = inlinePartsFor(id, open)?.parts ?: return null
+            if (contentId !in parts) return null
+            return parts[contentId] ?: largeInlinePart(id, open, contentId)
+        }
+
+        /** This open's images, read once for every request; null when a close or reload overtook the request. */
+        private fun inlinePartsFor(
+            id: Long,
+            open: Long,
+        ): InlineParts? {
+            inlineParts.get()?.takeIf { it.messageId == id && it.open == open }?.let { return it }
             synchronized(inlineLoad) {
-                if (inlineOpen.get() != open || messageId != id) return null
-                inlineParts.get()?.takeIf { it.messageId == id && it.open == open }?.let { return it.parts[contentId] }
+                if (!stillOpen(id, open)) return null
+                inlineParts.get()?.takeIf { it.messageId == id && it.open == open }?.let { return it }
                 val parts =
                     try {
                         core.inlineParts(id)
                     } catch (_: SyncFailure.Failed) {
                         null
-                    } ?: return null
-                keepInlineParts(InlineParts(id, open, parts))
-                return parts[contentId]
+                    }
+                return InlineParts(id, open, parts).also(::keepInlineParts)
             }
         }
 
         /**
-         * Keeps [read] unless a reload, a close or a followed move came while the core read: those may be another
-         * open's images. Checked again after storing, as [dropInlineParts] doesn't wait for the lock.
+         * An image [MessageCore.inlineParts] handed over without its bytes, for its size (#1377 review): read alone
+         * for this request and not kept.
+         */
+        private fun largeInlinePart(
+            id: Long,
+            open: Long,
+            contentId: String,
+        ): InlinePart? {
+            if (!stillOpen(id, open)) return null
+            return try {
+                core.inlinePart(id, contentId)
+            } catch (_: SyncFailure.Failed) {
+                null
+            }
+        }
+
+        /** No close, reload or followed move came since a request read [open] for message [id]. */
+        private fun stillOpen(
+            id: Long,
+            open: Long,
+        ) = !inlineClosed && inlineOpen.get() == open && messageId == id
+
+        /**
+         * Keeps [read] unless a close, a reload or a followed move came while the core read: those may be another
+         * open's images, or none may be kept. Checked again after storing, as [dropInlineParts] doesn't wait for
+         * the lock.
          */
         private fun keepInlineParts(read: InlineParts) {
-            if (messageId != read.messageId || inlineOpen.get() != read.open) return
+            if (!stillOpen(read.messageId, read.open)) return
             inlineParts.set(read)
-            if (inlineOpen.get() != read.open) inlineParts.compareAndSet(read, null)
+            if (!stillOpen(read.messageId, read.open)) inlineParts.compareAndSet(read, null)
         }
 
         /** Forgets the inline images read: the message is reloaded or closed. Never waits for a read under way. */

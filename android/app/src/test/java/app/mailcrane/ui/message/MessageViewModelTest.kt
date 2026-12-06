@@ -171,8 +171,17 @@ private class FakeMessageCore(
     /** When set, [markRead] waits for it, so a test can act while the call is still running. */
     var markReadGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
-    /** Each message's inline images; a message missing here has no body downloaded (null from the core). */
-    val parts = mutableMapOf<Long, Map<String, InlinePart>>()
+    /**
+     * Each message's inline images; a message missing here has no body downloaded (null from the core). An image
+     * mapped to null is too large to come with the others: [large] has it.
+     */
+    val parts = mutableMapOf<Long, Map<String, InlinePart?>>()
+
+    /** The images [inlinePart] reads alone, by message (#1377 review). */
+    val large = mutableMapOf<Long, Map<String, InlinePart>>()
+
+    /** Every Content-ID read alone. */
+    val singleReads = ConcurrentLinkedQueue<String>()
 
     /** Every id the inline images were read for (#1377). */
     val inlineReads = ConcurrentLinkedQueue<Long>()
@@ -272,11 +281,19 @@ private class FakeMessageCore(
         seen = true
     }
 
-    override fun inlineParts(messageId: Long): Map<String, InlinePart>? {
+    override fun inlineParts(messageId: Long): Map<String, InlinePart?>? {
         inlineReads += messageId
         duringInlineRead()
         inlineFailure?.let { throw SyncFailure.Failed(it) }
         return parts[messageId]
+    }
+
+    override fun inlinePart(
+        messageId: Long,
+        contentId: String,
+    ): InlinePart? {
+        singleReads += contentId
+        return large[messageId]?.get(contentId)
     }
 
     // The messages the screen closed (#1514).
@@ -808,7 +825,7 @@ class MessageViewModelTest {
         }
 
     @Test
-    fun a_reload_or_a_close_reads_the_images_again() =
+    fun a_reload_reads_the_images_again() =
         runTest {
             val png = InlinePart("image/png", byteArrayOf(1))
             val core = FakeMessageCore().apply { parts[ID] = mapOf("logo@example.org" to png) }
@@ -819,9 +836,64 @@ class MessageViewModelTest {
             vm.load()
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(2, core.inlineReads.size)
+        }
+
+    @Test
+    fun a_request_after_the_close_reads_and_keeps_nothing() =
+        runTest {
+            // #1377 review: the view model outlives the screen on the back stack; after the close no (decrypted)
+            // image may be read again or kept, large ones included.
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val core =
+                FakeMessageCore().apply {
+                    parts[ID] = mapOf("logo@example.org" to png, "photo@example.org" to null)
+                    large[ID] = mapOf("photo@example.org" to InlinePart("image/jpeg", byteArrayOf(2)))
+                }
+            val vm = messageViewModel(core)
             vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.inlinePart("logo@example.org"))
+            assertNull(vm.inlinePart("photo@example.org"))
+            assertTrue(core.inlineReads.isEmpty())
+            assertTrue(core.singleReads.isEmpty())
+            // Shown again: the message loads again, and so do its images.
+            vm.onShown()
+            vm.onShown()
             assertEquals(png, vm.inlinePart("logo@example.org"))
-            assertEquals(3, core.inlineReads.size)
+            assertEquals(1, core.inlineReads.size)
+        }
+
+    @Test
+    fun a_rotation_still_serves_the_images() =
+        runTest {
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val core = FakeMessageCore().apply { parts[ID] = mapOf("logo@example.org" to png) }
+            val vm = messageViewModel(core)
+            assertEquals(png, vm.inlinePart("logo@example.org"))
+            vm.closeDecryptedAttachments(keepOpened = true, release = {}, delete = {})
+            assertEquals(png, vm.inlinePart("logo@example.org"))
+            assertEquals(2, core.inlineReads.size)
+        }
+
+    @Test
+    fun a_large_image_is_read_alone_and_never_kept() =
+        runTest {
+            // #1377 review: the core hands over a large photo without its bytes, so the view model holds at most
+            // the core's cap; each request for the photo reads it alone.
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val jpeg = InlinePart("image/jpeg", byteArrayOf(2))
+            val core =
+                FakeMessageCore().apply {
+                    parts[ID] = mapOf("logo@example.org" to png, "photo@example.org" to null)
+                    large[ID] = mapOf("photo@example.org" to jpeg)
+                }
+            val vm = messageViewModel(core)
+            assertEquals(jpeg, vm.inlinePart("photo@example.org"))
+            assertEquals(jpeg, vm.inlinePart("photo@example.org"))
+            assertEquals(png, vm.inlinePart("logo@example.org"))
+            // An id no part has costs no read of its own.
+            assertNull(vm.inlinePart("other@example.org"))
+            assertEquals(1, core.inlineReads.size)
+            assertEquals(listOf("photo@example.org", "photo@example.org"), core.singleReads.toList())
         }
 
     @Test
@@ -858,6 +930,9 @@ class MessageViewModelTest {
                 vm.closeDecryptedAttachments(release = {}, delete = {})
             }
             assertEquals(png, vm.inlinePart("logo@example.org"))
+            assertNull(vm.inlinePart("logo@example.org"))
+            assertEquals(1, core.inlineReads.size)
+            vm.load()
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(2, core.inlineReads.size)
         }
@@ -881,31 +956,44 @@ class MessageViewModelTest {
             reading.await()
             var waiterGot: InlinePart? = png
             val waiter = thread { waiterGot = vm.inlinePart("logo@example.org") }
-            // The waiter is queued on the read's lock before the screen closes.
-            while (waiter.state != Thread.State.BLOCKED) Thread.sleep(1)
+            // The waiter is queued on the read's lock before the screen closes; a regression fails, never hangs.
+            val deadline = System.nanoTime() + 10_000_000_000
+            while (waiter.state != Thread.State.BLOCKED) {
+                assertTrue("the waiter never queued", System.nanoTime() < deadline)
+                Thread.sleep(1)
+            }
             vm.closeDecryptedAttachments(release = {}, delete = {})
             closed.countDown()
             first.join(10_000)
             waiter.join(10_000)
             assertNull(waiterGot)
             assertEquals(1, core.inlineReads.size)
-            // Nothing of the closed open is kept: the next request reads again.
+            // Nothing of the closed open is kept, and nothing is read until the message loads again.
+            assertNull(vm.inlinePart("logo@example.org"))
+            vm.load()
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(2, core.inlineReads.size)
         }
 
     @Test
-    fun no_body_or_a_failure_is_asked_again() =
+    fun no_body_or_a_failure_is_asked_once_per_open() =
         runTest {
+            // #1377 review: waiting requests don't each repeat a read that found nothing; a reload asks again.
             val png = InlinePart("image/png", byteArrayOf(1))
             val core = FakeMessageCore()
             val vm = messageViewModel(core)
-            // No body yet: the core says null, and nothing is kept.
+            // No body yet: the core says null.
             assertNull(vm.inlinePart("logo@example.org"))
             core.parts[ID] = mapOf("logo@example.org" to png)
+            assertNull(vm.inlinePart("logo@example.org"))
+            assertEquals(1, core.inlineReads.size)
+            vm.load()
             core.inlineFailure = SyncErrorKind.STORAGE
             assertNull(vm.inlinePart("logo@example.org"))
             core.inlineFailure = null
+            assertNull(vm.inlinePart("logo@example.org"))
+            assertEquals(2, core.inlineReads.size)
+            vm.load()
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(png, vm.inlinePart("logo@example.org"))
             assertEquals(3, core.inlineReads.size)

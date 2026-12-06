@@ -617,7 +617,8 @@ pub struct InlineImage {
     pub content_id: String,
     /// Lower-case `type/subtype`; always an image type.
     pub mime_type: String,
-    /// The decoded bytes.
+    /// The decoded bytes. Empty for an image [`get_inline_parts`] left out
+    /// for its size: [`get_inline_part`] reads it alone.
     pub bytes: Vec<u8>,
 }
 
@@ -1168,7 +1169,11 @@ fn get_inline_part_with(
 /// inline-text OpenPGP message (no parts are shown). An encrypted message
 /// that can't be decrypted now (no key wrap) is searched as received, so
 /// its hidden images aren't in the list: callers that cache the list
-/// should cache it per message open. Reads only the local database, and
+/// should cache it per message open. An image over [`BULK_PART_MAX`]
+/// bytes, or one that would take the list over [`BULK_TOTAL_MAX`], comes
+/// with no bytes (#1377 review: Apple Mail gives attached photos
+/// Content-IDs too): [`get_inline_part`] reads it alone, so the app never
+/// holds every photo at once. Reads only the local database, and
 /// decrypts as [`get_inline_part`] does. Unwrapping may block, as for
 /// [`get_message`], so call this off the main thread (not on the
 /// WebView's UI thread).
@@ -1195,7 +1200,7 @@ fn get_inline_parts_with(
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        parts
+        within_bulk_cap(parts, BULK_PART_MAX, BULK_TOTAL_MAX)
             .into_iter()
             .map(|(content_id, p)| InlineImage {
                 content_id,
@@ -1204,6 +1209,38 @@ fn get_inline_parts_with(
             })
             .collect()
     })
+}
+
+/// Largest image [`get_inline_parts`] hands over (#1377 review): a
+/// signature logo or a newsletter picture, not an attached photo.
+const BULK_PART_MAX: usize = 2 * 1024 * 1024;
+
+/// Most bytes of images [`get_inline_parts`] hands over at once, which
+/// the app keeps while the message is open (#1377 review).
+const BULK_TOTAL_MAX: usize = 8 * 1024 * 1024;
+
+/// `parts` in order, each at most `part_max` bytes and together at most
+/// `total_max`: a part that doesn't fit keeps its id and type but loses
+/// its bytes. The parts after it still come, so a small logo after a
+/// large photo is served from the list.
+fn within_bulk_cap(
+    parts: Vec<(String, mailcrane_mime::InlinePart)>,
+    part_max: usize,
+    total_max: usize,
+) -> Vec<(String, mailcrane_mime::InlinePart)> {
+    let mut total = 0usize;
+    parts
+        .into_iter()
+        .map(|(id, mut p)| {
+            let len = p.bytes.len();
+            if len <= part_max && total + len <= total_max {
+                total += len;
+            } else {
+                p.bytes = Vec::new();
+            }
+            (id, p)
+        })
+        .collect()
 }
 
 /// Reads the stored body of the message and calls `f` with the bytes its
@@ -2211,6 +2248,78 @@ b@example.net"
                 bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
             }]))
         );
+    }
+
+    #[test]
+    fn get_inline_parts_leaves_a_large_photo_to_get_inline_part() {
+        // #1377 review: an attached photo with a Content-ID comes without
+        // its bytes, so the app never holds every photo at once; read
+        // alone, it's still served.
+        let (_dir, path, folder) = setup();
+        // 64 * 48 KiB = 3 MiB decoded, over BULK_PART_MAX.
+        let photo = "/9j/QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n"
+            .repeat(64 * 1024);
+        let raw = format!(
+            "Subject: x\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.org\">\r\n\
+             --b\r\nContent-Type: image/jpeg\r\nContent-Disposition: attachment\r\n\
+             Content-ID: <photo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             {photo}--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\n\
+             Content-ID: <logo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             iVBORw0KGgo=\r\n--b--\r\n"
+        );
+        let id = with_body(&path, folder, 1, raw.as_bytes());
+        let listed: Vec<(String, usize)> = get_inline_parts(path.clone(), id)
+            .expect("read")
+            .expect("body")
+            .into_iter()
+            .map(|p| (p.content_id, p.bytes.len()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("photo@example.org".to_string(), 0),
+                ("logo@example.org".to_string(), 8),
+            ]
+        );
+        let photo = get_inline_part(path, id, "photo@example.org".into())
+            .expect("read")
+            .expect("photo");
+        assert_eq!(photo.mime_type, "image/jpeg");
+        assert_eq!(photo.bytes.len(), 3 * 1024 * 1024);
+    }
+
+    #[test]
+    fn within_bulk_cap_empties_what_does_not_fit_and_keeps_the_rest() {
+        let part = |id: &str, len: usize| {
+            (
+                id.to_string(),
+                mailcrane_mime::InlinePart {
+                    mime_type: "image/png".into(),
+                    bytes: vec![0; len],
+                },
+            )
+        };
+        let parts = vec![
+            part("a", 4),
+            part("too-big", 6),
+            part("b", 4),
+            part("over-total", 4),
+            part("c", 2),
+        ];
+        let kept: Vec<(String, usize)> = within_bulk_cap(parts, 5, 10)
+            .into_iter()
+            .map(|(id, p)| (id, p.bytes.len()))
+            .collect();
+        let want = [
+            ("a", 4),
+            ("too-big", 0),
+            ("b", 4),
+            ("over-total", 0),
+            ("c", 2),
+        ];
+        assert_eq!(kept, want.map(|(id, len)| (id.to_string(), len)).to_vec());
     }
 
     #[test]
