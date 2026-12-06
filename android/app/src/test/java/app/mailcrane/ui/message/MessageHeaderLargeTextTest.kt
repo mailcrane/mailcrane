@@ -367,7 +367,8 @@ class MessageHeaderLargeTextTest {
         val subjectLayout = layoutOf(heading)
         assertEquals("three lines at most", 3, subjectLayout.lineCount)
         assertTrue("ellipsized", subjectLayout.isLineEllipsized(2))
-        val toText = "To " + to.joinToString(", ") { "${it.name} <${it.email}>" }
+        // Each name and address in its own isolate (#1449).
+        val toText = "To " + to.joinToString(", ") { "\u2068${it.name}\u2069 \u2066<${it.email}>\u2069" }
         val toLine = compose.onNodeWithText(toText, useUnmergedTree = true)
         assertEquals("To reads whole", toText, text(toLine))
         assertEquals("To is one line", 1, layoutOf(toLine).lineCount)

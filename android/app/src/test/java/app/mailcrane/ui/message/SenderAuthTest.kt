@@ -46,9 +46,10 @@ class SenderAuthTest {
         compose.setContent { MailcraneTheme { SenderAuthChip(c) } }
         compose.onNodeWithText("Verified").assertIsDisplayed().performClick()
         compose.onNodeWithTag("sender-auth-sheet").assertExists()
-        compose.onNodeWithText("Passed (news.example.net)").assertExists()
+        // Each domain between U+2068 and U+2069 (bidi isolates), as the sheet shows it (#1449).
+        compose.onNodeWithText("Passed (\u2068news.example.net\u2069)").assertExists()
         compose.onNodeWithText("Couldn’t be checked right now").assertExists()
-        compose.onNodeWithText("Passed (example.net)").assertExists()
+        compose.onNodeWithText("Passed (\u2068example.net\u2069)").assertExists()
         compose.onNodeWithText("SPF", substring = true).assertExists()
         compose.onNodeWithText("DKIM", substring = true).assertExists()
         compose.onNodeWithText("DMARC", substring = true).assertExists()

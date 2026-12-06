@@ -6,8 +6,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
-import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
@@ -52,7 +53,7 @@ class BidiDirectionTest {
         show {
             FolderDrawer(folders = emptyList(), selectedFolderId = null, onSelect = {}, accounts = listOf(ana, sara))
         }
-        assertDirection(ResolvedTextDirection.Ltr, compose.onNodeWithText("ana@example.org"))
+        assertDirection(ResolvedTextDirection.Ltr, shown("ana@example.org"))
     }
 
     @Test
@@ -63,22 +64,22 @@ class BidiDirectionTest {
                 actions = SearchChipActions(accounts = listOf(ana, sara)),
             )
         }
-        assertDirection(ResolvedTextDirection.Ltr, compose.onNodeWithText("ana@example.org"))
+        assertDirection(ResolvedTextDirection.Ltr, shown("ana@example.org"))
     }
 
     @Test
     fun theSettingsAccountRowIsLaidOutByItsOwnText() {
         show { Column { AccountRows(accounts = listOf(ana, sara), onOpen = {}) } }
-        assertDirection(ResolvedTextDirection.Ltr, compose.onNodeWithText("ana@example.org"))
-        assertDirection(ResolvedTextDirection.Ltr, compose.onNodeWithText("sara@example.org"))
-        assertDirection(ResolvedTextDirection.Rtl, compose.onNodeWithText("\u05E9\u05E8\u05D4"))
+        assertDirection(ResolvedTextDirection.Ltr, shown("ana@example.org"))
+        assertDirection(ResolvedTextDirection.Ltr, shown("sara@example.org"))
+        assertDirection(ResolvedTextDirection.Rtl, shown("\u05E9\u05E8\u05D4"))
     }
 
     @Test
     fun aHebrewNameIsRtlUnderAnLtrLayoutToo() {
         show(LayoutDirection.Ltr) { Column { AccountRows(accounts = listOf(sara), onOpen = {}) } }
-        assertDirection(ResolvedTextDirection.Rtl, compose.onNodeWithText("\u05E9\u05E8\u05D4"))
-        assertDirection(ResolvedTextDirection.Ltr, compose.onNodeWithText("sara@example.org"))
+        assertDirection(ResolvedTextDirection.Rtl, shown("\u05E9\u05E8\u05D4"))
+        assertDirection(ResolvedTextDirection.Ltr, shown("sara@example.org"))
     }
 
     @Test
@@ -88,16 +89,16 @@ class BidiDirectionTest {
                 listOf(RecipientSuggestion("Ana Lima", "ana@example.org"), RecipientSuggestion("", "bo@example.org")),
             ) {}
         }
-        assertDirection(ResolvedTextDirection.Ltr, compose.onNodeWithText("Ana Lima"))
-        assertDirection(ResolvedTextDirection.Ltr, compose.onNodeWithText("ana@example.org"))
-        assertDirection(ResolvedTextDirection.Ltr, compose.onNodeWithText("bo@example.org"))
+        assertDirection(ResolvedTextDirection.Ltr, shown("Ana Lima"))
+        assertDirection(ResolvedTextDirection.Ltr, shown("ana@example.org"))
+        assertDirection(ResolvedTextDirection.Ltr, shown("bo@example.org"))
     }
 
     @Test
     fun theComposeFromLineKeepsTheAddressLtrUnderAnRtlLayout() {
         val named = AccountSummary(1, "ana@example.org", "Ana Lima")
         show { FromPicker(accounts = listOf(named), selected = named, enabled = true, onSelect = {}) }
-        val field = compose.onNode(hasSetTextAction())
+        val field = fromField()
         val layout = layoutOf(field)
         val text = layout.layoutInput.text.text
         assertEquals("\u2068Ana Lima\u2069 \u2066<ana@example.org>\u2069", text)
@@ -111,7 +112,7 @@ class BidiDirectionTest {
     @Test
     fun aBareFromAddressIsLtrUnderAnRtlLayout() {
         show { FromPicker(accounts = listOf(ana), selected = ana, enabled = true, onSelect = {}) }
-        val layout = layoutOf(compose.onNode(hasSetTextAction()))
+        val layout = layoutOf(fromField())
         val text = layout.layoutInput.text.text
         assertEquals("\u2066ana@example.org\u2069", text)
         assertEquals(ResolvedTextDirection.Ltr, layout.getBidiRunDirection(text.indexOf("ana")))
@@ -126,6 +127,12 @@ class BidiDirectionTest {
             CompositionLocalProvider(LocalLayoutDirection provides direction) { content() }
         }
     }
+
+    /** The text node itself, not the row it is merged into: a list row's semantics hold its name and address. */
+    private fun shown(text: String) = compose.onNodeWithText(text, useUnmergedTree = true)
+
+    /** The From field: read-only, so it has no SetText action, only its editable text. */
+    private fun fromField() = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText))
 
     private fun assertDirection(
         expected: ResolvedTextDirection,

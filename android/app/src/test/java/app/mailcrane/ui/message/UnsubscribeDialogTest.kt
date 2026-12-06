@@ -70,6 +70,8 @@ class UnsubscribeDialogTest {
                 UnsubscribeDialog(info, UnsubscribeMethod.WEB, onConfirm = {}, onDismiss = {})
             }
         }
-        compose.onNodeWithText("opens lists.example.net in your browser", substring = true).assertIsDisplayed()
+        compose
+            .onNodeWithText("opens \u2068lists.example.net\u2069 in your browser", substring = true)
+            .assertIsDisplayed()
     }
 }

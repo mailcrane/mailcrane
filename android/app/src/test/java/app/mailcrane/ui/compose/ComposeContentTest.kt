@@ -89,7 +89,8 @@ class ComposeContentTest {
         val two = one + AccountSummary(2, "ann@example.net", "")
         show(ComposeUiState(accounts = two, fromAccountId = 2, showCcBcc = true))
         compose.onNodeWithText("From").assertIsDisplayed()
-        compose.onNodeWithText("ann@example.net").assertIsDisplayed()
+        // The address between U+2066 and U+2069 (an LTR isolate), as the From line shows it (#1449).
+        compose.onNodeWithText("\u2066ann@example.net\u2069").assertIsDisplayed()
         compose.onNodeWithText("Bcc").assertIsDisplayed()
     }
 
