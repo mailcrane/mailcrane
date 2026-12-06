@@ -1857,8 +1857,10 @@ impl Depth {
                 // An inert `nobr` still on the list may be a live clone in
                 // html5ever, which this adopts (#1754). html5ever also
                 // adopts a pending `nobr` it opens again first (#1685); the
-                // model leaves that copy pending and pushes over it, which
-                // errs high (see `a_nobr_start_tag_over_a_pending_copy_bounds_the_depth`).
+                // model leaves that copy pending and pushes over it. That
+                // errs high in plain HTML (see
+                // `a_nobr_start_tag_over_a_pending_copy_bounds_the_depth`),
+                // but not inside an integration point (#1773).
                 if self.named_in_scope("nobr", SCOPE).is_some()
                     || self.inert_entry("nobr").is_some()
                 {
@@ -2185,7 +2187,7 @@ impl Depth {
         if let Some(top) = top {
             self.make_inert(j, top);
         }
-        self.popped_inert(top.map_or(j, |t| t).saturating_add(1));
+        self.popped_inert(top.unwrap_or(j).saturating_add(1));
         Adoption::Cloned
     }
 
@@ -4786,6 +4788,27 @@ mod tests {
                 "x{n}: {} < {real}",
                 estimate(&html)
             );
+        }
+    }
+
+    /// #1773, item 2: a misnested `<a>` next to a `<select>`, round after
+    /// round. On main the estimate was 39 against a real depth of 66 and 67.
+    #[test]
+    fn a_misnested_a_next_to_a_select_bounds_the_depth() {
+        let divs = "<div>".repeat(8);
+        for case in [
+            "<select><a><i class=q><select>",
+            "<span><i class=q></span><select><a><select>",
+        ] {
+            for n in [1, 10, 30] {
+                let html = format!("{}{divs}", repeat(case, n));
+                let real = oracle(&html);
+                assert!(
+                    estimate(&html) >= real,
+                    "{case} x{n}: {} < {real}",
+                    estimate(&html)
+                );
+            }
         }
     }
 
