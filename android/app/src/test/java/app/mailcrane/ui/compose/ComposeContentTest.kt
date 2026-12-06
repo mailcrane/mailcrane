@@ -8,14 +8,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -23,6 +27,10 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -93,6 +101,38 @@ class ComposeContentTest {
         compose.onNodeWithText("\u2066ann@example.net\u2069").assertIsDisplayed()
         compose.onNodeWithText("Bcc").assertIsDisplayed()
     }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun tabLeavesTheFromPicker() {
+        // Read-only, but multi-line (#1381): Tab must still move on. Compose's own handling does it, since a
+        // read-only field takes no typed tab; this guards that it stays so.
+        val two = one + AccountSummary(2, "ann@example.net", "")
+        show(ComposeUiState(accounts = two, fromAccountId = 2))
+        val from = compose.onNodeWithText("From")
+        from.requestFocus()
+        from.performKeyInput { pressKey(Key.Tab) }
+        compose.waitForIdle()
+        from.assertIsNotFocused()
+    }
+
+    /** Shift+Tab from the body in the whole screen, with formatting on or off: the chip just above it (#1381). */
+    @OptIn(ExperimentalTestApi::class)
+    private fun shiftTabFromTheBodyGoesToTheChip(plainTextOnly: Boolean) {
+        show(ComposeUiState(accounts = one, fromAccountId = 1, subject = "Hi", plainTextOnly = plainTextOnly))
+        val body = compose.onNodeWithTag("compose-body")
+        body.requestFocus()
+        body.performKeyInput { withKeyDown(Key.ShiftLeft) { pressKey(Key.Tab) } }
+        compose.waitForIdle()
+        compose.onNodeWithTag("compose-subject").assertIsNotFocused()
+        compose.onNodeWithText("Plain text").assertIsFocused()
+    }
+
+    @Test
+    fun shiftTabFromTheBodyGoesBackToThePlainTextChip() = shiftTabFromTheBodyGoesToTheChip(plainTextOnly = false)
+
+    @Test
+    fun shiftTabFromThePlainBodyGoesBackToThePlainTextChip() = shiftTabFromTheBodyGoesToTheChip(plainTextOnly = true)
 
     @Test
     fun discardDialogAsksBeforeLosingContent() {
