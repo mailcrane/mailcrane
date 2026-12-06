@@ -5,12 +5,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -24,6 +22,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -44,6 +43,7 @@ import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.Field
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.settings.groups.LocalGroupScroll
 import app.mailcrane.ui.account.ErrorCard
 import app.mailcrane.ui.account.FormField
 import app.mailcrane.ui.account.ServerFields
@@ -72,7 +72,8 @@ internal class ServerEditActions(
  * One account's servers (#775, D6): host, port, security and username. An IMAP account that signs in with a
  * password can change them here (#1460): the core checks the new servers before anything is saved. Other accounts
  * stay read-only, with a line saying why. No password is ever shown or pre-filled (#766, P11): [AccountDetails]
- * carries none, and the form's password is only what was typed.
+ * carries none, and the form's password is only what was typed. Below the servers, outside the form, comes
+ * [advanced]: the authentication server name the account's mail is checked against (#1284).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +83,7 @@ internal fun ServerSettingsView(
     onBack: () -> Unit,
     edit: ServerEditState = ServerEditState(),
     actions: ServerEditActions = ServerEditActions(),
+    advanced: @Composable () -> Unit = {},
 ) {
     val back = { if (!actions.onBackInForm()) onBack() }
     BackHandler(enabled = edit.editing) { back() }
@@ -100,21 +102,21 @@ internal fun ServerSettingsView(
             )
         },
     ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .testTag("server-settings"),
-        ) {
-            when {
-                edit.editing && edit.original != null -> EditForm(edit.original, edit, actions)
-                details != null -> ServerDetails(details, edit.saved, actions.onEdit)
-                failed ->
-                    Text(
-                        stringResource(R.string.account_page_server_failed),
-                        modifier = Modifier.padding(16.dp),
-                    )
+        val scroll = rememberScrollState()
+        // As wide as the other settings screens, centred on a wide screen (#1283, #1777 review). The scroll is
+        // provided as a group screen's is, so a field Search highlighted stays in view as the servers load.
+        CompositionLocalProvider(LocalGroupScroll provides scroll) {
+            SettingsList(padding, scroll, Modifier.testTag("server-settings")) {
+                when {
+                    edit.editing && edit.original != null -> EditForm(edit.original, edit, actions)
+                    details != null -> ServerDetails(details, edit.saved, actions.onEdit)
+                    failed ->
+                        Text(
+                            stringResource(R.string.account_page_server_failed),
+                            modifier = Modifier.padding(16.dp),
+                        )
+                }
+                if (!edit.editing) advanced()
             }
         }
     }

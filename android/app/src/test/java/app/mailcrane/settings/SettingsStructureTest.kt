@@ -263,6 +263,11 @@ class SettingsStructureTest {
             accountId: Long,
             value: String,
         ): String? = value
+
+        override suspend fun setDisplayName(
+            accountId: Long,
+            name: String,
+        ) = name.trim()
     }
 
     /**
