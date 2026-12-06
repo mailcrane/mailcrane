@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.icu.text.BreakIterator
 import android.net.Uri
 import android.os.Build
 import android.text.format.Formatter
@@ -1020,13 +1021,19 @@ private fun PlainBody(
     }
 }
 
+/**
+ * The open message's attachments: tapping a row opens the file, its Save button saves a copy. Each Save button's
+ * spoken name says which file it saves, "Save agenda.pdf", while it shows just "Save" (#1437).
+ */
 @Composable
-private fun Attachments(
+internal fun Attachments(
     attachments: List<AttachmentInfo>,
     onOpen: (AttachmentInfo) -> Unit,
     onSave: (AttachmentInfo) -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
+    val openLabel = stringResource(R.string.attachment_open_action)
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
@@ -1035,9 +1042,20 @@ private fun Attachments(
             modifier = Modifier.semantics { heading() },
         )
         attachments.forEach { a ->
+            // The name the row shows, on one line. TalkBack reads it capped, on the row and on its Save button.
+            val shownName = oneLine(a.name).ifBlank { stringResource(R.string.message_attachment_unnamed) }
+            val spokenName =
+                spokenFileName(shownName) { start, extension ->
+                    resources.getString(R.string.attachment_spoken_name_cut, start, extension)
+                }
+            val saveName = stringResource(R.string.attachment_save_named, spokenName)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().clickable { onOpen(a) }.testTag("attachment"),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(onClickLabel = openLabel) { onOpen(a) }
+                        .testTag("attachment"),
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_mc_attach),
@@ -1046,9 +1064,13 @@ private fun Attachments(
                     modifier = Modifier.size(20.dp),
                 )
                 Column(Modifier.padding(start = 12.dp).weight(1f)) {
+                    // Cut in the middle, so the start of the name and its extension stay visible.
                     Text(
-                        text = a.name.ifBlank { stringResource(R.string.message_attachment_unnamed) },
+                        text = shownName,
+                        modifier = Modifier.semantics { contentDescription = spokenName },
                         style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.MiddleEllipsis,
                     )
                     Text(
                         text = "${a.mimeType} · ${formatSize(context, a.size)}",
@@ -1056,7 +1078,11 @@ private fun Attachments(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                TextButton(onClick = { onSave(a) }) { Text(stringResource(R.string.attachment_save)) }
+                // Its spoken name starts with the visible "Save", so voice access still finds it.
+                TextButton(
+                    onClick = { onSave(a) },
+                    modifier = Modifier.semantics { contentDescription = saveName },
+                ) { Text(stringResource(R.string.attachment_save)) }
             }
         }
     }
@@ -1064,6 +1090,42 @@ private fun Attachments(
 
 /** The name and address, each isolated so neither reorders the other or the next recipient (#1449). */
 private fun label(a: MessageAddress): String = addressLabel(a.name, a.email)
+
+/** The longest file name a Save button's spoken name holds, in characters (#1712). */
+internal const val SPOKEN_FILE_NAME_MAX = 60
+
+/** The longest extension [spokenFileName] keeps whole. */
+private const val SPOKEN_EXTENSION_MAX = 10
+
+/** Line breaks, tabs and other control characters, which [oneLine] turns into a space. */
+private val LINE_BREAKERS = Regex("[\\p{Cc}\\u2028\\u2029]+")
+
+/** Bidi controls and invisible marks, which [oneLine] drops, so a name can't show its parts out of order. */
+private val BIDI_CONTROLS = Regex("[\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+
+/** [name] on one line, as it is shown and read: "invoice\u202Etxt.exe" can't pass for "invoiceexe.txt". */
+internal fun oneLine(name: String): String = name.replace(BIDI_CONTROLS, "").replace(LINE_BREAKERS, " ").trim()
+
+/**
+ * A file name as TalkBack reads it: whole up to [SPOKEN_FILE_NAME_MAX] characters, else its start and its
+ * extension joined by [cut], so a long name isn't read out for minutes and the type is still heard (#1712). The
+ * start ends on a character boundary, never inside an emoji, a flag or a letter with its accent.
+ */
+internal fun spokenFileName(
+    name: String,
+    cut: (start: String, extension: String) -> String,
+): String {
+    if (name.codePointCount(0, name.length) <= SPOKEN_FILE_NAME_MAX) return name
+    val dot = name.lastIndexOf('.')
+    val suffix = name.substring(dot.coerceAtLeast(0))
+    val isExtension =
+        dot > 0 && suffix.codePointCount(0, suffix.length) <= SPOKEN_EXTENSION_MAX && suffix.none(Char::isWhitespace)
+    val extension = if (isExtension) suffix else ""
+    val end = name.offsetByCodePoints(0, SPOKEN_FILE_NAME_MAX - 1 - extension.codePointCount(0, extension.length))
+    val characters = BreakIterator.getCharacterInstance().apply { setText(name) }
+    val start = if (characters.isBoundary(end)) end else characters.preceding(end)
+    return cut(name.substring(0, start), extension)
+}
 
 private fun formatSize(
     context: Context,
