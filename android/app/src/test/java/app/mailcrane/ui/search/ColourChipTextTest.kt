@@ -53,4 +53,11 @@ class ColourChipTextTest {
         val filters = NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 2u, labels = listOf(ColourFlag.WORK))
         assertEquals(R.string.colour_flag_work to null, colourChipText(filters))
     }
+
+    @Test
+    fun aCountPastIntsRangeIsStillSeveralColours() {
+        // #1778 self-review: the core's count is a UInt; turned straight into an Int it went negative.
+        val filters = NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = UInt.MAX_VALUE)
+        assertEquals(R.string.search_chip_colours to Int.MAX_VALUE, colourChipText(filters))
+    }
 }

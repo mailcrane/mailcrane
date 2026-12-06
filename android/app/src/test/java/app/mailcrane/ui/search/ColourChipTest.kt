@@ -88,7 +88,8 @@ class ColourChipTest {
                 .config
                 .getOrNull(SemanticsProperties.ContentDescription)
                 .orEmpty()
-                .joinToString(" ")
+                .firstOrNull()
+                .orEmpty()
         assertTrue("\"$spoken\" starts with \"$shown\"", spoken.startsWith(shown))
     }
 

@@ -1297,10 +1297,11 @@ internal fun chosenColours(filters: SearchFilters): List<ColourFlag> =
  * the menu replaces them all), or "Colour" for none. The string and, for several, the count.
  */
 internal fun colourChipText(filters: SearchFilters): Pair<Int, Int?> {
-    // From the same colours as the dots, so the text and the dots never disagree (#1126 self-review, #1778
-    // review). Only with no colours listed does the core's count stand in, and then there's no dot either.
+    // The text names exactly the colours the dots show (#1126 self-review, #1778 review). Only with none listed
+    // does the core's count stand in, with no dots. Capped, so a count past Int's range stays a count.
     val colours = chosenColours(filters)
-    val count = if (colours.isNotEmpty()) colours.size else filters.labelCount.toInt()
+    val count =
+        if (colours.isNotEmpty()) colours.size else minOf(filters.labelCount, Int.MAX_VALUE.toUInt()).toInt()
     return when {
         count > 1 -> R.string.search_chip_colours to count
         colours.size == 1 -> colourFlagName(colours.single()) to null
