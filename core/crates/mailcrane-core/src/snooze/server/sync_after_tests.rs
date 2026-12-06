@@ -24,6 +24,30 @@ impl EventListener for Quiet {
     fn on_event(&self, _event: CoreEvent) {}
 }
 
+/// The kinds of the sync errors it heard.
+#[derive(Default)]
+struct Kinds(std::sync::Mutex<Vec<SyncErrorKind>>);
+
+impl EventListener for Kinds {
+    fn on_event(&self, event: CoreEvent) {
+        if let CoreEvent::SyncError { kind, .. } = event {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(kind);
+        }
+    }
+}
+
+impl Kinds {
+    fn heard(&self) -> Vec<SyncErrorKind> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 fn raw(subject: &str, id: &str) -> Vec<u8> {
     format!(
         "From: Bob <bob@example.net>\r\nTo: alice@example.org\r\nSubject: {subject}\r\n\
@@ -56,6 +80,7 @@ async fn sync_all(imap: &FakeImap, store: &Store, account: AccountId) {
 async fn sync_snoozes_on(
     imap: &FakeImap,
     store: &Store,
+    listener: &dyn EventListener,
     account: AccountId,
     now: i64,
 ) -> Result<SnoozeReport, SyncError> {
@@ -63,7 +88,7 @@ async fn sync_snoozes_on(
     let result = Box::pin(sync_snoozes(
         store,
         &mut session,
-        &Quiet,
+        listener,
         account,
         now,
         SyncConfig::default(),
@@ -137,7 +162,7 @@ async fn two_due(path: &Path) -> (FakeImap, Store, AccountId, FolderId, FolderId
         .expect("tea");
     snooze(&store, &[lunch], WAKE, &Quiet).expect("snooze lunch");
     snooze(&store, &[tea], WAKE + 60, &Quiet).expect("snooze tea");
-    Box::pin(sync_snoozes_on(&imap, &store, account, NOW))
+    Box::pin(sync_snoozes_on(&imap, &store, &Quiet, account, NOW))
         .await
         .expect("snoozed on the server");
     Box::pin(sync_all(&imap, &store, account)).await;
@@ -179,17 +204,67 @@ fn on_sync_state(path: &Path, folder: FolderId, action: &str) {
         .expect("trigger");
 }
 
+/// Whether every snooze is done: both wakes finished, so a failure seen
+/// after came from a folder sync, not from the moves.
+fn moves_done(store: &Store, account: AccountId) -> bool {
+    store
+        .list_snoozes(Some(account))
+        .expect("list")
+        .iter()
+        .all(|s| s.state == SnoozeState::Snoozed)
+}
+
+const LATER: i64 = WAKE + 180;
+
 #[tokio::test]
-async fn scout() {
+async fn a_database_error_in_a_folder_sync_comes_back_and_ends_the_syncs() {
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("m.db");
     let (imap, store, account, inbox, work) = Box::pin(two_due(&path)).await;
-    let second = with_faults(&imap, Vec::new()).await;
-    let report = Box::pin(sync_snoozes_on(&second, &store, account, WAKE + 180))
+    on_sync_state(&path, inbox, "ABORT, 'refused'");
+    let kinds = Kinds::default();
+    let result = Box::pin(sync_snoozes_on(&imap, &store, &kinds, account, LATER)).await;
+    let e = result.expect_err("the database error comes back");
+    assert_eq!(e.kind(), SyncErrorKind::Storage);
+    assert_eq!(kinds.heard(), [SyncErrorKind::Storage]);
+    assert!(moves_done(&store, account), "the moves were recorded");
+    assert!(!has(&store, work, "news@example.net"), "Work wasn't synced");
+}
+
+#[tokio::test]
+async fn a_folder_gone_from_the_store_lets_the_next_folder_sync() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let (imap, store, account, inbox, work) = Box::pin(two_due(&path)).await;
+    // The sync state write finds no row, as for a folder removed meanwhile:
+    // `SyncError::UnknownFolder`.
+    on_sync_state(&path, inbox, "IGNORE");
+    let kinds = Kinds::default();
+    let report = Box::pin(sync_snoozes_on(&imap, &store, &kinds, account, LATER))
         .await
-        .expect("ok");
-    eprintln!("SCOUT {:?}", second.received_commands().await);
-    eprintln!("SCOUTSEL {:?}", second.selected_folders().await);
-    assert_eq!(report.synced, vec![inbox, work]);
-    assert!(has(&store, work, "news@example.net"));
+        .expect("a folder's own failure isn't the run's");
+    assert_eq!(kinds.heard(), [SyncErrorKind::NotFound]);
+    assert_eq!(report.woken, 2);
+    assert_eq!(report.synced, vec![work]);
+    assert!(has(&store, work, "news@example.net"), "Work was synced");
+}
+
+#[tokio::test]
+async fn a_dropped_connection_in_a_folder_sync_ends_the_syncs() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let (imap, store, account, _inbox, work) = Box::pin(two_due(&path)).await;
+    // The connection closes at Inbox's sync: the two wakes take 29 commands
+    // on this server (login included), then that sync's SELECT and SEARCH.
+    // `report.woken` below checks the moves all ran first.
+    let dropping = with_faults(&imap, vec![Fault::DropAfterCommands(30)]).await;
+    let kinds = Kinds::default();
+    let report = Box::pin(sync_snoozes_on(&dropping, &store, &kinds, account, LATER))
+        .await
+        .expect("a network failure isn't returned");
+    assert_eq!(report.woken, 2, "both wakes ran before the drop");
+    assert!(moves_done(&store, account));
+    assert_eq!(kinds.heard(), [SyncErrorKind::Network]);
+    assert!(report.synced.is_empty());
+    assert!(!has(&store, work, "news@example.net"), "Work wasn't synced");
 }

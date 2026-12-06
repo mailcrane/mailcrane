@@ -43,10 +43,16 @@ import javax.inject.Singleton
  */
 @Singleton
 class MailNotifier
-    @Inject
-    constructor(
-        @ApplicationContext private val context: Context,
+    internal constructor(
+        private val context: Context,
+        /** Posts a notification in place of the system, for tests (#1472); null posts for real. */
+        private val notifyHook: ((Int, android.app.Notification) -> Boolean)?,
     ) : NotificationShade {
+        @Inject
+        constructor(
+            @ApplicationContext context: Context,
+        ) : this(context, null)
+
         private val manager = NotificationManagerCompat.from(context)
 
         /** Whether notifications can be shown at all (the permission on Android 13+, and not blocked). */
@@ -334,13 +340,15 @@ class MailNotifier
         private fun notify(
             id: Int,
             notification: android.app.Notification,
-        ): Boolean =
-            try {
+        ): Boolean {
+            notifyHook?.let { return it(id, notification) }
+            return try {
                 manager.notify(id, notification)
                 true
             } catch (_: SecurityException) {
                 false
             }
+        }
 
         companion object {
             const val ACTION_ARCHIVE = "app.mailcrane.notify.ARCHIVE"
