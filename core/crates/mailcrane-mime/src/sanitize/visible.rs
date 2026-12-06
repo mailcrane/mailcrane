@@ -378,12 +378,19 @@ enum Declared {
     /// valid is kept: taking a dropped declaration as kept would let it
     /// clear a length past reach.
     Dropped,
+    /// A browser may keep it, but this can't tell (a border with a colour
+    /// this doesn't read, such as `currentcolor`): its lengths count, but it
+    /// replaces nothing, so it can push text out of reach but never bring it
+    /// back (#1744 self-review).
+    Unsure(Vec<OwnOffset>),
 }
 
 /// A global keyword: `inherit` (see [`Declared::Inherit`]), or one that
 /// sets the initial value here (`unset` and `revert` too: of these
-/// properties only `line-height` is inherited, and the parent's frame
-/// already counts it; a browser's own margins are small).
+/// properties only `line-height` and `border-spacing` are inherited; the
+/// parent's frame already counts a line height, and [`declared`] reads
+/// these two as `inherit` on `border-spacing`; a browser's own margins are
+/// small).
 fn global_keyword(value: &str) -> Option<Declared> {
     match value {
         "inherit" => Some(Declared::Inherit),
@@ -468,6 +475,11 @@ fn declared(name: &str, value: &str) -> Declared {
         return Declared::Dropped;
     }
     if let Some(global) = global_keyword(value) {
+        // `border-spacing` is inherited, so `unset` and `revert` take the
+        // parent's (#1744 self-review).
+        if name == "border-spacing" && matches!(value, "unset" | "revert" | "revert-layer") {
+            return Declared::Inherit;
+        }
         return global;
     }
     let kept = |v: Option<Vec<OwnOffset>>| v.map_or(Declared::Dropped, Declared::Kept);
@@ -571,11 +583,28 @@ fn box_sides(
 
 /// `border`, `border-top` or `border-left`: 1 to 3 words, at most one
 /// width, one style and one colour, in any order; the width under each of
-/// `longhands`.
+/// `longhands`. One this doesn't read whole (a colour it doesn't know, or
+/// words written together, `solid#000`) is [`Declared::Unsure`] with every
+/// length in it (#1744 self-review).
 fn border(value: &str, longhands: &[&'static str]) -> Declared {
+    let unsure = || {
+        Declared::Unsure(
+            loose_words(value)
+                .filter_map(|w| {
+                    let d = super::css_number::single(w)?;
+                    length(&Component::Dimension(d), false, false)
+                })
+                .flat_map(|d| {
+                    longhands
+                        .iter()
+                        .map(move |&l| (l, border_side(l), super::Reach::offset(d.clone())))
+                })
+                .collect(),
+        )
+    };
     let words = words(value);
     if words.is_empty() || words.len() > 3 {
-        return Declared::Dropped;
+        return unsure();
     }
     let (mut width, mut style, mut colour) = (None, false, false);
     for word in &words {
@@ -594,43 +623,109 @@ fn border(value: &str, longhands: &[&'static str]) -> Declared {
         } else if !colour && parse_colour(word).is_some() {
             colour = true;
         } else {
-            return Declared::Dropped;
+            return unsure();
         }
     }
     Declared::Kept(match width.flatten() {
         Some(d) => longhands
             .iter()
-            .map(|&l| {
-                let side = if l == "border-top-width" {
-                    Side::Top
-                } else {
-                    Side::Left
-                };
-                (l, side, super::Reach::offset(d.clone()))
-            })
+            .map(|&l| (l, border_side(l), super::Reach::offset(d.clone())))
             .collect(),
         None => Vec::new(),
     })
 }
 
-/// The words that may come before the size in `font`, besides a weight.
-const FONT_PREFIX: &[&str] = &[
-    "normal",
-    "italic",
-    "oblique",
-    "small-caps",
-    "bold",
-    "bolder",
-    "lighter",
-    "ultra-condensed",
-    "extra-condensed",
-    "condensed",
-    "semi-condensed",
-    "semi-expanded",
-    "expanded",
-    "extra-expanded",
-    "ultra-expanded",
-];
+/// The side a border width longhand moves text from.
+fn border_side(longhand: &str) -> Side {
+    if longhand == "border-top-width" {
+        Side::Top
+    } else {
+        Side::Left
+    }
+}
+
+/// The value's words split at anything but a name or number character, so
+/// `2em rgb(0,0,0)solid` gives `2em`, `rgb`, `0`, ... and `solid`: for
+/// reading a value this can't parse whole (see [`Declared::Unsure`]).
+fn loose_words(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '%' | '_')))
+        .filter(|w| !w.is_empty())
+}
+
+/// What a word before the size in `font` sets: its style (0), variant
+/// (1), weight (2) or stretch (3); `normal` may stand for any of them.
+/// None when it can't come before the size.
+fn font_prefix(word: &str) -> Option<Option<usize>> {
+    Some(match word {
+        "normal" => None,
+        "italic" | "oblique" => Some(0),
+        "small-caps" => Some(1),
+        "bold" | "bolder" | "lighter" => Some(2),
+        "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
+        | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => Some(3),
+        w if super::css_number::single(w)
+            .is_some_and(|d| d.unit.is_empty() && (1.0..=1000.0).contains(&d.value)) =>
+        {
+            Some(2)
+        }
+        _ => return None,
+    })
+}
+
+/// The angle `oblique` may take in `font` (CSS Fonts 4): -90deg to 90deg.
+fn oblique_angle(word: &str) -> bool {
+    super::css_number::single(word).is_some_and(|d| {
+        let deg = match d.unit.as_str() {
+            "deg" => d.value,
+            "grad" => d.value * 0.9,
+            "rad" => d.value.to_degrees(),
+            "turn" => d.value * 360.0,
+            _ => return false,
+        };
+        (-90.0..=90.0).contains(&deg)
+    })
+}
+
+/// A `font-family` list a browser keeps: names split by commas, each a
+/// quoted string or one or more identifiers (`"Univers LT"`, `Times New
+/// Roman`, `serif`), and not a number (`1`, `a 1px`).
+fn font_family(value: &str) -> bool {
+    let mut names = Vec::new();
+    let (mut quote, mut start) = (None, 0);
+    for (i, c) in value.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ',') => {
+                names.extend(value.get(start..i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return false;
+    }
+    names.extend(value.get(start..));
+    names.iter().all(|name| {
+        let name = trim_css(name);
+        let quoted = |q: char| {
+            name.len() >= 2
+                && name.starts_with(q)
+                && name.ends_with(q)
+                && name
+                    .get(1..name.len() - 1)
+                    .is_some_and(|inner| !inner.contains(q))
+        };
+        quoted('"')
+            || quoted('\'')
+            || components(name, &[]).is_some_and(|c| {
+                !c.is_empty() && c.iter().all(|c| matches!(c, Component::Ident(_)))
+            })
+    })
+}
 
 /// The system fonts, which set `font` whole (the line height to `normal`).
 const SYSTEM_FONTS: &[&str] = &[
@@ -642,9 +737,10 @@ const SYSTEM_FONTS: &[&str] = &[
     "status-bar",
 ];
 
-/// `font`: up to 4 style, variant, weight and stretch words, a size, an
-/// optional `/line-height`, then a family. It resets the line height, to
-/// `normal` when it names none.
+/// `font`: up to 4 style, variant, weight and stretch words, each kind at
+/// most once (`normal` for any), `oblique` with an optional angle, a size,
+/// an optional `/line-height`, then a family list (#1744 self-review). It
+/// resets the line height, to `normal` when it names none.
 fn font(value: &str) -> Declared {
     if SYSTEM_FONTS.contains(&value) {
         return Declared::Kept(Vec::new());
@@ -658,19 +754,35 @@ fn font(value: &str) -> Declared {
         joined.push_str(word);
     }
     let words = words(&joined);
-    let is_prefix = |w: &str| {
-        FONT_PREFIX.contains(&w)
-            || super::css_number::single(w)
-                .is_some_and(|d| d.unit.is_empty() && (1.0..=1000.0).contains(&d.value))
-    };
-    let Some(at) = words.iter().position(|w| !is_prefix(w)) else {
+    let (mut at, mut prefixes, mut seen) = (0, 0, [false; 4]);
+    while let Some(kind) = words.get(at).and_then(|w| font_prefix(w)) {
+        prefixes += 1;
+        if prefixes > 4 {
+            return Declared::Dropped;
+        }
+        if let Some(kind) = kind {
+            if seen.get(kind).copied().unwrap_or(true) {
+                return Declared::Dropped;
+            }
+            if let Some(slot) = seen.get_mut(kind) {
+                *slot = true;
+            }
+        }
+        let oblique = words.get(at) == Some(&"oblique");
+        at += 1;
+        if oblique && words.get(at).is_some_and(|w| oblique_angle(w)) {
+            at += 1;
+        }
+    }
+    let Some(&size_word) = words.get(at) else {
         return Declared::Dropped;
     };
-    let (size, line) = match words[at].split_once('/') {
+    let (size, line) = match size_word.split_once('/') {
         Some((size, line)) => (size, Some(line)),
-        None => (words[at], None),
+        None => (size_word, None),
     };
-    if at > 4 || words.len() <= at + 1 || parse_font_size(size).is_none() {
+    let family = words.get(at + 1..).unwrap_or_default().join(" ");
+    if family.is_empty() || !font_family(&family) || parse_font_size(size).is_none() {
         return Declared::Dropped;
     }
     let line = match line {
@@ -776,6 +888,9 @@ impl Frame {
                 _ => {}
             }
         }
+        // `border-spacing` is inherited: a table takes its parent's (#1744
+        // self-review); its own declaration replaces it.
+        frame.inherit(&["border-spacing"], parent);
         // The style attribute wins over the presentational ones.
         if let Some((_, style)) = attrs.iter().find(|(a, _)| *a == "style") {
             frame.read_style(style, parent);
@@ -809,7 +924,7 @@ impl Frame {
 
     fn read_declaration(&mut self, name: &str, value: &str, parent: Option<&Frame>) {
         let declared = declared(name, value);
-        let kept = !matches!(declared, Declared::Dropped);
+        let kept = matches!(declared, Declared::Kept(_) | Declared::Inherit);
         if kept {
             // The last declaration of a longhand wins, as in a browser, and a shorthand sets all
             // of its longhands, to their initial values when it doesn't name them.
@@ -817,18 +932,38 @@ impl Frame {
             self.reach.retain(|o| !reset.contains(&o.longhand));
         }
         match declared {
-            Declared::Kept(offsets) => {
-                self.reach
-                    .extend(offsets.into_iter().map(|(longhand, side, reach)| Offset {
+            Declared::Kept(offsets) | Declared::Unsure(offsets) => {
+                for (longhand, side, reach) in offsets {
+                    self.add(Offset {
                         longhand,
                         side,
                         reach,
-                    }));
+                    });
+                }
             }
             Declared::Inherit => self.inherit(resets(name), parent),
             Declared::Dropped => {}
         }
         self.read_border_style(name, value, kept, parent);
+        if !kept {
+            // A border this can't read draws when it may name a style that
+            // draws, and never stops one being drawn (#1744 self-review).
+            let sides: &[usize] = match name {
+                "border" => &[0, 1],
+                "border-top" => &[0],
+                "border-left" => &[1],
+                _ => &[],
+            };
+            if loose_words(value)
+                .any(|w| BORDER_STYLES.contains(&w) && !matches!(w, "none" | "hidden"))
+            {
+                for &side in sides {
+                    if let Some(drawn) = self.border_drawn.get_mut(side) {
+                        *drawn = true;
+                    }
+                }
+            }
+        }
         match name {
             "font-size" => self.font = parse_font_size(value).or(self.font),
             // A `font` a browser drops sets no size either (#1716 self-review).
@@ -879,6 +1014,12 @@ impl Frame {
         let drawn = |t: &str| BORDER_STYLES.contains(&t) && !matches!(t, "none" | "hidden");
         let named = || value.split(is_css_space).any(drawn);
         match name {
+            // Every value must be a style, or a browser drops it all (#1744
+            // self-review).
+            "border-style"
+                if !components(value, &[]).is_some_and(|c| {
+                    (1..=4).contains(&c.len()) && c.iter().all(|c| keyword(c, BORDER_STYLES))
+                }) => {}
             "border-style" => {
                 let (top, left) = top_and_left_of(value, |c| match c {
                     Component::Ident(s) if BORDER_STYLES.contains(&s.as_str()) => {
@@ -926,7 +1067,25 @@ impl Frame {
                 Some(Offset { reach, ..o.clone() })
             })
             .collect();
-        self.reach.extend(inherited);
+        for o in inherited {
+            self.add(o);
+        }
+    }
+
+    /// Adds a length, keeping one per longhand and unit: of two in the same
+    /// unit only the larger moves text further. Units are a fixed set, so
+    /// an element holds a bounded number however many it declares.
+    fn add(&mut self, o: Offset) {
+        let same = self.reach.iter_mut().find(|r| {
+            r.longhand == o.longhand
+                && r.reach.role == o.reach.role
+                && r.reach.d.unit == o.reach.d.unit
+        });
+        match same {
+            Some(r) if o.reach.d.value > r.reach.d.value => *r = o,
+            Some(_) => {}
+            None => self.reach.push(o),
+        }
     }
 
     /// It sits beside what's around it instead of starting a new line:
@@ -2162,6 +2321,163 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #1744 self-review: a border this can't read whole (a colour it
+    /// doesn't know, words written together) still counts its width, and
+    /// replaces nothing.
+    #[test]
+    fn an_unread_border_still_counts_its_width() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[("p", "border-left:20000px solid currentcolor")][..],
+            &[("p", "border:20000px solid#000")],
+            &[("p", "border-left:20000px rgb(0,0,0)solid")],
+            &[("p", "border-top:20000px solid canvastext;display:block")],
+            &[(
+                "p",
+                "border-left:20000px solid;border-left:0 solid currentcolor",
+            )],
+            &[(
+                "p",
+                "border-style:none;border-left:20000px currentcolor solid",
+            )],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            // No style that draws, so no width.
+            &[("p", "border-left:20000px currentcolor")][..],
+            &[("p", "border-left:20000px none currentcolor")],
+            &[("p", "border-left:1px solid currentcolor")],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1744 self-review: `font` takes `oblique` with an angle, each kind of
+    /// word before the size once, and only a family list a browser keeps.
+    #[test]
+    fn font_reads_like_a_browser() {
+        let mut wrong = Vec::new();
+        for html in [
+            // Dropped: nothing replaces the line height.
+            &[("p", "line-height:20000px;font:bold bold 16px a")][..],
+            &[("p", "line-height:20000px;font:italic oblique 16px a")],
+            &[(
+                "p",
+                "line-height:20000px;font:normal normal normal normal normal 16px a",
+            )],
+            &[("p", "line-height:20000px;font:16px 1")],
+            &[("p", "line-height:20000px;font:16px a 1px")],
+            &[("p", "line-height:20000px;font:16px a,")],
+            &[("p", "line-height:20000px;font:16px \"a")],
+            &[("p", "line-height:20000px;font:oblique 100deg 16px a")],
+            // Kept, and past reach.
+            &[("p", "font:oblique 10deg 16px/20000px a")],
+            &[("p", "font:oblique -0.1turn bold 16px/20000px a")],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[("p", "line-height:20000px;font:oblique 10deg 16px a")][..],
+            &[("p", "line-height:20000px;font:oblique 16px a")],
+            &[("p", "line-height:20000px;font:normal bold 16px a")],
+            &[(
+                "p",
+                "line-height:20000px;font:italic small-caps 700 condensed 16px a",
+            )],
+            &[(
+                "p",
+                "line-height:20000px;font:16px \"Univers LT\", Times New Roman, serif",
+            )],
+            &[("p", "line-height:20000px;font:16px 'a, b'")],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1744 self-review: a `border-style` a browser drops (a word that is
+    /// no style) changes nothing.
+    #[test]
+    fn an_invalid_border_style_changes_nothing() {
+        let wide = "border-width:0 0 0 20000px;border-style:solid";
+        let mut wrong = Vec::new();
+        for style in [
+            format!("{wide};border-style:none none foo"),
+            format!("{wide};border-style:none 1px"),
+            format!("{wide};border-style:none none none none none"),
+        ] {
+            if !visible(&[("p", &style)], "x").is_empty() {
+                wrong.push(format!("shown {style:?}"));
+            }
+        }
+        for style in [
+            format!("{wide};border-style:none"),
+            format!("{wide};border-style:solid none"),
+        ] {
+            if visible(&[("p", &style)], "x") != "x" {
+                wrong.push(format!("hidden {style:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1744 self-review: `border-spacing` is inherited, so a table takes
+    /// its parent's unless it sets its own.
+    #[test]
+    fn a_table_inherits_border_spacing() {
+        let mut wrong = Vec::new();
+        for html in [
+            &[("div", "border-spacing:20000px"), ("table", ""), ("td", "")][..],
+            &[
+                ("div", "border-spacing:20000px"),
+                ("div", ""),
+                ("table", ""),
+                ("td", ""),
+            ],
+            &[
+                ("div", "border-spacing:20000px"),
+                ("table", "border-spacing:unset"),
+                ("td", ""),
+            ],
+            &[
+                ("div", "border-spacing:20000px"),
+                ("table", "border-spacing:revert"),
+                ("td", ""),
+            ],
+        ] {
+            if !visible(html, "x").is_empty() {
+                wrong.push(format!("shown {html:?}"));
+            }
+        }
+        for html in [
+            &[
+                ("div", "border-spacing:20000px"),
+                ("table", "border-spacing:0"),
+                ("td", ""),
+            ][..],
+            &[
+                ("div", "border-spacing:20000px"),
+                ("table", "border-spacing:initial"),
+                ("td", ""),
+            ],
+        ] {
+            if visible(html, "x") != "x" {
+                wrong.push(format!("hidden {html:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// #1716 self-review: one element keeps at most one length per longhand,
     /// however many numbers its style holds, so the check stays one pass.
     #[test]
@@ -2176,6 +2492,8 @@ mod tests {
             "margin:1px 2px 3px 4px;padding:1px 2px 3px 4px;border:1px solid;\
              border-spacing:1px 2px;line-height:2"
                 .to_owned(),
+            "border-left:1px currentcolor solid;".repeat(10_000),
+            format!("border-left:{} currentcolor", "1px ".repeat(50_000)),
         ] {
             let frame = Frame::new("p", &[("style", style.clone())], None);
             assert!(

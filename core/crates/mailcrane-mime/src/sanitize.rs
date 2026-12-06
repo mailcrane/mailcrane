@@ -857,9 +857,10 @@ fn offset_lengths(name: &str, value: &str) -> Vec<Reach> {
             .collect(),
         "font" => {
             let mut out = Vec::new();
-            for (i, part) in value.split('/').enumerate() {
+            for (i, part) in slash_parts(&value).into_iter().enumerate() {
                 // Only the part after the first `/` starts with the line height; a later `/` is in
-                // the family name (`"Univers 45/105"`; #1716 self-review).
+                // the family name (`"Univers 45/105"`; #1716 self-review). A `/` in quotes is
+                // the family's, never the line height's (#1744 self-review).
                 let rest = if i != 1 {
                     part
                 } else {
@@ -889,6 +890,25 @@ fn offset_lengths(name: &str, value: &str) -> Vec<Reach> {
             .map(with(Role::Offset))
             .collect(),
     }
+}
+
+/// `value` split at each `/` outside quotes.
+fn slash_parts(value: &str) -> Vec<&str> {
+    let (mut out, mut quote, mut start) = (Vec::new(), None, 0);
+    for (i, c) in value.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '/') => {
+                out.extend(value.get(start..i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.extend(value.get(start..));
+    out
 }
 
 /// `value` with every hex colour (`#` and the name after it) blanked out.
@@ -1527,6 +1547,22 @@ mod tests {
             font
         ));
         assert!(pulls_out_of_reach("font", "12px/105 a", font));
+    }
+
+    /// #1744 self-review: a `/` inside a quoted family isn't the one before
+    /// the line height, even when the font names none.
+    #[test]
+    fn a_slash_in_a_quoted_family_is_no_line_height() {
+        let value = "14px \"Univers 45/105\"";
+        assert!(offset_lengths("font", value)
+            .iter()
+            .all(|r| r.role != Role::LineHeight));
+        assert!(!pulls_out_of_reach("font", value, policy::REACH_FONT_PX));
+        assert!(!pulls_out_of_reach(
+            "font",
+            "14px 'a/9'",
+            policy::REACH_FONT_PX
+        ));
     }
 
     #[test]
