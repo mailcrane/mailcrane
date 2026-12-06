@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -75,8 +76,8 @@ class SignatureContentTest {
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun tabLeavesAnUnchangedSignatureWithoutTypingATab() {
-        // #1755 review: with nothing changed, Save is disabled and Tab skips it, on to the next stop
-        // (a stand-in for whatever follows on the screen).
+        // #1755 review: with nothing changed, Save is disabled, but a disabled button still takes
+        // keyboard focus in Compose 1.13, so Tab stops on it before the rest of the screen (the box).
         val saved = AccountSignature("Hello", true)
         var state by mutableStateOf(SignatureState(loaded = true, text = "Hello", saved = saved))
         compose.setContent {
@@ -99,7 +100,7 @@ class SignatureContentTest {
         assertEquals("Hello", state.text)
         assertFalse(state.dirty)
         field.assertIsNotFocused()
-        compose.onNodeWithText("Save signature").assertIsNotFocused()
-        compose.onNodeWithTag("after").assertIsFocused()
+        compose.onNodeWithText("Save signature").assertIsNotEnabled().assertIsFocused()
+        compose.onNodeWithTag("after").assertIsNotFocused()
     }
 }

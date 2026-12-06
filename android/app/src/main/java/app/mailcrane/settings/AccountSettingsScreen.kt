@@ -262,7 +262,7 @@ fun SignatureContent(
             onValueChange = onTextChange,
             label = { Text(stringResource(R.string.settings_signature_field)) },
             minLines = 3,
-            // Tab goes on to the next control (Save, once there are changes) instead of typing a tab (#1381).
+            // Tab goes on to the next control (Save, focusable even when disabled) instead of typing a tab (#1381).
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).tabMovesFocus(),
         )
         Button(
