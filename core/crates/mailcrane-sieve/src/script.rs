@@ -187,7 +187,7 @@ fn test_text(t: &Test, ext: &Extensions) -> String {
 /// "news" here but not on the device, since Sieve can't keep `*` from
 /// crossing a space or a `<` (#1366 review). `:matches` (RFC 5228 §2.7.1)
 /// gives `*`, `?` and `\` a meaning, and an id holds only
-/// `[A-Za-z0-9.-_+=]` (`list_id_of` in mailcrane-mime): text with any other
+/// `[A-Za-z0-9._+=-]` (`list_id_of` in mailcrane-mime): text with any other
 /// character can't match on the device either, so it is `false`, never a
 /// live wildcard. A List-Id without brackets matches nowhere once the rule
 /// is on the server: the server needs the brackets, as the old

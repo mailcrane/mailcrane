@@ -1147,8 +1147,10 @@ async fn a_new_script_text_for_the_same_rules_is_uploaded_again() {
 }
 
 /// #1366 review: only a List-Id rule's fingerprint holds its compiled
-/// test. Every other rule keeps the one it had before the update, so it
-/// stays on the server instead of running on the device until an upload.
+/// test, and a later rule's once a List-Id rule stops processing (the old
+/// script guards it with the old test). Every other rule keeps the one
+/// released builds stored, so it stays on the server instead of running
+/// on the device until an upload.
 #[test]
 fn only_a_list_id_rules_fingerprint_changes() {
     let f = fixture();
@@ -1161,25 +1163,56 @@ fn only_a_list_id_rules_fingerprint_changes() {
         .expect("rule");
     let list = f
         .store
+        .insert_rule(&NewRule {
+            stop_processing: true,
+            ..rule(
+                vec![RuleCondition::ListId("shop.example".into())],
+                vec![RuleAction::Flag],
+            )
+        })
+        .expect("rule");
+    let after = f
+        .store
         .insert_rule(&rule(
-            vec![
-                RuleCondition::Subject("sale".into()),
-                RuleCondition::ListId("shop.example".into()),
-            ],
-            vec![RuleAction::Move(f.bills)],
+            vec![RuleCondition::Subject("sale".into())],
+            vec![RuleAction::MarkRead],
         ))
         .expect("rule");
     let p = plan(&f.store, f.account, &ALL).expect("plan");
-    let old_and_new = |id| {
-        let (_, r, now) = p
+    let fingerprint = |id| {
+        p.server
+            .iter()
+            .find(|(i, ..)| *i == id)
+            .map(|(_, _, f)| f.clone())
+            .expect("on the server")
+    };
+    // What released builds hashed for the From rule: pinned as text, so
+    // a change to `ScriptRule`'s Debug output fails here too.
+    let released = fnv(
+        "ScriptRule { match_all: true, tests: [Test { field: From, text: \"boss@example.org\" }], \
+         flags: [], moving: Some(FileInto(\"Bills\")), stop: false }",
+    );
+    assert_eq!(
+        fingerprint(from),
+        released,
+        "a From rule keeps its fingerprint"
+    );
+    let unchanged = |id| {
+        let (_, r, _) = p
             .server
             .iter()
             .find(|(i, ..)| *i == id)
             .expect("on the server");
-        (fnv(&format!("{r:?}")), now.clone())
+        fnv(&format!("{r:?}"))
     };
-    let (old, new) = old_and_new(from);
-    assert_eq!(new, old, "a From rule keeps its fingerprint");
-    let (old, new) = old_and_new(list);
-    assert_ne!(new, old, "a List-Id rule's changes with its test");
+    assert_ne!(
+        fingerprint(list),
+        unchanged(list),
+        "a List-Id rule's changes"
+    );
+    assert_ne!(
+        fingerprint(after),
+        unchanged(after),
+        "so does a rule after a List-Id rule that stops"
+    );
 }
