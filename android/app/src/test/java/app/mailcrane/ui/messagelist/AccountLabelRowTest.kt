@@ -283,6 +283,7 @@ class AccountLabelRowTest {
                 .fetchSemanticsNodes()
                 .map { it.config[SemanticsProperties.ContentDescription].single() }
         assertEquals(3, descriptions.size)
+
         fun of(subject: String) = descriptions.single { "Subject: $subject." in it }
         assertTrue(of("First"), of("First").endsWith(" Account test@example.org."))
         assertTrue(of("Second"), of("Second").endsWith(" Account test2@example.org."))

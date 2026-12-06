@@ -97,7 +97,11 @@ class AttachmentSaveLabelTest {
         val row = compose.onNode(hasText("agenda.pdf") and hasClickAction())
         assertEquals(
             "Open",
-            row.fetchSemanticsNode().config.getOrNull(SemanticsActions.OnClick)?.label,
+            row
+                .fetchSemanticsNode()
+                .config
+                .getOrNull(SemanticsActions.OnClick)
+                ?.label,
         )
         row.performSemanticsAction(SemanticsActions.OnClick)
         assertEquals(listOf(agenda), opened)
