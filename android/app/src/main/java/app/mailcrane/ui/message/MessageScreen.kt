@@ -105,6 +105,7 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -135,6 +136,10 @@ import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
+import app.mailcrane.ui.text.StripBidiOnCopy
+import app.mailcrane.ui.text.addressLabel
+import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import kotlinx.coroutines.launch
@@ -315,10 +320,10 @@ fun MessageScreen(
             // own name too when it differs, so the disguise shows (#1264).
             text = {
                 Column {
-                    Text(stringResource(R.string.attachment_risky_text, pending.file.name))
+                    Text(stringResource(R.string.attachment_risky_text, isolate(pending.file.name)))
                     if (sentAsDiffers(pending.senderName, pending.file.name)) {
                         Text(
-                            stringResource(R.string.attachment_risky_sent_as, pending.senderName),
+                            stringResource(R.string.attachment_risky_sent_as, isolate(pending.senderName)),
                             modifier = Modifier.padding(top = 8.dp),
                         )
                     }
@@ -505,10 +510,10 @@ fun MessageContent(
                                         SyncErrorKind.MESSAGE_IN_SPAM -> R.string.message_in_spam
                                         else -> R.string.message_moved_to
                                     }
-                                Text(stringResource(text, name))
+                                Text(stringResource(text, isolate(name)))
                                 // Opens that folder's list, never the message there (#979, #980).
                                 TextButton(onClick = { onOpenFolder(movedTo.id) }) {
-                                    Text(stringResource(R.string.message_go_to_folder, name))
+                                    Text(stringResource(R.string.message_go_to_folder, isolate(name)))
                                 }
                             } else {
                                 Text(stringResource(errorText(state.kind)))
@@ -702,8 +707,8 @@ private fun SenderRow(
             ) {
                 when {
                     expanded -> HeaderLine(from, label(message.from).ifBlank { unknown })
-                    name.isNotEmpty() -> HeaderLine(from, name, maxLines = 1)
-                    email.isNotEmpty() -> HeaderLine(from, email, Modifier.testTag(SENDER_ADDRESS))
+                    name.isNotEmpty() -> HeaderLine(from, isolate(name), maxLines = 1)
+                    email.isNotEmpty() -> HeaderLine(from, ltrIsolate(email), Modifier.testTag(SENDER_ADDRESS))
                     else -> HeaderLine(from, unknown)
                 }
                 SenderAuthChip(message.senderCheck)
@@ -712,7 +717,7 @@ private fun SenderRow(
                 SelectionContainer {
                     Text(
                         text = email,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.testTag(SENDER_ADDRESS),
                     )
@@ -819,21 +824,24 @@ private fun HeaderLine(
     modifier: Modifier = Modifier,
     maxLines: Int = Int.MAX_VALUE,
 ) {
-    SelectionContainer {
-        Text(
-            modifier = modifier,
-            maxLines = maxLines,
-            overflow = TextOverflow.Ellipsis,
-            text =
-                buildAnnotatedString {
-                    pushStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant))
-                    append(name)
-                    pop()
-                    append(" ")
-                    append(value)
-                },
-            style = MaterialTheme.typography.bodyMedium,
-        )
+    // Copying a line gives it without the isolates (#1449).
+    StripBidiOnCopy {
+        SelectionContainer {
+            Text(
+                modifier = modifier,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+                text =
+                    buildAnnotatedString {
+                        pushStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant))
+                        append(name)
+                        pop()
+                        append(" ")
+                        append(value)
+                    },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
     }
 }
 
@@ -1079,11 +1087,8 @@ internal fun Attachments(
     }
 }
 
-private fun label(a: MessageAddress): String =
-    when {
-        a.name.isNotBlank() && a.email.isNotBlank() -> "${a.name} <${a.email}>"
-        else -> a.name.ifBlank { a.email }
-    }
+/** The name and address, each isolated so neither reorders the other or the next recipient (#1449). */
+private fun label(a: MessageAddress): String = addressLabel(a.name, a.email)
 
 /** The longest file name a Save button's spoken name holds, in characters (#1712). */
 internal const val SPOKEN_FILE_NAME_MAX = 60

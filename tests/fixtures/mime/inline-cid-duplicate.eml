@@ -1,0 +1,27 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Two photos, one Content-ID
+Date: Wed, 02 Dec 2026 11:00:00 +0000
+Message-ID: <inline-cid-duplicate@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="rel"; type="text/html"
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<p>From the walk: <img src="cid:photo@example.org" alt="Photo"></p>
+--rel
+Content-Type: image/png; name="photo1.png"
+Content-Disposition: inline; filename="photo1.png"
+Content-ID: <photo@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgo=
+--rel
+Content-Type: image/png; name="photo2.png"
+Content-Disposition: inline; filename="photo2.png"
+Content-ID: <photo@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgo=
+--rel--

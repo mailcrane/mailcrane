@@ -88,6 +88,7 @@ import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
+import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -155,7 +156,7 @@ fun MessageListScreen(
         snackbar.showSnackbar(
             resources.getString(
                 R.string.sync_error_for_account,
-                failure.email,
+                ltrIsolate(failure.email),
                 resources.getString(errorText(failure.kind)),
             ),
         )
