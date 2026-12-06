@@ -23,6 +23,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
@@ -40,6 +44,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.text.BidiFormatter
@@ -71,6 +76,10 @@ import android.icu.text.DateFormat as IcuDateFormat
  * A conversation's message [count] goes at the end of the second line, under the date, so it takes no
  * width from the first line and the date lines up with every other row's (#392). [dateStyle] picks the
  * list's short date or, inside a conversation, the date with its time (#399).
+ *
+ * A [current] row is the message open in the other pane (#1450): it gets a tint and a bar on its start edge, so
+ * it isn't told by colour alone, and TalkBack hears it as selected. While [selecting], the multi-select state is
+ * what TalkBack hears and its tint wins, but the bar still shows.
  */
 @Composable
 fun MessageRow(
@@ -95,6 +104,8 @@ fun MessageRow(
      * alone; null (an account not loaded yet, or just removed) shows only the dot, as before.
      */
     accountLabel: String? = null,
+    /** The message open in the other pane, in two- and three-pane layouts (#1450). */
+    current: Boolean = false,
 ) {
     val comfortable = LocalMailboxDensity.current == MailboxDensity.COMFORTABLE
     val resources = LocalResources.current
@@ -174,7 +185,7 @@ fun MessageRow(
                 .fillMaxWidth()
                 .clearAndSetSemantics {
                     contentDescription = description
-                    if (selecting) this.selected = selected
+                    this.selected = if (selecting) selected else current
                     rowLeading =
                         when {
                             comfortable && selected -> RowLeading.CHECK_MARK
@@ -183,7 +194,13 @@ fun MessageRow(
                             else -> RowLeading.UNREAD_DOT
                         }
                     rowLines = listOfNotNull(subjectLine.text, subjectAccount, previewLine?.text)
-                }.then(if (selected) Modifier.background(colors.secondaryContainer) else Modifier)
+                }.then(
+                    when {
+                        selected -> Modifier.background(colors.secondaryContainer)
+                        current -> Modifier.background(colors.surfaceContainerHighest)
+                        else -> Modifier
+                    },
+                ).then(if (current) Modifier.currentBar(colors.primary) else Modifier)
                 .padding(
                     start = 8.dp,
                     end = 16.dp,
@@ -354,6 +371,17 @@ internal var SemanticsPropertyReceiver.rowLeading by RowLeadingKey
  */
 internal val RowLinesKey = SemanticsPropertyKey<List<String>>("RowLines")
 internal var SemanticsPropertyReceiver.rowLines by RowLinesKey
+
+/** How wide the bar on a [MessageRow]'s start edge is when its message is open in the other pane (#1450). */
+internal val CurrentBarWidth = 4.dp
+
+/** The bar on the start edge, full height: the right edge in a right-to-left layout. */
+private fun Modifier.currentBar(color: Color): Modifier =
+    drawBehind {
+        val width = CurrentBarWidth.toPx()
+        val x = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+        drawRect(color, topLeft = Offset(x, 0f), size = Size(width, size.height))
+    }
 
 /** Each account's address by its id, for the rows of All inboxes and search across every account (#1420). */
 internal fun accountLabels(accounts: List<AccountSummary>): Map<Long, String> = accounts.associate { it.id to it.email }

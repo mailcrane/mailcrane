@@ -41,6 +41,8 @@ internal fun ThreadRow(
     selecting: Boolean = false,
     selected: Boolean = false,
     onAvatarClick: (() -> Unit)? = null,
+    /** Its message is the one open in the other pane (#1450); the caller decides, see [isCurrentThread]. */
+    current: Boolean = false,
     onClick: () -> Unit,
 ) {
     MessageRow(
@@ -58,5 +60,16 @@ internal fun ThreadRow(
         avatarName = newest?.fromName ?: thread.participants.firstOrNull().orEmpty(),
         // Under the date, inside the row, so it takes no width from the first line (#392).
         count = thread.messageCount.toInt(),
+        current = current,
     )
 }
+
+/**
+ * Whether [thread] is the one whose message [openMessageId] is open in the other pane (#1450). Only a thread of one
+ * can tell: [ThreadSummary] carries its newest message's id, not its members', so a longer thread is never marked
+ * (a non-goal of #1450).
+ */
+internal fun isCurrentThread(
+    thread: ThreadSummary,
+    openMessageId: Long?,
+): Boolean = openMessageId != null && thread.messageCount == 1u && thread.newestMessageId == openMessageId

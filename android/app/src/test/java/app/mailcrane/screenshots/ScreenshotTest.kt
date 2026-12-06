@@ -52,6 +52,8 @@ import app.mailcrane.ui.account.SetupStep
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
+import app.mailcrane.ui.compose.RecipientChip
+import app.mailcrane.ui.compose.RecipientFieldState
 import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.messagelist.MessageListContent
@@ -145,6 +147,42 @@ class ScreenshotTest {
         capture("compose") {
             ComposeContent(
                 ComposeUiState(accounts = listOf(AccountSummary(1, "ann@example.org", "Ann")), fromAccountId = 1),
+                ComposeActions(),
+            )
+        }
+
+    /** #1450: the list beside the open message (here message 2), as the list pane of a tablet shows it. */
+    @Test
+    fun messageListCurrent() =
+        capture("message_list_current") {
+            MessageListContent(
+                state = MessageListState(messages = (1L..6L).map(::message), isLoading = false),
+                title = "Inbox",
+                snackbar = SnackbarHostState(),
+                onRefresh = {},
+                onLoadMore = {},
+                onCompose = {},
+                onOpenSearch = {},
+                openMessageId = 2,
+            )
+        }
+
+    /** #1451: compose on a wide screen keeps to a readable width, centred. */
+    @Test
+    @Config(qualifiers = "en-rGB-w1280dp-h800dp-mdpi")
+    fun composeWide() =
+        capture("compose_wide") {
+            ComposeContent(
+                ComposeUiState(
+                    accounts = listOf(AccountSummary(1, "ann@example.org", "Ann")),
+                    fromAccountId = 1,
+                    to =
+                        RecipientFieldState(
+                            chips = listOf(RecipientChip("Bob <bob@example.net>", "Bob", "bob@example.net", null)),
+                        ),
+                    subject = "Plans for the week",
+                    body = "Hello Bob,\n\nSee you at lunch on Thursday.\n\nAnn",
+                ),
                 ComposeActions(),
             )
         }

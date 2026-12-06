@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -16,20 +17,25 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientProblem
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.ui.components.ReadableMaxWidth
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -258,5 +264,66 @@ class ComposeContentTest {
         state = state.copy(sending = false)
         compose.waitForIdle()
         assertEquals(0, compose.onAllNodesWithTag("compose-sending").fetchSemanticsNodes().size)
+    }
+
+    /** The form's parts, laid out: the To field, the Subject field, the formatting row and the body (#1451). */
+    private fun formParts(): List<DpRect> =
+        listOf("compose-recipient-to", "compose-subject", "rich-toolbar", "compose-body").map {
+            compose.onNodeWithTag(it).getUnclippedBoundsInRoot()
+        }
+
+    private val DpRect.wide: Float get() = (right - left).value
+
+    private fun showForm(body: String = "Hello") =
+        show(ComposeUiState(accounts = one, fromAccountId = 1, body = body))
+
+    /** #1451: on a wide screen the form keeps to a readable width, centred, every part on the same column. */
+    @Test
+    @Config(qualifiers = "w1280dp-h800dp")
+    fun onAWideScreenTheFormKeepsToAReadableWidthCentred() {
+        showForm()
+        val screen = compose.onRoot().getUnclippedBoundsInRoot().wide
+        val parts = formParts()
+        val body = parts.last()
+        assertTrue("body ${body.wide} dp at most $ReadableMaxWidth", body.wide <= ReadableMaxWidth.value + 0.5f)
+        assertTrue("body ${body.wide} dp uses the readable width", body.wide >= ReadableMaxWidth.value - 0.5f)
+        assertEquals("centred", body.left.value, screen - body.right.value, 1f)
+        for (part in parts) {
+            assertEquals("same start edge", body.left.value, part.left.value, 0.5f)
+            assertEquals("same width", body.wide, part.wide, 0.5f)
+        }
+    }
+
+    /** #1451: a phone and a small tablet keep the whole width, as before. */
+    @Test
+    @Config(qualifiers = "w360dp-h800dp")
+    fun onAPhoneTheFormUsesTheWholeWidth() = assertFormFillsTheScreen()
+
+    @Test
+    @Config(qualifiers = "w600dp-h900dp")
+    fun onASmallTabletTheFormUsesTheWholeWidth() = assertFormFillsTheScreen()
+
+    private fun assertFormFillsTheScreen() {
+        showForm()
+        val screen = compose.onRoot().getUnclippedBoundsInRoot().wide
+        for (part in formParts()) {
+            assertEquals("starts at the edge", 0f, part.left.value, 0.5f)
+            assertEquals("whole width", screen, part.wide, 0.5f)
+        }
+    }
+
+    /** #1451: the side margins belong to the scrolling form, so a swipe there scrolls it. */
+    @Test
+    @Config(qualifiers = "w1280dp-h800dp")
+    fun aSwipeInTheSideMarginScrollsTheForm() {
+        showForm(body = (1..80).joinToString("\n") { "Line $it" })
+        val before = compose.onNodeWithTag("compose-subject").getUnclippedBoundsInRoot().top
+        compose.onRoot().performTouchInput {
+            // 20 px from the start edge: well outside the 720 dp column.
+            swipe(Offset(20f, height * 0.8f), Offset(20f, height * 0.3f), durationMillis = 300)
+        }
+        compose.waitForIdle()
+        val after = compose.onNodeWithTag("compose-subject").getUnclippedBoundsInRoot().top
+        assertTrue("scrolled: $before -> $after", after < before)
     }
 }
