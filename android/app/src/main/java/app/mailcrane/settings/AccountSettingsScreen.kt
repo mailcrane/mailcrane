@@ -318,7 +318,7 @@ fun DisplayNameSection(
     }
     if (editing) {
         DisplayNameDialog(
-            current = name,
+            current = withoutBidiOverrides(name),
             error = state.nameError,
             jmap = jmap,
             saving = state.savingName,
@@ -342,6 +342,13 @@ fun DisplayNameSection(
         )
     }
 }
+
+/**
+ * [name] without bidi overrides, embeddings and isolates (U+202A–U+202E, U+2066–U+2069), which the core refuses since
+ * #1775: a name stored before then opens in the dialog without them, so Save stores it clean rather than being refused
+ * for characters the user can't see. Direction marks are kept.
+ */
+internal fun withoutBidiOverrides(name: String): String = name.filterNot { it in '‪'..'‮' || it in '⁦'..'⁩' }
 
 /** The Your name row: the name, or "Not set" when the account sends with its address alone. */
 @Composable

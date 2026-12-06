@@ -188,6 +188,23 @@ class AccountNameAndRowsTest {
             .assert(hasAnyDescendant(hasTestTag(CHEVRON_TAG)).not())
     }
 
+    /**
+     * #1775: a name stored before overrides were refused opens without them, keeping its marks, and Save stores it
+     * clean instead of being refused for characters the user can't see.
+     */
+    @Test
+    fun aStoredOverrideIsLeftOutOfTheDialogAndSaveStoresTheNameClean() {
+        val core = FakeSettings()
+        showName(core, account = account.copy(displayName = "Ann ‮moc⁦ ‏"))
+        compose.onNodeWithTag("account-name").performClick()
+        compose.onNodeWithTag("account-name-field").assert(hasText("Ann moc ‏"))
+        compose.onNodeWithTag("account-name-save").performClick()
+        compose.waitForIdle()
+        assertEquals("Ann moc ‏", core.displayName)
+        assertEquals(listOf(account.id), core.namesSavedFor)
+        compose.onAllNodesWithText(REFUSED).assertCountEquals(0)
+    }
+
     @Test
     fun aSignatureNotReadYetSaysNeitherOnNorOff() {
         compose.setContent { MailcraneTheme { SignatureRowContent(enabled = null, onOpen = {}) } }
