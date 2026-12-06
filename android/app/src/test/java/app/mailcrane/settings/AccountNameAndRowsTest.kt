@@ -150,9 +150,10 @@ class AccountNameAndRowsTest {
     @Test
     fun anUnreadableSignatureHasNoRow() {
         val core = FakeSettings().apply { readFailure = SettingsFailure.Storage() }
+        val viewModel = AccountSettingsViewModel(core, account.id)
         compose.setContent {
             MailcraneTheme {
-                SignatureRow(account.id, onOpen = {}, viewModel = AccountSettingsViewModel(core, account.id))
+                SignatureRow(account.id, onOpen = {}, viewModel = viewModel)
             }
         }
         compose.onAllNodesWithTag("account-signature").assertCountEquals(0)
