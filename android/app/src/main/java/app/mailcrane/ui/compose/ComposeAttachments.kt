@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
+import app.mailcrane.ui.text.isolate
 
 /**
  * Attached files as chips (name, size, remove), with the size warning (M2-04), and the notice naming picked files
@@ -47,12 +48,12 @@ internal fun ComposeAttachments(
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             state.attachments.forEachIndexed { index, a ->
                 val size = Formatter.formatShortFileSize(context, a.bytes.size.toLong())
-                val remove = stringResource(R.string.compose_remove_attachment, a.filename)
+                val remove = stringResource(R.string.compose_remove_attachment, isolate(a.filename))
                 InputChip(
                     selected = false,
                     onClick = { onRemove(index) },
                     enabled = !state.sending,
-                    label = { Text("${a.filename} · $size", maxLines = 1) },
+                    label = { Text("${isolate(a.filename)} · $size", maxLines = 1) },
                     trailingIcon = {
                         Icon(
                             painterResource(R.drawable.ic_mc_close),
@@ -136,16 +137,16 @@ private fun refusedLine(
     context: Context,
 ): String =
     when (file.reason) {
-        RefusedReason.UNREADABLE -> stringResource(R.string.compose_attach_refused_unreadable, file.name)
-        RefusedReason.ALREADY_ATTACHED -> stringResource(R.string.compose_attach_refused_duplicate, file.name)
+        RefusedReason.UNREADABLE -> stringResource(R.string.compose_attach_refused_unreadable, isolate(file.name))
+        RefusedReason.ALREADY_ATTACHED -> stringResource(R.string.compose_attach_refused_duplicate, isolate(file.name))
         RefusedReason.TOO_LARGE ->
             file.size?.let {
                 stringResource(
                     R.string.compose_attach_refused_size,
-                    file.name,
+                    isolate(file.name),
                     // Not rounded to whole MB, so a file just over the limit never reads as the limit itself.
                     Formatter.formatFileSize(context, it),
                     limit,
                 )
-            } ?: stringResource(R.string.compose_attach_refused_large, file.name, limit)
+            } ?: stringResource(R.string.compose_attach_refused_large, isolate(file.name), limit)
     }

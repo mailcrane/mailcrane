@@ -28,7 +28,8 @@ class DisplayNameBannerTest {
         compose.onNodeWithText("Check who sent this", substring = true, useUnmergedTree = true).assertExists()
         compose
             .onNodeWithText(
-                "The name says ceo@example.com, but this message was sent from attacker@example.net.",
+                "The name says \u2068ceo@example.com\u2069, but this message was sent from " +
+                    "\u2066attacker@example.net\u2069.",
                 useUnmergedTree = true,
             ).assertExists()
     }

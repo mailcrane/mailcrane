@@ -49,6 +49,7 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import app.mailcrane.oauth.PendingOAuth
+import app.mailcrane.ui.text.ltrIsolate
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -460,9 +461,9 @@ internal fun UpdatePasswordContent(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
                     if (server != null) {
-                        stringResource(R.string.update_password_for_on, username, server)
+                        stringResource(R.string.update_password_for_on, ltrIsolate(username), ltrIsolate(server))
                     } else {
-                        stringResource(R.string.update_password_for, username)
+                        stringResource(R.string.update_password_for, ltrIsolate(username))
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
