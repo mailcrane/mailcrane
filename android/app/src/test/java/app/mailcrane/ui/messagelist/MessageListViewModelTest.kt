@@ -731,6 +731,29 @@ class MessageListViewModelTest {
         }
 
     /**
+     * #1772 review: when conversations can't be read, a conversation of one whose message was never loaded (older
+     * than the loaded messages) stays; only one whose message left the list goes.
+     */
+    @Test
+    fun whenConversationsCantBeReadOnesBeyondTheLoadedMessagesStay() =
+        runTest {
+            val core =
+                FakeMailbox(stored = 3).apply {
+                    threads = (3L downTo 1L).map { oneMessageThread(it) } + oneMessageThread(99)
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            core.messages = core.messages.filter { it.id != 2L }
+            core.onListThreads = { throw SyncFailure.Failed(SyncErrorKind.BUSY) }
+            vm.onShown()
+            assertEquals(
+                listOf(3L, 1L, 99L),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /**
      * #1198 self-review: conversations read for the grouping setting, which finish after a reload, don't put
      * back a conversation that reload dropped.
      */
