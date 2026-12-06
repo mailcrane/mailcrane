@@ -76,8 +76,8 @@ class SignatureContentTest {
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun tabLeavesAnUnchangedSignatureWithoutTypingATab() {
-        // #1755 review: with nothing changed, Save is disabled, but a disabled button still takes
-        // keyboard focus in Compose 1.13, so Tab stops on it before the rest of the screen (the box).
+        // #1755 review: with nothing changed, Save is disabled and not a stop, so Tab goes on to the
+        // rest of the screen (the box). A disabled button left focusable took focus and then dropped it.
         val saved = AccountSignature("Hello", true)
         var state by mutableStateOf(SignatureState(loaded = true, text = "Hello", saved = saved))
         compose.setContent {
@@ -100,7 +100,7 @@ class SignatureContentTest {
         assertEquals("Hello", state.text)
         assertFalse(state.dirty)
         field.assertIsNotFocused()
-        compose.onNodeWithText("Save signature").assertIsNotEnabled().assertIsFocused()
-        compose.onNodeWithTag("after").assertIsNotFocused()
+        compose.onNodeWithText("Save signature").assertIsNotEnabled().assertIsNotFocused()
+        compose.onNodeWithTag("after").assertIsFocused()
     }
 }
