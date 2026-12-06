@@ -79,6 +79,9 @@ pub async fn replay(
     let mut report = ReplayReport::default();
     // Folders reset during this replay: their queued actions are gone.
     let mut reset: Vec<FolderId> = Vec::new();
+    // An op failed with `NotFound` (a refused SELECT): the folder list is
+    // read once, after the loop (#1447).
+    let mut list_again = false;
     for (index, op) in ops.iter().enumerate() {
         if reset.contains(&op.folder_id) {
             continue;
@@ -169,6 +172,8 @@ pub async fn replay(
                 };
                 tracing::warn!(kind = ?op.kind, "message action refused by the server; undone");
                 report.failed = report.failed.saturating_add(1);
+                let reason = reason(&error);
+                list_again |= reason == SyncErrorKind::NotFound;
                 listener.on_event(CoreEvent::MessagesChanged {
                     folder_id: op.folder_id,
                 });
@@ -176,10 +181,17 @@ pub async fn replay(
                     account_id: account,
                     action,
                     message_ids: reverted,
-                    reason: reason(&error),
+                    reason,
                 });
             }
         }
+    }
+    // A folder the server refused may be gone from it: a new folder list
+    // removes it (and sends `FolderChanged`), so it leaves the apps without
+    // waiting for a pull-to-refresh (#1447). Only a successful LIST removes
+    // anything; a failure is logged and changes nothing here.
+    if list_again {
+        let _ = crate::account::stored::refresh_folders(store, session, account, listener).await;
     }
     // Stopped early: what is queued now, not the snapshot's count, which
     // still holds ops undone meanwhile; the app schedules the next try on it

@@ -261,31 +261,107 @@ impl<'a> FolderSyncer<'a> {
     /// `UIDVALIDITY` changed, the folder's cached messages are deleted first
     /// (RFC 9051 §2.3.1.1). Returns how many new messages were stored. On
     /// failure a `SyncError` event is sent.
+    ///
+    /// A folder the server refuses to select and no longer lists is removed,
+    /// and the sync fails with [`SyncError::UnknownFolder`] (`NotFound`,
+    /// #1447; [`Self::unless_gone`]).
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         // The reconcile of kept colours ran once already, in `sync_changes_inner` (#1129 nit 5).
         let result = self.sync_folder_inner(folder).await;
-        self.report(result)
+        let failed_at = self.session.last_command();
+        let result = self.unless_gone(folder, result).await;
+        self.report_at(failed_at, result)
     }
 
     /// Fetches headers for the next `count` messages older than the oldest
-    /// stored one, newest batch first. Returns how many were stored.
+    /// stored one, newest batch first. Returns how many were stored. A folder
+    /// gone from the server is removed, as for [`Self::sync_folder`].
     pub async fn load_older(&mut self, folder: FolderId, count: usize) -> Result<usize, SyncError> {
         let result = self.load_older_inner(folder, count).await;
-        self.report(result)
+        let failed_at = self.session.last_command();
+        let result = self.unless_gone(folder, result).await;
+        self.report_at(failed_at, result)
+    }
+
+    /// `result` unchanged, unless it is a refused `SELECT` of `folder` and
+    /// a new folder list no longer holds it
+    /// ([`crate::account::stored::gone_after_refused_select`]): then the
+    /// folder is removed (with its messages, and `FolderChanged` is sent) and
+    /// the answer is [`SyncError::UnknownFolder`] (#1447). The folder list
+    /// read changes [`Session::last_command`], so callers take the failed
+    /// command for the log before.
+    async fn unless_gone<T>(
+        &mut self,
+        folder: FolderId,
+        result: Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
+        if !self.refused_select(&result) {
+            return result;
+        }
+        let gone = crate::account::stored::gone_after_refused_select(
+            self.store,
+            self.session,
+            self.account,
+            self.listener,
+            folder,
+        )
+        .await;
+        if gone {
+            Err(SyncError::UnknownFolder)
+        } else {
+            result
+        }
+    }
+
+    /// Whether `result` is the server's `NO` to the last `SELECT` or
+    /// `EXAMINE`.
+    fn refused_select<T>(&self, result: &Result<T, SyncError>) -> bool {
+        matches!(result, Err(SyncError::Imap(ImapError::CommandFailed)))
+            && matches!(self.session.last_command(), Some("SELECT" | "EXAMINE"))
     }
 
     /// Downloads the whole message once and keeps it for offline reading:
     /// stores the raw bytes, the snippet and the attachment list. Uses
     /// `BODY.PEEK`, so the message is not marked `\Seen` on the server. A
     /// message already fetched is not downloaded again.
+    ///
+    /// When the server refuses to select its folder and no longer lists it,
+    /// the folder is removed with its messages, and this one is
+    /// [`SyncError::MessageGone`] (#1447).
     pub async fn fetch_body(&mut self, message: MessageId) -> Result<(), SyncError> {
         let result = self.fetch_body_inner(message).await;
-        self.report(result)
+        let failed_at = self.session.last_command();
+        let folder = if self.refused_select(&result) {
+            self.store
+                .get_message_header(message)
+                .ok()
+                .flatten()
+                .map(|header| header.details.folder_id)
+        } else {
+            None
+        };
+        let result = match folder {
+            Some(folder) => match self.unless_gone(folder, result).await {
+                Err(SyncError::UnknownFolder) => Err(SyncError::MessageGone),
+                other => other,
+            },
+            None => result,
+        };
+        self.report_at(failed_at, result)
     }
 
     pub(super) fn report<T>(&self, result: Result<T, SyncError>) -> Result<T, SyncError> {
+        self.report_at(self.session.last_command(), result)
+    }
+
+    /// [`Self::report`], logging `command` as the one that failed.
+    fn report_at<T>(
+        &self,
+        command: Option<&'static str>,
+        result: Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
         if let Err(error) = &result {
-            log_failure("sync", error, self.session.last_command());
+            log_failure("sync", error, command);
             self.listener.on_event(CoreEvent::SyncError {
                 account_id: self.account,
                 kind: error.kind(),

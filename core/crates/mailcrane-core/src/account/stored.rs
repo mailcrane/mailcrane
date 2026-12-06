@@ -449,6 +449,30 @@ pub async fn refresh_folders(
     Ok(())
 }
 
+/// After the server refused to `SELECT` `folder` (a `NO`,
+/// [`ImapError::CommandFailed`]): lists the account's folders again on
+/// `session` ([`refresh_folders`], which removes the folders gone from the
+/// server and sends `FolderChanged` for each) and says whether `folder` is
+/// gone now (#1447). Only a successful `LIST` that no longer holds it removes
+/// it: a `NO` alone proves nothing (ACLs, Gmail's `[Gmail]`), and a failed
+/// `LIST` keeps it and answers `false`.
+pub async fn gone_after_refused_select(
+    store: &Store,
+    session: &mut Session,
+    account: AccountId,
+    listener: &dyn EventListener,
+    folder: FolderId,
+) -> bool {
+    if refresh_folders(store, session, account, listener)
+        .await
+        .is_err()
+    {
+        // Logged by `refresh_folders`.
+        return false;
+    }
+    matches!(store.get_folder(folder), Ok(None))
+}
+
 /// Saves a complete `LIST` with [`save_folder_list`] and tells `listener`
 /// what it changed: a `FolderChanged` for each removed folder, and the moves
 /// queued into them that were undone (#1430). Every path that saves a

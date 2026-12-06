@@ -390,3 +390,45 @@ async fn a_failed_copy_retries_and_never_resends_the_message() {
     // Through all of that, each message went over SMTP exactly once.
     assert_eq!(s.smtp.sent().await.len(), 2);
 }
+
+/// #1447: the Sent folder deleted on the server while a copy waits. The
+/// copy fails as before, and a new folder list drops the stale folder (the
+/// store then matches the server's own LIST) and picks up the Sent folder
+/// the server lists now.
+#[tokio::test]
+async fn a_sent_folder_deleted_on_the_server_leaves_the_folder_list() {
+    let s = setup(with_sent().await).await;
+    let id = send_one_message(&s).await;
+    s.imap.mailbox().delete_folder("Sent").await;
+    s.imap.mailbox().create_folder("Sent Items").await;
+    let moved = FakeImap::builder()
+        .mailbox(s.imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .special_use("Sent Items", "\\Sent")
+        .start()
+        .await
+        .expect("imap");
+
+    let report = save(&s, &moved, NOW).await;
+    assert_eq!(report.failed, 1);
+    assert_eq!(copy_state(&s, id), SentCopy::Failed);
+    let folders = s.store.list_folders(s.account).expect("folders");
+    let mut stored: Vec<String> = folders
+        .iter()
+        .map(|f| f.details.remote_name.clone())
+        .collect();
+    stored.sort();
+    let mut listed = moved.mailbox().folder_names().await;
+    listed.sort();
+    assert_eq!(stored, listed);
+    // No row is left for the server's old `Sent`: the folder list carried
+    // the Sent role (and the row) over to `Sent Items`.
+    assert!(!stored.contains(&"Sent".to_owned()));
+    assert_eq!(
+        folders
+            .iter()
+            .find(|f| f.id == sent_folder_id(&s))
+            .map(|f| f.details.remote_name.as_str()),
+        Some("Sent Items")
+    );
+}

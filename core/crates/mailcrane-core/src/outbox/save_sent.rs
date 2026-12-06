@@ -146,6 +146,11 @@ async fn upload(
                 store.set_sent_copy(m.id, SentCopy::Failed)?;
             }
             report.failed = pending.len();
+            // A new folder list drops the stale Sent folder (#1447), and
+            // picks up another Sent folder the server lists; a failure
+            // keeps it, and is logged.
+            let _ =
+                crate::account::stored::refresh_folders(store, session, account, listener).await;
             return Ok((report, None));
         }
         Err(ImapError::Store(e)) => return Err(SyncError::Store(e)),

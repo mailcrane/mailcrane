@@ -604,9 +604,17 @@ async fn gmail_layout_syncs_every_folder_and_never_selects_the_noselect_parent()
 
 #[tokio::test]
 async fn a_refused_select_logs_the_command_and_error_but_no_server_text() {
-    // The fake answers SELECT of a folder it doesn't have with
-    // "NO [NONEXISTENT] no such folder".
-    let imap = fake(raws(1), &[]).await;
+    // The fake lists the folder as `\Noselect` and answers its SELECT with
+    // "NO [NONEXISTENT] no such folder". Still listed, so it is kept and the
+    // sync's own error is logged (a folder gone from the LIST would be
+    // removed and logged as `UnknownFolder`, #1447).
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", raws(1))
+        .noselect("Private Stuff")
+        .start()
+        .await
+        .expect("fake imap starts");
     let (store, account, _) = setup();
     let missing = store
         .upsert_folder(&NewFolder {
@@ -636,8 +644,11 @@ async fn a_refused_select_logs_the_command_and_error_but_no_server_text() {
     .await
     .expect_err("SELECT is refused");
 
+    // A folder list was read after the refusal (#1447); report() logged the
+    // command that failed, taken before it.
+    assert_eq!(session.last_command(), Some("LIST"));
     // What report() logs for this failure.
-    let log = FailureLog::new("sync", &error, session.last_command());
+    let log = FailureLog::new("sync", &error, Some("SELECT"));
     assert_eq!(
         log,
         FailureLog {

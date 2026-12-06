@@ -303,6 +303,30 @@ class MessageListViewModelTest {
         }
 
     @Test
+    fun aFolderDeletedOnTheServerIsNotReportedAsAnError() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            // The core removed the folder (#1447); the drawer leaves it on the FolderChanged that follows.
+            core.syncFailure = SyncErrorKind.NOT_FOUND
+            vm.refresh()
+            assertFalse(vm.state.value.isRefreshing)
+            // The next real failure is the first error anyone sees.
+            core.syncFailure = SyncErrorKind.NETWORK
+            vm.refresh()
+            assertEquals(SyncErrorKind.NETWORK, vm.errors.first())
+        }
+
+    @Test
+    fun onlyBusyAndAFolderGoneAreKeptQuietAfterASync() {
+        assertFalse(shownAfterSyncFailure(SyncErrorKind.BUSY))
+        assertFalse(shownAfterSyncFailure(SyncErrorKind.NOT_FOUND))
+        SyncErrorKind.entries
+            .filter { it != SyncErrorKind.BUSY && it != SyncErrorKind.NOT_FOUND }
+            .forEach { assertTrue(it.name, shownAfterSyncFailure(it)) }
+    }
+
+    @Test
     fun scrollingShowsMoreStoredMessagesBeforeAskingTheServer() {
         val core = FakeMailbox(stored = 120, onServer = 100)
         val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
@@ -408,6 +432,9 @@ class MessageListViewModelTest {
         assertEquals(R.string.action_dropped_folder_reset, notice(SyncErrorKind.FOLDER_RESET))
         assertEquals(R.string.action_unfinished_folder_reset, notice(SyncErrorKind.FOLDER_RESET_UNFINISHED))
         assertEquals(R.string.action_undone, notice(SyncErrorKind.PROTOCOL))
+        // #1447: the folder was deleted on the server.
+        assertEquals(R.string.action_undone_folder_gone, notice(SyncErrorKind.NOT_FOUND))
+        assertEquals(R.string.action_undone, notice(SyncErrorKind.NETWORK))
     }
 
     @Test

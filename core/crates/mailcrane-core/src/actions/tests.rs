@@ -2508,3 +2508,94 @@ async fn a_flagged_delete_with_two_matches_stays_flagged_and_is_reported() {
         reason: SyncErrorKind::FolderResetUnfinished,
     }));
 }
+
+/// #1447: Archive and Mark read in a folder deleted on the server since. The
+/// replay's SELECTs are refused: each action is undone with `NotFound`, and
+/// one new folder list drops the folder (the store then matches the
+/// server's LIST), with nothing left queued.
+#[tokio::test]
+async fn action_in_a_deleted_folder_fails_with_not_found_and_drops_the_folder() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", (1..=3).map(raw).collect())
+        .folder("Archive", Vec::new())
+        .folder("Work", (1..=2).map(raw).collect())
+        .special_use("Archive", "\\Archive")
+        .start()
+        .await
+        .expect("fake imap starts");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let work = s.folder("Work");
+    {
+        let mut session = connect(&imap).await;
+        let listener = Events::default();
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &listener,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(work).await.expect("sync");
+        drop(syncer);
+        session.logout().await;
+    }
+    let ids: Vec<MessageId> = s
+        .store
+        .list_messages(work, 100, 0)
+        .expect("list")
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let events = Events::default();
+    for (id, action) in ids.iter().zip([Action::Archive, Action::MarkRead]) {
+        apply_action(&s.store, &[*id], action, NOW, &events)
+            .expect("applies")
+            .expect("something to do");
+    }
+    imap.mailbox().delete_folder("Work").await;
+
+    let report = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(report.failed, 2);
+    let all = events.all();
+    let failed: Vec<&CoreEvent> = all
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::ActionFailed { .. }))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            &CoreEvent::ActionFailed {
+                account_id: s.account,
+                action: ActionKind::Move,
+                message_ids: vec![ids[0]],
+                reason: SyncErrorKind::NotFound,
+            },
+            &CoreEvent::ActionFailed {
+                account_id: s.account,
+                action: ActionKind::MarkRead,
+                message_ids: vec![ids[1]],
+                reason: SyncErrorKind::NotFound,
+            },
+        ]
+    );
+    let mut stored: Vec<String> = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .map(|f| f.details.remote_name)
+        .collect();
+    stored.sort();
+    let mut listed = imap.mailbox().folder_names().await;
+    listed.sort();
+    assert_eq!(stored, listed);
+    assert!(!stored.contains(&"Work".to_owned()));
+    let changed = all
+        .iter()
+        .filter(|e| **e == CoreEvent::FolderChanged { folder_id: work })
+        .count();
+    assert_eq!(changed, 1);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
