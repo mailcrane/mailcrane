@@ -866,7 +866,8 @@ class MessageListViewModel
         private suspend fun postSyncFailure(kind: SyncErrorKind) {
             // Only a NOT_FOUND asks whether the folder is still stored; a failed read counts as still there.
             val gone =
-                kind == SyncErrorKind.NOT_FOUND && !unified &&
+                kind == SyncErrorKind.NOT_FOUND &&
+                    !unified &&
                     try {
                         !core.folderExists(folderId)
                     } catch (_: SyncFailure) {

@@ -95,6 +95,7 @@ private class FakeMailbox(
     var folderStored = true
 
     override suspend fun folderExists(folderId: Long): Boolean = folderStored
+
     var rowsRead = 0
     var threads: List<ThreadSummary> = emptyList()
     var unified: List<MessageSummary> = emptyList()
