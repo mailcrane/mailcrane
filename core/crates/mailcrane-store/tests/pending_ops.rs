@@ -1490,7 +1490,15 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
         // and 0048's table, triggers and columns (#527), and 0051's table (#1246), and 0053's column (#1476).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE drafts DROP COLUMN retired_by_op;
+            "DROP TABLE jmap_identities;
+             DROP TABLE jmap_identity_state;
+             ALTER TABLE drafts DROP COLUMN identity_id;
+             ALTER TABLE drafts DROP COLUMN identity_email;
+             ALTER TABLE outbox DROP COLUMN identity_id;
+             ALTER TABLE outbox DROP COLUMN identity_email;
+             ALTER TABLE outbox_deleted DROP COLUMN identity_id;
+             ALTER TABLE outbox_deleted DROP COLUMN identity_email;
+             ALTER TABLE drafts DROP COLUMN retired_by_op;
              DROP TABLE moved_into_unsynced; DROP TABLE moved_bodies;
              DROP TABLE snippet_repairs;
              DROP TRIGGER outbox_bcc_copies_outbox_deleted;

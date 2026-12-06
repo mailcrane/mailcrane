@@ -52,6 +52,10 @@ pub struct OutgoingMessage {
     pub cc: Vec<Address>,
     /// Recipients that get the message but are never written into it.
     pub bcc: Vec<Address>,
+    /// Where replies go (RFC 5322 §3.6.2), such as a JMAP identity's
+    /// `replyTo` (#1661). An address that isn't a valid addr-spec is left
+    /// out; empty writes no Reply-To.
+    pub reply_to: Vec<Address>,
     pub subject: String,
     /// The plain-text body. Any line endings; they become CRLF.
     pub body_text: String,
@@ -445,6 +449,16 @@ fn build_parts_with(
     }
     if !draft.cc.is_empty() {
         header(&mut out, "Cc", &address_units(&draft.cc));
+    }
+    let reply_to: Vec<Address> = draft
+        .reply_to
+        .iter()
+        .filter(|a| check_addr_spec(&a.email).is_ok())
+        .take(MAX_RECIPIENTS)
+        .cloned()
+        .collect();
+    if !reply_to.is_empty() {
+        header(&mut out, "Reply-To", &address_units(&reply_to));
     }
     // Bcc is deliberately never written (RFC 5322 §3.6.3 allows leaving it out).
     header(&mut out, "Subject", &unstructured_units(&draft.subject));

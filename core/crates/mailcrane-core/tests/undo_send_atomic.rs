@@ -100,6 +100,7 @@ fn queue_as(db: &Db, subject: &str, with_attachment: bool) -> OutboxId {
         },
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     };
     enqueue(&db.store, &draft, NOW + 10, NOW).expect("queued")
 }

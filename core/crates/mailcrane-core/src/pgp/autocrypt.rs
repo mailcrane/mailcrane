@@ -362,19 +362,23 @@ fn own_key(store: &Store, address: &str, now: i64) -> Result<Option<Vec<u8>>, Pg
     Ok(newest_for(&fit, address, true).map(|row| row.public_key.clone()))
 }
 
-/// Level 1 "The Autocrypt Header" for a message `account` sends: `Autocrypt: addr=…;
-/// [prefer-encrypt=mutual;] keydata=…`, folded, with the minimal form of the account's own key,
-/// for [`mailcrane_mime::OutgoingMessage::autocrypt`]. `None` when the account has no key of its
-/// own that can be encrypted to (keys aren't made automatically) or its address can't be written
-/// (not ASCII).
+/// Level 1 "The Autocrypt Header" for a message `account` sends from `from`: `Autocrypt:
+/// addr=…; [prefer-encrypt=mutual;] keydata=…`, folded, with the minimal form of From's own key,
+/// for [`mailcrane_mime::OutgoingMessage::autocrypt`]. `None` when From has no key of its own
+/// that can be encrypted to (keys aren't made automatically) or its address can't be written
+/// (not ASCII). An identity alias with no key of its own gets none: `addr` must be From, so the
+/// account's key, which signing falls back to, is never named under another address (#1675
+/// review; per-identity keys are #1677).
 pub fn outgoing_header(
     store: &Store,
     account: AccountId,
+    from: &str,
     now: i64,
 ) -> Result<Option<String>, PgpError> {
-    let Some(address) = own_address(store, account)? else {
+    if own_address(store, account)?.is_none() {
         return Ok(None);
-    };
+    }
+    let address = from.trim().to_ascii_lowercase();
     let Some(key) = own_key(store, &address, now)? else {
         return Ok(None);
     };

@@ -184,6 +184,7 @@ pub fn reply(
         forward_attachments_of: None,
         rich: None,
         priority: Default::default(),
+        identity: None,
     };
     let built = build_with_calendar(
         store,

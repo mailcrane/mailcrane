@@ -153,6 +153,65 @@ fn prepare(
     if kind == ReplyKind::Forward && !mailcrane_mime::listed_part_ids(&raw, &parsed).is_empty() {
         draft.forward_attachments_of = Some(message);
     }
+    // Sent as the identity the original was sent to (#1661): its To and Cc,
+    // and every Delivered-To, which an alias or forwarding address leaves
+    // out of them. The sender wrote those, but they only choose among the
+    // user's own identities. Only a JMAP account has them; one that can't
+    // be read never stops a reply, which then starts with none and is sent
+    // from the account's address (#1675 review).
+    let is_jmap = store
+        .account_protocol(folder.details.account_id)
+        .ok()
+        .flatten()
+        .is_some_and(|p| matches!(p, mailcrane_store::Protocol::Jmap { .. }));
+    let identities = if is_jmap {
+        store
+            .jmap_identities(folder.details.account_id)
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "identities unreadable; reply starts with none");
+                Vec::new()
+            })
+    } else {
+        Vec::new()
+    };
+    if !identities.is_empty() {
+        let mut original_recipients: Vec<String> = parsed
+            .to
+            .iter()
+            .chain(&parsed.cc)
+            .map(|a| a.email.clone())
+            .collect();
+        // Earliest hop first, and only those the servers added (#1675
+        // review): the alias a forward came through before the account's
+        // own address.
+        original_recipients.extend(mailcrane_mime::delivered_to(&raw).unwrap_or_default());
+        // The user's own message: sent as the identity it came from.
+        let original_from = parsed.from.first().map(|a| a.email.as_str());
+        draft.identity = super::identity::default_identity(
+            &identities,
+            &account.details.email,
+            Some(kind),
+            original_from,
+            &original_recipients,
+        );
+        if let (ReplyKind::ReplyAll, Some(chosen)) = (kind, &draft.identity) {
+            // Reply all leaves the address it is sent from out, as it does
+            // the account's own; a plain reply keeps To as `recipients`
+            // made it (a note to self goes back to self). Only an entry
+            // that is that address alone: one with no address is kept, as
+            // is a group that holds others too (#1675 review).
+            let not_own = |entry: &String| {
+                mailcrane_mime::parse_address_list(entry).map_or(true, |list| {
+                    list.is_empty()
+                        || !list
+                            .iter()
+                            .all(|a| a.email.eq_ignore_ascii_case(&chosen.email))
+                })
+            };
+            draft.to.retain(not_own);
+            draft.cc.retain(not_own);
+        }
+    }
     if encrypted {
         // A reply to an encrypted message is encrypted by default (#527).
         draft.security.encrypt = true;
@@ -220,6 +279,7 @@ fn draft_for(
         attachments: Vec::new(),
         forward_attachments_of: None,
         rich: None,
+        identity: None,
     }
 }
 

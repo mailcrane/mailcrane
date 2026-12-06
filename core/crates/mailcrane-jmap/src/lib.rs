@@ -17,6 +17,9 @@ pub mod mailbox;
 // dependency on it (#1169, #1172).
 #[path = "../../mailcrane-mime/src/org.rs"]
 mod org;
+// The bundled Public Suffix List, shared the same way (#1678).
+#[path = "../../mailcrane-mime/src/psl.rs"]
+mod psl;
 pub mod push;
 pub mod request;
 pub mod session;
@@ -40,7 +43,9 @@ pub use push::{
 pub use request::{call, parse_response, MethodCall, MethodResponse};
 pub use session::{discover, Session};
 pub use submission::{
-    get_identities, send_message, upload, Identity, Outgoing, Sent, CAP_SUBMISSION,
+    get_identities, get_identity_list, identity_changes, parse_identity_list, refresh_identities,
+    send_message, upload, Identity, IdentityList, IdentityUpdate, Outgoing, Sent, CAP_SUBMISSION,
+    MAX_IDENTITIES, MAX_SIGNATURE_CHARS,
 };
 
 /// The name of this crate.

@@ -22,9 +22,11 @@ use mailcrane_store::{AccountId, Security, Store};
 
 use crate::secrets::{SecretKey, SecretStore};
 
+pub mod identity;
 pub(crate) mod reply;
 pub mod signature;
 
+pub use identity::{default_identity, identity_entries, identity_signature, ComposeIdentity};
 pub use reply::{prepare_reply, prepare_reply_protected, ReplyError, ReplyKind};
 
 /// A message the user is writing. Each recipient entry is one chip or field
@@ -56,6 +58,10 @@ pub struct ComposeDraft {
     pub priority: mailcrane_mime::Priority,
     /// Whether to sign or encrypt it with OpenPGP (#527).
     pub security: ComposeSecurity,
+    /// The JMAP identity to send as (#1661, RFC 8621 §6): From, Reply-To
+    /// and Bcc come from it, and the submission names it. `None`, and for
+    /// IMAP accounts always: the account's own address.
+    pub identity: Option<ComposeIdentity>,
 }
 
 /// OpenPGP for a message being written (#527). The default is neither.
@@ -173,6 +179,11 @@ pub enum SendError {
     /// address, and none is usable (#527).
     #[error("no usable OpenPGP key of your own")]
     NoOwnKey,
+    /// Signing was asked for a From that is an identity alias with no
+    /// signing key of its own; the account's key isn't used for it (#1677
+    /// decision). Send it unsigned, or from the account's address.
+    #[error("this From address has no OpenPGP signing key of its own")]
+    NoKeyForAlias,
     /// The user's own key couldn't be unlocked: the screen lock is needed,
     /// or the stored key can't be read (#527). Nothing was queued.
     #[error("your OpenPGP key couldn't be unlocked")]
@@ -282,6 +293,9 @@ pub struct PreparedSend {
     bcc: Vec<(u32, String, Vec<u8>)>,
     /// What earlier attempts did with the other copies (#1537 review).
     copies_before: CopiesBefore,
+    /// The JMAP identity chosen for it (#1661): used if it still covers
+    /// the envelope's From, else one is matched by address.
+    identity_id: Option<String>,
 }
 
 /// The Bcc copies earlier attempts finished with (#1537 review): a retry
@@ -340,6 +354,8 @@ pub struct BuiltMessage {
     pub raw: Vec<u8>,
     /// Its Message-ID, without angle brackets.
     pub message_id: String,
+    /// The JMAP identity it is sent as (#1661), when one was chosen.
+    pub identity_id: Option<String>,
 }
 
 /// The draft's own attachments, then the forwarded message's.
@@ -396,48 +412,70 @@ pub(crate) fn build_with_calendar(
     draft: &ComposeDraft,
     calendar: Option<mailcrane_mime::CalendarPart>,
 ) -> Result<BuiltMessage, SendError> {
-    let (message, envelope, message_id) = outgoing(store, draft, calendar)?;
+    let (message, envelope, message_id, identity_id) = outgoing(store, draft, calendar)?;
     let raw = build_message(&message).map_err(build_error)?;
     Ok(BuiltMessage {
         envelope,
         raw,
         message_id,
+        identity_id,
     })
 }
 
-/// The message [`build_with_calendar`] builds, unbuilt, with its envelope
-/// and fresh Message-ID: validated, and with the account read.
+/// The message [`build_with_calendar`] builds, unbuilt, with its envelope,
+/// fresh Message-ID and the identity it is sent as: validated, and with the
+/// account read.
 fn outgoing(
     store: &Store,
     draft: &ComposeDraft,
     calendar: Option<mailcrane_mime::CalendarPart>,
-) -> Result<(OutgoingMessage, Envelope, String), SendError> {
+) -> Result<(OutgoingMessage, Envelope, String, Option<String>), SendError> {
     let recipients = validate_recipients(draft)?;
     let account = store
         .get_account(draft.account_id)
         .map_err(|_| SendError::Storage)?
         .ok_or(SendError::AccountNotFound)?
         .details;
-    let from = Address {
-        name: Some(account.display_name.trim().to_owned()).filter(|n| !n.is_empty()),
-        email: account.email.clone(),
-    };
+    // From and Reply-To from the chosen identity (#1661); the account's own
+    // address without one. Its Bcc isn't added here: compose puts it in the
+    // field, and what the field holds is sent (#1675 review).
+    let sender = identity::sender(
+        store,
+        draft.account_id,
+        &account.display_name,
+        &account.email,
+        draft.identity.as_ref(),
+    )?;
+    let from = sender.from;
     let envelope = Envelope {
-        from: account.email.clone(),
+        from: from.email.clone(),
         to: recipients.envelope(),
     };
-    let domain = account
+    let domain = from
         .email
         .rsplit_once('@')
         .map(|(_, d)| d)
         .unwrap_or_default();
     let message_id = mailcrane_mime::new_message_id(domain).map_err(|_| SendError::Internal)?;
+    // Autocrypt Level 1 "The Autocrypt Header": on every message the account sends, when From
+    // has a key of its own (#528, #1675 review). It never stops a send.
+    let autocrypt = crate::pgp::autocrypt::outgoing_header(
+        store,
+        draft.account_id,
+        &from.email,
+        crate::pgp::autocrypt::unix_now(),
+    )
+    .unwrap_or_else(|e| {
+        tracing::debug!(error = %e, "no Autocrypt header");
+        None
+    });
     let message = OutgoingMessage {
         priority: draft.priority,
         from,
         to: recipients.to,
         cc: recipients.cc,
         bcc: recipients.bcc,
+        reply_to: sender.reply_to,
         subject: draft.subject.clone(),
         body_text: draft.body_text.clone(),
         // The SMTP client doesn't negotiate 8BITMIME yet, so stay 7-bit.
@@ -449,19 +487,9 @@ fn outgoing(
         attachments: all_attachments(store, draft)?,
         rich: draft.rich.clone(),
         calendar,
-        // Autocrypt Level 1 "The Autocrypt Header": on every message the account sends, when it
-        // has a key of its own (#528). It never stops a send.
-        autocrypt: crate::pgp::autocrypt::outgoing_header(
-            store,
-            draft.account_id,
-            crate::pgp::autocrypt::unix_now(),
-        )
-        .unwrap_or_else(|e| {
-            tracing::debug!(error = %e, "no Autocrypt header");
-            None
-        }),
+        autocrypt,
     };
-    Ok((message, envelope, message_id))
+    Ok((message, envelope, message_id, sender.identity_id))
 }
 
 fn build_error(e: BuildError) -> SendError {
@@ -499,7 +527,7 @@ pub(crate) fn build_protected(
     draft: &ComposeDraft,
     now: i64,
 ) -> Result<ProtectedBuild, SendError> {
-    let (message, envelope, message_id) = outgoing(store, draft, None)?;
+    let (message, envelope, message_id, identity_id) = outgoing(store, draft, None)?;
     let mut security = crate::pgp::Security {
         sign: draft.security.sign,
         encrypt: draft.security.encrypt,
@@ -518,6 +546,7 @@ pub(crate) fn build_protected(
                 envelope,
                 raw,
                 message_id,
+                identity_id,
             },
             encrypted: false,
             bcc: Vec::new(),
@@ -545,6 +574,7 @@ pub(crate) fn build_protected(
             envelope,
             raw: protected.main,
             message_id,
+            identity_id,
         },
         encrypted: security.encrypt,
         bcc,
@@ -556,6 +586,7 @@ fn protect_error(e: crate::pgp::ProtectError) -> SendError {
     match e {
         P::MissingKeys { addresses } => SendError::MissingKeys { addresses },
         P::NoOwnKey => SendError::NoOwnKey,
+        P::NoKeyForAlias => SendError::NoKeyForAlias,
         P::Pgp(crate::pgp::PgpError::Store(_)) => SendError::Storage,
         // No error text in logs: a key error can name a fingerprint.
         P::Pgp(_) => SendError::KeyUnavailable,
@@ -641,6 +672,7 @@ pub(crate) fn prepared(transport: Transport, envelope: Envelope, message: Vec<u8
         message,
         bcc: Vec::new(),
         copies_before: CopiesBefore::default(),
+        identity_id: None,
     }
 }
 
@@ -654,6 +686,13 @@ impl PreparedSend {
     ) -> Self {
         self.bcc = bcc;
         self.copies_before = copies_before;
+        self
+    }
+
+    /// Sends it as JMAP identity `identity_id` (#1661), if that identity
+    /// still covers the envelope's From.
+    pub(crate) fn with_identity(mut self, identity_id: Option<String>) -> Self {
+        self.identity_id = identity_id;
         self
     }
 }
@@ -726,7 +765,7 @@ pub fn prepare_send(
     }
     let built = build_for_sending(store, draft)?;
     let transport = send_settings(store, secrets, draft.account_id, options)?;
-    Ok(prepared(transport, built.envelope, built.raw))
+    Ok(prepared(transport, built.envelope, built.raw).with_identity(built.identity_id))
 }
 
 /// Sends a prepared message.
@@ -766,7 +805,16 @@ pub async fn send_prepared_attempt(
         // recipient a Bcc), a JMAP server files the last copy instead, which
         // the sender can read too; an IMAP account keeps the main one itself.
         let file_in_sent = only_copies && Some(index) == last_copy;
-        match send_one_message(&prepared.transport, &envelope, message, file_in_sent).await {
+        let identity = prepared.identity_id.as_deref();
+        match send_one_message(
+            &prepared.transport,
+            &envelope,
+            message,
+            file_in_sent,
+            identity,
+        )
+        .await
+        {
             Ok(report) => {
                 rejected.extend(report.rejected);
                 filed_in_sent |= report.filed_in_sent;
@@ -802,6 +850,7 @@ pub async fn send_prepared_attempt(
             &prepared.envelope,
             prepared.message,
             true,
+            prepared.identity_id.as_deref(),
         )
         .await
     };
@@ -842,12 +891,14 @@ pub async fn send_prepared_attempt(
 }
 
 /// Sends one message over the account's transport. `file_in_sent`: a JMAP
-/// server files it in Sent (a Bcc copy isn't, #527).
+/// server files it in Sent (a Bcc copy isn't, #527). `identity`: the JMAP
+/// identity chosen for it (#1661).
 async fn send_one_message(
     transport: &Transport,
     envelope: &Envelope,
     message: Vec<u8>,
     file_in_sent: bool,
+    identity: Option<&str>,
 ) -> Result<SendReport, SendError> {
     let (config, auth) = match transport {
         Transport::Smtp { config, auth } => (config, auth),
@@ -855,7 +906,14 @@ async fn send_one_message(
             session_url,
             auth,
             config,
-        } => return send_jmap(session_url, auth, config, envelope, message, file_in_sent).await,
+        } => {
+            let jmap = JmapSend {
+                session_url,
+                auth,
+                config,
+            };
+            return send_jmap(&jmap, envelope, message, file_in_sent, identity).await;
+        }
     };
     let report = mailcrane_smtp::send(config, auth, envelope, &message)
         .await
@@ -897,37 +955,70 @@ pub async fn send(
     result
 }
 
+/// A JMAP account's session and credentials, for [`send_jmap`].
+struct JmapSend<'a> {
+    session_url: &'a str,
+    auth: &'a mailcrane_jmap::Auth,
+    config: &'a mailcrane_jmap::ClientConfig,
+}
+
+/// The identity to submit a message from `from` with (RFC 8621 §7.5):
+/// `chosen` if the server still has it and it covers `from` (its address,
+/// or a `*@domain` it is under), else the identity with that exact
+/// address, else a wildcard one. `None` when none covers it: never a pair
+/// the server would refuse with `forbiddenFrom` (#1661).
+pub(crate) fn submission_identity<'a>(
+    identities: &'a [mailcrane_jmap::Identity],
+    chosen: Option<&str>,
+    from: &str,
+) -> Option<&'a mailcrane_jmap::Identity> {
+    chosen
+        .and_then(|id| {
+            identities
+                .iter()
+                .find(|i| i.id == id && identity::identity_covers(&i.email, from))
+        })
+        .or_else(|| {
+            identities
+                .iter()
+                .find(|i| i.email.eq_ignore_ascii_case(from))
+        })
+        .or_else(|| {
+            identities
+                .iter()
+                .find(|i| identity::wildcard_matches(&i.email, from))
+        })
+}
+
 /// Sends over JMAP (RFC 8621 §7): imports the message, submits it with the
 /// identity for the sender, and has the server move it from Drafts to Sent
 /// on success, so no separate Sent copy is needed. RFC 8621 §2 doesn't
 /// require a Sent mailbox; without one the imported copy is destroyed once
 /// the submission succeeds (#276).
 async fn send_jmap(
-    session_url: &str,
-    auth: &mailcrane_jmap::Auth,
-    config: &mailcrane_jmap::ClientConfig,
+    jmap: &JmapSend<'_>,
     envelope: &Envelope,
     raw: Vec<u8>,
     file_in_sent: bool,
+    chosen: Option<&str>,
 ) -> Result<SendReport, SendError> {
+    let JmapSend {
+        session_url,
+        auth,
+        config,
+    } = *jmap;
     let session = mailcrane_jmap::discover(session_url, auth, config)
         .await
         .map_err(map_jmap)?;
+    // Read again at every send, so an identity removed since the last sync
+    // is never submitted (#1661, criterion 7).
     let identities = mailcrane_jmap::get_identities(&session, auth, config)
         .await
         .map_err(map_jmap)?;
-    // The identity for the sender (RFC 8621 §6): the exact address, or a
-    // wildcard `*@domain` identity. Without one the server would refuse
-    // (`forbiddenFrom`), so say so clearly instead of trying another.
-    let identity = identities
-        .iter()
-        .find(|i| i.email.eq_ignore_ascii_case(&envelope.from))
-        .or_else(|| {
-            identities
-                .iter()
-                .find(|i| wildcard_matches(&i.email, &envelope.from))
-        })
-        .ok_or(SendError::InvalidSender)?;
+    // Without one the server would refuse (`forbiddenFrom`), so say so
+    // clearly instead of trying another.
+    let identity =
+        submission_identity(&identities, chosen, &envelope.from).ok_or(SendError::InvalidSender)?;
     let (_, mailboxes) = mailcrane_jmap::get_mailboxes(&session, auth, config)
         .await
         .map_err(map_jmap)?;
@@ -965,16 +1056,6 @@ async fn send_jmap(
         rejected: Vec::new(),
         filed_in_sent,
     })
-}
-
-/// Whether identity address `pattern` is `*@domain` and `address` is at that domain.
-fn wildcard_matches(pattern: &str, address: &str) -> bool {
-    let Some(domain) = pattern.strip_prefix("*@") else {
-        return false;
-    };
-    address
-        .rsplit_once('@')
-        .is_some_and(|(local, d)| !local.is_empty() && d.eq_ignore_ascii_case(domain))
 }
 
 pub(crate) fn map_jmap(err: mailcrane_jmap::JmapError) -> SendError {
@@ -1030,6 +1111,7 @@ mod tests {
             attachments: Vec::new(),
             forward_attachments_of: None,
             rich: None,
+            identity: None,
         }
     }
 
