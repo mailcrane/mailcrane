@@ -11,6 +11,9 @@
     <string name="colour_flags_more">+%1$d</string>
     <!-- TalkBack, in a message row's description, e.g. "Colour flags: Work, To do." -->
     <string name="message_a11y_colour_flags">Colour flags: %1$s.</string>
+    <!-- #1420: TalkBack, in a row of All inboxes (or search across every account), e.g. "Account ana@example.org.".
+         %1$s is the email address of the account the message is in. -->
+    <string name="message_a11y_account">Account %1$s.</string>
     <string name="colour_flags_title">Colour flags</string>
     <!-- The menu item and the selection bar's button that open the sheet. -->
     <string name="colour_flags_action">Colour flags…</string>

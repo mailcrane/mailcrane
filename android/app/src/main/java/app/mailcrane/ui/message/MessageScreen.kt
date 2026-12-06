@@ -1012,13 +1012,18 @@ private fun PlainBody(
     }
 }
 
+/**
+ * The open message's attachments: tapping a row opens the file, its Save button saves a copy. Each Save button's
+ * spoken name says which file it saves, "Save agenda.pdf", while it shows just "Save" (#1437).
+ */
 @Composable
-private fun Attachments(
+internal fun Attachments(
     attachments: List<AttachmentInfo>,
     onOpen: (AttachmentInfo) -> Unit,
     onSave: (AttachmentInfo) -> Unit,
 ) {
     val context = LocalContext.current
+    val openLabel = stringResource(R.string.attachment_open_action)
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
@@ -1027,9 +1032,16 @@ private fun Attachments(
             modifier = Modifier.semantics { heading() },
         )
         attachments.forEach { a ->
+            // The name the row shows; the Save button names the same file, the whole name, never cut.
+            val shownName = a.name.ifBlank { stringResource(R.string.message_attachment_unnamed) }
+            val saveName = stringResource(R.string.attachment_save_named, shownName)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().clickable { onOpen(a) }.testTag("attachment"),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(onClickLabel = openLabel) { onOpen(a) }
+                        .testTag("attachment"),
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_mc_attach),
@@ -1039,7 +1051,7 @@ private fun Attachments(
                 )
                 Column(Modifier.padding(start = 12.dp).weight(1f)) {
                     Text(
-                        text = a.name.ifBlank { stringResource(R.string.message_attachment_unnamed) },
+                        text = shownName,
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(
@@ -1048,7 +1060,11 @@ private fun Attachments(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                TextButton(onClick = { onSave(a) }) { Text(stringResource(R.string.attachment_save)) }
+                // Its spoken name starts with the visible "Save", so voice access still finds it.
+                TextButton(
+                    onClick = { onSave(a) },
+                    modifier = Modifier.semantics { contentDescription = saveName },
+                ) { Text(stringResource(R.string.attachment_save)) }
             }
         }
     }

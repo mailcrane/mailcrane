@@ -21,4 +21,10 @@
     <!-- #1361: what TalkBack says the header toggle's state is. -->
     <string name="message_header_details_expanded">Expanded</string>
     <string name="message_header_details_collapsed">Collapsed</string>
+    <!-- #1437: what TalkBack calls an attachment's Save button, which shows only "Save". %1$s is the file's name
+         as the row shows it ("Unnamed file" when it has none). Keep it starting with the button's visible text,
+         so voice access still finds it by that text. -->
+    <string name="attachment_save_named">Save %1$s</string>
+    <!-- #1437: TalkBack's hint for tapping an attachment's row, "Double-tap to open". -->
+    <string name="attachment_open_action">Open</string>
 </resources>
