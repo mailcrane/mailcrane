@@ -170,7 +170,12 @@ class ServerSettingsEditTest {
         vm.save()
         assertFalse(vm.state.value.confirmingNewServer)
         assertEquals("secret", servers.calls.single().password)
-        assertEquals("mail.example.net", servers.calls.single().outgoing.host)
+        assertEquals(
+            "mail.example.net",
+            servers.calls
+                .single()
+                .outgoing.host,
+        )
     }
 
     @Test
@@ -181,7 +186,12 @@ class ServerSettingsEditTest {
         vm.save()
         assertFalse(vm.state.value.confirmingNewServer)
         assertNull(servers.calls.single().password)
-        assertEquals("IMAP.Example.com.", servers.calls.single().incoming.host)
+        assertEquals(
+            "IMAP.Example.com.",
+            servers.calls
+                .single()
+                .incoming.host,
+        )
     }
 
     @Test
@@ -201,7 +211,12 @@ class ServerSettingsEditTest {
 
         vm.save()
         vm.confirmNewServer()
-        assertEquals("imap.example.net", servers.calls.single().incoming.host)
+        assertEquals(
+            "imap.example.net",
+            servers.calls
+                .single()
+                .incoming.host,
+        )
         assertEquals("secret", servers.calls.single().password)
         assertTrue(vm.state.value.saved)
     }
@@ -212,10 +227,14 @@ class ServerSettingsEditTest {
             listOf(
                 AddAccountException.CannotConnect(MailServer.IMAP) to
                     SetupError(SetupFailure.CANNOT_CONNECT, MailServer.IMAP),
-                AddAccountException.TlsFailure(MailServer.SMTP) to SetupError(SetupFailure.TLS_FAILURE, MailServer.SMTP),
+                AddAccountException.TlsFailure(
+                    MailServer.SMTP,
+                ) to SetupError(SetupFailure.TLS_FAILURE, MailServer.SMTP),
                 AddAccountException.StartTlsNotOffered(MailServer.IMAP) to
                     SetupError(SetupFailure.STARTTLS_NOT_OFFERED, MailServer.IMAP),
-                AddAccountException.AuthFailed(MailServer.SMTP) to SetupError(SetupFailure.AUTH_FAILED, MailServer.SMTP),
+                AddAccountException.AuthFailed(
+                    MailServer.SMTP,
+                ) to SetupError(SetupFailure.AUTH_FAILED, MailServer.SMTP),
                 AddAccountException.Timeout(MailServer.IMAP) to SetupError(SetupFailure.TIMEOUT, MailServer.IMAP),
                 AddAccountException.SaveFailed() to SetupError(SetupFailure.SAVE_FAILED),
             )
@@ -235,11 +254,17 @@ class ServerSettingsEditTest {
 
     @Test
     fun fieldErrorsFromTheCoreShowOnTheirFields() {
-        servers.failure = AddAccountException.Invalid(listOf(FieldError(Field.SMTP_PORT, FieldProblem.PORT_OUT_OF_RANGE)))
+        servers.failure =
+            AddAccountException.Invalid(listOf(FieldError(Field.SMTP_PORT, FieldProblem.PORT_OUT_OF_RANGE)))
         val vm = editor()
         vm.onSmtpPortChange("")
         vm.save()
-        assertEquals(0u, servers.calls.single().outgoing.port)
+        assertEquals(
+            0u,
+            servers.calls
+                .single()
+                .outgoing.port,
+        )
         assertEquals(FieldProblem.PORT_OUT_OF_RANGE, vm.state.value.fieldErrors[Field.SMTP_PORT])
         assertNull(vm.state.value.error)
         assertFalse(vm.state.value.saved)
