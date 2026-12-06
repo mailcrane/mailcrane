@@ -271,11 +271,12 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
 
 /// `font-size` or `font` set to a global keyword (#1748 review): the
 /// parent's size (`None`) for `inherit`, and for `unset` and `revert` too, as
-/// the size is inherited; `medium` for `initial`. The outer `None`: not a
+/// the size is inherited, and for `math`, outside MathML; `medium` for
+/// `initial`. The outer `None`: not a
 /// global keyword.
 fn font_global(value: &str) -> Option<Option<FontSize>> {
     match value {
-        "inherit" | "unset" | "revert" | "revert-layer" => Some(None),
+        "inherit" | "unset" | "revert" | "revert-layer" | "math" => Some(None),
         "initial" => Some(Some(FontSize::Px(DEFAULT_FONT_PX))),
         _ => None,
     }
@@ -747,6 +748,9 @@ const RESERVED_FAMILY_WORDS: &[&str] = &[
 ];
 
 /// The generic families (CSS Fonts 4 §2.1.1), a name only on their own.
+///
+/// The ones Blink reads as generic (Android's WebView shows the mail):
+/// `ui-serif`, `emoji`, `fangsong` and the like are ordinary names there.
 const GENERIC_FAMILIES: &[&str] = &[
     "serif",
     "sans-serif",
@@ -754,28 +758,26 @@ const GENERIC_FAMILIES: &[&str] = &[
     "fantasy",
     "monospace",
     "system-ui",
-    "emoji",
     "math",
-    "fangsong",
-    "ui-serif",
-    "ui-sans-serif",
-    "ui-monospace",
-    "ui-rounded",
+    "-webkit-body",
+    "-webkit-pictograph",
 ];
 
-/// An unquoted family name a browser keeps: one or more identifiers, none
-/// reserved, and a generic family only as the whole name (`serif`, not
-/// `serif a`).
+/// An unquoted family name a browser keeps, as Blink reads it: one or more
+/// identifiers; a reserved word not as the whole name (`inherit`, but `a
+/// inherit` is a name), and a generic family not as the first word of a
+/// longer one (`serif a`: the generic is read, then `a` is left over).
 fn family_words(words: &[Component]) -> bool {
-    let one = words.len() == 1;
-    !words.is_empty()
-        && words.iter().all(|w| match w {
-            Component::Ident(s) => {
-                let is = |list: &[&str]| list.iter().any(|k| s.eq_ignore_ascii_case(k));
-                !is(RESERVED_FAMILY_WORDS) && (one || !is(GENERIC_FAMILIES))
-            }
-            _ => false,
-        })
+    let is = |w: &Component, list: &[&str]| match w {
+        Component::Ident(s) => list.iter().any(|k| s.eq_ignore_ascii_case(k)),
+        _ => false,
+    };
+    let allowed = match words {
+        [] => false,
+        [one] => !is(one, RESERVED_FAMILY_WORDS),
+        [first, ..] => !is(first, GENERIC_FAMILIES),
+    };
+    allowed && words.iter().all(|w| matches!(w, Component::Ident(_)))
 }
 
 /// The system fonts, which set `font` whole (the line height to `normal`).
@@ -2452,9 +2454,9 @@ mod tests {
             &[("p", "line-height:20000px;font:16px unset, serif")],
             &[("p", "line-height:20000px;font:16px a, revert-layer")],
             &[("p", "line-height:20000px;font:16px default")],
-            &[("p", "line-height:20000px;font:16px a Inherit")],
+            &[("p", "line-height:20000px;font:16px INHERIT")],
+            &[("p", "line-height:20000px;font:16px -webkit-body a")],
             &[("p", "line-height:20000px;font:16px serif a")],
-            &[("p", "line-height:20000px;font:16px a monospace")],
             // The review's case: the span's line height is 104 x 100px.
             &[
                 ("p", "line-height:104;font:16px inherit"),
@@ -2486,6 +2488,13 @@ mod tests {
             &[("p", "line-height:20000px;font:16px 'serif a'")],
             &[("p", "line-height:20000px;font:16px a, serif")],
             &[("p", "line-height:20000px;font:16px monospace")],
+            // A reserved word in a longer name, a generic after the first
+            // word, or a word Blink doesn't read as a generic: one name.
+            &[("p", "line-height:20000px;font:16px a Inherit")],
+            &[("p", "line-height:20000px;font:16px a default")],
+            &[("p", "line-height:20000px;font:16px a monospace")],
+            &[("p", "line-height:20000px;font:16px ui-serif a")],
+            &[("p", "line-height:20000px;font:16px emoji a")],
         ] {
             if visible(html, "x") != "x" {
                 wrong.push(format!("hidden {html:?}"));
@@ -2507,6 +2516,8 @@ mod tests {
             "font-size:16px;font-size:unset;padding-left:104em",
             "font-size:16px;font-size:revert;padding-left:104em",
             "font:16px a;font:unset;padding-left:104em",
+            // `math` outside MathML is the parent's size too.
+            "font-size:16px;font-size:math;padding-left:104em",
         ] {
             if !visible(&[big, ("p", p)], "x").is_empty() {
                 wrong.push(format!("shown {p:?}"));
