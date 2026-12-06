@@ -86,7 +86,10 @@ class ReaderTopBarWidthTest {
             attachments = emptyList(),
         )
 
-    /** Every action on: Snooze, Colour flags, Create rule, Mark as read (the message is unread) and folders to move to. */
+    /**
+     * Every action on: Snooze, Colour flags, Create rule, Share, Print, Mark as read (the message is unread) and folders
+     * to move to.
+     */
     private val everything =
         MessageActions(
             onArchive = { calls += "archive" },
@@ -98,6 +101,8 @@ class ReaderTopBarWidthTest {
             onSnooze = { calls += "snooze" },
             onCreateRule = { calls += "rule" },
             onColourFlags = { calls += "colours" },
+            onShare = { calls += "share" },
+            onPrint = { calls += "print" },
         )
 
     /** The reader in a box [width] wide, at [fontScale]: the bar measures its own width. */
@@ -193,6 +198,8 @@ class ReaderTopBarWidthTest {
                 R.string.message_snooze to "snooze",
                 R.string.colour_flags_action to "colours",
                 R.string.rules_create_from_message to "rule",
+                R.string.message_share to "share",
+                R.string.message_print to "print",
             )
         for ((label, call) in expected) {
             calls.clear()
@@ -253,6 +260,25 @@ class ReaderTopBarWidthTest {
         compose.onNodeWithContentDescription(more).performClick()
         compose.onNodeWithText(text(R.string.colour_flags_action)).performClick()
         assertEquals(listOf("colours"), calls)
+    }
+
+    /** #1407: Share and Print are in More, with no folder to move to; each is there only when the screen gives it. */
+    @Test
+    fun shareAndPrintAreInMoreWhenGiven() {
+        showActions(411.dp, MessageActions(onPrint = { calls += "print" }))
+        compose.onNodeWithContentDescription(more).performClick()
+        compose.onNodeWithText(text(R.string.message_share)).assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.message_print)).performClick()
+        assertEquals(listOf("print"), calls)
+    }
+
+    /** #1407: a body not yet downloaded gives neither, so More has nothing of theirs. */
+    @Test
+    fun noShareOrPrintWithoutThem() {
+        showActions(411.dp, MessageActions(onColourFlags = {}))
+        compose.onNodeWithContentDescription(more).performClick()
+        compose.onNodeWithText(text(R.string.message_share)).assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.message_print)).assertDoesNotExist()
     }
 
     @Test
