@@ -129,7 +129,8 @@ sealed interface MessageEffect {
      * Print [document], the core's print document (#1407), in a job named after [subject]. [allowRemote] is what the
      * reader allowed when it was asked for (one-off or a trusted sender), so the print loads the same images the
      * reader shows. [inlineParts] are message [messageId]'s `cid:` images as read then, so leaving the message
-     * while the print loads doesn't blank them (see [MessageViewModel.printInlinePart]).
+     * while the print loads doesn't blank them; [generation] is the reader's visit Print was tapped in, which an
+     * image read alone must still be in (see [MessageViewModel.printInlinePart]).
      */
     data class Print(
         val document: String,
@@ -137,6 +138,7 @@ sealed interface MessageEffect {
         val allowRemote: Boolean,
         val messageId: Long,
         val inlineParts: Map<String, InlinePart?>?,
+        val generation: Int = 0,
     ) : MessageEffect
 }
 
@@ -569,6 +571,7 @@ class MessageViewModel
             val id = messageId
             // One at a time: a second tap while the core reads doesn't open a second sheet.
             if (!sharing.compareAndSet(false, true)) return
+            val generation = openGeneration.get()
             viewModelScope.launch {
                 val shared =
                     try {
@@ -576,9 +579,12 @@ class MessageViewModel
                     } catch (_: SyncFailure) {
                         null
                     } finally {
-                        // Free before the sheet is asked for: a tap once it's shown opens it again.
-                        sharing.set(false)
+                        // Free before the sheet is asked for: a tap once it's shown opens it again. Left for good,
+                        // onHidden freed it already, and a tap on the next visit may hold it now.
+                        if (generation == openGeneration.get()) sharing.set(false)
                     } ?: return@launch
+                // Left for good while the core read (#1407 review): the sheet doesn't open by itself on a later visit.
+                if (generation != openGeneration.get()) return@launch
                 effects.post(MessageEffect.Share(shared.subject, shared.text))
             }
         }
@@ -591,10 +597,14 @@ class MessageViewModel
             val ready = _state.value as? MessageState.Ready ?: return
             val id = messageId
             if (!printing.compareAndSet(false, true)) return
+            val generation = openGeneration.get()
             viewModelScope.launch {
                 val print =
                     try {
                         val document = core.printDocument(id, ready.remoteAllowed, labels) ?: return@launch
+                        // Left for good, or closed, while the core built it: no read after the close, which for an
+                        // OpenPGP message would decrypt it again and keep it open with no view showing it (#1514).
+                        if (generation != openGeneration.get() || inlineClosed) return@launch
                         val parts =
                             try {
                                 withContext(Dispatchers.IO) { core.inlineParts(id) }
@@ -603,29 +613,38 @@ class MessageViewModel
                             }
                         // The core loads a trusted sender's images itself (`print_document`), so the web view must too.
                         val remote = ready.remoteAllowed || ready.message.imagesAllowed
-                        MessageEffect.Print(document, ready.message.subject, remote, id, parts)
+                        MessageEffect.Print(document, ready.message.subject, remote, id, parts, generation)
                     } catch (_: SyncFailure) {
                         return@launch
                     } finally {
-                        // Free before the job is asked for: a tap once the dialog is shown prints again.
-                        printing.set(false)
+                        // Free before the job is asked for: a tap once the dialog is shown prints again. Left for good,
+                        // onHidden freed it already, and a tap on the next visit may hold it now.
+                        if (generation == openGeneration.get()) printing.set(false)
                     }
+                // Left for good while the core read (#1407 review): no print dialog by itself on a later visit.
+                if (generation != openGeneration.get()) return@launch
                 effects.post(print)
             }
         }
 
         /**
-         * A `cid:` image for [print]'s web view (#1407 review): from the parts read when Print was tapped, or read
-         * alone when it was left out for its size. Not tied to the open message, so it still answers once the
-         * message is closed. Called on the web view's thread.
+         * A `cid:` image for [print]'s web view (#1407 review): from the parts read when Print was tapped, so it still
+         * answers once the message is closed. One left out for its size, or every one when that read failed, is read
+         * alone, but only while the message is open in the visit Print came from (a rotation keeps it): after the
+         * close, reading would decrypt an OpenPGP message again and keep it open with no view showing it (#1514).
+         * Called on the web view's thread.
          */
         fun printInlinePart(
             print: MessageEffect.Print,
             contentId: String,
         ): InlinePart? {
-            val parts = print.inlineParts ?: return null
-            if (contentId !in parts) return null
-            return parts[contentId] ?: try {
+            val parts = print.inlineParts
+            if (parts != null) {
+                if (contentId !in parts) return null
+                parts[contentId]?.let { return it }
+            }
+            if (inlineClosed || messageId != print.messageId || openGeneration.get() != print.generation) return null
+            return try {
                 core.inlinePart(print.messageId, contentId)
             } catch (_: SyncFailure) {
                 null
@@ -1118,6 +1137,9 @@ class MessageViewModel
                 // state; a rotation keeps both (#1547 review).
                 openGeneration.incrementAndGet()
                 openingAttachment.set(false)
+                // A Share or Print still reading drops its answer (#1407 review): the next visit's tap works.
+                sharing.set(false)
+                printing.set(false)
                 cancelOpen()
             }
             // Left with "Delete for good?" up: the question goes with the screen (#1088 review).

@@ -3,6 +3,7 @@ package app.mailcrane.ui.message
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Color
 import android.os.Build
@@ -63,15 +64,24 @@ internal fun shareMessage(
     chooserTitle: String,
 ) {
     val intent = shareIntent(subject, text, chooserTitle)
-    if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val activity = context.findActivity()
+    if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     try {
-        context.startActivity(intent)
+        (activity ?: context).startActivity(intent)
     } catch (_: ActivityNotFoundException) {
         // No app takes text; nothing to do.
     } catch (_: RuntimeException) {
         // The system refused the intent: nothing was shared, and the reader stays open.
     }
 }
+
+/** The activity under [this] context, through any theme or locale wrapper (#1407 review); null when there is none. */
+private tailrec fun Context.findActivity(): Activity? =
+    when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }
 
 /** The web views a print is loading or printing from, kept until their job ends (main thread only). */
 private val printing = mutableSetOf<WebView>()
@@ -80,7 +90,8 @@ private val printing = mutableSetOf<WebView>()
  * Prints [document], the core's print document (#1407), as job [jobName]. It loads in an off-screen web view locked
  * down like the reader's (remote content only when [allowRemote], `cid:` images from [inlinePart], no links), on a
  * white page whatever the theme; once loaded, [startJob] hands it to the system's print dialog. [context] is the
- * activity: the print dialog needs one. The web view is kept until the job ends; a rotation recreates the activity,
+ * activity, or a context wrapping it: the print dialog needs the activity itself, so the web view is made with that
+ * (#1407 review). The web view is kept until the job ends; a rotation recreates the activity,
  * and a print still loading then is dropped with it (#1407 review: else the web view, and the activity it holds,
  * would stay in [printing] for good). Returns the web view, for tests.
  */
@@ -92,12 +103,13 @@ internal fun printMessage(
     inlinePart: (contentId: String) -> InlinePart?,
     startJob: (WebView, String) -> Unit = ::startPrintJob,
 ): WebView {
-    val view = WebView(context)
+    val activity = context.findActivity()
+    val view = WebView(activity ?: context)
     lockDown(view, allowRemote)
     // Printed on paper: never darkened.
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) view.settings.isAlgorithmicDarkeningAllowed = false
     view.setBackgroundColor(Color.WHITE)
-    val owner = context as? LifecycleOwner
+    val owner = activity as? LifecycleOwner
     val dropIfLoading =
         LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_DESTROY) release(view)
@@ -127,7 +139,7 @@ internal fun startPrintJob(
     jobName: String,
 ) {
     val manager = view.context.getSystemService(PrintManager::class.java)
-    if (manager == null || (view.context as? Activity)?.isDestroyed == true) {
+    if (manager == null || view.context.findActivity()?.isDestroyed == true) {
         release(view)
         return
     }

@@ -131,8 +131,9 @@ interface MessageCore {
     ): InlinePart?
 
     /**
-     * The subject and plain text the reader's Share sends (#1407): the core cleans and cuts them. Null when the body
-     * isn't downloaded or the message is gone. Opens the message as the reader does. @throws SyncFailure
+     * The subject and the text the reader shows, for the reader's Share (#1407): the core cleans and cuts them. Null
+     * when the body isn't downloaded or the message is gone. An OpenPGP message is decrypted through the core's opened
+     * copy, as the reader's open does, but records no gossip keys: the reader's open did that. @throws SyncFailure
      */
     suspend fun shareText(messageId: Long): ShareText? = null
 

@@ -72,6 +72,53 @@ fn share_text_of_html_is_its_visible_text() {
     assert!(!text.contains('<') && !text.contains("alert"), "{text:?}");
 }
 
+/// A message with both parts shares the HTML part's text, the one the reader
+/// shows, not a `text/plain` alternative that says something else (#1407
+/// review, as the snippet since #1277).
+#[test]
+fn share_text_of_both_parts_is_the_html_parts_text() {
+    let (_dir, path, folder) = setup();
+    let id = with_body(
+        &path,
+        folder,
+        1,
+        &fixture("mime", "placeholder-plain-part.eml"),
+    );
+    let text = share(&path, id).text;
+    assert!(text.contains("Hi Bob, your order has shipped."), "{text:?}");
+    assert!(!text.contains("MailBody"), "{text:?}");
+}
+
+/// An HTML part with no text (one image and padding) shares the plain part instead.
+#[test]
+fn share_text_of_an_html_part_without_text_is_the_plain_part() {
+    let (_dir, path, folder) = setup();
+    let id = with_body(
+        &path,
+        folder,
+        1,
+        &fixture("mime", "placeholder-image-only-html.eml"),
+    );
+    assert_eq!(
+        share(&path, id).text.trim(),
+        "Our winter sale starts today."
+    );
+}
+
+/// A right-to-left message prints from the right: its text and header values
+/// take their direction from their own words.
+#[test]
+fn print_lets_right_to_left_text_set_its_direction() {
+    let (_dir, path, folder) = setup();
+    let raw = "From: ana@example.org\r\nSubject: \u{05e9}\u{05dc}\u{05d5}\u{05dd}\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\u{05e9}\u{05dc}\u{05d5}\u{05dd}\r\n";
+    let id = with_body(&path, folder, 1, raw.as_bytes());
+    let doc = print(&path, id, false);
+    assert!(doc.contains("<pre dir=\"auto\">"), "{doc}");
+    assert!(doc.contains("<td dir=\"auto\""), "{doc}");
+    assert!(doc.contains("text-align:start") && !doc.contains("text-align:left"));
+}
+
 /// A plain part holding an HTML document shares its text too (`readable_text`, #1246).
 #[test]
 fn share_text_of_a_plain_part_holding_html_has_no_tags() {
@@ -276,7 +323,7 @@ fn print_of_plain_text_is_escaped_in_a_pre() {
     let id = with_body(&path, folder, 1, raw);
     let doc = print(&path, id, false);
     assert!(
-        doc.contains("<pre>&lt;script&gt;x&lt;/script&gt; &amp; 1 &lt; 2"),
+        doc.contains("<pre dir=\"auto\">&lt;script&gt;x&lt;/script&gt; &amp; 1 &lt; 2"),
         "{doc}"
     );
     assert!(!doc.contains("<script>"));
@@ -291,6 +338,6 @@ fn print_of_an_empty_body_is_the_header() {
     let id = with_body(&path, folder, 1, raw);
     let doc = print(&path, id, false);
     assert!(doc.contains("Message 1"));
-    assert!(!doc.contains("<pre>"));
+    assert!(!doc.contains("<pre"));
     assert_eq!(share(&path, id).text, "");
 }

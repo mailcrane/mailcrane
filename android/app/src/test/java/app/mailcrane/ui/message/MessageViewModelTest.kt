@@ -1124,12 +1124,18 @@ class MessageViewModelTest {
             vm.print(LABELS)
             assertEquals("print($ID, remote=false)", core.calls.last())
             assertEquals(LABELS, core.printLabels)
-            assertEquals(MessageEffect.Print("<html>print</html>", "Hi", false, ID, null), vm.effects.first())
+            assertEquals(
+                MessageEffect.Print("<html>print</html>", "Hi", false, ID, null),
+                (vm.effects.first() as MessageEffect.Print).copy(generation = 0),
+            )
 
             vm.loadRemoteImages()
             vm.print(LABELS)
             assertEquals("print($ID, remote=true)", core.calls.last())
-            assertEquals(MessageEffect.Print("<html>print</html>", "Hi", true, ID, null), vm.effects.first())
+            assertEquals(
+                MessageEffect.Print("<html>print</html>", "Hi", true, ID, null),
+                (vm.effects.first() as MessageEffect.Print).copy(generation = 0),
+            )
         }
 
     /**
@@ -1149,7 +1155,7 @@ class MessageViewModelTest {
 
     /**
      * #1407 review: the print's `cid:` images come from the parts read when Print was tapped, so they still answer
-     * once the message is closed; a part left out for its size is read alone.
+     * once the message is closed; a part left out for its size is read alone while the message is open.
      */
     @Test
     fun printInlinePartsOutliveTheOpenMessage() =
@@ -1162,10 +1168,124 @@ class MessageViewModelTest {
             val vm = messageViewModel(core)
             vm.print(LABELS)
             val print = vm.effects.first() as MessageEffect.Print
+            assertEquals(big, vm.printInlinePart(print, "big"))
             vm.closeDecryptedAttachments(release = {}, delete = {})
             assertEquals(logo, vm.printInlinePart(print, "logo"))
-            assertEquals(big, vm.printInlinePart(print, "big"))
             assertNull(vm.printInlinePart(print, "other"))
+        }
+
+    /**
+     * #1407 review: once the message is closed, a part left out for its size isn't read alone: for an OpenPGP message
+     * that would decrypt it again and keep it open with no view showing it (#1514).
+     */
+    @Test
+    fun printReadsNoLeftOutPartOnceClosed() =
+        runTest {
+            val core = FakeMessageCore()
+            core.parts[ID] = mapOf("big" to null)
+            core.large[ID] = mapOf("big" to InlinePart("image/png", byteArrayOf(2)))
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.printInlinePart(print, "big"))
+            assertTrue("nothing read alone after the close", core.singleReads.isEmpty())
+        }
+
+    /** #1407 review: when reading the parts failed, each image is read alone, but only while the message is open. */
+    @Test
+    fun printReadsEachImageAloneWhenThePartsReadFailed() =
+        runTest {
+            val logo = InlinePart("image/png", byteArrayOf(1))
+            val core = FakeMessageCore()
+            core.large[ID] = mapOf("logo" to logo)
+            core.inlineFailure = SyncErrorKind.STORAGE
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            assertNull(print.inlineParts)
+            assertEquals(logo, vm.printInlinePart(print, "logo"))
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.printInlinePart(print, "logo"))
+            assertEquals(listOf("logo"), core.singleReads.toList())
+        }
+
+    /** #1407 review: a Share or Print the core answers after the reader was left for good doesn't pop up later. */
+    @Test
+    fun aLateShareOrPrintAfterLeavingIsDropped() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.print(LABELS)
+            vm.onHidden()
+            core.shared = ShareText("Late", "late")
+            core.printed = "<html>late</html>"
+            gate.complete(Unit)
+            // The next visit's taps work, and show their own answers, not the late ones.
+            core.sharePrintGate = null
+            core.shared = ShareText("Hi", "Hello")
+            core.printed = "<html>next</html>"
+            assertTrue(
+                "nothing late was shown",
+                vm.effects.items.value
+                    .isEmpty(),
+            )
+            assertTrue("the late print read no images", core.inlineReads.isEmpty())
+            vm.share()
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            vm.print(LABELS)
+            assertEquals("<html>next</html>", (vm.effects.first() as MessageEffect.Print).document)
+        }
+
+    /** #1407 review: leaving while the core reads frees Share and Print at once, so the next visit's tap works. */
+    @Test
+    fun leavingFreesShareAndPrintForTheNextVisit() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.print(LABELS)
+            vm.onHidden()
+            core.sharePrintGate = null
+            vm.share()
+            vm.print(LABELS)
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+            assertEquals(2, core.calls.count { it.startsWith("print(") })
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            gate.complete(Unit)
+        }
+
+    /** #1407 review: a rotation keeps the message open, so a left-out image is still read alone for the print. */
+    @Test
+    fun printReadsALeftOutPartAfterARotation() =
+        runTest {
+            val big = InlinePart("image/png", byteArrayOf(2))
+            val core = FakeMessageCore()
+            core.parts[ID] = mapOf("big" to null)
+            core.large[ID] = mapOf("big" to big)
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.onHidden(leftForGood = false)
+            vm.closeDecryptedAttachments(keepOpened = true, release = {}, delete = {})
+            vm.onShown()
+            assertEquals(big, vm.printInlinePart(print, "big"))
+        }
+
+    /** #1407 review: a rotation isn't leaving: the answer still shows. */
+    @Test
+    fun aShareAnsweredAcrossARotationStillShows() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.onHidden(leftForGood = false)
+            gate.complete(Unit)
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
         }
 
     /** #1407 review: a second tap while the core reads opens no second sheet or print job. */
