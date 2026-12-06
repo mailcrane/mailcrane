@@ -179,46 +179,60 @@ pub(crate) fn is_default_ignorable(c: char) -> bool {
     )
 }
 
-/// [`display_line`] for a value that is shown but should hold no hidden
-/// text at all, a harvested address or a MIME type (#1696 review): it also
-/// drops every control character (C0 and C1, after CR, LF and NUL became
-/// spaces), the line and paragraph separators U+2028 and U+2029, anything
+/// Whether [`display_bare`] drops `c`: a control character (C0 and C1),
+/// the line and paragraph separators U+2028 and U+2029, anything
 /// [`mailcrane_mime::is_invisible`] and every default-ignorable code point
 /// ([`is_default_ignorable`]).
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}')
+        || mailcrane_mime::is_invisible(c)
+        || is_default_ignorable(c)
+}
+
+/// [`display_line`] for a value that is shown but should hold no hidden
+/// text at all, a harvested address or a MIME type (#1696 review): CR, LF
+/// and NUL become spaces, every other [`is_hidden`] character is dropped,
+/// and the result is trimmed. The hidden characters go before the
+/// [`MAX_TEXT_CHARS`] cut and the trim, so padding can't push the real
+/// value out of what's shown.
 pub(crate) fn display_bare(text: &str) -> String {
-    display_line(text)
+    let kept: String = text
         .chars()
-        .filter(|&c| {
-            !(c.is_control()
-                || matches!(c, '\u{2028}' | '\u{2029}')
-                || mailcrane_mime::is_invisible(c)
-                || is_default_ignorable(c))
+        .filter_map(|c| {
+            if matches!(c, '\r' | '\n' | '\0') {
+                Some(' ')
+            } else if is_hidden(c) {
+                None
+            } else {
+                Some(c)
+            }
         })
-        .collect()
+        .collect();
+    display_line(kept.trim()).trim().to_owned()
 }
 
 /// A part's MIME type as the reader shows it next to its size: the
-/// sender's Content-Type through [`display_bare`] (#1696), trimmed. The app
+/// sender's Content-Type through [`display_bare`] (#1696). The app
 /// also reads this value to pick an opener and to flag risky files
 /// (`attachmentAsksFirst`), so the type is kept as the sender wrote it, less
 /// the hidden characters, even when it isn't a `type/subtype` pair:
 /// `x-javascript` stays `x-javascript` and still asks before opening, and
 /// `application/java<RLO>script` becomes `application/javascript`. Only when
-/// cleaning removed something and nothing is left (a type that only held
-/// controls) does it show as `application/octet-stream`, as a part with no
-/// type does. An empty or blank type comes back empty.
+/// the type held something hidden besides blanks and nothing else is left
+/// does it show as `application/octet-stream`, as a part with no type does.
+/// An empty type, or one of blanks only (spaces, tabs, line breaks), comes
+/// back empty.
 fn display_mime_type(mime_type: &str) -> String {
-    if mime_type.is_empty() {
-        return String::new();
-    }
-    let cleaned = display_bare(mime_type);
-    let shown = cleaned.trim();
+    let shown = display_bare(mime_type);
     if !shown.is_empty() {
-        shown.to_owned()
-    } else if cleaned.chars().count() < mime_type.chars().count() {
+        shown
+    } else if mime_type
+        .chars()
+        .any(|c| !c.is_whitespace() && is_hidden(c))
+    {
         "application/octet-stream".to_owned()
     } else {
-        // Only blanks: nothing hidden to stand in for, so no type, as when empty.
         String::new()
     }
 }
@@ -2297,6 +2311,40 @@ b@example.net"
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].shown_email, "paypal@example.net");
         assert_eq!(found[0].email, stored.to_lowercase());
+    }
+
+    /// Fails before the self-review fix: the hidden characters were dropped
+    /// after the [`MAX_TEXT_CHARS`] cut, so padding pushed the real value
+    /// out: `text/html` showed as `application/octet-stream` (no ask) and an
+    /// address showed empty.
+    #[test]
+    fn padding_cant_push_the_value_out_of_what_is_shown() {
+        let zwsp = "\u{200B}".repeat(MAX_TEXT_CHARS + 5);
+        let spaces = " ".repeat(MAX_TEXT_CHARS + 5);
+        for pad in [&zwsp, &spaces] {
+            let raw = format!("{pad}text/html");
+            assert_eq!(display_mime_type(&raw), "text/html");
+            assert!(crate::attachments::attachment_asks_first(
+                "notes.dat".into(),
+                "notes.dat".into(),
+                display_mime_type(&raw),
+            ));
+            assert_eq!(
+                display_bare(&format!("{pad}ana@example.org")),
+                "ana@example.org"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_of_blanks_only_is_empty_whatever_the_blanks() {
+        for raw in ["", " ", "\t", " \r\n", "\u{2028}", "\u{3000}"] {
+            assert_eq!(display_mime_type(raw), "", "{raw:?}");
+        }
+        let long_blank = "\t".repeat(MAX_TEXT_CHARS + 5);
+        assert_eq!(display_mime_type(&long_blank), "");
+        // Something hidden besides the blanks: a type was there.
+        assert_eq!(display_mime_type(" \u{200B}\t"), "application/octet-stream");
     }
 
     #[test]

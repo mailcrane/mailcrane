@@ -62,14 +62,18 @@ fun clearOldAttachments(
 
 /**
  * The type [openAttachment] puts in its intent (#1262): lower case, trimmed, with no parameters
- * (`Text/HTML; charset=utf-8` is `text/html`), or `application/octet-stream` when nothing is left.
+ * (`Text/HTML; charset=utf-8` is `text/html`), or `application/octet-stream` when nothing is left or what is left
+ * isn't a `type/subtype` pair: the core shows a sender's `pdf` or `x-javascript` as written (#1696), and no other
+ * app should be asked to open a half type.
  */
 internal fun intentMimeType(mimeType: String): String {
     // A real type is ASCII. A non-ASCII one is never passed on: the core checks its own lower-casing, and
     // Android's differs for some letters (U+212A KELVIN SIGN becomes `k`), which would skip the check (#1547).
     if (mimeType.any { it.code > 127 }) return "application/octet-stream"
-    val normalised = Intent.normalizeMimeType(mimeType.trim())
-    return normalised?.trim().orEmpty().ifBlank { "application/octet-stream" }
+    val normalised = Intent.normalizeMimeType(mimeType.trim())?.trim().orEmpty()
+    val halves = normalised.split('/')
+    val isPair = halves.size == 2 && halves.all { it.isNotBlank() }
+    return if (isPair) normalised else "application/octet-stream"
 }
 
 private val NUMBER_SUFFIX = Regex(" \\(\\d+\\)(?=\\.[^.]*$|$)")
