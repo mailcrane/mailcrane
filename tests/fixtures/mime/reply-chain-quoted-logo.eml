@@ -1,0 +1,27 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: RE: Quarterly figures
+Date: Wed, 02 Dec 2026 09:30:00 +0000
+Message-ID: <reply-chain-quoted-logo@example.org>
+In-Reply-To: <figures@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="rel"; type="text/html"
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Thanks, Bob. Looks right to me.</p>
+<p>Ann</p>
+<div>On Tue, 1 Dec 2026, Bob wrote:</div>
+<blockquote><p>Here are the figures.</p>
+<p>Bob Example<br><img src="cid:image002.png@01DB4C2A.5E3F1A70" alt="Example Ltd"></p></blockquote>
+</body></html>
+--rel
+Content-Type: image/png; name="image002.png"
+Content-Description: image002.png
+Content-Disposition: inline; filename="image002.png"
+Content-ID: <image002.png@01DB4C2A.5E3F1A70>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgo=
+--rel--

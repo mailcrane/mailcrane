@@ -379,7 +379,8 @@ fn all_attachments(
             .get_body(original)
             .map_err(|_| SendError::Storage)?
             .ok_or(SendError::Storage)?;
-        for a in mailcrane_mime::attachments_of(&raw).map_err(|_| SendError::Storage)? {
+        // The files the reader lists (#1405): an inline PDF goes, an image the body shows doesn't.
+        for a in mailcrane_mime::listed_attachments_of(&raw).map_err(|_| SendError::Storage)? {
             // A file the user attached as well (saved from the original, say) goes once
             // (#1444): the forwarded files show only as a line in compose, not as chips the
             // user could see it among. Same bytes is the same file, whatever its name.
