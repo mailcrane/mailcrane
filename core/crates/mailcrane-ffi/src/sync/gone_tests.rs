@@ -133,12 +133,16 @@ fn opening_a_message_in_a_folder_deleted_on_the_server_removes_it() {
         .id;
     runtime.block_on(imap.mailbox().delete_folder("Work"));
 
-    assert_eq!(
-        engine.fetch_body(message.0),
-        Err(SyncFailure::Failed {
-            kind: SyncErrorKind::MessageGone
-        })
-    );
+    // Opening writes nothing but the body (#294, #1026): the message is
+    // gone, and its folder comes back for the app to sync in the background.
+    let followed = engine.fetch_body_following(message.0).expect("open");
+    assert_eq!(followed.failure, Some(SyncErrorKind::MessageGone));
+    assert_eq!(followed.stale_folders, [work.0]);
+    assert_eq!(stored_names(&path, account), ["INBOX", "Work"]);
+    assert_eq!(folder_changed(&events, work), 0);
+
+    // That sync reads the folder list, which removes the folder.
+    assert_eq!(engine.sync_folder(work.0), Err(not_found()));
     assert_eq!(stored_names(&path, account), ["INBOX"]);
     assert_eq!(folder_changed(&events, work), 1);
 }

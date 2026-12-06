@@ -79,9 +79,14 @@ pub async fn replay(
     let mut report = ReplayReport::default();
     // Folders reset during this replay: their queued actions are gone.
     let mut reset: Vec<FolderId> = Vec::new();
-    // An op failed with `NotFound` (a refused SELECT): the folder list is
-    // read once, after the loop (#1447).
-    let mut list_again = false;
+    // Ops whose folder's SELECT was refused: the folder may be gone from the
+    // server. The folder list is read once, after the loop, and their
+    // `ActionFailed` waits for it, so `NotFound` is said only for a folder
+    // that list no longer holds (#1447).
+    let mut refused: Vec<Refused> = Vec::new();
+    // The loop stopped on a dropped or timed-out connection: no list read on
+    // it.
+    let mut stopped_early = false;
     for (index, op) in ops.iter().enumerate() {
         if reset.contains(&op.folder_id) {
             continue;
@@ -133,6 +138,7 @@ pub async fn replay(
                         store.defer_op(op.id, attempts, next, error_code(&error))?;
                         tracing::info!(attempts, "finishing after a renumber deferred");
                         report.remaining = ops.len().saturating_sub(index);
+                        stopped_early = true;
                         break;
                     }
                 }
@@ -156,6 +162,7 @@ pub async fn replay(
                 store.defer_op(op.id, attempts, next, error_code(&error))?;
                 tracing::info!(attempts, "message action deferred");
                 report.remaining = ops.len().saturating_sub(index);
+                stopped_early = true;
                 break;
             }
             Err(error) => {
@@ -172,27 +179,27 @@ pub async fn replay(
                 };
                 tracing::warn!(kind = ?op.kind, "message action refused by the server; undone");
                 report.failed = report.failed.saturating_add(1);
-                let reason = reason(&error);
-                list_again |= reason == SyncErrorKind::NotFound;
                 listener.on_event(CoreEvent::MessagesChanged {
                     folder_id: op.folder_id,
                 });
-                listener.on_event(CoreEvent::ActionFailed {
+                let failed = CoreEvent::ActionFailed {
                     account_id: account,
                     action,
                     message_ids: reverted,
-                    reason,
-                });
+                    reason: reason(&error),
+                };
+                if refused_select(&error, session.last_command()) {
+                    refused.push(Refused {
+                        folder: op.folder_id,
+                        event: failed,
+                    });
+                } else {
+                    listener.on_event(failed);
+                }
             }
         }
     }
-    // A folder the server refused may be gone from it: a new folder list
-    // removes it (and sends `FolderChanged`), so it leaves the apps without
-    // waiting for a pull-to-refresh (#1447). Only a successful LIST removes
-    // anything; a failure is logged and changes nothing here.
-    if list_again {
-        let _ = crate::account::stored::refresh_folders(store, session, account, listener).await;
-    }
+    report_refused(store, session, listener, account, refused, stopped_early).await;
     // Stopped early: what is queued now, not the snapshot's count, which
     // still holds ops undone meanwhile; the app schedules the next try on it
     // (#875 review).
@@ -485,11 +492,61 @@ pub(crate) fn user_action(kind: OpKind) -> Option<ActionKind> {
     })
 }
 
+/// An op that failed at its folder's `SELECT`, with the `ActionFailed` it
+/// sends once the folder list says whether the folder is gone.
+struct Refused {
+    folder: FolderId,
+    event: CoreEvent,
+}
+
+/// Whether `error` is the server's `NO` to selecting the op's folder, the
+/// command that failed being `command` ([`Session::last_command`]).
+fn refused_select(error: &ChangeError, command: Option<&'static str>) -> bool {
+    matches!(error, ChangeError::Imap(ImapError::CommandFailed))
+        && matches!(command, Some("SELECT" | "EXAMINE"))
+}
+
+/// Sends the `ActionFailed` of ops refused at `SELECT`, after reading the
+/// folder list once: it removes a folder the server no longer lists (and
+/// sends `FolderChanged`), so the folder leaves the apps without waiting for
+/// a pull-to-refresh (#1447). The reason is `NotFound` only for a folder that
+/// list removed; one the server still lists (a `NO` for another cause), or a
+/// failed list read, is `Protocol`. Only a successful LIST removes anything.
+/// No list read on a connection the replay stopped on (`stopped_early`).
+async fn report_refused(
+    store: &Store,
+    session: &mut Session,
+    listener: &dyn EventListener,
+    account: AccountId,
+    refused: Vec<Refused>,
+    stopped_early: bool,
+) {
+    if refused.is_empty() {
+        return;
+    }
+    let listed = !stopped_early
+        && crate::account::stored::refresh_folders(store, session, account, listener)
+            .await
+            .is_ok();
+    for Refused { folder, mut event } in refused {
+        let gone = listed && matches!(store.get_folder(folder), Ok(None));
+        if let CoreEvent::ActionFailed { reason, .. } = &mut event {
+            if gone {
+                *reason = SyncErrorKind::NotFound;
+            }
+        }
+        listener.on_event(event);
+    }
+}
+
 fn reason(error: &ChangeError) -> SyncErrorKind {
     match error {
-        // A refused SELECT means the folder is gone.
-        ChangeError::Imap(ImapError::CommandFailed) => SyncErrorKind::NotFound,
-        ChangeError::Refused { .. } => SyncErrorKind::Protocol,
+        // The server's `NO` (over quota, a read-only folder, ...). A refused
+        // SELECT whose folder the folder list no longer holds becomes
+        // `NotFound` in `report_refused`.
+        ChangeError::Imap(ImapError::CommandFailed) | ChangeError::Refused { .. } => {
+            SyncErrorKind::Protocol
+        }
         ChangeError::Imap(e) => SyncError::Imap(clone_kind(e)).kind(),
     }
 }

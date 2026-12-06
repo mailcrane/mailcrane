@@ -325,29 +325,20 @@ impl<'a> FolderSyncer<'a> {
     /// `BODY.PEEK`, so the message is not marked `\Seen` on the server. A
     /// message already fetched is not downloaded again.
     ///
-    /// When the server refuses to select its folder and no longer lists it,
-    /// the folder is removed with its messages, and this one is
-    /// [`SyncError::MessageGone`] (#1447).
+    /// When the server refuses to select its folder (deleted or renamed on
+    /// the server, #1447), the message can't be reached there: the refusal
+    /// is logged and the answer is [`SyncError::MessageGone`], so the app
+    /// looks for it elsewhere and syncs the folder in the background. That
+    /// sync reads the folder list and removes the folder if it's gone.
+    /// Opening writes nothing else (#294, #1026): no folder list here.
     pub async fn fetch_body(&mut self, message: MessageId) -> Result<(), SyncError> {
         let result = self.fetch_body_inner(message).await;
-        let failed_at = self.session.last_command();
-        let folder = if self.refused_select(&result) {
-            self.store
-                .get_message_header(message)
-                .ok()
-                .flatten()
-                .map(|header| header.details.folder_id)
-        } else {
-            None
-        };
-        let result = match folder {
-            Some(folder) => match self.unless_gone(folder, result).await {
-                Err(SyncError::UnknownFolder) => Err(SyncError::MessageGone),
-                other => other,
-            },
-            None => result,
-        };
-        self.report_at(failed_at, result)
+        let refused = self.refused_select(&result);
+        let result = self.report(result);
+        if refused {
+            return Err(SyncError::MessageGone);
+        }
+        result
     }
 
     pub(super) fn report<T>(&self, result: Result<T, SyncError>) -> Result<T, SyncError> {

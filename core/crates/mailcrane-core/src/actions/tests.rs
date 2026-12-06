@@ -2598,3 +2598,62 @@ async fn action_in_a_deleted_folder_fails_with_not_found_and_drops_the_folder() 
     assert_eq!(changed, 1);
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
+
+/// #1447 review: a `NO` that doesn't mean the folder is gone. The SELECT of
+/// a folder the server still lists is refused, or a STORE in it is (over
+/// quota, read-only): the action is undone with `Protocol`, not `NotFound`,
+/// and the folder stays.
+#[tokio::test]
+async fn a_refusal_in_a_listed_folder_is_not_a_folder_gone() {
+    for text in ["SELECT", "UID STORE"] {
+        let imap = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .folder("INBOX", (1..=3).map(raw).collect())
+            .folder("Work", (1..=2).map(raw).collect())
+            .start()
+            .await
+            .expect("fake imap starts");
+        let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+        let work = s.folder("Work");
+        let setup_events = Events::default();
+        sync_one(&imap, &s, &setup_events, work).await;
+        let id = s.store.list_messages(work, 1, 0).expect("list")[0].id;
+        let events = Events::default();
+        apply_action(&s.store, &[id], Action::MarkRead, NOW, &events)
+            .expect("applies")
+            .expect("something to do");
+        let refusing = FakeImap::builder()
+            .mailbox(imap.mailbox().clone())
+            .user(USER, PASSWORD)
+            .fault(Fault::RefuseCommand {
+                folder: None,
+                text: text.into(),
+            })
+            .start()
+            .await
+            .expect("fake imap starts");
+
+        let report = replay_now(&refusing, &s, &events, NOW).await;
+        assert_eq!(report.failed, 1, "{text}");
+        let all = events.all();
+        let failed: Vec<&CoreEvent> = all
+            .iter()
+            .filter(|e| matches!(e, CoreEvent::ActionFailed { .. }))
+            .collect();
+        assert_eq!(
+            failed,
+            [&CoreEvent::ActionFailed {
+                account_id: s.account,
+                action: ActionKind::MarkRead,
+                message_ids: vec![id],
+                reason: SyncErrorKind::Protocol,
+            }],
+            "{text}"
+        );
+        assert!(s.store.get_folder(work).expect("read").is_some(), "{text}");
+        assert!(
+            !all.contains(&CoreEvent::FolderChanged { folder_id: work }),
+            "{text}"
+        );
+    }
+}
