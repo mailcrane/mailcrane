@@ -3,10 +3,14 @@ package app.mailcrane.ui.compose
 import android.app.Application
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
@@ -52,9 +56,13 @@ class RichBodyFieldTest {
     /** The view model's state right now, when a test makes it run ahead of the composed [state]. */
     private var live: ComposeUiState? = null
 
-    private fun show(actions: RichTextActions = RichTextActions()) =
-        compose.setContent {
-            MailcraneTheme {
+    private fun show(
+        actions: RichTextActions = RichTextActions(),
+        inputMode: InputModeManager? = null,
+    ) = compose.setContent {
+        MailcraneTheme {
+            val modes = inputMode ?: LocalInputModeManager.current
+            CompositionLocalProvider(LocalInputModeManager provides modes) {
                 // The screen lays the toolbar, the chip and the field out in a column too.
                 Column {
                     RichBodyField(
@@ -68,6 +76,20 @@ class RichBodyFieldTest {
                 }
             }
         }
+    }
+
+    /**
+     * Touch mode as after a tap on a device, which the test's own view never enters: buttons and chips can't take
+     * focus until something asks for keyboard mode.
+     */
+    private class AfterATap : InputModeManager {
+        override var inputMode by mutableStateOf(InputMode.Touch)
+
+        override fun requestInputMode(inputMode: InputMode): Boolean {
+            this.inputMode = inputMode
+            return true
+        }
+    }
 
     private fun field() = compose.onNodeWithTag("compose-body")
 
@@ -298,6 +320,21 @@ class RichBodyFieldTest {
         compose.waitForIdle()
         assertNoTabTyped()
         field().assertIsNotFocused()
+    }
+
+    /** QA's case 3 on a device: Plain text tapped on, the body tapped, then Shift+Tab stayed in the body. */
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun afterATapShiftTabStillGoesToTheChip() {
+        state = state.copy(plainTextOnly = true)
+        val modes = AfterATap()
+        show(inputMode = modes)
+        typedHelloAndFocused()
+        field().performKeyInput { withKeyDown(Key.ShiftLeft) { pressKey(Key.Tab) } }
+        compose.waitForIdle()
+        assertNoTabTyped()
+        assertEquals(InputMode.Keyboard, modes.inputMode)
+        compose.onNodeWithText("Plain text").assertIsFocused()
     }
 
     @OptIn(ExperimentalTestApi::class)
