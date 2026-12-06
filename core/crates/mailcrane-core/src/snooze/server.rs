@@ -373,6 +373,8 @@ async fn move_rows(
 mod fault_tests;
 #[cfg(test)]
 mod race_tests;
+#[cfg(test)]
+mod sync_after_tests;
 
 fn store_err(e: StoreError) -> ChangeError {
     ChangeError::Imap(ImapError::Store(e))
