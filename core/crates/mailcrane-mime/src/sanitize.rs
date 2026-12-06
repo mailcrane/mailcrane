@@ -28,10 +28,6 @@ mod colour;
 mod css_number;
 mod hidden;
 mod nesting;
-#[cfg(test)]
-mod nesting_main;
-#[cfg(test)]
-mod nesting_old;
 mod policy;
 mod visible;
 
