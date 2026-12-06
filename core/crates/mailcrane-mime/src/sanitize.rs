@@ -632,6 +632,8 @@ fn filter_attribute<'a>(
             (!filtered.is_empty() || !mark.is_empty())
                 .then(|| Cow::Owned(format!("{mark}{filtered}")))
         }
+        // A size or spacing attribute past reach goes, like the CSS one (#1123).
+        _ if attribute_out_of_reach(element, attribute, value) => None,
         _ => Some(Cow::Borrowed(value)),
     }
 }
@@ -641,6 +643,7 @@ fn filter_attribute<'a>(
 /// (the image is then removed).
 fn filter_style(style: &str, is_img: bool) -> String {
     let mut out: Vec<String> = Vec::new();
+    let font_px = own_font_bound(style);
     for declaration in style.split(';') {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
@@ -662,7 +665,7 @@ fn filter_style(style: &str, is_img: bool) -> String {
             || keyword_allowed(&name, value)
             || (policy::COLOUR_ONLY_CSS_PROPERTIES.contains(&name.as_str()) && is_colour(value))
             || (is_img && hides_image(&name, value));
-        if allowed && !pulls_out_of_reach(&name, value) && css_value_is_safe(value) {
+        if allowed && !pulls_out_of_reach(&name, value, font_px) && css_value_is_safe(value) {
             let important = if important { " !important" } else { "" };
             out.push(format!("{name}:{value}{important}"));
         }
@@ -680,8 +683,16 @@ fn filter_style(style: &str, is_img: bool) -> String {
 /// - a negative `letter-spacing` or `word-spacing`, except down to -0.2em,
 ///   which is less than a letter or a space is wide, so each still moves the
 ///   line forward and they can't add up to a backwards jump;
-/// - any of these past `MAX_REACHABLE_PX` in pixels, in either direction.
-fn pulls_out_of_reach(name: &str, value: &str) -> bool {
+/// - a length in any of [`policy::REACH_CSS_PROPERTIES`] past
+///   `MAX_REACHABLE_PX` in either direction, converted at its largest
+///   plausible size ([`Reach::px`]; #1123): an `em` at `font_px`, the
+///   largest font the element's own style can give it ([`own_font_bound`]).
+///
+/// Not covered (#1123, out of scope by the spec): offsets that add up over
+/// nested boxes or multiply down them (an `em` under an ancestor's font
+/// larger than [`policy::REACH_FONT_PX`]), and `letter-spacing`,
+/// `word-spacing` or a large font repeated per letter or space.
+fn pulls_out_of_reach(name: &str, value: &str, font_px: f32) -> bool {
     let negative = || {
         css_number::dimensions(value)
             .into_iter()
@@ -690,9 +701,11 @@ fn pulls_out_of_reach(name: &str, value: &str) -> bool {
     // A positive offset past MAX_REACHABLE_PX is out of reach too (#1114): browsers
     // clamp layout far beyond any scroll a reader makes.
     let too_far = || {
-        css_number::dimensions(value)
-            .iter()
-            .any(|d| dimension_px(d).is_some_and(|px| px > policy::MAX_REACHABLE_PX))
+        policy::REACH_CSS_PROPERTIES.contains(&name)
+            && offset_lengths(name, value).iter().any(|r| {
+                r.px(name, font_px)
+                    .is_some_and(|px| px.abs() > policy::MAX_REACHABLE_PX)
+            })
     };
     match name {
         _ if name.starts_with("margin") || name == "text-indent" => {
@@ -701,8 +714,188 @@ fn pulls_out_of_reach(name: &str, value: &str) -> bool {
         "letter-spacing" | "word-spacing" => {
             negative().any(|d| !(d.unit == "em" && d.value >= -0.2)) || too_far()
         }
-        _ => false,
+        _ => too_far(),
     }
+}
+
+/// Whether an HTML size or spacing attribute is past `MAX_REACHABLE_PX`
+/// (#1123), as `pulls_out_of_reach` caps the CSS ones: `width="20000"`,
+/// `cellpadding="20000"`, or a percentage over 100 (`width="800%"`: a share
+/// of a container the cap holds to `MAX_REACHABLE_PX`). Read by HTML's rules,
+/// so `800%x` and `800.%` are 800% too.
+fn attribute_out_of_reach(element: &str, attribute: &str, value: &str) -> bool {
+    let capped =
+        policy::REACH_ATTRIBUTES.contains(&attribute) || (element == "hr" && attribute == "size");
+    if !capped {
+        return false;
+    }
+    html_dimension(value).is_some_and(|(n, percent)| {
+        let px = if percent {
+            n * policy::MAX_REACHABLE_PX / 100.0
+        } else {
+            n
+        };
+        px > policy::MAX_REACHABLE_PX
+    })
+}
+
+/// The largest font an element's own style can give it, for the reach cap
+/// (#1123): [`policy::REACH_FONT_PX`], or a larger size its `font-size` or
+/// `font` sets (an `em` or `%` there at a parent of
+/// [`policy::REACH_FONT_PX`]), so `font-size:9000px;padding-left:2em` reads
+/// as 18,000 px. Every declaration counts, overridden ones too.
+fn own_font_bound(style: &str) -> f32 {
+    style
+        .split(';')
+        .filter_map(|d| d.split_once(':'))
+        .filter(|(name, _)| {
+            let name = name.trim();
+            name.eq_ignore_ascii_case("font-size") || name.eq_ignore_ascii_case("font")
+        })
+        .flat_map(|(_, value)| offset_lengths("font", split_important(value.trim()).0))
+        .filter(|r| r.role == Role::FontSize)
+        .filter_map(|r| r.px("font", policy::REACH_FONT_PX))
+        .fold(policy::REACH_FONT_PX, f32::max)
+}
+
+/// What a length in a declaration sets, for the reach cap (#1123).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// A font size: an `em` or `%` is a share of the parent's font.
+    FontSize,
+    /// A line height: a `%` is a share of the font, and a unitless number a
+    /// multiple of it that descendants inherit as a multiple.
+    LineHeight,
+    /// Any other length: a margin, padding, border, spacing, indent or size.
+    Offset,
+}
+
+/// One length in a declaration and what it sets (#1123).
+#[derive(Clone, Debug, PartialEq)]
+struct Reach {
+    role: Role,
+    d: css_number::Dimension,
+}
+
+impl Reach {
+    /// Whether it is a unitless line height: inherited as a multiple, so a
+    /// descendant's own font sets its length.
+    fn is_factor(&self) -> bool {
+        self.role == Role::LineHeight && self.d.unit.is_empty()
+    }
+
+    /// Its length in px at its largest plausible size, in the property
+    /// `name`, at a font of `font_px` (#1123). A font size is a share of the
+    /// parent's font, taken as [`policy::REACH_FONT_PX`]. A `%` is a share of
+    /// the font in a line height, `letter-spacing` or `word-spacing`, and
+    /// otherwise of the containing block (or of the line height, in
+    /// `vertical-align`), which the cap holds to `MAX_REACHABLE_PX`: over
+    /// 100% is out of reach. See [`reach_px`] for the units.
+    fn px(&self, name: &str, font_px: f32) -> Option<f32> {
+        let n = self.d.value;
+        match self.role {
+            Role::FontSize => reach_px(&self.d, policy::REACH_FONT_PX, policy::REACH_FONT_PX),
+            Role::LineHeight if self.d.unit.is_empty() => Some(css_number::saturate(n * font_px)),
+            Role::LineHeight => reach_px(&self.d, font_px, font_px),
+            Role::Offset => {
+                let hundred = if matches!(name, "letter-spacing" | "word-spacing") {
+                    font_px
+                } else {
+                    policy::MAX_REACHABLE_PX
+                };
+                reach_px(&self.d, font_px, hundred)
+            }
+        }
+    }
+}
+
+/// The lengths in a declaration that place content (#1123): its numbers with
+/// their units and [`Role`], with hex colours (`#9999ff` isn't 9999 of a unit
+/// `ff`) left out. In `font`, the lengths before `/` are the size (a
+/// unitless number there is a weight, not a length) and the first after it
+/// the line height.
+fn offset_lengths(name: &str, value: &str) -> Vec<Reach> {
+    let value = without_hex_colours(value);
+    let with = |role| move |d| Reach { role, d };
+    match name {
+        "line-height" => css_number::dimensions(&value)
+            .into_iter()
+            .map(with(Role::LineHeight))
+            .collect(),
+        "font-size" => css_number::dimensions(&value)
+            .into_iter()
+            .map(with(Role::FontSize))
+            .collect(),
+        "font" => {
+            let mut out = Vec::new();
+            for (i, part) in value.split('/').enumerate() {
+                let mut dims = css_number::dimensions(part).into_iter();
+                let role = if i == 0 {
+                    Role::FontSize
+                } else {
+                    out.extend(dims.next().map(with(Role::LineHeight)));
+                    Role::Offset
+                };
+                out.extend(dims.filter(|d| !d.unit.is_empty()).map(with(role)));
+            }
+            out
+        }
+        _ => css_number::dimensions(&value)
+            .into_iter()
+            .map(with(Role::Offset))
+            .collect(),
+    }
+}
+
+/// `value` with every hex colour (`#` and the name after it) blanked out.
+fn without_hex_colours(value: &str) -> Cow<'_, str> {
+    if !value.contains('#') {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut in_hash = false;
+    for c in value.chars() {
+        in_hash = c == '#'
+            || (in_hash && (c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || !c.is_ascii()));
+        out.push(if in_hash { ' ' } else { c });
+    }
+    Cow::Owned(out)
+}
+
+/// One length in pixels at its largest plausible size, for the reach cap
+/// only (#1123): font-relative units at `font_px` (the frame's real font in
+/// the visible-text check, the element's [`own_font_bound`] in the
+/// sanitiser; root-relative ones at [`policy::REACH_FONT_PX`]), `%` at
+/// `hundred_px` the 100%, and the viewport at [`policy::REACH_VIEWPORT_PX`].
+/// `ex` and `ch` count as a whole `em`, and the newer viewport and container
+/// units (`svw`, `dvh`, `cqi`...) as `vw`. An `lh` or `rlh` is a line height,
+/// which can be as tall as `MAX_REACHABLE_PX`, so more than one is out of
+/// reach. `None` for anything that isn't a length.
+///
+/// The other table, [`dimension_px`], is a lower bound (a 16 px font, a
+/// 400 px phone) for "is this tiny?": the two mustn't be mixed up.
+fn reach_px(d: &css_number::Dimension, font_px: f32, hundred_px: f32) -> Option<f32> {
+    let n = d.value;
+    let px = match d.unit.as_str() {
+        "" | "px" => n,
+        "pt" => n * 4.0 / 3.0,
+        "pc" => n * 16.0,
+        "in" => n * 96.0,
+        "cm" => n * 96.0 / 2.54,
+        "mm" => n * 96.0 / 25.4,
+        "q" => n * 96.0 / 101.6,
+        "em" | "ex" | "ch" | "cap" | "ic" => n * font_px,
+        "rem" | "rex" | "rch" | "rcap" | "ric" => n * policy::REACH_FONT_PX,
+        "lh" | "rlh" => n * policy::MAX_REACHABLE_PX,
+        "%" => n * hundred_px / 100.0,
+        "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax" | "svw" | "svh" | "svi" | "svb" | "svmin"
+        | "svmax" | "lvw" | "lvh" | "lvi" | "lvb" | "lvmin" | "lvmax" | "dvw" | "dvh" | "dvi"
+        | "dvb" | "dvmin" | "dvmax" | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" => {
+            n * policy::REACH_VIEWPORT_PX / 100.0
+        }
+        _ => return None,
+    };
+    Some(css_number::saturate(px))
 }
 
 /// Whether a `min-width`/`min-height` value can make an image larger than a
@@ -1004,7 +1197,9 @@ fn css_size_px(value: &str) -> Option<f32> {
     dimension_px(&css_number::single(value)?)
 }
 
-/// One number and unit in pixels, by the same table as `css_size_px`.
+/// One number and unit in pixels, by the same table as `css_size_px`: a lower
+/// bound (a 16 px font, a 400 px phone), right for "is this tiny?". The reach
+/// cap wants an upper bound and uses [`reach_px`] (#1123).
 fn dimension_px(d: &css_number::Dimension) -> Option<f32> {
     let n = d.value;
     let px = match d.unit.as_str() {
@@ -1039,10 +1234,20 @@ fn tiny_length(value: &str) -> bool {
 /// A percentage isn't a size in pixels: `None`, as is no leading number. The
 /// CSS reader (`css_number`) is for style values, whose rules differ.
 fn html_dimension_px(value: &str) -> Option<f32> {
+    html_dimension(value).and_then(|(n, percent)| (!percent).then_some(n))
+}
+
+/// An HTML dimension value (HTML §2.3.4.4) as its number and whether it is a
+/// percentage: the number as [`html_dimension_px`] reads it, a percentage
+/// when a `%` follows it, or follows a `.` with no digits after (`800.%`),
+/// whatever comes after the `%` (#1123 self-review).
+fn html_dimension(value: &str) -> Option<(f32, bool)> {
     let v = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let v = v.strip_prefix('+').unwrap_or(v);
     let int_end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
     let mut end = int_end;
+    // Where a `%` would make it a percentage: past a `.` even with no digits after it.
+    let mut unit_at = int_end;
     if v.get(end..end + 1) == Some(".") {
         let frac = v.get(end + 1..).map_or(0, |rest| {
             rest.find(|c: char| !c.is_ascii_digit())
@@ -1051,14 +1256,18 @@ fn html_dimension_px(value: &str) -> Option<f32> {
         if frac > 0 {
             end += 1 + frac;
         }
+        unit_at = int_end + 1 + frac;
     }
     if int_end == 0 && end == 0 {
         return None;
     }
-    if v.get(end..end + 1) == Some("%") {
-        return None;
-    }
-    v.get(..end)?.parse::<f32>().ok().filter(|n| n.is_finite())
+    let percent = v.get(unit_at..unit_at + 1) == Some("%");
+    let n = v
+        .get(..end)?
+        .parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite())?;
+    Some((n, percent))
 }
 
 /// Why an `<img>` is a tracker, if it is one: a known service first, then
