@@ -201,6 +201,41 @@ mod tests {
         .is_ok());
     }
 
+    /// #1678, #1695: a PSL-only tenant's or a generic second level's
+    /// sibling `apiUrl` is refused; the entered host's own subdomain is kept.
+    #[test]
+    fn the_api_stays_within_the_list_and_generic_second_levels() {
+        let body = |api: &str| {
+            format!(
+                r#"{{"capabilities":{{"urn:ietf:params:jmap:core":{{}},"urn:ietf:params:jmap:mail":{{}}}},
+                "apiUrl":"{api}","primaryAccounts":{{"urn:ietf:params:jmap:mail":"A1"}}}}"#
+            )
+        };
+        for (entered, bad, own) in [
+            (
+                "https://alice.pythonanywhere.com/.well-known/jmap",
+                "https://evil.pythonanywhere.com/jmap/",
+                "https://jmap.alice.pythonanywhere.com/jmap/",
+            ),
+            (
+                "https://alice.org.de/.well-known/jmap",
+                "https://mallory.org.de/jmap/",
+                "https://jmap.alice.org.de/jmap/",
+            ),
+        ] {
+            let entered = url::Url::parse(entered).expect("url");
+            assert_eq!(
+                parse_session(body(bad).as_bytes(), &entered, &entered),
+                Err(JmapError::InvalidUrl),
+                "{bad}"
+            );
+            assert!(
+                parse_session(body(own).as_bytes(), &entered, &entered).is_ok(),
+                "{own}"
+            );
+        }
+    }
+
     /// #1172, #1177: `apiUrl` must be a host the entered URL's credentials
     /// may go to, even when a redirect led to the session's own host.
     #[test]
