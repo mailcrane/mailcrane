@@ -115,6 +115,9 @@ class AttachmentSaveLabelTest {
         val spoken = "résumé-" + "x".repeat(SPOKEN_FILE_NAME_MAX - 1 - "résumé-".length - ".pdf".length) + "….pdf"
         assertEquals(SPOKEN_FILE_NAME_MAX, spoken.length)
         compose.onAllNodes(named("Save $spoken")).assertCountEquals(1)
+        // The row reads the same capped name, not the whole one it shows.
+        compose.onAllNodes(hasContentDescription(spoken, substring = false)).assertCountEquals(1)
+        compose.onAllNodes(hasContentDescription(long, substring = true)).assertCountEquals(0)
         // A short right-to-left name is read whole.
         compose.onAllNodes(named("Save ملف.pdf")).assertCountEquals(1)
     }
@@ -127,20 +130,26 @@ class AttachmentSaveLabelTest {
     }
 
     @Test
+    fun bidiControlsCantReorderAName() {
+        show(agenda.copy(name = "invoice\u202Etxt.exe"))
+        compose.onAllNodes(hasText("invoicetxt.exe")).assertCountEquals(1)
+        compose.onAllNodes(named("Save invoicetxt.exe")).assertCountEquals(1)
+    }
+
+    private fun spoken(name: String) = spokenFileName(name) { start, extension -> "$start|$extension" }
+
+    @Test
     fun capping() {
         // Up to the cap, the name is whole.
         val atCap = "a".repeat(SPOKEN_FILE_NAME_MAX - 4) + ".txt"
-        assertEquals(atCap, spokenFileName(atCap))
-        // No extension, or one too long to be one: just the start.
-        assertEquals("b".repeat(SPOKEN_FILE_NAME_MAX - 1) + "…", spokenFileName("b".repeat(100)))
-        assertEquals(
-            "c".repeat(SPOKEN_FILE_NAME_MAX - 1) + "…",
-            spokenFileName("c".repeat(80) + "." + "d".repeat(20)),
-        )
+        assertEquals(atCap, spoken(atCap))
+        // No extension, one too long to be one, or one with a space: just the start.
+        assertEquals("b".repeat(SPOKEN_FILE_NAME_MAX - 1) + "|", spoken("b".repeat(100)))
+        assertEquals("c".repeat(SPOKEN_FILE_NAME_MAX - 1) + "|", spoken("c".repeat(80) + "." + "d".repeat(20)))
+        assertEquals("e".repeat(SPOKEN_FILE_NAME_MAX - 1) + "|", spoken("e".repeat(80) + "Dr. Smith"))
         // A surrogate pair at the cut is kept whole, never split.
-        val emoji = "\uD83D\uDCCE".repeat(70) + ".pdf"
-        val spoken = spokenFileName(emoji)
-        assertEquals(SPOKEN_FILE_NAME_MAX, spoken.codePointCount(0, spoken.length))
-        assertEquals("\uD83D\uDCCE".repeat(SPOKEN_FILE_NAME_MAX - 5) + "….pdf", spoken)
+        assertEquals("\uD83D\uDCCE".repeat(SPOKEN_FILE_NAME_MAX - 5) + "|.pdf", spoken("\uD83D\uDCCE".repeat(70) + ".pdf"))
+        // So is a letter with its combining accent: the cut falls before the "e", not between it and its accent.
+        assertEquals("e\u0301".repeat(27) + "|.pdf", spoken("e\u0301".repeat(40) + ".pdf"))
     }
 }

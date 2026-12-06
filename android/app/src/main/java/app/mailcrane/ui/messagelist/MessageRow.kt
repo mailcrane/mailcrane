@@ -135,6 +135,7 @@ fun MessageRow(
         }
     val hasPreview = comfortable && message.snippet.isNotBlank()
     val subjectAccount = account.takeIf { !hasPreview }
+    val accountTemplate = stringResource(R.string.message_row_account_preview)
     val accountAndPreview =
         if (hasPreview && account != null) {
             stringResource(R.string.message_row_account_preview, account, message.snippet)
@@ -148,9 +149,16 @@ fun MessageRow(
             else ->
                 buildAnnotatedString {
                     append(accountAndPreview)
-                    // The address keeps its own style wherever a translation puts it.
-                    val at = accountAndPreview.indexOf(account)
-                    if (at >= 0) addStyle(accountStyle, at, at + account.length)
+                    // The address keeps its own style wherever a translation puts it: it starts where the
+                    // template's text before %1$s ends, once formatted.
+                    val before = accountTemplate.indexOf("%1\$s")
+                    if (before >= 0) {
+                        val start =
+                            String
+                                .format(Locale.ROOT, accountTemplate.substring(0, before), account, message.snippet)
+                                .length
+                        addStyle(accountStyle, start, start + account.length)
+                    }
                 }
         }
     // Markers grow with the text, so they stay readable and aligned at large font sizes.

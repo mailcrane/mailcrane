@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.icu.text.BreakIterator
 import android.net.Uri
 import android.os.Build
 import android.text.format.Formatter
@@ -1032,9 +1033,13 @@ internal fun Attachments(
             modifier = Modifier.semantics { heading() },
         )
         attachments.forEach { a ->
-            // The name the row shows, on one line; the Save button names the same file, capped like the row.
+            // The name the row shows, on one line. TalkBack reads it capped, on the row and on its Save button.
             val shownName = oneLine(a.name).ifBlank { stringResource(R.string.message_attachment_unnamed) }
-            val saveName = stringResource(R.string.attachment_save_named, spokenFileName(shownName))
+            val spokenName =
+                spokenFileName(shownName) { start, extension ->
+                    context.getString(R.string.attachment_spoken_name_cut, start, extension)
+                }
+            val saveName = stringResource(R.string.attachment_save_named, spokenName)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier =
@@ -1053,6 +1058,7 @@ internal fun Attachments(
                     // Cut in the middle, so the start of the name and its extension stay visible.
                     Text(
                         text = shownName,
+                        modifier = Modifier.semantics { contentDescription = spokenName },
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 1,
                         overflow = TextOverflow.MiddleEllipsis,
@@ -1085,21 +1091,37 @@ internal const val SPOKEN_FILE_NAME_MAX = 60
 /** The longest extension [spokenFileName] keeps whole. */
 private const val SPOKEN_EXTENSION_MAX = 10
 
-/** [name] on one line: each run of line breaks, tabs and other control characters becomes one space. */
-internal fun oneLine(name: String): String = name.replace(Regex("[\\p{Cc}\\u2028\\u2029]+"), " ").trim()
+/** Line breaks, tabs and other control characters, which [oneLine] turns into a space. */
+private val LINE_BREAKERS = Regex("[\\p{Cc}\\u2028\\u2029]+")
+
+/** Bidi controls and invisible marks, which [oneLine] drops, so a name can't show its parts out of order. */
+private val BIDI_CONTROLS = Regex("[\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+
+/** [name] on one line, as it is shown and read: "invoice\u202Etxt.exe" can't pass for "invoiceexe.txt". */
+internal fun oneLine(name: String): String = name.replace(BIDI_CONTROLS, "").replace(LINE_BREAKERS, " ").trim()
 
 /**
- * A file name as a Save button says it: whole up to [SPOKEN_FILE_NAME_MAX] characters, else its start, "…" and
- * its extension, so a long name isn't read out for minutes and the type is still heard (#1712). Never splits a
- * surrogate pair.
+ * A file name as TalkBack reads it: whole up to [SPOKEN_FILE_NAME_MAX] characters, else its start and its
+ * extension joined by [cut], so a long name isn't read out for minutes and the type is still heard (#1712). The
+ * start ends on a character boundary, never inside an emoji, a flag or a letter with its accent.
  */
-internal fun spokenFileName(name: String): String {
+internal fun spokenFileName(
+    name: String,
+    cut: (start: String, extension: String) -> String,
+): String {
     if (name.codePointCount(0, name.length) <= SPOKEN_FILE_NAME_MAX) return name
     val dot = name.lastIndexOf('.')
     val extension =
-        if (dot > 0 && name.codePointCount(dot, name.length) <= SPOKEN_EXTENSION_MAX) name.substring(dot) else ""
-    val keep = SPOKEN_FILE_NAME_MAX - 1 - extension.codePointCount(0, extension.length)
-    return name.substring(0, name.offsetByCodePoints(0, keep)) + "…" + extension
+        name
+            .substring(dot.coerceAtLeast(0))
+            .takeIf {
+                dot > 0 && it.codePointCount(0, it.length) <= SPOKEN_EXTENSION_MAX && it.none(Char::isWhitespace)
+            }
+            .orEmpty()
+    val end = name.offsetByCodePoints(0, SPOKEN_FILE_NAME_MAX - 1 - extension.codePointCount(0, extension.length))
+    val characters = BreakIterator.getCharacterInstance().apply { setText(name) }
+    val start = if (characters.isBoundary(end)) end else characters.preceding(end)
+    return cut(name.substring(0, start), extension)
 }
 
 private fun formatSize(
