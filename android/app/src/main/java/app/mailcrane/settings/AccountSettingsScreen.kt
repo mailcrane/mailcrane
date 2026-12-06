@@ -1,22 +1,28 @@
 package app.mailcrane.settings
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -27,8 +33,10 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSettingsCore
 import app.mailcrane.core.AccountSignature
+import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.SaveSentSetting
 import app.mailcrane.core.SettingsFailure
+import app.mailcrane.settings.groups.GroupScaffold
 import app.mailcrane.ui.components.AccountDot
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -45,6 +53,9 @@ import kotlinx.coroutines.withContext
 /** How the last save of the signature went. */
 enum class SaveStatus { NONE, SAVED, TOO_LONG, FAILED }
 
+/** Why a sender name wasn't saved (#1284), as the core said. */
+enum class NameError { INVALID_CHARACTERS, TOO_LONG, FAILED }
+
 data class SignatureState(
     val loaded: Boolean = false,
     val text: String = "",
@@ -56,6 +67,17 @@ data class SignatureState(
     val saveSent: SaveSentSetting? = null,
     /** The marker colour (M4-20); null until loaded. */
     val color: AccountColorState? = null,
+    /**
+     * The sender name as last saved here (#1284), or null when it wasn't changed on this page: the page then shows
+     * the account's as listed.
+     */
+    val savedName: String? = null,
+    /** Why the last sender name wasn't saved, or null. */
+    val nameError: NameError? = null,
+    /** A sender name is being saved: Save waits for it, so a second tap can't send another (#1777 review). */
+    val savingName: Boolean = false,
+    /** The settings couldn't be read: the Signature row is hidden, as the section was before #1284. */
+    val loadFailed: Boolean = false,
 ) {
     val dirty: Boolean get() = loaded && saved != AccountSignature(text, enabled)
 }
@@ -85,6 +107,12 @@ class AccountSettingsViewModel
         private val _state = MutableStateFlow(SignatureState())
         val state: StateFlow<SignatureState> = _state.asStateFlow()
 
+        /**
+         * Which opening of the name dialog is showing (#1777 review): a save started in an earlier one neither closes
+         * this one nor shows its refusal here.
+         */
+        private var nameDialog = 0
+
         init {
             viewModelScope.launch {
                 try {
@@ -103,7 +131,8 @@ class AccountSettingsViewModel
                         )
                     }
                 } catch (_: SettingsFailure) {
-                    // Nothing to edit; the section stays hidden.
+                    // Nothing to edit; the Signature row stays hidden rather than opening an empty page.
+                    _state.update { it.copy(loadFailed = true) }
                 }
             }
         }
@@ -144,6 +173,52 @@ class AccountSettingsViewModel
                 }
             }
         }
+
+        /**
+         * Saves [name] as the sender name (#1284). [onSaved] runs once it is saved, so the page title and the lists
+         * showing the account load it again; it is told whether the dialog the save came from is still the one
+         * showing, so only that one closes. A refused name sets [SignatureState.nameError], in that dialog only, and
+         * changes nothing.
+         */
+        fun saveDisplayName(
+            name: String,
+            onSaved: (sameDialog: Boolean) -> Unit = {},
+        ) {
+            if (_state.value.savingName) return
+            val dialog = nameDialog
+            _state.update { it.copy(savingName = true) }
+            viewModelScope.launch {
+                val error =
+                    try {
+                        // Saved and announced together, even if the page closes meanwhile (as the colour, #492 review).
+                        withContext(NonCancellable) {
+                            val saved = core.setDisplayName(accountId, name)
+                            _state.update { it.copy(savedName = saved, nameError = null, savingName = false) }
+                            onSaved(dialog == nameDialog)
+                        }
+                        null
+                    } catch (_: SettingsFailure.InvalidName) {
+                        NameError.INVALID_CHARACTERS
+                    } catch (_: SettingsFailure.NameTooLong) {
+                        NameError.TOO_LONG
+                    } catch (_: SettingsFailure) {
+                        NameError.FAILED
+                    }
+                if (error != null) {
+                    val shown = error.takeIf { dialog == nameDialog }
+                    _state.update { it.copy(nameError = shown ?: it.nameError, savingName = false) }
+                }
+            }
+        }
+
+        /** The name dialog opened or closed: a save still running belongs to the one before (#1777 review). */
+        fun nameDialogChanged() {
+            nameDialog++
+            clearNameError()
+        }
+
+        /** The name dialog's text changed: its last error no longer applies. */
+        fun clearNameError() = _state.update { it.copy(nameError = null) }
 
         fun onTextChange(text: String) = _state.update { it.copy(text = text, status = SaveStatus.NONE) }
 
@@ -215,7 +290,213 @@ private val SAVE_SENT_OPTIONS =
         Triple(SaveSentSetting.OFF, R.string.settings_save_sent_off, null),
     )
 
-/** The signature section of the settings screen, for account [accountId]. */
+/**
+ * Your name on the account's page (#1284): the sender name new mail from this account carries, or "Not set". A
+ * tap opens [DisplayNameDialog]; a saved name also reloads the accounts ([onChanged]), so the page title, the
+ * drawer and the lists show it.
+ */
+@Composable
+fun DisplayNameSection(
+    account: AccountSummary,
+    onChanged: () -> Unit = {},
+    /** A JMAP account, whose server identities may carry names of their own that win over this one. */
+    jmap: Boolean = false,
+    viewModel: AccountSettingsViewModel =
+        hiltViewModel<AccountSettingsViewModel, AccountSettingsViewModel.Factory>(
+            key = "account-settings-${account.id}",
+            creationCallback = { factory -> factory.create(account.id) },
+        ),
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    // What this page saved, until the reloaded account says the same.
+    val name = state.savedName ?: account.displayName
+    var editing by rememberSaveable { mutableStateOf(false) }
+    DisplayNameRowContent(name) {
+        // A save or refusal that comes back after the last dialog closed doesn't belong to this one.
+        viewModel.nameDialogChanged()
+        editing = true
+    }
+    if (editing) {
+        DisplayNameDialog(
+            current = withoutBidiOverrides(name),
+            error = state.nameError,
+            jmap = jmap,
+            saving = state.savingName,
+            onEdit = viewModel::clearNameError,
+            onSave = { typed ->
+                if (typed.trim() == name) {
+                    // Nothing changed: a name stored before the length limit still closes without a refusal.
+                    editing = false
+                    viewModel.nameDialogChanged()
+                } else {
+                    viewModel.saveDisplayName(typed) { sameDialog ->
+                        if (sameDialog) editing = false
+                        onChanged()
+                    }
+                }
+            },
+            onDismiss = {
+                editing = false
+                viewModel.nameDialogChanged()
+            },
+        )
+    }
+}
+
+/**
+ * [name] without bidi overrides, embeddings and isolates (U+202A–U+202E, U+2066–U+2069), which the core refuses since
+ * #1775: a name stored before then opens in the dialog without them, so Save stores it clean rather than being refused
+ * for characters the user can't see. Direction marks are kept.
+ */
+internal fun withoutBidiOverrides(name: String): String = name.filterNot { it in '‪'..'‮' || it in '⁦'..'⁩' }
+
+/** The Your name row: the name, or "Not set" when the account sends with its address alone. */
+@Composable
+fun DisplayNameRowContent(
+    name: String,
+    onClick: () -> Unit,
+) {
+    ListItem(
+        headlineContent = { Text(stringResource(R.string.account_page_name_header)) },
+        supportingContent = {
+            // Wraps rather than ellipsizes, so a long name is read whole at 200 % (#1338).
+            Text(name.ifBlank { stringResource(R.string.account_page_name_not_set) })
+        },
+        // Opens a dialog on this page, so no chevron (#1283: a chevron opens a screen).
+        modifier = Modifier.clickable(role = Role.Button, onClick = onClick).testTag("account-name"),
+    )
+}
+
+/**
+ * Edits the sender name (#1284): prefilled with [current], kept across a rotation, with the core's refusal under the
+ * field. Save hands the text to the core, which trims and checks it; Cancel changes nothing.
+ */
+@Composable
+fun DisplayNameDialog(
+    current: String,
+    error: NameError?,
+    jmap: Boolean = false,
+    /** A save is running: Save waits for it. */
+    saving: Boolean = false,
+    onEdit: () -> Unit,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var typed by rememberSaveable { mutableStateOf(current) }
+    val message =
+        when (error) {
+            null -> null
+            NameError.INVALID_CHARACTERS -> R.string.account_name_invalid
+            NameError.TOO_LONG -> R.string.account_name_too_long
+            NameError.FAILED -> R.string.account_name_failed
+        }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.account_page_name_header)) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = typed,
+                    onValueChange = {
+                        typed = it
+                        onEdit()
+                    },
+                    label = { Text(stringResource(R.string.account_name_field)) },
+                    singleLine = true,
+                    isError = message != null,
+                    supportingText =
+                        message?.let {
+                            {
+                                Text(
+                                    stringResource(it),
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                )
+                            }
+                        },
+                    modifier = Modifier.fillMaxWidth().testTag("account-name-field"),
+                )
+                // The lead's decision on #1284: mail already queued keeps the name it was built with.
+                Text(
+                    stringResource(R.string.account_name_help),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                if (jmap) {
+                    // A JMAP identity's own name wins over the account's (compose/identity.rs, sender).
+                    Text(
+                        stringResource(R.string.account_name_help_jmap),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp).testTag("account-name-jmap"),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(typed) },
+                enabled = !saving,
+                modifier = Modifier.testTag("account-name-save"),
+            ) {
+                Text(stringResource(R.string.account_name_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.account_name_cancel)) }
+        },
+    )
+}
+
+/** The Signature row on the account's page (#1284): On or Off, opening the signature's own page. */
+@Composable
+fun SignatureRow(
+    accountId: Long,
+    onOpen: () -> Unit,
+    viewModel: AccountSettingsViewModel =
+        hiltViewModel<AccountSettingsViewModel, AccountSettingsViewModel.Factory>(
+            key = "account-settings-$accountId",
+            creationCallback = { factory -> factory.create(accountId) },
+        ),
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    // Unreadable: no row leading to an empty page.
+    if (state.loadFailed) return
+    // As saved, not as typed: the row says what new mail gets.
+    SignatureRowContent(state.saved?.enabled, onOpen)
+}
+
+/** The Signature row: "On" or "Off", nothing until read (#921). */
+@Composable
+fun SignatureRowContent(
+    enabled: Boolean?,
+    onOpen: () -> Unit,
+) {
+    OpeningRow(
+        title = stringResource(R.string.settings_signature_header),
+        summary =
+            when (enabled) {
+                null -> ""
+                true -> stringResource(R.string.account_page_signature_on)
+                false -> stringResource(R.string.account_page_signature_off)
+            },
+        onClick = onOpen,
+        modifier = Modifier.testTag("account-signature"),
+    )
+}
+
+/** The signature's own page (#1284), opened from the account's page: the switch, the text and Save. */
+@Composable
+fun SignatureScreen(
+    accountId: Long,
+    onBack: () -> Unit,
+) {
+    GroupScaffold(R.string.settings_signature_header, onBack) {
+        SignatureSection(accountId)
+    }
+}
+
+/** The signature's switch, text and Save, for account [accountId]. */
 @Composable
 fun SignatureSection(
     accountId: Long,
@@ -226,6 +507,13 @@ fun SignatureSection(
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // Unreadable: said, rather than an empty page Search or an early tap opened (#1777 review).
+    if (state.loadFailed) {
+        Text(
+            stringResource(R.string.account_signature_unreadable),
+            modifier = Modifier.padding(16.dp).testTag("signature-unreadable"),
+        )
+    }
     if (state.loaded) {
         SignatureContent(
             state = state,
@@ -244,12 +532,6 @@ fun SignatureContent(
     onSave: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.settings_signature_header),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
         ListItem(
             trailingContent = { Switch(checked = state.enabled, onCheckedChange = null) },
             modifier = Modifier.toggleable(value = state.enabled, role = Role.Switch, onValueChange = onEnabledChange),

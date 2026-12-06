@@ -144,6 +144,21 @@ fn addresses(list: &[mailcrane_store::IdentityAddress]) -> Vec<Address> {
         .collect()
 }
 
+/// A name as From carries it (#1775): without bidi overrides, embeddings
+/// and isolates, trimmed, `None` when nothing is left. Setup and Your name
+/// refuse them now, but a name stored before #1775 may hold one, and it
+/// would make From read differently for every recipient. Marks are kept.
+/// A JMAP identity's name has every bidi control, marks included, removed
+/// as it is read from the server (mailcrane-jmap `submission.rs`
+/// `clean_text`); this covers it again if one was stored another way.
+fn from_name(name: &str) -> Option<String> {
+    let clean: String = name
+        .chars()
+        .filter(|&c| !mailcrane_mime::is_bidi_override(c))
+        .collect();
+    Some(clean.trim().to_owned()).filter(|n| !n.is_empty())
+}
+
 /// The sender for a message of `account` (whose details are `name` and
 /// `email`) sent as `choice` (#1661).
 ///
@@ -161,7 +176,7 @@ pub(crate) fn sender(
     email: &str,
     choice: Option<&ComposeIdentity>,
 ) -> Result<Sender, SendError> {
-    let account_name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
+    let account_name = from_name(name);
     let own = Sender {
         from: Address {
             name: account_name.clone(),
@@ -216,9 +231,7 @@ pub(crate) fn sender(
         .ok_or(SendError::InvalidSender)?;
     Ok(Sender {
         from: Address {
-            name: Some(found.name.trim().to_owned())
-                .filter(|n| !n.is_empty())
-                .or(account_name),
+            name: from_name(&found.name).or(account_name),
             email: choice.email.clone(),
         },
         reply_to: addresses(&found.reply_to),
@@ -423,6 +436,60 @@ mod tests {
             ),
             chosen("id-1", "alice@example.org"),
             "not the wildcard's matched address"
+        );
+    }
+
+    /// #1775: a JMAP identity's name comes from the server, and an account
+    /// name may predate the setup check. Neither sends an override.
+    #[test]
+    fn from_never_carries_a_bidi_override() {
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_jmap_account(
+                &mailcrane_store::NewAccount {
+                    display_name: "Ann \u{202E}moc".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: mailcrane_store::Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: mailcrane_store::Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/session",
+            )
+            .expect("account");
+        let mut admin = identity("id-admin", "admin@example.org");
+        admin.name = "Ad\u{2067}m\u{2069}in \u{200F}".into();
+        let mut unnamed = identity("id-1", "alice@example.org");
+        unnamed.name = "\u{202D}".into();
+        let change = mailcrane_store::IdentityChange::Full(vec![admin, unnamed]);
+        assert!(store
+            .apply_jmap_identities(account, &change, "s1")
+            .expect("stored"));
+        let name = |choice: Option<ComposeIdentity>| {
+            sender(
+                &store,
+                account,
+                "Ann \u{202E}moc",
+                "alice@example.org",
+                choice.as_ref(),
+            )
+            .expect("sender")
+            .from
+            .name
+        };
+        assert_eq!(name(None), Some("Ann moc".into()), "the account's own");
+        assert_eq!(
+            name(chosen("id-admin", "admin@example.org")),
+            Some("Admin \u{200F}".into()),
+            "the server's, marks kept"
+        );
+        assert_eq!(
+            name(chosen("id-1", "alice@example.org")),
+            Some("Ann moc".into()),
+            "an identity name of only an override falls back to the account's"
         );
     }
 }

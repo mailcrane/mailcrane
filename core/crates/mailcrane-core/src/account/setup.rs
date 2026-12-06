@@ -234,8 +234,17 @@ pub fn default_port(protocol: Protocol, security: Security) -> u16 {
     }
 }
 
-fn has_control(value: &str) -> bool {
+pub(crate) fn has_control(value: &str) -> bool {
     value.chars().any(char::is_control)
+}
+
+/// Whether a sender name the user typed can't be kept: a control character
+/// (a line break would break out of the From header), or a bidi override,
+/// embedding or isolate, which makes From read differently in every
+/// recipient's client (#1775). Bidi marks pass. Setup and Your name both
+/// check through this, so the two can't drift.
+pub(crate) fn name_has_invalid_characters(name: &str) -> bool {
+    has_control(name) || name.chars().any(mailcrane_mime::is_bidi_override)
 }
 
 fn check_host(host: &str, field: Field, errors: &mut Vec<FieldError>) {
@@ -296,8 +305,8 @@ pub fn validate(config: &ManualAccountConfig) -> Result<(), Vec<FieldError>> {
         });
     }
     // The display name goes into From: headers, so line breaks would allow
-    // header injection.
-    if has_control(&config.display_name) {
+    // header injection, and an override would spoof it (#1775).
+    if name_has_invalid_characters(&config.display_name) {
         errors.push(FieldError {
             field: Field::DisplayName,
             problem: FieldProblem::InvalidCharacters,

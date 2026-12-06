@@ -47,6 +47,16 @@ interface AccountSettingsCore {
         accountId: Long,
         value: String,
     ): String?
+
+    /**
+     * Changes the sender name, the name in From (#1284): trimmed, and empty sends from the address alone. Returns
+     * the name as saved. Mail already in the Outbox keeps the name it was built with.
+     * @throws SettingsFailure, for example [SettingsFailure.InvalidName] or [SettingsFailure.NameTooLong].
+     */
+    suspend fun setDisplayName(
+        accountId: Long,
+        name: String,
+    ): String
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -90,4 +100,9 @@ class UniffiAccountSettingsCore(
         accountId: Long,
         value: String,
     ): String? = withContext(io) { setProviderAuthservId(dbPath, accountId, value) }
+
+    override suspend fun setDisplayName(
+        accountId: Long,
+        name: String,
+    ): String = withContext(io) { setAccountDisplayName(dbPath, accountId, name) }
 }

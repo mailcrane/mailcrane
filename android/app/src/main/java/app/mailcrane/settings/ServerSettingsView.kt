@@ -5,12 +5,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -72,7 +70,8 @@ internal class ServerEditActions(
  * One account's servers (#775, D6): host, port, security and username. An IMAP account that signs in with a
  * password can change them here (#1460): the core checks the new servers before anything is saved. Other accounts
  * stay read-only, with a line saying why. No password is ever shown or pre-filled (#766, P11): [AccountDetails]
- * carries none, and the form's password is only what was typed.
+ * carries none, and the form's password is only what was typed. Below the servers, outside the form, comes
+ * [advanced]: the authentication server name the account's mail is checked against (#1284).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +81,7 @@ internal fun ServerSettingsView(
     onBack: () -> Unit,
     edit: ServerEditState = ServerEditState(),
     actions: ServerEditActions = ServerEditActions(),
+    advanced: @Composable () -> Unit = {},
 ) {
     val back = { if (!actions.onBackInForm()) onBack() }
     BackHandler(enabled = edit.editing) { back() }
@@ -100,13 +100,8 @@ internal fun ServerSettingsView(
             )
         },
     ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .testTag("server-settings"),
-        ) {
+        // As wide as the other settings screens, centred on a wide screen (#1283, #1777 review).
+        SettingsList(padding, rememberScrollState(), Modifier.testTag("server-settings")) {
             when {
                 edit.editing && edit.original != null -> EditForm(edit.original, edit, actions)
                 details != null -> ServerDetails(details, edit.saved, actions.onEdit)
@@ -116,6 +111,7 @@ internal fun ServerSettingsView(
                         modifier = Modifier.padding(16.dp),
                     )
             }
+            if (!edit.editing) advanced()
         }
     }
     if (edit.confirmingDiscard) {
