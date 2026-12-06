@@ -38,7 +38,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -93,7 +92,6 @@ import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -658,79 +656,64 @@ private fun ThreadItem(
     accountLabels: Map<Long, String>,
 ) {
     val single = byId[thread.newestMessageId]?.takeIf { thread.messageCount <= 1u }
-    // A reply to a conversation of one is news to see: a fresh row at rest, as switching to a conversation row
-    // gave before one swipe served both (#1772 review), rather than one swiped away for the swipe's timeout.
-    // Only on the way up: one that becomes a conversation of one while asked about must stay away.
-    val replies = remember(thread.threadId) { Replies(thread.messageCount) }.after(thread.messageCount)
+    // The conversation's count when it was swiped: one swiped away as a single message that gets a reply comes
+    // back at once, as switching to a conversation row did before one swipe served both (#1772 review).
+    var swipedAt by remember(thread.threadId) { mutableStateOf<UInt?>(null) }
+    val count by rememberUpdatedState(thread.messageCount)
     // One swipe for the item, whichever row it shows: a conversation of one swiped away whose message left the
     // list before the conversation did turned into a conversation row for a moment, in a new swipe at rest, so
     // it showed again for a split second before it went (#1198).
-    key(replies) {
-        SwipeableRow(
-            right = swipe.right,
-            left = swipe.left,
-            a11yLabel = { if (single != null) swipeA11yLabel(it, single) else threadSwipeA11yLabel(it, thread) },
-            onSwipe = { if (single != null) swipe.onSwipe(single, it) else swipe.onSwipeThread(thread, it) },
-            // Whichever row it shows now: only a conversation's swipe sets it, and a row that changed while asked
-            // must stay away (#1198 self-review).
-            keepAway = { state.deleteForGoodThread == thread.threadId },
-        ) { actions ->
-            if (single != null) {
-                MessageRow(
-                    message = single,
-                    now = now,
-                    locale = locale,
-                    modifier = Modifier.selectable(single.id, state, selection, onOpenMessage, actions),
-                    selecting = state.selecting,
-                    selected = single.id in state.selectedMessages,
-                    onAvatarClick = { selection.onToggleMessage(single.id) },
-                    accountLabel = accountLabels[single.accountId],
-                )
-            } else {
-                ThreadRow(
-                    thread = thread,
-                    newest = byId[thread.newestMessageId],
-                    now = now,
-                    locale = locale,
-                    onClick = {
-                        when {
-                            state.selecting -> selection.onToggleThread(thread.threadId)
-                            thread.messageCount <= 1u -> onOpenMessage(thread.newestMessageId)
-                            else -> onOpenThread(thread.threadId, thread.subject)
-                        }
-                    },
-                    modifier =
-                        Modifier.selectionSemantics(
-                            RowTarget.Thread(thread.threadId),
-                            state.selecting,
-                            selection,
-                            actions,
-                        ),
-                    selecting = state.selecting,
-                    selected = thread.threadId in state.selectedThreads,
-                    onAvatarClick = { selection.onToggleThread(thread.threadId) },
-                )
-            }
+    SwipeableRow(
+        right = swipe.right,
+        left = swipe.left,
+        a11yLabel = { if (single != null) swipeA11yLabel(it, single) else threadSwipeA11yLabel(it, thread) },
+        onSwipe = {
+            swipedAt = thread.messageCount
+            if (single != null) swipe.onSwipe(single, it) else swipe.onSwipeThread(thread, it)
+        },
+        backNow = { swipedAt.let { at -> at != null && at <= 1u } && count > 1u },
+        // Whichever row it shows now: only a conversation's swipe sets it, and a row that changed while asked
+        // must stay away (#1198 self-review).
+        keepAway = { state.deleteForGoodThread == thread.threadId },
+    ) { actions ->
+        if (single != null) {
+            MessageRow(
+                message = single,
+                now = now,
+                locale = locale,
+                modifier = Modifier.selectable(single.id, state, selection, onOpenMessage, actions),
+                selecting = state.selecting,
+                selected = single.id in state.selectedMessages,
+                onAvatarClick = { selection.onToggleMessage(single.id) },
+                accountLabel = accountLabels[single.accountId],
+            )
+        } else {
+            ThreadRow(
+                thread = thread,
+                newest = byId[thread.newestMessageId],
+                now = now,
+                locale = locale,
+                onClick = {
+                    when {
+                        state.selecting -> selection.onToggleThread(thread.threadId)
+                        thread.messageCount <= 1u -> onOpenMessage(thread.newestMessageId)
+                        else -> onOpenThread(thread.threadId, thread.subject)
+                    }
+                },
+                modifier =
+                    Modifier.selectionSemantics(
+                        RowTarget.Thread(thread.threadId),
+                        state.selecting,
+                        selection,
+                        actions,
+                    ),
+                selecting = state.selecting,
+                selected = thread.threadId in state.selectedThreads,
+                onAvatarClick = { selection.onToggleThread(thread.threadId) },
+            )
         }
     }
     RowDivider()
-}
-
-/**
- * Counts the times a conversation grew past one message, for [ThreadItem]'s row key. Plain fields, not state:
- * it's only read in the composition that updates it.
- */
-private class Replies(
-    private var count: UInt,
-) {
-    private var times = 0
-
-    /** The times so far, with [now] the conversation's count. */
-    fun after(now: UInt): Int {
-        if (count <= 1u && now > 1u) times++
-        count = now
-        return times
-    }
 }
 
 /**
@@ -893,6 +876,8 @@ internal fun SwipeableRow(
     removesRow: (SwipeAction) -> Boolean = ::swipeRemovesRow,
     /** While true, a row swiped away stays away past [SWIPE_REMOVE_TIMEOUT_MS]: a question about it is open (#579). */
     keepAway: () -> Boolean = { false },
+    /** When true, a row swiped away comes back before [SWIPE_REMOVE_TIMEOUT_MS], unless [keepAway] holds it. */
+    backNow: () -> Boolean = { false },
     /**
      * For Settings' sample row (#553): when set, a swipe reports its direction (`true` for start to end)
      * instead of running [onSwipe], the row always springs straight back, and TalkBack gets one action per
@@ -935,6 +920,7 @@ internal fun SwipeableRow(
     val currentOnSwipe by rememberUpdatedState(onSwipe)
     val currentRemovesRow by rememberUpdatedState(removesRow)
     val currentKeepAway by rememberUpdatedState(keepAway)
+    val currentBackNow by rememberUpdatedState(backNow)
     val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
     // Kept while the labels are, so [content] gets the same list and an unchanged row skips
     // recomposing; each action calls the latest handler. Like a swipe (gesturesEnabled below), only a row
@@ -961,10 +947,14 @@ internal fun SwipeableRow(
                 if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                 scope.launch {
                     if (toward == null && currentRemovesRow(action)) {
-                        // Back as soon as an open question about it is answered with Cancel (#882 review),
-                        // else after the timeout, and never while a question is still open.
+                        // Back as soon as an open question about it is answered with Cancel (#882 review), or
+                        // [backNow] says so, else after the timeout, and never while a question is still open.
                         withTimeoutOrNull(SWIPE_REMOVE_TIMEOUT_MS) {
-                            snapshotFlow { currentKeepAway() }.dropWhile { !it }.first { !it }
+                            var asked = false
+                            snapshotFlow { currentKeepAway() to currentBackNow() }.first { (away, back) ->
+                                if (away) asked = true
+                                !away && (asked || back)
+                            }
                         }
                         snapshotFlow { currentKeepAway() }.first { !it }
                     }

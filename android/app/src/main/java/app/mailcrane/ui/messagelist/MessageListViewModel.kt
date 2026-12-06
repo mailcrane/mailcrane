@@ -307,9 +307,10 @@ class MessageListViewModel
          * of one whose message has left the list since [before]: it would show as a conversation row of a message
          * that's gone, and a swiped row would come back as it (#1198 self-review). One whose message was never
          * loaded (older than the loaded window) stays: it shows as a conversation row on purpose (#1772 review).
-         * So does one whose message new mail pushed out of the window, older than every message still loaded:
-         * it's still in the folder (#1772 review). One archived from the bottom just as new mail came stays as
-         * a conversation row until the next read; dropping a message that's still there would be worse.
+         * So does one whose message new mail pushed out of a full window, older than every message still loaded:
+         * it's still in the folder (#1772 review). A window that isn't full had nothing pushed out, so there a
+         * missing message has left. One archived from the bottom of a full window just as new mail came stays
+         * as a conversation row until the next read; dropping a message that's still there would be worse.
          */
         private fun MessageListState.withThreads(
             threads: List<ThreadSummary>?,
@@ -318,7 +319,7 @@ class MessageListViewModel
             when {
                 threads == null -> {
                     val now = messages.mapTo(HashSet(messages.size)) { it.id }
-                    val oldest = messages.minWithOrNull(LIST_ORDER)
+                    val oldest = messages.takeIf { it.size >= window }?.minWithOrNull(LIST_ORDER)
                     val left =
                         before.messages.mapNotNullTo(HashSet()) { m ->
                             m.id.takeIf { it !in now && (oldest == null || LIST_ORDER.compare(m, oldest) >= 0) }

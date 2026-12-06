@@ -395,9 +395,39 @@ class SwipeUiTest {
         assertTrue("swiped away", shownLeft("Subject 2") < start - 100f)
         // A reply arrives: the conversation now holds two messages, and the list keeps it.
         state = state.copy(threads = state.threads.map { if (it.threadId == 2L) it.copy(messageCount = 2u) else it })
-        step(500)
-        assertEquals("back well before the swipe's timeout", start, shownLeft("Subject 2"), 1f)
+        // About 2 s after the swipe: before its 3 s timeout, so only the reply can have brought it back.
+        step(1_000)
+        assertEquals("back before the swipe's timeout", start, shownLeft("Subject 2"), 1f)
         assertEquals("the action ran once", listOf(2L to SwipeAction.ARCHIVE), swiped)
+    }
+
+    /**
+     * #1772 self-review: a conversation of one asked about (delete for good) that gets a reply meanwhile stays
+     * away while asked; only Cancel brings it back.
+     */
+    @Test
+    fun aConversationOfOneAskedAboutStaysAwayWhenItGetsAReply() {
+        // Its message isn't loaded, so it shows as a conversation row and swipes as the conversation.
+        val one = ThreadSummary(9, "Subject 9", listOf("Ana"), 1u, 0u, now, false, false, 99)
+        state = state.copy(grouped = true, threads = listOf(one))
+        show()
+        val start = shownLeft("Subject 9")
+        compose.mainClock.autoAdvance = false
+        compose
+            .onAllNodes(subjectNode("Subject 9"), useUnmergedTree = true)
+            .onFirst()
+            .performTouchInput { swipeLeft() }
+        step(1_000)
+        assertEquals(listOf(9L to SwipeAction.ARCHIVE), threadSwipes)
+        state = state.copy(deleteForGoodThread = 9)
+        step(500)
+        state = state.copy(threads = listOf(one.copy(messageCount = 2u)))
+        step(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
+        assertTrue("away while asked", shownLeft("Subject 9") < start - 100f)
+        state = state.copy(deleteForGoodThread = null)
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals("back after Cancel", start, shownLeft("Subject 9"), 1f)
     }
 
     /**

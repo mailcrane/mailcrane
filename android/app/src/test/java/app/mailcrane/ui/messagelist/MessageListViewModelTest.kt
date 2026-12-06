@@ -754,6 +754,26 @@ class MessageListViewModelTest {
         }
 
     /**
+     * #1772 self-review: when conversations can't be read, the bottom message of a folder that doesn't fill the
+     * window wasn't pushed out by anything; archived, its conversation of one goes too.
+     */
+    @Test
+    fun whenConversationsCantBeReadTheBottomMessageOfAShortFolderGoes() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { threads = (3L downTo 1L).map { oneMessageThread(it) } }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            core.messages = core.messages.filter { it.id != 1L }
+            core.onListThreads = { throw SyncFailure.Failed(SyncErrorKind.BUSY) }
+            vm.onShown()
+            assertEquals(
+                listOf(3L, 2L),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /**
      * #1772 review: when conversations can't be read, new mail that pushes the oldest loaded messages out of the
      * window doesn't drop their conversations of one: those messages are still in the folder.
      */
