@@ -398,7 +398,7 @@ fun SettingsContent(
         topBar = {
             MailcraneTopBar(
                 // The screen's heading for TalkBack (M6-01, #1048).
-                title = { Text(stringResource(R.string.settings_title), Modifier.semantics { heading() }) },
+                title = stringResource(R.string.settings_title),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(

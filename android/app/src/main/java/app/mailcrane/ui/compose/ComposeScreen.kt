@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -59,9 +58,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
@@ -203,22 +200,10 @@ fun ComposeContent(
         topBar = {
             Column {
                 MailcraneTopBar(
-                    title = {
-                        // One line, never broken mid-word under the actions (#340). At large text "New message" doesn't
-                        // fit beside them, so it shrinks just enough to show whole (#1084, #1106 QA), never below 16 sp
-                        // (still larger than the normal-size title at 2.0); only past that is it shortened.
-                        Text(
-                            stringResource(composeTitle(state)),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            autoSize =
-                                TextAutoSize.StepBased(
-                                    minFontSize = 16.sp,
-                                    maxFontSize = MaterialTheme.typography.titleLarge.fontSize,
-                                ),
-                            modifier = Modifier.semantics { heading() },
-                        )
-                    },
+                    // One line, never broken mid-word under the actions (#340). At large text "New message" shrinks just
+                    // enough to show whole beside them (#1084, #1106 QA), down to 16 sp; past that it goes whole on a
+                    // line under them rather than "New …" (#1379).
+                    title = stringResource(composeTitle(state)),
                     navigationIcon = {
                         IconButton(onClick = actions.onClose, enabled = !state.sending) {
                             Icon(

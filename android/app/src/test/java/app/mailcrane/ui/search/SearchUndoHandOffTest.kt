@@ -105,7 +105,14 @@ class SearchUndoHandOffTest {
         val vm = SearchViewModel(core, FakeAppSettings(), ACCOUNT, folderId, TestUndoClock(), handOff)
         compose.setContent {
             MailcraneTheme {
-                SearchScreen(accountId = ACCOUNT, folderId = folderId, onOpenMessage = {}, onBack = {}, viewModel = vm)
+                SearchScreen(
+                    accountId = ACCOUNT,
+                    folderId = folderId,
+                    onOpenMessage = {},
+                    onBack = {},
+                    onOpenDraft = {},
+                    viewModel = vm,
+                )
             }
         }
         compose.waitForIdle()
@@ -164,7 +171,14 @@ class SearchUndoHandOffTest {
         compose.setContent {
             MailcraneTheme {
                 if (shown) {
-                    SearchScreen(accountId = ACCOUNT, folderId = 7, onOpenMessage = {}, onBack = {}, viewModel = vm)
+                    SearchScreen(
+                        accountId = ACCOUNT,
+                        folderId = 7,
+                        onOpenMessage = {},
+                        onBack = {},
+                        onOpenDraft = {},
+                        viewModel = vm,
+                    )
                 }
             }
         }
