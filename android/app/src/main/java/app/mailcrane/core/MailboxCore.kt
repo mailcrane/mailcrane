@@ -727,6 +727,18 @@ class UniffiMailboxCore(
         mimeType: String,
     ): Boolean = app.mailcrane.core.attachmentAsksFirst(name, savedName, mimeType)
 
+    override fun inlineParts(messageId: Long): Map<String, InlinePart?>? =
+        getInlineParts(dbPath, messageId)?.let { images ->
+            buildMap {
+                // The core lists them in body order; the first part with an id is the one shown. An image too large
+                // to come with the others is left out (#1377 review): null, so it's read alone.
+                for (image in images) {
+                    if (image.contentId in this) continue
+                    put(image.contentId, if (image.leftOut) null else InlinePart(image.mimeType, image.bytes))
+                }
+            }
+        }
+
     override fun inlinePart(
         messageId: Long,
         contentId: String,

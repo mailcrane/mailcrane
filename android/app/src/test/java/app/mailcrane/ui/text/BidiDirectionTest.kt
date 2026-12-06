@@ -7,6 +7,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -26,7 +27,9 @@ import app.mailcrane.ui.compose.RecipientChip
 import app.mailcrane.ui.compose.RecipientField
 import app.mailcrane.ui.compose.RecipientFieldState
 import app.mailcrane.ui.compose.RecipientSuggestions
+import app.mailcrane.ui.compose.fromChoicesOf
 import app.mailcrane.ui.folders.FolderDrawer
+import app.mailcrane.ui.folders.ShownAddressLayout
 import app.mailcrane.ui.search.SearchChipActions
 import app.mailcrane.ui.search.SearchChips
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -172,7 +175,8 @@ class BidiDirectionTest {
     @Test
     fun theComposeFromLineKeepsTheAddressLtrUnderAnRtlLayout() {
         val named = AccountSummary(1, "ana@example.org", "Ana Lima")
-        show { FromPicker(accounts = listOf(named), selected = named, enabled = true, onSelect = {}) }
+        val choices = fromChoicesOf(listOf(named), emptyMap(), null, null)
+        show { FromPicker(choices = choices, selected = choices[0], enabled = true, onSelect = {}) }
         val field = fromField()
         val layout = layoutOf(field)
         val text = layout.layoutInput.text.text
@@ -186,7 +190,8 @@ class BidiDirectionTest {
 
     @Test
     fun aBareFromAddressIsLtrUnderAnRtlLayout() {
-        show { FromPicker(accounts = listOf(ana), selected = ana, enabled = true, onSelect = {}) }
+        val choices = fromChoicesOf(listOf(ana), emptyMap(), null, null)
+        show { FromPicker(choices = choices, selected = choices[0], enabled = true, onSelect = {}) }
         val layout = layoutOf(fromField())
         val text = layout.layoutInput.text.text
         assertEquals("\u2066ana@example.org\u2069", text)
@@ -218,10 +223,12 @@ class BidiDirectionTest {
     }
 
     private fun layoutOf(node: SemanticsNodeInteraction): TextLayoutResult {
+        val config = node.fetchSemanticsNode().config
+        // An account address in the drawer or the search menu is an AddressText, which gives its layout under its
+        // own key (#1338).
+        config.getOrNull(ShownAddressLayout)?.let { return it()!! }
         val results = mutableListOf<TextLayoutResult>()
-        node
-            .fetchSemanticsNode()
-            .config[SemanticsActions.GetTextLayoutResult]
+        config[SemanticsActions.GetTextLayoutResult]
             .action!!
             .invoke(results)
         return results.single()

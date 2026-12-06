@@ -1,6 +1,5 @@
 package app.mailcrane.ui.messagelist
 
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -18,7 +17,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -34,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.message.ToolbarItem
+import app.mailcrane.ui.message.WithTopBarWidth
 import app.mailcrane.ui.message.drawnIcon
 import app.mailcrane.ui.message.flagIcon
 import app.mailcrane.ui.message.readIcon
@@ -61,7 +60,7 @@ data class SelectionHandlers(
 )
 
 /** The selection bar's own actions, in the bar's order; they move into More when the count needs the room (#1340). */
-private val SELECTION_ITEMS = listOf(ToolbarItem.ARCHIVE, ToolbarItem.DELETE, ToolbarItem.READ)
+private val SELECTION_ITEMS = listOf(ToolbarItem.ARCHIVE, ToolbarItem.DELETE, ToolbarItem.READ, ToolbarItem.STAR)
 
 /** The title's own padding in Material's `TopAppBar`, each side of the text. */
 private val TITLE_PADDING = 4.dp
@@ -97,17 +96,15 @@ internal fun SelectionTopBar(
     val allFlagged = state.allSelectedFlagged
     val title = pluralStringResource(R.plurals.bulk_selected_count, count, count)
     val density = LocalDensity.current
-    val direction = LocalLayoutDirection.current
     val measurer = rememberTextMeasurer()
     val titleStyle = MaterialTheme.typography.titleLarge
     var menuOpen by rememberSaveable { mutableStateOf(false) }
-    BoxWithConstraints {
-        val insets = TopAppBarDefaults.windowInsets
-        val sides = with(density) { (insets.getLeft(density, direction) + insets.getRight(density, direction)).toDp() }
+    WithTopBarWidth { barWidth ->
         val titlePx = measurer.measure(title, titleStyle, maxLines = 1, softWrap = false).size.width
-        // Archive, Delete and Read stay while the count has room; the rest of the actions live in More (#1340).
+        // Archive, Delete, Read and Flag stay while the count has room, Flag the first to go, as in the reader; the
+        // rest of the actions live in More (#1340, #1757).
         val (inBar, inMenu) =
-            splitToolbar(selectionSlots(maxWidth - sides, titlePx, density), SELECTION_ITEMS, menuItems = 1)
+            splitToolbar(selectionSlots(barWidth, titlePx, density), SELECTION_ITEMS, menuItems = 1)
         val actions =
             mapOf(
                 ToolbarItem.ARCHIVE to
@@ -122,20 +119,23 @@ internal fun SelectionTopBar(
                         readIcon(offersMarkRead = !allRead),
                         if (allRead) R.string.message_mark_unread else R.string.message_mark_read,
                     ) { handlers.onAction(if (allRead) BulkAction.UNREAD else BulkAction.READ) },
+                // A filled star for "Remove flag", as in the reader (#1370).
+                ToolbarItem.STAR to
+                    BulkItem(flagIcon(allFlagged), if (allFlagged) R.string.message_unflag else R.string.message_flag) {
+                        handlers.onAction(if (allFlagged) BulkAction.UNFLAG else BulkAction.FLAG)
+                    },
             )
         val menu =
             inMenu.map { actions.getValue(it) } +
                 listOf(
-                    // A filled star for "Remove flag", as in the reader (#1370).
-                    BulkItem(flagIcon(allFlagged), if (allFlagged) R.string.message_unflag else R.string.message_flag) {
-                        handlers.onAction(if (allFlagged) BulkAction.UNFLAG else BulkAction.FLAG)
-                    },
                     BulkItem(R.drawable.ic_mc_folder, R.string.message_move, handlers.onMove),
                     BulkItem(R.drawable.ic_mc_label, R.string.colour_flags_action, handlers.onColourFlags),
                 ) +
                 // Hidden once every loaded row is selected: it would do nothing (#1340).
                 listOfNotNull(
-                    BulkItem(null, R.string.bulk_select_all, handlers.onSelectAll).takeUnless { state.allRowsSelected },
+                    BulkItem(R.drawable.ic_mc_select_all, R.string.bulk_select_all, handlers.onSelectAll).takeUnless {
+                        state.allRowsSelected
+                    },
                 )
         MailcraneTopBar(
             modifier = Modifier.testTag("selection-bar"),
@@ -176,10 +176,9 @@ internal fun SelectionTopBar(
                     for (item in menu) {
                         DropdownMenuItem(
                             text = { Text(stringResource(item.label)) },
-                            leadingIcon =
-                                item.icon?.let { icon ->
-                                    { Icon(painterResource(icon), null, Modifier.semantics { drawnIcon = icon }) }
-                                },
+                            leadingIcon = {
+                                Icon(painterResource(item.icon), null, Modifier.semantics { drawnIcon = item.icon })
+                            },
                             onClick = {
                                 menuOpen = false
                                 item.onClick()
@@ -192,9 +191,9 @@ internal fun SelectionTopBar(
     }
 }
 
-/** One selection action, as the bar or the More menu shows it; [icon] null shows none in the menu. */
+/** One selection action, as the bar or the More menu shows it; each has an icon, so the menu's labels line up. */
 private class BulkItem(
-    val icon: Int?,
+    val icon: Int,
     val label: Int,
     val onClick: () -> Unit,
 )
@@ -202,12 +201,10 @@ private class BulkItem(
 @Composable
 private fun BarAction(item: BulkItem) {
     IconButton(onClick = item.onClick) {
-        // Only the menu shows an item without an icon (Select all); the bar's three all have one.
-        val icon = requireNotNull(item.icon) { "a bar action needs an icon" }
         Icon(
-            painter = painterResource(icon),
+            painter = painterResource(item.icon),
             contentDescription = stringResource(item.label),
-            modifier = Modifier.semantics { drawnIcon = icon },
+            modifier = Modifier.semantics { drawnIcon = item.icon },
         )
     }
 }

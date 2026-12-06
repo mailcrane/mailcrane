@@ -50,7 +50,8 @@ pub enum RuleConditionInfo {
         text: String,
     },
     HasAttachment,
-    /// Exactly this List-Id, for example `news.example.org`.
+    /// The List-Id contains this, ignoring case, for example
+    /// `news.example.org` (#1366).
     ListId {
         id: String,
     },

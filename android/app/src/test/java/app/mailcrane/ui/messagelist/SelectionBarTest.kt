@@ -27,6 +27,7 @@ import app.mailcrane.R
 import app.mailcrane.a11y.assertAccessible
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.ui.message.DrawnIconKey
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,8 +42,8 @@ import java.time.ZonedDateTime
 
 /**
  * #1340: the selection bar shows the count in full ("1 selected", "120 selected") and offers Select all. Archive,
- * Delete and Read stay in the bar while the count has room; Flag, Move to…, Colour flags and Select all are in More.
- * Native graphics, so the title's text is measured with a real font.
+ * Delete, Read and Flag stay in the bar while the count has room, Flag the first to move into More (#1757); Move to…,
+ * Colour flags and Select all are in More. Native graphics, so the title's text is measured with a real font.
  */
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @RunWith(RobolectricTestRunner::class)
@@ -97,6 +98,7 @@ class SelectionBarTest {
             val base = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(base.density, fontScale)) {
                 MailcraneTheme {
+                    // Clamped to the window: a test of a wider bar widens the window too (+w600dp).
                     Box(Modifier.width(width)) {
                         SelectionTopBar(
                             state,
@@ -167,29 +169,31 @@ class SelectionBarTest {
         compose.assertAccessible("selection bar at 320dp, 2x", needsHeading = false)
     }
 
-    /** At 411 dp and normal text, Archive, Delete and Read are in the bar; the rest is in More, each still wired. */
+    /**
+     * With room to spare (a 600 dp tablet pane or landscape), Archive, Delete, Read and Flag are all in the bar, so
+     * Flag is one tap as before #1340 (#1757); the rest is in More, each still wired.
+     */
     @Test
-    fun theBarKeepsArchiveDeleteAndReadAndMoreHoldsTheRest() {
+    @Config(qualifiers = "+w600dp")
+    fun theBarKeepsArchiveDeleteReadAndFlagAndMoreHoldsTheRest() {
+        width = 600.dp
         select(1)
         show()
-        for (label in listOf(R.string.message_archive, R.string.message_delete, R.string.message_mark_unread)) {
+        val barActions =
+            listOf(
+                R.string.message_archive,
+                R.string.message_delete,
+                R.string.message_mark_unread,
+                R.string.message_flag,
+            )
+        for (label in barActions) {
             assertTrue(text(label), inBar(text(label)))
         }
-        for (label in listOf(R.string.message_flag, R.string.message_move, R.string.colour_flags_action)) {
+        for (label in listOf(R.string.message_move, R.string.colour_flags_action, R.string.bulk_select_all)) {
             assertFalse(text(label), inBar(text(label)))
         }
-        compose.onNodeWithContentDescription(text(R.string.message_archive)).performClick()
-        compose.onNodeWithContentDescription(text(R.string.message_delete)).performClick()
-        compose.onNodeWithContentDescription(text(R.string.message_mark_unread)).performClick()
-        for (
-        label in
-        listOf(
-            R.string.message_flag,
-            R.string.message_move,
-            R.string.colour_flags_action,
-            R.string.bulk_select_all,
-        )
-        ) {
+        for (label in barActions) compose.onNodeWithContentDescription(text(label)).performClick()
+        for (label in listOf(R.string.message_move, R.string.colour_flags_action, R.string.bulk_select_all)) {
             openMore()
             compose.onNodeWithText(text(label)).performClick()
             compose.waitForIdle()
@@ -212,17 +216,55 @@ class SelectionBarTest {
         assertEquals(0, selectionSlots((395 / 2.625f).dp, titlePx = 100, density))
     }
 
+    /** On a 320 dp phone the count needs the room: Flag, the reader's first to go after Snooze, is in More. */
+    @Test
+    fun flagMovesIntoMoreWhenTheCountNeedsTheRoom() {
+        width = 320.dp
+        select(120)
+        show()
+        assertFalse(inBar(text(R.string.message_flag)))
+        openMore()
+        assertTrue(inMenu(text(R.string.message_flag)))
+        assertEquals(R.drawable.ic_mc_star, drawnIn(R.string.message_flag))
+        compose.onNodeWithText(text(R.string.message_flag)).performClick()
+        assertEquals(listOf("FLAG"), calls)
+        // Every selected row flagged: More offers Remove flag with the filled star, as the reader does (#1370).
+        state = state.copy(messages = state.messages.map { it.copy(isFlagged = true) })
+        openMore()
+        assertEquals(R.drawable.ic_mc_star_filled, drawnIn(R.string.message_unflag))
+        compose.onNodeWithText(text(R.string.message_unflag)).performClick()
+        assertEquals(listOf("FLAG", "UNFLAG"), calls)
+    }
+
+    /** The icon the More item labelled [label] draws. */
+    private fun drawnIn(label: Int) = compose.onNodeWithText(text(label)).fetchSemanticsNode().config[DrawnIconKey]
+
+    /** #1757: every More item has a leading icon, Select all's a ticked box, so the labels line up. */
+    @Test
+    fun everyMenuItemHasAnIcon() {
+        width = 320.dp
+        select(120)
+        show()
+        openMore()
+        for (label in listOf(R.string.message_move, R.string.colour_flags_action, R.string.bulk_select_all)) {
+            val node = compose.onNodeWithText(text(label)).fetchSemanticsNode()
+            assertTrue(text(label), node.config.contains(DrawnIconKey))
+        }
+        assertEquals(R.drawable.ic_mc_select_all, drawnIn(R.string.bulk_select_all))
+    }
+
     @Test
     fun selectAllIsHiddenWhenEveryLoadedRowIsSelected() {
         select(3, loaded = 3)
         show()
         openMore()
-        assertTrue(inMenu(text(R.string.message_flag)))
+        assertTrue(inMenu(text(R.string.message_move)))
         assertFalse(inMenu(text(R.string.bulk_select_all)))
     }
 
     /** Every action is in the bar or in More at any width and scale, and the count is never cut while it can fit. */
     @Test
+    @Config(qualifiers = "+w600dp")
     fun everyActionIsReachableAtEveryWidth() {
         show()
         val actions =
@@ -245,7 +287,8 @@ class SelectionBarTest {
                 openMore()
                 val menu = actions.filter(::inMenu)
                 assertEquals("$barWidth, ${scale}x", actions.toSet(), (bar + menu).toSet())
-                compose.onNodeWithText(text(R.string.message_flag)).performClick()
+                // Close More by picking an item that's always in it.
+                compose.onNodeWithText(text(R.string.message_move)).performClick()
                 compose.waitForIdle()
             }
         }

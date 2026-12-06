@@ -1,0 +1,1 @@
+Compose's From picker lists a JMAP account's identities. Switching identity swaps an unedited signature and the identity's Bcc, and Compose says in plain words when a From address can't send or can't be signed as.

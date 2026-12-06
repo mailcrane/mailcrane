@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -186,6 +187,9 @@ class SelectionUiTest {
 
     private fun draws(icon: Int) = SemanticsMatcher.expectValue(DrawnIconKey, icon)
 
+    /** The Flag action by [label], in the bar (a described icon) or in More (a menu item's text). */
+    private fun flagAction(label: String) = hasText(label) or hasContentDescription(label)
+
     /**
      * #1370: the bar's Flag and read actions draw what they offer, as the reader does: a filled star for "Remove
      * flag", an outline one for "Flag"; an open envelope for "Mark as read", a closed one for "Mark as unread".
@@ -196,19 +200,20 @@ class SelectionUiTest {
         // Message 1 is unread and flagged, message 2 read and flagged, message 3 read and not flagged.
         state = MessageListState(messages = flagged, isLoading = false, selectedMessages = setOf(1L, 2L))
         show()
-        // Flag is in More since #1340: its menu item draws the star (merged into the item).
+        // Flag is in the bar here (#1757), or in More when the count needs the room; either draws the star.
+        // SelectionBarTest checks the menu item's star on a narrow bar.
         compose.onNodeWithContentDescription("More options").performClick()
-        compose.onNode(hasText("Remove flag")).assert(draws(R.drawable.ic_mc_star_filled))
+        compose.onNode(flagAction("Remove flag")).assert(draws(R.drawable.ic_mc_star_filled))
         compose.onNodeWithContentDescription("Mark as read").assert(draws(R.drawable.ic_mc_mail_open))
 
         state = state.copy(selectedMessages = setOf(2L))
-        compose.onNode(hasText("Remove flag")).assert(draws(R.drawable.ic_mc_star_filled))
+        compose.onNode(flagAction("Remove flag")).assert(draws(R.drawable.ic_mc_star_filled))
         compose.onNodeWithContentDescription("Mark as unread").assert(draws(R.drawable.ic_mc_mail))
 
         // A mix of flagged and not: the outline star, "Flag".
         state = state.copy(selectedMessages = setOf(2L, 3L))
-        compose.onNode(hasText("Flag")).assert(draws(R.drawable.ic_mc_star))
-        compose.onNode(hasText("Remove flag")).assertDoesNotExist()
+        compose.onNode(flagAction("Flag")).assert(draws(R.drawable.ic_mc_star))
+        compose.onNode(flagAction("Remove flag")).assertDoesNotExist()
     }
 
     @Test
