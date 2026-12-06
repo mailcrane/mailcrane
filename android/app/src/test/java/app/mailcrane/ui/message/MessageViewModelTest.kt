@@ -1384,6 +1384,34 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aConfirmedDeleteKeepsTheAccountItWasAskedWithWhenTheScreenReloadedBeforeTheQuestion() =
+        runTest {
+            // #1790 self-review: a reload while Delete asks the core leaves no message shown by the time the
+            // "Delete for good?" question is answered; a sync has moved the message out of Trash meanwhile, so the
+            // yes takes the undoable path. The account read before the question is the one handed over.
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 9L
+                    inTrash = true
+                }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            core.duringCount = {
+                core.duringCount = {}
+                core.rowDropped = true
+                vm.load()
+            }
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            assertTrue("no message shown by then", vm.state.value !is MessageState.Ready)
+            core.inTrash = false
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(listOf(MessageAction.Delete to true), core.swiped)
+            assertEquals(9L, handOff.pending.value?.accountId)
+        }
+
+    @Test
     fun deleteFromTrashAsksFirstAndCancelKeepsTheMessage() =
         runTest {
             // #1068: a Delete that would be for good asks first, as the list does; nothing is deleted until the

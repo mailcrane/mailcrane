@@ -382,6 +382,12 @@ class MessageViewModel
          */
         val confirmForGood: StateFlow<Long?> = _confirmForGood.asStateFlow()
 
+        /**
+         * The message [confirmForGood] asked about and its account, read before the core was asked: by the
+         * user's yes, a reload may have left no message shown to read it from (#1790 self-review).
+         */
+        private var askedAbout: Pair<Long, Long>? = null
+
         /** An Archive or Delete is on its way: more are ignored until the screen leaves or it's refused. */
         private var leaving = false
 
@@ -583,10 +589,13 @@ class MessageViewModel
             accountId: Long,
         ) {
             _confirmForGood.value = null
+            val asked = askedAbout
+            askedAbout = null
             if (id != messageId || leaving) return
             leaving = true
-            // Its account, read now: a reload while the core is asked may leave the state Loading (#1790 review).
-            val account = accountOf(accountId)
+            // Its account, as read when the question was asked, else now: a reload while the dialog shows or while
+            // the core is asked again may leave no message shown (#1790 review).
+            val account = asked?.takeIf { it.first == id }?.second ?: accountOf(accountId)
             viewModelScope.launch {
                 val folder = (_state.value as? MessageState.Ready)?.message?.folderId ?: 0L
                 val stillForGood =
@@ -643,6 +652,7 @@ class MessageViewModel
                         // Nothing to undo, so ask first (#1068): nothing is deleted until the user confirms. State,
                         // not a one-off effect, so it can't wait unread and pop up at a later open (#1088 review).
                         leaving = false
+                        askedAbout = id to account
                         _confirmForGood.value = id
                         return@launch
                     }
