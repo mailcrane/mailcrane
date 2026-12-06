@@ -297,13 +297,14 @@ class AccountLabelRowTest {
         showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = "שלום"))
         val preview = rowLinesShown()[1]
         assertEquals("${lri("test2@example.org")} · ${fsi("שלום")}", preview)
-        // The isolated address doesn't set the line's direction; the layout's does, not the Hebrew preview's.
+        // An LTR line with the address left to right. This pins the output, not the forced direction: with both
+        // pieces isolated, first-strong detection would also fall back to the LTR layout (#1761 self-review).
         assertEquals(ResolvedTextDirection.Ltr to ResolvedTextDirection.Ltr, previewLayout(preview))
     }
 
     @Test
     fun aPreviewOfOnlyBidiControlsCountsAsNone() {
-        showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = "‮‎ "))
+        showRow(MailboxDensity.COMFORTABLE, devMail.copy(snippet = "\u202E\u200E "))
         // No " · " before an empty isolate: the address follows the subject, as with no preview.
         assertEquals(listOf("Dev Mail 2 · 4", lri("test2@example.org")), rowLinesShown())
     }
