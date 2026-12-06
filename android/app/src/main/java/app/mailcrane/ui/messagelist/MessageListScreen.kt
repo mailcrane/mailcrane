@@ -657,13 +657,17 @@ private fun ThreadItem(
     accountLabels: Map<Long, String>,
 ) {
     val single = byId[thread.newestMessageId]?.takeIf { thread.messageCount <= 1u }
-    if (single != null) {
-        SwipeableRow(
-            right = swipe.right,
-            left = swipe.left,
-            a11yLabel = { swipeA11yLabel(it, single) },
-            onSwipe = { swipe.onSwipe(single, it) },
-        ) { actions ->
+    // One swipe for the item, whichever row it shows: a conversation of one swiped away whose message left the
+    // list before the conversation did turned into a conversation row for a moment, in a new swipe at rest, so
+    // it showed again for a split second before it went (#1198).
+    SwipeableRow(
+        right = swipe.right,
+        left = swipe.left,
+        a11yLabel = { if (single != null) swipeA11yLabel(it, single) else threadSwipeA11yLabel(it, thread) },
+        onSwipe = { if (single != null) swipe.onSwipe(single, it) else swipe.onSwipeThread(thread, it) },
+        keepAway = { single == null && state.deleteForGoodThread == thread.threadId },
+    ) { actions ->
+        if (single != null) {
             MessageRow(
                 message = single,
                 now = now,
@@ -674,15 +678,7 @@ private fun ThreadItem(
                 onAvatarClick = { selection.onToggleMessage(single.id) },
                 accountLabel = accountLabels[single.accountId],
             )
-        }
-    } else {
-        SwipeableRow(
-            right = swipe.right,
-            left = swipe.left,
-            a11yLabel = { threadSwipeA11yLabel(it, thread) },
-            onSwipe = { swipe.onSwipeThread(thread, it) },
-            keepAway = { state.deleteForGoodThread == thread.threadId },
-        ) { actions ->
+        } else {
             ThreadRow(
                 thread = thread,
                 newest = byId[thread.newestMessageId],

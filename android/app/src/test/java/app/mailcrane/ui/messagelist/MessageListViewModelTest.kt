@@ -126,12 +126,16 @@ private class FakeMailbox(
 
     var threadReads = 0
 
+    /** Runs as the conversations are read, after the messages (#1198). */
+    var onListThreads: () -> Unit = {}
+
     override suspend fun listThreads(
         folderId: Long,
         offset: Int,
         limit: Int,
     ): List<ThreadSummary> {
         threadReads++
+        onListThreads()
         return threads.drop(offset).take(limit)
     }
 
@@ -664,6 +668,43 @@ class MessageListViewModelTest {
         id: Long,
         count: UInt,
     ) = ThreadSummary(id, "Subject $id", listOf("Ana", "Bob"), count, 1u, id, false, false, id * 10)
+
+    /**
+     * #1198: a reload shows the messages and the conversations together. It used to show the messages first,
+     * so a conversation of one whose message had gone showed as a conversation row until its conversation went
+     * too; a swiped row came back for a split second.
+     */
+    @Test
+    fun aConversationOfOneNeverShowsWithoutItsMessage() =
+        runTest {
+            val core =
+                FakeMailbox(stored = 3).apply {
+                    threads = (3L downTo 1L).map { oneMessageThread(it) }
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            val shown = mutableListOf<MessageListState>()
+            core.onListThreads = { shown += vm.state.value }
+            // Message 2 is archived: the core drops it and its conversation.
+            core.messages = core.messages.filter { it.id != 2L }
+            core.threads = core.threads.filter { it.threadId != 2L }
+            vm.onShown()
+            assertTrue("the conversations were read", shown.isNotEmpty())
+            for (state in shown + vm.state.value) {
+                val ids = state.messages.mapTo(HashSet()) { it.id }
+                val alone = state.threads.filter { it.messageCount == 1u && it.newestMessageId !in ids }
+                assertTrue("a conversation of one without its message: $alone", alone.isEmpty())
+            }
+            assertEquals(
+                listOf(3L, 1L),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /** A conversation of message [id] alone, as the core lists it. */
+    private fun oneMessageThread(id: Long) =
+        ThreadSummary(id, "Message $id", listOf("Ana"), 1u, 1u, id, false, false, id)
 
     @Test
     fun conversationsFollowTheSetting() =

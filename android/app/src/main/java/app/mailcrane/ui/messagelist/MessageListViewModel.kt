@@ -282,25 +282,37 @@ class MessageListViewModel
 
         /** Re-reads the conversations for the loaded range, when grouping is on. */
         private suspend fun refreshThreads() {
-            // Conversations are per folder; the Unified Inbox lists messages.
-            if (!_state.value.grouped || unified) {
-                _state.update { it.copy(threads = emptyList()) }
-                return
+            val threads = readThreads()
+            _state.update { it.withThreads(threads) }
+        }
+
+        /**
+         * The conversations for the loaded range: none while grouping is off or in the Unified Inbox, which
+         * lists messages (conversations are per folder). Null when they couldn't be read; the error is posted.
+         */
+        private suspend fun readThreads(): List<ThreadSummary>? {
+            if (!_state.value.grouped || unified) return emptyList()
+            return try {
+                core.listThreads(folderId, 0, window.coerceAtMost(READ_CHUNK * 2))
+            } catch (e: SyncFailure.Failed) {
+                if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
+                null
             }
-            try {
-                val threads = core.listThreads(folderId, 0, window.coerceAtMost(READ_CHUNK * 2))
-                _state.update { s ->
-                    s.copy(
+        }
+
+        /** This state with [threads] from [readThreads]; null keeps the conversations shown. */
+        private fun MessageListState.withThreads(threads: List<ThreadSummary>?): MessageListState =
+            when {
+                threads == null -> this
+                threads.isEmpty() && (!grouped || unified) -> copy(threads = emptyList())
+                else ->
+                    copy(
                         threads = threads,
                         // A conversation deleted for good holds its swiped row away until the list drops it
                         // (#882 review).
-                        deleteForGoodThread = s.deleteForGoodThread?.takeIf { id -> threads.any { it.threadId == id } },
+                        deleteForGoodThread = deleteForGoodThread?.takeIf { id -> threads.any { it.threadId == id } },
                     )
-                }
-            } catch (e: SyncFailure.Failed) {
-                if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
             }
-        }
 
         /** Long-press, or a tap while selecting: selects or deselects a message row. */
         fun toggleMessage(id: Long) {
@@ -903,8 +915,12 @@ class MessageListViewModel
             reading.withLock {
                 try {
                     val messages = readWindow()
-                    _state.update { it.copy(messages = messages, isLoading = false, loadError = null) }
-                    refreshThreads()
+                    // Messages and conversations in one update: a conversation of one whose message had already
+                    // gone showed as a conversation row for a frame before it went too (#1198).
+                    val threads = readThreads()
+                    _state.update {
+                        it.copy(messages = messages, isLoading = false, loadError = null).withThreads(threads)
+                    }
                     pruneSelection()
                 } catch (e: SyncFailure.Failed) {
                     if (_state.value.messages.isEmpty()) {

@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -300,5 +301,68 @@ class SwipeUiTest {
         compose.waitForIdle()
         assertEquals(listOf(9L to SwipeAction.ARCHIVE), threadSwipes)
         assertTrue("not run as a single message", swiped.isEmpty())
+    }
+
+    /**
+     * #1198: a conversation of one swiped away never shows again, not even for a frame, while the list drops it.
+     * The list used to drop its message first and the conversation a moment later; in between the item showed
+     * a conversation row, in a new swipe at rest, so the row was back for a split second before it went.
+     */
+    @Test
+    fun aSwipedConversationOfOneStaysAwayWhileTheListDropsIt() {
+        state =
+            state.copy(
+                grouped = true,
+                threads =
+                    state.messages.map {
+                        ThreadSummary(it.id, it.subject, listOf(it.fromName), 1u, 0u, it.date, false, false, it.id)
+                    },
+            )
+        show()
+        val start = left("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("Subject 2", useUnmergedTree = true).performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
+        assertTrue("swiped away", left("Subject 2") < start - 100f)
+
+        // Its message leaves the list before its conversation does.
+        state = state.copy(messages = state.messages.filter { it.id != 2L })
+        repeat(30) {
+            compose.mainClock.advanceTimeByFrame()
+            val shown =
+                compose
+                    .onAllNodes(
+                        hasText("Subject 2", substring = true) or hasContentDescription("Subject 2", substring = true),
+                        useUnmergedTree = true,
+                    ).fetchSemanticsNodes()
+                    .filter { it.positionInRoot.x > start - 100f }
+            assertTrue("frame $it: the row is back on screen", shown.isEmpty())
+        }
+        state = state.copy(threads = state.threads.filter { it.threadId != 2L })
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.onNodeWithText("Subject 2", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals("the action ran once", listOf(2L to SwipeAction.ARCHIVE), swiped)
+    }
+
+    /** #1198: a conversation of one swiped to archive that the list keeps (the action failed) still comes back. */
+    @Test
+    fun aSwipedConversationOfOneTheListKeepsComesBack() {
+        state =
+            state.copy(
+                grouped = true,
+                threads =
+                    state.messages.map {
+                        ThreadSummary(it.id, it.subject, listOf(it.fromName), 1u, 0u, it.date, false, false, it.id)
+                    },
+            )
+        show()
+        val start = left("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("Subject 2", useUnmergedTree = true).performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertTrue("away while the core works", left("Subject 2") < start - 100f)
+        compose.mainClock.advanceTimeBy(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
+        assertEquals("back in place", start, left("Subject 2"), 1f)
     }
 }
