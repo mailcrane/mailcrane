@@ -4,8 +4,13 @@ import android.app.Application
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -13,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
@@ -182,5 +188,62 @@ class FolderDrawerTest {
         assert(inboxBounds.height > 0f) { "Inbox has room" }
         compose.onNodeWithTag("drawer-list").performScrollToNode(hasText("Settings"))
         compose.onNodeWithText("Settings").assertIsDisplayed()
+    }
+
+    @Test
+    fun breakableAddressMayBreakAfterTheAtAndBeforeEachDot() {
+        assertEquals("a@\u200Bb\u200B.example\u200B.org", breakableAddress("a@b.example.org"))
+        assertEquals("fixtures@\u200Bexample\u200B.org", breakableAddress("fixtures@example.org"))
+    }
+
+    @Test
+    fun breakableAddressLeavesAnAddressWithoutAnAtAlone() {
+        assertEquals("not.an.address", breakableAddress("not.an.address"))
+        assertEquals("", breakableAddress(""))
+    }
+
+    @Test
+    fun breakableAddressBreaksAfterTheLastAtOnly() {
+        // A quoted local part may hold an `@` and dots of its own: they stay as they are.
+        assertEquals(
+            "\"a@b.c\"@\u200Bexample\u200B.org",
+            breakableAddress("\"a@b.c\"@example.org"),
+        )
+    }
+
+    @Test
+    fun breakableAddressKeepsAnInternationalDomainWhole() {
+        assertEquals("ana@\u200Bbücher\u200B.example", breakableAddress("ana@bücher.example"))
+    }
+
+    @Test
+    fun talkBackReadsEachAccountsPlainAddressAndItsSignInState() {
+        val long = "a.very.long.mailbox.name@subdomain.example.org"
+        compose.setContent {
+            MailcraneTheme {
+                FolderDrawer(
+                    folders = folders,
+                    selectedFolderId = 1,
+                    onSelect = {},
+                    accounts =
+                        listOf(
+                            AccountSummary(1, "test@example.org", "Test"),
+                            AccountSummary(2, long, "Long").copy(needsSignIn = true),
+                        ),
+                    currentAccountId = 1,
+                )
+            }
+        }
+        val texts =
+            compose
+                .onNode(hasClickAction() and hasText(long))
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.Text]
+                .map { it.text }
+        assertEquals(listOf(long, "Sign in again"), texts)
+        compose
+            .onNode(hasClickAction() and hasText("test@example.org"))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Text, listOf(AnnotatedString("test@example.org"))))
+        compose.onAllNodes(hasText("\u200B", substring = true), useUnmergedTree = true).assertCountEquals(0)
     }
 }
