@@ -126,13 +126,29 @@ private class FakeMailbox(
 
     var threadReads = 0
 
+    /** Runs as the conversations are read, after the messages (#1198). */
+    var onListThreads: () -> Unit = {}
+
+    /** Holds the next conversation read, which returns the conversations as they were when it began (#1198). */
+    var threadGate: CompletableDeferred<Unit>? = null
+
+    /** Fails each conversation read with this, after [threadGate]. */
+    var threadFailure: SyncErrorKind? = null
+
     override suspend fun listThreads(
         folderId: Long,
         offset: Int,
         limit: Int,
     ): List<ThreadSummary> {
         threadReads++
-        return threads.drop(offset).take(limit)
+        onListThreads()
+        val listed = threads
+        threadGate?.let {
+            threadGate = null
+            it.await()
+        }
+        threadFailure?.let { throw SyncFailure.Failed(it) }
+        return listed.drop(offset).take(limit)
     }
 
     override suspend fun listMessages(
@@ -664,6 +680,194 @@ class MessageListViewModelTest {
         id: Long,
         count: UInt,
     ) = ThreadSummary(id, "Subject $id", listOf("Ana", "Bob"), count, 1u, id, false, false, id * 10)
+
+    /**
+     * #1198: a reload shows the messages and the conversations together. It used to show the messages first,
+     * so a conversation of one whose message had gone showed as a conversation row until its conversation went
+     * too; a swiped row came back for a split second.
+     */
+    @Test
+    fun aConversationOfOneNeverShowsWithoutItsMessage() =
+        runTest {
+            val core =
+                FakeMailbox(stored = 3).apply {
+                    threads = (3L downTo 1L).map { oneMessageThread(it) }
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            val shown = mutableListOf<MessageListState>()
+            core.onListThreads = { shown += vm.state.value }
+            // Message 2 is archived: the core drops it and its conversation.
+            core.messages = core.messages.filter { it.id != 2L }
+            core.threads = core.threads.filter { it.threadId != 2L }
+            vm.onShown()
+            assertTrue("the conversations were read", shown.isNotEmpty())
+            for (state in shown + vm.state.value) {
+                val ids = state.messages.mapTo(HashSet()) { it.id }
+                val alone = state.threads.filter { it.messageCount == 1u && it.newestMessageId !in ids }
+                assertTrue("a conversation of one without its message: $alone", alone.isEmpty())
+            }
+            assertEquals(
+                listOf(3L, 1L),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /**
+     * #1198 self-review: when the conversations can't be read, a reload that dropped a message drops its
+     * conversation of one too, rather than showing it as a conversation row of a message that's gone.
+     */
+    @Test
+    fun whenConversationsCantBeReadAConversationOfOneWhoseMessageWentGoesToo() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { threads = (3L downTo 1L).map { oneMessageThread(it) } }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            core.messages = core.messages.filter { it.id != 2L }
+            core.onListThreads = { throw SyncFailure.Failed(SyncErrorKind.BUSY) }
+            vm.onShown()
+            assertEquals(
+                listOf(3L, 1L),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /**
+     * #1772 review: when conversations can't be read, a conversation of one whose message was never loaded (older
+     * than the loaded messages) stays; only one whose message left the list goes.
+     */
+    @Test
+    fun whenConversationsCantBeReadOnesBeyondTheLoadedMessagesStay() =
+        runTest {
+            val core =
+                FakeMailbox(stored = 3).apply {
+                    threads = (3L downTo 1L).map { oneMessageThread(it) } + oneMessageThread(99)
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            core.messages = core.messages.filter { it.id != 2L }
+            core.onListThreads = { throw SyncFailure.Failed(SyncErrorKind.BUSY) }
+            vm.onShown()
+            assertEquals(
+                listOf(3L, 1L, 99L),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /**
+     * #1772 self-review: a scroll that grows the window while a reload reads the conversations doesn't make
+     * the reload's full window look short, so the messages new mail pushed out keep their conversations.
+     */
+    @Test
+    fun whenConversationsCantBeReadAScrollMeanwhileKeepsThePushedOutConversations() =
+        runTest {
+            val full = MessageListViewModel.PAGE_SIZE.toLong()
+            val core =
+                FakeMailbox(stored = full.toInt() + 10).apply {
+                    threads = (full + 10 downTo 1L).map { oneMessageThread(it) }
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            // Three new messages push 11 to 13 out of the window; the reload waits in its conversation read.
+            core.messages = (full + 13 downTo full + 11).map { summary(it) } + core.messages
+            val gate = CompletableDeferred<Unit>()
+            core.threadGate = gate
+            core.threadFailure = SyncErrorKind.BUSY
+            vm.onShown()
+            // The user reaches the end meanwhile: the window grows, and the scroll waits for the reload.
+            vm.loadMore()
+            gate.complete(Unit)
+            val ids =
+                vm.state.value.threads
+                    .map { it.threadId }
+            assertTrue("11 to 13 kept: $ids", ids.containsAll(listOf(11L, 12L, 13L)))
+        }
+
+    /**
+     * #1772 self-review: when conversations can't be read, the bottom message of a folder that doesn't fill the
+     * window wasn't pushed out by anything; archived, its conversation of one goes too.
+     */
+    @Test
+    fun whenConversationsCantBeReadTheBottomMessageOfAShortFolderGoes() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { threads = (3L downTo 1L).map { oneMessageThread(it) } }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            core.messages = core.messages.filter { it.id != 1L }
+            core.onListThreads = { throw SyncFailure.Failed(SyncErrorKind.BUSY) }
+            vm.onShown()
+            assertEquals(
+                listOf(3L, 2L),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /**
+     * #1772 review: when conversations can't be read, new mail that pushes the oldest loaded messages out of the
+     * window doesn't drop their conversations of one: those messages are still in the folder.
+     */
+    @Test
+    fun whenConversationsCantBeReadNewMailKeepsTheOldestConversations() =
+        runTest {
+            val full = MessageListViewModel.PAGE_SIZE.toLong()
+            val core =
+                FakeMailbox(stored = full.toInt()).apply {
+                    threads =
+                        (full downTo 1L).map { oneMessageThread(it) }
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.onShown()
+            // Three new messages: the window holds the newest, so messages 1 to 3 are no longer loaded.
+            core.messages = (full + 3 downTo full + 1).map { summary(it) } + core.messages
+            core.onListThreads = { throw SyncFailure.Failed(SyncErrorKind.BUSY) }
+            vm.onShown()
+            assertFalse(
+                "messages 1 to 3 are out of the window",
+                vm.state.value.messages
+                    .any { it.id <= 3L },
+            )
+            assertEquals(
+                (full downTo 1L).toList(),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /**
+     * #1198 self-review: conversations read for the grouping setting, which finish after a reload, don't put
+     * back a conversation that reload dropped.
+     */
+    @Test
+    fun conversationsReadBeforeAReloadDontPutBackWhatItDropped() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { threads = (3L downTo 1L).map { oneMessageThread(it) } }
+            val settings = FakeAppSettings()
+            val vm = MessageListViewModel(core, settings, FOLDER, TestUndoClock())
+            vm.onShown()
+            settings.setGroupByConversation(false)
+            val gate = CompletableDeferred<Unit>()
+            core.threadGate = gate
+            // Grouping back on: its conversation read waits, holding all three conversations.
+            settings.setGroupByConversation(true)
+            // Message 2 is archived meanwhile, and the list reloads.
+            core.messages = core.messages.filter { it.id != 2L }
+            core.threads = core.threads.filter { it.threadId != 2L }
+            vm.onShown()
+            gate.complete(Unit)
+            assertEquals(
+                listOf(3L, 1L),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+        }
+
+    /** A conversation of message [id] alone, as the core lists it. */
+    private fun oneMessageThread(id: Long) =
+        ThreadSummary(id, "Message $id", listOf("Ana"), 1u, 1u, id, false, false, id)
 
     @Test
     fun conversationsFollowTheSetting() =

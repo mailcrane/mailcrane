@@ -38,6 +38,7 @@ import app.mailcrane.core.SaveSentSetting
 import app.mailcrane.core.SettingsFailure
 import app.mailcrane.settings.groups.GroupScaffold
 import app.mailcrane.ui.components.AccountDot
+import app.mailcrane.ui.components.tabMovesFocus
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -553,7 +554,9 @@ fun SignatureContent(
             onValueChange = onTextChange,
             label = { Text(stringResource(R.string.settings_signature_field)) },
             minLines = 3,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            // Tab goes on to the next control instead of typing a tab (#1381). Where it lands while Save is disabled
+            // varies between runs: #1779.
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).tabMovesFocus(),
         )
         Button(
             onClick = onSave,
