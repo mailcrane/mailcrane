@@ -377,7 +377,10 @@ pub fn plan_server_move(
     }
     let config = setup::ManualAccountConfig {
         email: old.email.clone(),
-        display_name: old.display_name.clone(),
+        // Only the servers and the login are checked: a name stored before
+        // setup refused bidi overrides (#1775) mustn't stop a server change.
+        // The saved row keeps its name (`new` copies it from `old`).
+        display_name: String::new(),
         imap,
         smtp,
         username: old.username.clone(),

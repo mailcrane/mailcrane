@@ -36,8 +36,8 @@ pub enum SettingsFailure {
     #[error("not a server name")]
     InvalidAuthservId,
     /// The sender name has a line break or another control character
-    /// (#1284).
-    #[error("the name has control characters")]
+    /// (#1284), or a bidi override, embedding or isolate (#1775).
+    #[error("the name has control or bidi override characters")]
     InvalidName,
     /// The sender name is longer than 256 characters (#1284).
     #[error("the name is too long")]

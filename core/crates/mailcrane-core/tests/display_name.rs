@@ -319,6 +319,34 @@ async fn a_stored_override_doesnt_block_a_new_password() {
     }
 }
 
+/// #1775 self-review: changing the servers checks them with the stored
+/// login, not the stored name, so a name saved with an override before the
+/// setup check doesn't refuse the move.
+#[test]
+fn a_stored_override_doesnt_block_a_server_change() {
+    use mailcrane_core::account::stored::plan_server_move;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let (store, account) = setup();
+    store
+        .set_account_display_name(account, "Bob \u{202E}evilcorp")
+        .expect("old name");
+    let server = |host: &str, port| ServerConfig {
+        host: host.into(),
+        port,
+        security: SetupSecurity::Tls,
+    };
+    let planned = plan_server_move(
+        &store,
+        &MemorySecretStore::new(),
+        account,
+        server("imap.example.org", 994),
+        server("smtp.example.org", 465),
+        Some(&Secret::new(b"s3cret-value".to_vec())),
+    );
+    assert!(matches!(planned, Ok(Some(_))), "{:?}", planned.err());
+}
+
 /// A stored name that is nothing but an override sends the address alone.
 #[test]
 fn a_stored_name_of_only_an_override_sends_the_address_alone() {
