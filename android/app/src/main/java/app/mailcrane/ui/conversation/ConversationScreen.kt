@@ -239,6 +239,10 @@ class ConversationViewModel
          */
         val confirmForGood: StateFlow<MessageSummary?> = _confirmForGood.asStateFlow()
 
+        // The messages a card's Archive or Delete is running for (#1383): a second tap on a message already leaving
+        // does nothing, as in the reader (#1040 review).
+        private val acting = HashSet<Long>()
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -374,10 +378,6 @@ class ConversationViewModel
             _expanded.update { it + to }
             seen += to
         }
-
-        // The messages a card's Archive or Delete is running for (#1383): a second tap on a message already leaving
-        // does nothing, as in the reader (#1040 review).
-        private val acting = HashSet<Long>()
 
         /** Archive on an expanded message (#1383): the swipe's path, so the Undo is this conversation's. */
         fun archiveInline(message: MessageSummary) {
