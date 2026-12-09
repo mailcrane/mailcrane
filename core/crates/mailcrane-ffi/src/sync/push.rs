@@ -100,16 +100,16 @@ impl SyncEngine {
                             .await
                     })
                     .map_err(|e| e.kind())
+                    // Only the server's answer: the gate in `jmap_auth`
+                    // sent nothing to be rejected (#1814).
+                    .inspect_err(|&kind| record_rejection(&store, account, kind))
                 });
             match done {
                 Ok(outcome) => {
                     tracing::info!(account = account.0, ?outcome, "jmap push registered");
                     subscribed = subscribed.saturating_add(1);
                 }
-                Err(kind) => {
-                    record_rejection(&store, account, kind);
-                    tracing::warn!(account = account.0, ?kind, "jmap push not registered");
-                }
+                Err(kind) => tracing::warn!(account = account.0, ?kind, "jmap push not registered"),
             }
         }
         Ok(subscribed)
@@ -151,11 +151,11 @@ impl SyncEngine {
                     .await
                 })
                 .map_err(|e| e.kind())
+                .inspect_err(|&kind| record_rejection(&store, account, kind))
             });
         match answered {
             Ok(()) => true,
             Err(kind) => {
-                record_rejection(&store, account, kind);
                 tracing::warn!(account = account.0, ?kind, "jmap push not verified");
                 false
             }
@@ -188,9 +188,9 @@ impl SyncEngine {
                         core_push::teardown(&store, account, &session, &auth, &config).await
                     })
                     .map_err(|e| e.kind())
+                    .inspect_err(|&kind| record_rejection(&store, account, kind))
                 });
             if let Err(kind) = done {
-                record_rejection(&store, account, kind);
                 tracing::info!(account = account.0, ?kind, "jmap push removed locally only");
                 let _ = store.delete_push_subscription(account);
             }

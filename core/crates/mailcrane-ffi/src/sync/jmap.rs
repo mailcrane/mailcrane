@@ -158,17 +158,21 @@ impl SyncEngine {
 /// secret read, while the server's rejection of that password stands
 /// (#1814): every JMAP request starts here, and resending a rejected
 /// password can get the account locked or the IP blocked, as #766 found
-/// for IMAP.
+/// for IMAP. Sending's flag counts too: a JMAP account sends with the same
+/// password (`compose::send_settings`), so a send's 401 is the same
+/// rejection.
 pub(crate) fn jmap_auth(store: &Store, account: AccountId) -> Result<Auth, events::SyncErrorKind> {
     let row = store
         .get_account(account)
         .map_err(|_| events::SyncErrorKind::Storage)?
         .ok_or(events::SyncErrorKind::NotFound)?;
-    if store
-        .needs_sign_in_for(account, mailcrane_store::SignInScope::Receiving)
-        .map_err(|_| events::SyncErrorKind::Storage)?
-    {
-        return Err(events::SyncErrorKind::SignInAgain);
+    for scope in JMAP_PASSWORD_SCOPES {
+        if store
+            .needs_sign_in_for(account, scope)
+            .map_err(|_| events::SyncErrorKind::Storage)?
+        {
+            return Err(events::SyncErrorKind::SignInAgain);
+        }
     }
     let password = crate::secrets::secret_store()
         .and_then(|s| s.get(&SecretKey::account_password(account.0)))
@@ -183,12 +187,21 @@ pub(crate) fn jmap_auth(store: &Store, account: AccountId) -> Result<Auth, event
     })
 }
 
+/// The sign-in scopes a JMAP account's one password serves: syncing and
+/// sending (`compose::send_settings` checks the second).
+const JMAP_PASSWORD_SCOPES: [mailcrane_store::SignInScope; 2] = [
+    mailcrane_store::SignInScope::Receiving,
+    mailcrane_store::SignInScope::Sending,
+];
+
 /// Records that the JMAP server rejected the account's password (HTTP 401,
-/// RFC 9110 §15.5.2), so [`jmap_auth`] sends it no more until the user
-/// signs in again (#1814), as the IMAP paths do (#766). Other failures
-/// change nothing.
+/// RFC 9110 §15.5.2), so neither [`jmap_auth`] nor a send uses it again
+/// until the user signs in (#1814), as the IMAP paths do (#766). Other
+/// failures change nothing.
 pub(crate) fn record_rejection(store: &Store, account: AccountId, kind: events::SyncErrorKind) {
     if kind == events::SyncErrorKind::SignInAgain {
-        stored::record_sign_out(store, account, mailcrane_store::SignInScope::Receiving);
+        for scope in JMAP_PASSWORD_SCOPES {
+            stored::record_sign_out(store, account, scope);
+        }
     }
 }

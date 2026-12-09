@@ -523,6 +523,7 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         let Some(open) = link.as_mut() else {
             break;
         };
+        let jmap = matches!(open, Link::Jmap(_));
         let result = open.batch(&runtime, job, &store, batch, limits.max_size);
         drop(guard);
         // Some bodies may be saved even when a later one failed.
@@ -535,6 +536,11 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         match result {
             Ok(outcome) => tried.extend(outcome.tried),
             Err(e) => {
+                // A password rejected mid-download (#1814 review); an IMAP
+                // link's logins are the pool's.
+                if jmap {
+                    jmap::record_rejection(&store, job.account, e.kind());
+                }
                 log_failure("prefetch", &e, None);
                 break;
             }
