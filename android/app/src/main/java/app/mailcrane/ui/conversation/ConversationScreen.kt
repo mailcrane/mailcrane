@@ -401,9 +401,16 @@ class ConversationViewModel
                     val forGood = deletesForGood(message)
                     _undo.update { it.copy(inFlight = it.inFlight - 1) }
                     when {
-                        forGood == null -> notices.post(R.string.action_not_applied)
+                        // Closed meanwhile: the list says it, as for a refused swipe (#815).
+                        forGood == null ->
+                            if (closed) {
+                                handOff.notice(R.string.action_not_applied, message.accountId, clock.now())
+                            } else {
+                                notices.post(R.string.action_not_applied)
+                            }
                         // Closed while the core was asked: nothing deleted, and no question at a later open (#1088).
-                        closed -> {}
+                        // A Delete with Undo still runs, and its Undo reaches the list (#815).
+                        forGood && closed -> {}
                         forGood -> _confirmForGood.value = message
                         else ->
                             run(
