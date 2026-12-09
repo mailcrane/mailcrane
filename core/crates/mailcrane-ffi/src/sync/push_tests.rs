@@ -10,7 +10,10 @@ use mailcrane_testkit::{FakeJmap, FakePush};
 
 const ENDPOINT: &str = "https://push.example.org/up/abc";
 
-fn jmap_engine(dir: &tempfile::TempDir, server: &FakeJmap) -> (Arc<SyncEngine>, String, AccountId) {
+pub(super) fn jmap_engine(
+    dir: &tempfile::TempDir,
+    server: &FakeJmap,
+) -> (Arc<SyncEngine>, String, AccountId) {
     let path = dir.path().join("p.db").to_string_lossy().into_owned();
     let store = Store::open(&path).expect("store");
     let account = store

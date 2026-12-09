@@ -7,7 +7,7 @@
 //! the core (`mailcrane_jmap::push::parse_push`, size-limited) and never
 //! logged. Logs name account ids and outcomes only, never the endpoint.
 
-use super::jmap::jmap_auth;
+use super::jmap::{jmap_auth, record_rejection};
 use super::*;
 use mailcrane_core::sync::push::{self as core_push, PushTarget};
 use mailcrane_jmap::{Auth, ClientConfig, PushKeys, PushObject};
@@ -106,7 +106,10 @@ impl SyncEngine {
                     tracing::info!(account = account.0, ?outcome, "jmap push registered");
                     subscribed = subscribed.saturating_add(1);
                 }
-                Err(kind) => tracing::warn!(account = account.0, ?kind, "jmap push not registered"),
+                Err(kind) => {
+                    record_rejection(&store, account, kind);
+                    tracing::warn!(account = account.0, ?kind, "jmap push not registered");
+                }
             }
         }
         Ok(subscribed)
@@ -152,6 +155,7 @@ impl SyncEngine {
         match answered {
             Ok(()) => true,
             Err(kind) => {
+                record_rejection(&store, account, kind);
                 tracing::warn!(account = account.0, ?kind, "jmap push not verified");
                 false
             }
@@ -186,6 +190,7 @@ impl SyncEngine {
                     .map_err(|e| e.kind())
                 });
             if let Err(kind) = done {
+                record_rejection(&store, account, kind);
                 tracing::info!(account = account.0, ?kind, "jmap push removed locally only");
                 let _ = store.delete_push_subscription(account);
             }

@@ -456,6 +456,8 @@ async fn connect<'a>(
             {
                 Ok(syncer) => Some(Link::Jmap(Box::new(syncer))),
                 Err(e) => {
+                    // A rejected password stops the next login too (#1814).
+                    jmap::record_rejection(store, job.account, e.kind());
                     log_failure("prefetch connect", &e, None);
                     None
                 }
