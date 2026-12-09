@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -38,6 +39,7 @@ class MarkReadButtonTest {
                     MessageToolbarActions(
                         flagged = false,
                         moveTargets = emptyList(),
+                        barWidth = 411.dp,
                         actions =
                             MessageActions(
                                 onMarkUnread = { tapped += "unread" },

@@ -468,30 +468,35 @@ fun MessageContent(
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = { if (state is MessageState.Ready) ReplyBar(onReply) },
         topBar = {
-            MailcraneTopBar(
-                title = {},
-                actions = {
-                    if (state is MessageState.Ready) {
-                        MessageToolbarActions(
-                            flagged = state.message.isFlagged,
-                            moveTargets = folders.filter { it.id != state.message.folderId && it.takesMoves },
-                            actions = actions,
-                            // Coming back from snooze: it can be snoozed again once it lands (#431); if this
-                            // is the copy the wake moves, it can be moved, archived or deleted then too (#504).
-                            waking = state.snooze?.waking == true,
-                            locked = state.snooze?.copyLocked == true,
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_mc_back),
-                            contentDescription = stringResource(R.string.message_back),
-                        )
-                    }
-                },
-            )
+            // The bar's own width, not the screen's, so the two-pane reader's pane is right too (#1458), less the
+            // side insets it pads itself by. Read here: the actions' RowScope can't reach the width.
+            WithTopBarWidth { barWidth ->
+                MailcraneTopBar(
+                    title = {},
+                    actions = {
+                        if (state is MessageState.Ready) {
+                            MessageToolbarActions(
+                                flagged = state.message.isFlagged,
+                                moveTargets = folders.filter { it.id != state.message.folderId && it.takesMoves },
+                                actions = actions,
+                                barWidth = barWidth,
+                                // Coming back from snooze: it can be snoozed again once it lands (#431); if this
+                                // is the copy the wake moves, it can be moved, archived or deleted then too (#504).
+                                waking = state.snooze?.waking == true,
+                                locked = state.snooze?.copyLocked == true,
+                            )
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mc_back),
+                                contentDescription = stringResource(R.string.message_back),
+                            )
+                        }
+                    },
+                )
+            }
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {

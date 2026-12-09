@@ -253,4 +253,63 @@ class MailNotifierTest {
         assertEquals(1, manager.activeNotifications.size)
         assertEquals(SnoozeNotifier.TAG, manager.activeNotifications.single().tag)
     }
+
+    /**
+     * A notifier whose posts go to [seen] (#1472): every id it is asked to post, in order. It
+     * refuses the ids in [refused], as a permission revoked mid-post does.
+     */
+    private fun recording(
+        seen: MutableList<Int>,
+        vararg refused: Int,
+    ) = MailNotifier(context) { id, _ ->
+        seen += id
+        id !in refused
+    }
+
+    private fun summaryOf(account: Long) = MailNotifier.summaryId(account)
+
+    @Test
+    fun aStopAfterAPostStillPostsThatAccountsSummary() {
+        val seen = mutableListOf<Int>()
+        val notifier = recording(seen, MailNotifier.notificationId(2))
+        val handled = notifier.post(listOf(mail(1), mail(2)), hideContent = false)
+        assertEquals(listOf(mail(1)), handled)
+        assertEquals(listOf(MailNotifier.notificationId(1), MailNotifier.notificationId(2), summaryOf(1)), seen)
+    }
+
+    @Test
+    fun aStopBeforeAnyPostPostsNoSummary() {
+        val seen = mutableListOf<Int>()
+        val notifier = recording(seen, MailNotifier.notificationId(1))
+        val handled = notifier.post(listOf(mail(1), mail(2)), hideContent = true)
+        assertEquals(emptyList<NewMailNotification>(), handled)
+        assertEquals(listOf(MailNotifier.notificationId(1)), seen)
+    }
+
+    @Test
+    fun aStopInTheSecondAccountKeepsTheFirstsSummaryAndPostsNothingMore() {
+        val seen = mutableListOf<Int>()
+        val notifier = recording(seen, MailNotifier.notificationId(3))
+        val batch = listOf(mail(1), mail(2), mail(3, account = 2), mail(4, account = 2))
+        val handled = notifier.post(batch, hideContent = false)
+        assertEquals(listOf(mail(1), mail(2)), handled)
+        assertEquals(
+            listOf(
+                MailNotifier.notificationId(1),
+                MailNotifier.notificationId(2),
+                summaryOf(1),
+                MailNotifier.notificationId(3),
+            ),
+            seen,
+        )
+    }
+
+    @Test
+    fun withNotificationsNotAllowedNothingIsPostedAndAllIsHandled() {
+        shadowOf(context).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val seen = mutableListOf<Int>()
+        val batch = listOf(mail(1), mail(2))
+        assertEquals(batch, recording(seen).post(batch, hideContent = false))
+        assertEquals(emptyList<Int>(), seen)
+    }
 }

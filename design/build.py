@@ -204,6 +204,7 @@ write("splash/README.txt",
 # ---------------------------------------------------------------- UI icons
 # 24px grid, 1.75 stroke, round caps/joins. Entries: list of (d, filled?)
 F = True
+STAR = "M12 3.5l2.6 5.3 5.9.9-4.25 4.1 1 5.8L12 16.9l-5.25 2.7 1-5.8L3.5 9.7l5.9-.9z"
 ICONS = {
     "inbox":    ["M3 13h5l1.5 2.5h5L16 13h5",
                  "M5.5 5h13l2.5 8v5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18v-5z"],
@@ -218,7 +219,10 @@ ICONS = {
     "archive":  ["M3 4.5h18v4H3z", "M5 8.5v10A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5v-10", "M10 12h4"],
     "trash":    ["M4 7h16", "M9 7V4.5h6V7", "M6 7l1 12.5A1.5 1.5 0 0 0 8.5 21h7a1.5 1.5 0 0 0 1.5-1.5L18 7",
                  "M10 11v6", "M14 11v6"],
-    "star":     ["M12 3.5l2.6 5.3 5.9.9-4.25 4.1 1 5.8L12 16.9l-5.25 2.7 1-5.8L3.5 9.7l5.9-.9z"],
+    "star":     [STAR],
+    # Flagged: the same star stroked and filled, so its outer edge matches "star" and shape, not
+    # colour alone, tells the two apart (#1370).
+    "star_filled": [STAR, (STAR, F)],
     "spam":     ["M8.2 3h7.6L21 8.2v7.6L15.8 21H8.2L3 15.8V8.2z", "M12 7.5v5",
                  ("M12 15.25a1.1 1.1 0 1 1 0 2.2a1.1 1.1 0 1 1 0-2.2z", F)],
     "label":    ["M3.5 3.5h8l9 9-8 8-9-9z", ("M8 6.9a1.1 1.1 0 1 1 0 2.2a1.1 1.1 0 1 1 0-2.2z", F)],
@@ -245,6 +249,9 @@ ICONS = {
     "back":     ["M15 5l-7 7 7 7"],
     "close":    ["M6 6l12 12", "M18 6L6 18"],
     "check":    ["M5 12.5l4.5 4.5L19 7.5"],
+    # A ticked box: the selection bar's "Select all" (#1340, #1757).
+    "select_all": ["M5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-13A1.5 1.5 0 0 1 5.5 4z",
+                   "M8 12.25l2.75 2.75L16 9.5"],
     "refresh":  ["M20 11a8 8 0 1 0-2.3 5.7", "M20 4.5V11h-6.5"],
     "error":    ["M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18z", "M12 7.5v5",
                  ("M12 15.25a1.1 1.1 0 1 1 0 2.2a1.1 1.1 0 1 1 0-2.2z", F)],

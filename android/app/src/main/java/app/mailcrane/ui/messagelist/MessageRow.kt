@@ -52,6 +52,8 @@ import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.SenderAvatar
 import app.mailcrane.ui.components.colourFlagNames
+import app.mailcrane.ui.message.drawnIcon
+import app.mailcrane.ui.message.flagIcon
 import app.mailcrane.ui.theme.LocalMailboxDensity
 import java.time.DateTimeException
 import java.time.Instant
@@ -170,6 +172,8 @@ fun MessageRow(
     // Centres the dot on the sender line (titleSmall: 20sp line height).
     val dotTop = with(density) { 6.sp.toDp() }
 
+    // The flagged star, drawn and given to tests from one value (#1370); none for an unflagged row.
+    val star = ROW_FLAG_ICON.takeIf { message.isFlagged }
     Row(
         modifier =
             modifier
@@ -185,6 +189,7 @@ fun MessageRow(
                             else -> RowLeading.UNREAD_DOT
                         }
                     rowLines = listOfNotNull(subjectLine.text, subjectAccount, previewLine?.text)
+                    star?.let { drawnIcon = it }
                 }.then(if (selected) Modifier.background(colors.secondaryContainer) else Modifier)
                 .padding(
                     start = 8.dp,
@@ -287,9 +292,9 @@ fun MessageRow(
                         tint = colors.onSurfaceVariant,
                     )
                 }
-                if (message.isFlagged) {
+                if (star != null) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_mc_star),
+                        painter = painterResource(star),
                         contentDescription = null,
                         modifier = Modifier.padding(start = 6.dp).size(iconSize),
                         tint = colors.primary,
@@ -420,6 +425,9 @@ private val COMPACT_ACCOUNT_MAX = 120.dp
 
 /** Which date a row shows: the list's short one, or a conversation's with the time (#399). */
 enum class RowDateStyle { LIST, CONVERSATION }
+
+/** A flagged row's star: filled, as the reader shows a flagged message (#1370). An unflagged row shows none. */
+internal val ROW_FLAG_ICON = flagIcon(flagged = true)
 
 /** What leads a message row (M4-24); for tests only, since TalkBack reads the row as one item. */
 enum class RowLeading { PICTURE, CHECK_MARK, CHECKBOX, UNREAD_DOT }

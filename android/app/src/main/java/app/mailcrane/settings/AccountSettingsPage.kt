@@ -108,11 +108,16 @@ internal fun AccountSettingsPage(
     sections: @Composable AccountPageScope.(Long) -> Unit = { _ -> AccountRows(account, onChanged) },
     /** The Remove dialog's warning about the account's unsent Outbox messages (#1462), or null for none. */
     removeWarning: @Composable (Long) -> String? = { id -> unsentWarning(id) },
+    /** Server settings, given the highlight to show and what Back does. */
+    serverPage: @Composable (highlight: String?, onLeave: () -> Unit) -> Unit = { shown, leave ->
+        AccountServerPage(account.id, shown, leave)
+    },
 ) {
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
     val openRules = highlight == RULES_KEY
     var subPage by rememberSaveable { mutableStateOf(subPageFor(highlight)) }
     var rulesOpened by rememberSaveable { mutableStateOf(openRules) }
+    var serverHighlightShown by rememberSaveable { mutableStateOf(false) }
     val scope =
         remember {
             object : AccountPageScope {
@@ -138,50 +143,10 @@ internal fun AccountSettingsPage(
                 return@PageViewModels
             }
             AccountSubPage.SERVER -> {
-                val pageViewModel = accountPageViewModel(account.id)
-                val page by pageViewModel.state.collectAsStateWithLifecycle()
-                // Server settings edits (#1460), in this page's store, so a check still running after Back
-                // finishes and its result shows when the page opens again.
-                val editor =
-                    hiltViewModel<ServerEditViewModel, ServerEditViewModel.Factory>(
-                        key = "server-edit-${account.id}",
-                        creationCallback = { factory -> factory.create(account.id) },
-                    )
-                val edit by editor.state.collectAsStateWithLifecycle()
-                // Leaving: the saved confirmation has been seen (#1747 review).
-                val leave = {
-                    editor.leave()
+                // Search's highlight is for the first opening only (#1777 review).
+                serverPage(highlight.takeIf { !serverHighlightShown }) {
+                    serverHighlightShown = true
                     subPage = null
-                }
-                BackHandler { leave() }
-                // Saved: show the servers as stored now.
-                LaunchedEffect(edit.saved) { if (edit.saved) pageViewModel.refresh() }
-                CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
-                    ServerSettingsView(
-                        details = page.details,
-                        failed = page.detailsFailed,
-                        onBack = leave,
-                        edit = edit,
-                        actions =
-                            ServerEditActions(
-                                onEdit = { page.details?.let(editor::startEditing) },
-                                onImapHostChange = editor::onImapHostChange,
-                                onImapPortChange = editor::onImapPortChange,
-                                onImapSecurityChange = editor::onImapSecurityChange,
-                                onSmtpHostChange = editor::onSmtpHostChange,
-                                onSmtpPortChange = editor::onSmtpPortChange,
-                                onSmtpSecurityChange = editor::onSmtpSecurityChange,
-                                onPasswordChange = editor::onPasswordChange,
-                                onTogglePasswordVisible = editor::onTogglePasswordVisible,
-                                onSave = editor::save,
-                                onConfirmNewServer = editor::confirmNewServer,
-                                onKeepEditing = editor::keepEditing,
-                                onDiscard = editor::discard,
-                                onBackInForm = editor::onBack,
-                            ),
-                        // The authentication server name, under the servers it is about (#1284).
-                        advanced = { Highlightable(listOf(AUTHSERV_KEY)) { AccountAdvancedSection(account.id) } },
-                    )
                 }
                 return@PageViewModels
             }
@@ -323,6 +288,79 @@ private fun unsentWarning(accountId: Long): String? {
         !counted || read.unsentUnknown || unsent == null -> stringResource(R.string.accounts_remove_unsent_unknown)
         unsent != null && unsent > 0 -> pluralStringResource(R.plurals.accounts_remove_unsent, unsent, unsent)
         else -> null
+    }
+}
+
+/** An account's Server settings, with this page's view models. */
+@Composable
+private fun AccountServerPage(
+    accountId: Long,
+    highlight: String?,
+    onLeave: () -> Unit,
+) {
+    AccountServerPageContent(
+        pageViewModel = accountPageViewModel(accountId),
+        // Server settings edits (#1460), in this page's store, so a check still running after Back
+        // finishes and its result shows when the page opens again.
+        editor =
+            hiltViewModel<ServerEditViewModel, ServerEditViewModel.Factory>(
+                key = "server-edit-$accountId",
+                creationCallback = { factory -> factory.create(accountId) },
+            ),
+        highlight = highlight,
+        onLeave = onLeave,
+        // The authentication server name, under the servers it is about (#1284).
+        advanced = { Highlightable(listOf(AUTHSERV_KEY)) { AccountAdvancedSection(accountId) } },
+    )
+}
+
+/** Server settings for [pageViewModel]'s account: it loads the servers whichever way it was opened. */
+@Composable
+internal fun AccountServerPageContent(
+    pageViewModel: AccountPageViewModel,
+    editor: ServerEditViewModel,
+    highlight: String?,
+    onLeave: () -> Unit,
+    advanced: @Composable () -> Unit,
+) {
+    val page by pageViewModel.state.collectAsStateWithLifecycle()
+    val edit by editor.state.collectAsStateWithLifecycle()
+    // Leaving: the saved confirmation has been seen (#1747 review).
+    val leave = {
+        editor.leave()
+        onLeave()
+    }
+    BackHandler { leave() }
+    // Every way in loads the servers: Search opens this page without the account page's rows, which load
+    // them otherwise (#1777 review).
+    LaunchedEffect(pageViewModel) { pageViewModel.refresh() }
+    // Saved: show the servers as stored now.
+    LaunchedEffect(edit.saved) { if (edit.saved) pageViewModel.refresh() }
+    CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
+        ServerSettingsView(
+            details = page.details,
+            failed = page.detailsFailed,
+            onBack = leave,
+            edit = edit,
+            actions =
+                ServerEditActions(
+                    onEdit = { page.details?.let(editor::startEditing) },
+                    onImapHostChange = editor::onImapHostChange,
+                    onImapPortChange = editor::onImapPortChange,
+                    onImapSecurityChange = editor::onImapSecurityChange,
+                    onSmtpHostChange = editor::onSmtpHostChange,
+                    onSmtpPortChange = editor::onSmtpPortChange,
+                    onSmtpSecurityChange = editor::onSmtpSecurityChange,
+                    onPasswordChange = editor::onPasswordChange,
+                    onTogglePasswordVisible = editor::onTogglePasswordVisible,
+                    onSave = editor::save,
+                    onConfirmNewServer = editor::confirmNewServer,
+                    onKeepEditing = editor::keepEditing,
+                    onDiscard = editor::discard,
+                    onBackInForm = editor::onBack,
+                ),
+            advanced = advanced,
+        )
     }
 }
 
