@@ -57,7 +57,9 @@ For cargo commands it uses the fleet's shared compiler cache when sccache is ins
 doesn't already have RUSTC_WRAPPER set (#531). Before a cargo job that uses sccache it starts the server
 and checks that it answers a real compile request (`sccache rustc -vV`, at most 30 s a call,
 MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS). No answer: it restarts the server once (the line names the seat)
-and checks again; still none, the job runs without the cache, and says so. The cache never fails a job
+and checks again; still none, the job runs without the cache, and says so. While another heavy job holds a
+slot, or when under 4 probe timeouts of the wait budget are left, it doesn't restart the shared server
+and the job runs without the cache at once. The cache never fails a job
 (#1841). To run a cargo job without it, set MAILCRANE_HEAVY_NO_SCCACHE=1 (only `1`, spaces trimmed;
 `0` or `true` don't count): RUSTC_WRAPPER and CARGO_BUILD_RUSTC_WRAPPER are dropped for this run when
 they name sccache (another wrapper is kept), and sccache isn't called. It passes through `git push` to
@@ -754,7 +756,12 @@ Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
 # the request cargo makes first, restarted once if it doesn't answer, and left out of this run if it
 # still doesn't. Here, before the job object and the mutex wait, so a restart never happens while this
 # run holds a slot, and the time it takes counts against the same deadline.
-$probeSeconds = if ($env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS) { [double]$env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS } else { 30 }
+# A value that isn't a number above 0 is ignored: 0 would fail every probe and restart the shared server.
+$probeSeconds = 30
+$probeSetting = 0.0
+if ([double]::TryParse("$env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$probeSetting) -and $probeSetting -gt 0 -and $probeSetting -le 600) {
+    $probeSeconds = $probeSetting
+}
 # One sccache call, never longer than $probeSeconds: a call still running then is abandoned (stopped)
 # and counts as failed. Ok is a zero exit with no "failed to send" line; Line is the first error line.
 function Invoke-Sccache([string] $Exe, [string[]] $CallArgs) {
@@ -775,7 +782,7 @@ function Invoke-Sccache([string] $Exe, [string[]] $CallArgs) {
     }
     # The output is read to its end, but a process it started (the server, after --start-server) may
     # still hold the pipe: what has come within 2 s is enough.
-    $null = [System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 2000)
+    try { $null = [System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 2000) } catch {}
     $text = @(foreach ($t in $errTask, $outTask) { if ($t.Status -eq 'RanToCompletion') { $t.Result } }) -join "`n"
     $lines = @($text -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $dropped = [bool]($lines | Where-Object { $_ -match 'Failed to send data to or receive data from server' })
@@ -792,9 +799,26 @@ if ($isCargo -and (Test-NamesSccache $env:RUSTC_WRAPPER)) {
 if ($sccacheExe) {
     $null = Invoke-Sccache $sccacheExe @('--start-server')
     $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+    # Every seat shares the server, so a restart breaks any other heavy job compiling through it: no
+    # restart while another run holds a slot. Nor when the restart could use up the rest of the wait
+    # budget (prepush-clippy gives 120 s): then this job just runs without the cache.
+    $busyWith = $null
     if (-not $probe.Ok) {
-        # Every seat shares the server, so a restart can break another seat's compile in flight: the line
-        # names this seat, so that failure can be traced here.
+        foreach ($name in $mutexName, $mutexName2) {
+            $m = [System.Threading.Mutex]::new($false, $name)
+            try {
+                $free = $true
+                try { $free = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $free = $true }
+                if ($free) { $m.ReleaseMutex() } elseif (-not $busyWith) { $busyWith = 'another heavy job is running' }
+            } finally { $m.Dispose() }
+        }
+        if (-not $busyWith -and ($deadline - [DateTime]::UtcNow).TotalSeconds -lt 4 * $probeSeconds) { $busyWith = 'too little of the wait budget is left' }
+    }
+    if (-not $probe.Ok -and $busyWith) {
+        Write-Host "heavy: sccache isn't answering ($($probe.Line)); $busyWith, so its server isn't restarted; running this job without it."
+        Remove-SccacheWrapper
+    } elseif (-not $probe.Ok) {
+        # The line names this seat, so a failure the restart causes elsewhere can be traced here.
         Write-Host "heavy: sccache didn't answer ($($probe.Line)); $(Get-Seat) is restarting its server once."
         $null = Invoke-Sccache $sccacheExe @('--stop-server')
         $null = Invoke-Sccache $sccacheExe @('--start-server')
