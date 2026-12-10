@@ -85,19 +85,18 @@ fun RecipientField(
     var focused by remember { mutableStateOf(false) }
     val fieldFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    // The first line of chips, as laid out, never under a 48 dp touch target: the label and the trailing are
-    // centred on it. It is as tall as its tallest item, the field's line when the field is on it, or only a chip
-    // when the field has wrapped (#1890 review). Before the first layout, the field's line from its text style
-    // (its text line and 12 dp above and below), so nothing jumps at large text.
+    // The first line of chips, as laid out: the label and the trailing are centred on it. It is as tall as its
+    // tallest item, the field's line when the field is on it, or only a chip when the field has wrapped (#1890
+    // review). Not floored at 48 dp: at a small font the field's line is shorter, and the label must stay level
+    // with it. Before the first layout, the field's line from its text style (its text line and 12 dp above and
+    // below).
     val density = LocalDensity.current
     val textLine = MaterialTheme.typography.bodyLarge.lineHeight
     val placed = remember { mutableStateMapOf<Int, ItemSpan>() }
     val line =
-        (
-            firstLineHeight(placed.filterKeys { it == FIELD_KEY || it < state.chips.size }.values)
-                ?.let { with(density) { it.toDp() } }
-                ?: with(density) { textLine.toDp() + 24.dp }
-        ).coerceAtLeast(48.dp)
+        firstLineHeight(placed.filterKeys { it == FIELD_KEY || it < state.chips.size }.values)
+            ?.let { with(density) { it.toDp() } }
+            ?: with(density) { textLine.toDp() + 24.dp }
     Row(
         modifier =
             modifier
@@ -209,7 +208,8 @@ internal data class ItemSpan(
  */
 internal fun firstLineHeight(spans: Collection<ItemSpan>): Float? {
     val firstEnd = spans.minOfOrNull { it.bottom } ?: return null
-    return spans.filter { it.top < firstEnd }.maxOf { it.bottom }
+    // An item with no height (a zero-height measure) ends where it starts: the line is then as tall as it is.
+    return spans.filter { it.top < firstEnd }.maxOfOrNull { it.bottom } ?: firstEnd
 }
 
 @Composable
