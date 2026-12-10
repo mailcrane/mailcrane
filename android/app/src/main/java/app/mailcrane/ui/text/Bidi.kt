@@ -56,6 +56,27 @@ internal fun isBidiControl(c: Char): Boolean =
  */
 internal fun isIsolateBreaker(c: Char): Boolean = c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
 
+/**
+ * [name] as the core sends it in From (#1775): without embeddings, overrides and isolates ([isIsolateBreaker]), and
+ * without RLM and ALM when it has no right-to-left letter, where they only make it read reordered. The same rule as
+ * the core's `strip_name_reordering`, so a name stored before #1775 opens in the Your name dialog the way it will be
+ * saved, and shows on the account's page the way recipients see it. LRM, and the marks in a right-to-left name, stay.
+ */
+internal fun withoutNameReordering(name: String): String {
+    val marksGo = !hasRightToLeftLetter(name)
+    return name.filterNot { isIsolateBreaker(it) || (marksGo && (it == '\u200F' || it == '\u061C')) }
+}
+
+/** Whether [text] has a letter of a script written right to left: bidi class R or AL (Hebrew, Arabic and others). */
+private fun hasRightToLeftLetter(text: String): Boolean =
+    text.codePoints().anyMatch { c ->
+        // The letter check leaves out RLM and ALM themselves, which are R and AL but not letters.
+        Character.isLetter(c) &&
+            Character.getDirectionality(c).let {
+                it == Character.DIRECTIONALITY_RIGHT_TO_LEFT || it == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC
+            }
+    }
+
 private fun withoutIsolateBreakers(text: String): String =
     if (text.none(::isIsolateBreaker)) text else text.filterNot(::isIsolateBreaker)
 

@@ -239,12 +239,22 @@ pub(crate) fn has_control(value: &str) -> bool {
 }
 
 /// Whether a sender name the user typed can't be kept: a control character
-/// (a line break would break out of the From header), or a bidi override,
-/// embedding or isolate, which makes From read differently in every
-/// recipient's client (#1775). Bidi marks pass. Setup and Your name both
-/// check through this, so the two can't drift.
+/// (a line break would break out of the From header), or a character that
+/// makes From read differently in every recipient's client (#1775): a bidi
+/// override, embedding or isolate, or RLM or ALM in a name with no
+/// right-to-left letter ([`mailcrane_mime::name_reorders`]). LRM, and the
+/// marks in a right-to-left name, pass. Setup and Your name both check
+/// through this, so the two can't drift.
 pub(crate) fn name_has_invalid_characters(name: &str) -> bool {
-    has_control(name) || name.chars().any(mailcrane_mime::is_bidi_override)
+    has_control(name) || mailcrane_mime::name_reorders(name)
+}
+
+/// Whether `name` has nothing to show: only white space and bidi marks.
+/// Such a name would make From show a blank display name, so it counts as
+/// no name (#1775 review).
+pub(crate) fn name_is_blank(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_whitespace() || mailcrane_mime::is_bidi_control(c))
 }
 
 fn check_host(host: &str, field: Field, errors: &mut Vec<FieldError>) {

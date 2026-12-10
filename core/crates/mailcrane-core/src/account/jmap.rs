@@ -119,6 +119,15 @@ pub fn save_jmap_account(
     session_url: &str,
     password: &Secret,
 ) -> Result<AccountId, AddAccountError> {
+    // Checked again here, as IMAP's `save_account` runs `validate` again,
+    // so a caller that skipped the check can't store a name that reads
+    // reordered (#1775 review).
+    if name_has_invalid_characters(&config.display_name) {
+        return Err(AddAccountError::Invalid(vec![FieldError {
+            field: Field::DisplayName,
+            problem: FieldProblem::InvalidCharacters,
+        }]));
+    }
     // A JMAP account's IMAP/SMTP columns are unused (migration 0014).
     let account = NewAccount {
         display_name: config.display_name.trim().to_owned(),

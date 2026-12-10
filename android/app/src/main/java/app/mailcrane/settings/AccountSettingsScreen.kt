@@ -39,6 +39,7 @@ import app.mailcrane.core.SettingsFailure
 import app.mailcrane.settings.groups.GroupScaffold
 import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.tabMovesFocus
+import app.mailcrane.ui.text.withoutNameReordering
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -331,10 +332,13 @@ fun DisplayNameSection(
     // What this page saved, until the reloaded account says the same.
     val name = state.savedName ?: account.displayName
     // A save or refusal that comes back after the last dialog closed doesn't belong to the next one.
-    DisplayNameRowContent(name, onClick = viewModel::openNameDialog)
+    // A name stored before #1775 shows, and opens in the dialog, as From sends it, so Save stores it clean rather
+    // than being refused for characters the user can't see.
+    val shown = withoutNameReordering(name)
+    DisplayNameRowContent(shown, onClick = viewModel::openNameDialog)
     if (state.nameDialogOpen) {
         DisplayNameDialog(
-            current = withoutBidiOverrides(name),
+            current = shown,
             error = state.nameError,
             jmap = jmap,
             saving = state.savingName,
@@ -351,14 +355,6 @@ fun DisplayNameSection(
         )
     }
 }
-
-/**
- * [name] without bidi overrides, embeddings and isolates (U+202A–U+202E, U+2066–U+2069), which the core refuses since
- * #1775: a name stored before then opens in the dialog without them, so Save stores it clean rather than being refused
- * for characters the user can't see. Direction marks are kept.
- */
-internal fun withoutBidiOverrides(name: String): String =
-    name.filterNot { it in '\u202A'..'\u202E' || it in '\u2066'..'\u2069' }
 
 /** The Your name row: the name, or "Not set" when the account sends with its address alone. */
 @Composable

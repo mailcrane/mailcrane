@@ -216,20 +216,43 @@ class AccountNameAndRowsTest {
     }
 
     /**
-     * #1775: a name stored before overrides were refused opens without them, keeping its marks, and Save stores it
-     * clean instead of being refused for characters the user can't see.
+     * #1775: a name stored before overrides were refused shows on the row and opens in the dialog without them, keeping
+     * its LRM, and Save stores it clean instead of being refused for characters the user can't see. The characters are
+     * escaped: raw, they would reorder this source line (Trojan Source).
      */
     @Test
-    fun aStoredOverrideIsLeftOutOfTheDialogAndSaveStoresTheNameClean() {
+    fun aStoredOverrideIsLeftOutOfTheRowAndDialogAndSaveStoresTheNameClean() {
         val core = FakeSettings()
-        showName(core, account = account.copy(displayName = "Ann ‮moc⁦ ‏"))
+        showName(core, account = account.copy(displayName = "Ann \u202Emoc\u2066 \u200E"))
+        compose.onNodeWithTag("account-name").assert(hasText("Ann moc \u200E"))
         compose.onNodeWithTag("account-name").performClick()
-        compose.onNodeWithTag("account-name-field").assert(hasText("Ann moc ‏"))
+        compose.onNodeWithTag("account-name-field").assert(hasText("Ann moc \u200E"))
         compose.onNodeWithTag("account-name-save").performClick()
         compose.waitForIdle()
-        assertEquals("Ann moc ‏", core.displayName)
+        assertEquals("Ann moc \u200E", core.displayName)
         assertEquals(listOf(account.id), core.namesSavedFor)
         compose.onAllNodesWithText(REFUSED).assertCountEquals(0)
+    }
+
+    /** #1775 review: RLM and ALM in a name with no right-to-left letter go, as the core removes them from From. */
+    @Test
+    fun aStoredRightToLeftMarkGoesFromALatinName() {
+        val core = FakeSettings()
+        showName(core, account = account.copy(displayName = "\u200Fcom\u200F.\u061Cbank"))
+        compose.onNodeWithTag("account-name").assert(hasText("com.bank"))
+        compose.onNodeWithTag("account-name").performClick()
+        compose.onNodeWithTag("account-name-field").assert(hasText("com.bank"))
+    }
+
+    /** A Hebrew name keeps its RLM: it orders the text the way the name is written. */
+    @Test
+    fun aRightToLeftNameKeepsItsMark() {
+        val hebrew = "Dana \u05D3\u05E0\u05D4\u200F"
+        val core = FakeSettings()
+        showName(core, account = account.copy(displayName = hebrew))
+        compose.onNodeWithTag("account-name").assert(hasText(hebrew))
+        compose.onNodeWithTag("account-name").performClick()
+        compose.onNodeWithTag("account-name-field").assert(hasText(hebrew))
     }
 
     @Test

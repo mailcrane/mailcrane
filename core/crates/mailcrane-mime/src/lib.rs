@@ -35,7 +35,10 @@ pub use address::{
     check_addr_spec, parse_address_list, split_address_list, AddressEntry, AddressProblem,
     InvalidAddress, SplitList,
 };
-pub use bidi::{is_bidi_control, is_bidi_override, strip_bidi};
+pub use bidi::{
+    is_bidi_control, is_bidi_override, is_right_to_left_letter, name_reorders, strip_bidi,
+    strip_name_reordering,
+};
 pub use build::{
     build_message, build_parts, format_date, is_autocrypt_field, new_message_id,
     pgp_encrypted_message, pgp_signed_message, AddressField, BuildError, CalendarPart,

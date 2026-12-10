@@ -5,7 +5,7 @@
 //! name it was built with: it was built, and maybe signed, when it was
 //! queued (#1284, lead's decision). Edit rebuilds it with the new name.
 
-use super::setup::name_has_invalid_characters;
+use super::setup::{name_has_invalid_characters, name_is_blank};
 use mailcrane_store::{AccountId, Store};
 
 /// The longest sender name kept, in characters.
@@ -18,8 +18,9 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 256;
 pub enum DisplayNameError {
     /// A line break, tab or other control character, which would let the
     /// name break out of the From header, or a bidi override, embedding or
-    /// isolate, which would make From read differently for recipients
-    /// (#1775). The same check as setup's.
+    /// isolate, or RLM or ALM in a name with no right-to-left letter, which
+    /// would make From read differently for recipients (#1775). The same
+    /// check as setup's.
     #[error("the name has control or bidi override characters")]
     InvalidCharacters,
     /// Longer than [`MAX_DISPLAY_NAME_CHARS`] once trimmed.
@@ -34,11 +35,15 @@ pub enum DisplayNameError {
 }
 
 /// The name as it would be stored: trimmed, or why it can't be. Empty is
-/// allowed: From then carries the address alone.
+/// allowed: From then carries the address alone. A name of only bidi marks
+/// is stored empty too, as it would show as a blank name (#1775 review).
 pub fn clean_display_name(name: &str) -> Result<&str, DisplayNameError> {
     let name = name.trim();
     if name_has_invalid_characters(name) {
         return Err(DisplayNameError::InvalidCharacters);
+    }
+    if name_is_blank(name) {
+        return Ok("");
     }
     if name.chars().count() > MAX_DISPLAY_NAME_CHARS {
         return Err(DisplayNameError::TooLong);

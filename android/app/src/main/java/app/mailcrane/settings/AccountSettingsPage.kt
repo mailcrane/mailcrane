@@ -64,6 +64,7 @@ import app.mailcrane.ui.account.SignInAgainViewModel
 import app.mailcrane.ui.account.UpdatePasswordDialog
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.withoutNameReordering
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -656,8 +657,12 @@ class AccountPageViewModel
         private var unsentReads = 0L
     }
 
-/** An account's name, or its address when it has none. */
-internal fun accountName(account: AccountSummary): String = account.displayName.ifBlank { account.email }
+/**
+ * An account's name, or its address when it has none. A name stored before #1775 shows as From sends it, without the
+ * characters that would make it read reordered.
+ */
+internal fun accountName(account: AccountSummary): String =
+    withoutNameReordering(account.displayName).ifBlank { account.email }
 
 /** Whether the address is worth showing under the name: not when the name is the address (#396). */
 internal fun showsAddressApart(account: AccountSummary): Boolean =

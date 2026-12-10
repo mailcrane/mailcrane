@@ -456,7 +456,10 @@ fn a_stored_right_to_left_mark_reaches_from_only_in_a_right_to_left_name() {
 #[test]
 fn a_name_of_only_marks_counts_as_no_name() {
     let (store, account) = setup();
-    assert_eq!(set_display_name(&store, account, " \u{200E} "), Ok(String::new()));
+    assert_eq!(
+        set_display_name(&store, account, " \u{200E} "),
+        Ok(String::new())
+    );
     assert_eq!(
         from_of_new_mail(&store, account),
         vec![(None, "ann@example.org".into())]

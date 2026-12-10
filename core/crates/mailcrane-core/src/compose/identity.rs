@@ -144,19 +144,20 @@ fn addresses(list: &[mailcrane_store::IdentityAddress]) -> Vec<Address> {
         .collect()
 }
 
-/// A name as From carries it (#1775): without bidi overrides, embeddings
-/// and isolates, trimmed, `None` when nothing is left. Setup and Your name
-/// refuse them now, but a name stored before #1775 may hold one, and it
-/// would make From read differently for every recipient. Marks are kept.
+/// A name as From carries it (#1775): without what makes it read
+/// reordered (bidi overrides, embeddings and isolates, and RLM and ALM in a
+/// name with no right-to-left letter, [`mailcrane_mime::strip_name_reordering`]),
+/// trimmed, `None` when nothing is left to show (only white space and marks
+/// would give a blank display name). Setup and Your name refuse those
+/// characters now, but a name stored before #1775 may hold one, and it would
+/// make From read differently for every recipient. Other marks are kept.
 /// A JMAP identity's name has every bidi control, marks included, removed
 /// as it is read from the server (mailcrane-jmap `submission.rs`
 /// `clean_text`); this covers it again if one was stored another way.
 fn from_name(name: &str) -> Option<String> {
-    let clean: String = name
-        .chars()
-        .filter(|&c| !mailcrane_mime::is_bidi_override(c))
-        .collect();
-    Some(clean.trim().to_owned()).filter(|n| !n.is_empty())
+    let clean = mailcrane_mime::strip_name_reordering(name);
+    let clean = clean.trim();
+    (!crate::account::setup::name_is_blank(clean)).then(|| clean.to_owned())
 }
 
 /// The sender for a message of `account` (whose details are `name` and
@@ -461,7 +462,7 @@ mod tests {
             )
             .expect("account");
         let mut admin = identity("id-admin", "admin@example.org");
-        admin.name = "Ad\u{2067}m\u{2069}in \u{200F}".into();
+        admin.name = "Ad\u{2067}m\u{2069}in \u{200E}".into();
         let mut unnamed = identity("id-1", "alice@example.org");
         unnamed.name = "\u{202D}".into();
         let change = mailcrane_store::IdentityChange::Full(vec![admin, unnamed]);
@@ -483,8 +484,8 @@ mod tests {
         assert_eq!(name(None), Some("Ann moc".into()), "the account's own");
         assert_eq!(
             name(chosen("id-admin", "admin@example.org")),
-            Some("Admin \u{200F}".into()),
-            "the server's, marks kept"
+            Some("Admin \u{200E}".into()),
+            "the server's, LRM kept"
         );
         assert_eq!(
             name(chosen("id-1", "alice@example.org")),
