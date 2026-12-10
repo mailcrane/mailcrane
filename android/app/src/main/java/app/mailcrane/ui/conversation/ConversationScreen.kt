@@ -5,6 +5,7 @@ import android.text.format.DateFormat
 import androidx.activity.compose.LocalActivity
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,6 +49,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -107,6 +109,7 @@ import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.SwipeableRow
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.ui.messagelist.currentBar
 import app.mailcrane.ui.messagelist.currentMinute
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.messagelist.formatConversationDate
@@ -592,6 +595,8 @@ fun ConversationScreen(
      * stays here and shows again, for the time left, when the conversation comes back.
      */
     closing: () -> Boolean = { true },
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
     viewModel: ConversationViewModel =
         hiltViewModel<ConversationViewModel, ConversationViewModel.Factory>(
             key = "thread-$threadId",
@@ -692,6 +697,7 @@ fun ConversationScreen(
         askingForGood = confirmForGood?.id,
         snackbar = snackbar,
         onUndoTapped = { if (it is UndoOffer) viewModel.undoOnce(it) },
+        openMessageIds = openMessageIds,
     )
 }
 
@@ -721,6 +727,8 @@ fun ConversationContent(
     /** The first read failed (#798 review): said with Try again instead of loading forever. */
     loadFailed: Boolean = false,
     onRetry: () -> Unit = {},
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -784,12 +792,24 @@ fun ConversationContent(
                     when (item) {
                         is ConversationItem.Collapsed ->
                             swipeRow(item.message) { actions ->
-                                CollapsedRow(item.message, now, locale, actions) { onToggle(item.message.id) }
+                                CollapsedRow(
+                                    item.message,
+                                    now,
+                                    locale,
+                                    actions,
+                                    current = item.message.id in openMessageIds,
+                                ) { onToggle(item.message.id) }
                             }
                         is ConversationItem.Expanded -> {
                             // Only the header swipes: the body's wide HTML scrolls sideways (#1383).
                             swipeRow(item.message) { actions ->
-                                ExpandedHeader(item.message, now, locale, actions) { onToggle(item.message.id) }
+                                ExpandedHeader(
+                                    item.message,
+                                    now,
+                                    locale,
+                                    actions,
+                                    current = item.message.id in openMessageIds,
+                                ) { onToggle(item.message.id) }
                             }
                             expandedBody(item.message)
                         }
@@ -812,6 +832,8 @@ private fun CollapsedRow(
     now: ZonedDateTime,
     locale: Locale,
     modifier: Modifier,
+    /** Open in the other pane ("Open message"), marked as the list marks it (#1450). */
+    current: Boolean = false,
     onExpand: () -> Unit,
 ) {
     val state = stringResource(R.string.conversation_collapsed)
@@ -828,6 +850,7 @@ private fun CollapsedRow(
         showAccount = false,
         // Inside a conversation each message shows its time too (#399).
         dateStyle = RowDateStyle.CONVERSATION,
+        current = current,
     )
 }
 
@@ -838,6 +861,8 @@ private fun ExpandedHeader(
     now: ZonedDateTime,
     locale: Locale,
     modifier: Modifier,
+    /** Open in the other pane ("Open message"), marked as the list marks its row (#1450). */
+    current: Boolean = false,
     onCollapse: () -> Unit,
 ) {
     val resources = LocalResources.current
@@ -854,8 +879,18 @@ private fun ExpandedHeader(
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
                 .clickable(onClickLabel = stringResource(R.string.conversation_collapse), onClick = onCollapse)
-                .semantics(mergeDescendants = true) { stateDescription = state }
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .semantics(mergeDescendants = true) {
+                    stateDescription = state
+                    if (current) selected = true
+                }.then(
+                    if (current) {
+                        Modifier
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .currentBar(MaterialTheme.colorScheme.primary)
+                    } else {
+                        Modifier
+                    },
+                ).padding(horizontal = 16.dp, vertical = 8.dp)
                 .testTag(EXPANDED_HEADER),
         verticalAlignment = Alignment.CenterVertically,
     ) {

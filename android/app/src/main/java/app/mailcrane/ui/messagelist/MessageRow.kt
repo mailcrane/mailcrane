@@ -23,9 +23,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -39,12 +44,13 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.text.BidiFormatter
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.MessageSummary
@@ -54,6 +60,9 @@ import app.mailcrane.ui.components.SenderAvatar
 import app.mailcrane.ui.components.colourFlagNames
 import app.mailcrane.ui.message.drawnIcon
 import app.mailcrane.ui.message.flagIcon
+import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.text.withoutBidiControls
 import app.mailcrane.ui.theme.LocalMailboxDensity
 import java.time.DateTimeException
 import java.time.Instant
@@ -75,6 +84,10 @@ import android.icu.text.DateFormat as IcuDateFormat
  * A conversation's message [count] goes at the end of the second line, under the date, so it takes no
  * width from the first line and the date lines up with every other row's (#392). [dateStyle] picks the
  * list's short date or, inside a conversation, the date with its time (#399).
+ *
+ * A [current] row is the message open in the other pane (#1450): it gets a tint and a bar on its start edge, so
+ * it isn't told by colour alone, and TalkBack hears it as selected. While [selecting], the multi-select state is
+ * what TalkBack hears and only picked rows are tinted, but the bar still shows.
  */
 @Composable
 fun MessageRow(
@@ -99,6 +112,8 @@ fun MessageRow(
      * alone; null (an account not loaded yet, or just removed) shows only the dot, as before.
      */
     accountLabel: String? = null,
+    /** The message open in the other pane, in two- and three-pane layouts (#1450). */
+    current: Boolean = false,
 ) {
     val comfortable = LocalMailboxDensity.current == MailboxDensity.COMFORTABLE
     val resources = LocalResources.current
@@ -114,7 +129,9 @@ fun MessageRow(
             }
         }
     val countLabel = count?.let { pluralStringResource(R.plurals.thread_a11y_count, it, it) }
-    val description = rowDescription(message, sender, subject, date, resources, selected, countLabel, account)
+    // Read without the isolate the row draws around it: what leaves the app holds none of ours (#1449, #1728).
+    val spokenAccount = account?.let(::withoutBidiControls)
+    val description = rowDescription(message, sender, subject, date, resources, selected, countLabel, spokenAccount)
     val unread = !message.isSeen
     val weight = if (unread) FontWeight.Bold else FontWeight.Normal
     val colors = MaterialTheme.colorScheme
@@ -137,12 +154,24 @@ fun MessageRow(
                 }
             }
         }
-    val hasPreview = comfortable && message.snippet.isNotBlank()
+    // Blank once its bidi controls are gone, as for the address: no empty isolate after " · ".
+    val hasPreview = comfortable && withoutBidiControls(message.snippet).isNotBlank()
+    // An isolated address doesn't count for the line's direction, so a line it leads takes the layout's: it stays on
+    // the start side, as in the rows around it, even before an RTL preview in an LTR layout (#1728). The preview
+    // beside it is in an isolate of its own, so its text keeps its own direction (a trailing "?" stays after "noon"
+    // in an RTL layout), wherever a translation puts it. A preview alone keeps its own text's direction, as before.
+    val previewDirection =
+        when {
+            account == null -> TextDirection.Unspecified
+            LocalLayoutDirection.current == LayoutDirection.Rtl -> TextDirection.Rtl
+            else -> TextDirection.Ltr
+        }
     val subjectAccount = account.takeIf { !hasPreview }
     val accountTemplate = stringResource(R.string.message_row_account_preview)
+    val isolatedSnippet = remember(message.snippet) { isolate(message.snippet) }
     val accountAndPreview =
         if (hasPreview && account != null) {
-            stringResource(R.string.message_row_account_preview, account, message.snippet)
+            stringResource(R.string.message_row_account_preview, account, isolatedSnippet)
         } else {
             null
         }
@@ -159,7 +188,7 @@ fun MessageRow(
                     if (before >= 0) {
                         val start =
                             String
-                                .format(Locale.ROOT, accountTemplate.substring(0, before), account, message.snippet)
+                                .format(Locale.ROOT, accountTemplate.substring(0, before), account, isolatedSnippet)
                                 .length
                         addStyle(accountStyle, start, start + account.length)
                     }
@@ -180,7 +209,13 @@ fun MessageRow(
                 .fillMaxWidth()
                 .clearAndSetSemantics {
                     contentDescription = description
-                    if (selecting) this.selected = selected
+                    // Selecting: picked or not. Otherwise only the open row says so; a "selected" of false on every
+                    // other row would have TalkBack read "not selected" on each (#1450 self-review).
+                    if (selecting) {
+                        this.selected = selected
+                    } else if (current) {
+                        this.selected = true
+                    }
                     rowLeading =
                         when {
                             comfortable && selected -> RowLeading.CHECK_MARK
@@ -190,7 +225,14 @@ fun MessageRow(
                         }
                     rowLines = listOfNotNull(subjectLine.text, subjectAccount, previewLine?.text)
                     star?.let { drawnIcon = it }
-                }.then(if (selected) Modifier.background(colors.secondaryContainer) else Modifier)
+                }.then(
+                    when {
+                        selected -> Modifier.background(colors.secondaryContainer)
+                        // While selecting, only the picked rows are tinted, so the open one doesn't look picked.
+                        current && !selecting -> Modifier.background(colors.surfaceContainerHighest)
+                        else -> Modifier
+                    },
+                ).then(if (current) Modifier.currentBar(colors.primary) else Modifier)
                 .padding(
                     start = 8.dp,
                     end = 16.dp,
@@ -317,7 +359,7 @@ fun MessageRow(
                 // Ellipsised at the end: a long address at large text cuts the preview, never the date's line.
                 Text(
                     text = previewLine,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(textDirection = previewDirection),
                     color = colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -437,26 +479,40 @@ internal var SemanticsPropertyReceiver.rowLeading by RowLeadingKey
 
 /**
  * The row's subject and preview lines as it draws them; for tests only, since TalkBack reads the description. The
- * row clears its children's semantics (one item for TalkBack), so tests can't find the drawn Texts, not even in the
- * unmerged tree. The block runs only when semantics are read (an accessibility service or a test).
+ * row clears its children's semantics (one item for TalkBack), so the drawn Texts carry no text of their own in the
+ * merged tree; a test finds one in the unmerged tree, by its text, only to read its layout. The block runs only when
+ * semantics are read (an accessibility service or a test).
  */
 internal val RowLinesKey = SemanticsPropertyKey<List<String>>("RowLines")
 internal var SemanticsPropertyReceiver.rowLines by RowLinesKey
+
+/** How wide the bar on a [MessageRow]'s start edge is when its message is open in the other pane (#1450). */
+internal val CurrentBarWidth = 4.dp
+
+/** The bar on the start edge, full height: the right edge in a right-to-left layout. */
+internal fun Modifier.currentBar(color: Color): Modifier =
+    drawBehind {
+        val width = CurrentBarWidth.toPx()
+        val x = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+        drawRect(color, topLeft = Offset(x, 0f), size = Size(width, size.height))
+    }
 
 /** Each account's address by its id, for the rows of All inboxes and search across every account (#1420). */
 internal fun accountLabels(accounts: List<AccountSummary>): Map<Long, String> = accounts.associate { it.id to it.email }
 
 /**
  * The account's address as a row shows and reads it (#1420): only where the row marks its account ([showAccount])
- * and the address is known. [BidiFormatter.unicodeWrap] wraps a right-to-left address in a directional embedding
- * and adds a mark after it, so it can't reorder the text that follows. It is an embedding, not an isolate; #1706's
- * `ltrIsolate()` replaces it (#1728).
+ * and the address is known. It is in a left-to-right isolate ([ltrIsolate]: LRI … PDI), as other addresses are
+ * (#1449): an address reads left to right in any layout, and the isolate keeps its order apart from the preview or
+ * subject beside it, which an embedding would not (#1728).
  */
 internal fun shownAccount(
     accountLabel: String?,
     showAccount: Boolean,
 ): String? =
-    accountLabel?.takeIf { showAccount && it.isNotBlank() }?.let { BidiFormatter.getInstance().unicodeWrap(it) }
+    // Blank once its bidi controls are gone: no empty isolate before " · ". (ltrIsolate drops only the embeddings,
+    // overrides and isolates among them; a mark it keeps is invisible, so the check drops those too.)
+    accountLabel?.takeIf { showAccount && withoutBidiControls(it).isNotBlank() }?.let(::ltrIsolate)
 
 /** The sender's name, else their address, else "Unknown sender". */
 internal fun senderLabel(
@@ -469,7 +525,8 @@ internal fun senderLabel(
 
 /**
  * What TalkBack reads, e.g. "Unread. From Ana. Subject: Lunch. 10:42. Has attachment.", led by "Selected.".
- * In All inboxes [accountLabel] adds "Account ana@example.org." before a conversation's count (#1420).
+ * In All inboxes [accountLabel] adds "Account ana@example.org." before a conversation's count (#1420). The row passes
+ * it without the isolate it draws around it, so TalkBack and braille displays get no bidi controls of ours (#1728).
  */
 internal fun rowDescription(
     message: MessageSummary,
