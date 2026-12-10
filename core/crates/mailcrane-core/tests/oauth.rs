@@ -278,3 +278,548 @@ async fn revoking_sends_the_refresh_token_with_its_hint() {
         Err(OAuthError::Refused)
     );
 }
+
+/// The account's stored refresh token, as text.
+fn stored(secrets: &MemorySecretStore, account: i64) -> Option<String> {
+    secrets
+        .get(&SecretKey::oauth_refresh_token(account))
+        .expect("read")
+        .map(|s| String::from_utf8(s.expose().to_vec()).expect("text"))
+}
+
+/// Lets the other branches of a `join!` run until they wait.
+async fn let_others_run() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// #1639 test A: two callers on an expired cache, against a provider that
+/// rotates refresh tokens. One refresh goes out, both get its token, and the
+/// rotated refresh token is the one kept. (Two refreshes with R1 would have
+/// the second refused, and R2 deleted with it.)
+#[tokio::test]
+async fn two_callers_at_once_share_one_refresh_with_rotation() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let second_after_the_first_is_out = async {
+        hold.reached().await;
+        let second = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let release = async {
+            // The second caller has read the expired cache by now.
+            let_others_run().await;
+            hold.release();
+        };
+        tokio::join!(second, release).0
+    };
+    let (first, second) = tokio::join!(first, second_after_the_first_is_out);
+    let first = first.expect("first caller");
+    assert_eq!(
+        second,
+        Ok(first.clone()),
+        "the second takes the first's token"
+    );
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token"],
+        "one refresh, not two"
+    );
+    let kept = stored(&secrets, 7).expect("still signed in");
+    assert_ne!(kept, r1, "the rotated token is kept");
+    assert_eq!(cache.cached(DB, 7, 10_000), Some(first));
+}
+
+/// #1639 test B: a refresh with R1 is refused because another refresh (here
+/// another process) rotated it to R2 and saved R2 meanwhile. The refusal is
+/// about R1: R2 stays, and the call takes the access token saved with it.
+#[tokio::test]
+async fn a_refusal_of_a_replaced_token_keeps_the_newer_one_and_its_access_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let refreshing = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let elsewhere = async {
+        hold.reached().await;
+        // The other refresh isn't held: it rotates R1 to R2, and both are saved.
+        let newer = mailcrane_core::oauth::refresh(&p, &r1, &roots, T)
+            .await
+            .expect("other refresh");
+        let r2 = newer.refresh_token.clone().expect("rotated");
+        let saved = cache
+            .save(&secrets, DB, 7, &newer, 10_000)
+            .expect("save newer");
+        hold.release();
+        (r2, saved)
+    };
+    let (result, (r2, saved)) = tokio::join!(refreshing, elsewhere);
+    assert_eq!(
+        result,
+        Ok(saved),
+        "the newer access token, not ReauthRequired"
+    );
+    assert_eq!(stored(&secrets, 7), Some(r2), "R2 stays stored");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token", "refresh_token"]
+    );
+}
+
+/// #1639 test B, when the newer refresh token came without a usable access
+/// token: the call refreshes with it once, and nothing is deleted.
+#[tokio::test]
+async fn a_refusal_of_a_replaced_token_refreshes_once_with_the_newer_one() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let refreshing = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let elsewhere = async {
+        hold.reached().await;
+        let newer = mailcrane_core::oauth::refresh(&p, &r1, &roots, T)
+            .await
+            .expect("other refresh");
+        let r2 = newer.refresh_token.clone().expect("rotated");
+        // Only the refresh token reached this store (another process's
+        // access token stays in its own memory).
+        secrets
+            .put(
+                &SecretKey::oauth_refresh_token(7),
+                &Secret::from_string(r2.clone()),
+            )
+            .expect("put");
+        hold.release();
+        r2
+    };
+    let (result, r2) = tokio::join!(refreshing, elsewhere);
+    let token = result.expect("refreshed with R2");
+    let r3 = stored(&secrets, 7).expect("still signed in");
+    assert_ne!(r3, r1);
+    assert_ne!(r3, r2, "R2 was used once, and rotated");
+    assert_eq!(cache.cached(DB, 7, 10_000), Some(token));
+    assert_eq!(
+        server.grants(),
+        [
+            "authorization_code",
+            "refresh_token",
+            "refresh_token",
+            "refresh_token"
+        ]
+    );
+}
+
+/// #1639 test C: a refusal of the token still stored signs the account out,
+/// as before.
+#[tokio::test]
+async fn a_refusal_of_the_stored_token_still_deletes_it() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    server.refuse_refreshes(Some("invalid_grant"));
+    assert_eq!(
+        cache
+            .access_token(&secrets, DB, 7, &provider(&server), 10_000, &roots, T)
+            .await,
+        Err(OAuthError::ReauthRequired)
+    );
+    assert!(secrets.keys().is_empty(), "the dead token is deleted");
+    assert_eq!(cache.cached(DB, 7, 0), None);
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
+}
+
+/// #1639: a refresh out for one account holds up no other account, nor the
+/// same account ID in another database (#434).
+#[tokio::test]
+async fn a_refresh_out_holds_up_only_its_own_account() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 1, &sign_in(&server).await, 0)
+        .expect("save 1");
+    cache
+        .save(&secrets, DB, 2, &sign_in(&server).await, 0)
+        .expect("save 2");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let held = cache.access_token(&secrets, DB, 1, &p, 10_000, &roots, T);
+    let others = async {
+        hold.reached().await;
+        let other_account = tokio::time::timeout(
+            T,
+            cache.access_token(&secrets, DB, 2, &p, 10_000, &roots, T),
+        )
+        .await
+        .expect("account 2 doesn't wait");
+        // Account 1 of another database (refresh tokens are keyed by account
+        // ID alone, #437, so it refreshes with the same one).
+        let other_database = tokio::time::timeout(
+            T,
+            cache.access_token(&secrets, "file:other.db", 1, &p, 10_000, &roots, T),
+        )
+        .await
+        .expect("the other database's account 1 doesn't wait");
+        hold.release();
+        (other_account, other_database)
+    };
+    let (held, (other_account, other_database)) = tokio::join!(held, others);
+    assert!(held.is_ok());
+    assert!(other_account.is_ok());
+    assert!(other_database.is_ok());
+}
+
+/// #1639: a refresh that fails for another reason (here an outage) lets the
+/// next caller try again; it doesn't wait for ever.
+#[tokio::test]
+async fn a_failed_refresh_lets_the_next_caller_try() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let p = provider(&server);
+    server.outage(true);
+    let failed = cache
+        .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+        .await;
+    assert!(failed.is_err());
+    assert_ne!(failed, Err(OAuthError::ReauthRequired));
+    assert!(stored(&secrets, 7).is_some(), "an outage signs nobody out");
+    server.outage(false);
+    let again = tokio::time::timeout(
+        T,
+        cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T),
+    )
+    .await
+    .expect("not held up by the failed one");
+    assert!(again.is_ok());
+}
+
+/// #1639 review: callers waiting behind a refresh that fails (a provider in trouble) take
+/// its answer at once, rather than each trying again in turn.
+#[tokio::test]
+async fn callers_waiting_behind_a_failed_refresh_take_its_answer() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    // RFC 6749 §5.2 allows other codes; a provider in trouble (counted in
+    // `grants()`, unlike an outage page).
+    server.refuse_refreshes(Some("temporarily_unavailable"));
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let waiter = async {
+        hold.reached().await;
+        let waiter = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let release = async {
+            let_others_run().await;
+            hold.release();
+        };
+        tokio::join!(waiter, release).0
+    };
+    let (first, waiter) = tokio::join!(first, waiter);
+    let failure = first.expect_err("a provider in trouble");
+    assert_ne!(failure, OAuthError::ReauthRequired);
+    assert_eq!(waiter, Err(failure), "the same answer");
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
+    assert!(
+        stored(&secrets, 7).is_some(),
+        "a passing failure signs nobody out"
+    );
+}
+
+/// #1817 review: a failure is handed only to the callers already waiting
+/// when it was set. One that comes after it, while a waiter still keeps the
+/// account's lock alive, asks the provider again, so the account refreshes
+/// once the provider is back rather than never until the app restarts.
+#[tokio::test]
+async fn a_caller_after_a_failed_refresh_still_refreshes() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    server.refuse_refreshes(Some("temporarily_unavailable"));
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let first_then_late = async {
+        let first = cache
+            .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+            .await;
+        // The provider is back. This caller comes after the failure, while
+        // the waiter (woken, not yet run) still holds the lock's entry.
+        server.refuse_refreshes(None);
+        let late = cache
+            .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+            .await;
+        (first, late)
+    };
+    let waiter = async {
+        hold.reached().await;
+        let waiter = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let release = async {
+            let_others_run().await;
+            hold.release();
+        };
+        tokio::join!(waiter, release).0
+    };
+    let ((first, late), waiter) = tokio::join!(first_then_late, waiter);
+    let failure = first.expect_err("a provider in trouble");
+    assert_eq!(waiter, Err(failure), "the waiter takes the failure");
+    assert!(late.is_ok(), "the late caller refreshes: {late:?}");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token", "refresh_token"]
+    );
+}
+
+/// #1817 review: a waiter takes the token the caller ahead saved even when
+/// it has 5 minutes or less left (here the waiter's clock is later: a
+/// provider's short `expires_in` looks the same), rather than refreshing in
+/// turn.
+#[tokio::test]
+async fn a_waiter_takes_a_short_lived_token_saved_ahead_of_it() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    // Saved at 10_000 with 3600 s: 200 s left at 13_400.
+    let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let waiter = async {
+        hold.reached().await;
+        let waiter = cache.access_token(&secrets, DB, 7, &p, 13_400, &roots, T);
+        let release = async {
+            let_others_run().await;
+            hold.release();
+        };
+        tokio::join!(waiter, release).0
+    };
+    let (first, waiter) = tokio::join!(first, waiter);
+    assert_eq!(waiter, Ok(first.expect("first caller")));
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token"],
+        "one refresh, not one per waiter"
+    );
+}
+
+/// #1639 review: refused twice, each time because another process had
+/// replaced the token meanwhile. The stored token was never refused, so it
+/// stays, and the answer is a passing failure, not a sign-out.
+#[tokio::test]
+async fn refused_twice_for_replaced_tokens_is_a_passing_failure() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    let p = provider(&server);
+    // What the other process does while one of this one's refreshes is out:
+    // rotates the token it holds, and stores the new one.
+    let rotate_elsewhere = |old: String| {
+        let (p, roots, secrets) = (&p, &roots, &secrets);
+        async move {
+            let newer = mailcrane_core::oauth::refresh(p, &old, roots, T)
+                .await
+                .expect("other refresh")
+                .refresh_token
+                .clone()
+                .expect("rotated");
+            secrets
+                .put(
+                    &SecretKey::oauth_refresh_token(7),
+                    &Secret::from_string(newer.clone()),
+                )
+                .expect("put");
+            newer
+        }
+    };
+    let first_hold = server.hold_next_refresh();
+    let refreshing = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let elsewhere = async {
+        first_hold.reached().await;
+        let r2 = rotate_elsewhere(r1.clone()).await;
+        let second_hold = server.hold_next_refresh();
+        first_hold.release();
+        second_hold.reached().await;
+        let r3 = rotate_elsewhere(r2).await;
+        second_hold.release();
+        r3
+    };
+    let (result, r3) = tokio::join!(refreshing, elsewhere);
+    assert_eq!(result, Err(OAuthError::Network));
+    assert_eq!(
+        stored(&secrets, 7),
+        Some(r3),
+        "the never-refused token stays"
+    );
+}
+
+/// A secret store whose reads fail once the first `good_reads` are used.
+struct ReadsFailAfter {
+    inner: MemorySecretStore,
+    good_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl SecretStore for ReadsFailAfter {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.put(key, value)
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        use std::sync::atomic::Ordering;
+        let left = self.good_reads.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(mailcrane_core::secrets::SecretError::Unavailable);
+        }
+        self.good_reads.store(left - 1, Ordering::SeqCst);
+        self.inner.get(key)
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #1639 review: a refusal followed by a store that can't be read still asks
+/// the user to sign in (as before), and deletes nothing it couldn't compare.
+#[tokio::test]
+async fn a_refusal_with_the_store_unreadable_still_asks_to_sign_in() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = ReadsFailAfter {
+        inner: MemorySecretStore::new(),
+        good_reads: std::sync::atomic::AtomicUsize::new(1),
+    };
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    server.refuse_refreshes(Some("invalid_grant"));
+    assert_eq!(
+        cache
+            .access_token(&secrets, DB, 7, &provider(&server), 10_000, &roots, T)
+            .await,
+        Err(OAuthError::ReauthRequired)
+    );
+    assert_eq!(cache.cached(DB, 7, 0), None);
+    assert_eq!(
+        secrets.inner.keys().len(),
+        1,
+        "not compared, so not deleted"
+    );
+}
+
+/// #1639: a caller cancelled with its refresh out lets the next one refresh.
+#[tokio::test]
+async fn a_cancelled_refresh_lets_the_next_caller_try() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let p = provider(&server);
+    let hold = server.hold_next_refresh();
+    {
+        let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        tokio::select! {
+            _ = first => panic!("the first refresh is held"),
+            () = hold.reached() => {}
+        }
+        // `first` is dropped here, with its refresh out.
+    }
+    let next = tokio::time::timeout(
+        T,
+        cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T),
+    )
+    .await
+    .expect("not held up by the cancelled one");
+    assert!(next.is_ok());
+    hold.release();
+}
+
+/// #1639 with #1508: a caller waiting for another's refresh when the account
+/// is removed keeps nothing, and asks the provider nothing.
+#[tokio::test]
+async fn a_caller_waiting_through_a_removal_keeps_nothing() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 9, &sign_in(&server).await, 0)
+        .expect("save");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let first = cache.access_token(&secrets, DB, 9, &p, 10_000, &roots, T);
+    let waiter_and_removal = async {
+        hold.reached().await;
+        let waiter = cache.access_token(&secrets, DB, 9, &p, 10_000, &roots, T);
+        let removal = async {
+            let_others_run().await;
+            // What removing the account does: the tombstone, then the secrets.
+            cache.remove_account(DB, 9);
+            secrets
+                .delete(&SecretKey::oauth_refresh_token(9))
+                .expect("delete");
+            hold.release();
+        };
+        tokio::join!(waiter, removal).0
+    };
+    let (first, waiter) = tokio::join!(first, waiter_and_removal);
+    assert_eq!(first, Err(OAuthError::ReauthRequired));
+    assert_eq!(waiter, Err(OAuthError::ReauthRequired));
+    assert!(secrets.keys().is_empty(), "no refresh token survives");
+    assert_eq!(cache.cached(DB, 9, 10_000), None);
+    assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
+}
