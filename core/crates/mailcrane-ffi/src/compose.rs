@@ -684,11 +684,7 @@ async fn send_with(
         Err(core::SendError::SignInAgain) => {
             // Record it, so no further login is tried (#867 review).
             if let Ok(store) = Store::open(db_path) {
-                mailcrane_core::account::stored::record_sign_out(
-                    &store,
-                    account,
-                    mailcrane_store::SignInScope::Sending,
-                );
+                mailcrane_core::account::stored::record_send_sign_out(&store, account);
             }
             return Err(core::SendError::SignInAgain.into());
         }
