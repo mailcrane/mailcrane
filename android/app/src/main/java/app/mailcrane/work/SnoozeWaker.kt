@@ -12,9 +12,12 @@ import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -130,7 +133,8 @@ internal suspend fun notifyAndAck(
 
 /**
  * [SnoozeWorker]'s work: wakes with [wake], notifies and acknowledges, then replays each woken
- * account with [replay]. Returns how many actions are left to retry. @throws SnoozeFailure
+ * account with [replay]. Returns how many actions are left to retry, at most [UInt.MAX_VALUE]: the sum
+ * saturates, so it never wraps round to 0 and skips the replay job (#1809 review). @throws SnoozeFailure
  */
 internal suspend fun wakeInBackground(
     wake: suspend () -> List<WokenMessage>,
@@ -141,7 +145,8 @@ internal suspend fun wakeInBackground(
     val woken = wakeNotifyAndAck(wake, notify, ack)
     var left = 0u
     for (account in woken.map { it.accountId }.distinct()) {
-        left += replay(account)
+        val more = replay(account)
+        left = if (more > UInt.MAX_VALUE - left) UInt.MAX_VALUE else left + more
     }
     return left
 }
@@ -149,28 +154,90 @@ internal suspend fun wakeInBackground(
 /**
  * [SnoozeWorker]'s work on [core], the app's own, so the wake's and the moves' events reach the lists
  * the app shows (#1387): wakes, notifies with [notify] and acknowledges, replays each woken account,
- * then [schedule]s the next wake. Retries while actions are left (offline: the messages are already
- * back on this device; the server move is tried later) or the database failed.
+ * then [schedule]s the next wake. With actions left (offline: the messages are already back on this
+ * device; the server move is tried later) it first starts [replayLater], [SnoozeReplayWorker], and
+ * ends: [schedule] replaces or cancels this very job, and WorkManager drops a cancelled worker's
+ * retry (#1470). Retries itself only when the database failed, before anything was scheduled.
  */
 internal suspend fun snoozeWork(
     core: MailboxCore,
     notify: suspend (List<WokenMessage>) -> List<Long>,
     schedule: (Long?) -> Unit,
+    replayLater: () -> Unit,
 ): ListenableWorker.Result =
     try {
         val left =
             wakeInBackground(
-                // Replayed below, once, with WorkManager retrying (not the app's own loop too).
+                // Replayed below, once, then by SnoozeReplayWorker (not the app's own loop too).
                 wake = core::wakeDueSnoozesWithoutReplay,
                 notify = notify,
                 ack = core::ackWokenSnoozes,
                 replay = core::replayActionsNow,
             )
+        // Before the schedule: it may cancel this job, and the code after it with it.
+        if (left > 0u) replayLater()
         schedule(core.nextSnoozeWake())
-        if (left == 0u) ListenableWorker.Result.success() else ListenableWorker.Result.retry()
+        ListenableWorker.Result.success()
     } catch (_: SnoozeFailure) {
         ListenableWorker.Result.retry()
     }
+
+/** How many passes over the account list one [snoozeReplayWork] run makes at most. */
+internal const val SNOOZE_REPLAY_PASSES = 3
+
+/**
+ * How many runs [SnoozeReplayWorker] makes before it stops retrying (#1470 review): with its 30 s
+ * exponential back-off (30 s, 1, 2, 4, 8, 16 and 32 minutes between them), about an hour of runs while
+ * the network is up. WorkManager counts every start, so runs stopped part-way (the network lost
+ * mid-run) count too, and a network that keeps dropping uses them up sooner. Each request counts its
+ * own runs: a wake that asks for the job while one waits or runs appends a fresh request, which
+ * starts at 0 (#1809 review). An account that can't sync
+ * for good (signed out, say) would otherwise keep it retrying for ever; the next sync or snooze wake
+ * replays what is left.
+ */
+internal const val SNOOZE_REPLAY_ATTEMPTS = 8
+
+/**
+ * [SnoozeReplayWorker]'s work (#1470): replays every account of [core] with work left for the server,
+ * not only the ones a wake returned (a retry's wake returns none: they were acknowledged). Retries
+ * while actions are left or the database failed, until run [attempt] (from 0) is the last of
+ * [SNOOZE_REPLAY_ATTEMPTS]. Never schedules a wake, so nothing cancels it from inside.
+ *
+ * Reads the account list again after each pass and replays the accounts that joined it. If accounts
+ * are still unreplayed after the last pass, the run retries rather than succeeding with a move back
+ * left (#1809 review); a wake during this run also appends a request of its own (see
+ * [SnoozeReplayWorker.enqueue]).
+ */
+internal suspend fun snoozeReplayWork(
+    core: MailboxCore,
+    attempt: Int = 0,
+): ListenableWorker.Result {
+    val done =
+        try {
+            // A Boolean, not a sum: adding the counts could wrap a UInt round to 0 (#1809 review).
+            var anyLeft = false
+            val replayed = mutableSetOf<Long>()
+            var passes = 0
+            var fresh = core.accountsWithServerWork()
+            while (fresh.isNotEmpty() && passes < SNOOZE_REPLAY_PASSES) {
+                for (account in fresh) {
+                    if (core.replayActionsNow(account) > 0u) anyLeft = true
+                    replayed += account
+                }
+                passes++
+                fresh = core.accountsWithServerWork().filterNot { it in replayed }
+            }
+            // Accounts that joined during the last pass weren't replayed: not done.
+            !anyLeft && fresh.isEmpty()
+        } catch (_: SnoozeFailure) {
+            false
+        }
+    return if (done || attempt + 1 >= SNOOZE_REPLAY_ATTEMPTS) {
+        ListenableWorker.Result.success()
+    } else {
+        ListenableWorker.Result.retry()
+    }
+}
 
 /** Wakes due snoozes in the background and moves the messages back on the server. */
 class SnoozeWorker(
@@ -192,6 +259,7 @@ class SnoozeWorker(
                 deps.mailbox(),
                 gatedSnoozeNotices(applicationContext, deps.settings()),
                 { scheduleAt(applicationContext, it) },
+                { SnoozeReplayWorker.enqueue(applicationContext) },
             )
         }
 
@@ -217,6 +285,43 @@ class SnoozeWorker(
                     .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
                     .build()
             work.enqueueUniqueWork(NAME, ExistingWorkPolicy.REPLACE, request)
+        }
+    }
+}
+
+/**
+ * Moves woken messages back on the server once [SnoozeWorker] couldn't (#1470), with WorkManager's
+ * back-off while actions are left. Under a name of its own, so the next wake's schedule never cancels
+ * it.
+ */
+class SnoozeReplayWorker(
+    context: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result =
+        withContext(Dispatchers.IO) {
+            val deps = EntryPointAccessors.fromApplication(applicationContext, SnoozeWorker.Deps::class.java)
+            snoozeReplayWork(deps.mailbox(), runAttemptCount)
+        }
+
+    companion object {
+        private const val NAME = "snooze-replay"
+
+        /**
+         * Runs the job once the network is up. A request already waiting or running is kept, so its
+         * back-off carries on, and this one is appended after it (#1809 review): KEEP would drop it, so
+         * a wake whose move back failed after the running job's last read was never replayed, and its
+         * account inherited the waiting request's spent attempts. The appended request replays every
+         * account with work left, with [SNOOZE_REPLAY_ATTEMPTS] runs of its own; with nothing left it
+         * ends at once.
+         */
+        fun enqueue(context: Context) {
+            val request =
+                OneTimeWorkRequestBuilder<SnoozeReplayWorker>()
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                    .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         }
     }
 }

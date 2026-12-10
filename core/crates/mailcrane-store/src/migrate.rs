@@ -61,6 +61,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0053_draft_retired_by_op.sql"),
     include_str!("../migrations/0054_search_attachment_names.sql"),
     include_str!("../migrations/0055_jmap_identities.sql"),
+    include_str!("../migrations/0056_snooze_notice_ids.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
