@@ -317,6 +317,12 @@ class ComposeViewModel
 
         /** The latest read of a forward's files (#1349); a newer one replaces it. */
         private var forwardedJob: Job? = null
+
+        /**
+         * The original and the user's own files the shown [ComposeUiState.forwardedFiles] were read for (#1349
+         * review): a failed read keeps that list only for the same ones.
+         */
+        private var forwardedReadFor: Pair<Long, List<ComposeAttachment>>? = null
         private val _state = MutableStateFlow(ComposeUiState())
         val state: StateFlow<ComposeUiState> = _state.asStateFlow()
 
@@ -609,9 +615,10 @@ class ComposeViewModel
         /**
          * Reads which of the forward original's files go along (#1349), for their chips. Read again whenever the
          * user's own files change: one of theirs with the same bytes hides a forwarded file, and removing theirs
-         * lists it again, so a file never goes out unseen. A first read that fails leaves the list unknown, and the
-         * screen says the original's files will be included, as before; a later one keeps the last list read, so
-         * the chips (and the files removed from them) stay in sight.
+         * lists it again, so a file never goes out unseen. A read that fails leaves the list unknown, and the screen
+         * says the original's files will be included, as before; unless the last list was read for these same own
+         * files, which it keeps, so the chips (and the files removed from them) stay in sight. A list read for other
+         * own files may hide one that now goes out (#1349 review).
          */
         private fun refreshForwarded() {
             forwardedJob?.cancel()
@@ -631,14 +638,12 @@ class ComposeViewModel
                             throw e
                         } catch (e: Exception) {
                             runCatching { Log.w(CoreLog.TAG, "compose: forwarded files of $original not read") }
-                            _state.value.forwardedFiles.takeIf { _state.value.forwardAttachmentsOf == original }
+                            _state.value.forwardedFiles.takeIf { forwardedReadFor == (original to own) }
                         }
-                    _state.update {
-                        if (it.forwardAttachmentsOf == original && it.attachments == own) {
-                            it.copy(forwardedFiles = files)
-                        } else {
-                            it
-                        }
+                    val current = _state.value
+                    if (current.forwardAttachmentsOf == original && current.attachments == own) {
+                        forwardedReadFor = if (files != null) original to own else null
+                        _state.update { it.copy(forwardedFiles = files) }
                     }
                 }
         }
@@ -1043,8 +1048,10 @@ class ComposeViewModel
         /**
          * Adds the picked files to the message (M2-04), and names in [ComposeUiState.attachNotice] each one that
          * wasn't attached (#1315): those [picked] refused already, and any that would take the attachments over
-         * [MAX_ATTACHMENT_BYTES] together, so the person learns it now rather than at Send. A forward's attachments
-         * are added by the core at send time and their size isn't known here, so they don't count. A file with the
+         * [MAX_ATTACHMENT_BYTES] together, so the person learns it now rather than at Send. A forward's files are
+         * added by the core at send time and don't count toward this cap, which bounds what the user's own files
+         * copy into memory; the size warning ([ComposeUiState.attachmentsTooLarge]) counts the kept ones (#1349
+         * review). A file with the
          * same (non-empty) contents as one already attached isn't attached again (#1442). A pick replaces the last notice; a
          * cancelled one (nothing picked) changes nothing.
          */

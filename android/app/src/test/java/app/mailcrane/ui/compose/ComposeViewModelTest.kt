@@ -2826,6 +2826,33 @@ class ComposeViewModelTest {
         assertEquals(listOf(emptyList(), listOf("plan.pdf"), emptyList()), core.forwardedReads)
     }
 
+    /**
+     * #1349 review: a re-read that fails after the user's own files changed never keeps the list read for the old
+     * ones, which hid a file that now goes out: the files are unknown, and the screen says they'll be included.
+     */
+    @Test
+    fun aFailedReadAfterTheOwnFilesChangedNeverKeepsTheOldList() {
+        val mine = file("plan.pdf", 10)
+        var fails = false
+        val core =
+            FakeCore().apply {
+                forwarded = { own ->
+                    if (fails) throw IllegalStateException("database is locked")
+                    twoFiles.filter { f -> own.none { it.filename == f.filename } }
+                }
+            }
+        val vm = forwarding(core)
+        vm.addAttachments(picked(mine))
+        assertEquals(
+            listOf("map.pdf"),
+            vm.state.value.keptForwarded
+                .map { it.filename },
+        )
+        fails = true
+        vm.removeAttachment(0)
+        assertNull("unknown, not the list that hid plan.pdf", vm.state.value.forwardedFiles)
+    }
+
     @Test
     fun aSavedForwardKeepsTheFilesTheUserRemoved() {
         val core = FakeCore().apply { forwarded = { twoFiles } }
