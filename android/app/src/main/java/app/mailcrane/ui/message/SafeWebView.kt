@@ -74,6 +74,7 @@ fun SafeWebView(
             (view.webViewClient as? SafeWebViewClient)?.allowRemote = allowRemote
             if (view.tag != html) {
                 view.tag = html
+                view.loaded()
                 // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
                 view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
             }
@@ -86,20 +87,34 @@ fun SafeWebView(
  * A web view that asks for a new layout whenever its drawn content is a different height than the view (#1383
  * QA): the HTML, its pictures and its fonts settle after the first measure, and in a lazy list the row would
  * otherwise keep the first height, cutting the message off or drawing it over the rows below. Asks once per
- * content height, so a view whose height is capped never loops.
+ * content height, and at most [MAX_ASKS] times per document, so neither a capped view nor a page sized to the view
+ * (`min-height: 100vh`, which grows with every layout) loops (#1383 self-review).
  */
 private class ContentHeightWebView(
     context: Context,
 ) : WebView(context) {
     private var askedFor = -1
+    private var asks = 0
+
+    /** A new document: its heights are asked for afresh. */
+    fun loaded() {
+        askedFor = -1
+        asks = 0
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val content = computeVerticalScrollRange()
-        if (content != height && content != askedFor) {
+        if (content != height && content != askedFor && asks < MAX_ASKS) {
             askedFor = content
-            post { requestLayout() }
+            asks++
+            // Not on a view already scrolled away and released (destroyed).
+            post { if (isAttachedToWindow) requestLayout() }
         }
+    }
+
+    private companion object {
+        const val MAX_ASKS = 8
     }
 }
 
