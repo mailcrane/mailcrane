@@ -661,7 +661,14 @@ class ConversationViewModel
         ): Boolean {
             // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
             val offeredAt = clock.now()
-            val refused = runSwipeAction(core, messageId, action, undoable)
+            val refused =
+                try {
+                    runSwipeAction(core, messageId, action, undoable)
+                } catch (e: Throwable) {
+                    // A cancel or an unexpected failure: nothing waits for the core any more (#1612 review).
+                    _undo.update { it.copy(inFlight = it.inFlight - 1) }
+                    throw e
+                }
             if (closed) {
                 // The screen has gone: the list hears about it, within the Undo window only (#815).
                 _undo.update { it.copy(inFlight = it.inFlight - 1) }

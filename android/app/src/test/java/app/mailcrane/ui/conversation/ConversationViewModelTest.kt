@@ -79,6 +79,9 @@ internal class FakeThreadCore : MailboxCore {
         return seen
     }
 
+    /** When set, a swipe's core call throws it: not a refusal the app knows, such as a cancel (#1612). */
+    var swipeThrows: Throwable? = null
+
     /** When set, a swipe's core call waits for it, as a slow one would (#815). */
     var swipeGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
@@ -88,6 +91,7 @@ internal class FakeThreadCore : MailboxCore {
         undoable: Boolean,
     ) {
         swipeGate?.await()
+        swipeThrows?.let { throw it }
         actionFailure?.let { throw it }
         swiped += Triple(messageId, action, undoable)
         if (deleteRemoves && action == MessageAction.Delete) {
@@ -703,6 +707,44 @@ class ConversationViewModelTest {
             vm.cancelDeleteForGood()
             vm.deleteInline(threadMessage(1))
             assertEquals("the first can be deleted again", 1L, vm.confirmForGood.value?.id)
+        }
+
+    /**
+     * #1612 review: a message archived and then deleted while its row waits to drop keeps its row away while the
+     * delete runs: the archive's wait ending lets go of its own hold only.
+     */
+    @Test
+    fun anArchivesWaitNeverLetsGoOfALaterActionsHold() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.archiveInline(threadMessage(2))
+            assertEquals("archived, its row waits to drop", setOf(2L), vm.held.value)
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            core.swipeGate = gate
+            vm.deleteInline(threadMessage(2))
+            testScheduler.advanceTimeBy(app.mailcrane.ui.messagelist.SWIPE_REMOVE_TIMEOUT_MS + 1)
+            assertEquals("held by the delete still running", setOf(2L), vm.held.value)
+            gate.complete(Unit)
+            testScheduler.advanceTimeBy(app.mailcrane.ui.messagelist.SWIPE_REMOVE_TIMEOUT_MS + 1)
+            assertTrue(vm.held.value.isEmpty())
+        }
+
+    /**
+     * #1612 review: an action whose core call is cancelled (or throws what the app doesn't know) still ends: its row
+     * comes back, nothing counts as waiting for the core, and the message can be acted on again.
+     */
+    @Test
+    fun aCancelledActionLetsItsRowBackAndCanRunAgain() =
+        runTest {
+            val core = FakeThreadCore().apply { swipeThrows = kotlinx.coroutines.CancellationException("gone") }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            assertTrue("its row is back", vm.held.value.isEmpty())
+            assertEquals("nothing waits for the core", 0, vm.undo.value.inFlight)
+            core.swipeThrows = null
+            vm.deleteInline(threadMessage(2))
+            assertEquals("deleted on the next try", listOf(Triple(2L, MessageAction.Delete, true)), core.swiped)
         }
 
     /** #1383 self-review: an Archive swipe while the card's Delete runs starts nothing. */
