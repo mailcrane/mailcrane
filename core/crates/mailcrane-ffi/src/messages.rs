@@ -846,13 +846,18 @@ fn paragraph_direction_css() -> &'static str {
         // `i`: HTML matches `dir` values without regard to case. The sanitiser
         // writes each kept declaration as `name:value`, lower-case name, joined
         // by `;` (`filter_style`), so these match a `direction` declaration of
-        // `ltr` or `rtl` and nothing else: not a font named "Direction Sans",
-        // and not `inherit` or `unset`, which set no direction of their own.
+        // `ltr`, `rtl` or `initial` (which is ltr) and nothing else: not a font
+        // named "Direction Sans", and not `inherit`, `unset` or `revert`,
+        // which set no direction of their own. Prefix matches: a later
+        // `direction` in the same style, or an invalid value starting with
+        // one of these, still counts as the sender's (rare; left as is).
         let styled = [
             r#"[style^="direction:ltr" i]"#,
             r#"[style^="direction:rtl" i]"#,
+            r#"[style^="direction:initial" i]"#,
             r#"[style*=";direction:ltr" i]"#,
             r#"[style*=";direction:rtl" i]"#,
+            r#"[style*=";direction:initial" i]"#,
         ];
         let mut sender = vec!["[dir=ltr i]".to_owned(), "[dir=rtl i]".to_owned()];
         for set in ["[dir=ltr i]", "[dir=rtl i]"].iter().chain(&styled) {
@@ -2104,14 +2109,18 @@ Content-Type: text/html
             );
         }
         assert!(isolate.iter().all(|s| s.contains('[')), "{isolate:?}");
-        // A direction that sets none of its own (`inherit`, `unset`) isn't the sender's: only ltr and rtl match.
+        // A direction that sets none of its own (`inherit`, `unset`) isn't the sender's: only ltr, rtl and
+        // initial (ltr) match.
         assert!(
             isolate
                 .iter()
                 .filter(|s| s.contains("direction:"))
-                .all(|s| s.contains("direction:ltr\" i]") || s.contains("direction:rtl\" i]")),
+                .all(|s| ["ltr", "rtl", "initial"]
+                    .iter()
+                    .any(|v| s.contains(&format!("direction:{v}\" i]")))),
             "{isolate:?}"
         );
+        assert!(isolate.contains(&r#"div[style^="direction:initial" i]"#));
         // Sectioning tags the sanitiser drops get no rule.
         assert!(!plaintext.contains(&"section") && !plaintext.contains(&"nav"));
         // `dir="auto"` keeps per-paragraph resolution: it's left out of the sender rule.
