@@ -193,13 +193,8 @@ impl StateLock {
             {
                 Ok(_) => return Ok(Self(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|time| time.elapsed().ok())
-                        .is_some_and(|age| age > STALE_LOCK);
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
+                    if is_stale(&path) {
+                        break_stale_lock(&path);
                         continue;
                     }
                     if started.elapsed() > LOCK_WAIT {
@@ -220,6 +215,32 @@ impl Drop for StateLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+fn is_stale(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age > STALE_LOCK)
+}
+
+/// Removes a stale lock so that only one waiter wins: it's renamed away
+/// first, and if what was renamed turns out to be a fresh lock another
+/// waiter made in the meantime, it's linked back, which fails if a third
+/// lock exists by then. `cargo xtask dev-mail` mirrors this for its copy
+/// of an old state folder (core/xtask/src/devmail.rs).
+fn break_stale_lock(path: &Path) {
+    let mut moved = path.as_os_str().to_owned();
+    moved.push(format!(".stale-{}", std::process::id()));
+    let moved = PathBuf::from(moved);
+    if std::fs::rename(path, &moved).is_err() {
+        return;
+    }
+    if !is_stale(&moved) {
+        let _ = std::fs::hard_link(&moved, path);
+    }
+    let _ = std::fs::remove_file(&moved);
 }
 
 /// Writes `bytes` to a temporary file next to `path`, then renames it over
@@ -1012,6 +1033,24 @@ mod tests {
 
     /// #1515: two runs against one empty state folder end up with one CA:
     /// the one that waited for the lock reads the other's.
+    /// Breaking a stale lock never takes a fresh one another run made in
+    /// the meantime: it's linked back.
+    #[test]
+    fn a_fresh_lock_is_never_broken() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailcrane-dev-mail-lock-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let lock = dir.join(LOCK_FILE);
+        std::fs::write(&lock, "").expect("lock");
+        break_stale_lock(&lock);
+        assert!(lock.is_file());
+        assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn two_runs_at_once_make_one_ca() {
         let dir = std::env::temp_dir().join(format!(

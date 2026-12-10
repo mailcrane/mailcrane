@@ -80,14 +80,14 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
     }
     // The server's own banner can't tell that this step just made the CA,
     // so say it here, before the emulator steps.
-    let ca_der = std::fs::read(&ca).unwrap_or_default();
-    if Some(&ca_der) != before.as_ref() {
+    let after = std::fs::read(&ca).ok();
+    if after.is_some() && after != before {
         say(
             "dev-mail: this is a NEW CA. Emulators where adb root works get it below; \
              install it on any other emulator again (docs/dev-mail.md).",
         );
     }
-    prepare_emulators(&mut RealAdb(adb()), &ca, &ca_der);
+    prepare_emulators(&mut RealAdb(adb()), &ca, &after.unwrap_or_default());
 
     let mut serve = bin;
     serve.push(OsStr::new("--fixtures"));
@@ -138,12 +138,13 @@ fn state_dir(ctx: &Ctx) -> PathBuf {
 /// the same for every checkout, or `None` when git couldn't give it: then
 /// the checkout's own `.dev-mail`, as before.
 fn shared_state_dir(root: &Path, git_output: Option<&[u8]>) -> PathBuf {
+    // The last line: a git older than 2.31 doesn't know `--path-format`,
+    // echoes it on a line of its own, then prints the path relative to
+    // `root` (or absolute from a linked worktree).
     let common = git_output
         .and_then(|out| std::str::from_utf8(out).ok())
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty());
+        .and_then(|out| out.lines().map(str::trim).rfind(|line| !line.is_empty()));
     match common {
-        // A git too old for `--path-format` prints a relative path.
         Some(dir) => root.join(dir).join(SHARED_STATE_DIR),
         None => root.join(OLD_STATE_DIR),
     }
@@ -158,12 +159,18 @@ fn migrate(old: &Path, new: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     std::fs::create_dir_all(new)?;
+    // The lock the testkit takes while it makes certificates: another run
+    // never makes or copies a set while this one copies.
+    let _lock = StateLock::take(new)?;
+    if new.join(CA_FILE).exists() {
+        return Ok(false);
+    }
     for name in STATE_FILES {
         let from = old.join(name);
         if from.is_file() {
             // Copied beside it, then renamed: another run never reads half
             // a file.
-            let tmp = new.join(format!("{name}.migrating"));
+            let tmp = new.join(format!("{name}.migrating-{}", std::process::id()));
             std::fs::copy(&from, &tmp)?;
             std::fs::rename(&tmp, new.join(name))?;
         }
@@ -171,18 +178,96 @@ fn migrate(old: &Path, new: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// The state folder's lock file. It must match `LOCK_FILE` in
+/// `mailcrane-testkit/src/bin/dev-mail.rs`, whose `StateLock` this one
+/// mirrors (xtask can't depend on the testkit); a test checks the names.
+const LOCK_FILE: &str = "certificates.lock";
+/// A lock older than this was left by a run that was stopped.
+const STALE_LOCK: Duration = Duration::from_secs(30);
+/// How long to wait for another run's lock.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// Held while the state folder is written; removed when dropped.
+struct StateLock(PathBuf);
+
+impl StateLock {
+    fn take(state: &Path) -> std::io::Result<Self> {
+        let path = state.join(LOCK_FILE);
+        let started = Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if is_stale(&path) {
+                        break_stale_lock(&path);
+                        continue;
+                    }
+                    if started.elapsed() > LOCK_WAIT {
+                        return Err(std::io::Error::other(format!(
+                            "{} is held by another dev-mail run; delete it if none is running",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn is_stale(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age > STALE_LOCK)
+}
+
+/// Removes a stale lock so that only one waiter wins: it's renamed away
+/// first, and if what was renamed turns out to be a fresh lock another
+/// waiter made in the meantime, it's linked back, which fails if a third
+/// lock exists by then.
+fn break_stale_lock(path: &Path) {
+    let mut moved = path.as_os_str().to_owned();
+    moved.push(format!(".stale-{}", std::process::id()));
+    let moved = PathBuf::from(moved);
+    if std::fs::rename(path, &moved).is_err() {
+        return;
+    }
+    if !is_stale(&moved) {
+        let _ = std::fs::hard_link(&moved, path);
+    }
+    let _ = std::fs::remove_file(&moved);
+}
+
 /// What one `adb` command answered.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Reply {
     /// It ran and exited 0.
     ok: bool,
-    /// Its stdout, then its stderr.
+    /// Its stdout.
     out: Vec<u8>,
+    /// Its stderr.
+    err: Vec<u8>,
 }
 
 impl Reply {
+    /// Stdout then stderr, as text: what adb said.
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.out).into_owned()
+        let mut all = self.out.clone();
+        all.extend_from_slice(&self.err);
+        String::from_utf8_lossy(&all).into_owned()
     }
 }
 
@@ -217,7 +302,8 @@ impl RealAdb {
             Err(e) => {
                 return Reply {
                     ok: false,
-                    out: format!("{}: {e}", self.0.display()).into_bytes(),
+                    out: Vec::new(),
+                    err: format!("{}: {e}", self.0.display()).into_bytes(),
                 }
             }
         };
@@ -255,11 +341,12 @@ impl RealAdb {
                 }
             }
         };
-        let mut out = Vec::new();
-        for reader in readers.into_iter().flatten() {
-            out.extend(reader.join().unwrap_or_default());
-        }
-        Reply { ok, out }
+        let [out, err] = readers.map(|reader| {
+            reader
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default()
+        });
+        Reply { ok, out, err }
     }
 }
 
@@ -396,6 +483,12 @@ enum Install {
 /// as root and puts adbd back as it was; the caller forwards the ports
 /// afterwards. The caller has checked that `serial` is an emulator.
 fn install_ca(adb: &mut dyn Adb, serial: &str, ca: &Path, ca_der: &[u8], hash: &str) -> Install {
+    // Where the shell user may read the store, an installed CA is found
+    // without restarting adbd, which drops every other adb session on the
+    // emulator (instrumentation, logcat, another seat's shell).
+    if matches!(look(adb, serial, hash, ca_der), Store::Holds) {
+        return Install::AlreadyThere;
+    }
     let root = adb.run(&["-s", serial, "root"]);
     let said = root.text();
     // "adbd cannot run as root in production builds"
@@ -403,11 +496,13 @@ fn install_ca(adb: &mut dyn Adb, serial: &str, ca: &Path, ca_der: &[u8], hash: &
         return Install::NoRoot;
     }
     let was_root = said.contains("already running as root");
-    if !was_root && !reconnect(adb, serial) {
-        return Install::Failed(format!("{serial} didn't come back after adb root"));
-    }
-    let installed = install_as_root(adb, serial, ca, ca_der, hash);
+    let installed = if was_root || reconnect(adb, serial) {
+        install_as_root(adb, serial, ca, ca_der, hash)
+    } else {
+        Install::Failed(format!("{serial} didn't come back after adb root"))
+    };
     if !was_root {
+        // Even when it didn't come back: it may later, and must not as root.
         adb.run(&["-s", serial, "unroot"]);
         // If it doesn't come back, `adb reverse` fails next and says so.
         reconnect(adb, serial);
@@ -415,7 +510,40 @@ fn install_ca(adb: &mut dyn Adb, serial: &str, ca: &Path, ca_der: &[u8], hash: &
     installed
 }
 
-/// The store steps of [`install_ca`], with adbd running as root.
+/// What [`look`] found in the user CA store.
+enum Store {
+    /// A file there holds the CA.
+    Holds,
+    /// It doesn't; these numbers are taken for the hash.
+    Without(Vec<u32>),
+    /// The store couldn't be listed.
+    Unlisted,
+}
+
+/// Lists the user CA store and reads each `<hash>.<n>` in it.
+fn look(adb: &mut dyn Adb, serial: &str, hash: &str, ca_der: &[u8]) -> Store {
+    let listing = adb.run(&["-s", serial, "shell", "ls", USER_CA_STORE]);
+    if !listing.ok {
+        return Store::Unlisted;
+    }
+    let names: Vec<String> = String::from_utf8_lossy(&listing.out)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let taken = numbers_taken(&names, hash);
+    for n in &taken {
+        let path = format!("{USER_CA_STORE}/{hash}.{n}");
+        let held = adb.run(&["-s", serial, "exec-out", "cat", &path]);
+        // Stdout only: a warning from the adb client is not the file.
+        if held.ok && certificate_der(&held.out).as_deref() == Some(ca_der) {
+            return Store::Holds;
+        }
+    }
+    Store::Without(taken)
+}
+
+/// The store steps of [`install_ca`], with adbd running as root. Never
+/// writes over a file that is there.
 fn install_as_root(
     adb: &mut dyn Adb,
     serial: &str,
@@ -428,31 +556,25 @@ fn install_as_root(
         full.extend_from_slice(args);
         adb.run(&full).ok
     };
-    let listing = adb.run(&["-s", serial, "shell", "ls", USER_CA_STORE]);
-    let names: Vec<String> = if listing.ok {
-        listing
-            .text()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect()
-    } else {
-        // No user CA was ever installed: make the folder as Android does.
-        let made = shell(adb, &["mkdir", "-p", USER_CA_STORE])
-            && shell(adb, &["chown", "system:system", USER_CA_STORE])
-            && shell(adb, &["chmod", "755", USER_CA_STORE]);
-        if !made {
-            return Install::Failed(format!("couldn't make {USER_CA_STORE}"));
+    let taken = match look(adb, serial, hash, ca_der) {
+        Store::Holds => return Install::AlreadyThere,
+        Store::Without(taken) => taken,
+        // Listing failed though the folder is there: its names are unknown,
+        // so nothing is written rather than risk replacing a CA.
+        Store::Unlisted if shell(adb, &["test", "-d", USER_CA_STORE]) => {
+            return Install::Failed(format!("couldn't list {USER_CA_STORE}"));
         }
-        Vec::new()
+        Store::Unlisted => {
+            // No user CA was ever installed: make the folder as Android does.
+            let made = shell(adb, &["mkdir", "-p", USER_CA_STORE])
+                && shell(adb, &["chown", "system:system", USER_CA_STORE])
+                && shell(adb, &["chmod", "755", USER_CA_STORE]);
+            if !made {
+                return Install::Failed(format!("couldn't make {USER_CA_STORE}"));
+            }
+            Vec::new()
+        }
     };
-    let taken = numbers_taken(&names, hash);
-    for n in &taken {
-        let path = format!("{USER_CA_STORE}/{hash}.{n}");
-        let held = adb.run(&["-s", serial, "exec-out", "cat", &path]);
-        if held.ok && certificate_der(&held.out).as_deref() == Some(ca_der) {
-            return Install::AlreadyThere;
-        }
-    }
     let target = format!("{USER_CA_STORE}/{hash}.{}", next_free(&taken));
     if !adb.push(serial, ca, &target).ok {
         return Install::Failed(format!("couldn't write {target}"));
@@ -654,13 +776,15 @@ mod tests {
         Reply {
             ok: true,
             out: out.into(),
+            err: Vec::new(),
         }
     }
 
-    fn failed(out: &str) -> Reply {
+    fn failed(err: &str) -> Reply {
         Reply {
             ok: false,
-            out: out.into(),
+            out: Vec::new(),
+            err: err.into(),
         }
     }
 
@@ -673,31 +797,52 @@ mod tests {
 
     /// An emulator at `serial` on a userdebug image: it says qemu, `adb
     /// root` works, and the store lists `store` (or doesn't exist, for
-    /// `None`), each file holding `held(name)`. Other commands succeed.
+    /// `None`), each file holding `held(name)`. The shell user may read the
+    /// store only if `shell_reads`; root always may. Other commands succeed.
     fn emulator<'a>(
         serial: &'a str,
+        shell_reads: bool,
         store: Option<&'a str>,
         held: impl Fn(&str) -> Vec<u8> + 'a,
     ) -> impl FnMut(&str) -> Reply + 'a {
+        let mut rooted = false;
         move |line| {
             let rest = line.strip_prefix(&format!("-s {serial} ")).unwrap_or(line);
+            let reads = rooted || shell_reads;
             if line == "devices" {
                 ok(format!("List of devices attached\n{serial}\tdevice\n"))
             } else if rest == "shell getprop ro.kernel.qemu" {
                 ok("1\n")
             } else if rest == "root" {
+                rooted = true;
                 ok("restarting adbd as root\n")
+            } else if rest == "unroot" {
+                rooted = false;
+                ok("restarting adbd as non root\n")
             } else if line.starts_with("connect ") {
                 ok(format!("connected to {serial}\n"))
             } else if rest == format!("shell ls {USER_CA_STORE}") {
                 match store {
+                    Some(_) if !reads => {
+                        failed("ls: /data/misc/user/0/cacerts-added: Permission denied")
+                    }
                     Some(names) => ok(names),
                     None => {
                         failed("ls: /data/misc/user/0/cacerts-added: No such file or directory")
                     }
                 }
+            } else if rest == format!("shell test -d {USER_CA_STORE}") {
+                if store.is_some() {
+                    ok("")
+                } else {
+                    failed("")
+                }
             } else if let Some(path) = rest.strip_prefix("exec-out cat ") {
-                ok(held(path.rsplit('/').next().unwrap_or_default()))
+                if reads {
+                    ok(held(path.rsplit('/').next().unwrap_or_default()))
+                } else {
+                    failed("Permission denied")
+                }
             } else {
                 ok("")
             }
@@ -733,7 +878,7 @@ mod tests {
         let store = format!("{HASH}.0\n{HASH}.1\n");
         let mut adb = FakeAdb {
             log: Vec::new(),
-            answer: emulator(serial, Some(&store), move |_| other.clone()),
+            answer: emulator(serial, false, Some(&store), move |_| other.clone()),
         };
         prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
         let store = USER_CA_STORE;
@@ -743,6 +888,8 @@ mod tests {
         ];
         want.extend(
             [
+                // As the shell user first: denied here.
+                &format!("shell ls {store}"),
                 "root",
                 &format!("!connect {serial}"),
                 "wait-for-device",
@@ -773,7 +920,7 @@ mod tests {
         let store = format!("{HASH}.0 {HASH}.1 0123abcd.0");
         let mut adb = FakeAdb {
             log: Vec::new(),
-            answer: emulator(serial, Some(&store), |name| {
+            answer: emulator(serial, false, Some(&store), |name| {
                 if name == format!("{HASH}.1") {
                     TEST_CA_PEM.as_bytes().to_vec()
                 } else {
@@ -803,7 +950,7 @@ mod tests {
         let serial = "emulator-5554";
         let mut adb = FakeAdb {
             log: Vec::new(),
-            answer: emulator(serial, None, |_| Vec::new()),
+            answer: emulator(serial, false, None, |_| Vec::new()),
         };
         prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
         let store = USER_CA_STORE;
@@ -825,7 +972,7 @@ mod tests {
     #[test]
     fn root_refused_falls_back_to_the_settings_copy() {
         let serial = "127.0.0.1:5557";
-        let mut emulator = emulator(serial, Some(""), |_| Vec::new());
+        let mut emulator = emulator(serial, false, Some(""), |_| Vec::new());
         let mut adb = FakeAdb {
             log: Vec::new(),
             answer: |line: &str| {
@@ -843,6 +990,7 @@ mod tests {
             &[
                 "!devices",
                 "shell getprop ro.kernel.qemu",
+                &format!("shell ls {USER_CA_STORE}"),
                 "root",
                 &format!("push {DEVICE_CA}"),
             ],
@@ -856,7 +1004,7 @@ mod tests {
     #[test]
     fn a_failed_push_falls_back_after_unroot() {
         let serial = "emulator-5554";
-        let mut emulator = emulator(serial, Some(""), |_| Vec::new());
+        let mut emulator = emulator(serial, false, Some(""), |_| Vec::new());
         let mut adb = FakeAdb {
             log: Vec::new(),
             answer: |line: &str| {
@@ -920,7 +1068,7 @@ mod tests {
     #[test]
     fn a_device_that_never_comes_back_is_not_guessed() {
         let serial = "127.0.0.1:5557";
-        let mut emulator = emulator(serial, Some(""), |_| Vec::new());
+        let mut emulator = emulator(serial, false, Some(""), |_| Vec::new());
         let mut adb = FakeAdb {
             log: Vec::new(),
             answer: |line: &str| {
@@ -933,13 +1081,118 @@ mod tests {
         };
         prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
         let connects = adb.log.iter().filter(|l| l.starts_with("connect ")).count();
-        assert_eq!(connects, CONNECT_TRIES);
+        // After root, then after the unroot that follows anyway.
+        assert_eq!(connects, 2 * CONNECT_TRIES);
+        let root = adb
+            .log
+            .iter()
+            .position(|l| l == &format!("-s {serial} root"))
+            .expect("root");
         assert!(
-            !adb.log.iter().any(|l| l.contains("shell ls")),
+            !adb.log[root..].iter().any(|l| l.contains(USER_CA_STORE)),
             "{:?}",
             adb.log
         );
+        assert!(adb.log.contains(&format!("-s {serial} unroot")));
         assert!(adb.log.contains(&format!("-s {serial} push {DEVICE_CA}")));
+    }
+
+    /// Where the shell user may read the store and the CA is there, adbd
+    /// isn't restarted: that would drop every other adb session on the
+    /// emulator.
+    #[test]
+    fn a_ca_found_without_root_needs_no_restart() {
+        let serial = "emulator-5554";
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: emulator(serial, true, Some("4588cdb0.0\n"), |_| test_ca()),
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        let mut want = lines(
+            serial,
+            &[
+                "!devices",
+                "shell getprop ro.kernel.qemu",
+                &format!("shell ls {USER_CA_STORE}"),
+                &format!("exec-out cat {USER_CA_STORE}/{HASH}.0"),
+            ],
+        );
+        want.extend(reverses(serial));
+        assert_eq!(adb.log, want);
+    }
+
+    /// A warning the adb client prints on stderr isn't part of the file.
+    #[test]
+    fn adb_warnings_dont_hide_an_installed_ca() {
+        let serial = "emulator-5554";
+        let mut emulator = emulator(serial, false, Some("4588cdb0.0\n"), |_| test_ca());
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: |line: &str| {
+                let mut reply = emulator(line);
+                reply
+                    .err
+                    .extend_from_slice(b"adb: warning: client and server differ\n");
+                reply
+            },
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        assert!(
+            !adb.log.iter().any(|l| l.contains(" push ")),
+            "{:?}",
+            adb.log
+        );
+    }
+
+    /// The store is there but can't be listed: its names are unknown, so
+    /// nothing is written in it (it could replace a CA) and no folder is
+    /// made; the CA is copied for Settings instead.
+    #[test]
+    fn a_store_that_cant_be_listed_is_not_written() {
+        let serial = "emulator-5554";
+        let mut emulator = emulator(serial, false, Some("4588cdb0.0\n"), |_| Vec::new());
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: |line: &str| {
+                if line.ends_with(&format!("shell ls {USER_CA_STORE}")) {
+                    failed("ls: 4588cdb0.0: I/O error")
+                } else {
+                    emulator(line)
+                }
+            },
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        assert!(adb
+            .log
+            .contains(&format!("-s {serial} shell test -d {USER_CA_STORE}")));
+        assert!(
+            !adb.log
+                .iter()
+                .any(|l| l.contains("mkdir") || l.contains(&format!("push {USER_CA_STORE}"))),
+            "{:?}",
+            adb.log
+        );
+        assert!(adb.log.contains(&format!("-s {serial} unroot")));
+        assert!(adb.log.contains(&format!("-s {serial} push {DEVICE_CA}")));
+    }
+
+    /// Breaking a stale lock never takes a fresh one: what was renamed
+    /// away is linked back when it turns out to be fresh.
+    #[test]
+    fn a_fresh_lock_is_never_broken() {
+        let dir = temp_dir("lock");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let lock = dir.join(LOCK_FILE);
+        std::fs::write(&lock, "").expect("lock");
+        break_stale_lock(&lock);
+        assert!(lock.is_file());
+        assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 1);
+        std::fs::remove_file(&lock).expect("unlock");
+        let taken = StateLock::take(&dir).expect("free");
+        assert!(lock.is_file());
+        drop(taken);
+        assert!(!lock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -980,6 +1233,11 @@ mod tests {
         // A git too old for --path-format answers relative to the checkout.
         assert_eq!(
             shared_state_dir(&main, Some(b".git\n")),
+            main.join(".git").join(SHARED_STATE_DIR)
+        );
+        // Older than 2.31, git echoes the unknown flag first.
+        assert_eq!(
+            shared_state_dir(&main, Some(b"--path-format=absolute\n.git\n")),
             main.join(".git").join(SHARED_STATE_DIR)
         );
         // No git: the checkout's own folder, as before.
@@ -1048,6 +1306,8 @@ mod tests {
             let line = format!("const {constant}: &str = \"{name}\";");
             assert!(server.contains(&line), "{line}");
         }
+        let lock = format!("const LOCK_FILE: &str = \"{LOCK_FILE}\";");
+        assert!(server.contains(&lock), "{lock}");
     }
 
     #[test]
