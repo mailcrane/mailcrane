@@ -1026,6 +1026,17 @@ class MessageViewModel
         }
 
         /**
+         * The card shows again after [closeDecryptedAttachments]: its new web view asks for the inline images as soon
+         * as it loads, before [onShown] reads the message again, and the page isn't loaded again after that read, as
+         * the body is the same (#1612 QA). Opened here, synchronously, they are served. A rotation never closed them.
+         */
+        fun reopenInline() {
+            if (!inlineClosed) return
+            dropInlineParts()
+            inlineClosed = false
+        }
+
+        /**
          * Deletes the decrypted attachments this screen wrote (#526), off the main thread, and has the core drop
          * the decrypted copy it keeps while the message is read (#1514), through [release] (off the main thread
          * too). Called when the message leaves the screen: the view model can outlive that, kept by the

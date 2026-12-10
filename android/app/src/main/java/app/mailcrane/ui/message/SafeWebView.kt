@@ -106,12 +106,15 @@ fun SafeWebView(
     // New HTML loads into the same view (the `tag` check below); only a dead renderer makes a new one.
     key(generation) {
         // The drawn content height, once known. Compose sizes the view to it, so the lazy list measures the row
-        // again; the web view's own requestLayout only re-lays out its Android holder (#1383 QA, row 16).
-        var contentHeight by remember { mutableIntStateOf(0) }
+        // again; the web view's own requestLayout only re-lays out its Android holder (#1383 QA, row 16). Saved, so
+        // a card scrolled away and back starts at its height rather than growing again under the rows below it
+        // (#1612 QA); a new document starts afresh.
+        val contentHeight = rememberSaveable(html) { mutableIntStateOf(0) }
+        val currentHeight by rememberUpdatedState(contentHeight)
         AndroidView(
-            modifier = modifier.contentHeight { contentHeight },
+            modifier = modifier.contentHeight { contentHeight.intValue },
             factory = { context ->
-                ContentHeightWebView(context) { contentHeight = it }.apply {
+                ContentHeightWebView(context) { currentHeight.intValue = it }.apply {
                     fitToWidth(this)
                     layoutParams =
                         ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -136,9 +139,9 @@ fun SafeWebView(
                 (view.webViewClient as? SafeWebViewClient)?.allowRemote = allowRemote
                 if (view.tag != html) {
                     view.tag = html
-                    view.loaded()
-                    // The new document measures itself until it draws, not at the old one's height.
-                    contentHeight = 0
+                    // A new document measures itself until it draws (its saved height is 0); the same one, back on
+                    // screen in a new view, starts at the height it had.
+                    view.loaded(knownHeight = contentHeight.intValue)
                     // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
                     view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                 }
@@ -213,11 +216,15 @@ internal class ContentHeightWebView(
     private var asks = 0
     private var lastOverhang = 0
 
-    /** A new document: its heights are asked for afresh. */
-    fun loaded() {
-        askedFor = -1
+    /**
+     * A new document: its heights are asked for afresh. [knownHeight] is the height it settled at in an earlier view
+     * (0 if none), which the view starts at: a page that grows with the view then draws twice it, the same overhang
+     * again, so it stays there.
+     */
+    fun loaded(knownHeight: Int = 0) {
+        askedFor = if (knownHeight > 0) knownHeight else -1
         asks = 0
-        lastOverhang = 0
+        lastOverhang = knownHeight
     }
 
     override fun onDraw(canvas: Canvas) {

@@ -4,7 +4,10 @@ import android.app.Application
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -13,6 +16,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -107,6 +111,44 @@ class ContentHeightTest {
         }
 
         assertEquals(480, heightPx())
+    }
+
+    @Test
+    fun aCardScrolledAwayAndBackKeepsItsHeight() {
+        val list = LazyListState()
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    SafeWebView(
+                        html = "<p>Lunch?</p>",
+                        allowRemote = false,
+                        inlinePart = { null },
+                        onOpenLink = {},
+                        modifier = Modifier.testTag(WEB),
+                    )
+                }
+                item { Text("Next message", Modifier.testTag(NEXT)) }
+                items(40) { Text("Row $it", Modifier.height(100.dp)) }
+            }
+        }
+        compose.waitForIdle()
+        // #1612 QA: a page that draws the view's height plus its own 593 px.
+        report(200)
+        repeat(4) { report(heightPx() + 593) }
+        assertEquals(593, heightPx())
+
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag(WEB)).assertDoesNotExist()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+
+        // Back at its height before any draw, the next row under it, and the new view's first draw (twice that,
+        // as the page grows with the view) keeps it there.
+        assertEquals(593, heightPx())
+        assertTrue(compose.onNodeWithTagBounds(NEXT).top >= compose.onNodeWithTagBounds(WEB).bottom)
+        report(heightPx() + 593)
+        assertEquals(593, heightPx())
     }
 
     private fun show() {
