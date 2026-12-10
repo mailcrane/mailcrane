@@ -264,8 +264,9 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// Brings the folder up to date: the account's changes since the last
-    /// sync, and the newest emails if the folder was never synced. Returns
-    /// how many rows were stored or changed.
+    /// sync, and the newest emails if the folder was never synced or the
+    /// account has no Email state yet (#1901). Returns how many rows were
+    /// stored or changed.
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         let result = self.sync_inner(folder).await;
         let stored = self.report(result)?;
@@ -904,10 +905,23 @@ impl<'a> JmapSyncer<'a> {
     async fn first_sync(&mut self, folder: FolderId, mailbox: &str) -> Result<usize, SyncError> {
         let limit = u32::try_from(self.sync.initial_count).unwrap_or(u32::MAX);
         let started = super::incremental::unix_now();
+        // A run again in a folder marked synced with no state (#1901) leaves its
+        // orphan colour hides' age as it was.
+        let was_synced = self
+            .store
+            .get_folder(folder)?
+            .is_some_and(|f| f.details.uidvalidity.is_some());
         // The account's first fetch: `Email/changes` starts from the state
         // before the query, so an email delivered or moved between the query
         // and the fetch is reported by the next sync (#1325).
         if self.store.jmap_state(self.account, EMAIL)?.is_none() {
+            // The other folders marked synced with no state run their first sync
+            // again: the state this one keeps doesn't cover what reached them
+            // before it (#1901).
+            let unmarked = self.store.unmark_other_jmap_folders(self.account, folder)?;
+            if unmarked > 0 {
+                tracing::info!(unmarked, "folders synced with no Email state sync again");
+            }
             // RFC 8620 §5.1 allows `ids: []` and requires a state. A server
             // that refuses the call (a method error) or leaves the state out
             // gets the one from the first batch in `store_into`, as before
@@ -980,8 +994,10 @@ impl<'a> JmapSyncer<'a> {
         let stored = result?;
         self.store.mark_folder_synced(folder)?;
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
-        if let Err(e) = self.store.folder_synced_at(folder, started) {
-            tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
+        if !was_synced {
+            if let Err(e) = self.store.folder_synced_at(folder, started) {
+                tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
+            }
         }
         Ok(stored)
     }

@@ -2114,12 +2114,6 @@ async fn a_first_sync_whose_empty_get_is_refused_takes_the_first_batchs_state() 
 /// stores it rather than leaving it for a `start_over`.
 #[tokio::test]
 async fn a_delivery_before_the_first_batch_whose_state_is_kept_is_stored() {
-    delivery_before_the_kept_state().await;
-}
-
-/// #1834: an email delivered while the first batch, whose state is kept, is
-/// held is stored by that first sync, and fetched only once.
-async fn delivery_before_the_kept_state() {
     let hold = mailcrane_testkit::Hold::new();
     let s = setup_faulted(
         Store::open_in_memory().expect("store"),
@@ -2175,7 +2169,7 @@ async fn delivery_before_the_kept_state() {
 /// held, sorts below the first page. `Email/changes` from the kept state won't
 /// report it; `load_older` stores it, and loads every other email too.
 #[tokio::test]
-async fn an_old_email_moved_in_before_the_kept_state_is_stored() {
+async fn an_old_email_moved_in_before_the_kept_state_loads_on_scroll() {
     let hold = mailcrane_testkit::Hold::new();
     let s = setup_faulted(
         Store::open_in_memory().expect("store"),
@@ -2291,6 +2285,42 @@ async fn a_folder_synced_with_no_email_state_gets_new_mail() {
         .jmap_state(s.account, "Email")
         .expect("state")
         .is_some());
+}
+
+/// #1901: a folder synced empty while the account had no Email state, then
+/// another folder whose first batch's state is kept: mail that reached the
+/// first one in between is covered by that state, so its next sync runs the
+/// first sync again rather than `Email/changes`, and stores it.
+#[tokio::test]
+async fn mail_before_another_folder_keeps_the_state_is_stored() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(FolderRole::Trash))
+        .expect("trash")
+        .id;
+    assert_eq!(j.sync_folder(trash).await.expect("first sync"), 0);
+
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    assert!(s
+        .store
+        .jmap_state(s.account, "Email")
+        .expect("state")
+        .is_some());
+    j.sync_folder(trash).await.expect("sync");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1"]);
 }
 
 #[tokio::test]

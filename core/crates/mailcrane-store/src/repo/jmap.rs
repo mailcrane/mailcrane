@@ -604,6 +604,26 @@ impl Store {
         Ok(())
     }
 
+    /// Marks the account's other synced JMAP folders as not synced, keeping
+    /// their rows, and returns how many changed (#1901). For a first sync
+    /// that starts with no Email state: a folder marked synced then was
+    /// marked without one (`cannotCalculateChanges` clears the marks with
+    /// the state), so `Email/changes` from the state this sync keeps would
+    /// miss what reached it before. Its next sync runs the first sync again,
+    /// which fetches only the ids it doesn't hold (#1347).
+    pub fn unmark_other_jmap_folders(
+        &self,
+        account: AccountId,
+        except: FolderId,
+    ) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, highestmodseq = NULL \
+             WHERE account_id = ?1 AND id != ?2 AND uidvalidity IS NOT NULL \
+             AND id IN (SELECT folder_id FROM jmap_mailboxes)",
+            params![account.0, except.0],
+        )?)
+    }
+
     /// Which of `ids` the folder already holds a row for (#1347): a first
     /// sync fetches only the others, so a run cut off part way continues
     /// where it stopped. In chunks within SQLite's variable limit.
