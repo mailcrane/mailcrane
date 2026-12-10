@@ -90,5 +90,24 @@ class RunNowAllowedTest {
         assertEquals(R.string.rules_run_now_deleted, runNowBlockedReason(opened, null, opened, accountId = 7))
     }
 
+    @Test
+    fun whileLoadingRunNowIsOffWithNoHint() {
+        // #1391 review: after process death the list is empty until the first load; "deleted" would be wrong.
+        assertEquals(RUN_NOW_WAIT, runNowBlockedReason(opened, null, opened, accountId = 7, loading = true))
+        // A rule that is already there and unchanged can run.
+        assertNull(runNowBlockedReason(opened, saved, opened, accountId = 7, loading = true))
+    }
+
+    @Test
+    fun aRuleSaveCantStoreSaysToFinishIt() {
+        // #1391 review: a Move whose folder was cleared (it can't take messages) is not an edit to save.
+        val cleared = opened.copy(actions = listOf(ActionDraft(ActionKind.MOVE, folderId = null)))
+        assertEquals(R.string.rules_run_now_incomplete, runNowBlockedReason(cleared, saved, opened, accountId = 7))
+        assertEquals(
+            R.string.rules_run_now_incomplete,
+            runNowBlockedReason(opened.copy(name = " "), saved, opened, accountId = 7),
+        )
+    }
+
     private fun <T> List<T>.replaceFirst(change: (T) -> T) = mapIndexed { i, v -> if (i == 0) change(v) else v }
 }

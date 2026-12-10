@@ -525,16 +525,26 @@ class RulesViewModel
         }
 
         /**
-         * The user confirmed the run [runConfirm] asked about: runs the saved rule on the inbox now. A rule changed
-         * since the count (a server-rules sync, another device) isn't the one the user agreed to: nothing runs, and
-         * they're asked to open it again (#1391). One deleted meanwhile says so.
+         * The user confirmed the run [runConfirm] asked about: runs the saved rule on the inbox now. [draft] is what
+         * the editor shows at the confirm (null once it has closed, which drops its edits): edits made while the
+         * count ran aren't saved, so nothing runs and the user is asked to save first (#1391 review). A rule
+         * changed since the count (a server-rules sync, another device) isn't the one the user agreed to: nothing
+         * runs, and they're asked to open it again (#1391). One deleted meanwhile says so.
+         *
+         * The check and the run are two core calls, so the check is best-effort: a sync landing between them still
+         * runs the newer rule. Closing that gap needs one core call that runs a rule only if it is unchanged.
          */
-        fun confirmRun() {
+        fun confirmRun(draft: RuleDraft?) {
             val run = _runConfirm.value ?: return
             _runConfirm.value = null
             viewModelScope.launch {
                 try {
-                    val now = core.listRules().firstOrNull { it.id == run.ruleId }?.rule
+                    val saved = core.listRules().firstOrNull { it.id == run.ruleId }
+                    val now = saved?.rule
+                    if (now == run.counted && draft != null && !runNowAllowed(draft, saved, accountId)) {
+                        results.post(R.string.rules_edited_nothing_ran to -1)
+                        return@launch
+                    }
                     if (now != run.counted) {
                         results.post(
                             (if (now == null) R.string.rules_run_gone else R.string.rules_changed_count_again) to -1,
@@ -583,25 +593,33 @@ internal fun runNowAllowed(
     return shown == RuleDraft.of(saved).toInput(accountId)
 }
 
+/** Run now is off with no hint yet: the rules are still loading, so whether the rule is there isn't known. */
+internal const val RUN_NOW_WAIT = 0
+
 /** The line under a Run now that is off, for tests: it has no semantics of its own (#1391). */
 internal const val RUN_NOW_REASON_TAG = "run-now-reason"
 
 /**
- * Why "Run on the inbox now" can't run [draft] (#1391), as a string resource, or null when it can. [openedAs] is
- * the saved rule as the editor opened it (null when unknown): when the saved rule has changed since (a sync,
- * another device), or was deleted, saving the draft would overwrite the newer rule, so the hint says to open it
- * again rather than to save (#1391 self-review).
+ * Why "Run on the inbox now" can't run [draft] (#1391), as a string resource, or null when it can. While the rules
+ * are [loading], [RUN_NOW_WAIT]: off, with no hint (#1391 review). [openedAs] is the saved rule as the editor
+ * opened it (null when unknown): when the saved rule has changed since (a sync, another device), or was deleted,
+ * saving the draft would overwrite the newer rule, so the hint says to open it again rather than to save (#1391
+ * self-review). A draft Save can't store (a blank field, a Move with no folder, such as one cleared because its
+ * folder can't take messages) says to finish the rule, even if nothing was edited (#1391 review).
  */
 internal fun runNowBlockedReason(
     draft: RuleDraft,
     saved: RuleInfo?,
     openedAs: RuleDraft?,
     accountId: Long,
+    loading: Boolean = false,
 ): Int? =
     when {
         runNowAllowed(draft, saved, accountId) -> null
+        loading -> RUN_NOW_WAIT
         saved == null -> R.string.rules_run_now_deleted
         openedAs != null && openedAs.id == saved.id && RuleDraft.of(saved) != openedAs -> R.string.rules_run_now_reopen
+        draft.toInput(accountId) == null -> R.string.rules_run_now_incomplete
         else -> R.string.rules_run_now_save_first
     }
 
@@ -683,7 +701,10 @@ fun RulesScreen(
         onDispose { if (activity?.isChangingConfigurations != true) viewModel.screenAttached(false) }
     }
     val runConfirm by viewModel.runConfirm.collectAsStateWithLifecycle()
-    runConfirm?.let { RunConfirmDialog(it, onConfirm = viewModel::confirmRun, onCancel = viewModel::cancelRun) }
+    runConfirm?.let {
+        // The draft as it is now, not as it was at the tap: edits made while the count ran block the run (#1391).
+        RunConfirmDialog(it, onConfirm = { viewModel.confirmRun(editing) }, onCancel = viewModel::cancelRun)
+    }
     val draft = editing
     if (draft != null) {
         // Back in the editor goes back to the list, as Cancel does, never past it (#859 review).
@@ -704,7 +725,13 @@ fun RulesScreen(
                 },
             onRunNow = draft.id?.let { { viewModel.previewRunOnInbox(draft) } },
             runNowBlocked =
-                runNowBlockedReason(draft, state.rules.firstOrNull { it.id == draft.id }, openedAs, accountId),
+                runNowBlockedReason(
+                    draft,
+                    state.rules.firstOrNull { it.id == draft.id },
+                    openedAs,
+                    accountId,
+                    loading = state.loading,
+                ),
         )
         return
     }
@@ -1102,10 +1129,11 @@ internal fun RuleEditor(
             }
             SwitchLine(stringResource(R.string.rules_enabled), draft.enabled) { onChange(draft.copy(enabled = it)) }
             onRunNow?.let { run ->
-                val reason = runNowBlocked?.let { stringResource(it) }
+                // RUN_NOW_WAIT: off, with nothing to say yet.
+                val reason = runNowBlocked?.takeIf { it != RUN_NOW_WAIT }?.let { stringResource(it) }
                 Button(
                     onClick = run,
-                    enabled = reason == null,
+                    enabled = runNowBlocked == null,
                     // TalkBack says why the button can't be used when it reaches it (#1391).
                     modifier = if (reason == null) Modifier else Modifier.semantics { stateDescription = reason },
                 ) { Text(stringResource(R.string.rules_run_now)) }

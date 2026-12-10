@@ -106,7 +106,7 @@ class RuleEditorTest {
                 )
             }
         }
-        val hint = "Save your changes, then open the rule again to run it"
+        val hint = "Save your changes, then open the rule again to run it."
         val button = compose.onNode(hasText("Run on the inbox now") and hasClickAction())
         button.performScrollTo().assertIsNotEnabled()
         // TalkBack hears why it can't be used on the button itself, once; the line under it shows it.
@@ -124,5 +124,13 @@ class RuleEditorTest {
         compose.onNodeWithTag(RUN_NOW_REASON_TAG, useUnmergedTree = true).assertDoesNotExist()
         button.performClick()
         assertEquals(1, ran)
+
+        // #1391 review: while the rules load, off with nothing said.
+        blocked = RUN_NOW_WAIT
+        button.assertIsNotEnabled()
+        assertFalse(
+            button.fetchSemanticsNode().config.contains(SemanticsProperties.StateDescription),
+        )
+        compose.onNodeWithTag(RUN_NOW_REASON_TAG, useUnmergedTree = true).assertDoesNotExist()
     }
 }
