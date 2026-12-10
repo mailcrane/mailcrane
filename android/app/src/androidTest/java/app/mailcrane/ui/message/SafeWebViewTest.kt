@@ -53,7 +53,7 @@ class SafeWebViewTest {
         val opened: MutableList<Uri> = mutableListOf(),
         /** Test-only: let plain-http requests to the local server through when remote is allowed. */
         private val allowLocalHttp: Boolean = false,
-    ) : SafeWebViewClient(inlinePart = { parts[it] }, onOpenLink = { opened += it }) {
+    ) : SafeWebViewClient(inlinePart = { parts[it] }, onOpenLink = { opened += it }, onRenderGone = { _, _ -> }) {
         val requested: MutableList<Uri> = Collections.synchronizedList(mutableListOf())
         var finished = CountDownLatch(1)
 

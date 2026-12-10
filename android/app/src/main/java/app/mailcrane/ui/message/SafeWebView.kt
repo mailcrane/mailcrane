@@ -6,24 +6,44 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.VisibleForTesting
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import app.mailcrane.R
 import app.mailcrane.core.InlinePart
 import java.io.ByteArrayInputStream
 
@@ -35,10 +55,18 @@ private const val CID_HOST = "part"
 private val EXTERNAL_LINK_SCHEMES = setOf("https", "http", "mailto")
 
 /**
+ * A renderer stopped for memory again within this long of a silent reload of the same HTML is a loop: the notice
+ * shows instead (#1802). Internal for tests.
+ */
+internal const val SILENT_RELOAD_WINDOW_MS = 30_000L
+private const val NO_SILENT_RELOAD = -1L
+
+/**
  * Shows sanitised message HTML (a complete document from the core) in a web view that can't run
  * JavaScript, can't read files, keeps no cookies, never navigates, and makes no network request
  * unless [allowRemote]; even then only `https:` images load, as the document's CSP allows.
- * `cid:` images come from [inlinePart]. Tapped links go to [onOpenLink].
+ * `cid:` images come from [inlinePart]. Tapped links go to [onOpenLink]. If its renderer dies, a notice with Retry
+ * takes its place (#1802).
  */
 @Composable
 fun SafeWebView(
@@ -52,45 +80,105 @@ fun SafeWebView(
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
     val currentOpenLink by rememberUpdatedState(onOpenLink)
-    // The drawn content height, once known. Compose sizes the view to it, so the lazy list measures the row
-    // again; the web view's own requestLayout only re-lays out its Android holder (#1383 QA, row 16).
-    var contentHeight by remember { mutableIntStateOf(0) }
-    AndroidView(
-        modifier = modifier.contentHeight { contentHeight },
-        factory = { context ->
-            ContentHeightWebView(context) { contentHeight = it }.apply {
-                fitToWidth(this)
-                layoutParams =
-                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                // Mail is designed for a white page, whatever the app theme.
-                setBackgroundColor(Color.WHITE)
-                webViewClient =
-                    SafeWebViewClient(
-                        inlinePart = { currentInlinePart(it) },
-                        onOpenLink = { currentOpenLink(it) },
-                    )
+    // The renderer died (#1802): the dead view leaves the composition at once (generation counts up, whatever the
+    // HTML), so it's destroyed and never used again, even if new HTML arrives before the next frame. After a crash a
+    // notice with Retry takes its place. When the system only stopped it to free memory, a new view loads the same
+    // HTML at once, unless it already did so for this HTML in the last [SILENT_RELOAD_WINDOW_MS]: a message that keeps
+    // running out of memory shows the notice rather than loop, while a stop hours later (the app in the background)
+    // reloads silently again. Retry makes a new web view for the same HTML. The notice and the silent reload are per
+    // HTML, across rotation.
+    var generation by rememberSaveable { mutableIntStateOf(0) }
+    var gone by rememberSaveable(html) { mutableStateOf(false) }
+    var silentReloadAt by rememberSaveable(html) { mutableLongStateOf(NO_SILENT_RELOAD) }
+    val onGone by rememberUpdatedState { crashed: Boolean ->
+        generation++
+        val now = SystemClock.elapsedRealtime()
+        val justReloaded = silentReloadAt != NO_SILENT_RELOAD && now - silentReloadAt < SILENT_RELOAD_WINDOW_MS
+        if (crashed || justReloaded) gone = true else silentReloadAt = now
+    }
+    if (gone) {
+        RenderGoneNotice(
+            modifier = modifier,
+            onRetry = { gone = false },
+        )
+        return
+    }
+    // New HTML loads into the same view (the `tag` check below); only a dead renderer makes a new one.
+    key(generation) {
+        // The drawn content height, once known. Compose sizes the view to it, so the lazy list measures the row
+        // again; the web view's own requestLayout only re-lays out its Android holder (#1383 QA, row 16).
+        var contentHeight by remember { mutableIntStateOf(0) }
+        AndroidView(
+            modifier = modifier.contentHeight { contentHeight },
+            factory = { context ->
+                ContentHeightWebView(context) { contentHeight = it }.apply {
+                    fitToWidth(this)
+                    layoutParams =
+                        ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    // Mail is designed for a white page, whatever the app theme.
+                    setBackgroundColor(Color.WHITE)
+                    webViewClient =
+                        SafeWebViewClient(
+                            inlinePart = { currentInlinePart(it) },
+                            onOpenLink = { currentOpenLink(it) },
+                            onRenderGone = { _, crashed -> onGone(crashed) },
+                        )
+                }
+            },
+            update = { view ->
+                lockDown(view, allowRemote, fontScale)
+                // "Dark message bodies": the system darkens the page (Android 13+; the activity theme is dark).
+                // Otherwise mail keeps the white page it was designed for.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    view.settings.isAlgorithmicDarkeningAllowed = darken
+                }
+                view.setBackgroundColor(if (darken) Color.TRANSPARENT else Color.WHITE)
+                (view.webViewClient as? SafeWebViewClient)?.allowRemote = allowRemote
+                if (view.tag != html) {
+                    view.tag = html
+                    view.loaded()
+                    // The new document measures itself until it draws, not at the old one's height.
+                    contentHeight = 0
+                    // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
+                    view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+                }
+            },
+            onRelease = { it.destroy() },
+        )
+    }
+}
+
+/**
+ * In place of a message web view whose renderer died (#1802): says so in plain words, with Retry (48 dp), in the
+ * theme's colours rather than the white page's.
+ */
+@Composable
+private fun RenderGoneNotice(
+    modifier: Modifier,
+    onRetry: () -> Unit,
+) {
+    Surface(
+        modifier = modifier,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        val text = stringResource(R.string.message_render_gone)
+        Column(
+            // A pane title: TalkBack announces the notice as it appears in place of the body, rather than the body
+            // vanishing silently (a live region only speaks when a node already on screen changes).
+            Modifier.padding(16.dp).semantics { paneTitle = text }.testTag("message-html-gone"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(text, style = MaterialTheme.typography.bodyMedium)
+            TextButton(
+                onClick = onRetry,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("message-html-retry"),
+            ) {
+                Text(stringResource(R.string.message_list_retry))
             }
-        },
-        update = { view ->
-            lockDown(view, allowRemote, fontScale)
-            // "Dark message bodies": the system darkens the page (Android 13+; the activity theme is dark).
-            // Otherwise mail keeps the white page it was designed for.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                view.settings.isAlgorithmicDarkeningAllowed = darken
-            }
-            view.setBackgroundColor(if (darken) Color.TRANSPARENT else Color.WHITE)
-            (view.webViewClient as? SafeWebViewClient)?.allowRemote = allowRemote
-            if (view.tag != html) {
-                view.tag = html
-                view.loaded()
-                // The new document measures itself until it draws, not at the old one's height.
-                contentHeight = 0
-                // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
-                view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
-            }
-        },
-        onRelease = { it.destroy() },
-    )
+        }
+    }
 }
 
 /** Measures at [height] px once it's known (above 0), within the incoming constraints; until then as it would. */
@@ -228,14 +316,31 @@ fun lockDown(
 
 /**
  * Serves `mailcrane-cid:` images, blocks every other request unless remote content is allowed
- * (then only `https:`), and never navigates: tapped links go to [onOpenLink].
+ * (then only `https:`), and never navigates: tapped links go to [onOpenLink]. A dead renderer goes to
+ * [onRenderGone] (#1802), with whether it crashed (else the system stopped it to free memory); no default, so every
+ * user of the client drops the dead view.
  */
 open class SafeWebViewClient(
     private val inlinePart: (contentId: String) -> InlinePart?,
     private val onOpenLink: (Uri) -> Unit,
+    private val onRenderGone: (view: WebView, crashed: Boolean) -> Unit,
 ) : WebViewClient() {
     /** Read on the web view's background thread. */
     @Volatile var allowRemote: Boolean = false
+
+    /**
+     * The renderer died (out of memory on a huge or hostile message, or killed by the system). Handled, so the app
+     * isn't taken down with it (the default, false, kills the app: AGENTS.md §3). The view is unusable now:
+     * [onRenderGone] must drop it and never touch it again.
+     */
+    override fun onRenderProcessGone(
+        view: WebView,
+        detail: RenderProcessGoneDetail?,
+    ): Boolean {
+        // No detail (never on a device, API 26+): taken for a crash, so a broken message isn't loaded again by itself.
+        onRenderGone(view, detail?.didCrash() ?: true)
+        return true
+    }
 
     override fun shouldInterceptRequest(
         view: WebView,

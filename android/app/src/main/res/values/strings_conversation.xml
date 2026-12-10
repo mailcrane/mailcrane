@@ -44,4 +44,7 @@
     <string name="conversation_collapsed">Collapsed</string>
     <!-- #1383: on an expanded message in a conversation; opens it in the full reader. -->
     <string name="conversation_open_message">Open message</string>
+    <!-- #1802: in place of a message body whose web view's renderer died (out of memory, or stopped by the system).
+         Shown above a "Try again" button. -->
+    <string name="message_render_gone">This message couldn’t be shown.</string>
 </resources>
