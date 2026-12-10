@@ -18,4 +18,7 @@
     <string name="setup_jmap_token_hint">For Fastmail, make an API token in Settings → Privacy &amp; Security.</string>
     <!-- A JMAP server refused the password and asks for an API token (#1194) -->
     <string name="setup_error_token_required">This server wants an API token, not a password. Make one in your account’s settings (for Fastmail: Settings → Privacy &amp; Security → API tokens) and enter it here.</string>
+    <!-- #1775: under the sender name on the setup form, for a pasted name that holds invisible characters which
+         reverse the text, or a line break or tab -->
+    <string name="setup_error_name_invalid_characters">A name can’t have line breaks, tabs, other control characters or characters that reverse the text. Try typing it rather than pasting it.</string>
 </resources>

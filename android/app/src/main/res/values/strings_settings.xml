@@ -55,7 +55,7 @@
     <string name="account_name_help">People see this name on the mail you send from this account. Mail already waiting in the Outbox keeps the name it had.</string>
     <string name="account_name_save">Save</string>
     <string name="account_name_cancel">Cancel</string>
-    <string name="account_name_invalid">A name can’t have line breaks, tabs or other control characters.</string>
+    <string name="account_name_invalid">A name can’t have line breaks, tabs, other control characters or characters that reverse the text.</string>
     <string name="account_name_too_long">That name is too long. Keep it to 256 characters.</string>
     <string name="account_name_failed">The name couldn’t be saved.</string>
     <!-- #1284: more words Settings search finds Your name by, comma-separated like the other search_syn strings. -->

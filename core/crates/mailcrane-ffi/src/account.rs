@@ -548,7 +548,9 @@ pub(crate) async fn sign_in_again_with(
         };
         core::ManualAccountConfig {
             email: d.email,
-            display_name: d.display_name,
+            // Only the login is checked: a name stored before setup refused
+            // bidi overrides (#1775) mustn't stop signing in again.
+            display_name: String::new(),
             imap: core::ServerConfig {
                 host: d.imap_host,
                 port: u32::from(d.imap_port),
@@ -1065,6 +1067,11 @@ mod tests {
         );
         assert!(needs_sign_in(&store, &secrets, account).expect("read"));
 
+        // A name stored before setup refused bidi overrides (#1775) doesn't stop it: only the
+        // login is checked.
+        store
+            .set_account_display_name(account, "Ann \u{202E}moc")
+            .expect("old name");
         // The right account: new tokens, the same id, its settings kept.
         let (again, token) = signed_in(&tokens).await;
         let imap = imap_for(token).await;

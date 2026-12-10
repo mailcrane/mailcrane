@@ -2,7 +2,8 @@
 //! Like IMAP setup, nothing is saved unless the server accepted the login.
 
 use super::setup::{
-    email_problem, password_problem, AddAccountError, Field, FieldError, FieldProblem, Protocol,
+    email_problem, name_has_invalid_characters, name_to_store, password_problem, AddAccountError,
+    Field, FieldError, FieldProblem, Protocol,
 };
 use crate::secrets::{Secret, SecretKey, SecretStore};
 use mailcrane_jmap::{Auth, ClientConfig, JmapError};
@@ -120,6 +121,13 @@ pub async fn check_jmap_account(
             problem,
         });
     }
+    // The same sender-name check as IMAP setup and Your name (#1775).
+    if name_has_invalid_characters(&config.display_name) {
+        errors.push(FieldError {
+            field: Field::DisplayName,
+            problem: FieldProblem::InvalidCharacters,
+        });
+    }
     let server = config.server.trim();
     let url = mailcrane_jmap::session::session_url(server);
     if server.is_empty() {
@@ -214,9 +222,10 @@ pub fn save_jmap_account(
     password: &Secret,
 ) -> Result<AccountId, AddAccountError> {
     let session_url = checked.session_url.as_str();
+    let display_name = name_to_store(&config.display_name)?;
     // A JMAP account's IMAP/SMTP columns are unused (migration 0014).
     let account = NewAccount {
-        display_name: config.display_name.trim().to_owned(),
+        display_name,
         email: config.email.trim().to_owned(),
         imap_host: String::new(),
         imap_port: 0,

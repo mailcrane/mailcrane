@@ -83,3 +83,78 @@ function Get-QaPass([string] $Repo, [string] $Head, [string] $Account) {
     }
     return $null
 }
+
+# $Head's statuses, newest first, or $null when the read failed (review of #1837). A commit with no statuses
+# is an empty list, not $null, so a guard that must fail closed can tell "nothing set" from "couldn't read".
+function Read-HeadStatuses([string] $Repo, [string] $Head) {
+    $raw = Invoke-Gh @('api', "repos/$Repo/commits/$Head/statuses?per_page=100")
+    if ($null -eq $raw) { return $null }
+    try { $parsed = $raw | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    # Windows PowerShell hands a JSON array on as one object: foreach unrolls it.
+    $list = @(foreach ($s in $parsed) { $s })
+    return , $list
+}
+
+# The newest status of $Context in $Statuses (Read-HeadStatuses' list) when it's in $State and set by
+# $Account, else $null. The newest one for the context decides; with no account nothing counts (#830).
+function Find-FleetStatus($Statuses, [string] $Context, [string] $State, [string] $Account) {
+    if (-not "$Account".Trim()) { return $null }
+    foreach ($s in @($Statuses)) {
+        if ($s.context -ne $Context) { continue }
+        if ($s.state -ne $State) { return $null }
+        if ("$($s.creator.login)" -ne "$Account".Trim()) { return $null }
+        return $s
+    }
+    return $null
+}
+
+$ReviewFindingsContext = 'mailbot-review/findings'
+$QaFindingsContext = 'mailbot-qa/findings'
+
+# The state of the findings recorded on $Head in $Context (#1822), or $null when there are none to show:
+# @{ At; Description } when the newest status of the context is a failure set by $Account (open findings),
+# @{ AnsweredAt } when it's a success set by $Account (answered without a push). Another creator, or no
+# account (#830), gives $null. A $SettledBy success by $Account newer than the findings (review's clearance,
+# QA's pass) settles them, and they stay settled if it's revoked later: a revoke asks for a new look, not
+# for the old findings back (review of #1837). A failed read gives $null. Only pr-sweep reads this: no gate
+# does, so a forged one can only relabel whose turn a PR is.
+function Get-FindingsState([string] $Repo, [string] $Head, [string] $Account, [string] $Context, [string] $SettledBy) {
+    if (-not "$Account".Trim()) { return $null }
+    $statuses = Read-HeadStatuses $Repo $Head
+    if ($null -eq $statuses) { return $null }
+    # Newest first; the newest one for the context decides (a second round, or -Answered).
+    foreach ($s in $statuses) {
+        $byFleet = "$($s.creator.login)" -eq "$Account".Trim()
+        if ($s.context -eq $SettledBy -and $s.state -eq 'success' -and $byFleet) { return $null }
+        if ($s.context -ne $Context) { continue }
+        if (-not $byFleet) { return $null }
+        $at = ([datetime]$s.created_at).ToUniversalTime()
+        if ($s.state -eq 'failure') { return @{ At = $at; Description = "$($s.description)" } }
+        if ($s.state -eq 'success') { return @{ AnsweredAt = $at } }
+        return $null
+    }
+    return $null
+}
+
+# Open findings on $Head in $Context, as @{ At; Description }, or $null (see Get-FindingsState).
+function Get-FindingsStatus([string] $Repo, [string] $Head, [string] $Account, [string] $Context, [string] $SettledBy) {
+    $state = Get-FindingsState $Repo $Head $Account $Context $SettledBy
+    if ($state -and $state.ContainsKey('At')) { return $state }
+    return $null
+}
+
+# Review's findings on $Head (findings.ps1's mailbot-review/findings); a clearance settles them.
+function Get-ReviewFindings([string] $Repo, [string] $Head, [string] $Account) {
+    return (Get-FindingsStatus $Repo $Head $Account $ReviewFindingsContext $ReviewStatusContext)
+}
+
+# QA's findings on $Head (qa-pass.ps1 -Fail's mailbot-qa/findings); a QA pass settles them.
+function Get-QaFindings([string] $Repo, [string] $Head, [string] $Account) {
+    return (Get-FindingsStatus $Repo $Head $Account $QaFindingsContext $QaStatusContext)
+}
+
+# QA's findings on $Head for pr-sweep: open (@{ At; Description }), answered without a push (@{ AnsweredAt },
+# which restarts the QA-STALL clock), or $null.
+function Get-QaFindingsState([string] $Repo, [string] $Head, [string] $Account) {
+    return (Get-FindingsState $Repo $Head $Account $QaFindingsContext $QaStatusContext)
+}

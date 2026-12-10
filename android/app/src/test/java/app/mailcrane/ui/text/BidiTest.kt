@@ -152,4 +152,38 @@ class BidiTest {
         }
         assertEquals(text, 0, open)
     }
+
+    /** #1775: the same rule as the core's `strip_name_reordering`, case for case with its unit test. */
+    @Test
+    fun aNameLosesWhatWouldMakeItReadReordered() {
+        val cases =
+            listOf(
+                "Ann \u202Emoc" to "Ann moc",
+                "\u200Fcom\u200F.\u200Fbank" to "com.bank",
+                "Ann\u061C" to "Ann",
+                // An Arabic-Indic digit isn't a letter.
+                "\u0661\u200F" to "\u0661",
+                // A Samaritan combining mark isn't a letter.
+                "\u200Fcom\u200F.\u200Fbank\u0816" to "com.bank\u0816",
+                "Ann\u200E" to "Ann\u200E",
+                "\u200F\u05D3\u05D5\u05D3" to "\u200F\u05D3\u05D5\u05D3",
+                "\u0639\u0644\u064A\u061C Ali" to "\u0639\u0644\u064A\u061C Ali",
+                "\u05D3\u202Ex\u200F" to "\u05D3x\u200F",
+                // A letter outside the BMP counts: Adlam.
+                "\uD83A\uDD00\u200F" to "\uD83A\uDD00\u200F",
+                "Ann Example" to "Ann Example",
+            )
+        for ((name, want) in cases) assertEquals(name, want, withoutNameReordering(name))
+    }
+
+    /** #1775 review: a name with nothing visible left shows as no name, like the core's From. */
+    @Test
+    fun aNameOfOnlyMarksShowsAsEmpty() {
+        for (marks in listOf("", " ", "\u200E", " \u200F ", "\u061C\u200E", "\u202E\u200F")) {
+            assertEquals(marks, "", shownName(marks))
+        }
+        assertEquals("Ann\u200E", shownName("Ann\u200E"))
+        assertEquals("com.bank", shownName("\u200Fcom\u200F.\u200Fbank"))
+        assertEquals("\u200F\u05D3", shownName("\u200F\u05D3"))
+    }
 }
