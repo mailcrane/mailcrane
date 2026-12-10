@@ -639,6 +639,39 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun aLocalMatchTheServerAlsoFoundStaysAfterAFolderSwitch() {
+        // #1390 self-review: message 1 matches here and on the last folder's server; it is a local match still.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                server = mapOf("lunch" to listOf(summary(1), summary(2)))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(1L, 2L), ids(vm)?.sorted())
+        vm.showFolder(8)
+        scheduler.runCurrent()
+        assertEquals(listOf(1L), ids(vm))
+    }
+
+    @Test
+    fun aSubmitJustBeforeAFolderSwitchStillSearchesHere() {
+        // #1390 self-review: the switch drops only the server's answer for the last folder, not the local search
+        // or the recent search.
+        val settings = FakeAppSettings()
+        val core = FakeSearch().apply { local = mapOf("invoice" to listOf(summary(3))) }
+        val vm = SearchViewModel(core, settings, 1, 7)
+        vm.onQueryChange("invoice")
+        vm.submit()
+        vm.showFolder(8)
+        scheduler.runCurrent()
+        assertEquals(listOf(3L), ids(vm))
+        assertEquals(listOf("invoice"), settings.recentSearches.value)
+    }
+
+    @Test
     fun aServerSearchOfTheLastFolderIsDropped() {
         val gate = CompletableDeferred<Unit>()
         val core =
