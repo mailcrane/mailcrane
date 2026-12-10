@@ -1140,8 +1140,6 @@ private fun ExpandedMessageBody(
     var back by remember { mutableStateOf(false) }
     DisposableEffect(viewModel) {
         back = conversation.cardOn(message.id)
-        // Before the body's new web view asks for its images (#1612 QA).
-        if (back) viewModel.reopenInline()
         onDispose {
             // Scrolled away, collapsed or closed: a link or file still waiting never opens by itself later, when the
             // card shows again (#696, #1547). A rotation keeps it.

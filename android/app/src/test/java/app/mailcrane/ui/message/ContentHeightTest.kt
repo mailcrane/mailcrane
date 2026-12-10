@@ -4,6 +4,7 @@ import android.app.Application
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -17,8 +18,10 @@ import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,6 +39,16 @@ import org.robolectric.annotation.Config
 class ContentHeightTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @Before
+    fun standInForTheRenderer() {
+        ContentHeightWebView.reportsDraws = false
+    }
+
+    @After
+    fun restoreTheRenderer() {
+        ContentHeightWebView.reportsDraws = true
+    }
 
     @Test
     fun aBodyThatDrawsTallerPushesTheNextRowDown() {
@@ -87,6 +100,22 @@ class ContentHeightTest {
     }
 
     @Test
+    fun aPageDrawnTwiceBeforeItsResizeKeepsItsWholeHeight() {
+        show()
+        report(300)
+        // #1612 self-review: an 800 px page drawn twice in the 300 px view (a caret, a GIF frame) before the
+        // resize lands: the same overhang in the same view is not a page that grows with it.
+        val shown = heightPx()
+        compose.runOnUiThread {
+            webView().drew(800, viewHeight = shown)
+            webView().drew(800, viewHeight = shown)
+        }
+        compose.waitForIdle()
+
+        assertEquals(800, heightPx())
+    }
+
+    @Test
     fun picturesLoadingOneByOneKeepGrowingIt() {
         show()
         var drawn = 0
@@ -118,24 +147,29 @@ class ContentHeightTest {
         val list = LazyListState()
         compose.setContent {
             LazyColumn(state = list) {
+                // A card: its header keeps it the list's first item while the body measures itself from 0.
                 item {
-                    SafeWebView(
-                        html = "<p>Lunch?</p>",
-                        allowRemote = false,
-                        inlinePart = { null },
-                        onOpenLink = {},
-                        modifier = Modifier.testTag(WEB),
-                    )
+                    Column {
+                        Text("Sam, 09:12")
+                        SafeWebView(
+                            html = "<p>Lunch?</p>",
+                            allowRemote = false,
+                            inlinePart = { null },
+                            onOpenLink = {},
+                            modifier = Modifier.testTag(WEB),
+                        )
+                    }
                 }
                 item { Text("Next message", Modifier.testTag(NEXT)) }
                 items(40) { Text("Row $it", Modifier.height(100.dp)) }
             }
         }
         compose.waitForIdle()
-        // #1612 QA: a page that draws the view's height plus its own 593 px.
+        // #1612 QA: a page that draws the view's height plus its own 293 px (short enough to leave
+        // the next row on the 470 dp screen).
         report(200)
-        repeat(4) { report(heightPx() + 593) }
-        assertEquals(593, heightPx())
+        repeat(4) { report(heightPx() + 293) }
+        assertEquals(293, heightPx())
 
         compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
         compose.waitForIdle()
@@ -143,12 +177,13 @@ class ContentHeightTest {
         compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
         compose.waitForIdle()
 
-        // Back at its height before any draw, the next row under it, and the new view's first draw (twice that,
-        // as the page grows with the view) keeps it there.
-        assertEquals(593, heightPx())
+        // Back at its height before any draw, the next row under it. The new view's first draw fits the view (its
+        // picture not loaded yet), then the page draws twice that, as it grows with the view: it stays at 293.
+        assertEquals(293, heightPx())
         assertTrue(compose.onNodeWithTagBounds(NEXT).top >= compose.onNodeWithTagBounds(WEB).bottom)
-        report(heightPx() + 593)
-        assertEquals(593, heightPx())
+        report(heightPx())
+        report(heightPx() + 293)
+        assertEquals(293, heightPx())
     }
 
     private fun show() {

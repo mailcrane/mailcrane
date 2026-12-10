@@ -215,6 +215,11 @@ sealed interface MessageState {
         val unsubscribing: Boolean = false,
         /** The message's snooze, if it is snoozed (M4-06). */
         val snooze: SnoozeInfo? = null,
+        /**
+         * Counts the times the body's page must load again with the same HTML: a card back on screen asked for its
+         * inline images while the message was still closed (#1612 QA).
+         */
+        val pageLoad: Int = 0,
     ) : MessageState {
         /** Whether to offer "Load remote images". */
         val showRemoteBanner: Boolean
@@ -446,6 +451,9 @@ class MessageViewModel
         /** The message left the screen: no image is read or kept until it's loaded again (#1377 review). */
         @Volatile private var inlineClosed = false
 
+        /** An image was refused because the message was closed: its page loads again once the message is read. */
+        @Volatile private var refusedWhileClosed = false
+
         /** Counts the core's reads of the inline images. */
         private val inlineReads = AtomicLong()
 
@@ -533,6 +541,9 @@ class MessageViewModel
             loading?.cancel()
             dropInlineParts()
             inlineClosed = false
+            val pageLoad = (_state.value as? MessageState.Ready)?.pageLoad ?: 0
+            val loadPageAgain = refusedWhileClosed
+            refusedWhileClosed = false
             if (!keepShown) _state.value = savedFailure ?: MessageState.Loading
             loading =
                 viewModelScope.launch {
@@ -568,6 +579,7 @@ class MessageViewModel
                                 remoteAllowed,
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
+                                pageLoad = if (loadPageAgain) pageLoad + 1 else pageLoad,
                             )
                         if (settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
@@ -1026,17 +1038,6 @@ class MessageViewModel
         }
 
         /**
-         * The card shows again after [closeDecryptedAttachments]: its new web view asks for the inline images as soon
-         * as it loads, before [onShown] reads the message again, and the page isn't loaded again after that read, as
-         * the body is the same (#1612 QA). Opened here, synchronously, they are served. A rotation never closed them.
-         */
-        fun reopenInline() {
-            if (!inlineClosed) return
-            dropInlineParts()
-            inlineClosed = false
-        }
-
-        /**
          * Deletes the decrypted attachments this screen wrote (#526), off the main thread, and has the core drop
          * the decrypted copy it keeps while the message is read (#1514), through [release] (off the main thread
          * too). Called when the message leaves the screen: the view model can outlive that, kept by the
@@ -1294,7 +1295,10 @@ class MessageViewModel
         fun inlinePart(contentId: String): InlinePart? {
             val id = messageId
             val open = inlineOpen.get()
-            if (inlineClosed) return null
+            if (inlineClosed) {
+                refusedWhileClosed = true
+                return null
+            }
             val parts = inlinePartsFor(id, open)?.parts ?: return null
             if (contentId !in parts) return null
             return parts[contentId] ?: largeInlinePart(id, open, contentId)

@@ -76,6 +76,7 @@ fun SafeWebView(
     onOpenLink: (Uri) -> Unit,
     modifier: Modifier = Modifier,
     darken: Boolean = false,
+    pageLoad: Int = 0,
 ) {
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
@@ -137,8 +138,11 @@ fun SafeWebView(
                 }
                 view.setBackgroundColor(if (darken) Color.TRANSPARENT else Color.WHITE)
                 (view.webViewClient as? SafeWebViewClient)?.allowRemote = allowRemote
-                if (view.tag != html) {
-                    view.tag = html
+                // A page load the view model asks for (images refused while the message was closed, #1612 QA)
+                // loads the same HTML again, at the height it had.
+                val document = html to pageLoad
+                if (view.tag != document) {
+                    view.tag = document
                     // A new document measures itself until it draws (its saved height is 0); the same one, back on
                     // screen in a new view, starts at the height it had.
                     view.loaded(knownHeight = contentHeight.intValue)
@@ -215,21 +219,26 @@ internal class ContentHeightWebView(
     private var askedFor = -1
     private var asks = 0
     private var lastOverhang = 0
+    private var lastViewHeight = -1
+    private var floor = 0
 
     /**
-     * A new document: its heights are asked for afresh. [knownHeight] is the height it settled at in an earlier view
-     * (0 if none), which the view starts at: a page that grows with the view then draws twice it, the same overhang
-     * again, so it stays there.
+     * A new document: its heights are asked for afresh. [knownHeight] is the height it had in an earlier view (0 if
+     * none), which the view starts at: until the page settles, a smaller draw (pictures not loaded yet) never shrinks
+     * it, and a page that grows with the view, drawing twice it, stays there (#1612 self-review).
      */
     fun loaded(knownHeight: Int = 0) {
         askedFor = if (knownHeight > 0) knownHeight else -1
         asks = 0
+        // As if it had drawn at that height in a view of none: the overhang a page that grows with the view repeats.
         lastOverhang = knownHeight
+        lastViewHeight = if (knownHeight > 0) 0 else -1
+        floor = knownHeight
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        drew(computeVerticalScrollRange())
+        if (reportsDraws) drew(computeVerticalScrollRange())
     }
 
     /**
@@ -242,25 +251,48 @@ internal class ContentHeightWebView(
         viewHeight: Int = height,
     ) {
         if (content == viewHeight) {
+            // Back at a known height: the page fits it (a renderer never reports less than the view) until its
+            // pictures load, and it is still the page it was then (#1612 self-review).
+            if (floor > 0) return
             // Settled at the view's height: a page sized to the view never does, so later equal steps (pictures
             // of the same height loading one by one) are growth, not that loop (#1612 review).
             lastOverhang = 0
+            lastViewHeight = viewHeight
             return
         }
+        // Smaller than a known height (before layout): never shrinks the card it comes back as.
+        if (content < floor) return
+        floor = 0
         val overhang = content - viewHeight
-        // The same overhang twice running, with no settled draw between: the page draws the view's height plus
-        // this much, so this much is its own content (#1612 QA: 593 px cards had grown to 1779).
-        val wanted = if (overhang > 0 && overhang == lastOverhang) overhang else content
+        // The same draw again in the same view (a caret, a GIF frame, or a draw before the resize lands): nothing
+        // new, whatever it was asked for then stands (#1612 self-review).
+        if (overhang == lastOverhang && viewHeight == lastViewHeight) return
+        // The view grew and the page with it, by the same overhang again, with no settled draw between: the page
+        // draws the view's height plus this much, so this much is its own content (#1612 QA: 593 px cards had grown
+        // to 1779).
+        val grows = overhang > 0 && overhang == lastOverhang
+        val wanted = if (grows) overhang else content
         lastOverhang = overhang
+        lastViewHeight = viewHeight
         if (wanted == askedFor || asks >= MAX_ASKS) return
         askedFor = wanted
         asks++
-        // After the draw, and not on a view already scrolled away and released (destroyed).
-        post { if (isAttachedToWindow) onContentHeight(wanted) }
+        // After the draw, not on a view already scrolled away and released (destroyed), and not into a document
+        // loaded since.
+        val document = tag
+        post { if (isAttachedToWindow && tag == document) onContentHeight(wanted) }
     }
 
-    private companion object {
-        const val MAX_ASKS = 32
+    internal companion object {
+        private const val MAX_ASKS = 32
+
+        /**
+         * Off in a test that stands in for the renderer: Robolectric's own draws report the view's height, which
+         * would read as a settled page after every draw the test makes.
+         */
+        @VisibleForTesting
+        @Volatile
+        var reportsDraws = true
     }
 }
 

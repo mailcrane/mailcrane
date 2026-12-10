@@ -625,6 +625,7 @@ internal fun MessageBodyContent(
                     onOpenLink = onOpenLink,
                     modifier = m.fillMaxWidth().testTag(tag),
                     darken = darken,
+                    pageLoad = state.pageLoad,
                 )
             }
             val document = @Composable { html: String, tag: String ->
