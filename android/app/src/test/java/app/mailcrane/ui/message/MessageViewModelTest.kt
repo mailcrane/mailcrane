@@ -1399,17 +1399,40 @@ class MessageViewModelTest {
             vm.effects.first()
             vm.shareNotOpened()
             vm.print(LABELS)
-            vm.effects.first()
+            val print = vm.effects.first() as MessageEffect.Print
             vm.share()
             assertEquals("print held", 1, core.calls.count { it.startsWith("share(") })
             // Share's late failure frees nothing Print holds.
             vm.shareNotOpened()
             vm.share()
             assertEquals(1, core.calls.count { it.startsWith("share(") })
-            vm.printNotStarted()
+            vm.printNotStarted(print)
             vm.share()
             assertEquals(2, core.calls.count { it.startsWith("share(") })
             assertEquals(1, core.calls.count { it.startsWith("print(") })
+        }
+
+    /**
+     * PR #1789 self-review: a print from a visit that was left, failing late, frees nothing the next visit's Print holds,
+     * so no share sheet or second print opens over it.
+     */
+    @Test
+    fun aLateFailedPrintFromALeftVisitKeepsTheNewHold() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val old = vm.effects.first() as MessageEffect.Print
+            vm.onHidden()
+            val gate = CompletableDeferred<Unit>()
+            core.sharePrintGate = gate
+            vm.print(LABELS)
+            vm.printNotStarted(old)
+            vm.share()
+            vm.print(LABELS)
+            assertEquals(0, core.calls.count { it.startsWith("share(") })
+            assertEquals(2, core.calls.count { it.startsWith("print(") })
+            gate.complete(Unit)
         }
 
     /** #1407 review: a print whose page loads after the reader was left for good opens no dialog; a rotation does. */

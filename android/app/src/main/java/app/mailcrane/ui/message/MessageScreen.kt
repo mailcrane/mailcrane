@@ -312,7 +312,7 @@ fun MessageScreen(
                     jobName = printJobName(effect.subject, resources.getString(R.string.message_print_untitled)),
                     allowRemote = effect.allowRemote,
                     inlinePart = { contentId -> viewModel.printInlinePart(effect, contentId) },
-                    onNotStarted = viewModel::printNotStarted,
+                    onNotStarted = { viewModel.printNotStarted(effect) },
                     stillWanted = { viewModel.printStillWanted(effect) },
                 )
         }

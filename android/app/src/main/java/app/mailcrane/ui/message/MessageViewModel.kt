@@ -442,8 +442,9 @@ class MessageViewModel
 
         /**
          * A Share or a Print the core is still reading for, or whose sheet or print dialog is up or opening (#1407
-         * review and QA): a second tap waits for it to end. Either one held keeps the other from opening too: Print
-         * sits under Share in More, and a quick second tap lands on it while the menu fades (#1407 QA, PR #1789).
+         * review and QA): a second tap does nothing until it ends. Either one held makes a tap on the other do nothing
+         * too: Print sits under Share in More, and a quick second tap lands on it while the menu fades (#1407 QA, PR
+         * #1789). Taps come on the main thread, so the check on one guard and the take of the other can't interleave.
          */
         private val sharing = SheetGuard()
         private val printing = SheetGuard()
@@ -649,8 +650,14 @@ class MessageViewModel
         /** The share sheet couldn't open (#1407 QA): Share takes a tap again. */
         fun shareNotOpened() = sharing.free()
 
-        /** The print dialog couldn't be asked for, or the print was dropped (#1407 QA): Print takes a tap again. */
-        fun printNotStarted() = printing.free()
+        /**
+         * [print]'s dialog couldn't be asked for, or the print was dropped (#1407 QA): Print takes a tap again. Only for
+         * this visit's print: a late one from a visit that was left (which freed it then) leaves a newer tap's hold, so
+         * neither a second print nor the share sheet opens over it (PR #1789 self-review).
+         */
+        fun printNotStarted(print: MessageEffect.Print) {
+            if (print.generation == openGeneration.get()) printing.free()
+        }
 
         /**
          * Whether [print]'s dialog may still open (#1407 review): not once the reader was left for good while its page
