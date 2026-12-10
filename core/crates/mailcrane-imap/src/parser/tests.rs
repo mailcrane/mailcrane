@@ -435,18 +435,17 @@ fn structure_names_keep_ten_continuations() {
 }
 
 /// #1884: a multipart's thousands of empty `protocol` parameters parse, and
-/// its file is still kept; the check reads only the first few.
+/// a real `protocol` after them is still found, so the signature stays out.
 #[test]
-fn structure_protocol_parameters_are_capped() {
-    let protocol = "\"PROTOCOL\" \"\" ".repeat(4_000);
+fn structure_protocol_after_empty_ones_is_found() {
+    let decoys = "\"PROTOCOL\" \"\" ".repeat(4_000);
     let s = format!(
-        "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
-         (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL) \
-         \"SIGNED\" ({}))",
-        protocol.trim_end()
+        "(((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+         (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signed.pdf\")) NIL) \"MIXED\")\
+         (\"APPLICATION\" \"PGP-SIGNATURE\" (\"NAME\" \"signature.asc\") NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signature.asc\")) NIL) \
+         \"SIGNED\" ({decoys}\"PROTOCOL\" \"application/pgp-signature\"))"
     );
-    let names = names_of(&s);
-    assert_eq!(names.len(), 1);
+    assert_eq!(plain_names(&s), ["signed.pdf"]);
 }
 
 /// #1654 review: PGP/MIME protocol parts aren't indexed, as the full parse

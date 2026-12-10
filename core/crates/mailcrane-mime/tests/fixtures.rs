@@ -886,6 +886,18 @@ fn plain_parts_alone_never_become_html() -> R {
 /// for the same part (its 64-parameter cap leaves the name out).
 #[test]
 fn attachment_filename_flood() -> R {
+    // The flood is in the header: every continuation line is a fold.
+    let raw = std::fs::read_to_string(format!(
+        "{}/../../../tests/fixtures/mime/attachment-filename-flood.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))?;
+    let (head, _) = raw.split_once("\r\n\r\nAAAA").ok_or("no part body")?;
+    let disposition = head
+        .split("Content-Disposition:")
+        .nth(1)
+        .ok_or("no header")?;
+    assert_eq!(disposition.matches("filename=\"\"").count(), 5_000);
+    assert!(disposition.lines().skip(1).all(|l| l.starts_with(' ')));
     let m = load("attachment-filename-flood.eml")?;
     assert_eq!(plain(&m).trim(), "The body.");
     assert_eq!(m.attachments.len(), 1);

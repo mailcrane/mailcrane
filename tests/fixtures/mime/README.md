@@ -14,5 +14,6 @@ so must sit under them. Their tenant labels start with `example-`
 an editor from converting it.
 
 `attachment-filename-flood.eml` gives one attachment 5,000 empty
-`filename=""` parameters (#1884), the hostile part IMAP's BODYSTRUCTURE
-cap is tested with.
+`filename=""` parameters in a folded `Content-Disposition` (#1884). The
+MIME test checks it keeps no name, as IMAP's BODYSTRUCTURE scan does for the
+same part (that side is tested in `mailcrane-imap`'s parser tests).

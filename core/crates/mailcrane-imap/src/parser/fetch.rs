@@ -93,9 +93,6 @@ pub const MAX_ATTACHMENT_NAME_PARAMS: usize = 64;
 /// is left out, like one over [`MAX_ATTACHMENT_NAME_BYTES`], so keys are
 /// bounded too, not only values.
 pub const MAX_ATTACHMENT_KEY_BYTES: usize = 32;
-/// Most `protocol` parameters a multipart's PGP/MIME check reads (#1884): a
-/// real one has one, and empty ones would otherwise each cost a copy.
-const MAX_PROTOCOL_PARAMS: usize = 8;
 /// Most file name parameters kept from one message's `BODYSTRUCTURE`, all
 /// names together (#1884): 16 for each of [`MAX_ATTACHMENT_NAMES`], room for
 /// long non-ASCII names split into RFC 2231 continuations in both `filename`
@@ -178,10 +175,17 @@ struct Place {
 /// `application/pgp-signature`.
 fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
     let subtype = items.get(bodies);
-    let protocol = named_params(items.get(bodies + 1), "protocol", MAX_PROTOCOL_PARAMS);
+    // Scanned in place, not copied: a list of thousands of empty
+    // `protocol` parameters costs no allocation, and a real one after them
+    // is still found (#1884).
     let says = |want: &str| {
-        protocol.iter().any(|(k, v)| {
-            k == "protocol" && String::from_utf8_lossy(v).trim().eq_ignore_ascii_case(want)
+        let Some(Value::List(pairs)) = items.get(bodies + 1) else {
+            return false;
+        };
+        pairs.as_chunks::<2>().0.iter().any(|kv| {
+            matches!(kv, [Value::Text(k), Value::Text(v)]
+                if k.eq_ignore_ascii_case(b"protocol")
+                    && v.trim_ascii().eq_ignore_ascii_case(want.as_bytes()))
         })
     };
     let is_signature = |i: usize| {
