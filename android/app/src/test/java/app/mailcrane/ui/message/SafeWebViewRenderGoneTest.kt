@@ -20,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -129,6 +130,45 @@ class SafeWebViewRenderGoneTest {
         val second = webViews().single()
         assertNotSame(first, second)
         assertEquals(body, second.loaded())
+    }
+
+    @Test
+    fun aRendererStoppedForMemoryAgainShowsTheNoticeRatherThanLoop() {
+        // A message that keeps running the renderer out of memory: one silent reload, then the notice (#1855 review).
+        compose.setContent {
+            SafeWebView(body, allowRemote = false, inlinePart = { null }, onOpenLink = {})
+        }
+        compose.waitForIdle()
+        val first = webViews().single()
+        assertTrue(kill(first, crashed = false))
+        val second = webViews().single()
+        assertNotSame(first, second)
+
+        assertTrue(kill(second, crashed = false))
+
+        assertTrue(shadowOf(second).wasDestroyCalled())
+        assertTrue(webViews().isEmpty())
+        compose.onNodeWithTag("message-html-gone", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("message-html-retry", useUnmergedTree = true).performClick()
+        compose.waitForIdle()
+        assertEquals(body, webViews().single().loaded())
+    }
+
+    @Test
+    fun newHtmlLoadsIntoTheSameView() {
+        // "Load remote images" with a live renderer: the view stays, so the column doesn't jump (#1855 review).
+        var html by mutableStateOf(body)
+        compose.setContent {
+            SafeWebView(html, allowRemote = false, inlinePart = { null }, onOpenLink = {})
+        }
+        compose.waitForIdle()
+        val first = webViews().single()
+
+        compose.runOnUiThread { html = quote }
+        compose.waitForIdle()
+
+        assertSame(first, webViews().single())
+        assertEquals(quote, first.loaded())
     }
 
     @Test

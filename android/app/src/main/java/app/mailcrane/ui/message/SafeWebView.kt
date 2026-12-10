@@ -32,8 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -67,24 +66,28 @@ fun SafeWebView(
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
     val currentOpenLink by rememberUpdatedState(onOpenLink)
-    // The renderer died (#1802): the dead view leaves the composition, so it's destroyed and never used again. After a
-    // crash a notice with Retry takes its place; when the system only stopped it to free memory, a new view loads the
-    // same HTML at once. Retry makes a new web view for the same HTML. Kept for the HTML shown, across a rotation.
+    // The renderer died (#1802): the dead view leaves the composition at once (generation counts up, whatever the
+    // HTML), so it's destroyed and never used again, even if new HTML arrives before the next frame. After a crash a
+    // notice with Retry takes its place. When the system only stopped it to free memory, a new view loads the same
+    // HTML at once, but only once per HTML: a message that keeps running out of memory shows the notice rather than
+    // loop. Retry makes a new web view for the same HTML. The notice and the silent reload are per HTML, across
+    // rotation.
+    var generation by rememberSaveable { mutableIntStateOf(0) }
     var gone by rememberSaveable(html) { mutableStateOf(false) }
-    var attempt by rememberSaveable(html) { mutableIntStateOf(0) }
-    val onGone by rememberUpdatedState { crashed: Boolean -> if (crashed) gone = true else attempt++ }
+    var reloadedSilently by rememberSaveable(html) { mutableStateOf(false) }
+    val onGone by rememberUpdatedState { crashed: Boolean ->
+        generation++
+        if (crashed || reloadedSilently) gone = true else reloadedSilently = true
+    }
     if (gone) {
         RenderGoneNotice(
             modifier = modifier,
-            onRetry = {
-                attempt++
-                gone = false
-            },
+            onRetry = { gone = false },
         )
         return
     }
-    // Keyed on the HTML too: new HTML arriving just after the renderer died never reaches the dead view.
-    key(html, attempt) {
+    // New HTML loads into the same view (the `tag` check below); only a dead renderer makes a new one.
+    key(generation) {
         AndroidView(
             modifier = modifier,
             factory = { context ->
@@ -137,12 +140,14 @@ private fun RenderGoneNotice(
         contentColor = MaterialTheme.colorScheme.onSurface,
         shape = MaterialTheme.shapes.medium,
     ) {
+        val text = stringResource(R.string.message_render_gone)
         Column(
-            // Polite: TalkBack says the body was replaced, rather than it vanishing silently.
-            Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite }.testTag("message-html-gone"),
+            // A pane title: TalkBack announces the notice as it appears in place of the body, rather than the body
+            // vanishing silently (a live region only speaks when a node already on screen changes).
+            Modifier.padding(16.dp).semantics { paneTitle = text }.testTag("message-html-gone"),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(stringResource(R.string.message_render_gone), style = MaterialTheme.typography.bodyMedium)
+            Text(text, style = MaterialTheme.typography.bodyMedium)
             TextButton(
                 onClick = onRetry,
                 modifier = Modifier.heightIn(min = 48.dp).testTag("message-html-retry"),
