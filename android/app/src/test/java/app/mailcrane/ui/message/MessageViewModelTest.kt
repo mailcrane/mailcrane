@@ -42,7 +42,6 @@ import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.first
-import app.mailcrane.ui.components.taken
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.UndoHandOff
@@ -53,7 +52,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
