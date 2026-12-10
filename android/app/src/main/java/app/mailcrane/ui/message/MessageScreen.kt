@@ -602,8 +602,8 @@ internal fun MessageBodyContent(
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
     /**
-     * "Always show images" from the banner's menu (#555); null leaves the menu out, for a caller that doesn't
-     * handle the trust's result (a conversation's card, which has no snackbar for TrustFailed).
+     * "Always show images" from the banner's menu (#555); null leaves the menu out. A conversation's card passes
+     * null: like unsubscribe, the menu is the full reader's, and "Show images" still works in the card.
      */
     onTrustImages: ((TrustKind) -> Unit)? = null,
 ) {
