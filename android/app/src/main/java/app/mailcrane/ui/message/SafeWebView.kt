@@ -199,10 +199,11 @@ private fun Modifier.contentHeight(height: () -> Int): Modifier =
  * A web view that reports its drawn content height to [onContentHeight] whenever it differs from the view's
  * height (#1383 QA): the HTML, its pictures and its fonts settle after the first measure, and in a lazy list the
  * row would otherwise keep the first height, cutting the message off or drawing it over the rows below. Reports
- * once per content height. A page sized to the view (`min-height: 100vh`) grows by the same amount with every
- * layout without ever drawing at the view's height: three overhangs in a row of the same size, with no settled
- * draw between them, stop the reports for that document, and [MAX_ASKS] is the backstop. Pictures loading one by
- * one settle at the view's height between steps, so they keep being reported (#1383 self-review, #1612 review).
+ * once per content height. A page sized to the view (a `height: 100%` table, `100vh`) draws the view's height plus
+ * its own content at every layout, without ever drawing at the view's height: two overhangs in a row of the same
+ * size, with no settled draw between them, size the view to that overhang, its own content, and [MAX_ASKS] is the
+ * backstop. Pictures loading one by one settle at the view's height between steps, so they keep being reported
+ * (#1383 self-review, #1612 review and QA).
  */
 internal class ContentHeightWebView(
     context: Context,
@@ -211,14 +212,12 @@ internal class ContentHeightWebView(
     private var askedFor = -1
     private var asks = 0
     private var lastOverhang = 0
-    private var sameOverhang = 0
 
     /** A new document: its heights are asked for afresh. */
     fun loaded() {
         askedFor = -1
         asks = 0
         lastOverhang = 0
-        sameOverhang = 0
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -239,19 +238,18 @@ internal class ContentHeightWebView(
             // Settled at the view's height: a page sized to the view never does, so later equal steps (pictures
             // of the same height loading one by one) are growth, not that loop (#1612 review).
             lastOverhang = 0
-            sameOverhang = 0
             return
         }
-        if (content == askedFor || asks >= MAX_ASKS || sameOverhang >= 2) return
         val overhang = content - viewHeight
-        sameOverhang = if (overhang == lastOverhang) sameOverhang + 1 else 0
+        // The same overhang twice running, with no settled draw between: the page draws the view's height plus
+        // this much, so this much is its own content (#1612 QA: 593 px cards had grown to 1779).
+        val wanted = if (overhang > 0 && overhang == lastOverhang) overhang else content
         lastOverhang = overhang
-        if (sameOverhang < 2) {
-            askedFor = content
-            asks++
-            // After the draw, and not on a view already scrolled away and released (destroyed).
-            post { if (isAttachedToWindow) onContentHeight(content) }
-        }
+        if (wanted == askedFor || asks >= MAX_ASKS) return
+        askedFor = wanted
+        asks++
+        // After the draw, and not on a view already scrolled away and released (destroyed).
+        post { if (isAttachedToWindow) onContentHeight(wanted) }
     }
 
     private companion object {

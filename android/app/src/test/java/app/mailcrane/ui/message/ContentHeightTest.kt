@@ -67,8 +67,19 @@ class ContentHeightTest {
         // A 100vh page: every layout draws it the same 50 px taller than the view.
         repeat(6) { report(heightPx() + 50) }
 
-        // Two reports, then the same overhang again stops them: 0 → 50 → 100, not 300.
-        assertEquals(100, heightPx())
+        // 0 → 50, then the same overhang again keeps it at 50, the page's own content.
+        assertEquals(50, heightPx())
+    }
+
+    @Test
+    fun aPageThatGrowsWithTheViewShrinksBackToItsOwnContent() {
+        show()
+        // #1612 QA: a first draw before the picture loads, then a page that draws the view plus 593 px.
+        report(200)
+        repeat(6) { report(heightPx() + 593) }
+
+        // 200 → 793, then the repeated 593 px overhang: the view is the page's own 593, not 1779.
+        assertEquals(593, heightPx())
     }
 
     @Test
