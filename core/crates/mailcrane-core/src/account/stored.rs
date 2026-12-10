@@ -218,17 +218,24 @@ pub async fn update_password(
             return keep_new_password(store, secrets, account, password);
         }
         let key = crate::secrets::SecretKey::account_password(account.0);
-        // An old secret that can't be read (a restore to a new phone, a
-        // wiped key) is no reason to refuse its replacement: put back as
-        // none if the kind can't be written (#1194 review). Read before the
-        // lock, so no request waits on the keystore.
-        let old = secrets.get(&key).ok().flatten();
         return crate::account::jmap::swap_secret_and_kind(|| {
+            // Read under the lock, so a swap that finished meanwhile is what
+            // gets put back. An old secret that can't be read (a restore to
+            // a new phone, a wiped key) is no reason to refuse its
+            // replacement; if the kind then can't be written, the new secret
+            // stays rather than nothing (#1194 review).
+            let old = secrets.get(&key).ok();
             keep_new_secret(store, secrets, account, password, || {
                 store
                     .set_jmap_signs_in_with_token(account, checked.signs_in_with_token)
                     .map_err(|_| {
-                        restore_secret(store, secrets, account, &key, old.as_ref());
+                        restore_secret(
+                            store,
+                            secrets,
+                            account,
+                            &key,
+                            old.as_ref().map(Option::as_ref),
+                        );
                         AddAccountError::SaveFailed
                     })
             })
@@ -267,11 +274,13 @@ fn restore_secret(
     secrets: &dyn SecretStore,
     account: AccountId,
     key: &crate::secrets::SecretKey,
-    old: Option<&crate::secrets::Secret>,
+    // `None`: the old secret couldn't be read, so the new one stays.
+    old: Option<Option<&crate::secrets::Secret>>,
 ) {
     let restored = match old {
-        Some(old) => secrets.put(key, old),
-        None => secrets.delete(key),
+        Some(Some(old)) => secrets.put(key, old),
+        Some(None) => secrets.delete(key),
+        None => Ok(()),
     };
     if restored.is_err() {
         tracing::warn!(account = account.0, "couldn't put the old password back");

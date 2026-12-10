@@ -260,9 +260,8 @@ async fn send_inner(
 /// Whether the `WWW-Authenticate` values name the `Bearer` scheme among
 /// their challenges and not `Basic` (RFC 9110 §11.6.1: a comma-separated
 /// list, each challenge a scheme token, then its parameters; schemes are
-/// case-insensitive, §11.1). A parameter such as `realm="a, Bearer b"` may
-/// also match; that only costs the setup check one more try with the same
-/// secret on the same host.
+/// case-insensitive, §11.1). Commas inside quoted parameters don't split
+/// (see [`unquoted_parts`]).
 fn wants_token<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
     let (mut bearer, mut basic) = (false, false);
     for value in values {
@@ -291,6 +290,11 @@ fn unquoted_parts(value: &str) -> Vec<&str> {
             }
             _ => {}
         }
+    }
+    if quoted {
+        // An unclosed quote: split at every comma, so a `Basic` after it
+        // is still seen and a password is never taken for token-only.
+        return value.split(',').collect();
     }
     parts.push(&value[start..]);
     parts
@@ -591,6 +595,8 @@ mod tests {
         assert!(wants_token([
             "Bearer realm=\"a \\\" b\", error_description=\"x, Basic y\""
         ]));
+        // An unclosed quote hides no Basic after it.
+        assert!(!wants_token(["Bearer realm=\"jmap, Basic realm=\"mail\""]));
     }
 
     #[test]
