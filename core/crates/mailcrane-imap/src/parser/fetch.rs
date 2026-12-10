@@ -79,9 +79,27 @@ pub struct FetchData {
 
 /// Most file names kept from one message's `BODYSTRUCTURE` (#1441).
 pub const MAX_ATTACHMENT_NAMES: usize = 100;
-/// Most bytes, as sent, of one file name's parameters (#1441). A longer
-/// name is left out rather than cut, as a cut encoded name can't be decoded.
+/// Most bytes, as sent, of one file name's parameter values (#1441). A
+/// longer name is left out rather than cut, as a cut encoded name can't be
+/// decoded.
 pub const MAX_ATTACHMENT_NAME_BYTES: usize = 1024;
+/// Most parameters of one file name, `filename` or `name` (#1884). One is
+/// usual, and RFC 2231 §3 continuations need a few; empty values add no
+/// bytes, so without this a name could hold thousands. A name with more is
+/// left out, like one over [`MAX_ATTACHMENT_NAME_BYTES`].
+pub const MAX_ATTACHMENT_NAME_PARAMS: usize = 64;
+/// Most bytes of one parameter's key, after it is read as UTF-8 (#1884). An
+/// RFC 2231 §3 key such as `filename*12*` needs 12; a name with a longer key
+/// is left out, like one over [`MAX_ATTACHMENT_NAME_BYTES`], so keys are
+/// bounded too, not only values.
+pub const MAX_ATTACHMENT_KEY_BYTES: usize = 32;
+/// Most file name parameters kept from one message's `BODYSTRUCTURE`, all
+/// names together (#1884): 16 for each of [`MAX_ATTACHMENT_NAMES`], room for
+/// long non-ASCII names split into RFC 2231 continuations in both `filename`
+/// and `name`. When a part's names would go over it, its `name` fallback is
+/// dropped first, and the part is left out if its `filename` still doesn't
+/// fit.
+pub const MAX_ATTACHMENT_PARAMS: usize = MAX_ATTACHMENT_NAMES * 16;
 
 /// One part's file name as `BODYSTRUCTURE` gives it (#1441): the parameters
 /// that can carry it, as sent, so they can be decoded like the full parse
@@ -97,8 +115,10 @@ pub struct RawAttachmentName {
 }
 
 /// The parameters of `list` (`body-fld-param`, RFC 9051 §9) named `key` or
-/// `key*…`, keys lower-cased, in the order sent. A NIL value is skipped.
-fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
+/// `key*…`, keys lower-cased, in the order sent. A NIL value is skipped. At
+/// most `limit` are collected: a file name passes one more than
+/// [`MAX_ATTACHMENT_NAME_PARAMS`], enough to tell it is over (#1884).
+fn named_params(list: Option<&Value>, key: &str, limit: usize) -> Vec<(String, Vec<u8>)> {
     let Some(Value::List(pairs)) = list else {
         return Vec::new();
     };
@@ -114,6 +134,7 @@ fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
             }
             _ => None,
         })
+        .take(limit)
         .collect()
 }
 
@@ -122,6 +143,8 @@ fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
 struct Found {
     attached: bool,
     names: Vec<RawAttachmentName>,
+    /// The parameters `names` holds, for [`MAX_ATTACHMENT_PARAMS`].
+    params: usize,
 }
 
 /// The multipart a part sits in, as far as the full parse's attachment rule
@@ -152,10 +175,17 @@ struct Place {
 /// `application/pgp-signature`.
 fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
     let subtype = items.get(bodies);
-    let protocol = named_params(items.get(bodies + 1), "protocol");
+    // Scanned in place, not copied: a list of thousands of empty
+    // `protocol` parameters costs no allocation, and a real one after them
+    // is still found (#1884).
     let says = |want: &str| {
-        protocol.iter().any(|(k, v)| {
-            k == "protocol" && String::from_utf8_lossy(v).trim().eq_ignore_ascii_case(want)
+        let Some(Value::List(pairs)) = items.get(bodies + 1) else {
+            return false;
+        };
+        pairs.as_chunks::<2>().0.iter().any(|kv| {
+            matches!(kv, [Value::Text(k), Value::Text(v)]
+                if k.eq_ignore_ascii_case(b"protocol")
+                    && v.trim_ascii().eq_ignore_ascii_case(want.as_bytes()))
         })
     };
     let is_signature = |i: usize| {
@@ -241,8 +271,9 @@ impl Found {
             return;
         }
         let kind = Disposition::of(disposition);
-        let filename = named_params(disposition.and_then(|d| d.get(1)), "filename");
-        let name = named_params(items.get(2), "name");
+        let limit = MAX_ATTACHMENT_NAME_PARAMS.saturating_add(1);
+        let filename = named_params(disposition.and_then(|d| d.get(1)), "filename", limit);
+        let name = named_params(items.get(2), "name", limit);
         // As the full parse: the disposition's filename when it has one,
         // else the type's name.
         let has_name = if filename.is_empty() {
@@ -255,7 +286,14 @@ impl Found {
         }
         let size =
             |p: &[(String, Vec<u8>)]| p.iter().fold(0usize, |n, (_, v)| n.saturating_add(v.len()));
-        let fits = |p: &[(String, Vec<u8>)]| size(p) <= MAX_ATTACHMENT_NAME_BYTES;
+        // Value bytes, parameters and key bytes: an empty value or a long key
+        // costs no value bytes (#1884). `k` is already the lossy UTF-8 copy,
+        // so its length is what would be kept.
+        let fits = |p: &[(String, Vec<u8>)]| {
+            p.len() <= MAX_ATTACHMENT_NAME_PARAMS
+                && size(p) <= MAX_ATTACHMENT_NAME_BYTES
+                && p.iter().all(|(k, _)| k.len() <= MAX_ATTACHMENT_KEY_BYTES)
+        };
         // The name the full parse would pick is too long: leave the part
         // out rather than index another name for it.
         if !fits(if filename.is_empty() {
@@ -265,10 +303,19 @@ impl Found {
         }) {
             return;
         }
-        let name = if fits(&name) { name } else { Vec::new() };
-        if !filename.is_empty() || !name.is_empty() {
-            self.names.push(RawAttachmentName { filename, name });
+        let mut name = if fits(&name) { name } else { Vec::new() };
+        let room = MAX_ATTACHMENT_PARAMS.saturating_sub(self.params);
+        // Over the message's budget: the `name` fallback goes first when the
+        // part has a `filename`, the one the full parse uses.
+        if !filename.is_empty() && filename.len().saturating_add(name.len()) > room {
+            name = Vec::new();
         }
+        let params = filename.len().saturating_add(name.len());
+        if params == 0 || params > room {
+            return;
+        }
+        self.params = self.params.saturating_add(params);
+        self.names.push(RawAttachmentName { filename, name });
     }
 }
 

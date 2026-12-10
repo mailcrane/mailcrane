@@ -1477,8 +1477,9 @@ pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 
 /// Most list items kept across one command's untagged responses (#1497):
 /// each response counts 1, plus its capability atoms, LIST attributes,
-/// FETCH flags, SEARCH numbers and VANISHED ranges, and 4 for each ENVELOPE
-/// address (it holds three byte strings). The byte budget counts what was
+/// FETCH flags, SEARCH numbers and VANISHED ranges, 4 for each ENVELOPE
+/// address (it holds three byte strings), and for each BODYSTRUCTURE file
+/// name 1 plus 2 a parameter (a key and a value, #1884). The byte budget counts what was
 /// read, not what parsing it kept, which can be about 20 times as much.
 /// At about 50 bytes an item this is about 125 MiB at worst, where the
 /// byte budget alone allowed a few GiB. It is sized for the largest real
@@ -1505,7 +1506,16 @@ fn items(u: &Untagged) -> usize {
                 .envelope
                 .as_ref()
                 .map_or(0, |e| e.from.len() + e.to.len() + e.cc.len());
-            flags.saturating_add(addresses.saturating_mul(4))
+            // A name, and each parameter's key and value (#1884).
+            let names = data.attachment_names.as_ref().map_or(0, |names| {
+                names.iter().fold(0usize, |n, name| {
+                    let params = name.filename.len().saturating_add(name.name.len());
+                    n.saturating_add(1).saturating_add(params.saturating_mul(2))
+                })
+            });
+            flags
+                .saturating_add(addresses.saturating_mul(4))
+                .saturating_add(names)
         }
         Untagged::Search(list) => list.len(),
         Untagged::Vanished { uids, .. } => uids.len(),
@@ -1542,6 +1552,34 @@ fn push_untagged(
     }
     untagged.push(u);
     Ok(())
+}
+
+#[cfg(test)]
+mod items_tests {
+    use super::items;
+    use crate::parser::{FetchData, RawAttachmentName, Untagged};
+
+    /// #1884: the attachment names a FETCH keeps count toward
+    /// `MAX_COMMAND_ITEMS`: 1 a name and 2 a parameter (a key and a value).
+    #[test]
+    fn attachment_name_parameters_count_as_items() {
+        let empty = || (String::from("filename"), Vec::new());
+        let data = FetchData {
+            attachment_names: Some(vec![
+                RawAttachmentName {
+                    filename: vec![empty(); 3],
+                    name: vec![empty()],
+                },
+                RawAttachmentName {
+                    filename: Vec::new(),
+                    name: vec![empty(); 2],
+                },
+            ]),
+            ..FetchData::default()
+        };
+        // The response, 2 names, 6 parameters.
+        assert_eq!(items(&Untagged::Fetch(Box::new(data))), 1 + 2 + 6 * 2);
+    }
 }
 
 #[cfg(test)]
