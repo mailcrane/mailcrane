@@ -12,10 +12,10 @@
     "id": "account-page",
     "dark": "qa/account-page-dark.webp",
     "caption": "An account's page",
-    "alt": "Part of an account's page in dark theme: its colour, its rules, its server settings and a Remove account button.",
+    "alt": "Part of an account's page in dark theme with large text: IMAP · Signed in, the Sign-in and Update password rows, Your name, Signature and Notifications.",
     "width": 540,
     "height": 1200,
-    "source": "mailcrane/qa-screenshots pr-859/cab8014/account-page-dark.png (PR #859)"
+    "source": "mailcrane/qa-screenshots pr-1777/6c695df/44-account-dark-200-large.png (PR #1777)"
   },
   {
     "id": "all-inboxes",
@@ -34,6 +34,24 @@
     "width": 540,
     "height": 1200,
     "source": "mailcrane/qa-screenshots pr-893/dbe5483/893-battery-explainer.png (PR #893)"
+  },
+  {
+    "id": "attach-notice",
+    "light": "qa/attach-notice-light.webp",
+    "caption": "Why a file wasn't attached",
+    "alt": "The New message screen in light theme with a red notice: 1 file wasn't attached, because attachments can add up to 35 MB at most.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1575/ead56ee/1-notice-light.png (PR #1575)"
+  },
+  {
+    "id": "colour-chip",
+    "light": "qa/colour-chip-light.webp",
+    "caption": "Colours in search",
+    "alt": "A search in light theme with a “Colours: 2” chip that shows a dot for each chosen colour, next to the Unread, Flagged and Date chips.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1778/849d1dd/02-two-light.png (PR #1778)"
   },
   {
     "id": "colour-flags-dots",
@@ -78,6 +96,15 @@
     "source": "mailcrane/qa-screenshots pr-801/801-r8-smoke-2/compose.png (PR #801)"
   },
   {
+    "id": "compose-sending",
+    "light": "qa/compose-sending-light.webp",
+    "caption": "Sending from compose",
+    "alt": "The New message screen in light theme while a message goes out: a progress line under the title, “Sending…” above the From field, and a 23 MB attachment.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1575/ead56ee/3-compose-sending-light.png (PR #1575)"
+  },
+  {
     "id": "conversation",
     "light": "qa/conversation-light.webp",
     "dark": "qa/conversation-dark.webp",
@@ -87,6 +114,17 @@
     "width": 540,
     "height": 1200,
     "source": "mailcrane/qa-screenshots pr-785/0285a34/case2-conversation.png (PR #785); mailcrane/qa-screenshots pr-785/0285a34/case2-conversation-dark.png (PR #785)"
+  },
+  {
+    "id": "drafts-search",
+    "light": "qa/drafts-search-light.webp",
+    "dark": "qa/drafts-search-dark.webp",
+    "caption": "Drafts in search",
+    "alt": "Search results for zebrafish in light theme: a “Drafts on this device” section with three drafts called Zebrafish plans, then “No messages on this phone match” and a Search the server button.",
+    "alt_dark": "The same search in dark theme, with the keyboard open.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1740/e3c2def/01-zebrafish-light.png (PR #1740); mailcrane/qa-screenshots pr-1740/e3c2def/02-zebrafish-dark.png (PR #1740)"
   },
   {
     "id": "drawer-accounts",
@@ -107,6 +145,26 @@
     "width": 540,
     "height": 1200,
     "source": "mailcrane/qa-screenshots pr-458/2909de9/drawer-light.png (PR #458); mailcrane/qa-screenshots pr-458/2909de9/drawer-dark.png (PR #458)"
+  },
+  {
+    "id": "from-picker",
+    "light": "qa/from-picker-light.webp",
+    "dark": "qa/from-picker-dark.webp",
+    "caption": "Choosing who it's from",
+    "alt": "The New message screen in light theme with the From list open, offering several addresses, among them Dev JMAP <jmap@example.org> and Sales <sales@example.org>.",
+    "alt_dark": "The same From list in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1680/1239e55/02-from-picker-light.png (PR #1680); mailcrane/qa-screenshots pr-1680/1239e55/10-from-picker-dark.png (PR #1680)"
+  },
+  {
+    "id": "general-settings",
+    "light": "qa/general-settings-light.webp",
+    "caption": "General settings",
+    "alt": "The General settings screen in light theme, with groups for Conversations, Reading, Writing and Swipe actions: Group by conversation, Mark as read, After deleting or moving, Open the app on, and Undo send.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1495/9bca223/1495-general.png (PR #1495)"
   },
   {
     "id": "html-newsletter",
@@ -160,6 +218,46 @@
     "source": "mailcrane/qa-screenshots pr-600/e55245c/large.png (PR #600)"
   },
   {
+    "id": "moved-notice",
+    "light": "qa/moved-notice-light.webp",
+    "caption": "A message that moved",
+    "alt": "A message screen in light theme that says “This message was moved to Trash.”, with Go to Trash, Back and Try again.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1107/1fb1830/02-moved-to-trash-notice.png (PR #1107)"
+  },
+  {
+    "id": "notification-settings",
+    "light": "qa/notification-settings-light.webp",
+    "dark": "qa/notification-settings-dark.webp",
+    "caption": "Notification settings",
+    "alt": "The Notifications settings screen in light theme: New mail notifications and Always-on sync switches, a battery optimisation warning, and a Sound and vibration row for each account.",
+    "alt_dark": "The same Notifications settings screen in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1529/277428d/notif-light.png (PR #1529); mailcrane/qa-screenshots pr-1529/277428d/notif-dark.png (PR #1529)"
+  },
+  {
+    "id": "outbox",
+    "light": "qa/outbox-light.webp",
+    "dark": "qa/outbox-dark.webp",
+    "caption": "The Outbox",
+    "alt": "The Outbox in light theme with one message to test@example.org marked Sending… and a progress bar.",
+    "alt_dark": "The Outbox in dark theme with two messages, Lunch plans and Invoice, each saying it couldn't be sent yet and will be tried again, with Send now, Edit and Delete buttons.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1575/ead56ee/7-outbox-sending-light.png (PR #1575); mailcrane/qa-screenshots pr-1760/6034132/03-outbox-dark.png (PR #1760)"
+  },
+  {
+    "id": "print-preview",
+    "light": "qa/print-preview-light.webp",
+    "caption": "Print preview",
+    "alt": "Android's print preview in light theme, showing a message on one page with its subject, sender, recipient and date at the top.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1789/418b487/02-print-preview.png (PR #1789)"
+  },
+  {
     "id": "privacy-security",
     "dark": "qa/privacy-security-dark.webp",
     "caption": "Privacy and security settings",
@@ -167,6 +265,37 @@
     "width": 540,
     "height": 1200,
     "source": "mailcrane/qa-screenshots pr-873/9909335/privacy-order.png (PR #873)"
+  },
+  {
+    "id": "push-settings",
+    "light": "qa/push-settings-light.webp",
+    "caption": "Push wake-ups",
+    "alt": "The Push wake-ups screen in light theme, found by a settings search, with a Push wake-ups (UnifiedPush) switch that needs a UnifiedPush distributor app on the phone.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1495/9bca223/1495-push-hl.png (PR #1495)"
+  },
+  {
+    "id": "quoted-text",
+    "light": "qa/quoted-text-light.webp",
+    "dark": "qa/quoted-text-dark.webp",
+    "caption": "Quoted text folded",
+    "alt": "A reply in light theme that shows only its new line, “Reply number 24: sounds good.”, and a Show quoted text link below it.",
+    "alt_dark": "The same folded reply in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1603/d5463db/r1-light-folded.png (PR #1603); mailcrane/qa-screenshots pr-1603/d5463db/r1-dark-folded.png (PR #1603)"
+  },
+  {
+    "id": "risky-attachment",
+    "light": "qa/risky-attachment-light.webp",
+    "dark": "qa/risky-attachment-dark.webp",
+    "caption": "Open this file?",
+    "alt": "An “Open this file?” dialog in light theme over a list of attachments. It says the file can run code on the device and should only be opened if you trust the sender, with Cancel and Open.",
+    "alt_dark": "The same “Open this file?” dialog in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1547/d16b763/open-dialog-light.png (PR #1547); mailcrane/qa-screenshots pr-1547/d16b763/open-dialog-dark.png (PR #1547)"
   },
   {
     "id": "rule-editor",
@@ -198,6 +327,15 @@
     "source": "mailcrane/qa-screenshots pr-962/17d1c75/01-results-before-move.png (PR #962)"
   },
   {
+    "id": "search-server",
+    "light": "qa/search-server-light.webp",
+    "caption": "Search the server",
+    "alt": "A search with no results in light theme: “No results on this phone”, a note that only downloaded messages are searched by their text, and a Search the server button.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1579/385ef22/r1-light-no-results-button.png (PR #1579)"
+  },
+  {
     "id": "select",
     "light": "qa/select-light.webp",
     "dark": "qa/select-dark.webp",
@@ -212,30 +350,39 @@
     "id": "server-settings",
     "light": "qa/server-settings-light.webp",
     "dark": "qa/server-settings-dark.webp",
-    "caption": "An account's server settings",
-    "alt": "An account's Server settings in light theme: incoming mail over IMAP and outgoing mail over SMTP, each with its server, port, SSL/TLS security and username.",
-    "alt_dark": "The same Server settings screen in dark theme.",
+    "caption": "Editing server settings",
+    "alt": "An account's Server settings in light theme as a form: outgoing mail over SMTP with server, security and port fields, the username, a password field that can be left empty to keep the saved one, and a Check and save button.",
+    "alt_dark": "The bottom of the same Server settings form in dark theme, ending in the Check and save button.",
     "width": 540,
     "height": 1200,
-    "source": "mailcrane/qa-screenshots pr-859/cab8014/server-settings-light.png (PR #859); mailcrane/qa-screenshots pr-859/cab8014/server-settings-dark.png (PR #859)"
-  },
-  {
-    "id": "settings-search",
-    "light": "qa/settings-search-light.webp",
-    "caption": "A setting found by search",
-    "alt": "An account's page opened from a Settings search, with the Sign-in section highlighted: Signs in with a password, and Update password.",
-    "width": 540,
-    "height": 1200,
-    "source": "mailcrane/qa-screenshots pr-903/5d03360/01-sign-in-highlight.png (PR #903)"
+    "source": "mailcrane/qa-screenshots pr-1747/297037f/03-form-light.png (PR #1747); mailcrane/qa-screenshots pr-1747/297037f/21-form-bottom-dark.png (PR #1747)"
   },
   {
     "id": "settings-top",
-    "dark": "qa/settings-top-dark.webp",
+    "light": "qa/settings-top-light.webp",
     "caption": "Settings, grouped",
-    "alt": "The top level of Settings in dark theme: the accounts with an Add account link, then groups such as Inbox and reading, Writing, Swipe actions, Notifications, Appearance, Privacy and security and Advanced, each with a one-line summary.",
+    "alt": "The top level of Settings in light theme: two accounts and Add account, then General, Notifications, Appearance, Privacy and security, Advanced and About Mailcrane, each with a one-line summary and an arrow.",
     "width": 540,
     "height": 1200,
-    "source": "mailcrane/qa-screenshots pr-873/9909335/notifications-blocked.png (PR #873)"
+    "source": "mailcrane/qa-screenshots pr-1777/6c695df/20-settings.png (PR #1777)"
+  },
+  {
+    "id": "share-print",
+    "dark": "qa/share-print-dark.webp",
+    "caption": "Share and print",
+    "alt": "An open message in dark theme with its More menu showing Move to, Colour flags, Create rule from this message, Share and Print.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1789/418b487/03-menu-dark.png (PR #1789)"
+  },
+  {
+    "id": "signature",
+    "light": "qa/signature-light.webp",
+    "caption": "Signature",
+    "alt": "The Signature screen in light theme: a switch to add a signature to new messages, replies and forwards, a Signature field and a Save signature button.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1777/6c695df/27-signature-page.png (PR #1777)"
   },
   {
     "id": "snoozed",
@@ -258,11 +405,31 @@
   {
     "id": "tablet-two-pane",
     "light": "qa/tablet-two-pane-light.webp",
+    "dark": "qa/tablet-two-pane-dark.webp",
     "caption": "Two panes on a tablet",
-    "alt": "Mailcrane on a tablet in landscape: the account and folder list, the message list and an open message side by side.",
-    "width": 960,
-    "height": 600,
-    "source": "mailcrane/qa-screenshots pr-566/566/sbs-a-before-archive.png (PR #566)"
+    "alt": "Mailcrane on a tablet in landscape and light theme: the account and folder list, the message list with the open message's row marked, and the open message beside it.",
+    "alt_dark": "The same tablet layout in dark theme, with another message open and its row marked.",
+    "width": 1080,
+    "height": 628,
+    "source": "mailcrane/qa-screenshots pr-1768/a26d6d9/01-open-row-light.png (PR #1768); mailcrane/qa-screenshots pr-1768/a26d6d9/01-open-row-dark.png (PR #1768)"
+  },
+  {
+    "id": "undo-send",
+    "light": "qa/undo-send-light.webp",
+    "caption": "Undo send",
+    "alt": "An open newsletter in light theme with a “Sending…” bar at the bottom and an Undo button next to it.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1089/04bd2e0/02-sending-undo-bar.png (PR #1089)"
+  },
+  {
+    "id": "unsubscribe-dialog",
+    "light": "qa/unsubscribe-dialog-light.webp",
+    "caption": "Unsubscribe by email",
+    "alt": "An “Unsubscribe from sender13-upper@example.net?” dialog in light theme. It says Mailcrane will send an unsubscribe email to unsub@example.org from test@example.org, with the subject, and offers Cancel, Edit first and Send.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-1089/04bd2e0/01-dialog-light.png (PR #1089)"
   },
   {
     "id": "update-password",

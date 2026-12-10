@@ -49,6 +49,14 @@
           ]
         },
         {
+          "title": "Risky attachments checked",
+          "text": "Files that can run code on your phone, such as scripts and installers, are spotted by their type and their name. Mailcrane asks before it opens one.",
+          "new": "The check covers more kinds of files.",
+          "shots": [
+            "risky-attachment"
+          ]
+        },
+        {
           "title": "App lock",
           "text": "Ask for your fingerprint, face or screen lock before your mail shows. While it's on, screenshots and the recent-apps preview are blocked.",
           "shots": [
@@ -82,17 +90,22 @@
           "text": "Works with almost any provider. Connections always use TLS with certificate checks, and Mailcrane tests both servers before it saves anything.",
           "shots": [
             "server-settings"
-          ]
+          ],
+          "new": "You can change the servers of an account that signs in with a password, in its Server settings. Mailcrane checks them before it saves, and a new server name asks for the password again."
         },
         {
           "title": "JMAP",
-          "text": "Full support for the modern JMAP protocol used by Fastmail, Stalwart and others: read, act on and send mail like any other account."
+          "text": "Full support for the modern JMAP protocol used by Fastmail, Stalwart and others: read, act on and send mail like any other account.",
+          "new": "Send from any of your JMAP addresses: pick one under From when you write.",
+          "shots": [
+            "from-picker"
+          ]
         },
         {
           "title": "Automatic setup",
-          "text": "Type your address and password and Mailcrane finds the server settings from your provider's own configuration, DNS records or a built-in provider list. Your address is never sent anywhere else.",
+          "text": "Type your address and password and Mailcrane finds the server settings from your provider's own configuration, DNS records or a built-in provider list. Your address is never sent anywhere else. For a Google Workspace address, setup offers to sign in with Google.",
           "highlight": true,
-          "new": "For a Google Workspace address, setup notices the domain after you tap Continue and offers to sign in with Google. When a server refuses the sign-in, setup shows the server's own reason."
+          "new": "Setup finds JMAP servers too, and offers “Use JMAP (recommended)” when your provider has one."
         },
         {
           "title": "Several accounts",
@@ -101,7 +114,8 @@
             "drawer-accounts",
             "settings-top",
             "account-page"
-          ]
+          ],
+          "new": "Each account's page has a Your name row, and the signature has its own screen."
         },
         {
           "title": "Sign in again and Update password",
@@ -142,12 +156,30 @@
           ]
         },
         {
+          "title": "Quoted text folded",
+          "text": "When a reply ends with a long quote of the earlier messages, the quote is folded away. Tap Show quoted text to see it.",
+          "shots": [
+            "quoted-text"
+          ]
+        },
+        {
+          "title": "Share and print",
+          "text": "Send a message to another app, or print it, from the More menu of an open message.",
+          "shots": [
+            "share-print",
+            "print-preview"
+          ]
+        },
+        {
           "title": "Instant search, even offline",
-          "text": "Search subjects, people and message text on your phone, accents ignored, with chips for sender, attachments, unread, flagged, date and account.",
+          "text": "Search subjects, people, message text and attachment names on your phone, accents ignored, with chips for sender, attachments, unread, flagged, colour, date and account.",
           "highlight": true,
           "shots": [
-            "search-results"
-          ]
+            "search-results",
+            "drafts-search",
+            "search-server"
+          ],
+          "new": "Search also finds drafts saved on this phone. When nothing on the phone matches, Search the server looks for the rest, and lists every match the server finds."
         },
         {
           "title": "Select several",
@@ -186,11 +218,19 @@
           "text": "Recent mail downloads in the background (on Wi-Fi by default) so it opens at once, and anything you do offline is sent when you're back."
         },
         {
+          "title": "Messages that moved",
+          "text": "If a message was moved on another device or in webmail, opening it takes you to its new folder, or tells you where it went.",
+          "shots": [
+            "moved-notice"
+          ]
+        },
+        {
           "title": "Tablets, foldables and widgets",
           "text": "The list and the message sit side by side on big screens, with keyboard shortcuts, and a home-screen widget shows what's unread.",
           "shots": [
             "tablet-two-pane"
-          ]
+          ],
+          "new": "The open message's row stays marked in the list, and the compose screen keeps to a readable width."
         }
       ]
     },
@@ -204,18 +244,29 @@
         {
           "title": "Scheduled send and undo send",
           "text": "Pick when a message goes out, or take it back in the seconds after you tap Send.",
-          "highlight": true
+          "highlight": true,
+          "shots": [
+            "undo-send"
+          ]
         },
         {
           "title": "Outbox that never loses mail",
-          "text": "Messages wait in the Outbox while you're offline and are sent as soon as the network is back."
+          "text": "Messages wait in the Outbox while you're offline and are sent as soon as the network is back.",
+          "new": "You can see a message is on its way: “Sending…” shows in compose, in the list and in the Outbox. A message that can't go yet can be sent now, edited or deleted.",
+          "shots": [
+            "compose-sending",
+            "outbox"
+          ]
         },
         {
           "title": "Formatting, attachments and signatures",
           "text": "Bold, italic, lists and links, files of any kind, and a signature per account. Drafts save as you type and sync to your other devices.",
           "shots": [
-            "compose"
-          ]
+            "compose",
+            "attach-notice",
+            "signature"
+          ],
+          "new": "If a file can't be attached, compose says which one and why: attachments can add up to 35 MB. The signature has its own screen."
         },
         {
           "title": "Smart recipients",
@@ -254,8 +305,10 @@
           "text": "Mark messages with five colours: Important, Work, Personal, To do and Later, one message or many at once, with Undo. They use the same tags as Thunderbird, so the colours match on your computer where your mail server allows it. Separate from the star.",
           "shots": [
             "colour-flags-sheet",
-            "colour-flags-dots"
-          ]
+            "colour-flags-dots",
+            "colour-chip"
+          ],
+          "new": "In search, the Colours chip shows a dot for each colour you picked."
         },
         {
           "title": "Rules on your server",
@@ -264,7 +317,11 @@
         },
         {
           "title": "One-tap unsubscribe",
-          "text": "Newsletters get an Unsubscribe button. Mailcrane tells you how it will unsubscribe before it does."
+          "text": "Newsletters get an Unsubscribe button. Mailcrane tells you how it will unsubscribe before it does.",
+          "new": "When a newsletter unsubscribes by email, Mailcrane shows the message first: Send it, or Edit first. It goes out through the Outbox, so you can still undo it.",
+          "shots": [
+            "unsubscribe-dialog"
+          ]
         }
       ]
     },
@@ -279,7 +336,10 @@
         {
           "title": "New-mail notifications",
           "text": "One notification per message, with Archive and Mark read buttons. Sender and subject can be hidden with “Hide message content outside the app”.",
-          "new": "Tapping a notification or the widget opens the message in its own inbox."
+          "new": "Notifications settings have a sound and vibration row for each account, and removing an account clears its notifications.",
+          "shots": [
+            "notification-settings"
+          ]
         },
         {
           "title": "Always-on sync",
@@ -290,11 +350,18 @@
         },
         {
           "title": "UnifiedPush",
-          "text": "Optional wake-ups through a UnifiedPush distributor app, for people who run a push gateway. No Google services needed."
+          "text": "Optional wake-ups through a UnifiedPush distributor app, for people who run a push gateway. No Google services needed.",
+          "new": "Push wake-ups moved to Settings › Advanced.",
+          "shots": [
+            "push-settings"
+          ]
         },
         {
           "title": "JMAP push",
-          "text": "Instant new mail from JMAP servers through UnifiedPush, without a separate gateway."
+          "text": "Instant new mail from JMAP servers through UnifiedPush, without a separate gateway.",
+          "shots": [
+            "push-settings"
+          ]
         }
       ]
     },
@@ -312,7 +379,7 @@
           "highlight": true,
           "shots": [
             "conversation",
-            "settings-top",
+            "notification-settings",
             "html-newsletter"
           ]
         },
@@ -321,8 +388,10 @@
           "text": "Settings come in groups, each with its own screen, and Search settings finds any setting by name. Every account has its own page with its status, servers and rules.",
           "shots": [
             "settings-top",
-            "settings-search"
-          ]
+            "general-settings",
+            "push-settings"
+          ],
+          "new": "A new General group holds the conversation, reading, writing and swipe settings. A setting with several choices opens a picker."
         },
         {
           "title": "Accessible",
@@ -330,7 +399,8 @@
           "shots": [
             "message-large",
             "html-simple-large"
-          ]
+          ],
+          "new": "Right-to-left languages get a right-to-left layout, and swipe actions can be reached with TalkBack."
         },
         {
           "title": "In your language",

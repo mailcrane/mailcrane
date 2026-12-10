@@ -1,0 +1,1 @@
+The website shows the features added since late November, such as JMAP identities in compose, editable server settings, search on the server and in drafts, folded quoted text, Share and Print, and the Sending state, with new light and dark screenshots.
