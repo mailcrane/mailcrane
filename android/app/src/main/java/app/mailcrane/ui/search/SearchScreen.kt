@@ -207,7 +207,7 @@ class SearchViewModel
         private val core: MailboxCore,
         private val settings: AppSettings,
         @Assisted("account") private val accountId: Long,
-        @Assisted("folder") private val folderId: Long,
+        @Assisted("folder") startFolder: Long,
         clock: UndoClock = UndoClock { SystemClock.elapsedRealtime() },
         handOff: UndoHandOff = UndoHandOff(),
     ) : ViewModel() {
@@ -220,7 +220,7 @@ class SearchViewModel
         }
 
         private val _state =
-            MutableStateFlow(SearchState(canSearchServer = false, everyAccount = folderId == UNIFIED_FOLDER_ID))
+            MutableStateFlow(SearchState(canSearchServer = false, everyAccount = startFolder == UNIFIED_FOLDER_ID))
         val state: StateFlow<SearchState> = _state.asStateFlow()
 
         /** The last search opening seen ([claimOpening]); the view model outlives the screen. */
@@ -244,8 +244,17 @@ class SearchViewModel
         /** The last submit's search; a new submit replaces it (#1339 review). */
         private var searching: Job? = null
 
-        /** Searching from the Unified Inbox searches every account (M4-21). */
-        private val everyAccount = folderId == UNIFIED_FOLDER_ID
+        /**
+         * Searching from the Unified Inbox searches every account (M4-21). Fixed for the model's life: its key keeps
+         * the Unified Inbox's search apart from an account's ([searchViewModelKey], #1390).
+         */
+        private val everyAccount = startFolder == UNIFIED_FOLDER_ID
+
+        /** The folder search was opened from, which the server search asks ([showFolder], #1390). */
+        private var folderId = startFolder
+
+        /** The check whether [folderId] has a server to ask; a folder shown since replaces it (#1390). */
+        private var checking: Job? = null
 
         /** One-off messages, as string resources, held until shown: an Undo that came too late (#1369). */
         val notices = PendingEvents<Int>()
@@ -263,18 +272,7 @@ class SearchViewModel
         val handedNotices: StateFlow<HandedNotice?> = offers.notices
 
         init {
-            // Only an IMAP account's folder has a server search to offer (#1339 review).
-            if (!everyAccount) {
-                viewModelScope.launch {
-                    val can =
-                        try {
-                            core.canSearchServer(folderId)
-                        } catch (_: SyncFailure) {
-                            false
-                        }
-                    _state.update { it.copy(canSearchServer = can) }
-                }
-            }
+            checkServer()
             // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
             // "moved or deleted") leaves them within moments, without searching again. A sync's burst of events
             // gives one search, half a second after the last.
@@ -285,6 +283,46 @@ class SearchViewModel
                     if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
                 }
             }
+        }
+
+        // Only an IMAP account's folder has a server search to offer (#1339 review).
+        private fun checkServer() {
+            if (everyAccount) return
+            val folder = folderId
+            checking?.cancel()
+            checking =
+                viewModelScope.launch {
+                    val can =
+                        try {
+                            core.canSearchServer(folder)
+                        } catch (_: SyncFailure) {
+                            false
+                        }
+                    if (folder == folderId) _state.update { it.copy(canSearchServer = can) }
+                }
+        }
+
+        /**
+         * Search is opened from [folder] now (#1390): the model is kept per account, as its query and results
+         * are, and follows the folder the screen shows. The server is asked about the new folder: the last
+         * folder's server matches and its server search in flight are dropped, and whether there is a server to
+         * ask is checked again. The local results stand, as they are for the whole account. Ignored when it would
+         * cross between the Unified Inbox and an account, which have models of their own.
+         */
+        fun showFolder(folder: Long) {
+            if (folder == folderId || (folder == UNIFIED_FOLDER_ID) != everyAccount) return
+            folderId = folder
+            searching?.cancel()
+            _state.update { s ->
+                s.copy(
+                    canSearchServer = false,
+                    searchingServer = false,
+                    serverSearched = false,
+                    serverIds = emptyList(),
+                    results = s.results?.filter { it.id !in s.serverIds },
+                )
+            }
+            checkServer()
         }
 
         /** Searches locally a moment after typing stops. */
@@ -323,6 +361,7 @@ class SearchViewModel
                     _state.update { it.copy(searchingServer = true) }
                     val found =
                         try {
+                            // A folder shown since cancels this search ([showFolder]).
                             core.searchServer(folderId, query)
                         } catch (_: SyncFailure) {
                             null
@@ -563,13 +602,14 @@ class SearchViewModel
     }
 
 /**
- * The key of search's view model (#1390): one per account and folder, since the model fixes its folder when it's
- * made, and with it whether it searches every account (All inboxes) and which folder the server search asks.
+ * The key of search's view model (#1390): one for the Unified Inbox, which searches every account, and one per
+ * account otherwise. Whether it searches every account is fixed when the model is made; the folder within an
+ * account it follows ([SearchViewModel.showFolder]).
  */
 internal fun searchViewModelKey(
     accountId: Long,
     folderId: Long,
-): String = "search-$accountId-$folderId"
+): String = if (folderId == UNIFIED_FOLDER_ID) "search-all" else "search-$accountId"
 
 @Composable
 fun SearchScreen(
@@ -593,7 +633,9 @@ fun SearchScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val recent by viewModel.recent.collectAsStateWithLifecycle()
     // Asked once each time the screen enters composition: only a new opening selects the old query.
-    val fresh = remember { viewModel.claimOpening(opening) }
+    val fresh = remember(viewModel) { viewModel.claimOpening(opening) }
+    // The model is kept per account; the server search asks the folder shown now (#1390).
+    LaunchedEffect(viewModel, folderId) { viewModel.showFolder(folderId) }
     // Compose replaces this screen while a draft is edited; coming back shows the drafts as they are now (#1300).
     LaunchedEffect(viewModel) { viewModel.shownAgain() }
     val snackbar = remember { SnackbarHostState() }
