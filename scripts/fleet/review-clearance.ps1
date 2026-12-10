@@ -83,3 +83,34 @@ function Get-QaPass([string] $Repo, [string] $Head, [string] $Account) {
     }
     return $null
 }
+
+$ReviewFindingsContext = 'mailbot-review/findings'
+$QaFindingsContext = 'mailbot-qa/findings'
+
+# Findings recorded on $Head in $Context (#1822), as @{ At; Description }, or $null: the newest status of the
+# context on the commit must be failure and set by $Account. A success (findings answered without a push)
+# or another creator gives $null; with no account, nothing counts (#830). Only pr-sweep's Waiting column reads
+# it: no gate does, so a forged one can only relabel whose turn a PR is.
+function Get-FindingsStatus([string] $Repo, [string] $Head, [string] $Account, [string] $Context) {
+    if (-not "$Account".Trim()) { return $null }
+    $raw = Invoke-Gh @('api', "repos/$Repo/commits/$Head/statuses?per_page=100")
+    if (-not $raw) { return $null }
+    # Newest first; the newest one for the context decides (a second round, or -Answered).
+    foreach ($s in ($raw | ConvertFrom-Json)) {
+        if ($s.context -ne $Context) { continue }
+        if ($s.state -ne 'failure') { return $null }
+        if ("$($s.creator.login)" -ne "$Account".Trim()) { return $null }
+        return @{ At = ([datetime]$s.created_at).ToUniversalTime(); Description = "$($s.description)" }
+    }
+    return $null
+}
+
+# Review's findings on $Head (findings.ps1's mailbot-review/findings).
+function Get-ReviewFindings([string] $Repo, [string] $Head, [string] $Account) {
+    return (Get-FindingsStatus $Repo $Head $Account $ReviewFindingsContext)
+}
+
+# QA's findings on $Head (qa-pass.ps1 -Fail's mailbot-qa/findings).
+function Get-QaFindings([string] $Repo, [string] $Head, [string] $Account) {
+    return (Get-FindingsStatus $Repo $Head $Account $QaFindingsContext)
+}

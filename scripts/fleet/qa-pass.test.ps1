@@ -136,6 +136,24 @@ Check ($r.Code -eq 0 -and $r.Calls -match "statuses/$old -f state=failure -f con
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', $old, '-Revoke', '-Reason', 'x') -Head $new
 Check ($r.Code -eq 0 -and $r.Calls -match "statuses/$old -f state=failure" -and $r.Calls -notmatch 'remove-label') "revoking an older commit by its full SHA leaves the head's labels"
 
+# 5. -Fail (#1822): QA's findings on the tested head's full SHA, a fixed description, the reason in the comment.
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'the reader crashes on rotate')
+Check ($r.Code -eq 0) "-Fail records QA's findings (exit 0, got $($r.Code)): $($r.Out)"
+Check ($r.Calls -match "statuses/$old -f state=failure -f context=mailbot-qa/findings -f description=QA found problems at aaaaaaa") "-Fail's status is on the full tested SHA, context mailbot-qa/findings (got '$($r.Calls)')"
+Check ($r.Calls -match '#7 aaaaaaa: QA found problems: the reader crashes on rotate' -and $r.Calls -notmatch 'context=mailbot-qa/passed' -and $r.Calls -notmatch 'label') '-Fail posts the reason, sets no pass and touches no label'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Cleared ''
+Check ($r.Code -eq 0 -and $r.Calls -match 'context=mailbot-qa/findings') '-Fail needs no clearance: findings are findings'
+foreach ($bad in @(@('-Fail'), @('-Fail', '-Reason', ' '), @('-Fail', '-Reason', 'x', '-Level', 'light'), @('-Fail', '-Revoke', '-Reason', 'x'))) {
+    $r = Invoke-QaPass (@('-Pr', '7', '-Sha', 'aaaaaaa') + $bad)
+    Check ($r.Code -eq 2 -and -not $r.Calls) "-Fail refuses '$($bad -join ' ')' (exit $($r.Code))"
+}
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Head $new
+Check ($r.Code -eq 2 -and -not $r.Calls) '-Fail refuses when the head moved before the call'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -State 'CLOSED'
+Check ($r.Code -eq 2 -and -not $r.Calls) '-Fail refuses a closed PR'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Head $old -Head2 $new
+Check ($r.Code -eq 2 -and $r.Out -match 'bbbbbbb' -and $r.Calls -match "statuses/$old" -and $r.Calls -notmatch "statuses/$new" -and $r.Calls -notmatch 'QA found problems:') "-Fail with a head that moves mid-call: exit 2, status only on the tested commit, no comment (got $($r.Code))"
+
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'

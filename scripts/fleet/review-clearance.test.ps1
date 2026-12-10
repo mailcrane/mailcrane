@@ -26,6 +26,28 @@ $script:statuses = '[' + (Status 'mailbot-review/cleared' 'a-writer') + ',' + (S
 Check ($null -eq (Get-ReviewClearance 'o/r' 'abc' 'fleet-account')) "another writer's clearance doesn't count"
 Check ($null -eq (Get-QaPass 'o/r' 'abc' 'fleet-account')) "a workflow's QA status doesn't count"
 
+# #1822: findings count when the newest status of their context is the fleet account's failure.
+$script:statuses = '[' + (Status 'mailbot-review/findings' 'fleet-account' 'failure') + ',' + (Status 'mailbot-qa/findings' 'fleet-account' 'failure') + ']'
+$f = Get-ReviewFindings 'o/r' 'abc' 'fleet-account'
+Check ($null -ne $f -and $f.At -eq [datetime]::Parse('2026-11-29T01:00:00Z').ToUniversalTime() -and $f.Description -eq 'verified') "the fleet account's findings count, with their time and description"
+Check ($null -ne (Get-QaFindings 'o/r' 'abc' 'fleet-account')) "the fleet account's QA findings count"
+foreach ($empty in @('', ' ', $null)) {
+    Check ($null -eq (Get-ReviewFindings 'o/r' 'abc' $empty)) "no account: no findings ('$empty')"
+}
+# Answered (-Answered's success, newest first) after findings: none.
+$script:statuses = '[' + (Status 'mailbot-review/findings' 'fleet-account' 'success') + ',' + (Status 'mailbot-review/findings' 'fleet-account' 'failure') + ']'
+Check ($null -eq (Get-ReviewFindings 'o/r' 'abc' 'fleet-account')) 'findings answered without a push (a newer success) are none'
+# A second round after an answer: the newest failure counts again.
+$script:statuses = '[' + (Status 'mailbot-review/findings' 'fleet-account' 'failure') + ',' + (Status 'mailbot-review/findings' 'fleet-account' 'success') + ']'
+Check ($null -ne (Get-ReviewFindings 'o/r' 'abc' 'fleet-account')) 'a newer round of findings counts again'
+$script:statuses = '[' + (Status 'mailbot-review/findings' 'a-writer' 'failure') + ']'
+Check ($null -eq (Get-ReviewFindings 'o/r' 'abc' 'fleet-account')) "another writer's findings don't count"
+# A revoked clearance (mailbot-review/cleared failure) isn't a findings round, and QA's findings aren't review's.
+$script:statuses = '[' + (Status 'mailbot-review/cleared' 'fleet-account' 'failure') + ',' + (Status 'mailbot-qa/findings' 'fleet-account' 'failure') + ']'
+Check ($null -eq (Get-ReviewFindings 'o/r' 'abc' 'fleet-account')) "a revoked clearance or QA's findings aren't review's findings"
+$script:statuses = '[' + (Status 'mailbot-review/findings' 'fleet-account' 'failure') + ',' + (Status 'mailbot-qa/passed' 'fleet-account' 'failure') + ']'
+Check ($null -eq (Get-QaFindings 'o/r' 'abc' 'fleet-account')) "review's findings or a revoked QA pass aren't QA's findings"
+
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0

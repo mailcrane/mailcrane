@@ -21,6 +21,12 @@ head (review-clearance.ps1's Get-QaPass), and this script:
 
 -Revoke takes a pass back: the status on -Sha becomes failure, and the comment gives -Reason.
 
+-Fail records that QA found problems on -Sha (#1822): with the same head checks as a pass (but no clearance
+check), it sets `mailbot-qa/findings` to failure on that full SHA and posts -Reason. pr-sweep then shows the
+PR as waiting on its owner, `owner (QA findings)`, not on QA (and no QA-STALL), until a push leaves the
+status on the old commit, or a pass. The red status means "QA has findings", not a CI failure: no gate
+reads it.
+
 Exit codes: 0 done, 2 refused (the reason is printed), 1 an error.
 
 The `gh` it runs can be swapped for a fake through $env:QA_PASS_GH (a script path), which is how
@@ -30,6 +36,7 @@ qa-pass.test.ps1 checks each case.
 scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Level verified
 scripts/fleet/qa-pass.ps1 -Pr 650 -Sha a3da672 -Level light -Note "no device check needed: flows only"
 scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Revoke -Reason "tested the wrong APK"
+scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Fail -Reason "the reader crashes on rotate"
 scripts/fleet/qa-pass.ps1 -Pr 857 -Sha d0530bc -Level light -Force -Note "the lead asked before review"
 #>
 [CmdletBinding(PositionalBinding = $false)]
@@ -42,6 +49,8 @@ param(
     # Added to the verdict comment.
     [string] $Note,
     [switch] $Revoke,
+    # QA found problems on -Sha (#1822): the owner's turn. Needs -Reason.
+    [switch] $Fail,
     [string] $Reason,
     # Record the pass although review hasn't cleared the head (rule 113): only when the lead asks.
     [switch] $Force,
@@ -103,7 +112,10 @@ function Get-Head {
 $Sha = $Sha.Trim().ToLowerInvariant()
 if ($Sha -notmatch '^[0-9a-f]{7,40}$') { Exit-Refused "-Sha must be 7 to 40 hex characters, not '$Sha'" }
 if ($Revoke -and -not "$Reason".Trim()) { Exit-Refused '-Revoke needs -Reason "why"' }
-if (-not $Revoke -and -not $Level) { Exit-Refused '-Level verified or -Level light is required' }
+if ($Fail -and $Revoke) { Exit-Refused '-Fail and -Revoke are separate: -Revoke takes a pass back, -Fail records findings' }
+if ($Fail -and $Level) { Exit-Refused '-Fail takes no -Level' }
+if ($Fail -and -not "$Reason".Trim()) { Exit-Refused '-Fail needs -Reason "what QA found"' }
+if (-not $Revoke -and -not $Fail -and -not $Level) { Exit-Refused '-Level verified or -Level light is required' }
 $label = if ($Level -eq 'light') { 'qa-light' } else { 'qa-verified' }
 
 $view = Get-Head
@@ -130,6 +142,23 @@ if (-not $head.StartsWith($Sha)) {
     Exit-Refused "its head is $($head.Substring(0, 7)), not $($Sha.Substring(0, [Math]::Min(7, $Sha.Length))): test the new head first"
 }
 $short = $head.Substring(0, 7)
+
+if ($Fail) {
+    # The findings go on the tested commit by its full SHA; the description holds no free text (#811).
+    if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', 'state=failure', '-f', 'context=mailbot-qa/findings',
+                '-f', "description=QA found problems at $short"))) {
+        Exit-Error "the findings status couldn't be set on $short"
+    }
+    $now = "$((Get-Head).headRefOid)".ToLowerInvariant()
+    if ($now -ne $head) {
+        Exit-Refused "the head moved to $($now.Substring(0, [Math]::Min(7, $now.Length))) while $short was being marked. $short keeps its findings status (it was tested); the new head has none, so test it."
+    }
+    if ($null -eq (Invoke-Retried { Add-Comment "**${seat}:** #$Pr ${short}: QA found problems: $($Reason.Trim())" })) {
+        Exit-Error "#$Pr $short has its QA findings status, but the comment couldn't be posted"
+    }
+    Write-Output "qa-pass: #$Pr $short QA findings recorded (status on $head, comment); waiting on its owner."
+    exit 0
+}
 
 # force-qa (#1080 review): review or the lead want a device check, so a light pass doesn't count. The
 # labels come with the head; without them (an older gh, a cut answer) a light pass is refused too.

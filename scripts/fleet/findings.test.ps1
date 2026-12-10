@@ -1,0 +1,106 @@
+<#
+.SYNOPSIS
+Tests findings.ps1 (#1822) against a fake `gh`: it marks only the reviewed head, sets the status on that
+exact full SHA with the numbers as its description, refuses bad input and closed PRs, says so when the head
+moves mid-call, and -Answered sets success on the same context.
+
+.EXAMPLE
+scripts/fleet/findings.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+$script = Join-Path $PSScriptRoot 'findings.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "findings-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$failed = 0
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
+}
+
+$old = 'aaaaaaa1111111111111111111111111111111aa'
+$new = 'bbbbbbb2222222222222222222222222222222bb'
+
+# The fake gh: `pr view` answers FAKE_HEAD the first time and FAKE_HEAD2 (when set) after that, so a head
+# that moves mid-call can be reproduced; every other call is logged, one line each, and FAKE_FAIL_STATUS
+# makes the status call fail.
+$fake = Join-Path $dir 'gh.ps1'
+Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
+$log = Join-Path $env:FAKE_DIR 'calls.txt'
+$count = Join-Path $env:FAKE_DIR 'views.txt'
+if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
+    $n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
+    Set-Content -LiteralPath $count -Value ($n + 1)
+    $h = if ($n -ge 1 -and $env:FAKE_HEAD2) { $env:FAKE_HEAD2 } else { $env:FAKE_HEAD }
+    '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}'
+    exit 0
+}
+Add-Content -LiteralPath $log -Value ($args -join ' | ')
+if ($env:FAKE_FAIL_STATUS) { exit 1 }
+exit 0
+'@
+
+function Invoke-Findings([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN') {
+    $env:FINDINGS_GH = $fake
+    $env:FAKE_DIR = $dir
+    $env:FAKE_HEAD = $Head
+    $env:FAKE_HEAD2 = $Head2
+    $env:FAKE_STATE = $State
+    Remove-Item -Force (Join-Path $dir 'calls.txt'), (Join-Path $dir 'views.txt') -ErrorAction SilentlyContinue
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
+    $calls = @(if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') })
+    [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
+}
+
+# 1. A round with findings on the reviewed head: exactly one status call, on the full SHA.
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking', '2')
+Check ($r.Code -eq 0) "marks the reviewed head (exit 0, got $($r.Code)): $($r.Out)"
+Check ($r.Calls.Count -eq 1) "exactly one call besides reading the head (got $($r.Calls.Count))"
+Check ($r.Calls[0] -eq 'api | repos/mailcrane/mailcrane/statuses/aaaaaaa1111111111111111111111111111111aa | -f | state=failure | -f | context=mailbot-review/findings | -f | description=6 findings, 2 blocking') "the status call is exactly as expected (got '$($r.Calls[0])')"
+Check ($r.Out -match '#1 aaaaaaa: 6 findings, 2 blocking') "it says what it set (got '$($r.Out)')"
+
+# 2. A short -Sha goes on the full SHA, never on the prefix; a full -Sha too.
+$r = Invoke-Findings @('-Pr', '1', '-Sha', $old.ToUpperInvariant(), '-Count', '1', '-Blocking', '0')
+Check ($r.Code -eq 0 -and $r.Calls[0] -eq 'api | repos/mailcrane/mailcrane/statuses/aaaaaaa1111111111111111111111111111111aa | -f | state=failure | -f | context=mailbot-review/findings | -f | description=1 findings, 0 blocking') "a full SHA in capitals is accepted (got '$($r.Calls[0])')"
+
+# 3. Refusals: exit 2 and nothing set.
+$cases = @(
+    @{ What = 'the head is another commit'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking', '2'); Head = $new; State = 'OPEN' },
+    @{ What = 'the PR is closed'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking', '2'); Head = $old; State = 'CLOSED' },
+    @{ What = 'the PR is merged'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking', '2'); Head = $old; State = 'MERGED' },
+    @{ What = 'a SHA under 7 characters'; Args = @('-Pr', '1', '-Sha', 'aaaaaa', '-Count', '6', '-Blocking', '2'); Head = $old; State = 'OPEN' },
+    @{ What = 'a SHA over 40 characters'; Args = @('-Pr', '1', '-Sha', "${old}a", '-Count', '6', '-Blocking', '2'); Head = $old; State = 'OPEN' },
+    @{ What = "'HEAD' as the SHA"; Args = @('-Pr', '1', '-Sha', 'HEAD', '-Count', '6', '-Blocking', '2'); Head = $old; State = 'OPEN' },
+    @{ What = '-Blocking greater than -Count'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '2', '-Blocking', '3'); Head = $old; State = 'OPEN' },
+    @{ What = 'a negative -Count'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '-1', '-Blocking', '0'); Head = $old; State = 'OPEN' },
+    @{ What = 'a negative -Blocking'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '2', '-Blocking', '-1'); Head = $old; State = 'OPEN' },
+    @{ What = 'no findings (-Count 0)'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '0', '-Blocking', '0'); Head = $old; State = 'OPEN' },
+    @{ What = 'no -Blocking'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '2'); Head = $old; State = 'OPEN' },
+    @{ What = '-Answered with numbers'; Args = @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered', '-Count', '2', '-Blocking', '0'); Head = $old; State = 'OPEN' }
+)
+foreach ($c in $cases) {
+    $r = Invoke-Findings $c.Args -Head $c.Head -State $c.State
+    Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0) "refused when $($c.What) (exit $($r.Code), $($r.Calls.Count) call(s)): $($r.Out)"
+}
+
+# 4. The head moves between the status call and the re-read: exit 2, naming both SHAs, and the status went
+# to the old full SHA only.
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking', '2') -Head $old -Head2 $new
+Check ($r.Code -eq 2) "a head that moves mid-call exits 2 (got $($r.Code))"
+Check ($r.Out -match 'bbbbbbb' -and $r.Out -match 'aaaaaaa') "the message names both SHAs (got '$($r.Out)')"
+Check ($r.Calls.Count -eq 1 -and $r.Calls[0] -like "api | repos/mailcrane/mailcrane/statuses/$old | *" -and ($r.Calls -join "`n") -notmatch $new) 'the status went to the old full SHA only'
+
+# 5. -Answered: success on the same context and the same full SHA.
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered')
+Check ($r.Code -eq 0 -and $r.Calls.Count -eq 1) "-Answered exits 0 with one call (got $($r.Code), $($r.Calls.Count))"
+Check ($r.Calls[0] -eq 'api | repos/mailcrane/mailcrane/statuses/aaaaaaa1111111111111111111111111111111aa | -f | state=success | -f | context=mailbot-review/findings | -f | description=answered without a push: back to review') "-Answered's status call is exactly as expected (got '$($r.Calls[0])')"
+
+# 6. A status call that fails is an error (exit 1), not a success.
+$env:FAKE_FAIL_STATUS = '1'
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking', '2')
+Remove-Item Env:FAKE_FAIL_STATUS
+Check ($r.Code -eq 1 -and $r.Out -match "couldn't be set") "a failed status call exits 1 (got $($r.Code)): $($r.Out)"
+
+Remove-Item Env:FINDINGS_GH, Env:FAKE_DIR, Env:FAKE_HEAD, Env:FAKE_HEAD2, Env:FAKE_STATE -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
+Write-Output 'all checks passed'
+exit 0
