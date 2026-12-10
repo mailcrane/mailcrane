@@ -89,24 +89,51 @@ class RecipientFieldLayoutTest {
         field("one").assertIsFocused()
         val focused = bounds(field("one"))
         assertTrue("focused width ${focused.right - focused.left}", focused.right - focused.left >= 96.dp - 1.dp)
+        // The chip leaves under 96 dp on this phone, so the field moves to a second line to type on.
+        val chipBounds = bounds(inRow("one", "test@example.org"))
+        assertTrue("field top ${focused.top} below chip ${chipBounds.bottom}", focused.top >= chipBounds.bottom)
+        assertTrue(heightOf("one") > heightOf("empty") + 40.dp)
         compose.runOnIdle { focusManager.clearFocus() }
         compose.waitForIdle()
         assertClose(heightOf("empty"), heightOf("one"))
     }
 
     @Test
-    fun aTapRightOfTheChipFocusesTheField() {
-        show("one" to RecipientFieldState(chips = listOf(chip("test@example.org"))))
-        val chipBounds = bounds(inRow("one", "test@example.org"))
-        val toggle = bounds(inRow("one", "Cc/Bcc"))
-        val row = compose.onNodeWithTag("one")
-        val rowBounds = bounds(row)
-        // Halfway between the chip and the toggle, level with the chip.
-        val x = (chipBounds.right + toggle.left) / 2 - rowBounds.left
-        val y = (chipBounds.top + chipBounds.bottom) / 2 - rowBounds.top
-        row.performTouchInput { click(Offset(x.toPx(), y.toPx())) }
+    @Config(fontScale = 2f)
+    fun atTwiceTheFontTheLabelAndToggleAreLevelWithTheField() {
+        show("empty" to RecipientFieldState())
+        val field = bounds(field("empty"))
+        val fieldCentre = (field.top + field.bottom) / 2
+        for (text in listOf("To", "Cc/Bcc")) {
+            val it = bounds(inRow("empty", text))
+            assertClose(fieldCentre, (it.top + it.bottom) / 2)
+        }
+    }
+
+    @Test
+    fun aTapOnTheRowsEmptySpaceFocusesTheField() {
+        // Spots the field doesn't cover, so the row's own tap handling is what focuses it: the label of one row,
+        // and the top padding above the chip of another.
+        val one = RecipientFieldState(chips = listOf(chip("test@example.org")))
+        show("label" to one, "padding" to one)
+        val label = bounds(inRow("label", "To"))
+        tap("label", (label.left + label.right) / 2, (label.top + label.bottom) / 2)
+        field("label").assertIsFocused()
+        val chip = bounds(inRow("padding", "test@example.org"))
+        tap("padding", (chip.left + chip.right) / 2, bounds(compose.onNodeWithTag("padding")).top + 2.dp)
+        field("padding").assertIsFocused()
+    }
+
+    /** A click at a point given in the root's dp, on the row [tag]. */
+    private fun tap(
+        tag: String,
+        x: Dp,
+        y: Dp,
+    ) {
+        val row = compose.onNodeWithTag(tag)
+        val origin = bounds(row)
+        row.performTouchInput { click(Offset((x - origin.left).toPx(), (y - origin.top).toPx())) }
         compose.waitForIdle()
-        field("one").assertIsFocused()
     }
 
     private fun chip(address: String) = RecipientChip(address, "", address, null)

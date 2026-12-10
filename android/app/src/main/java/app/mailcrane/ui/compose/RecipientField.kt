@@ -37,7 +37,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -76,12 +79,29 @@ fun RecipientField(
     val focusManager = LocalFocusManager.current
     var focused by remember { mutableStateOf(false) }
     val fieldFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    // The text field's line, as measured: its text line, which grows with the font size, and 12 dp above and
+    // below; never under a 48 dp touch target. The label and the trailing are centred on it, the row's first line.
+    val density = LocalDensity.current
+    var fieldHeight by remember { mutableStateOf(0.dp) }
+    val line = fieldHeight.coerceAtLeast(48.dp)
     Row(
-        modifier = modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier =
+            modifier
+                // A tap on the row's empty space (the label, the padding, beside the chips) types into the
+                // field and brings the keyboard back. A gesture, not clickable, so the chips and the field keep
+                // their own semantics for TalkBack; their own taps don't reach it.
+                .pointerInput(enabled) {
+                    if (enabled) {
+                        detectTapGestures {
+                            fieldFocus.requestFocus()
+                            keyboard?.show()
+                        }
+                    }
+                }.padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        // Centred on the first 48 dp line, not on all of them.
-        Box(Modifier.heightIn(min = LINE), contentAlignment = Alignment.CenterStart) {
+        Box(Modifier.heightIn(min = line), contentAlignment = Alignment.CenterStart) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.bodyLarge,
@@ -90,14 +110,7 @@ fun RecipientField(
             )
         }
         FlowRow(
-            modifier =
-                Modifier
-                    .weight(1f)
-                    // A tap on the row's empty space types into the field. A gesture, not clickable, so the
-                    // chips and the field keep their own semantics for TalkBack.
-                    .pointerInput(enabled) {
-                        if (enabled) detectTapGestures { fieldFocus.requestFocus() }
-                    },
+            modifier = Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
@@ -129,6 +142,7 @@ fun RecipientField(
                         // Room to type once it is in use; until then it fits beside a short chip (#1304).
                         .widthIn(min = if (focused || state.input.isNotEmpty()) 96.dp else 48.dp)
                         .focusRequester(fieldFocus)
+                        .onSizeChanged { fieldHeight = with(density) { it.height.toDp() } }
                         // 12 dp above and below a 24 dp line: a 48 dp touch target (M6-01, #1048).
                         .padding(vertical = 12.dp)
                         .semantics { contentDescription = label }
@@ -148,13 +162,10 @@ fun RecipientField(
             )
         }
         if (trailing != null) {
-            Box(Modifier.heightIn(min = LINE), contentAlignment = Alignment.Center) { trailing() }
+            Box(Modifier.heightIn(min = line), contentAlignment = Alignment.Center) { trailing() }
         }
     }
 }
-
-/** One line of the field: the text field's 24 dp line with 12 dp above and below, a 48 dp touch target. */
-private val LINE = 48.dp
 
 @Composable
 private fun RecipientChipView(
