@@ -918,8 +918,11 @@ class MessageViewModel
                             MessageEffect.ComposeUnsubscribe(
                                 ComposePrefill(
                                     to = m.address,
-                                    subject = m.subject ?: "unsubscribe",
+                                    subject = unsubscribeSubject(m.subject),
                                     body = m.body ?: "",
+                                    // From the message's own account (#1785), fixed now: the effect may be acted on
+                                    // after a reload, when the screen no longer shows this message.
+                                    accountId = ready.message.accountId.takeIf { it > 0 },
                                 ),
                             ),
                         )

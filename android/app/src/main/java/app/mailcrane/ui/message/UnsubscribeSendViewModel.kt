@@ -68,8 +68,8 @@ class UnsubscribeSendViewModel
                     to = listOf(prefill.to),
                     cc = emptyList(),
                     bcc = emptyList(),
-                    // Read by the list's server, not shown to a person: the word RFC 2369 lists use.
-                    subject = prefill.subject.ifBlank { "unsubscribe" },
+                    // Read by the list's server: the same rule as the dialog and compose.
+                    subject = unsubscribeSubject(prefill.subject),
                     bodyText = prefill.body,
                 )
             return try {
