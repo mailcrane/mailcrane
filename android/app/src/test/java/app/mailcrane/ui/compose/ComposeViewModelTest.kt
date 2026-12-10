@@ -2828,7 +2828,7 @@ class ComposeViewModelTest {
         vm.removeForwarded(0u)
         assertTrue(vm.state.value.keptForwarded.isEmpty())
         vm.requestClose()
-        assertEquals(listOf(1u, 0u), core.drafts[50]?.forwardExcluded)
+        assertEquals(listOf(0u, 1u), core.drafts[50]?.forwardExcluded)
     }
 
     @Test

@@ -24,7 +24,13 @@ pub fn fields_of_compose(draft: ComposeDraft) -> DraftFields {
     DraftFields {
         attachments,
         forward_of: draft.forward_attachments_of,
-        forward_excluded: draft.forward_excluded.clone(),
+        // In order and once each, so the same removals are the same draft (no new version to upload).
+        forward_excluded: {
+            let mut excluded = draft.forward_excluded.clone();
+            excluded.sort_unstable();
+            excluded.dedup();
+            excluded
+        },
         ..text_fields_of_compose(&draft)
     }
 }

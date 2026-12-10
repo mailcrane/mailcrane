@@ -609,8 +609,9 @@ class ComposeViewModel
         /**
          * Reads which of the forward original's files go along (#1349), for their chips. Read again whenever the
          * user's own files change: one of theirs with the same bytes hides a forwarded file, and removing theirs
-         * lists it again, so a file never goes out unseen. A read that fails leaves the list unknown, and the
-         * screen says the original's files will be included, as before.
+         * lists it again, so a file never goes out unseen. A first read that fails leaves the list unknown, and the
+         * screen says the original's files will be included, as before; a later one keeps the last list read, so
+         * the chips (and the files removed from them) stay in sight.
          */
         private fun refreshForwarded() {
             forwardedJob?.cancel()
@@ -630,7 +631,7 @@ class ComposeViewModel
                             throw e
                         } catch (e: Exception) {
                             runCatching { Log.w(CoreLog.TAG, "compose: forwarded files of $original not read") }
-                            null
+                            _state.value.forwardedFiles.takeIf { _state.value.forwardAttachmentsOf == original }
                         }
                     _state.update {
                         if (it.forwardAttachmentsOf == original && it.attachments == own) {
@@ -1090,7 +1091,12 @@ class ComposeViewModel
         /** Leaves the forward original's file at [position] out of the message (#1349). */
         fun removeForwarded(position: UInt) {
             _state.update { s ->
-                if (position in s.forwardExcluded) s else s.copy(forwardExcluded = s.forwardExcluded + position)
+                // Kept in order, so the same removals always save as the same draft.
+                if (position in s.forwardExcluded) {
+                    s
+                } else {
+                    s.copy(forwardExcluded = (s.forwardExcluded + position).sorted())
+                }
             }
             scheduleSave()
         }

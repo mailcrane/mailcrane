@@ -274,10 +274,17 @@ line two
         let (_dir, path, account) = setup();
         let draft = ComposeDraft {
             forward_attachments_of: Some(42),
-            forward_excluded: vec![2, 0],
+            forward_excluded: vec![0, 2],
             ..full(account)
         };
         let id = save_draft(path.clone(), None, draft.clone()).expect("saved");
+        assert_eq!(get_draft(path.clone(), id).expect("read"), draft);
+        // The same removals in another order, or twice, are the same draft (#1349).
+        let shuffled = ComposeDraft {
+            forward_excluded: vec![2, 0, 2],
+            ..draft.clone()
+        };
+        assert_eq!(save_draft(path.clone(), Some(id), shuffled), Ok(id));
         assert_eq!(get_draft(path.clone(), id).expect("read"), draft);
         // A new version replaces the attachments, never adds to them.
         let fewer = ComposeDraft {
