@@ -537,12 +537,14 @@ impl Store {
     /// (`ToSnooze` at step 0 with no hidden row), becomes `ToWake`: the next
     /// sync moves it back. A snooze the server never had (`ToSnooze` at step
     /// 0 with a hidden row outside Snoozed: snoozed offline and never synced)
-    /// comes back on this device (#1874 QA): its row is shown again, marked
-    /// unread through a queued action when the wake asks for that, and the
-    /// snooze is dropped. Nothing was moved on the server, and a sync that
-    /// read the row before this finds it gone and sends nothing (every step
-    /// is guarded, #459); a keyword it had already set stays on the message
-    /// in its own folder, where nothing reads it (as after a refused snooze).
+    /// comes back on this device (#1874 QA), unless a copy of it is in
+    /// Snoozed (snoozed again from a Gmail label: `ToWake` then). Its row is
+    /// shown again, marked unread through a queued action when the wake asks
+    /// for that, and the snooze is dropped. Nothing was moved on the server,
+    /// and a sync that read the row before this finds it gone and sends
+    /// nothing (every step is guarded, #459); a keyword it had already set
+    /// stays on the message in its own folder, where nothing reads it (as
+    /// after a refused snooze).
     /// A snooze whose server move is under way (`ToSnooze` past step 0) is
     /// left to the sync that finishes it.
     ///
@@ -570,10 +572,6 @@ impl Store {
         };
         let mut woken = Vec::with_capacity(due.len());
         for s in due {
-            if s.state == SnoozeState::ToSnooze && s.local_message_id.is_some() {
-                woken.push(Self::wake_unmoved(&tx, s, now)?);
-                continue;
-            }
             let row: Option<(i64, i64)> = tx
                 .query_row(
                     SNOOZED_ROW,
@@ -581,6 +579,13 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            // Not moved, and no copy in Snoozed: the server never had it. A
+            // message snoozed again from another copy (a Gmail label) while
+            // one is in Snoozed is moved back by the sync instead.
+            if s.state == SnoozeState::ToSnooze && s.local_message_id.is_some() && row.is_none() {
+                woken.push(Self::wake_unmoved(&tx, s, now)?);
+                continue;
+            }
             let local = row.map(|(m, _)| m);
             tx.execute(
                 concat!(
@@ -621,8 +626,9 @@ impl Store {
     /// had (`ToSnooze` at step 0 with a hidden row), in `tx`: writes its
     /// notice, shows its row again, queues "mark unread" when the wake asks
     /// for it and the row is read, and drops the snooze (#1874 QA). A row a
-    /// sync has removed since is left to the next sync of its folder, which
-    /// brings the message back unhidden.
+    /// sync has removed since (or an id that now names another message, or a
+    /// row already shown) is left alone: the next sync of its folder brings
+    /// the message back unhidden.
     fn wake_unmoved(
         tx: &rusqlite::Transaction<'_>,
         s: Snooze,
@@ -631,8 +637,9 @@ impl Store {
         let row: Option<(i64, i64, u32, bool)> = match s.local_message_id {
             Some(m) => tx
                 .query_row(
-                    "SELECT id, folder_id, uid, seen FROM messages WHERE id = ?1",
-                    params![m.0],
+                    "SELECT id, folder_id, uid, seen FROM messages \
+                     WHERE id = ?1 AND message_id_header = ?2 AND hidden = 1",
+                    params![m.0, s.message_id_header],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?,

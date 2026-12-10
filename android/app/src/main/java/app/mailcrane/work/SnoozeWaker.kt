@@ -292,9 +292,10 @@ internal suspend fun wakeInBackground(
  * read of the next wake time sees every snooze made meanwhile. A job cancelled or [stopped] before it starts
  * waking ends at once: the request that replaced it wakes instead.
  *
- * A wake that woke nothing although the next wake time was already due when it started never schedules itself
- * at once: it checks again [SNOOZE_STUCK_RECHECK_SECS] after [now] (#1874 QA, where it ran about 25 times a
- * second at full CPU). The core no longer reports a time it won't wake; this keeps any future gap from looping.
+ * A next wake time that was already due when the wake started is one the wake couldn't take, so it never
+ * schedules itself at once: it checks again [SNOOZE_STUCK_RECHECK_SECS] after [now] (#1874 QA, where it ran
+ * about 25 times a second at full CPU). The core no longer reports a time it won't wake; this keeps any future
+ * gap from looping. (Its returned notices can't tell: they include earlier, unacknowledged ones.)
  */
 internal suspend fun snoozeWork(
     core: MailboxCore,
@@ -308,11 +309,10 @@ internal suspend fun snoozeWork(
     val token = gate.startWaking(stopped) ?: return ListenableWorker.Result.success()
     return try {
         val startedAt = now()
-        var woke = false
         val left =
             wakeInBackground(
                 // Replayed below, once, then by SnoozeReplayWorker (not the app's own loop too).
-                wake = { core.wakeDueSnoozesWithoutReplay().also { woke = it.isNotEmpty() } },
+                wake = core::wakeDueSnoozesWithoutReplay,
                 notify = notify,
                 ack = core::ackWokenSnoozes,
                 replay = core::replayActionsNow,
@@ -321,7 +321,8 @@ internal suspend fun snoozeWork(
             // Before the schedule: it may cancel this job, and the code after it with it.
             if (left > 0u) replayLater()
             val next = core.nextSnoozeWake()
-            val stuck = !woke && next != null && next <= startedAt
+            // The wake took everything due when it started, so a time that was due then is one it can't take.
+            val stuck = next != null && next <= startedAt
             schedule(if (stuck) startedAt + SNOOZE_STUCK_RECHECK_SECS else next)
         }
         ListenableWorker.Result.success()
@@ -339,7 +340,7 @@ internal suspend fun snoozeWork(
 }
 
 /**
- * How long [snoozeWork] waits before it checks again when a wake took nothing although a wake time was due
+ * How long [snoozeWork] waits before it checks again when the next wake time was due before the wake started
  * (#1874 QA); the core's own recheck for a snooze it can't wake yet is the same 15 minutes.
  */
 internal const val SNOOZE_STUCK_RECHECK_SECS = 15L * 60

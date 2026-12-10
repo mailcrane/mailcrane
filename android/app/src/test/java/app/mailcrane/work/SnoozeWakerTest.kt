@@ -17,7 +17,6 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 private fun woken(notice: Long) = WokenMessage(1, 10 + notice, "Lunch", "Ana", notice)
@@ -178,7 +177,7 @@ class SnoozeWakerTest {
                     }
                 }
             val byWorker = mutableListOf<Long?>()
-            val worker = launch { snoozeWork(slowWake, ::post, { byWorker += it }, gate) {} }
+            val worker = launch { snoozeWork(slowWake, ::post, { byWorker += it }, gate, now = { 0 }) {} }
             runCurrent()
             core.next = 900
             val app = SnoozeWaker(core, ::post, { scheduled += it }, gate)
@@ -213,7 +212,7 @@ class SnoozeWakerTest {
                     }
                 }
             val order = mutableListOf<String>()
-            val worker = launch { snoozeWork(slowRead, ::post, { order += "worker $it" }, gate) {} }
+            val worker = launch { snoozeWork(slowRead, ::post, { order += "worker $it" }, gate, now = { 0 }) {} }
             runCurrent()
             // The worker has read 2000 and not scheduled yet. The user snoozes until 900.
             held = false
@@ -244,7 +243,7 @@ class SnoozeWakerTest {
             // A reschedule holds the gate while it reads; the worker waits for it, and is cancelled meanwhile.
             val reschedule = launch { SnoozeWaker(slowRead, ::post, { scheduled += it }, gate).reschedule() }
             runCurrent()
-            val worker = launch { snoozeWork(core, ::post, { scheduled += it }, gate) {} }
+            val worker = launch { snoozeWork(core, ::post, { scheduled += it }, gate, now = { 0 }) {} }
             runCurrent()
             worker.cancel()
             reading.complete(Unit)
@@ -264,7 +263,7 @@ class SnoozeWakerTest {
     fun aWorkerStoppedBeforeItStartsWakesNothing() =
         runTest {
             val gate = WakeScheduleGate()
-            val result = snoozeWork(core, ::post, { scheduled += it }, gate, stopped = { true }) {}
+            val result = snoozeWork(core, ::post, { scheduled += it }, gate, stopped = { true }, now = { 0 }) {}
             assertEquals(ListenableWorker.Result.success(), result)
             assertEquals(emptyList<String>(), core.calls)
             SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
@@ -285,7 +284,7 @@ class SnoozeWakerTest {
                     }
                 }
             val byWorker = mutableListOf<Long?>()
-            val worker = launch { snoozeWork(failing, ::post, { byWorker += it }, gate) {} }
+            val worker = launch { snoozeWork(failing, ::post, { byWorker += it }, gate, now = { 0 }) {} }
             runCurrent()
             core.next = 900
             SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
@@ -423,7 +422,7 @@ class SnoozeWakerTest {
         runTest {
             // #1387: the app's core, so the events reach the lists it shows. Its wake doesn't start the
             // app's own replay loop: the worker replays each account once and WorkManager retries.
-            val result = snoozeWork(core, ::post, { scheduled += it }) { core.calls += "replay later" }
+            val result = snoozeWork(core, ::post, { scheduled += it }, now = { 0 }) { core.calls += "replay later" }
             // Nothing left: no replay job.
             assertEquals(listOf("wake without replay", "ack [5]", "replay 1", "next"), core.calls)
             assertEquals(listOf<Long?>(2_000), scheduled)
@@ -432,38 +431,34 @@ class SnoozeWakerTest {
 
     /**
      * #1874 QA: an overdue snooze the core reported as due but didn't wake (snoozed offline, never confirmed) made
-     * the job schedule itself with delay 0, about 25 times a second. A wake that wakes nothing while the next wake
-     * time was already due when it started checks again later, never at once.
+     * the job schedule itself with delay 0, about 25 times a second. A next wake time already due when the wake
+     * started is checked again later, never at once, even when the wake returns an earlier unacknowledged notice.
      */
     @Test
-    fun aWakeThatWakesNothingNeverReschedulesItselfAtOnce() =
+    fun aWakeNeverReschedulesItselfAtOnceForATimeItCouldNotTake() =
         runTest {
-            core.pending = emptyList()
-            core.next = 1_000
-            val before = System.currentTimeMillis() / 1_000
-            assertEquals(ListenableWorker.Result.success(), snoozeWork(core, ::post, { scheduled += it }) {})
-            val at = scheduled.single() ?: error("cancelled")
-            assertTrue("scheduled at $at, before $before: delay 0", at >= before + 60)
+            for (pending in listOf(emptyList(), listOf(woken(6)))) {
+                core.pending = pending
+                core.next = 4_000
+                val result = snoozeWork(core, { emptyList() }, { scheduled += it }, now = { 5_000 }) {}
+                assertEquals(ListenableWorker.Result.success(), result)
+            }
+            assertEquals(listOf<Long?>(5_000 + SNOOZE_STUCK_RECHECK_SECS, 5_000 + SNOOZE_STUCK_RECHECK_SECS), scheduled)
         }
 
-    /** #1874 QA: a next wake time still ahead, or one woken now, is scheduled as it is. */
+    /** #1874 QA: a next wake time still ahead is scheduled as it is. */
     @Test
     fun aWakeTimeAheadIsScheduledAsItIs() =
         runTest {
             core.pending = emptyList()
-            val ahead = System.currentTimeMillis() / 1_000 + 3_600
-            core.next = ahead
-            snoozeWork(core, ::post, { scheduled += it }) {}
-            // Something woke: a time already due is scheduled at once, for the next run to take.
-            core.pending = listOf(woken(6))
-            core.next = 1_000
-            snoozeWork(core, ::post, { scheduled += it }) {}
-            assertEquals(listOf<Long?>(ahead, 1_000), scheduled)
+            core.next = 5_001
+            snoozeWork(core, ::post, { scheduled += it }, now = { 5_000 }) {}
+            assertEquals(listOf<Long?>(5_001), scheduled)
         }
 
     /** [snoozeWork] on [core], with the schedule and the replay job recorded in `core.calls`. */
     private suspend fun recordedSnoozeWork() =
-        snoozeWork(core, ::post, { core.calls += "schedule $it" }) { core.calls += "replay later" }
+        snoozeWork(core, ::post, { core.calls += "schedule $it" }, now = { 0 }) { core.calls += "replay later" }
 
     @Test
     fun actionsLeftAndNoNextWakeStartTheReplayJobBeforeTheCancel() =

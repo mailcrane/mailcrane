@@ -235,6 +235,59 @@ fn an_unconfirmed_snooze_again_in_snoozed_wakes_for_the_move_back() -> R {
     Ok(())
 }
 
+/// #1874 self-review: the snooze's row id now names another message (ids are
+/// reused once the highest row is gone). The wake leaves that message alone.
+#[test]
+fn an_unconfirmed_wake_never_touches_another_message_with_the_same_id() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path)?;
+    let a = account(&store)?;
+    let (id, _inbox, row) = snoozed_offline(&store, a)?;
+    rusqlite::Connection::open(&path)?.execute(
+        "UPDATE messages SET message_id_header = '<other@example.org>' WHERE id = ?1",
+        [row.0],
+    )?;
+    let due = store.take_due_snoozes(WAKE)?;
+    assert_eq!((due.len(), due[0].shown_in), (1, None));
+    assert_eq!(hidden_and_seen(&path, row)?, (true, true), "left alone");
+    assert!(store.pending_ops(a)?.is_empty());
+    assert!(store.get_snooze_by_id(id)?.is_none());
+    Ok(())
+}
+
+/// #1874 self-review: snoozed again from another copy (a Gmail label) while a
+/// copy is in Snoozed. It has a hidden row, but the server has the message
+/// in Snoozed, so the snooze is kept for the move back, not dropped here.
+#[test]
+fn a_snooze_from_a_label_copy_with_a_copy_in_snoozed_wakes_for_the_move_back() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let work = folder(&store, a, "Work", None)?;
+    let snoozed = folder(&store, a, "Snoozed", None)?;
+    let label_copy = row_in(&store, work, 4, true)?;
+    row_in(&store, snoozed, 8, true)?;
+    let id = store
+        .snooze_message(&NewSnooze {
+            account_id: a,
+            message_id_header: HEADER.into(),
+            original_folder_id: Some(work),
+            hide_message: Some(label_copy),
+            snapshot_from: Some(label_copy),
+            wake_at: WAKE,
+        })?
+        .ok_or("snooze refused")?;
+    let due = store.take_due_snoozes(WAKE)?;
+    assert_eq!(due.len(), 1);
+    assert_eq!((due[0].hidden_in, due[0].shown_in), (Some(snoozed), None));
+    let s = store
+        .get_snooze_by_id(id)?
+        .ok_or("kept for the move back")?;
+    assert_eq!(s.state, SnoozeState::ToWake);
+    assert!(store.pending_ops(a)?.is_empty());
+    Ok(())
+}
+
 /// A due snooze whose move to Snoozed is under way (past step 0) can't be
 /// taken until a sync finishes the move: the next wake is put off by
 /// `SNOOZE_RECHECK_SECS`, never due at once. Once the move is done it wakes.
