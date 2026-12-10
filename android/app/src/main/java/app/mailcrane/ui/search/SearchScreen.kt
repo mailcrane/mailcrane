@@ -562,6 +562,15 @@ class SearchViewModel
         }
     }
 
+/**
+ * The key of search's view model (#1390): one per account and folder, since the model fixes its folder when it's
+ * made, and with it whether it searches every account (All inboxes) and which folder the server search asks.
+ */
+internal fun searchViewModelKey(
+    accountId: Long,
+    folderId: Long,
+): String = "search-$accountId-$folderId"
+
 @Composable
 fun SearchScreen(
     accountId: Long,
@@ -577,7 +586,7 @@ fun SearchScreen(
     openMessageIds: Set<Long> = emptySet(),
     viewModel: SearchViewModel =
         hiltViewModel<SearchViewModel, SearchViewModel.Factory>(
-            key = "search-$accountId",
+            key = searchViewModelKey(accountId, folderId),
             creationCallback = { factory -> factory.create(accountId, folderId) },
         ),
 ) {
