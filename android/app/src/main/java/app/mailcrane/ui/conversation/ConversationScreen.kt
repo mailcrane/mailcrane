@@ -35,8 +35,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -1116,7 +1116,8 @@ private fun ExpandedMessageBody(
     LaunchedEffect(shown) { if (shown) opened = true }
     // Loading takes the screen's height, so the cards below a loading one are off screen and never count as shown
     // before it has its real size (#1383 review).
-    val loadingHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
+    val screenHeight = LocalWindowInfo.current.containerSize.height
+    val loadingHeight = with(LocalDensity.current) { screenHeight.toDp() }
     if (!opened && !shown) {
         ExpandedMessageCard(state = MessageState.Loading, onRetry = {}, loadingHeight = loadingHeight)
         return
