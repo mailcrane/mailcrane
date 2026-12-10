@@ -48,7 +48,12 @@ class FieldDirectionTest {
         val state = ComposeUiState(subject = arabic, subjectRevision = 1)
         compose.setContent {
             MailcraneTheme {
-                SubjectField(state = state, onSubjectChange = { _, _ -> }, enabled = true, colors = TextFieldDefaults.colors())
+                SubjectField(
+                    state = state,
+                    onSubjectChange = { _, _ -> },
+                    enabled = true,
+                    colors = TextFieldDefaults.colors(),
+                )
             }
         }
         compose.waitForIdle()
