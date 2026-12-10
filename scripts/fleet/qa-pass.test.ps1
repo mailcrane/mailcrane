@@ -28,15 +28,18 @@ $log = Join-Path $env:FAKE_DIR 'calls.txt'
 # mailbot-review/cleared on the commit, or empty for none.
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { $env:FAKE_USER; exit 0 }
 if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/[0-9a-f]+/statuses') {
-    if ($env:FAKE_CLEARED) {
-        '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-29T10:00:00Z","creator":{"login":"' + $env:FAKE_CLEARED + '"}}]'
-    } else { '[]' }
+    # FAKE_QA_PASSED: the login that set a mailbot-qa/passed success on it (#1822), or empty.
+    $list = @()
+    if ($env:FAKE_QA_PASSED) { $list += '{"context":"mailbot-qa/passed","state":"success","description":"light","created_at":"2026-11-29T10:05:00Z","creator":{"login":"' + $env:FAKE_QA_PASSED + '"}}' }
+    if ($env:FAKE_CLEARED) { $list += '{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-29T10:00:00Z","creator":{"login":"' + $env:FAKE_CLEARED + '"}}' }
+    '[' + ($list -join ',') + ']'
     exit 0
 }
 $count = Join-Path $env:FAKE_DIR 'views.txt'
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     $n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
     Set-Content -LiteralPath $count -Value ($n + 1)
+    if ($n -ge 1 -and $env:FAKE_FAIL_REREAD) { exit 1 }
     $h = if ($n -ge 1 -and $env:FAKE_HEAD2) { $env:FAKE_HEAD2 } else { $env:FAKE_HEAD }
     $labels = if ($env:FAKE_LABELS) { $env:FAKE_LABELS } else { '[]' }
     if ($env:FAKE_NO_LABELS) { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}' }
@@ -58,7 +61,8 @@ exit 0
 '@
 
 function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN',
-        [string] $Cleared = 'fleet-bot', [string] $Labels = '', [switch] $NoLabels) {
+        [string] $Cleared = 'fleet-bot', [string] $Labels = '', [switch] $NoLabels, [string] $QaPassed = '') {
+    $env:FAKE_QA_PASSED = $QaPassed
     $env:FAKE_LABELS = $Labels
     $env:FAKE_NO_LABELS = $(if ($NoLabels) { '1' } else { '' })
     $env:QA_PASS_GH = $fake
@@ -143,7 +147,8 @@ Check ($r.Calls -match "statuses/$old -f state=failure -f context=mailbot-qa/fin
 Check ($r.Calls -match '#7 aaaaaaa: QA found problems: the reader crashes on rotate' -and $r.Calls -notmatch 'context=mailbot-qa/passed' -and $r.Calls -notmatch 'label') '-Fail posts the reason, sets no pass and touches no label'
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Cleared ''
 Check ($r.Code -eq 0 -and $r.Calls -match 'context=mailbot-qa/findings') '-Fail needs no clearance: findings are findings'
-foreach ($bad in @(@('-Fail'), @('-Fail', '-Reason', ' '), @('-Fail', '-Reason', 'x', '-Level', 'light'), @('-Fail', '-Revoke', '-Reason', 'x'))) {
+foreach ($bad in @(@('-Fail'), @('-Fail', '-Reason', ' '), @('-Fail', '-Reason', 'x', '-Level', 'light'), @('-Fail', '-Revoke', '-Reason', 'x'),
+        @('-Fail', '-Reason', 'x', '-Note', 'steps'), @('-Fail', '-Reason', 'x', '-Force'))) {
     $r = Invoke-QaPass (@('-Pr', '7', '-Sha', 'aaaaaaa') + $bad)
     Check ($r.Code -eq 2 -and -not $r.Calls) "-Fail refuses '$($bad -join ' ')' (exit $($r.Code))"
 }
@@ -151,6 +156,14 @@ $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -He
 Check ($r.Code -eq 2 -and -not $r.Calls) '-Fail refuses when the head moved before the call'
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -State 'CLOSED'
 Check ($r.Code -eq 2 -and -not $r.Calls) '-Fail refuses a closed PR'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -QaPassed 'fleet-bot'
+Check ($r.Code -eq 2 -and $r.Out -match 'has a QA pass' -and $r.Out -match '-Revoke' -and -not $r.Calls) "-Fail on a head with the fleet's QA pass is refused: revoke it first (got $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -QaPassed 'outsider'
+Check ($r.Code -eq 0 -and $r.Calls -match 'context=mailbot-qa/findings') "another account's pass doesn't block -Fail (rule 96)"
+$env:FAKE_FAIL_REREAD = '1'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x')
+Remove-Item Env:FAKE_FAIL_REREAD
+Check ($r.Code -eq 1 -and $r.Out -match 'QA findings status on aaaaaaa is set' -and $r.Calls -notmatch 'QA found problems:') "-Fail with a failed re-read says the status is set (got $($r.Code)): $($r.Out)"
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Head $old -Head2 $new
 Check ($r.Code -eq 2 -and $r.Out -match 'bbbbbbb' -and $r.Calls -match "statuses/$old" -and $r.Calls -notmatch "statuses/$new" -and $r.Calls -notmatch 'QA found problems:') "-Fail with a head that moves mid-call: exit 2, status only on the tested commit, no comment (got $($r.Code))"
 

@@ -70,9 +70,10 @@ function Invoke-Gh([string[]] $Arguments) {
     return ($out -join "`n")
 }
 
-function Get-Head {
+# $After: what was already set when this is the re-read, so a failed read doesn't hide it.
+function Get-Head([string] $After = '') {
     $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid')
-    if (-not $json) { Exit-Error "#$Pr couldn't be read" }
+    if (-not $json) { Exit-Error $(if ($After) { "$After is set, but #$Pr couldn't be read again to check its head hadn't moved" } else { "#$Pr couldn't be read" }) }
     return ($json | ConvertFrom-Json)
 }
 
@@ -88,7 +89,7 @@ if ($Answered) {
     if ($Blocking -lt 0) { Exit-Refused "-Blocking can't be negative ($Blocking)" }
     if ($Blocking -gt $Count) { Exit-Refused "-Blocking ($Blocking) can't be more than -Count ($Count)" }
     $state = 'failure'
-    $description = "$Count findings, $Blocking blocking"
+    $description = "$Count finding$(if ($Count -ne 1) { 's' }), $Blocking blocking"
 }
 
 $view = Get-Head
@@ -107,7 +108,7 @@ if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', "state=$st
 }
 
 # The head may have moved while the status was set.
-$now = "$((Get-Head).headRefOid)".ToLowerInvariant()
+$now = "$((Get-Head "the $context status on $short").headRefOid)".ToLowerInvariant()
 if ($now -ne $head) {
     $nowShort = if ($now.Length -ge 7) { $now.Substring(0, 7) } else { "'$now'" }
     Exit-Refused "the head moved to $nowShort while $short was being marked. $short keeps its status (it was reviewed); the new head has none, so pr-sweep shows it waiting on review."

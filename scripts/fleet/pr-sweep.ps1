@@ -190,7 +190,7 @@ query($o: String!, $n: String!, $sq: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
-        number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt
+        number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt createdAt
         author { login } editor { login }
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path changeType } }
@@ -335,31 +335,33 @@ function Get-FirstFailedStep([string] $DetailsUrl, [string] $JobName = '') {
 # When the head reached GitHub, as @{ At (UTC); Kind }, or $null. GitHub always returns Commit.pushedDate as
 # null now, so the commit times it fell back to were only commit times: a commit made an hour before its push
 # looked an hour old (#1822). A real push time, Kind 'push', is the later of the newest force push and the
-# first `CI` run (event pull_request) on the head commit, which the push created; a re-run keeps its run's
-# creation time. With neither (no CI yet, or none at all), the newest commit time, Kind 'commit', which the
-# rows and the seat evidence then call a commit, not a push.
+# head's first `CI` run (event pull_request: opened, synchronize or reopened) created since the PR was
+# opened, which the push created; a re-run keeps its run's creation time, and a run made for an earlier PR
+# on the same commit doesn't count. Without such a run (none yet, or no CI), the newest commit time, Kind
+# 'commit', unless a force push is newer: an older force push is never taken for the new head's push.
 function Get-PushTime($Pr) {
-    $pushes = @()
-    foreach ($t in @($Pr.timelineItems.nodes)) {
-        if ($t -and $t.__typename -eq 'HeadRefForcePushedEvent' -and $t.createdAt) { $pushes += ([datetime]$t.createdAt).ToUniversalTime() }
-    }
+    $force = @($Pr.timelineItems.nodes) | Where-Object { $_ -and $_.__typename -eq 'HeadRefForcePushedEvent' -and $_.createdAt } |
+            ForEach-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Sort-Object | Select-Object -Last 1
+    $opened = if ($Pr.createdAt) { ([datetime]$Pr.createdAt).ToUniversalTime() } else { [datetime]::MinValue }
     $head = (@($Pr.commits.nodes) | Select-Object -First 1).commit
+    $ciRun = $null
     if ($head -and $head.checkSuites) {
-        $ciRuns = @($head.checkSuites.nodes | Where-Object { $_ -and $_.workflowRun -and $_.workflowRun.createdAt -and
+        $ciRun = $head.checkSuites.nodes | Where-Object { $_ -and $_.workflowRun -and $_.workflowRun.createdAt -and
                 "$($_.workflowRun.event)" -eq 'pull_request' -and "$($_.workflowRun.workflow.name)" -eq 'CI' } |
-                ForEach-Object { ([datetime]$_.workflowRun.createdAt).ToUniversalTime() } | Sort-Object)
-        if ($ciRuns.Count -gt 0) { $pushes += $ciRuns[0] }
+                ForEach-Object { ([datetime]$_.workflowRun.createdAt).ToUniversalTime() } | Where-Object { $_ -ge $opened } |
+                Sort-Object | Select-Object -First 1
     }
-    if ($pushes.Count -gt 0) { return @{ At = ($pushes | Sort-Object | Select-Object -Last 1); Kind = 'push' } }
+    if ($ciRun) { return @{ At = (@($ciRun, $force) | Where-Object { $_ } | Sort-Object | Select-Object -Last 1); Kind = 'push' } }
     $commits = @()
     foreach ($t in @($Pr.timelineItems.nodes)) {
         if ($t -and $t.__typename -eq 'PullRequestCommit' -and $t.commit.committedDate) { $commits += ([datetime]$t.commit.committedDate).ToUniversalTime() }
     }
     if ($head -and $head.committedDate) { $commits += ([datetime]$head.committedDate).ToUniversalTime() }
-    if ($commits.Count -eq 0) { return $null }
-    return @{ At = ($commits | Sort-Object | Select-Object -Last 1); Kind = 'commit' }
+    $commit = $commits | Sort-Object | Select-Object -Last 1
+    if ($force -and (-not $commit -or $force -ge $commit)) { return @{ At = $force; Kind = 'push' } }
+    if ($commit) { return @{ At = $commit; Kind = 'commit' } }
+    return $null
 }
-
 # The rows and their flags, from the GraphQL answer. Pure, so the tests can call it.
 # $ClearedOf answers when review cleared a PR's head (a time, or $true/$false where the time isn't known):
 # live, it's #700's Get-ReviewClearance (the mailbot-review/cleared commit status, which only a writer can
@@ -429,7 +431,7 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $lastQueue = $queueEvents | Select-Object -Last 1
         $queued = [bool]$pr.mergeQueueEntry
         if (-not $queued -and $lastQueue -and $lastQueue.__typename -eq 'RemovedFromMergeQueueEvent' -and
-            (-not $pushedAt -or [datetime]$lastQueue.createdAt -gt $pushedAt) -and $lastQueue.reason -ne 'merged') {
+            (-not $pushedAt -or ([datetime]$lastQueue.createdAt).ToUniversalTime() -gt $pushedAt) -and $lastQueue.reason -ne 'merged') {
             $when = ([datetime]$lastQueue.createdAt).ToUniversalTime().ToString('HH:mm')
             $flags += "QUEUE-EJECTED ($($lastQueue.reason) at $when UTC)"
             $ejected = $true

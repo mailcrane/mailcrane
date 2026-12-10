@@ -900,6 +900,24 @@ Check ($pt.Kind -eq 'push' -and $pt.At.ToString('HH:mm') -eq '19:15') "a later f
 $commitPr = New-Pr 1943 -Pushed '2026-11-28T19:20:00Z' -Suites @((& $ciSuite '2026-11-28T19:22:00Z' 'pull_request_target' 'QA gate'))
 $pt = Get-PushTime ($commitPr | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
 Check ($pt.Kind -eq 'commit' -and $pt.At.ToString('HH:mm') -eq '19:20') "with no CI run and no force push, the commit time, marked as such (got $($pt.Kind) $($pt.At.ToString('HH:mm')))"
+# An older force push and a newer head with no CI run yet: the new commit's time, never the old force push.
+$staleForce = New-Pr 1944 -Pushed '2026-11-28T19:20:00Z' -Timeline @(@{ __typename = 'HeadRefForcePushedEvent'; createdAt = '2026-11-28T09:00:00Z' })
+$pt = Get-PushTime ($staleForce | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'commit' -and $pt.At.ToString('HH:mm') -eq '19:20') "an older force push isn't the new head's push (got $($pt.Kind) $($pt.At.ToString('HH:mm')))"
+$freshForce = New-Pr 1945 -Pushed '2026-11-28T08:00:00Z' -Timeline @(@{ __typename = 'HeadRefForcePushedEvent'; createdAt = '2026-11-28T19:21:00Z' })
+$pt = Get-PushTime ($freshForce | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'push' -and $pt.At.ToString('HH:mm') -eq '19:21') "a force push newer than the commit is the push, before CI starts (got $($pt.Kind) $($pt.At.ToString('HH:mm')))"
+# A CI run made for an earlier PR on the same commit doesn't count; this PR's own run does.
+$reopened = New-Pr 1946 -Pushed '2026-11-26T10:00:00Z' -Suites @((& $ciSuite '2026-11-26T10:01:00Z'), (& $ciSuite '2026-11-28T19:02:00Z'))
+$reopened.createdAt = '2026-11-28T19:01:00Z'
+$pt = Get-PushTime ($reopened | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'push' -and $pt.At.ToString('MM-dd HH:mm') -eq '11-28 19:02') "a run from before the PR was opened is ignored (got $($pt.Kind) $($pt.At.ToString('MM-dd HH:mm')))"
+# Ejected at 19:10Z, pushed at 19:15Z (its CI run): not ejected any more, in any time zone.
+$ejectPushed = New-Pr 1947 -Pushed '2026-11-28T18:00:00Z' -Suites @((& $ciSuite '2026-11-28T19:15:00Z')) -Timeline @(
+    @{ __typename = 'AddedToMergeQueueEvent'; createdAt = '2026-11-28T19:00:00Z' },
+    @{ __typename = 'RemovedFromMergeQueueEvent'; createdAt = '2026-11-28T19:10:00Z'; reason = 'merge_conflict' })
+$ej = (Find-Rows @($ejectPushed)).Rows | Select-Object -First 1
+Check ("$($ej.Flags)" -notmatch 'QUEUE-EJECTED') "a push after an ejection clears it, compared in UTC (got '$($ej.Flags)')"
 $pushRows = (Find-Rows @($pushPr, $commitPr)).Rows
 Check ((($pushRows | Where-Object { $_.PR -eq 1941 }).PushSource) -eq 'push' -and (($pushRows | Where-Object { $_.PR -eq 1943 }).PushSource) -eq 'commit') 'the rows carry where their push time came from'
 Check ("$(($pushRows | Where-Object { $_.PR -eq 1941 }).Flags)" -notmatch 'NO-CI') 'a head with CI is not NO-CI'

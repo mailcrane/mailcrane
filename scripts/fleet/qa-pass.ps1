@@ -24,7 +24,8 @@ head (review-clearance.ps1's Get-QaPass), and this script:
 -Fail records that QA found problems on -Sha (#1822): with the same head checks as a pass (but no clearance
 check), it sets `mailbot-qa/findings` to failure on that full SHA and posts -Reason. pr-sweep then shows the
 PR as waiting on its owner, `owner (QA findings)`, not on QA (and no QA-STALL), until a push leaves the
-status on the old commit, or a pass. The red status means "QA has findings", not a CI failure: no gate
+status on the old commit, or a pass. A head that has QA's pass is refused: -Revoke it first, since
+auto-queue and the queue gate read only the pass. It takes no -Level, -Note or -Force. The red status means "QA has findings", not a CI failure: no gate
 reads it.
 
 Exit codes: 0 done, 2 refused (the reason is printed), 1 an error.
@@ -103,9 +104,10 @@ function Add-Comment([string] $Body) {
     }
 }
 
-function Get-Head {
+# $After: what was already set when this is the re-read, so a failed read doesn't hide it.
+function Get-Head([string] $After = '') {
     $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid,labels')
-    if (-not $json) { Exit-Error "#$Pr couldn't be read" }
+    if (-not $json) { Exit-Error $(if ($After) { "$After is set, but #$Pr couldn't be read again to check its head hadn't moved" } else { "#$Pr couldn't be read" }) }
     return ($json | ConvertFrom-Json)
 }
 
@@ -113,7 +115,7 @@ $Sha = $Sha.Trim().ToLowerInvariant()
 if ($Sha -notmatch '^[0-9a-f]{7,40}$') { Exit-Refused "-Sha must be 7 to 40 hex characters, not '$Sha'" }
 if ($Revoke -and -not "$Reason".Trim()) { Exit-Refused '-Revoke needs -Reason "why"' }
 if ($Fail -and $Revoke) { Exit-Refused '-Fail and -Revoke are separate: -Revoke takes a pass back, -Fail records findings' }
-if ($Fail -and $Level) { Exit-Refused '-Fail takes no -Level' }
+if ($Fail -and ($Level -or "$Note".Trim() -or $Force)) { Exit-Refused '-Fail takes no -Level, -Note or -Force: put what QA found in -Reason' }
 if ($Fail -and -not "$Reason".Trim()) { Exit-Refused '-Fail needs -Reason "what QA found"' }
 if (-not $Revoke -and -not $Fail -and -not $Level) { Exit-Refused '-Level verified or -Level light is required' }
 $label = if ($Level -eq 'light') { 'qa-light' } else { 'qa-verified' }
@@ -144,12 +146,19 @@ if (-not $head.StartsWith($Sha)) {
 $short = $head.Substring(0, 7)
 
 if ($Fail) {
+    # A pass on this head would still let it merge (auto-queue and the queue gate read only the pass): take it
+    # back first, so the two never disagree.
+    . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+    $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
+    if ($account -and (Get-QaPass $Repo $head $account)) {
+        Exit-Refused "$short has a QA pass. Take it back first (qa-pass.ps1 -Pr $Pr -Sha $short -Revoke -Reason ""...""), then record the findings."
+    }
     # The findings go on the tested commit by its full SHA; the description holds no free text (#811).
     if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', 'state=failure', '-f', 'context=mailbot-qa/findings',
                 '-f', "description=QA found problems at $short"))) {
         Exit-Error "the findings status couldn't be set on $short"
     }
-    $now = "$((Get-Head).headRefOid)".ToLowerInvariant()
+    $now = "$((Get-Head "the QA findings status on $short").headRefOid)".ToLowerInvariant()
     if ($now -ne $head) {
         Exit-Refused "the head moved to $($now.Substring(0, [Math]::Min(7, $now.Length))) while $short was being marked. $short keeps its findings status (it was tested); the new head has none, so test it."
     }
@@ -189,7 +198,7 @@ if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', 'state=suc
 }
 
 # The head may have moved while the status was set.
-$now = "$((Get-Head).headRefOid)".ToLowerInvariant()
+$now = "$((Get-Head "the QA pass status on $short").headRefOid)".ToLowerInvariant()
 if ($now -ne $head) {
     [void](Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--remove-label', 'qa-verified', '--remove-label', 'qa-light'))
     Exit-Refused "the head moved to $($now.Substring(0, 7)) while $short was being passed. $short keeps its status (it was tested); the new head has no QA pass, so test it."

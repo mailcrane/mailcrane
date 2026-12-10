@@ -29,6 +29,8 @@ $count = Join-Path $env:FAKE_DIR 'views.txt'
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     $n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
     Set-Content -LiteralPath $count -Value ($n + 1)
+    # FAKE_FAIL_REREAD: the second read fails.
+    if ($n -ge 1 -and $env:FAKE_FAIL_REREAD) { exit 1 }
     $h = if ($n -ge 1 -and $env:FAKE_HEAD2) { $env:FAKE_HEAD2 } else { $env:FAKE_HEAD }
     '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}'
     exit 0
@@ -59,7 +61,7 @@ Check ($r.Out -match '#1 aaaaaaa: 6 findings, 2 blocking') "it says what it set 
 
 # 2. A short -Sha goes on the full SHA, never on the prefix; a full -Sha too.
 $r = Invoke-Findings @('-Pr', '1', '-Sha', $old.ToUpperInvariant(), '-Count', '1', '-Blocking', '0')
-Check ($r.Code -eq 0 -and $r.Calls[0] -eq 'api | repos/mailcrane/mailcrane/statuses/aaaaaaa1111111111111111111111111111111aa | -f | state=failure | -f | context=mailbot-review/findings | -f | description=1 findings, 0 blocking') "a full SHA in capitals is accepted (got '$($r.Calls[0])')"
+Check ($r.Code -eq 0 -and $r.Calls[0] -eq 'api | repos/mailcrane/mailcrane/statuses/aaaaaaa1111111111111111111111111111111aa | -f | state=failure | -f | context=mailbot-review/findings | -f | description=1 finding, 0 blocking') "a full SHA in capitals is accepted (one finding, singular) (got '$($r.Calls[0])')"
 
 # 3. Refusals: exit 2 and nothing set.
 $cases = @(
@@ -98,6 +100,12 @@ $env:FAKE_FAIL_STATUS = '1'
 $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking', '2')
 Remove-Item Env:FAKE_FAIL_STATUS
 Check ($r.Code -eq 1 -and $r.Out -match "couldn't be set") "a failed status call exits 1 (got $($r.Code)): $($r.Out)"
+
+# 7. The re-read fails after the status was set: exit 1, saying the status is set.
+$env:FAKE_FAIL_REREAD = '1'
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking', '2')
+Remove-Item Env:FAKE_FAIL_REREAD
+Check ($r.Code -eq 1 -and $r.Out -match 'mailbot-review/findings status on aaaaaaa is set' -and $r.Calls.Count -eq 1) "a failed re-read says the status is set (got $($r.Code)): $($r.Out)"
 
 Remove-Item Env:FINDINGS_GH, Env:FAKE_DIR, Env:FAKE_HEAD, Env:FAKE_HEAD2, Env:FAKE_STATE -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
