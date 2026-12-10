@@ -1218,7 +1218,9 @@ class MessageViewModelTest {
             val gate = CompletableDeferred<Unit>()
             val core = FakeMessageCore().apply { sharePrintGate = gate }
             val vm = messageViewModel(core)
+            // Leaving frees Share, so Print takes a tap while Share's read is still out (one at a time, PR #1789).
             vm.share()
+            vm.onHidden()
             vm.print(LABELS)
             vm.onHidden()
             core.shared = ShareText("Late", "late")
@@ -1236,6 +1238,7 @@ class MessageViewModelTest {
             assertTrue("the late print read no images", core.inlineReads.isEmpty())
             vm.share()
             assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            vm.backFromTheSheet()
             vm.print(LABELS)
             assertEquals("<html>next</html>", (vm.effects.first() as MessageEffect.Print).document)
         }
@@ -1248,14 +1251,16 @@ class MessageViewModelTest {
             val core = FakeMessageCore().apply { sharePrintGate = gate }
             val vm = messageViewModel(core)
             vm.share()
+            vm.onHidden()
             vm.print(LABELS)
             vm.onHidden()
             core.sharePrintGate = null
             vm.share()
-            vm.print(LABELS)
             assertEquals(2, core.calls.count { it.startsWith("share(") })
-            assertEquals(2, core.calls.count { it.startsWith("print(") })
             assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            assertEquals(2, core.calls.count { it.startsWith("print(") })
             gate.complete(Unit)
         }
 
