@@ -61,7 +61,7 @@ class AccountHomeTest {
         val id = if (known) recreatedOn ?: shown else null
         val states = rememberAccountHomeStates(id, known)
         accountAdded = {
-            id?.let(states::removeState)
+            states.forgetKept()
             adding = false
         }
         when {
@@ -142,10 +142,13 @@ class AccountHomeTest {
         openSettings(1)
         adding = true
         compose.onNodeWithText("Add account").assertIsDisplayed()
-        // The process is recreated with Add account open, on another account (the start view's choice).
+        // The process is recreated with Add account open, on another account (the start view's choice), once
+        // the accounts are read.
+        recreatedLoading = true
         recreatedOn = 2L
         restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithText("Add account").assertIsDisplayed()
+        recreatedLoading = false
         adding = false
         compose.onNodeWithText("Mailbox of 2").assertIsDisplayed()
         account = 2L
@@ -184,5 +187,23 @@ class AccountHomeTest {
         recreatedLoading = false
         redraws++
         compose.onNodeWithText("Settings of 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun anAccountAddedInARecreatedAppDropsTheRestoredHome() {
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent { Host() }
+        openSettings(1)
+        adding = true
+        compose.onNodeWithText("Add account").assertIsDisplayed()
+        recreatedLoading = true
+        restoration.emulateSavedInstanceStateRestore()
+        // Added before the recreated app has read its accounts: no account is shown yet.
+        compose.runOnIdle { accountAdded() }
+        compose.onNodeWithText("Loading").assertIsDisplayed()
+        // The read lands on the first account (a lost race, or the new one not found): its mailbox, fresh.
+        recreatedLoading = false
+        redraws++
+        compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
     }
 }

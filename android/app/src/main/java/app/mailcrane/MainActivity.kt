@@ -273,7 +273,7 @@ class MainActivity : FragmentActivity() {
                 DebugAccountWarning()
                 ManualSetupScreen(onAccountAdded = {
                     // The new account opens once it's read: until then, the mailbox, not the page Add was opened from.
-                    id?.let(homeStates::removeState)
+                    homeStates.forgetKept()
                     addingAccount = false
                     accountsModel.added(it)
                 })
