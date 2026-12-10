@@ -1063,7 +1063,13 @@ pub(crate) fn map_jmap(err: mailcrane_jmap::JmapError) -> SendError {
     match err {
         J::Network | J::InvalidUrl | J::NotJmap => SendError::CannotConnect,
         J::Tls => SendError::TlsFailure,
-        J::Unauthorized | J::Forbidden => SendError::AuthFailed,
+        // HTTP 401: the server rejected the password (RFC 9110 §15.5.2).
+        // `SignInAgain` has the send paths record it for sending, so no
+        // send or retry resends it (#1814 review), as SMTP's explicit
+        // rejection does (#766).
+        J::Unauthorized => SendError::SignInAgain,
+        // HTTP 403: logged in, but not allowed (RFC 9110 §15.5.4).
+        J::Forbidden => SendError::AuthFailed,
         // The server refused this message's upload, not the account (#814).
         J::BlobForbidden => SendError::Refused { temporary: false },
         J::Timeout => SendError::Timeout,

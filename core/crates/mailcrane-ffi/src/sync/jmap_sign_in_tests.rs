@@ -3,11 +3,13 @@
 //! for IMAP: many servers lock an account, or block the IP, after a few
 //! failed logins.
 
-use super::prefetch_tests::runtime_for_fakes;
-use super::push_tests::jmap_engine;
+use super::prefetch_tests::{on_wifi, runtime_for_fakes};
+use super::push_tests::{jmap_engine, jmap_engine_with};
+use super::tests::Collect;
 use super::*;
+use mailcrane_core::sync::prefetch::PrefetchLimits;
 use mailcrane_store::{PushSubscriptionRow, SignInMethod, SignInScope};
-use mailcrane_testkit::FakeJmap;
+use mailcrane_testkit::{FakeEmail, FakeJmap};
 
 const ENDPOINT: &str = "https://push.example.org/up/abc";
 
@@ -29,6 +31,17 @@ fn signed_out(path: &str, account: AccountId) -> bool {
         .expect("read");
     assert_eq!(receiving, sending, "one password, one answer");
     receiving
+}
+
+/// Whether the app was told to show the sign-in prompt for `account`.
+fn prompted(listener: &Collect, account: AccountId) -> bool {
+    listener.0.lock().expect("events").iter().any(|e| {
+        matches!(
+            e,
+            CoreEvent::SyncError { account_id, kind: SyncErrorKind::SignInAgain }
+                if *account_id == account.0
+        )
+    })
 }
 
 /// A subscription the app made earlier, before the password was revoked.
@@ -60,6 +73,52 @@ fn server_with_new_password(runtime: &tokio::runtime::Runtime) -> FakeJmap {
     })
 }
 
+/// A server with the stored password "pw" and two unread messages in its
+/// inbox, for the tests that revoke the password partway through.
+fn server_with_mail(runtime: &tokio::runtime::Runtime) -> FakeJmap {
+    runtime.block_on(async {
+        let mut builder = FakeJmap::builder().user("ana@example.org", "pw");
+        for n in 1..=2 {
+            builder = builder.email(FakeEmail {
+                id: format!("m{n}"),
+                mailbox_id: "mb-inbox".into(),
+                received_at: format!("2026-11-2{n}T08:00:00Z"),
+                subject: format!("Hello {n}"),
+                from: "bob@example.net".into(),
+                seen: false,
+                raw: format!("From: bob@example.net\r\nSubject: Hello {n}\r\n\r\nBody {n}\r\n"),
+            });
+        }
+        builder.start().await.expect("fake jmap")
+    })
+}
+
+/// Syncs the inbox with downloads still off (no device conditions yet),
+/// so the bodies are left for [`download_inbox`].
+fn synced_inbox(engine: &SyncEngine, account: AccountId) -> FolderId {
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    assert_eq!(engine.sync_folder(inbox), Ok(2));
+    FolderId(inbox)
+}
+
+/// Starts the background download of `inbox` and waits for it to end.
+fn download_inbox(engine: &SyncEngine, inbox: FolderId) {
+    // The fake's dates are fixed; don't let the age limit depend on today.
+    engine.prefetch.set_limits(PrefetchLimits {
+        max_age_secs: i64::MAX,
+        ..PrefetchLimits::default()
+    });
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(inbox);
+    assert!(
+        engine.prefetch.wait(Duration::from_secs(60)),
+        "download ended"
+    );
+}
+
 #[test]
 fn a_rejected_password_on_sync_marks_the_jmap_account_for_sign_in() {
     let runtime = runtime_for_fakes();
@@ -88,13 +147,16 @@ fn a_rejected_password_on_push_registration_marks_the_jmap_account_for_sign_in()
     let runtime = runtime_for_fakes();
     let server = server_with_new_password(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let listener = Arc::new(Collect::default());
+    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
 
     assert_eq!(
         engine.register_jmap_push(ENDPOINT.into(), None, None),
         Ok(0)
     );
     assert!(signed_out(&path, account), "a 401 must record the sign-out");
+    // And the app shows the prompt now, not at the next sync.
+    assert!(prompted(&listener, account));
 }
 
 #[test]
@@ -102,7 +164,8 @@ fn a_rejected_password_on_push_verification_marks_the_jmap_account_for_sign_in()
     let runtime = runtime_for_fakes();
     let server = server_with_new_password(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let listener = Arc::new(Collect::default());
+    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     stored_subscription(&path, account);
 
     assert!(!engine.answer_jmap_push(
@@ -110,6 +173,8 @@ fn a_rejected_password_on_push_verification_marks_the_jmap_account_for_sign_in()
             .to_vec()
     ));
     assert!(signed_out(&path, account), "a 401 must record the sign-out");
+    // And the app shows the prompt now, not at the next sync.
+    assert!(prompted(&listener, account));
 }
 
 #[test]
@@ -117,11 +182,14 @@ fn a_rejected_password_on_push_removal_marks_the_jmap_account_for_sign_in() {
     let runtime = runtime_for_fakes();
     let server = server_with_new_password(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let listener = Arc::new(Collect::default());
+    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     stored_subscription(&path, account);
 
     engine.unregister_jmap_push();
     assert!(signed_out(&path, account), "a 401 must record the sign-out");
+    // And the app shows the prompt now, not at the next sync.
+    assert!(prompted(&listener, account));
     // Forgotten here all the same; it expires on the server.
     assert_eq!(
         Store::open(&path)
@@ -191,4 +259,53 @@ fn a_signed_out_jmap_account_makes_no_request() {
         jmap::jmap_auth(&store, account),
         Err(events::SyncErrorKind::SignInAgain)
     ));
+}
+
+/// A 401 in the middle of a sync, after the session was fetched, is
+/// recorded once the job ends (#1814 review).
+#[test]
+fn a_password_rejected_during_a_sync_marks_the_jmap_account_for_sign_in() {
+    let runtime = runtime_for_fakes();
+    let server = server_with_mail(&runtime);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, path, account) = jmap_engine(&dir, &server);
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    // The session still loads; the API call that reads the emails gets 401.
+    server.fail_email_get_with(401);
+
+    assert_eq!(engine.sync_folder(inbox).map(|_| ()), sign_in_again());
+    assert!(signed_out(&path, account), "a 401 must record the sign-out");
+}
+
+/// A background download whose login is rejected records it, so the next
+/// download or sync doesn't try the password again (#1814 review).
+#[test]
+fn a_password_rejected_when_a_download_connects_marks_the_jmap_account_for_sign_in() {
+    let runtime = runtime_for_fakes();
+    let server = server_with_mail(&runtime);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, path, account) = jmap_engine(&dir, &server);
+    let inbox = synced_inbox(&engine, account);
+    server.revoke_password();
+
+    download_inbox(&engine, inbox);
+    assert!(signed_out(&path, account), "a 401 must record the sign-out");
+}
+
+/// A download rejected with 401 after the session was fetched records the
+/// sign-out too (#1814 review).
+#[test]
+fn a_password_rejected_during_a_download_marks_the_jmap_account_for_sign_in() {
+    let runtime = runtime_for_fakes();
+    let server = server_with_mail(&runtime);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, path, account) = jmap_engine(&dir, &server);
+    let inbox = synced_inbox(&engine, account);
+    server.unauthorize_downloads();
+
+    download_inbox(&engine, inbox);
+    assert!(signed_out(&path, account), "a 401 must record the sign-out");
 }

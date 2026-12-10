@@ -102,7 +102,7 @@ impl SyncEngine {
                     .map_err(|e| e.kind())
                     // Only the server's answer: the gate in `jmap_auth`
                     // sent nothing to be rejected (#1814).
-                    .inspect_err(|&kind| record_rejection(&store, account, kind))
+                    .inspect_err(|&kind| self.server_failed(&store, account, kind))
                 });
             match done {
                 Ok(outcome) => {
@@ -151,7 +151,7 @@ impl SyncEngine {
                     .await
                 })
                 .map_err(|e| e.kind())
-                .inspect_err(|&kind| record_rejection(&store, account, kind))
+                .inspect_err(|&kind| self.server_failed(&store, account, kind))
             });
         match answered {
             Ok(()) => true,
@@ -188,7 +188,7 @@ impl SyncEngine {
                         core_push::teardown(&store, account, &session, &auth, &config).await
                     })
                     .map_err(|e| e.kind())
-                    .inspect_err(|&kind| record_rejection(&store, account, kind))
+                    .inspect_err(|&kind| self.server_failed(&store, account, kind))
                 });
             if let Err(kind) = done {
                 tracing::info!(account = account.0, ?kind, "jmap push removed locally only");
@@ -213,6 +213,17 @@ impl SyncEngine {
             config.extra_roots.push(der);
         }
         Ok((auth, config, runtime()?))
+    }
+
+    /// A push call the JMAP server answered with an error: a rejected
+    /// password is recorded (#1814), and the app is told now, as a sync's
+    /// failure tells it, so the sign-in prompt shows without waiting for the
+    /// next sync (#1814 review).
+    fn server_failed(&self, store: &Store, account: AccountId, kind: events::SyncErrorKind) {
+        record_rejection(store, account, kind);
+        if kind == events::SyncErrorKind::SignInAgain {
+            let _ = self.report(account, kind);
+        }
     }
 }
 

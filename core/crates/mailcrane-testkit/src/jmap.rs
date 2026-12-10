@@ -132,6 +132,12 @@ struct State {
     lost_blobs: BTreeSet<String>,
     /// Whether uploads answer HTTP 403 (#814).
     refuse_uploads: bool,
+    /// Whether every request answers HTTP 401, as after the user revoked
+    /// the password at the provider (#1814 review).
+    password_revoked: bool,
+    /// Whether downloads answer HTTP 401, as when the password is revoked
+    /// between the session fetch and the downloads (#1814 review).
+    downloads_unauthorized: bool,
     /// Whether API requests answer HTTP 403, as for a refused account (#886).
     refuse_api: bool,
     /// Whether API requests with an `Email/get` call answer HTTP 500, as for a server failing on
@@ -702,6 +708,20 @@ impl FakeJmap {
     /// (#1026: one missing download isn't proof the email is gone).
     pub fn lose_blob(&self, blob_id: &str) {
         lock(&self.state).lost_blobs.insert(blob_id.to_owned());
+    }
+
+    /// From now on, every request answers HTTP 401 (RFC 9110 §15.5.2), as
+    /// after the user revoked the password at the provider mid-session
+    /// (#1814 review).
+    pub fn revoke_password(&self) {
+        lock(&self.state).password_revoked = true;
+    }
+
+    /// From now on, every download answers HTTP 401, while the session and
+    /// API requests still work: the password revoked during a download
+    /// (#1814 review).
+    pub fn unauthorize_downloads(&self) {
+        lock(&self.state).downloads_unauthorized = true;
     }
 
     /// From now on, every upload answers HTTP 403 (RFC 8620 §6.1, #814).
@@ -1620,7 +1640,7 @@ async fn jmap_response(
         .headers()
         .get(hyper::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
-    if !authorized(auth, &config) {
+    if !authorized(auth, &config) || lock(&config.state).password_revoked {
         return Ok(reply(StatusCode::UNAUTHORIZED, String::new(), None));
     }
     let is_post = method == Method::POST.as_str();
@@ -1644,6 +1664,9 @@ async fn jmap_response(
         p if p.starts_with("/download/A1/") => {
             let blob = p.trim_start_matches("/download/A1/").split('/').next();
             let state = lock(&config.state);
+            if state.downloads_unauthorized {
+                return Ok(reply(StatusCode::UNAUTHORIZED, String::new(), None));
+            }
             if blob.is_some_and(|b| state.refused_blobs.contains(b)) {
                 return Ok(reply(StatusCode::FORBIDDEN, String::new(), None));
             }
