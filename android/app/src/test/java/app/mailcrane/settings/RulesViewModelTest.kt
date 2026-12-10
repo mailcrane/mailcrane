@@ -235,6 +235,34 @@ class RulesViewModelTest {
         }
 
     @Test
+    fun aRuleDeletedUnderTheQuestionSaysSo() =
+        runTest {
+            val core = FakeRules()
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(core, mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            core.rules = listOf(info(2))
+            vm.confirmRun()
+            assertTrue(mailbox.ran.isEmpty())
+            assertEquals(R.string.rules_run_gone to -1, vm.results.first())
+        }
+
+    @Test
+    fun aRuleTheScreenHasntSeenChangeIsntCounted() =
+        runTest {
+            // #1391 self-review: a sync changed the rule before the screen's list caught up; the count would be
+            // for a rule the user never saw.
+            val core = FakeRules()
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(core, mailbox, 7)
+            core.rules = listOf(RuleInfo(1, info(1).rule.copy(conditions = listOf(RuleConditionInfo.Subject("z")))))
+            vm.previewRunOnInbox(opened(1))
+            assertTrue(mailbox.counted.isEmpty())
+            assertNull(vm.runConfirm.value)
+            assertEquals(R.string.rules_changed_count_again to -1, vm.results.first())
+        }
+
+    @Test
     fun cancellingTheRunChangesNothing() =
         runTest {
             val mailbox = FakeMailbox()

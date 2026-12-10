@@ -27,10 +27,16 @@
     </plurals>
     <string name="rules_run_confirm">Run</string>
     <string name="rules_run_none">No messages in Inbox match this rule.</string>
-    <!-- #1391: Run now runs the saved rule, so it waits while the editor has unsaved changes. Also read by TalkBack on the button. -->
-    <string name="rules_run_now_save_first">Save your changes to run this rule</string>
+    <!-- #1391: Run now runs the saved rule, so it waits while the editor has unsaved changes. Save closes the editor, so the rule is opened again to run it. Also read by TalkBack on the button. -->
+    <string name="rules_run_now_save_first">Save your changes, then open the rule again to run it</string>
+    <!-- #1391: the saved rule changed (a sync, another device) while its editor was open. -->
+    <string name="rules_run_now_reopen">This rule changed since you opened it. Open it again to run it</string>
+    <!-- #1391: the rule was deleted while its editor was open. -->
+    <string name="rules_run_now_deleted">This rule was deleted</string>
     <!-- #1391: the rule changed between the count and the confirm (a sync, another device): nothing ran. -->
-    <string name="rules_changed_count_again">The rule changed. Run it again to see what it matches.</string>
+    <string name="rules_changed_count_again">The rule changed, so nothing ran. Open it again to run it.</string>
+    <!-- #1391: the rule was deleted between the count and the confirm. -->
+    <string name="rules_run_gone">This rule was deleted, so nothing ran.</string>
     <!-- #1281: a multiple-choice setting is one row that opens a list of its choices. TalkBack reads "Double-tap to open the list". -->
     <string name="settings_choice_open">open the list</string>
     <string name="settings_choice_cancel">Cancel</string>

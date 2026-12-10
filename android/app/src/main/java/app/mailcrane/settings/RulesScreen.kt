@@ -61,6 +61,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -492,16 +493,26 @@ class RulesViewModel
             val inbox = _state.value.folders.firstOrNull { it.role == FolderRole.INBOX } ?: return
             counting =
                 viewModelScope.launch {
-                    count(saved, inbox.id)
+                    count(draft, inbox.id)
                 }
         }
 
         // A cancelled count (the screen went, #1369 review) ends at withContext's resume and asks nothing.
         private suspend fun count(
-            saved: RuleInfo,
+            draft: RuleDraft,
             inboxId: Long,
         ) {
             try {
+                // The rule as the core has it now, not the screen's copy, which a sync may have overtaken: the
+                // count and the copy kept for the confirm are then of the same rule (#1391 self-review).
+                val saved = core.listRules().firstOrNull { it.id == draft.id }
+                if (saved == null || !runNowAllowed(draft, saved, accountId)) {
+                    results.post(
+                        (if (saved == null) R.string.rules_run_gone else R.string.rules_changed_count_again) to -1,
+                    )
+                    reload()
+                    return
+                }
                 val count = mailbox.countRuleMatches(saved.id, inboxId)
                 if (count > 0) {
                     _runConfirm.value = RunConfirm(saved.id, inboxId, saved.rule.name, count, saved.rule)
@@ -516,7 +527,7 @@ class RulesViewModel
         /**
          * The user confirmed the run [runConfirm] asked about: runs the saved rule on the inbox now. A rule changed
          * since the count (a server-rules sync, another device) isn't the one the user agreed to: nothing runs, and
-         * they're asked to count again (#1391).
+         * they're asked to open it again (#1391). One deleted meanwhile says so.
          */
         fun confirmRun() {
             val run = _runConfirm.value ?: return
@@ -525,7 +536,9 @@ class RulesViewModel
                 try {
                     val now = core.listRules().firstOrNull { it.id == run.ruleId }?.rule
                     if (now != run.counted) {
-                        results.post(R.string.rules_changed_count_again to -1)
+                        results.post(
+                            (if (now == null) R.string.rules_run_gone else R.string.rules_changed_count_again) to -1,
+                        )
                         reload()
                         return@launch
                     }
@@ -569,6 +582,28 @@ internal fun runNowAllowed(
     val shown = draft.toInput(accountId) ?: return false
     return shown == RuleDraft.of(saved).toInput(accountId)
 }
+
+/** The line under a Run now that is off, for tests: it has no semantics of its own (#1391). */
+internal const val RUN_NOW_REASON_TAG = "run-now-reason"
+
+/**
+ * Why "Run on the inbox now" can't run [draft] (#1391), as a string resource, or null when it can. [openedAs] is
+ * the saved rule as the editor opened it (null when unknown): when the saved rule has changed since (a sync,
+ * another device), or was deleted, saving the draft would overwrite the newer rule, so the hint says to open it
+ * again rather than to save (#1391 self-review).
+ */
+internal fun runNowBlockedReason(
+    draft: RuleDraft,
+    saved: RuleInfo?,
+    openedAs: RuleDraft?,
+    accountId: Long,
+): Int? =
+    when {
+        runNowAllowed(draft, saved, accountId) -> null
+        saved == null -> R.string.rules_run_now_deleted
+        openedAs != null && openedAs.id == saved.id && RuleDraft.of(saved) != openedAs -> R.string.rules_run_now_reopen
+        else -> R.string.rules_run_now_save_first
+    }
 
 /**
  * The draft to open again after a refused save (#502): [refused], with any virtual move target cleared against
@@ -618,6 +653,8 @@ fun RulesScreen(
     // Shown again after another screen (such as Manage folders) may have changed rules (#323).
     LaunchedEffect(Unit) { viewModel.refresh() }
     var editing by rememberSaveable { mutableStateOf(startWith) }
+    // The saved rule as the editor opened it, to tell a rule changed under the editor from the user's edits (#1391).
+    var openedAs by rememberSaveable { mutableStateOf<RuleDraft?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
     CollectPending(viewModel.results) { (res, n) ->
@@ -635,6 +672,7 @@ fun RulesScreen(
         val shown = refused ?: return@LaunchedEffect
         val reopen = refusedToReopen(editing, shown, state.folders) ?: return@LaunchedEffect
         editing = reopen
+        openedAs = null
         viewModel.refusedDraftShown(shown)
     }
     // Held only while the screen is there; a configuration change (rotation, dark mode, font size) keeps it,
@@ -665,7 +703,8 @@ fun RulesScreen(
                     }
                 },
             onRunNow = draft.id?.let { { viewModel.previewRunOnInbox(draft) } },
-            runNowEnabled = runNowAllowed(draft, state.rules.firstOrNull { it.id == draft.id }, accountId),
+            runNowBlocked =
+                runNowBlockedReason(draft, state.rules.firstOrNull { it.id == draft.id }, openedAs, accountId),
         )
         return
     }
@@ -673,9 +712,13 @@ fun RulesScreen(
         state = state,
         snackbar = snackbar,
         onBack = onBack,
-        onAdd = { editing = RuleDraft() },
+        onAdd = {
+            editing = RuleDraft()
+            openedAs = null
+        },
         onOpen = {
             viewModel.supersede(it.id)
+            openedAs = RuleDraft.of(it)
             editing = RuleDraft.of(it).withoutVirtualTargets(state.folders)
         },
         onEnabled = viewModel::setEnabled,
@@ -900,8 +943,8 @@ internal fun RuleEditor(
     onCancel: () -> Unit,
     onDelete: (() -> Unit)? = null,
     onRunNow: (() -> Unit)? = null,
-    // False while the draft differs from the saved rule, which is what Run now would run (#1391).
-    runNowEnabled: Boolean = true,
+    // Why Run now is off (a string resource), or null when it's on: the core runs the saved rule (#1391).
+    runNowBlocked: Int? = null,
     // The screen's messages, so a save the core refuses, which opens the editor again, is explained here (#482).
     snackbar: SnackbarHostState? = null,
 ) {
@@ -1059,16 +1102,18 @@ internal fun RuleEditor(
             }
             SwitchLine(stringResource(R.string.rules_enabled), draft.enabled) { onChange(draft.copy(enabled = it)) }
             onRunNow?.let { run ->
-                val saveFirst = stringResource(R.string.rules_run_now_save_first)
+                val reason = runNowBlocked?.let { stringResource(it) }
                 Button(
                     onClick = run,
-                    enabled = runNowEnabled,
+                    enabled = reason == null,
                     // TalkBack says why the button can't be used when it reaches it (#1391).
-                    modifier = if (runNowEnabled) Modifier else Modifier.semantics { stateDescription = saveFirst },
+                    modifier = if (reason == null) Modifier else Modifier.semantics { stateDescription = reason },
                 ) { Text(stringResource(R.string.rules_run_now)) }
-                if (!runNowEnabled) {
+                if (reason != null) {
+                    // Read once, on the button, not again as a line of its own.
                     Text(
-                        saveFirst,
+                        reason,
+                        modifier = Modifier.clearAndSetSemantics { testTag = RUN_NOW_REASON_TAG },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

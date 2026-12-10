@@ -1,10 +1,13 @@
 package app.mailcrane.settings
 
+import app.mailcrane.R
 import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
 import app.mailcrane.core.RuleInput
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,6 +75,19 @@ class RunNowAllowedTest {
         val everyAccount = RuleInfo(4, saved.rule.copy(accountId = null))
         assertTrue(runNowAllowed(RuleDraft.of(everyAccount), everyAccount, accountId = 7))
         assertFalse(runNowAllowed(RuleDraft.of(everyAccount).copy(name = "Other"), everyAccount, accountId = 7))
+    }
+
+    @Test
+    fun theHintSaysWhyRunNowIsOff() {
+        assertNull(runNowBlockedReason(opened, saved, opened, accountId = 7))
+        val edited = opened.copy(name = "Shops")
+        assertEquals(R.string.rules_run_now_save_first, runNowBlockedReason(edited, saved, opened, accountId = 7))
+        // Unknown how it was opened (a refused save shown again): still save first.
+        assertEquals(R.string.rules_run_now_save_first, runNowBlockedReason(edited, saved, null, accountId = 7))
+        // Self-review: the saved rule changed under an untouched editor; saving would overwrite the newer rule.
+        val synced = RuleInfo(4, saved.rule.copy(enabled = false))
+        assertEquals(R.string.rules_run_now_reopen, runNowBlockedReason(opened, synced, opened, accountId = 7))
+        assertEquals(R.string.rules_run_now_deleted, runNowBlockedReason(opened, null, opened, accountId = 7))
     }
 
     private fun <T> List<T>.replaceFirst(change: (T) -> T) = mapIndexed { i, v -> if (i == 0) change(v) else v }
