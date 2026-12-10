@@ -258,10 +258,13 @@ fn an_unconfirmed_wake_never_touches_another_message_with_the_same_id() -> R {
 
 /// #1874 self-review: snoozed again from another copy (a Gmail label) while a
 /// copy is in Snoozed. It has a hidden row, but the server has the message
-/// in Snoozed, so the snooze is kept for the move back, not dropped here.
+/// in Snoozed, so the snooze is kept for the move back, not dropped here,
+/// and the label copy, which never left its folder, is shown again.
 #[test]
 fn a_snooze_from_a_label_copy_with_a_copy_in_snoozed_wakes_for_the_move_back() -> R {
-    let store = Store::open_in_memory()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path)?;
     let a = account(&store)?;
     let work = folder(&store, a, "Work", None)?;
     let snoozed = folder(&store, a, "Snoozed", None)?;
@@ -279,11 +282,18 @@ fn a_snooze_from_a_label_copy_with_a_copy_in_snoozed_wakes_for_the_move_back() -
         .ok_or("snooze refused")?;
     let due = store.take_due_snoozes(WAKE)?;
     assert_eq!(due.len(), 1);
-    assert_eq!((due[0].hidden_in, due[0].shown_in), (Some(snoozed), None));
+    assert_eq!(
+        (due[0].hidden_in, due[0].shown_in),
+        (Some(snoozed), Some(work))
+    );
     let s = store
         .get_snooze_by_id(id)?
         .ok_or("kept for the move back")?;
     assert_eq!(s.state, SnoozeState::ToWake);
+    // The label copy never left Work: shown again now (#1874 review), and
+    // the snooze no longer points at it.
+    assert_eq!(hidden_and_seen(&path, label_copy)?, (false, true));
+    assert_eq!(s.local_message_id, None);
     assert!(store.pending_ops(a)?.is_empty());
     Ok(())
 }

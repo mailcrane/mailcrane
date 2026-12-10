@@ -571,7 +571,7 @@ impl Store {
             rows.map(|r| r?).collect::<Result<Vec<_>, _>>()?
         };
         let mut woken = Vec::with_capacity(due.len());
-        for s in due {
+        for mut s in due {
             let row: Option<(i64, i64)> = tx
                 .query_row(
                     SNOOZED_ROW,
@@ -604,10 +604,31 @@ impl Store {
             if let Some(m) = local {
                 tx.execute("UPDATE messages SET hidden = 1 WHERE id = ?1", params![m])?;
             }
+            // Snoozed again from another copy (a Gmail label) that never left
+            // its folder: show it again now, since the sync that finishes the
+            // wake only deletes the Snoozed copy (#1874 review).
+            let mut shown_in = None;
+            if s.state == SnoozeState::ToSnooze {
+                if let Some(copy) = s.local_message_id.take() {
+                    shown_in = tx
+                        .query_row(
+                            "UPDATE messages SET hidden = 0 \
+                             WHERE id = ?1 AND message_id_header = ?2 AND hidden = 1 \
+                             RETURNING folder_id",
+                            params![copy.0, s.message_id_header],
+                            |r| r.get(0).map(FolderId),
+                        )
+                        .optional()?;
+                    tx.execute(
+                        "UPDATE snoozes SET local_message_id = NULL WHERE id = ?1",
+                        params![s.id.0],
+                    )?;
+                }
+            }
             woken.push(DueSnooze {
                 snooze: s,
                 hidden_in: row.map(|(_, f)| FolderId(f)),
-                shown_in: None,
+                shown_in,
             });
         }
         tx.execute(
