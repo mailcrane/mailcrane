@@ -2114,18 +2114,12 @@ async fn a_first_sync_whose_empty_get_is_refused_takes_the_first_batchs_state() 
 /// stores it rather than leaving it for a `start_over`.
 #[tokio::test]
 async fn a_delivery_before_the_first_batch_whose_state_is_kept_is_stored() {
-    delivery_before_the_kept_state(false).await;
-}
-
-/// #1902: a server without `Email/queryChanges` gets the second query.
-#[tokio::test]
-async fn a_delivery_before_the_kept_state_is_stored_without_query_changes() {
-    delivery_before_the_kept_state(true).await;
+    delivery_before_the_kept_state().await;
 }
 
 /// #1834: an email delivered while the first batch, whose state is kept, is
 /// held is stored by that first sync, and fetched only once.
-async fn delivery_before_the_kept_state(refuse_query_changes: bool) {
+async fn delivery_before_the_kept_state() {
     let hold = mailcrane_testkit::Hold::new();
     let s = setup_faulted(
         Store::open_in_memory().expect("store"),
@@ -2137,9 +2131,6 @@ async fn delivery_before_the_kept_state(refuse_query_changes: bool) {
     )
     .await;
     s.server.refuse_empty_get();
-    if refuse_query_changes {
-        s.server.refuse_query_changes();
-    }
     let mut j = syncer(&s).await;
     let inbox = j
         .refresh_mailboxes()
@@ -2181,7 +2172,8 @@ async fn delivery_before_the_kept_state(refuse_query_changes: bool) {
 
 /// #1902: an email with an old `receivedAt`, moved into a folder larger than
 /// the first sync's count while its first batch (whose state is kept) is
-/// held, is outside a second query's page; `Email/queryChanges` reports it.
+/// held, sorts below the first page. `Email/changes` from the kept state won't
+/// report it; `load_older` stores it, and loads every other email too.
 #[tokio::test]
 async fn an_old_email_moved_in_before_the_kept_state_is_stored() {
     let hold = mailcrane_testkit::Hold::new();
@@ -2226,9 +2218,18 @@ async fn an_old_email_moved_in_before_the_kept_state_is_stored() {
     };
     let (synced, ()) = tokio::join!(syncing, racing);
     synced.expect("first sync");
-    assert_eq!(subjects(&s.store, inbox), ["Subject m2", "Subject s1"]);
+    assert_eq!(subjects(&s.store, inbox), ["Subject m2"]);
     j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m2"]);
+    // Scrolling down pages by the rows held: nothing is skipped.
+    assert_eq!(j.load_older(inbox, 1).await.expect("older"), 1);
     assert_eq!(subjects(&s.store, inbox), ["Subject m2", "Subject s1"]);
+    assert_eq!(j.load_older(inbox, 1).await.expect("older"), 1);
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject s1"]
+    );
+    assert_eq!(j.load_older(inbox, 1).await.expect("older"), 0);
 }
 
 /// #1901: on a server that refuses an `Email/get` for no ids, a first sync of
@@ -2260,6 +2261,36 @@ async fn an_empty_folder_gets_new_mail_when_the_empty_get_is_refused() {
         .deliver(email("t2", "mb-trash", "2026-11-26T09:00:00Z", false));
     j.sync_folder(trash).await.expect("next sync");
     assert_eq!(subjects(&s.store, trash), ["Subject t1", "Subject t2"]);
+}
+
+/// #1901: a folder marked synced while the account had no Email state, as a
+/// first sync of an empty folder did before the fix, still gets new mail.
+#[tokio::test]
+async fn a_folder_synced_with_no_email_state_gets_new_mail() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(FolderRole::Trash))
+        .expect("trash")
+        .id;
+    s.store.mark_folder_synced(trash).expect("synced");
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(trash).await.expect("sync");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1"]);
+    assert!(s
+        .store
+        .jmap_state(s.account, "Email")
+        .expect("state")
+        .is_some());
 }
 
 #[tokio::test]

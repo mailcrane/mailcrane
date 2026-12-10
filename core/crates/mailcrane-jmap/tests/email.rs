@@ -4,8 +4,8 @@
 #![cfg(test)]
 
 use mailcrane_jmap::{
-    discover, download_blob, email_changes, get_emails, query_mailbox, query_mailbox_changes, Auth,
-    ClientConfig, JmapError, Session,
+    discover, download_blob, email_changes, get_emails, query_mailbox, Auth, ClientConfig,
+    JmapError, Session,
 };
 use mailcrane_testkit::{FakeEmail, FakeJmap};
 use std::time::Duration;
@@ -72,36 +72,6 @@ async fn a_mailbox_pages_newest_first_and_emails_come_back() {
     assert_eq!(emails[0].from[0].email, "ana@example.org");
     assert_eq!(emails[0].message_id.as_deref(), Some("m2@example.org"));
     assert_eq!(emails[0].received_at, 1_795_593_600);
-}
-
-/// RFC 8620 §5.6 (#1902): an email moved into the mailbox is reported added
-/// at any position, below the page too; a server that can't tell says so.
-#[tokio::test]
-async fn query_changes_report_an_email_added_below_the_page() {
-    let (server, cfg, auth, session) = setup().await;
-    let page = query_mailbox(&session, &auth, &cfg, "mb-inbox", 0, 1)
-        .await
-        .expect("query");
-    assert_eq!(page.ids, ["m2"]);
-    assert!(page.can_calculate_changes);
-    server.move_email("s1", "mb-sent", "mb-inbox");
-    let changes = query_mailbox_changes(&session, &auth, &cfg, "mb-inbox", &page.query_state, 50)
-        .await
-        .expect("query changes");
-    assert_eq!(changes.added, ["s1"]);
-    assert_ne!(changes.new_query_state, page.query_state);
-
-    server.refuse_query_changes();
-    let page = query_mailbox(&session, &auth, &cfg, "mb-inbox", 0, 1)
-        .await
-        .expect("query");
-    assert!(!page.can_calculate_changes);
-    let refused =
-        query_mailbox_changes(&session, &auth, &cfg, "mb-inbox", &page.query_state, 50).await;
-    assert!(
-        matches!(&refused, Err(JmapError::Method(kind)) if kind == "cannotCalculateChanges"),
-        "{refused:?}"
-    );
 }
 
 #[tokio::test]

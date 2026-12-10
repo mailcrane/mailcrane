@@ -70,21 +70,9 @@ pub struct EmailPage {
     pub ids: Vec<String>,
     /// For `Email/queryChanges` later; servers may not provide it.
     pub query_state: String,
-    /// Whether the server says it can answer `Email/queryChanges` for this
-    /// query (RFC 8620 §5.5, `canCalculateChanges`); false when left out.
-    pub can_calculate_changes: bool,
     pub position: u64,
     /// The mailbox's total, if the server calculated it.
     pub total: Option<u64>,
-}
-
-/// The ids a mailbox query added since a query state (RFC 8620 §5.6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmailQueryChanges {
-    pub new_query_state: String,
-    /// Ids now in the results that weren't, or that moved, at any
-    /// position, in the order the server listed them.
-    pub added: Vec<String>,
 }
 
 /// What changed since a state (RFC 8620 §5.2).
@@ -350,8 +338,8 @@ pub async fn query_mailbox(
         name: "Email/query".into(),
         args: json!({
             "accountId": session.mail_account_id,
-            "filter": mailbox_filter(mailbox_id),
-            "sort": newest_first(),
+            "filter": {"inMailbox": mailbox_id},
+            "sort": [{"property": "receivedAt", "isAscending": false}],
             "position": position,
             "limit": limit.min(MAX_PAGE),
             "calculateTotal": true,
@@ -377,75 +365,12 @@ pub async fn query_mailbox(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        can_calculate_changes: args
-            .get("canCalculateChanges")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
         position: args
             .get("position")
             .and_then(Value::as_u64)
             .unwrap_or(position),
         total: args.get("total").and_then(Value::as_u64),
     })
-}
-
-/// What [`query_mailbox`] added for `mailbox_id` since `since_query_state`
-/// (RFC 8620 §5.6, `Email/queryChanges`), at most `max_changes` ids added
-/// and removed. Filter and sort are the query's own, as §5.6 requires. A
-/// server that can't tell, or has more changes than that, answers
-/// `cannotCalculateChanges` or `tooManyChanges`, returned as
-/// [`JmapError::Method`].
-pub async fn query_mailbox_changes(
-    session: &Session,
-    auth: &Auth,
-    config: &ClientConfig,
-    mailbox_id: &str,
-    since_query_state: &str,
-    max_changes: u32,
-) -> Result<EmailQueryChanges, JmapError> {
-    let max_changes = max_changes.clamp(1, MAX_PAGE);
-    let calls = [MethodCall {
-        name: "Email/queryChanges".into(),
-        args: json!({
-            "accountId": session.mail_account_id,
-            "filter": mailbox_filter(mailbox_id),
-            "sort": newest_first(),
-            "sinceQueryState": since_query_state,
-            "maxChanges": max_changes,
-        }),
-        id: "qc0".into(),
-    }];
-    let args = take(call(session, auth, config, &calls).await?, "qc0")?;
-    let added = args
-        .get("added")
-        .and_then(Value::as_array)
-        .ok_or(JmapError::Malformed)?;
-    // §5.6: more than `maxChanges` is `tooManyChanges`, never a longer list.
-    if added.len() > max_changes as usize {
-        return Err(JmapError::TooLarge);
-    }
-    Ok(EmailQueryChanges {
-        new_query_state: args
-            .get("newQueryState")
-            .and_then(Value::as_str)
-            .ok_or(JmapError::Malformed)?
-            .to_owned(),
-        added: added
-            .iter()
-            .filter_map(|a| a.get("id").and_then(Value::as_str))
-            .map(str::to_owned)
-            .collect(),
-    })
-}
-
-/// The filter of a mailbox query (RFC 8621 §4.4.1, `inMailbox`).
-fn mailbox_filter(mailbox_id: &str) -> Value {
-    json!({"inMailbox": mailbox_id})
-}
-
-/// Newest first by `receivedAt` (RFC 8621 §4.4.2).
-fn newest_first() -> Value {
-    json!([{"property": "receivedAt", "isAscending": false}])
 }
 
 /// The ids of the account's emails whose `Message-ID` header holds
