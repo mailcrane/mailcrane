@@ -4,12 +4,12 @@
 //! running emulator where `adb root` works (#1515), and starts it.
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::subject_hash::{certificate_der, subject_hash_old};
+use crate::subject_hash::{certificate_der, md5, subject_hash_old};
 use crate::{cargo, run, say, Ctx, Error};
 
 /// Where the copied CA lands on the emulator, for Settings to install.
@@ -47,7 +47,8 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
         )),
         Ok(false) => {}
         Err(e) => say(format_args!(
-            "dev-mail: couldn't copy the CA from {} to {} ({e}); a new one is made there.",
+            "dev-mail: couldn't copy the CA from {} to {} ({e}); if no CA is there yet, \
+             the server makes a new one.",
             old.display(),
             state.display()
         )),
@@ -87,7 +88,7 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
              install it on any other emulator again (docs/dev-mail.md).",
         );
     }
-    prepare_emulators(&mut RealAdb(adb()), &ca, &after.unwrap_or_default());
+    prepare_emulators(&mut RealAdb(adb()), &ca, &after.unwrap_or_default(), &state);
 
     let mut serve = bin;
     serve.push(OsStr::new("--fixtures"));
@@ -131,6 +132,15 @@ fn state_dir(ctx: &Ctx) -> PathBuf {
         .ok()
         .filter(|out| out.status.success())
         .map(|out| out.stdout);
+    if git
+        .as_deref()
+        .is_some_and(|out| std::str::from_utf8(out).is_err())
+    {
+        say(format_args!(
+            "dev-mail: git's directory path isn't valid Unicode, so this checkout's own {OLD_STATE_DIR} \
+             is used instead of the folder every worktree shares."
+        ));
+    }
     shared_state_dir(&ctx.root, git.as_deref())
 }
 
@@ -187,12 +197,32 @@ const STALE_LOCK: Duration = Duration::from_secs(30);
 /// How long to wait for another run's lock.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 
-/// Held while the state folder is written; removed when dropped.
-struct StateLock(PathBuf);
+/// Held while the state folder is written; removed when dropped,
+/// only if it still holds this run's token.
+struct StateLock {
+    path: PathBuf,
+    /// Written in the lock file: [`Drop`] removes only a lock that still
+    /// holds it, and [`break_stale_lock`] puts back one that changed hands.
+    token: String,
+}
+
+/// What this run writes in a lock it takes: unique per process and moment.
+fn lock_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
 
 impl StateLock {
     fn take(state: &Path) -> std::io::Result<Self> {
-        let path = state.join(LOCK_FILE);
+        Self::take_file(state.join(LOCK_FILE), STALE_LOCK, LOCK_WAIT)
+    }
+
+    /// Creates the lock file `path`, waiting up to `wait` while another run
+    /// holds it, and breaking it once it's older than `stale`.
+    fn take_file(path: PathBuf, stale: Duration, wait: Duration) -> std::io::Result<Self> {
         let started = Instant::now();
         loop {
             match std::fs::OpenOptions::new()
@@ -200,13 +230,19 @@ impl StateLock {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(Self(path)),
+                Ok(mut file) => {
+                    let token = lock_token();
+                    // Best effort: an empty lock is still a lock, only one
+                    // that drop then leaves for the stale check to clear.
+                    let _ = file.write_all(token.as_bytes());
+                    return Ok(Self { path, token });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_stale(&path) {
-                        break_stale_lock(&path);
+                    if is_stale(&path, stale) {
+                        break_stale_lock(&path, stale);
                         continue;
                     }
-                    if started.elapsed() > LOCK_WAIT {
+                    if started.elapsed() > wait {
                         return Err(std::io::Error::other(format!(
                             "{} is held by another dev-mail run; delete it if none is running",
                             path.display()
@@ -222,30 +258,40 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // A run that held it past STALE_LOCK may have lost it to a waiter:
+        // that waiter's lock is left alone.
+        if std::fs::read(&self.path).ok().as_deref() == Some(self.token.as_bytes()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
-fn is_stale(path: &Path) -> bool {
+fn is_stale(path: &Path, stale: Duration) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|time| time.elapsed().ok())
-        .is_some_and(|age| age > STALE_LOCK)
+        .is_some_and(|age| age > stale)
 }
 
 /// Removes a stale lock so that only one waiter wins: it's renamed away
-/// first, and if what was renamed turns out to be a fresh lock another
-/// waiter made in the meantime, it's linked back, which fails if a third
-/// lock exists by then.
-fn break_stale_lock(path: &Path) {
+/// first, and if what was renamed isn't the lock judged stale (its token
+/// differs: another waiter's fresh lock), it's linked back.
+fn break_stale_lock(path: &Path, stale: Duration) {
+    // What was judged stale: the lock as it is now, token and all.
+    let Ok(seen) = std::fs::read(path) else {
+        return;
+    };
     let mut moved = path.as_os_str().to_owned();
-    moved.push(format!(".stale-{}", std::process::id()));
+    moved.push(format!(".stale-{}", lock_token()));
     let moved = PathBuf::from(moved);
     if std::fs::rename(path, &moved).is_err() {
         return;
     }
-    if !is_stale(&moved) {
+    // Another waiter broke the stale lock first and took a fresh one,
+    // which this rename moved: put it back (this fails only if yet another
+    // lock was made since, and then that one holds).
+    if std::fs::read(&moved).ok().as_deref() != Some(&seen[..]) || !is_stale(&moved, stale) {
         let _ = std::fs::hard_link(&moved, path);
     }
     let _ = std::fs::remove_file(&moved);
@@ -395,7 +441,10 @@ fn adb() -> PathBuf {
 /// that say they are emulators (`ro.kernel.qemu` or `ro.boot.qemu` is `1`)
 /// are touched, whatever their serial: a remote emulator's is
 /// `127.0.0.1:5557`, not `emulator-NNNN` (#575, docs/fleet.md).
-fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8]) {
+///
+/// `state` is the state folder, where a lock per emulator keeps two runs
+/// from restarting its adbd at once.
+fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8], state: &Path) {
     let listing = adb.run(&["devices"]);
     if !listing.ok {
         say(format_args!(
@@ -406,7 +455,8 @@ fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8]) {
         say_reverse_commands(UNKNOWN_SERIAL);
         return;
     }
-    let listing = listing.text();
+    // Stdout only: a warning the adb client prints on stderr isn't a device.
+    let listing = String::from_utf8_lossy(&listing.out);
     let (ready, not_ready) = devices(&listing);
     for (serial, state) in &not_ready {
         say(format_args!(
@@ -431,7 +481,7 @@ fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8]) {
     let hash = subject_hash_old(ca_der);
     for serial in emulators {
         let installed = match &hash {
-            Some(hash) => install_ca(&mut *adb, serial, ca, ca_der, hash),
+            Some(hash) => install_ca(&mut *adb, serial, ca, ca_der, hash, state),
             None => Install::Failed(format!("{} isn't a certificate", ca.display())),
         };
         match installed {
@@ -439,6 +489,12 @@ fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8]) {
                 "dev-mail: installed the CA on {serial}. If the app was running there, \
                  force-stop it, so it reads the new CA."
             )),
+            Install::Recorded => {
+                say(format_args!(
+                    "dev-mail: the CA was installed on {serial} since it last booted, so adbd \
+                     wasn't restarted."
+                ));
+            }
             Install::AlreadyThere => {
                 say(format_args!(
                     "dev-mail: the CA was already installed on {serial}."
@@ -471,10 +527,55 @@ const CONNECT_TRIES: usize = 5;
 enum Install {
     Installed,
     AlreadyThere,
+    /// [`CA_MARK`] says this CA went in since the emulator booted: nothing
+    /// was asked of the store, and adbd wasn't restarted.
+    Recorded,
     /// `adb root` isn't available (a production image): Settings it is.
     NoRoot,
     /// Root worked but the install didn't; says why.
     Failed(String),
+}
+
+/// A property set on the emulator once the CA is in its store (#1515
+/// review): the CA's MD5. Where the shell user can't read the store
+/// (standard images), it's how a later run knows the CA is there without
+/// `adb root`, whose adbd restart drops every other adb session on the
+/// emulator, QA's too. The shell user may set and read `debug.*`
+/// properties. They live in memory: a reboot or a wipe clears this one,
+/// and loading a snapshot brings back the value it was saved with, so it's
+/// never there for a CA that isn't.
+const CA_MARK: &str = "debug.mailcrane.dev_ca";
+
+/// How long a run waits for another run to finish with one emulator's adbd
+/// (each adb command may take up to [`ADB_TIMEOUT`]), and when its lock
+/// counts as left by a stopped run.
+const EMULATOR_LOCK_WAIT: Duration = Duration::from_secs(300);
+const EMULATOR_LOCK_STALE: Duration = Duration::from_secs(600);
+
+/// How many times `id -u` is asked after `adb root`, a pause between each,
+/// before adbd counts as not restarted as root.
+const ROOT_TRIES: usize = 10;
+
+/// The CA as [`CA_MARK`] holds it.
+fn ca_mark(ca_der: &[u8]) -> String {
+    use std::fmt::Write as _;
+    md5(ca_der).iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
+}
+
+/// Whether [`CA_MARK`] on `serial` names this CA.
+fn marked(adb: &mut dyn Adb, serial: &str, mark: &str) -> bool {
+    device_prop(adb, serial, CA_MARK).is_some_and(|value| value.trim() == mark)
+}
+
+/// `serial` as part of a file name.
+fn file_safe(serial: &str) -> String {
+    serial
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 /// Installs the CA in emulator `serial`'s user CA store as
@@ -482,12 +583,42 @@ enum Install {
 /// Older CAs stay: their keys were thrown away, so they are harmless. Runs
 /// as root and puts adbd back as it was; the caller forwards the ports
 /// afterwards. The caller has checked that `serial` is an emulator.
-fn install_ca(adb: &mut dyn Adb, serial: &str, ca: &Path, ca_der: &[u8], hash: &str) -> Install {
+///
+/// adbd is restarted at most once per boot of the emulator for one CA:
+/// never when [`CA_MARK`] already names it, and one run at a time, under a
+/// lock per emulator in `state`.
+fn install_ca(
+    adb: &mut dyn Adb,
+    serial: &str,
+    ca: &Path,
+    ca_der: &[u8],
+    hash: &str,
+    state: &Path,
+) -> Install {
+    let mark = ca_mark(ca_der);
+    if marked(adb, serial, &mark) {
+        return Install::Recorded;
+    }
     // Where the shell user may read the store, an installed CA is found
-    // without restarting adbd, which drops every other adb session on the
-    // emulator (instrumentation, logcat, another seat's shell).
+    // without restarting adbd.
     if matches!(look(adb, serial, hash, ca_der), Store::Holds) {
+        set_mark(adb, serial, &mark);
         return Install::AlreadyThere;
+    }
+    let lock = std::fs::create_dir_all(state).and_then(|()| {
+        StateLock::take_file(
+            state.join(format!("adb-{}.lock", file_safe(serial))),
+            EMULATOR_LOCK_STALE,
+            EMULATOR_LOCK_WAIT,
+        )
+    });
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(e) => return Install::Failed(e.to_string()),
+    };
+    // Another run may have installed it while this one waited.
+    if marked(adb, serial, &mark) {
+        return Install::Recorded;
     }
     let root = adb.run(&["-s", serial, "root"]);
     let said = root.text();
@@ -496,10 +627,10 @@ fn install_ca(adb: &mut dyn Adb, serial: &str, ca: &Path, ca_der: &[u8], hash: &
         return Install::NoRoot;
     }
     let was_root = said.contains("already running as root");
-    let installed = if was_root || reconnect(adb, serial) {
+    let installed = if was_root || (reconnect(adb, serial) && runs_as_root(adb, serial)) {
         install_as_root(adb, serial, ca, ca_der, hash)
     } else {
-        Install::Failed(format!("{serial} didn't come back after adb root"))
+        Install::Failed(format!("{serial} didn't come back as root after adb root"))
     };
     if !was_root {
         // Even when it didn't come back: it may later, and must not as root.
@@ -507,7 +638,29 @@ fn install_ca(adb: &mut dyn Adb, serial: &str, ca: &Path, ca_der: &[u8], hash: &
         // If it doesn't come back, `adb reverse` fails next and says so.
         reconnect(adb, serial);
     }
+    if matches!(installed, Install::Installed | Install::AlreadyThere) {
+        set_mark(adb, serial, &mark);
+    }
     installed
+}
+
+/// Sets [`CA_MARK`]; best effort: without it, the next run looks again.
+fn set_mark(adb: &mut dyn Adb, serial: &str, mark: &str) {
+    adb.run(&["-s", serial, "shell", "setprop", CA_MARK, mark]);
+}
+
+/// Whether adbd on `serial` runs as root by now. `wait-for-device` can
+/// answer before the old adbd has gone, so the answer is checked: `id -u`
+/// is `0`, asked again after a pause until it is.
+fn runs_as_root(adb: &mut dyn Adb, serial: &str) -> bool {
+    for _ in 0..ROOT_TRIES {
+        let id = adb.run(&["-s", serial, "shell", "id", "-u"]);
+        if id.ok && String::from_utf8_lossy(&id.out).trim() == "0" {
+            return true;
+        }
+        adb.pause();
+    }
+    false
 }
 
 /// What [`look`] found in the user CA store.
@@ -739,9 +892,12 @@ fn emulators_among<'a>(
 }
 
 /// `adb -s <serial> shell getprop <name>`, or `None` if adb failed.
+/// Stdout only: a warning the adb client prints on stderr isn't the value.
 fn device_prop(adb: &mut dyn Adb, serial: &str, name: &str) -> Option<String> {
     let reply = adb.run(&["-s", serial, "shell", "getprop", name]);
-    reply.ok.then(|| reply.text())
+    reply
+        .ok
+        .then(|| String::from_utf8_lossy(&reply.out).into_owned())
 }
 
 #[cfg(test)]
@@ -806,10 +962,19 @@ mod tests {
         held: impl Fn(&str) -> Vec<u8> + 'a,
     ) -> impl FnMut(&str) -> Reply + 'a {
         let mut rooted = false;
+        // The value of CA_MARK, which a reboot would clear.
+        let mut mark = String::new();
         move |line| {
             let rest = line.strip_prefix(&format!("-s {serial} ")).unwrap_or(line);
             let reads = rooted || shell_reads;
-            if line == "devices" {
+            if let Some(value) = rest.strip_prefix(&format!("shell setprop {CA_MARK} ")) {
+                value.clone_into(&mut mark);
+                ok("")
+            } else if rest == format!("shell getprop {CA_MARK}") {
+                ok(format!("{mark}\n"))
+            } else if rest == "shell id -u" {
+                ok(if rooted { "0\n" } else { "2000\n" })
+            } else if line == "devices" {
                 ok(format!("List of devices attached\n{serial}\tdevice\n"))
             } else if rest == "shell getprop ro.kernel.qemu" {
                 ok("1\n")
@@ -880,19 +1045,30 @@ mod tests {
             log: Vec::new(),
             answer: emulator(serial, false, Some(&store), move |_| other.clone()),
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         let store = USER_CA_STORE;
+        let mark = ca_mark(&test_ca());
         let mut want = vec![
             "!devices".to_owned(),
             "shell getprop ro.kernel.qemu".to_owned(),
         ];
         want.extend(
             [
+                // Not installed since the emulator booted.
+                &format!("shell getprop {CA_MARK}"),
                 // As the shell user first: denied here.
                 &format!("shell ls {store}"),
+                // Again under the emulator's lock: no other run installed it meanwhile.
+                &format!("shell getprop {CA_MARK}"),
                 "root",
                 &format!("!connect {serial}"),
                 "wait-for-device",
+                "shell id -u",
                 &format!("shell ls {store}"),
                 &format!("exec-out cat {store}/{HASH}.0"),
                 &format!("exec-out cat {store}/{HASH}.1"),
@@ -903,6 +1079,7 @@ mod tests {
                 "unroot",
                 &format!("!connect {serial}"),
                 "wait-for-device",
+                &format!("shell setprop {CA_MARK} {mark}"),
             ]
             .map(str::to_owned),
         );
@@ -928,7 +1105,12 @@ mod tests {
                 }
             }),
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         assert!(
             !adb.log.iter().any(|l| l.contains(" push ")),
             "{:?}",
@@ -952,7 +1134,12 @@ mod tests {
             log: Vec::new(),
             answer: emulator(serial, false, None, |_| Vec::new()),
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         let store = USER_CA_STORE;
         let want = lines(
             serial,
@@ -984,13 +1171,20 @@ mod tests {
                 }
             },
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         let mut want = lines(
             serial,
             &[
                 "!devices",
                 "shell getprop ro.kernel.qemu",
+                &format!("shell getprop {CA_MARK}"),
                 &format!("shell ls {USER_CA_STORE}"),
+                &format!("shell getprop {CA_MARK}"),
                 "root",
                 &format!("push {DEVICE_CA}"),
             ],
@@ -1015,7 +1209,12 @@ mod tests {
                 }
             },
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         let tail = lines(
             serial,
             &[
@@ -1048,7 +1247,12 @@ mod tests {
                 }
             },
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         assert_eq!(
             adb.log,
             lines(
@@ -1079,7 +1283,12 @@ mod tests {
                 }
             },
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         let connects = adb.log.iter().filter(|l| l.starts_with("connect ")).count();
         // After root, then after the unroot that follows anyway.
         assert_eq!(connects, 2 * CONNECT_TRIES);
@@ -1107,14 +1316,21 @@ mod tests {
             log: Vec::new(),
             answer: emulator(serial, true, Some("4588cdb0.0\n"), |_| test_ca()),
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         let mut want = lines(
             serial,
             &[
                 "!devices",
                 "shell getprop ro.kernel.qemu",
+                &format!("shell getprop {CA_MARK}"),
                 &format!("shell ls {USER_CA_STORE}"),
                 &format!("exec-out cat {USER_CA_STORE}/{HASH}.0"),
+                &format!("shell setprop {CA_MARK} {}", ca_mark(&test_ca())),
             ],
         );
         want.extend(reverses(serial));
@@ -1136,12 +1352,148 @@ mod tests {
                 reply
             },
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         assert!(
             !adb.log.iter().any(|l| l.contains(" push ")),
             "{:?}",
             adb.log
         );
+        // #1515 review: the warning didn't make the emulator look like a
+        // phone: its getprop value is read from stdout, so it still gets
+        // its port forwards.
+        assert_eq!(adb.log[adb.log.len() - PORTS.len()..], reverses(serial)[..]);
+    }
+
+    /// #1515 review: a second run on an emulator where the shell user can't
+    /// read the store doesn't restart adbd again: the mark the first run set
+    /// says the CA is there. Other adb sessions on it (QA's) keep running.
+    #[test]
+    fn a_second_run_after_an_install_doesnt_restart_adbd() {
+        let serial = "127.0.0.1:5557";
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: emulator(serial, false, Some(""), |_| Vec::new()),
+        };
+        let state = temp_dir("adb-twice");
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca(), &state);
+        let first = adb.log.len();
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca(), &state);
+        let roots = |log: &[String]| log.iter().filter(|l| l.ends_with(" root")).count();
+        assert_eq!(roots(&adb.log[..first]), 1, "{:?}", adb.log);
+        assert_eq!(roots(&adb.log[first..]), 0, "{:?}", adb.log);
+        assert!(
+            !adb.log[first..]
+                .iter()
+                .any(|l| l.contains(" ls ") || l.contains("unroot")),
+            "{:?}",
+            adb.log
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// #1515 review: `wait-for-device` can answer before adbd restarted;
+    /// the install waits until `id -u` says root.
+    #[test]
+    fn the_install_waits_for_adbd_to_run_as_root() {
+        let serial = "emulator-5554";
+        let mut asked = 0;
+        let mut emulator = emulator(serial, false, Some(""), |_| Vec::new());
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: |line: &str| {
+                if line.ends_with("shell id -u") {
+                    asked += 1;
+                    if asked < 3 {
+                        return ok("2000\n");
+                    }
+                }
+                emulator(line)
+            },
+        };
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-wait"),
+        );
+        let ids = adb.log.iter().filter(|l| l.ends_with("id -u")).count();
+        assert_eq!(ids, 3, "{:?}", adb.log);
+        assert!(adb
+            .log
+            .contains(&format!("-s {serial} push {USER_CA_STORE}/{HASH}.0")));
+    }
+
+    /// If adbd never runs as root after `adb root`, nothing is written, it's
+    /// put back, and no mark is set.
+    #[test]
+    fn adbd_that_never_runs_as_root_gets_nothing_written() {
+        let serial = "emulator-5554";
+        let mut emulator = emulator(serial, false, Some(""), |_| Vec::new());
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: |line: &str| {
+                if line.ends_with("shell id -u") {
+                    ok("2000\n")
+                } else {
+                    emulator(line)
+                }
+            },
+        };
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-never"),
+        );
+        assert!(
+            !adb.log
+                .iter()
+                .any(|l| l.contains(&format!("push {USER_CA_STORE}")) || l.contains("setprop")),
+            "{:?}",
+            adb.log
+        );
+        assert!(adb.log.contains(&format!("-s {serial} unroot")));
+        assert!(adb.log.contains(&format!("-s {serial} push {DEVICE_CA}")));
+    }
+
+    /// #1515 review: a run that held a lock past [`STALE_LOCK`] and lost it
+    /// to a waiter leaves the waiter's lock alone when it drops its own.
+    #[test]
+    fn a_lock_that_changed_hands_is_left_alone() {
+        let dir = temp_dir("lock-hands");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let lock = dir.join(LOCK_FILE);
+        let taken = StateLock::take(&dir).expect("free");
+        std::fs::write(&lock, "another run's token").expect("taken over");
+        drop(taken);
+        assert_eq!(std::fs::read(&lock).expect("kept"), b"another run's token");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale lock is broken: the next run takes it, and nothing is left.
+    #[test]
+    fn a_stale_lock_is_broken() {
+        let dir = temp_dir("lock-stale");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let lock = dir.join(LOCK_FILE);
+        std::fs::write(&lock, "a stopped run's token").expect("lock");
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&lock)
+            .and_then(|f| f.set_modified(old))
+            .expect("age");
+        let taken = StateLock::take(&dir).expect("broken");
+        assert_eq!(std::fs::read(&lock).expect("ours"), taken.token.as_bytes());
+        drop(taken);
+        assert!(!lock.exists());
+        assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The store is there but can't be listed: its names are unknown, so
@@ -1161,7 +1513,12 @@ mod tests {
                 }
             },
         };
-        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-lock"),
+        );
         assert!(adb
             .log
             .contains(&format!("-s {serial} shell test -d {USER_CA_STORE}")));
@@ -1184,7 +1541,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let lock = dir.join(LOCK_FILE);
         std::fs::write(&lock, "").expect("lock");
-        break_stale_lock(&lock);
+        break_stale_lock(&lock, STALE_LOCK);
         assert!(lock.is_file());
         assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 1);
         std::fs::remove_file(&lock).expect("unlock");

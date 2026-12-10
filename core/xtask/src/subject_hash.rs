@@ -184,7 +184,7 @@ const SINES: [u32; 64] = [
 ];
 
 /// MD5 (RFC 1321).
-fn md5(input: &[u8]) -> [u8; 16] {
+pub(crate) fn md5(input: &[u8]) -> [u8; 16] {
     let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     let mut message = input.to_vec();
     let bit_len = (input.len() as u64).wrapping_mul(8);

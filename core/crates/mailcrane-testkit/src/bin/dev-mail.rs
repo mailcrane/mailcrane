@@ -177,8 +177,23 @@ const STALE_LOCK: Duration = Duration::from_secs(30);
 /// How long a run waits for another run's lock before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 
-/// Held while new certificates are made; removed when dropped.
-struct StateLock(PathBuf);
+/// Held while new certificates are made; removed when dropped,
+/// only if it still holds this run's token.
+struct StateLock {
+    path: PathBuf,
+    /// Written in the lock file: [`Drop`] removes only a lock that still
+    /// holds it, and [`break_stale_lock`] puts back one that changed hands.
+    token: String,
+}
+
+/// What this run writes in a lock it takes: unique per process and moment.
+fn lock_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
 
 impl StateLock {
     /// Creates the lock file in `state`, waiting while another run holds it.
@@ -191,7 +206,13 @@ impl StateLock {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(Self(path)),
+                Ok(mut file) => {
+                    let token = lock_token();
+                    // Best effort: an empty lock is still a lock, only one
+                    // that drop then leaves for the stale check to clear.
+                    let _ = file.write_all(token.as_bytes());
+                    return Ok(Self { path, token });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if is_stale(&path) {
                         break_stale_lock(&path);
@@ -213,7 +234,11 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // A run that held it past STALE_LOCK may have lost it to a waiter:
+        // that waiter's lock is left alone.
+        if std::fs::read(&self.path).ok().as_deref() == Some(self.token.as_bytes()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -226,18 +251,25 @@ fn is_stale(path: &Path) -> bool {
 }
 
 /// Removes a stale lock so that only one waiter wins: it's renamed away
-/// first, and if what was renamed turns out to be a fresh lock another
-/// waiter made in the meantime, it's linked back, which fails if a third
-/// lock exists by then. `cargo xtask dev-mail` mirrors this for its copy
-/// of an old state folder (core/xtask/src/devmail.rs).
+/// first, and if what was renamed isn't the lock judged stale (its token
+/// differs: another waiter's fresh lock), it's linked back. `cargo xtask
+/// dev-mail` mirrors this for its copy of an old state folder
+/// (core/xtask/src/devmail.rs).
 fn break_stale_lock(path: &Path) {
+    // What was judged stale: the lock as it is now, token and all.
+    let Ok(seen) = std::fs::read(path) else {
+        return;
+    };
     let mut moved = path.as_os_str().to_owned();
-    moved.push(format!(".stale-{}", std::process::id()));
+    moved.push(format!(".stale-{}", lock_token()));
     let moved = PathBuf::from(moved);
     if std::fs::rename(path, &moved).is_err() {
         return;
     }
-    if !is_stale(&moved) {
+    // Another waiter broke the stale lock first and took a fresh one,
+    // which this rename moved: put it back (this fails only if yet another
+    // lock was made since, and then that one holds).
+    if std::fs::read(&moved).ok().as_deref() != Some(&seen[..]) || !is_stale(&moved) {
         let _ = std::fs::hard_link(&moved, path);
     }
     let _ = std::fs::remove_file(&moved);
@@ -1031,8 +1063,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #1515: two runs against one empty state folder end up with one CA:
-    /// the one that waited for the lock reads the other's.
     /// Breaking a stale lock never takes a fresh one another run made in
     /// the meantime: it's linked back.
     #[test]
@@ -1051,6 +1081,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #1515: two runs against one empty state folder end up with one CA:
+    /// the one that waited for the lock reads the other's.
     #[test]
     fn two_runs_at_once_make_one_ca() {
         let dir = std::env::temp_dir().join(format!(
