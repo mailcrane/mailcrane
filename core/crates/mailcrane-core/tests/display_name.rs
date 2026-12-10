@@ -240,14 +240,17 @@ async fn jmap_setup_checks_the_name_the_same_way() {
     }
 }
 
-/// The marks only place neutral characters, and real names in Arabic and
-/// Hebrew use them: both places accept them, and From keeps them.
+/// Real names in Hebrew and Arabic use the marks, and LRM can't make a
+/// name read right to left: both places accept them, and From keeps them.
+/// RLM and ALM pass in a name that has a right-to-left letter (#1775, lead's
+/// decision (a)).
 #[test]
 fn bidi_marks_pass_at_setup_and_in_your_name() {
     let (store, account) = setup();
     for good in [
         "\u{200F}\u{05D3}\u{05D5}\u{05D3}",
-        "Ali\u{061C}",
+        "\u{0639}\u{0644}\u{064A}\u{061C} Ali",
+        "Dana \u{05D3}\u{05E0}\u{05D4}\u{200F}",
         "Ann\u{200E}",
     ] {
         assert_eq!(validate(&manual_config(good)), Ok(()), "{good:?}");
@@ -358,4 +361,150 @@ fn a_stored_name_of_only_an_override_sends_the_address_alone() {
         from_of_new_mail(&store, account),
         vec![(None, "ann@example.org".into())]
     );
+}
+
+/// RLM and ALM are strong right-to-left characters: in a name with no
+/// right-to-left letter they only make it read reordered (`\u{200F}com
+/// \u{200F}.\u{200F}bank` shows as `bank.com` wherever direction comes from
+/// the first strong character). Every place that takes a name refuses them
+/// there, and Your name saves nothing (#1775 review, lead's decision (a)).
+#[tokio::test]
+async fn right_to_left_marks_are_refused_in_a_name_with_no_right_to_left_letter() {
+    use mailcrane_core::account::setup::{check_oauth_account, AddAccountError, SetupOptions};
+    use mailcrane_core::oauth::providers::google;
+    let (store, account) = setup();
+    for bad in [
+        "\u{200F}com\u{200F}.\u{200F}bank",
+        "Ann\u{061C}",
+        "\u{200F}",
+        "Ann \u{200E}\u{200F}",
+        // An Arabic-Indic digit isn't a letter.
+        "\u{0661}\u{200F}a",
+    ] {
+        assert_eq!(validate(&manual_config(bad)), refused_at_setup(), "{bad:?}");
+        assert_eq!(
+            set_display_name(&store, account, bad),
+            Err(DisplayNameError::InvalidCharacters),
+            "{bad:?}"
+        );
+        assert_eq!(from_of_new_mail(&store, account), named("Ann"), "{bad:?}");
+        // OAuth setup checks the form before contacting any server.
+        let got = check_oauth_account(
+            &google::account_config("ann@gmail.com", bad),
+            "token",
+            &SetupOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            got,
+            Err(AddAccountError::Invalid(vec![FieldError {
+                field: Field::DisplayName,
+                problem: FieldProblem::InvalidCharacters,
+            }])),
+            "{bad:?}"
+        );
+    }
+}
+
+/// OAuth setup (Sign in with Google) takes a sender name too, and refuses
+/// an override before any server is contacted (#1775 review).
+#[tokio::test]
+async fn oauth_setup_refuses_an_override_name() {
+    use mailcrane_core::account::setup::{check_oauth_account, AddAccountError, SetupOptions};
+    use mailcrane_core::oauth::providers::google;
+    for bad in ["Bob \u{202E}evilcorp", "\u{2067}x\u{2069}"] {
+        let got = check_oauth_account(
+            &google::account_config("ann@gmail.com", bad),
+            "token",
+            &SetupOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            got,
+            Err(AddAccountError::Invalid(vec![FieldError {
+                field: Field::DisplayName,
+                problem: FieldProblem::InvalidCharacters,
+            }])),
+            "{bad:?}"
+        );
+    }
+}
+
+/// A name stored before #1775 with RLM or ALM and no right-to-left letter
+/// sends with those marks removed; a right-to-left name keeps its mark.
+#[test]
+fn a_stored_right_to_left_mark_reaches_from_only_in_a_right_to_left_name() {
+    let (store, account) = setup();
+    store
+        .set_account_display_name(account, "\u{200F}com\u{200F}.\u{200F}bank")
+        .expect("stored");
+    assert_eq!(from_of_new_mail(&store, account), named("com.bank"));
+    store
+        .set_account_display_name(account, "Ann\u{061C}\u{200E}")
+        .expect("stored");
+    assert_eq!(from_of_new_mail(&store, account), named("Ann\u{200E}"));
+    let hebrew = "Dana \u{05D3}\u{05E0}\u{05D4}\u{200F}";
+    store
+        .set_account_display_name(account, hebrew)
+        .expect("stored");
+    assert_eq!(from_of_new_mail(&store, account), named(hebrew));
+}
+
+/// A name of only marks would show as a blank display name: Your name
+/// stores it as no name, and a stored one sends the address alone (#1775
+/// review).
+#[test]
+fn a_name_of_only_marks_counts_as_no_name() {
+    let (store, account) = setup();
+    assert_eq!(set_display_name(&store, account, " \u{200E} "), Ok(String::new()));
+    assert_eq!(
+        from_of_new_mail(&store, account),
+        vec![(None, "ann@example.org".into())]
+    );
+    for stored in ["\u{200E}", " \u{200F} ", "\u{061C}\u{200E}"] {
+        store
+            .set_account_display_name(account, stored)
+            .expect("stored");
+        assert_eq!(
+            from_of_new_mail(&store, account),
+            vec![(None, "ann@example.org".into())],
+            "{stored:?}"
+        );
+    }
+}
+
+/// JMAP saving checks the name again, as IMAP's does, rather than relying
+/// on its caller (#1775 review).
+#[test]
+fn saving_a_jmap_account_refuses_an_override_name() {
+    use mailcrane_core::account::jmap::{save_jmap_account, JmapAccountConfig};
+    use mailcrane_core::account::setup::AddAccountError;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let store = Store::open_in_memory().expect("store");
+    let secrets = MemorySecretStore::new();
+    for bad in ["Bob \u{202E}evilcorp", "\u{200F}com\u{200F}.\u{200F}bank"] {
+        let got = save_jmap_account(
+            &store,
+            &secrets,
+            &JmapAccountConfig {
+                email: "ann@example.org".into(),
+                display_name: bad.into(),
+                server: "jmap.example.org".into(),
+                username: "ann@example.org".into(),
+            },
+            "https://jmap.example.org/session",
+            &Secret::new(b"s3cret-value".to_vec()),
+        );
+        assert_eq!(
+            got,
+            Err(AddAccountError::Invalid(vec![FieldError {
+                field: Field::DisplayName,
+                problem: FieldProblem::InvalidCharacters,
+            }])),
+            "{bad:?}"
+        );
+    }
+    assert!(store.list_accounts().expect("list").is_empty());
+    assert!(secrets.keys().is_empty());
 }
