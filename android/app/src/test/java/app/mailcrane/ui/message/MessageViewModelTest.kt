@@ -195,6 +195,9 @@ private class FakeMessageCore(
     /** The sender check's verdict to report, or null for no chip (M5-08). */
     var verdict: AuthVerdict? = null
 
+    /** The account the core says the message is in (#1068); 0, as an older core sends, when unset. */
+    var accountId: Long = 0
+
     override suspend fun getMessage(
         messageId: Long,
         allowRemote: Boolean,
@@ -223,7 +226,7 @@ private class FakeMessageCore(
                     dmarcDomain = null,
                 )
             }
-        return detail(body, seen).copy(senderCheck = check)
+        return detail(body, seen).copy(senderCheck = check, accountId = accountId)
     }
 
     override suspend fun fetchBody(messageId: Long) {
@@ -361,7 +364,11 @@ private class FakeMessageCore(
     /** The re-check fails with this. */
     var countFailure: ActionFailure? = null
 
+    /** Runs inside each count, while the view model waits for it (#1790 review). */
+    var duringCount: () -> Unit = {}
+
     override suspend fun countDeletedForGood(selection: BulkSelection): Int {
+        duringCount()
         countFailure?.let { throw it }
         return if (inTrash) selection.messageIds.size else 0
     }
@@ -378,8 +385,12 @@ private class FakeMessageCore(
         assertTrue("$messageId", messageId == ID || messageId == movedTo)
         actedOn += messageId
         actionFailure?.let { throw it }
+        duringSwipe()
         swiped += action to undoable
     }
+
+    /** Runs inside each held action, while the view model waits for it (#1068 review). */
+    var duringSwipe: () -> Unit = {}
 
     /** The next action waits for this before it lands. */
     var holdNext: CompletableDeferred<Unit>? = null
@@ -1306,6 +1317,147 @@ class MessageViewModelTest {
             assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Delete to true), core.swiped)
             assertEquals(HandedUndo(UndoOffer(ID, SwipeAction.DELETE, 2_000L), ACCOUNT), handOff.pending.value)
+        }
+
+    @Test
+    fun archiveAndDeleteHandTheirUndoOverAsTheMessagesOwnAccount() =
+        runTest {
+            // #1068: a message of account 9, opened from a search of every account inside account 3's mailbox,
+            // hands its Undo over as account 9's, as the conversation does (#839).
+            for ((act, swipe) in listOf<Pair<(MessageViewModel) -> Unit, SwipeAction>>(
+                { vm: MessageViewModel -> vm.archive(ACCOUNT) } to SwipeAction.ARCHIVE,
+                { vm: MessageViewModel -> vm.delete(ACCOUNT) } to SwipeAction.DELETE,
+            )) {
+                val core = FakeMessageCore().apply { accountId = 9L }
+                val handOff = UndoHandOff()
+                val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+                assertTrue(vm.state.value is MessageState.Ready)
+                act(vm)
+                assertEquals(MessageEffect.Left(ID), vm.effects.first())
+                assertEquals("$swipe", HandedUndo(UndoOffer(ID, swipe, 1_000L), 9L), handOff.pending.value)
+            }
+        }
+
+    @Test
+    fun theUndoKeepsTheMessagesAccountWhenTheScreenReloadsMeanwhile() =
+        runTest {
+            // #1068 review: a reload while the archive runs leaves no message shown; the account was read before.
+            val core = FakeMessageCore().apply { accountId = 9L }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            core.duringSwipe = {
+                core.rowDropped = true
+                vm.load()
+            }
+            vm.archive(ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertTrue("no message shown by then", vm.state.value !is MessageState.Ready)
+            assertEquals(9L, handOff.pending.value?.accountId)
+        }
+
+    @Test
+    fun aConfirmedDeleteThatIsNoLongerForGoodKeepsTheAccountWhenTheScreenReloadsMeanwhile() =
+        runTest {
+            // #1790 review: confirmed "Delete for good?", but a sync moved the message out of Trash, so it takes
+            // the undoable path; a reload while the core is asked leaves no message shown by the time it hands the
+            // Undo over. The account was read before.
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 9L
+                    inTrash = true
+                }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            core.inTrash = false
+            core.duringCount = {
+                core.duringCount = {}
+                core.rowDropped = true
+                vm.load()
+            }
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertTrue("no message shown by then", vm.state.value !is MessageState.Ready)
+            assertEquals(listOf(MessageAction.Delete to true), core.swiped)
+            assertEquals(9L, handOff.pending.value?.accountId)
+        }
+
+    @Test
+    fun aConfirmedDeleteKeepsTheAccountItWasAskedWithWhenTheScreenReloadedBeforeTheQuestion() =
+        runTest {
+            // #1790 self-review: a reload while Delete asks the core leaves no message shown by the time the
+            // "Delete for good?" question is answered; a sync has moved the message out of Trash meanwhile, so the
+            // yes takes the undoable path. The account read before the question is the one handed over.
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 9L
+                    inTrash = true
+                }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            core.duringCount = {
+                core.duringCount = {}
+                core.rowDropped = true
+                vm.load()
+            }
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            assertTrue("no message shown by then", vm.state.value !is MessageState.Ready)
+            core.inTrash = false
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(listOf(MessageAction.Delete to true), core.swiped)
+            assertEquals(9L, handOff.pending.value?.accountId)
+        }
+
+    @Test
+    fun aConfirmedDeleteKeepsTheAccountItWasAskedWithWhenTheScreenReloadsWhileTheQuestionShows() =
+        runTest {
+            // #1790 self-review: asked while account 9's message was shown; a reload while the question shows
+            // leaves none shown by the yes, which hands the Undo over as account 9 still.
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 9L
+                    inTrash = true
+                }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            core.rowDropped = true
+            vm.load()
+            assertTrue("no message shown", vm.state.value !is MessageState.Ready)
+            core.inTrash = false
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(9L, handOff.pending.value?.accountId)
+        }
+
+    @Test
+    fun aConfirmedDeletePrefersTheShownMessagesAccountToTheScreensReadWhenItAsked() =
+        runTest {
+            // #1790 self-review: asked while no message was shown (so with the screen's account), answered once
+            // account 9's message is shown again: account 9 wins.
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 9L
+                    inTrash = true
+                }
+            val handOff = UndoHandOff()
+            val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
+            core.rowDropped = true
+            vm.load()
+            assertTrue("no message shown", vm.state.value !is MessageState.Ready)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            core.rowDropped = false
+            vm.load()
+            assertTrue("shown again", vm.state.value is MessageState.Ready)
+            core.inTrash = false
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(9L, handOff.pending.value?.accountId)
         }
 
     @Test

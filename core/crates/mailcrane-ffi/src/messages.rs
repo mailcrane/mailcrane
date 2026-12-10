@@ -568,6 +568,12 @@ pub struct MessageDetail {
     /// body isn't downloaded. Shown only behind the crypto flag (#529).
     #[uniffi(default = None)]
     pub crypto: Option<crate::crypto_status::CryptoStatus>,
+    /// Row id of its account: the one its folder belongs to, which an
+    /// all-accounts search may not share with the screen it opened from
+    /// (#1068). 0 if the folder is gone or can't be read: the app then uses
+    /// its screen's account.
+    #[uniffi(default = 0)]
+    pub account_id: i64,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -840,6 +846,14 @@ fn get_message_with(
         BodyState::None => None,
     };
     let d = &header.details;
+    // Read once, for the Undo's account (#1068), the trusted images and the
+    // invite. Extra to showing the message, so a failed read doesn't stop it
+    // opening: the app then uses its screen's account, and images ask first.
+    let account = store
+        .get_folder(d.folder_id)
+        .ok()
+        .flatten()
+        .map(|f| f.details.account_id);
     let mut detail = MessageDetail {
         id: message_id,
         folder_id: d.folder_id.0,
@@ -865,6 +879,7 @@ fn get_message_with(
         image_trust_offer: None,
         invite: None,
         crypto: None,
+        account_id: account.map_or(0, |a| a.0),
     };
     let Some(raw) = raw else {
         return Ok(detail);
@@ -935,10 +950,6 @@ fn get_message_with(
             let offer =
                 trusted_images::image_trust_offer_for(&parsed, provider_id.as_deref(), gmail);
             if offer.is_some() {
-                let account = store
-                    .get_folder(d.folder_id)
-                    .map_err(|_| storage())?
-                    .map(|f| f.details.account_id);
                 if let Some(account) = account {
                     detail.images_allowed = trusted_images::images_allowed_for(
                         &store,
@@ -968,11 +979,6 @@ fn get_message_with(
             // The card is extra: if it can't be read the message still opens,
             // without it.
             if let Some(invite) = parsed.invite {
-                let account = store
-                    .get_folder(d.folder_id)
-                    .ok()
-                    .flatten()
-                    .map(|f| f.details.account_id);
                 if let Some(account) = account {
                     detail.invite = crate::calendar::card_for(&store, account, invite)
                         .ok()
@@ -1674,6 +1680,52 @@ mod tests {
         assert_eq!(m.from.email, "ana@example.org");
         assert_eq!(m.folder_id, folder.0);
         assert!(!m.is_seen);
+    }
+
+    #[test]
+    fn a_message_carries_its_own_account() {
+        // #1068: the open message hands its Undo over as its own account's,
+        // not the screen's.
+        let (_dir, path, _folder) = setup();
+        let store = Store::open(&path).expect("store");
+        let other = store
+            .insert_account(&NewAccount {
+                display_name: "Bob".into(),
+                email: "bob@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 587,
+                smtp_security: Security::Starttls,
+                username: "bob@example.org".into(),
+            })
+            .expect("account");
+        let folder = store
+            .upsert_folder(&NewFolder {
+                account_id: other,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        let id = store
+            .upsert_message_header(&header(folder, 1, 1_000))
+            .expect("insert");
+        drop(store);
+        let m = get_message(path, id.0, false).expect("message");
+        assert_eq!(m.account_id, other.0);
+        assert_ne!(
+            m.account_id, 1,
+            "the first account's id would pass by chance"
+        );
     }
 
     #[test]
