@@ -451,8 +451,11 @@ class MessageViewModel
         /** The message left the screen: no image is read or kept until it's loaded again (#1377 review). */
         @Volatile private var inlineClosed = false
 
-        /** An image was refused because the message was closed: its page loads again once the message is read. */
-        @Volatile private var refusedWhileClosed = false
+        /**
+         * An image was refused because the message was closed: its page loads again once the message is read. Taken
+         * when a read publishes, so a refusal while it runs counts, and a read cancelled or failed leaves it.
+         */
+        private val refusedWhileClosed = AtomicBoolean(false)
 
         /** Counts the core's reads of the inline images. */
         private val inlineReads = AtomicLong()
@@ -541,9 +544,6 @@ class MessageViewModel
             loading?.cancel()
             dropInlineParts()
             inlineClosed = false
-            val pageLoad = (_state.value as? MessageState.Ready)?.pageLoad ?: 0
-            val loadPageAgain = refusedWhileClosed
-            refusedWhileClosed = false
             if (!keepShown) _state.value = savedFailure ?: MessageState.Loading
             loading =
                 viewModelScope.launch {
@@ -579,7 +579,7 @@ class MessageViewModel
                                 remoteAllowed,
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
-                                pageLoad = if (loadPageAgain) pageLoad + 1 else pageLoad,
+                                pageLoad = pageLoadAfterRead(),
                             )
                         if (settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
@@ -1037,6 +1037,12 @@ class MessageViewModel
             return null
         }
 
+        /** The body page's load count for a read publishing now: one more if an image was refused while closed. */
+        private fun pageLoadAfterRead(): Int {
+            val pageLoad = (_state.value as? MessageState.Ready)?.pageLoad ?: 0
+            return if (refusedWhileClosed.getAndSet(false)) pageLoad + 1 else pageLoad
+        }
+
         /**
          * Deletes the decrypted attachments this screen wrote (#526), off the main thread, and has the core drop
          * the decrypted copy it keeps while the message is read (#1514), through [release] (off the main thread
@@ -1296,7 +1302,7 @@ class MessageViewModel
             val id = messageId
             val open = inlineOpen.get()
             if (inlineClosed) {
-                refusedWhileClosed = true
+                refusedWhileClosed.set(true)
                 return null
             }
             val parts = inlinePartsFor(id, open)?.parts ?: return null

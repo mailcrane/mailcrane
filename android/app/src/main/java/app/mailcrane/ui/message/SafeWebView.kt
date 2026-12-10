@@ -36,6 +36,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -109,8 +110,10 @@ fun SafeWebView(
         // The drawn content height, once known. Compose sizes the view to it, so the lazy list measures the row
         // again; the web view's own requestLayout only re-lays out its Android holder (#1383 QA, row 16). Saved, so
         // a card scrolled away and back starts at its height rather than growing again under the rows below it
-        // (#1612 QA); a new document starts afresh.
-        val contentHeight = rememberSaveable(html) { mutableIntStateOf(0) }
+        // (#1612 QA); a new document, or a new width or text size (a rotation), starts afresh: the height it saved
+        // would never shrink to the page's new one.
+        val width = LocalConfiguration.current.screenWidthDp
+        val contentHeight = rememberSaveable(html, width, fontScale) { mutableIntStateOf(0) }
         val currentHeight by rememberUpdatedState(contentHeight)
         AndroidView(
             modifier = modifier.contentHeight { contentHeight.intValue },
