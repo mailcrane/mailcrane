@@ -58,13 +58,34 @@ struct Inner {
     /// out again ([`Flight`]), so the map stays as small as the refreshes
     /// running. A removal leaves it: a refresh still out must keep the
     /// account's one lock until it finishes.
-    flights: HashMap<(String, i64), FlightLock>,
+    flights: HashMap<(String, i64), FlightEntry>,
+}
+
+/// One account's entry in [`Inner::flights`].
+#[derive(Default)]
+struct FlightEntry {
+    lock: FlightLock,
+    /// How many callers have come for this lock so far: each takes the next
+    /// number before it waits, so a failure can tell who was already
+    /// waiting when it was set ([`Failure::waiting`]).
+    arrivals: u64,
 }
 
 /// One account's refresh lock. It holds why the last refresh failed, for the
 /// callers that waited for it (#1639 review): they take that answer instead
 /// of each trying again in turn, one timeout after another.
-type FlightLock = Arc<tokio::sync::Mutex<Option<OAuthError>>>;
+type FlightLock = Arc<tokio::sync::Mutex<Option<Failure>>>;
+
+/// Why a refresh failed, and who may take that answer.
+#[derive(Clone)]
+struct Failure {
+    error: OAuthError,
+    /// Callers numbered up to this one were already waiting when it failed.
+    /// One that came later asks the provider itself: the failure is over by
+    /// then, and taking it would keep the account from refreshing for as
+    /// long as callers keep the entry alive (#1817 review).
+    waiting: u64,
+}
 
 /// The right to refresh one account's token, held by one
 /// [`TokenCache::access_token`] at a time (#1639). Released when dropped,
@@ -74,19 +95,36 @@ struct Flight<'a> {
     cache: &'a TokenCache,
     key: (String, i64),
     lock: FlightLock,
-    guard: Option<tokio::sync::OwnedMutexGuard<Option<OAuthError>>>,
+    /// This caller's number among the lock's arrivals ([`FlightEntry`]).
+    arrival: u64,
+    guard: Option<tokio::sync::OwnedMutexGuard<Option<Failure>>>,
 }
 
 impl Flight<'_> {
-    /// Why the refresh this caller waited for failed, if it did.
+    /// Why the refresh this caller waited for failed, if it did and this
+    /// caller was already waiting by then.
     fn earlier_failure(&self) -> Option<OAuthError> {
-        self.guard.as_ref().and_then(|failure| (**failure).clone())
+        let failure = self.guard.as_ref().and_then(|kept| (**kept).as_ref())?;
+        (self.arrival <= failure.waiting).then(|| failure.error.clone())
     }
 
-    /// Leaves `failure` for the callers waiting behind this one.
-    fn failed(&mut self, failure: OAuthError) {
+    /// Leaves `error` for the callers already waiting behind this one.
+    fn failed(&mut self, error: OAuthError) {
+        let waiting = self
+            .cache
+            .lock()
+            .flights
+            .get(&self.key)
+            .map_or(self.arrival, |entry| entry.arrivals);
         if let Some(kept) = self.guard.as_mut() {
-            **kept = Some(failure);
+            **kept = Some(Failure { error, waiting });
+        }
+    }
+
+    /// This refresh had an answer: nobody after it takes an older failure.
+    fn answered(&mut self) {
+        if let Some(kept) = self.guard.as_mut() {
+            **kept = None;
         }
     }
 }
@@ -103,7 +141,7 @@ impl Drop for Flight<'_> {
             && inner
                 .flights
                 .get(&self.key)
-                .is_some_and(|kept| Arc::ptr_eq(kept, &self.lock));
+                .is_some_and(|kept| Arc::ptr_eq(&kept.lock, &self.lock));
         // A waiter cancelled while it waits drops its own `Flight` (built
         // before the wait), so it takes the entry out too when it's last.
         if unused {
@@ -233,31 +271,38 @@ impl TokenCache {
         if let Some(token) = self.fresh(&key, now) {
             return Ok(token);
         }
+        let before = self.lock().tokens.get(&key).cloned();
         // The caller ahead makes at most two requests of `timeout` each; one
         // that is never finished nor dropped doesn't hold this one for ever.
-        let Ok(mut flight) =
-            tokio::time::timeout(timeout.saturating_mul(3), self.flight(key.clone())).await
-        else {
+        let waited = timeout.saturating_mul(3);
+        let Ok(mut flight) = tokio::time::timeout(waited, self.flight(key.clone())).await else {
             return Err(OAuthError::Network);
         };
-        // Refreshed by the caller this one waited for.
-        if let Some(token) = self.fresh(&key, now) {
+        // Refreshed by the caller this one waited for: its token is taken
+        // even when it's good for 5 minutes or less (a provider's short
+        // `expires_in`), or each waiter would refresh in turn (#1817 review).
+        if let Some(token) = self
+            .fresh(&key, now)
+            .or_else(|| self.saved_since(&key, before, now, waited))
+        {
             return Ok(token);
+        }
+        // Removed while this one waited: it keeps nothing (#1508), and needn't
+        // ask. Ahead of a failure it waited for: the account is gone, which
+        // no passing failure should hide.
+        if self.lock().removed.contains(&key) {
+            return Err(OAuthError::ReauthRequired);
         }
         // Or that caller failed (an outage, say): so does this one, at once.
         if let Some(failure) = flight.earlier_failure() {
             return Err(failure);
-        }
-        // Removed while this one waited: it keeps nothing (#1508), and needn't ask.
-        if self.lock().removed.contains(&key) {
-            return Err(OAuthError::ReauthRequired);
         }
         let result = self
             .refresh_held(secrets, scope, account, provider, now, extra_roots, timeout)
             .await;
         match &result {
             // Each waiter checks the stored token again itself.
-            Ok(_) | Err(OAuthError::ReauthRequired) => {}
+            Ok(_) | Err(OAuthError::ReauthRequired) => flight.answered(),
             Err(failure) => flight.failed(failure.clone()),
         }
         result
@@ -333,6 +378,24 @@ impl TokenCache {
             .map(|(token, _)| token.clone())
     }
 
+    /// The cached access token for `key` if one was saved since `before` was
+    /// read, and it's still good after `waited`, the longest the caller can
+    /// have waited since `now` was read.
+    fn saved_since(
+        &self,
+        key: &(String, i64),
+        before: Option<(AccessToken, i64)>,
+        now: i64,
+        waited: Duration,
+    ) -> Option<AccessToken> {
+        let waited = i64::try_from(waited.as_secs()).unwrap_or(i64::MAX);
+        self.lock()
+            .tokens
+            .get(key)
+            .filter(|saved| before.as_ref() != Some(*saved) && saved.1 > now.saturating_add(waited))
+            .map(|(token, _)| token.clone())
+    }
+
     /// Waits for, then holds, the right to refresh `key`'s token.
     ///
     /// Keyed by database and account, as the spec for #1639 asks, so the same
@@ -340,11 +403,17 @@ impl TokenCache {
     /// keyed by account ID alone until #437, so two databases with the same
     /// account ID can still race on it.
     async fn flight(&self, key: (String, i64)) -> Flight<'_> {
-        let lock = self.lock().flights.entry(key.clone()).or_default().clone();
+        let (lock, arrival) = {
+            let mut inner = self.lock();
+            let entry = inner.flights.entry(key.clone()).or_default();
+            entry.arrivals = entry.arrivals.saturating_add(1);
+            (entry.lock.clone(), entry.arrivals)
+        };
         let mut flight = Flight {
             cache: self,
             key,
             lock,
+            arrival,
             guard: None,
         };
         flight.guard = Some(flight.lock.clone().lock_owned().await);

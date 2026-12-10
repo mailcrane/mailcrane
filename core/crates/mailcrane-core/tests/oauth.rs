@@ -561,6 +561,88 @@ async fn callers_waiting_behind_a_failed_refresh_take_its_answer() {
     );
 }
 
+/// #1817 review: a failure is handed only to the callers already waiting
+/// when it was set. One that comes after it, while a waiter still keeps the
+/// account's lock alive, asks the provider again, so the account refreshes
+/// once the provider is back rather than never until the app restarts.
+#[tokio::test]
+async fn a_caller_after_a_failed_refresh_still_refreshes() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    server.refuse_refreshes(Some("temporarily_unavailable"));
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    let first_then_late = async {
+        let first = cache
+            .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+            .await;
+        // The provider is back. This caller comes after the failure, while
+        // the waiter (woken, not yet run) still holds the lock's entry.
+        server.refuse_refreshes(None);
+        let late = cache
+            .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+            .await;
+        (first, late)
+    };
+    let waiter = async {
+        hold.reached().await;
+        let waiter = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+        let release = async {
+            let_others_run().await;
+            hold.release();
+        };
+        tokio::join!(waiter, release).0
+    };
+    let ((first, late), waiter) = tokio::join!(first_then_late, waiter);
+    let failure = first.expect_err("a provider in trouble");
+    assert_eq!(waiter, Err(failure), "the waiter takes the failure");
+    assert!(late.is_ok(), "the late caller refreshes: {late:?}");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token", "refresh_token"]
+    );
+}
+
+/// #1817 review: a waiter takes the token the caller ahead saved even when
+/// it has 5 minutes or less left (here the waiter's clock is later: a
+/// provider's short `expires_in` looks the same), rather than refreshing in
+/// turn.
+#[tokio::test]
+async fn a_waiter_takes_a_short_lived_token_saved_ahead_of_it() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    let hold = server.hold_next_refresh();
+    let p = provider(&server);
+    // Saved at 10_000 with 3600 s: 200 s left at 13_400.
+    let first = cache.access_token(&secrets, DB, 7, &p, 10_000, &roots, T);
+    let waiter = async {
+        hold.reached().await;
+        let waiter = cache.access_token(&secrets, DB, 7, &p, 13_400, &roots, T);
+        let release = async {
+            let_others_run().await;
+            hold.release();
+        };
+        tokio::join!(waiter, release).0
+    };
+    let (first, waiter) = tokio::join!(first, waiter);
+    assert_eq!(waiter, Ok(first.expect("first caller")));
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token"],
+        "one refresh, not one per waiter"
+    );
+}
+
 /// #1639 review: refused twice, each time because another process had
 /// replaced the token meanwhile. The stored token was never refused, so it
 /// stays, and the answer is a passing failure, not a sign-out.
