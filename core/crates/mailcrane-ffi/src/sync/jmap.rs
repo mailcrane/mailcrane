@@ -113,9 +113,9 @@ impl SyncEngine {
             )
             .await
             .map_err(|e| {
-                let kind = e.kind();
+                let mut kind = e.kind();
                 if access != JmapAccess::Lookup {
-                    record_rejection(store, account, kind, epoch);
+                    kind = record_rejection(store, account, kind, epoch);
                 }
                 report(kind)
             })?;
@@ -128,7 +128,7 @@ impl SyncEngine {
             }
             result.map_err(|e| {
                 if access != JmapAccess::Lookup {
-                    record_rejection(store, account, e.kind(), epoch);
+                    return failed(record_rejection(store, account, e.kind(), epoch));
                 }
                 SyncFailure::from(e)
             })
@@ -223,16 +223,26 @@ const JMAP_PASSWORD_SCOPES: [mailcrane_store::SignInScope; 2] = [
 /// failures change nothing. `epoch` was read before the rejected password
 /// ([`Store::sign_in_epoch`]): if the user signed in again since, the
 /// rejection was of the old password, and nothing is recorded (#1820).
+/// Returns the kind to report: `kind`, except
+/// [`stored::REPLACED_CREDENTIAL`] for a rejection of a replaced password,
+/// so no sign-in prompt shows for it (#1872 review).
 pub(crate) fn record_rejection(
     store: &Store,
     account: AccountId,
     kind: events::SyncErrorKind,
     epoch: mailcrane_store::SignInEpoch,
-) {
-    if kind == events::SyncErrorKind::SignInAgain {
-        for scope in JMAP_PASSWORD_SCOPES {
-            stored::record_sign_out_since(store, account, scope, epoch);
-        }
+) -> events::SyncErrorKind {
+    if kind != events::SyncErrorKind::SignInAgain {
+        return kind;
+    }
+    let mut recorded = false;
+    for scope in JMAP_PASSWORD_SCOPES {
+        recorded |= stored::record_sign_out_since(store, account, scope, epoch);
+    }
+    if recorded {
+        kind
+    } else {
+        stored::REPLACED_CREDENTIAL
     }
 }
 

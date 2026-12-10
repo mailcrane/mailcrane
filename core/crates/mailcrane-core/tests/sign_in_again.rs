@@ -310,7 +310,9 @@ async fn a_rejection_of_a_credential_read_before_signing_in_again_isnt_recorded(
         }))),
     };
     let result = stored::connect(&store, &secrets, account, None).await;
-    assert_eq!(result.err(), Some(SyncErrorKind::SignInAgain));
+    // Nor is the app told to sign in again (#1872 review): a passing
+    // failure, as the next login sends the new credential.
+    assert_eq!(result.err(), Some(SyncErrorKind::Network));
     assert!(
         store.sign_in_needed(account).expect("read").is_empty(),
         "the sign-in that came after the read stands"

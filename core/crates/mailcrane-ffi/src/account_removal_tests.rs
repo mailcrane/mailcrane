@@ -684,3 +684,62 @@ async fn a_send_time_refresh_after_the_row_is_gone_keeps_nothing() {
     tokio::join!(refreshing, removing);
     assert_gone(&path, &secrets, id);
 }
+
+/// A secret store whose next write fails while `fail_next` is set.
+struct PutFailsOnce {
+    inner: MemorySecretStore,
+    fail_next: AtomicBool,
+}
+
+impl SecretStore for PutFailsOnce {
+    fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), SecretError> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(SecretError::Unavailable);
+        }
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #1827 review: a refresh rotated R1 to R2 but couldn't write R2, so R2 is
+/// held in memory only and the provider took R1 back. Removing the account
+/// revokes R2, the live grant, not the dead R1 still stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_revokes_a_rotated_token_whose_write_failed() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: AtomicBool::new(false),
+    };
+    let (path, id) = account(&dir, true);
+    let scope = Store::scope_of(&path);
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    // Signed in long ago: the access token has expired.
+    token_cache()
+        .save(&secrets, &scope, id, &tokens, 0)
+        .expect("save");
+    secrets.fail_next.store(true, Ordering::SeqCst);
+    let p = provider(&server, false);
+    let roots = [server.root_cert_der().to_vec()];
+    token_cache()
+        .access_token(&secrets, &scope, id, &p, now(), &roots, HANG_GUARD)
+        .await
+        .expect("refreshed, R2 kept in memory");
+
+    let handle = remove_account_revoking(&path, &secrets, id, &revocation(&server, true))
+        .expect("removed")
+        .expect("revoking");
+    finished(handle).await;
+    let revoked = server.revoked();
+    assert_eq!(revoked.len(), 1, "exactly once: {revoked:?}");
+    assert_ne!(revoked[0], r1, "the live R2 is revoked, not the dead R1");
+    assert!(secrets.inner.keys().is_empty(), "no secret left");
+}

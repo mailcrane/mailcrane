@@ -994,3 +994,41 @@ async fn a_rotated_token_whose_write_failed_once_doesnt_sign_the_account_out() {
         "no refused refresh"
     );
 }
+
+/// #1827 review: R2, kept in memory after its write failed, outlives a
+/// removal that failed: the account stays, and its next refresh sends R2,
+/// not the dead R1, so it isn't signed out.
+#[tokio::test]
+async fn a_failed_removal_keeps_a_rotated_token_whose_write_failed() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let roots = [server.root_cert_der().to_vec()];
+    let p = provider(&server);
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: std::sync::atomic::AtomicBool::new(false),
+    };
+    let cache = TokenCache::new();
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    secrets
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    cache
+        .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+        .await
+        .expect("refreshed, R2 kept in memory");
+    // The removal starts, then fails (its secrets couldn't be deleted).
+    cache.remove_account(DB, 7);
+    cache.removal_failed(DB, 7);
+    let next = cache
+        .access_token(&secrets, DB, 7, &p, 20_000, &roots, T)
+        .await;
+    assert!(next.is_ok(), "still signed in: {next:?}");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token", "refresh_token"],
+        "no refused refresh"
+    );
+}

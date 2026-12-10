@@ -212,6 +212,19 @@ impl Store {
     /// A rejection of a credential read before this is no longer recorded
     /// ([`Store::set_sign_in_needed_since`], #1820).
     pub fn clear_sign_in_needed(&self, account: AccountId) -> Result<(), StoreError> {
+        self.clear_sign_ins(account, true)
+    }
+
+    /// [`Store::clear_sign_in_needed`] that isn't a sign-in: for putting
+    /// back the sign-outs a failed change replaced, with the credential
+    /// unchanged. A rejection of that credential still in flight is then
+    /// recorded, so it isn't sent again (#766, #1872 review).
+    pub fn clear_sign_in_needed_unchanged(&self, account: AccountId) -> Result<(), StoreError> {
+        self.clear_sign_ins(account, false)
+    }
+
+    /// Deletes `account`'s sign-outs, counting a sign-in when `signed_in`.
+    fn clear_sign_ins(&self, account: AccountId, signed_in: bool) -> Result<(), StoreError> {
         {
             let gate = gate(self.cache_scope(), account);
             let _held = gate.hold();
@@ -219,7 +232,9 @@ impl Store {
                 "DELETE FROM sign_in_needed WHERE account_id = ?1",
                 params![account.0],
             )?;
-            gate.sign_ins.fetch_add(1, Ordering::SeqCst);
+            if signed_in {
+                gate.sign_ins.fetch_add(1, Ordering::SeqCst);
+            }
         }
         self.conn.execute(
             "UPDATE outbox SET next_attempt_at = 0

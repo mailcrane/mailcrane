@@ -97,5 +97,10 @@ fn a_rejection_read_before_signing_in_again_isnt_recorded() -> R {
     assert_ne!(before, after);
     assert!(store.set_sign_in_needed_since(id, scope, method, 200, after)?);
     assert!(store.needs_sign_in_for(id, scope)?);
+    // Putting sign-outs back after a failed change isn't a sign-in (#1872
+    // review): a rejection of the unchanged credential is still recorded.
+    store.clear_sign_in_needed_unchanged(id)?;
+    assert_eq!(store.sign_in_epoch(id), after);
+    assert!(store.set_sign_in_needed_since(id, scope, method, 300, after)?);
     Ok(())
 }

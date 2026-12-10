@@ -426,14 +426,15 @@ impl Link<'_> {
 /// Records a JMAP server's rejection of the password (#1814) and, for a
 /// 401, tells the app now, so the sign-in prompt shows without waiting for
 /// the next sync, as push does (#1814 review).
-fn rejected(
+pub(super) fn rejected(
     store: &Store,
     listener: &ListenerAdapter,
     account: AccountId,
     kind: events::SyncErrorKind,
     epoch: mailcrane_store::SignInEpoch,
 ) {
-    jmap::record_rejection(store, account, kind, epoch);
+    // Not for a password replaced since (#1872 review).
+    let kind = jmap::record_rejection(store, account, kind, epoch);
     if kind == events::SyncErrorKind::SignInAgain {
         listener.on_event(events::CoreEvent::SyncError {
             account_id: account,

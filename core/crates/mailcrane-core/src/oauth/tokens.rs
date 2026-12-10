@@ -300,19 +300,38 @@ impl TokenCache {
     /// it in this process ([`TokenCache::save`]), and its cached access token
     /// is dropped. Call it **before** deleting the account's secrets, so a
     /// refresh that finishes after the removal can't put its token back.
-    /// Only this database's account (`scope`, #434).
+    /// Only this database's account (`scope`, #434). A refresh token kept
+    /// in memory (#1827) stays until [`TokenCache::removal_succeeded`]: the
+    /// tombstone already stops it being sent or written, and a removal that
+    /// fails needs it, the stored one being dead (#1872 review).
     pub fn remove_account(&self, scope: &str, account: i64) {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
         inner.tokens.remove(&key);
-        inner.unsaved.remove(&key);
         inner.removed.insert(key);
     }
 
     /// Takes back [`TokenCache::remove_account`] when the removal failed and
-    /// the account is still there, so its tokens are kept again.
+    /// the account is still there, so its tokens are kept again, with the
+    /// refresh token kept in memory, if any.
     pub fn removal_failed(&self, scope: &str, account: i64) {
         self.lock().removed.remove(&(scope.to_owned(), account));
+    }
+
+    /// The account's removal succeeded: a refresh token still kept in memory
+    /// for it (#1827) goes. The tombstone stays.
+    pub fn removal_succeeded(&self, scope: &str, account: i64) {
+        self.lock().unsaved.remove(&(scope.to_owned(), account));
+    }
+
+    /// The account's newest refresh token if it is kept in memory only
+    /// (#1827): the one to revoke when it's removed, as the stored one may
+    /// already be taken back by the provider (#1872 review).
+    pub fn unsaved_refresh_token(&self, scope: &str, account: i64) -> Option<Secret> {
+        self.lock()
+            .unsaved
+            .get(&(scope.to_owned(), account))
+            .map(|refresh| Secret::from_string(refresh.to_string()))
     }
 
     /// A usable access token for `account`: the cached one if it's good for
@@ -429,9 +448,9 @@ impl TokenCache {
             };
             match now_stored {
                 // Still the refused one: it's dead. Deleted, so the app asks
-                // once, not on every sync. (A save between this read and the
-                // delete is a sign-in racing a refusal; the store can't
-                // compare and delete in one step.)
+                // once, not on every sync. A sign-in in this process waits
+                // for this flight ([`TokenCache::save_signed_in`], #1826), so
+                // none saves between this read and the delete.
                 Some(stored) if same_secret(stored.as_bytes(), sent.as_bytes()) => {
                     self.forget(scope, account);
                     let _ = secrets.delete(&SecretKey::oauth_refresh_token(account));

@@ -229,14 +229,15 @@ impl SyncEngine {
     /// password is recorded (#1814), and the app is told now, as a sync's
     /// failure tells it, so the sign-in prompt shows without waiting for the
     /// next sync (#1814 review).
-    fn server_failed(
+    pub(super) fn server_failed(
         &self,
         store: &Store,
         account: AccountId,
         kind: events::SyncErrorKind,
         epoch: mailcrane_store::SignInEpoch,
     ) {
-        record_rejection(store, account, kind, epoch);
+        // Not for a password replaced since (#1872 review).
+        let kind = record_rejection(store, account, kind, epoch);
         if kind == events::SyncErrorKind::SignInAgain {
             let _ = self.report(account, kind);
         }

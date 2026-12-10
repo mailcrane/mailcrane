@@ -320,3 +320,63 @@ fn a_password_rejected_during_a_download_marks_the_jmap_account_for_sign_in() {
         "the app must be asked to sign in"
     );
 }
+
+/// #1820, #1872 review: a rejection of a password the user has replaced
+/// since signs nothing out, and the app isn't told to sign in again
+/// either: not by push, nor by a download.
+#[test]
+fn a_rejection_of_a_replaced_password_shows_no_sign_in_prompt() {
+    let runtime = runtime_for_fakes();
+    let server = server_with_new_password(&runtime);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = Arc::new(Collect::default());
+    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let store = Store::open(&path).expect("store");
+    // The password was read, then the user signed in again.
+    let read_before = store.sign_in_epoch(account);
+    Store::open(&path)
+        .expect("store")
+        .clear_sign_in_needed(account)
+        .expect("signed in again");
+    let adapter = ListenerAdapter(listener.clone());
+
+    engine.server_failed(
+        &store,
+        account,
+        events::SyncErrorKind::SignInAgain,
+        read_before,
+    );
+    super::prefetch::rejected(
+        &store,
+        &adapter,
+        account,
+        events::SyncErrorKind::SignInAgain,
+        read_before,
+    );
+    // What a sync reports for it (`jmap_inner`).
+    assert_eq!(
+        jmap::record_rejection(
+            &store,
+            account,
+            events::SyncErrorKind::SignInAgain,
+            read_before
+        ),
+        stored::REPLACED_CREDENTIAL
+    );
+    assert!(!signed_out(&path, account));
+    assert!(
+        !prompted(&listener, account),
+        "no prompt for a replaced password"
+    );
+
+    // A rejection of the password read now is recorded, and prompts.
+    let read_now = store.sign_in_epoch(account);
+    engine.server_failed(
+        &store,
+        account,
+        events::SyncErrorKind::SignInAgain,
+        read_now,
+    );
+    assert!(signed_out(&path, account));
+    assert!(prompted(&listener, account));
+}
