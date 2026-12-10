@@ -44,16 +44,25 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
+ * Keeps [SnoozeWorker] scheduled for the next snooze wake time (#1426): called after every snooze and
+ * unsnooze, so the message comes back at its time with the app closed, not only once it is opened.
+ */
+fun interface SnoozeWakeSchedule {
+    /** Schedules the background wake for the next wake time, or cancels it when nothing is snoozed. */
+    suspend fun reschedule()
+}
+
+/**
  * Brings snoozed messages back (M4-06) while the app runs: [MainActivity] calls [wake] when it opens
  * and every minute while it's shown. [SnoozeWorker] does the same at the next wake time when the app
- * is in the background or closed.
+ * is in the background or closed; [reschedule] keeps it scheduled (#1426).
  */
 @Singleton
 class SnoozeWaker internal constructor(
     private val core: MailboxCore,
     private val notify: suspend (List<WokenMessage>) -> List<Long>,
     private val schedule: (Long?) -> Unit,
-) {
+) : SnoozeWakeSchedule {
     @Inject
     constructor(
         @ApplicationContext context: Context,
@@ -72,6 +81,18 @@ class SnoozeWaker internal constructor(
             schedule(core.nextSnoozeWake())
         } catch (_: SnoozeFailure) {
             // The database failed; the next tick tries again.
+        }
+    }
+
+    /**
+     * Schedules [SnoozeWorker] for the next wake time without waking anything (#1426): after a snooze or
+     * unsnooze, when the app starts or leaves the screen, and when the clock or time zone changes.
+     */
+    override suspend fun reschedule() {
+        try {
+            schedule(core.nextSnoozeWake())
+        } catch (_: SnoozeFailure) {
+            // The database failed: the schedule stays as it was, and the next wake or snooze sets it again.
         }
     }
 }

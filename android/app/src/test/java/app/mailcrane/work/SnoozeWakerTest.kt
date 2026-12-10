@@ -69,8 +69,12 @@ internal class FakeSnoozes : MailboxCore {
         return leftFor(accountId)
     }
 
+    /** When set, [nextSnoozeWake] throws it. */
+    var nextFailure: SnoozeFailure? = null
+
     override suspend fun nextSnoozeWake(): Long? {
         calls += "next"
+        nextFailure?.let { throw it }
         return next
     }
 
@@ -142,6 +146,27 @@ class SnoozeWakerTest {
         posted += ids
         return ids
     }
+
+    /** #1426: the background wake follows the next wake time, and is cancelled once nothing is snoozed. */
+    @Test
+    fun rescheduleSetsTheNextWakeTimeWithoutWakingAnything() =
+        runTest {
+            core.next = 1_800_000_000
+            waker.reschedule()
+            core.next = null
+            waker.reschedule()
+            assertEquals(listOf<Long?>(1_800_000_000, null), scheduled)
+            assertEquals(listOf("next", "next"), core.calls)
+            assertEquals(emptyList<List<Long>>(), posted)
+        }
+
+    @Test
+    fun aRescheduleWhoseReadFailsLeavesTheScheduleAlone() =
+        runTest {
+            core.nextFailure = SnoozeFailure.NotFound()
+            waker.reschedule()
+            assertEquals(emptyList<Long?>(), scheduled)
+        }
 
     @Test
     fun aWakeCancelledMidCallIsNotAcknowledgedAndTheNextWakePostsIt() =

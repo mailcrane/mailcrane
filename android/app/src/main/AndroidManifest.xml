@@ -77,6 +77,17 @@
             </intent-filter>
         </receiver>
 
+        <!-- The background snooze wake is set again when the clock or time zone changes (#1426). Both
+             broadcasts are exempt from the limits on implicit broadcasts. -->
+        <receiver
+            android:name=".work.SnoozeTimeReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".sync.AlwaysOnSyncService"
             android:exported="false"
