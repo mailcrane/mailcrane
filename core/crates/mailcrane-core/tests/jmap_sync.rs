@@ -2148,7 +2148,16 @@ async fn a_delivery_before_the_first_batch_whose_state_is_kept_is_stored() {
     );
 
     // The next sync starts from the kept state: nothing is fetched twice.
+    let list_fetches = |s: &Setup| {
+        s.server
+            .api_bodies()
+            .iter()
+            .filter(|b| b.contains("blobId"))
+            .count()
+    };
+    let before = list_fetches(&s);
     j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(list_fetches(&s), before, "no email fetched again");
     assert_eq!(
         subjects(&s.store, inbox),
         ["Subject m1", "Subject m2", "Subject m3"]

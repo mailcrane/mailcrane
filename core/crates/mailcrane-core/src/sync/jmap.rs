@@ -941,7 +941,19 @@ impl<'a> JmapSyncer<'a> {
         // What the folder held before this run: rows stored below its newest
         // message filled a gap, they didn't arrive, so they don't notify (#1347, #1348).
         let mark = self.store.folder_mark(folder)?;
-        let result = self.store_into(folder, mailbox, &missing, false).await;
+        let result = match self.store_into(folder, mailbox, &missing, false).await {
+            // Before the gap acknowledgement: a row the catch-up stores below the
+            // mark filled a gap too (#1834 self-review).
+            Ok(stored)
+                if fallback
+                    && matches!(self.store.jmap_state(self.account, EMAIL), Ok(Some(_))) =>
+            {
+                self.catch_up(folder, mailbox, limit)
+                    .await
+                    .map(|more| stored.saturating_add(more))
+            }
+            other => other,
+        };
         if let Some(mark) = mark {
             // Also after a failure: a give-up makes the rows stored so far notifiable.
             let acked = self
@@ -956,10 +968,7 @@ impl<'a> JmapSyncer<'a> {
                 (_, Ok(_)) => {}
             }
         }
-        let mut stored = result?;
-        if fallback && self.store.jmap_state(self.account, EMAIL)?.is_some() {
-            stored = stored.saturating_add(self.catch_up(folder, mailbox, limit).await?);
-        }
+        let stored = result?;
         self.store.mark_folder_synced(folder)?;
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
         if let Err(e) = self.store.folder_synced_at(folder, started) {
@@ -973,8 +982,9 @@ impl<'a> JmapSyncer<'a> {
     /// `Email/changes` won't report it, but the query didn't list it. A second
     /// query, run after the state was kept, does; this stores the ids it lists
     /// that the folder doesn't hold. Anything delivered later is reported by
-    /// `Email/changes`. A failure leaves the folder unsynced, and the first
-    /// sync it runs again queries after the state too.
+    /// `Email/changes` (RFC 8620 §5.2, from the kept state). A failure leaves
+    /// the folder unsynced, and the first sync it runs again queries after the
+    /// state too. The query is `Email/query` (RFC 8621 §4.4), as in `first_sync`.
     async fn catch_up(
         &mut self,
         folder: FolderId,
