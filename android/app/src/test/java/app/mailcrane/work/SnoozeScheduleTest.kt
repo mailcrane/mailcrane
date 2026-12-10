@@ -17,8 +17,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * [SnoozeWorker.scheduleAt] under a test WorkManager (#1874 review): a schedule from outside the job for a wake
- * time already due keeps the job that waits or runs, as WorkManager may have started the app for it.
+ * [SnoozeWorker.scheduleAt] under a test WorkManager (#1874 review): each schedule replaces the waiting job, and
+ * the operation it returns completes once WorkManager has applied it.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -41,18 +41,17 @@ class SnoozeScheduleTest {
     private fun now() = System.currentTimeMillis() / 1_000
 
     @Test
-    fun aDueWakeFromOutsideKeepsTheWaitingJob() {
-        SnoozeWorker.scheduleAt(context, now() + 3_600)
+    fun aNewWakeReplacesTheWaitingJobOnceApplied() {
+        SnoozeWorker.scheduleAt(context, now() + 3_600).result.get()
         val waiting = pending().single()
-        SnoozeWorker.scheduleAt(context, now() - 5, spareDue = true)
-        assertEquals(listOf(waiting.id), pending().map { it.id })
+        SnoozeWorker.scheduleAt(context, now() - 5).result.get()
+        assertNotEquals(waiting.id, pending().single().id)
     }
 
     @Test
-    fun aLaterWakeStillReplacesTheWaitingJob() {
-        SnoozeWorker.scheduleAt(context, now() + 3_600)
-        val waiting = pending().single()
-        SnoozeWorker.scheduleAt(context, now() + 7_200, spareDue = true)
-        assertNotEquals(waiting.id, pending().single().id)
+    fun noWakeLeftCancelsTheWaitingJob() {
+        SnoozeWorker.scheduleAt(context, now() + 3_600).result.get()
+        SnoozeWorker.scheduleAt(context, null).result.get()
+        assertEquals(emptyList<WorkInfo>(), pending())
     }
 }

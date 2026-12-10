@@ -255,6 +255,59 @@ class SnoozeWakerTest {
             assertEquals(listOf<Long?>(2_000, 2_000), scheduled)
         }
 
+    /**
+     * #1874 review: a background wake whose job WorkManager stopped before it got the gate (a schedule from outside
+     * replaced it, and was applied, while it waited) wakes nothing.
+     */
+    @Test
+    fun aWorkerStoppedBeforeItStartsWakesNothing() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val result = snoozeWork(core, ::post, { scheduled += it }, gate, stopped = { true }) {}
+            assertEquals(ListenableWorker.Result.success(), result)
+            assertEquals(emptyList<String>(), core.calls)
+            SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
+            assertEquals(listOf<Long?>(2_000), scheduled)
+        }
+
+    /** #1874 review: a reschedule left to a background wake that then fails runs as the wake ends. */
+    @Test
+    fun aRescheduleLeftToAWakeThatFailsRunsAsItEnds() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val waking = CompletableDeferred<Unit>()
+            val failing =
+                object : MailboxCore by core {
+                    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> {
+                        waking.await()
+                        throw SnoozeFailure.Storage()
+                    }
+                }
+            val byWorker = mutableListOf<Long?>()
+            val worker = launch { snoozeWork(failing, ::post, { byWorker += it }, gate) {} }
+            runCurrent()
+            core.next = 900
+            SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
+            assertEquals(emptyList<Long?>(), scheduled)
+            waking.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            assertEquals(listOf<Long?>(900), byWorker)
+        }
+
+    /** #1874 review: an ended wake's late abandon leaves the next wake's window alone. */
+    @Test
+    fun anEndedWakesAbandonLeavesTheNextWakeAlone() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val first = gate.startWaking { false }!!
+            gate.endWaking(first) {}
+            gate.startWaking { false }!!
+            gate.abandonWaking(first) { scheduled += 1L }
+            SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
+            assertEquals(emptyList<Long?>(), scheduled)
+        }
+
     @Test
     fun aRescheduleWhoseReadFailsLeavesTheScheduleAlone() =
         runTest {

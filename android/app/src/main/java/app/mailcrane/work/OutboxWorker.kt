@@ -8,6 +8,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -18,6 +19,7 @@ import app.mailcrane.core.outboxAccounts
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Sends the outbox when there is a network, even with the app in the background (M2-06). Retried by
@@ -71,66 +73,104 @@ class OutboxWorker(
          * through [OutboxSender.sendAccount] under the per-account lock (#838 review), as [scheduleAt]'s jobs
          * already do beside [schedule]'s.
          *
-         * An earlier request under this name that has failed itself and waits out its back-off is replaced by
-         * a fresh one (#1874 review): it retries whenever mail is left, a message scheduled for later included,
-         * so keeping it would hold the new mail for up to hours. One that runs or is still on its first attempt
-         * is kept ([newRequestPolicy]): the running one reads the queued accounts again after each pass
-         * ([outboxWork]) and retries if any are left, so mail queued while it lives is still sent. Never a plain
-         * REPLACE (it can cancel a running send, leaving a message "sending"), nor APPEND_OR_REPLACE (an appended
-         * request waits behind a retrying one, and builds chains, #1830).
+         * An earlier request under this name that has failed itself and waits out its back-off, with its next
+         * run more than [REPLACE_MARGIN_MS] away, is replaced by a fresh one (#1874 review): it retries whenever
+         * mail is left, a message scheduled for later included, so keeping it would hold the new mail for up to
+         * hours. One that runs, is still on its first attempt, or is due within the margin is kept
+         * ([newRequestPolicy]): the running one reads the queued accounts again after each pass ([outboxWork])
+         * and retries if any are left, so mail queued while it lives is still sent. The margin keeps the replace
+         * from cancelling a request that starts between the read and the enqueue (a cancelled send can leave a
+         * message "sending"). Never a plain REPLACE, nor APPEND_OR_REPLACE (an appended request waits behind a
+         * retrying one, and builds chains, #1830).
          *
-         * Reads the request's state without blocking and enqueues once it is read. A waiting request that starts
-         * in between is still replaced: the window is only the read.
+         * Reads the state without blocking and enqueues once it is read. One decision at a time in the process:
+         * a call made while one is in flight does nothing, as the request that decision leaves (kept or fresh)
+         * sends this mail too; otherwise two calls could both replace, the second cancelling the first's fresh
+         * request as it runs.
          */
         fun scheduleNew(context: Context) {
-            val work = WorkManager.getInstance(context)
-            val infos = work.getWorkInfosForUniqueWork(NEW_NAME)
-            infos.addListener(
-                {
-                    val policy =
+            if (!deciding.compareAndSet(false, true)) return
+            try {
+                val work = WorkManager.getInstance(context)
+                val infos = work.getWorkInfosForUniqueWork(NEW_NAME)
+                infos.addListener(
+                    {
                         try {
-                            newRequestPolicy(infos.get())
-                        } catch (_: ExecutionException) {
-                            ExistingWorkPolicy.KEEP
-                        } catch (_: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            ExistingWorkPolicy.KEEP
+                            val policy =
+                                try {
+                                    newRequestPolicy(infos.get(), System.currentTimeMillis())
+                                } catch (_: ExecutionException) {
+                                    ExistingWorkPolicy.KEEP
+                                } catch (_: InterruptedException) {
+                                    Thread.currentThread().interrupt()
+                                    ExistingWorkPolicy.KEEP
+                                }
+                            // The next decision reads the state once this enqueue has landed.
+                            val result = enqueue(work, NEW_NAME, policy).result
+                            result.addListener({ deciding.set(false) }, Runnable::run)
+                        } catch (e: RuntimeException) {
+                            deciding.set(false)
+                            throw e
                         }
-                    enqueue(work, NEW_NAME, policy)
-                },
-                // On the thread that read it: enqueueing never blocks.
-                Runnable::run,
-            )
+                    },
+                    // On the thread that read it: enqueueing never blocks.
+                    Runnable::run,
+                )
+            } catch (e: RuntimeException) {
+                deciding.set(false)
+                throw e
+            }
         }
+
+        /** A [scheduleNew] decision is in flight. */
+        private val deciding = AtomicBoolean(false)
 
         private fun enqueue(
             context: Context,
             name: String,
-        ) = enqueue(WorkManager.getInstance(context), name, ExistingWorkPolicy.KEEP)
+        ) {
+            enqueue(WorkManager.getInstance(context), name, ExistingWorkPolicy.KEEP)
+        }
 
         private fun enqueue(
             work: WorkManager,
             name: String,
             policy: ExistingWorkPolicy,
-        ) {
+        ): Operation {
             val request =
                 OneTimeWorkRequestBuilder<OutboxWorker>()
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                     .build()
-            work.enqueueUniqueWork(name, policy, request)
+            return work.enqueueUniqueWork(name, policy, request)
         }
     }
 }
 
+/** How far off a backing-off request's next run must be for [OutboxWorker.scheduleNew] to replace it. */
+internal const val REPLACE_MARGIN_MS = 10_000L
+
 /**
- * How [OutboxWorker.scheduleNew] enqueues beside the requests [infos] under its name (#1874 review): REPLACE when
- * one waits out its own back-off (ENQUEUED after at least one run) and none runs; otherwise KEEP.
+ * How [OutboxWorker.scheduleNew] enqueues beside the requests [infos] under its name, at [nowMs] (#1874 review):
+ * REPLACE when one waits out its own back-off (ENQUEUED after at least one run) with its next run more than
+ * [REPLACE_MARGIN_MS] away, and none runs; otherwise KEEP.
  */
-internal fun newRequestPolicy(infos: List<WorkInfo>): ExistingWorkPolicy {
-    val backingOff = infos.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 }
-    val running = infos.any { it.state == WorkInfo.State.RUNNING }
-    return if (backingOff && !running) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+internal fun newRequestPolicy(
+    infos: List<WorkInfo>,
+    nowMs: Long,
+): ExistingWorkPolicy {
+    val backingOff =
+        infos.any {
+            it.state == WorkInfo.State.ENQUEUED &&
+                it.runAttemptCount > 0 &&
+                it.nextScheduleTimeMillis > nowMs + REPLACE_MARGIN_MS
+        }
+    val pendingSoon =
+        infos.any {
+            it.state == WorkInfo.State.RUNNING ||
+                (it.state == WorkInfo.State.ENQUEUED && it.nextScheduleTimeMillis <= nowMs + REPLACE_MARGIN_MS)
+        }
+    return if (backingOff && !pendingSoon) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
 }
 
 /** Most send passes in one run of [outboxWork]. */
@@ -174,4 +214,3 @@ internal suspend fun outboxWork(
     }
     return ListenableWorker.Result.retry()
 }
-

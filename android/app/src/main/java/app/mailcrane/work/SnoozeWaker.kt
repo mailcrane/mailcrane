@@ -19,8 +19,10 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.await
 import app.mailcrane.MainActivity
 import app.mailcrane.R
 import app.mailcrane.core.MailboxCore
@@ -34,6 +36,7 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -63,7 +66,7 @@ fun interface SnoozeWakeSchedule {
 class SnoozeWaker internal constructor(
     private val core: MailboxCore,
     private val notify: suspend (List<WokenMessage>) -> List<Long>,
-    private val schedule: (Long?) -> Unit,
+    private val schedule: suspend (Long?) -> Unit,
     private val gate: WakeScheduleGate = wakeScheduleGate,
 ) : SnoozeWakeSchedule {
     @Inject
@@ -74,7 +77,7 @@ class SnoozeWaker internal constructor(
     ) : this(
         core,
         gatedSnoozeNotices(context, settings),
-        { SnoozeWorker.scheduleAt(context, it, spareDue = true) },
+        { scheduleAndAwait(context, it) },
     )
 
     /** Wakes what's due, notifies, and schedules the background job for the next wake time. */
@@ -108,51 +111,95 @@ class SnoozeWaker internal constructor(
 }
 
 /**
+ * Schedules [SnoozeWorker] from outside the job and waits, under the gate, until WorkManager has applied it: once
+ * it returns, a job it replaced is stopped (see [WakeScheduleGate]).
+ */
+private suspend fun scheduleAndAwait(
+    context: Context,
+    wakeAt: Long?,
+) {
+    try {
+        SnoozeWorker.scheduleAt(context, wakeAt).await()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // WorkManager couldn't apply it: the schedule stays as it was, and the next wake or snooze sets it again.
+    }
+}
+
+/**
  * Orders every schedule of [SnoozeWorker] in this process (#1874 review). Each read of the next wake time runs
  * under one lock with the schedule it leads to, so an older read's schedule never lands after a newer one's
  * (WorkManager applies unique-work requests in the order they are made). While a background wake runs, from
  * [startWaking] to its own schedule in [endWaking], the foreground wake and [SnoozeWaker.reschedule] leave the
  * schedule to it: a replace would cancel it part-way (between its notices and their ack, or mid-replay), and its
  * own read, under the lock, comes after any snooze whose schedule was skipped.
+ *
+ * A schedule from outside waits, under the lock, until WorkManager has applied it, which stops a job it replaced.
+ * A job that WorkManager had started but that hadn't reached [startWaking] yet finds itself stopped there and
+ * wakes nothing; the request that replaced it wakes instead.
  */
 internal class WakeScheduleGate {
     private val lock = Mutex()
 
-    /** A background wake runs. Read and written under [lock] only. */
-    private var waking = false
+    /** The background wake that runs, if any. Read and written under [lock] only. */
+    private var owner: Any? = null
+
+    /** A schedule was left to [owner]. Read and written under [lock] only. */
+    private var skipped = false
 
     /** Runs [block] (a read and a schedule) under the lock, unless a background wake runs. */
     suspend fun unlessWaking(block: suspend () -> Unit) =
         lock.withLock {
-            if (!waking) block()
+            if (owner == null) block() else skipped = true
         }
 
     /**
-     * A background wake starts. False when its job was cancelled already (a schedule replaced it before it got
-     * here): it must not wake then, as the request that replaced it does.
+     * A background wake starts: returns its token, or null when its job was cancelled or stopped already ([stopped];
+     * a schedule replaced it before it got here). It must not wake then.
      */
-    suspend fun startWaking(): Boolean =
+    suspend fun startWaking(stopped: () -> Boolean): Any? =
         lock.withLock {
-            if (!currentCoroutineContext().isActive) return@withLock false
-            waking = true
-            true
-        }
-
-    /** The background wake's own schedule, [block], under the lock; the wake has ended once it returns or throws. */
-    suspend fun endWaking(block: suspend () -> Unit) =
-        lock.withLock {
-            try {
-                block()
-            } finally {
-                waking = false
+            if (!currentCoroutineContext().isActive || stopped()) return@withLock null
+            Any().also {
+                owner = it
+                skipped = false
             }
         }
 
-    /** The background wake ended without its schedule (it failed or was cancelled). Never cancelled itself. */
-    suspend fun abandonWaking() =
-        withContext(NonCancellable) {
-            lock.withLock { waking = false }
+    /** The wake [token]'s own schedule, [block], under the lock; the wake has ended once it returns or throws. */
+    suspend fun endWaking(
+        token: Any,
+        block: suspend () -> Unit,
+    ) = lock.withLock {
+        try {
+            block()
+        } finally {
+            if (owner === token) {
+                owner = null
+                skipped = false
+            }
         }
+    }
+
+    /**
+     * The wake [token] ended without its schedule (it failed or was stopped); a no-op once [endWaking] ran. If a
+     * schedule was left to it meanwhile, [reschedule] runs it now, so that snooze isn't held until a retry. Never
+     * cancelled itself.
+     */
+    suspend fun abandonWaking(
+        token: Any,
+        reschedule: suspend () -> Unit,
+    ) = withContext(NonCancellable) {
+        lock.withLock {
+            if (owner !== token) return@withLock
+            owner = null
+            if (skipped) {
+                skipped = false
+                reschedule()
+            }
+        }
+    }
 }
 
 /** The process's one [WakeScheduleGate]: [SnoozeWaker] and [SnoozeWorker] share it. */
@@ -242,17 +289,18 @@ internal suspend fun wakeInBackground(
  * retry (#1470). Retries itself only when the database failed, before anything was scheduled.
  *
  * Runs inside [gate]'s waking window (#1874 review), so no other schedule cancels it part-way and its final
- * read of the next wake time sees every snooze made meanwhile. A job cancelled before it starts waking ends
- * at once: the request that replaced it wakes instead.
+ * read of the next wake time sees every snooze made meanwhile. A job cancelled or [stopped] before it starts
+ * waking ends at once: the request that replaced it wakes instead.
  */
 internal suspend fun snoozeWork(
     core: MailboxCore,
     notify: suspend (List<WokenMessage>) -> List<Long>,
     schedule: (Long?) -> Unit,
     gate: WakeScheduleGate = wakeScheduleGate,
+    stopped: () -> Boolean = { false },
     replayLater: () -> Unit,
 ): ListenableWorker.Result {
-    if (!gate.startWaking()) return ListenableWorker.Result.success()
+    val token = gate.startWaking(stopped) ?: return ListenableWorker.Result.success()
     return try {
         val left =
             wakeInBackground(
@@ -262,7 +310,7 @@ internal suspend fun snoozeWork(
                 ack = core::ackWokenSnoozes,
                 replay = core::replayActionsNow,
             )
-        gate.endWaking {
+        gate.endWaking(token) {
             // Before the schedule: it may cancel this job, and the code after it with it.
             if (left > 0u) replayLater()
             schedule(core.nextSnoozeWake())
@@ -271,7 +319,13 @@ internal suspend fun snoozeWork(
     } catch (_: SnoozeFailure) {
         ListenableWorker.Result.retry()
     } finally {
-        gate.abandonWaking()
+        gate.abandonWaking(token) {
+            try {
+                schedule(core.nextSnoozeWake())
+            } catch (_: SnoozeFailure) {
+                // The database failed: this job's retry, or the next wake or snooze, sets it.
+            }
+        }
     }
 }
 
@@ -352,6 +406,7 @@ class SnoozeWorker(
                 deps.mailbox(),
                 gatedSnoozeNotices(applicationContext, deps.settings()),
                 { scheduleAt(applicationContext, it) },
+                stopped = { isStopped },
                 replayLater = { SnoozeReplayWorker.enqueue(applicationContext) },
             )
         }
@@ -361,29 +416,21 @@ class SnoozeWorker(
 
         /**
          * Runs the job at [wakeAt] (Unix seconds), replacing an earlier schedule; null cancels it. Not an
-         * exact alarm (that needs a special permission): Android may run it a little late.
-         *
-         * With [spareDue], a [wakeAt] already due keeps a job that waits or runs (#1874 review): that job is due
-         * too, or starting (WorkManager may have started the app for it, and the app's start reschedules), and
-         * replacing it could cancel it part-way. The job's own schedule always replaces: it runs under this name.
+         * exact alarm (that needs a special permission): Android may run it a little late. From outside the job,
+         * only through [WakeScheduleGate], awaiting the operation it returns.
          */
         fun scheduleAt(
             context: Context,
             wakeAt: Long?,
-            spareDue: Boolean = false,
-        ) {
+        ): Operation {
             val work = WorkManager.getInstance(context)
-            if (wakeAt == null) {
-                work.cancelUniqueWork(NAME)
-                return
-            }
+            if (wakeAt == null) return work.cancelUniqueWork(NAME)
             val delayMs = (wakeAt * 1_000 - System.currentTimeMillis()).coerceAtLeast(0)
             val request =
                 OneTimeWorkRequestBuilder<SnoozeWorker>()
                     .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
                     .build()
-            val policy = if (spareDue && delayMs == 0L) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE
-            work.enqueueUniqueWork(NAME, policy, request)
+            return work.enqueueUniqueWork(NAME, ExistingWorkPolicy.REPLACE, request)
         }
     }
 }

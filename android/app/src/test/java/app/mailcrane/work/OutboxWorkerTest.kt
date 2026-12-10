@@ -207,22 +207,37 @@ class OutboxWorkerTest {
         assertEquals(WorkInfo.State.ENQUEUED, waiting.state)
     }
 
-    /** A running request, or one still on its first attempt, is kept: replacing a running one cancels a send. */
+    /**
+     * A running request, one still on its first attempt, or one due within the margin is kept: replacing a request
+     * that runs, or may start before the replace lands, cancels a send.
+     */
     @Test
-    fun onlyARequestWaitingOutItsBackOffIsReplaced() {
+    fun onlyARequestWaitingOutItsBackOffWellAheadIsReplaced() {
+        val now = 1_000_000L
+        val later = now + REPLACE_MARGIN_MS + 1
+        val soon = now + REPLACE_MARGIN_MS
+
         fun info(
             state: WorkInfo.State,
             attempts: Int,
-        ) = WorkInfo(UUID.randomUUID(), state, emptySet(), runAttemptCount = attempts)
-        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(emptyList()))
-        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 0))))
-        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.RUNNING, 3))))
-        assertEquals(ExistingWorkPolicy.REPLACE, newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 1))))
+            next: Long = later,
+        ) = WorkInfo(
+            UUID.randomUUID(),
+            state,
+            emptySet(),
+            runAttemptCount = attempts,
+            nextScheduleTimeMillis = next,
+        )
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(emptyList(), now))
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 0, now)), now))
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.RUNNING, 3)), now))
+        assertEquals(ExistingWorkPolicy.REPLACE, newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 1)), now))
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 1, soon)), now))
         assertEquals(
             ExistingWorkPolicy.KEEP,
-            newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 1), info(WorkInfo.State.RUNNING, 0))),
+            newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 1), info(WorkInfo.State.RUNNING, 0)), now),
         )
         // A finished request is no reason to replace: KEEP enqueues afresh anyway.
-        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.FAILED, 4))))
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.FAILED, 4)), now))
     }
 }
