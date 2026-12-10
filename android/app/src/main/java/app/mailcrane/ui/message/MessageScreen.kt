@@ -1058,7 +1058,8 @@ private fun PlainBody(
     SelectionContainer {
         Text(
             text = annotated,
-            style = MaterialTheme.typography.bodyLarge,
+            // Each paragraph takes its direction from its own first strong character, not the device's (#1344).
+            style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
             modifier = Modifier.padding(16.dp).testTag(tag),
         )
     }

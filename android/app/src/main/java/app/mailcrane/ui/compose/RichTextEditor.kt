@@ -8,6 +8,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -39,6 +40,7 @@ import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.components.tabMovesFocus
@@ -177,6 +179,8 @@ internal fun RichBodyField(
         },
         enabled = enabled,
         minLines = 8,
+        // What's typed takes its direction from its own first strong character, paragraph by paragraph (#1344).
+        textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content),
         placeholder = { Text(stringResource(R.string.compose_body)) },
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         visualTransformation =
