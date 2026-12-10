@@ -5,6 +5,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -39,6 +40,12 @@ class AccountHomeTest {
     /** Not observed: the account a recreated app opens on, read only by the composition after a restore. */
     private var recreatedOn: Long? = null
 
+    /** Not observed: the recreated app is still reading its accounts, so no account is shown yet. */
+    private var recreatedLoading = false
+
+    /** Bumped to recompose the host after a change to one of the unobserved fields above. */
+    private var redraws by mutableIntStateOf(0)
+
     private fun show() {
         compose.setContent { Host() }
     }
@@ -48,14 +55,18 @@ class AccountHomeTest {
     private fun Host() {
         // Read first, always: behind `?:` it isn't read while [recreatedOn] is set, so a switch wouldn't recompose.
         val shown = account
-        val id = recreatedOn ?: shown
-        val states = rememberAccountHomeStates(id)
+        // A recreated app's accounts model has no account until it has read them (`AccountsState.currentId`).
+        // [redraws] is read here only so that bumping it recomposes the host.
+        val known = redraws >= 0 && !recreatedLoading
+        val id = if (known) recreatedOn ?: shown else null
+        val states = rememberAccountHomeStates(id, known)
         accountAdded = {
             id?.let(states::removeState)
             adding = false
         }
         when {
             adding -> Text("Add account")
+            !known -> Text("Loading")
             id != null -> AccountHome(states, id) { Home(id) }
             else -> Text("Welcome")
         }
@@ -143,5 +154,35 @@ class AccountHomeTest {
         // The first account, switched to later, doesn't open on the Settings page saved before.
         account = 1L
         compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun recreatedOnTheSameAccountKeepsAddAccountsWayBack() {
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent { Host() }
+        openSettings(1)
+        adding = true
+        compose.onNodeWithText("Add account").assertIsDisplayed()
+        // Recreated with Add account open: the first frames have no account until the accounts are read.
+        recreatedLoading = true
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText("Add account").assertIsDisplayed()
+        recreatedLoading = false
+        adding = false
+        compose.onNodeWithText("Settings of 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun recreatedOnTheSameAccountKeepsItsOpenSettings() {
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent { Host() }
+        openSettings(1)
+        recreatedLoading = true
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText("Loading").assertIsDisplayed()
+        // The accounts are read: the same account, on the page it was on.
+        recreatedLoading = false
+        redraws++
+        compose.onNodeWithText("Settings of 1").assertIsDisplayed()
     }
 }

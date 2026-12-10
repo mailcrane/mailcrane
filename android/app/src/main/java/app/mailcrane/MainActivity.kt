@@ -264,7 +264,7 @@ class MainActivity : FragmentActivity() {
         }
         val id = accounts.currentId
         // Kept while Add account replaces the home, so Back lands on the Settings page it was opened from (#1878).
-        val homeStates = rememberAccountHomeStates(id)
+        val homeStates = rememberAccountHomeStates(id, known = accounts.accounts != null)
         NotificationPermissionPrompt(hasAccount = id != null)
         when {
             addingAccount -> {
