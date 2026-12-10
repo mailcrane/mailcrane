@@ -401,17 +401,11 @@ class ConversationViewModel
                     val forGood = deletesForGood(message)
                     _undo.update { it.copy(inFlight = it.inFlight - 1) }
                     when {
-                        // Closed meanwhile: the list says it, as for a refused swipe (#815).
-                        forGood == null ->
-                            if (closed) {
-                                handOff.notice(R.string.action_not_applied, message.accountId, clock.now())
-                            } else {
-                                notices.post(R.string.action_not_applied)
-                            }
+                        forGood == null -> notApplied(message)
                         // Closed while the core was asked: nothing deleted, and no question at a later open (#1088).
-                        // A Delete with Undo still runs, and its Undo reaches the list (#815).
                         forGood && closed -> {}
                         forGood -> _confirmForGood.value = message
+                        // Runs even once closed: its Undo reaches the list (#815).
                         else ->
                             run(
                                 message.id,
@@ -422,6 +416,15 @@ class ConversationViewModel
                             ).join()
                     }
                 }.invokeOnCompletion { acting -= message.id }
+        }
+
+        /** The core couldn't say: on the screen, or on the list once closed, as for a refused swipe (#815). */
+        private fun notApplied(message: MessageSummary) {
+            if (closed) {
+                handOff.notice(R.string.action_not_applied, message.accountId, clock.now())
+            } else {
+                notices.post(R.string.action_not_applied)
+            }
         }
 
         /** Whether deleting [message] now would be for good (it's in Trash), or null if the core couldn't say. */
@@ -444,7 +447,7 @@ class ConversationViewModel
                 val forGood = deletesForGood(message)
                 _undo.update { it.copy(inFlight = it.inFlight - 1) }
                 if (forGood == null) {
-                    notices.post(R.string.action_not_applied)
+                    notApplied(message)
                 } else {
                     run(message.id, message.accountId, MessageAction.Delete, undoable = !forGood, SwipeAction.DELETE)
                 }
