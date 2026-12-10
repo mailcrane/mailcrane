@@ -159,6 +159,58 @@ class SnoozeWorkManagerTest {
         assertEquals(emptyList<WorkInfo>(), infos(REPLAY))
     }
 
+    /** Meets the network for the replay request that can run now (the first not yet finished). */
+    private fun runReplay(): WorkInfo {
+        val next =
+            infos(REPLAY).firstOrNull { it.state == WorkInfo.State.ENQUEUED }
+                ?: throw AssertionError("no replay request is waiting")
+        driver.setAllConstraintsMet(next.id)
+        return infos(REPLAY).single { it.id == next.id }
+    }
+
+    @Test
+    fun aWakeAfterTheRunningReplaysLastReadIsStillReplayed() {
+        // #1809 review: account 2's wake fails its move back after the running job's last read of the
+        // account list, and asks for the job. KEEP dropped that request, as the running job counted.
+        core.serverWork = listOf(1L)
+        core.afterRead = { read ->
+            if (read == 2) {
+                core.serverWork = listOf(2L)
+                SnoozeReplayWorker.enqueue(context)
+            }
+        }
+        SnoozeReplayWorker.enqueue(context)
+        assertEquals(WorkInfo.State.SUCCEEDED, runReplay().state)
+        assertEquals(listOf("replay 1"), core.calls.filter { it.startsWith("replay") })
+
+        // The wake's own request, appended, replays account 2.
+        assertEquals(WorkInfo.State.SUCCEEDED, runReplay().state)
+        assertEquals(listOf("replay 1", "replay 2"), core.calls.filter { it.startsWith("replay") })
+    }
+
+    @Test
+    fun aNewWakeGetsAttemptsOfItsOwnWhileASpentRequestWaits() {
+        // #1809 review: account 1 can't sync (signed out), so its request has spent all but one run
+        // when account 2's move back fails. Under KEEP account 2 had that one run left, then nothing.
+        core.serverWork = listOf(1L)
+        core.leftFor = { 1u }
+        SnoozeReplayWorker.enqueue(context)
+        repeat(SNOOZE_REPLAY_ATTEMPTS - 1) { runReplay() }
+        val spent = infos(REPLAY).single()
+        assertEquals(WorkInfo.State.ENQUEUED, spent.state)
+        assertEquals(SNOOZE_REPLAY_ATTEMPTS - 1, spent.runAttemptCount)
+
+        core.serverWork = listOf(1L, 2L)
+        SnoozeReplayWorker.enqueue(context)
+        // The spent request's last run gives up...
+        assertEquals(WorkInfo.State.SUCCEEDED, runReplay().state)
+        // ...and the new one starts its count from 0, so it retries instead of giving up after one run.
+        val fresh = runReplay()
+        assertNotEquals(spent.id, fresh.id)
+        assertEquals(WorkInfo.State.ENQUEUED, fresh.state)
+        assertEquals(1, fresh.runAttemptCount)
+    }
+
     private companion object {
         const val WAKE = "snooze-wake"
         const val REPLAY = "snooze-replay"

@@ -133,7 +133,8 @@ internal suspend fun notifyAndAck(
 
 /**
  * [SnoozeWorker]'s work: wakes with [wake], notifies and acknowledges, then replays each woken
- * account with [replay]. Returns how many actions are left to retry. @throws SnoozeFailure
+ * account with [replay]. Returns how many actions are left to retry, at most [UInt.MAX_VALUE]: the sum
+ * saturates, so it never wraps round to 0 and skips the replay job (#1809 review). @throws SnoozeFailure
  */
 internal suspend fun wakeInBackground(
     wake: suspend () -> List<WokenMessage>,
@@ -144,7 +145,8 @@ internal suspend fun wakeInBackground(
     val woken = wakeNotifyAndAck(wake, notify, ack)
     var left = 0u
     for (account in woken.map { it.accountId }.distinct()) {
-        left += replay(account)
+        val more = replay(account)
+        left = if (more > UInt.MAX_VALUE - left) UInt.MAX_VALUE else left + more
     }
     return left
 }
@@ -185,7 +187,9 @@ internal const val SNOOZE_REPLAY_PASSES = 3
 
 /**
  * How many runs [SnoozeReplayWorker] makes before it stops retrying (#1470 review): with its 30 s
- * exponential back-off, about two hours of runs while the network is up. An account that can't sync
+ * exponential back-off (30 s, 1, 2, 4, 8, 16 and 32 minutes between them), about an hour of runs while
+ * the network is up. Each request counts its own runs: a wake that asks for the job while one waits
+ * appends a fresh request with its own count (#1809 review). An account that can't sync
  * for good (signed out, say) would otherwise keep it retrying for ever; the next sync or snooze wake
  * replays what is left.
  */
@@ -197,9 +201,10 @@ internal const val SNOOZE_REPLAY_ATTEMPTS = 8
  * while actions are left or the database failed, until run [attempt] (from 0) is the last of
  * [SNOOZE_REPLAY_ATTEMPTS]. Never schedules a wake, so nothing cancels it from inside.
  *
- * Reads the account list again after each pass and replays the accounts that joined it: a wake
- * during this run asks for the job too, and KEEP drops that request while this run goes on (#1470
- * review).
+ * Reads the account list again after each pass and replays the accounts that joined it. If accounts
+ * are still unreplayed after the last pass, the run retries rather than succeeding with a move back
+ * left (#1809 review); a wake during this run also appends a request of its own (see
+ * [SnoozeReplayWorker.enqueue]).
  */
 internal suspend fun snoozeReplayWork(
     core: MailboxCore,
@@ -207,19 +212,21 @@ internal suspend fun snoozeReplayWork(
 ): ListenableWorker.Result {
     val done =
         try {
-            var left = 0u
+            // A Boolean, not a sum: adding the counts could wrap a UInt round to 0 (#1809 review).
+            var anyLeft = false
             val replayed = mutableSetOf<Long>()
             var passes = 0
-            while (passes < SNOOZE_REPLAY_PASSES) {
-                val fresh = core.accountsWithServerWork().filterNot { it in replayed }
-                if (fresh.isEmpty()) break
+            var fresh = core.accountsWithServerWork()
+            while (fresh.isNotEmpty() && passes < SNOOZE_REPLAY_PASSES) {
                 for (account in fresh) {
-                    left += core.replayActionsNow(account)
+                    if (core.replayActionsNow(account) > 0u) anyLeft = true
                     replayed += account
                 }
                 passes++
+                fresh = core.accountsWithServerWork().filterNot { it in replayed }
             }
-            left == 0u
+            // Accounts that joined during the last pass weren't replayed: not done.
+            !anyLeft && fresh.isEmpty()
         } catch (_: SnoozeFailure) {
             false
         }
@@ -299,8 +306,12 @@ class SnoozeReplayWorker(
         private const val NAME = "snooze-replay"
 
         /**
-         * Runs the job once the network is up. One already waiting is kept, not replaced, so its back-off
-         * carries on; it replays every account with work left, this wake's too.
+         * Runs the job once the network is up. A request already waiting or running is kept, so its
+         * back-off carries on, and this one is appended after it (#1809 review): KEEP would drop it, so
+         * a wake whose move back failed after the running job's last read was never replayed, and its
+         * account inherited the waiting request's spent attempts. The appended request replays every
+         * account with work left, with [SNOOZE_REPLAY_ATTEMPTS] runs of its own; with nothing left it
+         * ends at once.
          */
         fun enqueue(context: Context) {
             val request =
@@ -308,7 +319,7 @@ class SnoozeReplayWorker(
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                     .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.KEEP, request)
+            WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         }
     }
 }

@@ -74,10 +74,15 @@ internal class FakeSnoozes : MailboxCore {
         return next
     }
 
+    /** Runs after [accountsWithServerWork] has read its answer, with the read's number (from 1). */
+    var afterRead: (Int) -> Unit = {}
+
     override suspend fun accountsWithServerWork(): List<Long> {
         calls += "accounts with server work"
         serverWorkFailure?.let { throw it }
-        return serverWork
+        val read = serverWork
+        afterRead(calls.count { it == "accounts with server work" })
+        return read
     }
 
     override val events = MutableSharedFlow<CoreEvent>()
@@ -344,17 +349,35 @@ class SnoozeWakerTest {
         }
 
     @Test
-    fun oneRunMakesAtMostItsPassesOverTheAccountList() =
+    fun oneRunMakesAtMostItsPassesOverTheAccountListAndRetriesForAnAccountLeft() =
         runTest {
-            // Each replay adds an account: the run still ends.
+            // Each replay adds an account: the run still ends, and account 4, which joined during the
+            // last pass, isn't dropped with a success (#1809 review).
             core.serverWork = listOf(1L)
             core.leftFor = {
                 core.serverWork = core.serverWork + (it + 1)
                 0u
             }
-            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core))
-            assertEquals(SNOOZE_REPLAY_PASSES, core.calls.count { it == "accounts with server work" })
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
+            assertEquals(SNOOZE_REPLAY_PASSES + 1, core.calls.count { it == "accounts with server work" })
             assertEquals(listOf("replay 1", "replay 2", "replay 3"), core.calls.filter { it.startsWith("replay") })
+        }
+
+    @Test
+    fun countsLeftThatWouldWrapRoundStillRetry() =
+        runTest {
+            // #1809 review: UInt.MAX_VALUE (the core's capped count) plus 1 is 0 as a sum.
+            core.serverWork = listOf(1L, 2L)
+            core.leftFor = { if (it == 1L) UInt.MAX_VALUE else 1u }
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
+            val left =
+                wakeInBackground(
+                    wake = { listOf(WokenMessage(1, 11, "a", "b", 1), WokenMessage(2, 12, "a", "b", 2)) },
+                    notify = { woken -> woken.map { it.noticeId } },
+                    ack = {},
+                    replay = core::replayActionsNow,
+                )
+            assertEquals(UInt.MAX_VALUE, left)
         }
 
     @Test
