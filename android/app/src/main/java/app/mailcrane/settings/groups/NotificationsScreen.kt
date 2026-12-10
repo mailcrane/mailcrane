@@ -16,6 +16,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.settings.Chevron
 import app.mailcrane.settings.SectionHeading
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.accountName
@@ -79,6 +80,8 @@ internal fun AccountNotificationRows(accounts: List<AccountSummary>) {
                     } else {
                         null
                     },
+                // It opens the phone's settings for the account, as every row that opens a screen shows (#1283).
+                trailingContent = { Chevron() },
                 modifier =
                     Modifier
                         .heightIn(min = 48.dp)

@@ -6,13 +6,10 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,10 +34,10 @@ import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.settings.AppearanceSettings
 import app.mailcrane.settings.DEFAULT_UNDO_SEND_SECONDS
+import app.mailcrane.settings.SettingsList
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SwipeSettings
 import app.mailcrane.ui.components.MailcraneTopBar
-import app.mailcrane.ui.components.tapThroughFling
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -124,10 +121,8 @@ internal fun GroupScaffold(
     ) { padding ->
         val scroll = rememberScrollState()
         CompositionLocalProvider(LocalGroupScroll provides scroll) {
-            Column(
-                Modifier.fillMaxSize().padding(padding).verticalScroll(scroll, flingBehavior = tapThroughFling()),
-                content = content,
-            )
+            // As wide as the top level's, centred on a wide screen (#1283).
+            SettingsList(padding, scroll, content = content)
         }
     }
 }

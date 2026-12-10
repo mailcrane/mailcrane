@@ -18,8 +18,6 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
@@ -58,12 +56,7 @@ internal fun SwipePreviewSection(swipe: SwipeSettings) {
     val subject = stringResource(R.string.swipe_preview_subject)
     val sample = remember(sender, subject, now) { sampleMessage(sender, subject, now) }
     Column(Modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.swipe_preview_heading),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
+        SectionHeading(R.string.swipe_preview_heading)
         Text(
             text = stringResource(R.string.swipe_preview_hint),
             style = MaterialTheme.typography.bodyMedium,
