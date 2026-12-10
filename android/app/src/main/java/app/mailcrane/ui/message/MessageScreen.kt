@@ -58,6 +58,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -118,6 +119,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.mailcrane.R
+import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.InlinePart
@@ -175,8 +177,13 @@ fun MessageScreen(
     onOpenFolder: (Long) -> Unit = {},
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
-    /** The account's address, named in the unsubscribe confirm (#1057). */
-    accountLabel: String? = null,
+    /**
+     * Every account: the open message's own is looked up here by its id (#1785), to send its unsubscribe email
+     * from and name in the confirm.
+     */
+    accounts: List<AccountSummary> = emptyList(),
+    /** Reads another account's folders (#1786), for Move on a message of that account. */
+    foldersOf: suspend (Long) -> List<FolderSummary> = { emptyList() },
     onCreateRule: ((String) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -196,9 +203,8 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    // An unsubscribe email the dialog can send straight away (#1057): only from an account this mailbox knows the
-    // message is in; otherwise the dialog's Unsubscribe opens compose as before, where the From can be chosen (in
-    // All inboxes it may be another account's message, #1089 self-review).
+    // An unsubscribe email the dialog can send straight away (#1057): only from the message's own account, never
+    // the screen's (#1785); when that isn't known, the dialog's Unsubscribe opens compose as before.
     val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
     val unsubscribeSending by unsubscriber.sending.collectAsStateWithLifecycle()
     val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
@@ -214,27 +220,28 @@ fun MessageScreen(
     LaunchedEffect(open?.message?.id, unsubscribeSent) {
         open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
     }
-    val mailto = open?.unsubscribe?.mailto
-    val body = mailto?.body.orEmpty()
     val unsubscribeEmail =
-        if (mailto != null &&
-            accountLabel != null &&
-            body.length <= MAX_DIRECT_BODY &&
-            folders.any { it.id == open.message.folderId }
-        ) {
-            // A blank subject is sent and shown as "unsubscribe" (#1089 review).
-            val subject = mailto.subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
-            val prefill = ComposePrefill(mailto.address, subject, body)
+        open?.let { ready ->
+            val mailto = ready.unsubscribe?.mailto ?: return@let null
+            val direct = directUnsubscribeFor(ready.message, mailto, accounts) ?: return@let null
             UnsubscribeEmail(
-                from = accountLabel,
-                subject = prefill.subject,
-                body = body,
-                onSend = { unsubscriber.send(open.message.id, accountId, prefill) },
-                onEdit = { composeTo(prefill) },
+                from = direct.from,
+                subject = direct.prefill.subject,
+                body = direct.prefill.body,
+                onSend = { unsubscriber.send(ready.message.id, direct.accountId, direct.prefill) },
+                onEdit = { composeTo(direct.prefill) },
             )
-        } else {
-            null
         }
+    // The compose fallback starts From the message's account too, when it's known (#1785).
+    val unsubscribeFrom by rememberUpdatedState(open?.let { knownAccountOf(it.message, accounts) }?.id)
+    // Move offers the message's own account's folders (#1786), read for a message of another account; another
+    // account's list is never kept for the next message.
+    val messageAccount = open?.message?.accountId ?: 0L
+    val ownFolders by produceState<List<FolderSummary>?>(null, messageAccount, accountId) {
+        value = null
+        if (messageAccount > 0 && messageAccount != accountId) value = foldersOf(messageAccount)
+    }
+    val messageFolders = open?.let { moveFoldersFor(it.message, accountId, folders, ownFolders) } ?: folders
 
     // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
     val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
@@ -284,7 +291,7 @@ fun MessageScreen(
                         },
                     ),
                 )
-            is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
+            is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill.copy(accountId = unsubscribeFrom))
             is MessageEffect.OpenAttachment ->
                 if (!openAttachment(context, effect.file, effect.mimeType)) {
                     snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
@@ -415,7 +422,7 @@ fun MessageScreen(
             createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))
         },
         snackbar = snackbar,
-        folders = folders,
+        folders = messageFolders,
         onOpenFolder = onOpenFolder,
         onReply = { kind ->
             val ready = state as? MessageState.Ready ?: return@MessageContent
@@ -1492,9 +1499,6 @@ internal fun labelsFit(
     }
     return total <= maxWidth
 }
-
-/** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
-private const val MAX_DIRECT_BODY = 200
 
 /** Failures where the message isn't where it was: Back comes first (#748, #979). */
 private val GONE_KINDS =
