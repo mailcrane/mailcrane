@@ -32,6 +32,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.mailcrane.R
@@ -64,12 +67,12 @@ fun SafeWebView(
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
     val currentOpenLink by rememberUpdatedState(onOpenLink)
-    // The renderer died (#1802): the dead view leaves the composition, so it's destroyed and never used again, and
-    // a notice with Retry takes its place. Retry makes a new web view for the same HTML; each view has its own state,
-    // so the body and the quoted text each recover. Kept for the HTML shown, across a rotation.
+    // The renderer died (#1802): the dead view leaves the composition, so it's destroyed and never used again. After a
+    // crash a notice with Retry takes its place; when the system only stopped it to free memory, a new view loads the
+    // same HTML at once. Retry makes a new web view for the same HTML. Kept for the HTML shown, across a rotation.
     var gone by rememberSaveable(html) { mutableStateOf(false) }
     var attempt by rememberSaveable(html) { mutableIntStateOf(0) }
-    val markGone by rememberUpdatedState { gone = true }
+    val onGone by rememberUpdatedState { crashed: Boolean -> if (crashed) gone = true else attempt++ }
     if (gone) {
         RenderGoneNotice(
             modifier = modifier,
@@ -80,7 +83,8 @@ fun SafeWebView(
         )
         return
     }
-    key(attempt) {
+    // Keyed on the HTML too: new HTML arriving just after the renderer died never reaches the dead view.
+    key(html, attempt) {
         AndroidView(
             modifier = modifier,
             factory = { context ->
@@ -94,7 +98,7 @@ fun SafeWebView(
                         SafeWebViewClient(
                             inlinePart = { currentInlinePart(it) },
                             onOpenLink = { currentOpenLink(it) },
-                            onRenderGone = { markGone() },
+                            onRenderGone = { _, crashed -> onGone(crashed) },
                         )
                 }
             },
@@ -134,7 +138,8 @@ private fun RenderGoneNotice(
         shape = MaterialTheme.shapes.medium,
     ) {
         Column(
-            Modifier.padding(16.dp).testTag("message-html-gone"),
+            // Polite: TalkBack says the body was replaced, rather than it vanishing silently.
+            Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite }.testTag("message-html-gone"),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(stringResource(R.string.message_render_gone), style = MaterialTheme.typography.bodyMedium)
@@ -206,12 +211,13 @@ fun lockDown(
 /**
  * Serves `mailcrane-cid:` images, blocks every other request unless remote content is allowed
  * (then only `https:`), and never navigates: tapped links go to [onOpenLink]. A dead renderer goes to
- * [onRenderGone] (#1802).
+ * [onRenderGone] (#1802), with whether it crashed (else the system stopped it to free memory); no default, so every
+ * user of the client drops the dead view.
  */
 open class SafeWebViewClient(
     private val inlinePart: (contentId: String) -> InlinePart?,
     private val onOpenLink: (Uri) -> Unit,
-    private val onRenderGone: (WebView) -> Unit = {},
+    private val onRenderGone: (view: WebView, crashed: Boolean) -> Unit,
 ) : WebViewClient() {
     /** Read on the web view's background thread. */
     @Volatile var allowRemote: Boolean = false
@@ -225,7 +231,8 @@ open class SafeWebViewClient(
         view: WebView,
         detail: RenderProcessGoneDetail?,
     ): Boolean {
-        onRenderGone(view)
+        // No detail (never on a device, API 26+): taken for a crash, so a broken message isn't loaded again by itself.
+        onRenderGone(view, detail?.didCrash() ?: true)
         return true
     }
 
