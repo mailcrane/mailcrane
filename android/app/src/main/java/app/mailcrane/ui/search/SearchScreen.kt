@@ -291,7 +291,9 @@ class SearchViewModel
         private fun checkServer() {
             if (everyAccount) return
             val folder = folderId
-            checking?.cancel()
+            // The new check is in place before the last one is cancelled: a search waiting on that one resumes
+            // when it is, and must find this one to wait for (#1390 review).
+            val last = checking
             checking =
                 viewModelScope.launch {
                     val can =
@@ -302,19 +304,22 @@ class SearchViewModel
                         }
                     if (folder == folderId) _state.update { it.copy(canSearchServer = can) }
                 }
+            last?.cancel()
         }
 
         /**
          * Search is opened from [folder] now (#1390): the model is kept per account, as its query and results
          * are, and follows the folder the screen shows. The server is asked about the new folder: the last
-         * folder's server matches are dropped, a server search for it in flight is ignored when it answers, and
-         * whether there is a server to ask is checked again. The shown query is searched locally again, as the
-         * results are for the whole account, so a local match the server also found and the drafts listed with
-         * the results come out right (#1390 self-review). Ignored when it would cross between the Unified Inbox
-         * and an account, which have models of their own.
+         * folder's server matches leave the results at once (#1390 review), a server search for it in flight is
+         * ignored when it answers, and whether there is a server to ask is checked again. The shown query is
+         * searched locally again, as the results are for the whole account, so a local match the server also
+         * found comes back and the drafts listed with the results come out right (#1390 self-review). Ignored
+         * when it would cross between the Unified Inbox and an account, which have models of their own.
+         *
+         * Returns whether it searched again, so the screen coming back doesn't search a second time.
          */
-        fun showFolder(folder: Long) {
-            if (folder == folderId || (folder == UNIFIED_FOLDER_ID) != everyAccount) return
+        fun showFolder(folder: Long): Boolean {
+            if (folder == folderId || (folder == UNIFIED_FOLDER_ID) != everyAccount) return false
             folderId = folder
             _state.update {
                 it.copy(
@@ -322,11 +327,14 @@ class SearchViewModel
                     searchingServer = false,
                     serverSearched = false,
                     serverIds = emptyList(),
+                    results = it.results?.filter { r -> r.id !in it.serverIds },
                 )
             }
             checkServer()
             val query = _state.value.query.trim()
-            if (query.isNotEmpty() && _state.value.results != null) viewModelScope.launch { searchLocal(query) }
+            if (query.isEmpty() || _state.value.results == null) return false
+            viewModelScope.launch { searchLocal(query) }
+            return true
         }
 
         /** Searches locally a moment after typing stops. */
@@ -359,8 +367,12 @@ class SearchViewModel
                 viewModelScope.launch {
                     settings.addRecentSearch(query)
                     searchLocal(query)
-                    // A folder just shown is still being checked (#1390 self-review): wait for its answer.
-                    checking?.join()
+                    // A folder just shown is still being checked (#1390 self-review): wait for its answer. A
+                    // folder shown during the wait replaces the check, so wait for that one then (#1390 review).
+                    do {
+                        val check = checking
+                        check?.join()
+                    } while (check !== checking)
                     val folder = folderId
                     // The Unified Inbox is no one folder to ask the server about, nor is a JMAP or local account's
                     // folder (#1339 review).
@@ -385,7 +397,7 @@ class SearchViewModel
                     }
                     // The folder wasn't asked: nothing in the query the server can search, or its in: or account:
                     // leaves the folder out. Search the server says so rather than seem to do nothing (#1339 review).
-                    if (!found.asked && fromButton && _state.value.query.trim() == query) {
+                    if (!found.asked && fromButton && _state.value.query.trim() == query && folder == folderId) {
                         notices.post(R.string.search_server_not_asked)
                     }
                     // The just-stored matches are found locally too now; a failed read keeps the results shown.
@@ -400,6 +412,9 @@ class SearchViewModel
                     val drafts = findDrafts(query, results)
                     _state.update {
                         when {
+                            // Another folder shown while this was merged: its own search shows, not this answer
+                            // for the last folder (#1390 review).
+                            folder != folderId -> it
                             // Only for the query it was asked for (#808).
                             it.query.trim() != query -> it.copy(searchingServer = false)
                             else -> {
@@ -643,9 +658,9 @@ fun SearchScreen(
     // Asked once each time the screen enters composition: only a new opening selects the old query.
     val fresh = remember(viewModel) { viewModel.claimOpening(opening) }
     // The model is kept per account; the server search asks the folder shown now (#1390).
-    LaunchedEffect(viewModel, folderId) { viewModel.showFolder(folderId) }
     // Compose replaces this screen while a draft is edited; coming back shows the drafts as they are now (#1300).
-    LaunchedEffect(viewModel) { viewModel.shownAgain() }
+    // Once: a folder shown since already searched again (#1390 review).
+    LaunchedEffect(viewModel, folderId) { if (!viewModel.showFolder(folderId)) viewModel.shownAgain() }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
     CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }

@@ -77,8 +77,15 @@ private class FakeSearch : MailboxCore {
         limit: Int,
     ): List<MessageSummary> {
         localFailure?.let { throw SyncFailure.Failed(it) }
+        if (serverDone) afterServerGate?.await()
         return (if (serverDone) afterServer[query] else null) ?: local[query].orEmpty()
     }
+
+    /** When set, this device's search waits for it once the server has answered (#1390 review). */
+    var afterServerGate: CompletableDeferred<Unit>? = null
+
+    /** When set, the check whether a folder has a server to ask waits for it (#1390 review). */
+    var checkGate: CompletableDeferred<Unit>? = null
 
     /** The server's matches per query (#1339); without one, the ones it stored ([afterServer]). */
     var server = mapOf<String, List<MessageSummary>>()
@@ -116,7 +123,10 @@ private class FakeSearch : MailboxCore {
     /** The folders the server search asked, in order (#1390). */
     val foldersAsked = mutableListOf<Long>()
 
-    override suspend fun canSearchServer(folderId: Long) = imapFolders?.contains(folderId) ?: imap
+    override suspend fun canSearchServer(folderId: Long): Boolean {
+        checkGate?.await()
+        return imapFolders?.contains(folderId) ?: imap
+    }
 
     var matchesReadAgain = 0
 
@@ -690,6 +700,72 @@ class SearchViewModelTest {
         scheduler.runCurrent()
         assertFalse(vm.state.value.searchingServer)
         assertFalse(vm.state.value.serverSearched)
+        assertEquals(listOf(1L), ids(vm))
+    }
+
+    @Test
+    fun aFolderShownWhileTheServerAnswerIsMergedDoesntGetIt() {
+        // #1390 review: the last folder's server answer came, and its merge was waiting on this device's search
+        // when the folder changed.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                server = mapOf("lunch" to listOf(summary(2)))
+                afterServerGate = gate
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(7L), core.foldersAsked)
+        vm.showFolder(8)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(1L), ids(vm))
+        assertFalse(vm.state.value.serverSearched)
+        assertEquals(emptyList<Long>(), vm.state.value.serverIds)
+    }
+
+    @Test
+    fun aSearchWaitingOnTheCheckWaitsForTheLatestFolders() {
+        // #1390 review: the folder changed twice while Search the server waited for the check; the first check,
+        // cancelled, must not end the wait with "no server to ask".
+        val gate = CompletableDeferred<Unit>()
+        val core = FakeSearch().apply { local = mapOf("lunch" to emptyList()) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        core.checkGate = gate
+        vm.showFolder(8)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        vm.showFolder(9)
+        scheduler.runCurrent()
+        assertTrue("nothing asked before the check answers", core.foldersAsked.isEmpty())
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(9L), core.foldersAsked)
+    }
+
+    @Test
+    fun theLastFoldersServerOnlyMatchesLeaveAtOnce() {
+        // #1390 review: even when this device's search again fails, folder 7's server matches don't stay listed
+        // in folder 8 as if they were local.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                server = mapOf("lunch" to listOf(summary(2)))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(1L, 2L), ids(vm)?.sorted())
+        core.localFailure = SyncErrorKind.NETWORK
+        vm.showFolder(8)
+        assertEquals(listOf(1L), ids(vm))
+        scheduler.runCurrent()
         assertEquals(listOf(1L), ids(vm))
     }
 
