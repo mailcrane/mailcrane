@@ -6,17 +6,35 @@ import android.net.Uri
 import android.os.Build
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import app.mailcrane.R
 import app.mailcrane.core.InlinePart
 import java.io.ByteArrayInputStream
 
@@ -31,7 +49,8 @@ private val EXTERNAL_LINK_SCHEMES = setOf("https", "http", "mailto")
  * Shows sanitised message HTML (a complete document from the core) in a web view that can't run
  * JavaScript, can't read files, keeps no cookies, never navigates, and makes no network request
  * unless [allowRemote]; even then only `https:` images load, as the document's CSP allows.
- * `cid:` images come from [inlinePart]. Tapped links go to [onOpenLink].
+ * `cid:` images come from [inlinePart]. Tapped links go to [onOpenLink]. If its renderer dies, a notice with Retry
+ * takes its place (#1802).
  */
 @Composable
 fun SafeWebView(
@@ -45,39 +64,88 @@ fun SafeWebView(
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
     val currentOpenLink by rememberUpdatedState(onOpenLink)
-    AndroidView(
+    // The renderer died (#1802): the dead view leaves the composition, so it's destroyed and never used again, and
+    // a notice with Retry takes its place. Retry makes a new web view for the same HTML; each view has its own state,
+    // so the body and the quoted text each recover. Kept for the HTML shown, across a rotation.
+    var gone by rememberSaveable(html) { mutableStateOf(false) }
+    var attempt by rememberSaveable(html) { mutableIntStateOf(0) }
+    val markGone by rememberUpdatedState { gone = true }
+    if (gone) {
+        RenderGoneNotice(
+            modifier = modifier,
+            onRetry = {
+                attempt++
+                gone = false
+            },
+        )
+        return
+    }
+    key(attempt) {
+        AndroidView(
+            modifier = modifier,
+            factory = { context ->
+                WebView(context).apply {
+                    fitToWidth(this)
+                    layoutParams =
+                        ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    // Mail is designed for a white page, whatever the app theme.
+                    setBackgroundColor(Color.WHITE)
+                    webViewClient =
+                        SafeWebViewClient(
+                            inlinePart = { currentInlinePart(it) },
+                            onOpenLink = { currentOpenLink(it) },
+                            onRenderGone = { markGone() },
+                        )
+                }
+            },
+            update = { view ->
+                lockDown(view, allowRemote, fontScale)
+                // "Dark message bodies": the system darkens the page (Android 13+; the activity theme is dark).
+                // Otherwise mail keeps the white page it was designed for.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    view.settings.isAlgorithmicDarkeningAllowed = darken
+                }
+                view.setBackgroundColor(if (darken) Color.TRANSPARENT else Color.WHITE)
+                (view.webViewClient as? SafeWebViewClient)?.allowRemote = allowRemote
+                if (view.tag != html) {
+                    view.tag = html
+                    // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
+                    view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+                }
+            },
+            onRelease = { it.destroy() },
+        )
+    }
+}
+
+/**
+ * In place of a message web view whose renderer died (#1802): says so in plain words, with Retry (48 dp), in the
+ * theme's colours rather than the white page's.
+ */
+@Composable
+private fun RenderGoneNotice(
+    modifier: Modifier,
+    onRetry: () -> Unit,
+) {
+    Surface(
         modifier = modifier,
-        factory = { context ->
-            WebView(context).apply {
-                fitToWidth(this)
-                layoutParams =
-                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                // Mail is designed for a white page, whatever the app theme.
-                setBackgroundColor(Color.WHITE)
-                webViewClient =
-                    SafeWebViewClient(
-                        inlinePart = { currentInlinePart(it) },
-                        onOpenLink = { currentOpenLink(it) },
-                    )
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Column(
+            Modifier.padding(16.dp).testTag("message-html-gone"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(stringResource(R.string.message_render_gone), style = MaterialTheme.typography.bodyMedium)
+            TextButton(
+                onClick = onRetry,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("message-html-retry"),
+            ) {
+                Text(stringResource(R.string.message_list_retry))
             }
-        },
-        update = { view ->
-            lockDown(view, allowRemote, fontScale)
-            // "Dark message bodies": the system darkens the page (Android 13+; the activity theme is dark).
-            // Otherwise mail keeps the white page it was designed for.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                view.settings.isAlgorithmicDarkeningAllowed = darken
-            }
-            view.setBackgroundColor(if (darken) Color.TRANSPARENT else Color.WHITE)
-            (view.webViewClient as? SafeWebViewClient)?.allowRemote = allowRemote
-            if (view.tag != html) {
-                view.tag = html
-                // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
-                view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
-            }
-        },
-        onRelease = { it.destroy() },
-    )
+        }
+    }
 }
 
 /**
@@ -137,14 +205,29 @@ fun lockDown(
 
 /**
  * Serves `mailcrane-cid:` images, blocks every other request unless remote content is allowed
- * (then only `https:`), and never navigates: tapped links go to [onOpenLink].
+ * (then only `https:`), and never navigates: tapped links go to [onOpenLink]. A dead renderer goes to
+ * [onRenderGone] (#1802).
  */
 open class SafeWebViewClient(
     private val inlinePart: (contentId: String) -> InlinePart?,
     private val onOpenLink: (Uri) -> Unit,
+    private val onRenderGone: (WebView) -> Unit = {},
 ) : WebViewClient() {
     /** Read on the web view's background thread. */
     @Volatile var allowRemote: Boolean = false
+
+    /**
+     * The renderer died (out of memory on a huge or hostile message, or killed by the system). Handled, so the app
+     * isn't taken down with it (the default, false, kills the app: AGENTS.md §3). The view is unusable now:
+     * [onRenderGone] must drop it and never touch it again.
+     */
+    override fun onRenderProcessGone(
+        view: WebView,
+        detail: RenderProcessGoneDetail?,
+    ): Boolean {
+        onRenderGone(view)
+        return true
+    }
 
     override fun shouldInterceptRequest(
         view: WebView,

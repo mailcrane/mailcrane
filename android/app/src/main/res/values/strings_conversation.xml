@@ -30,4 +30,7 @@
     <string name="attachment_spoken_name_cut">%1$s…%2$s</string>
     <!-- #1437: TalkBack's hint for tapping an attachment's row, "Double-tap to open". -->
     <string name="attachment_open_action">Open</string>
+    <!-- #1802: in place of a message body whose web view's renderer died (out of memory, or stopped by the system).
+         Shown above a "Try again" button. -->
+    <string name="message_render_gone">This message couldn’t be shown.</string>
 </resources>
