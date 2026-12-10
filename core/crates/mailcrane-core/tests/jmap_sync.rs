@@ -2114,6 +2114,18 @@ async fn a_first_sync_whose_empty_get_is_refused_takes_the_first_batchs_state() 
 /// stores it rather than leaving it for a `start_over`.
 #[tokio::test]
 async fn a_delivery_before_the_first_batch_whose_state_is_kept_is_stored() {
+    delivery_before_the_kept_state(false).await;
+}
+
+/// #1902: a server without `Email/queryChanges` gets the second query.
+#[tokio::test]
+async fn a_delivery_before_the_kept_state_is_stored_without_query_changes() {
+    delivery_before_the_kept_state(true).await;
+}
+
+/// #1834: an email delivered while the first batch, whose state is kept, is
+/// held is stored by that first sync, and fetched only once.
+async fn delivery_before_the_kept_state(refuse_query_changes: bool) {
     let hold = mailcrane_testkit::Hold::new();
     let s = setup_faulted(
         Store::open_in_memory().expect("store"),
@@ -2125,6 +2137,9 @@ async fn a_delivery_before_the_first_batch_whose_state_is_kept_is_stored() {
     )
     .await;
     s.server.refuse_empty_get();
+    if refuse_query_changes {
+        s.server.refuse_query_changes();
+    }
     let mut j = syncer(&s).await;
     let inbox = j
         .refresh_mailboxes()
@@ -2162,6 +2177,89 @@ async fn a_delivery_before_the_first_batch_whose_state_is_kept_is_stored() {
         subjects(&s.store, inbox),
         ["Subject m1", "Subject m2", "Subject m3"]
     );
+}
+
+/// #1902: an email with an old `receivedAt`, moved into a folder larger than
+/// the first sync's count while its first batch (whose state is kept) is
+/// held, is outside a second query's page; `Email/queryChanges` reports it.
+#[tokio::test]
+async fn an_old_email_moved_in_before_the_kept_state_is_stored() {
+    let hold = mailcrane_testkit::Hold::new();
+    let s = setup_faulted(
+        Store::open_in_memory().expect("store"),
+        // Only the list fetch asks for `blobId`.
+        &[mailcrane_testkit::Fault::HoldOnce {
+            text: "blobId".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    s.server.refuse_empty_get();
+    // The Inbox holds two emails; the first sync loads the newest one.
+    let mut j = JmapSyncer::connect(
+        &s.store,
+        &NoListener,
+        s.account,
+        &s.server.base_url(),
+        Auth::Bearer("token".into()),
+        s.config.clone(),
+        SyncConfig {
+            initial_count: 1,
+            ..SyncConfig::default()
+        },
+    )
+    .await
+    .expect("connect");
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let syncing = j.sync_folder(inbox);
+    let racing = async {
+        tokio::time::timeout(Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held Email/get");
+        // s1 was received before m2, so it sorts below the first page.
+        s.server.move_email("s1", "mb-sent", "mb-inbox");
+        hold.release();
+    };
+    let (synced, ()) = tokio::join!(syncing, racing);
+    synced.expect("first sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m2", "Subject s1"]);
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m2", "Subject s1"]);
+}
+
+/// #1901: on a server that refuses an `Email/get` for no ids, a first sync of
+/// an empty folder fetches no batch, so the account has no Email state yet.
+/// Mail delivered there afterwards still arrives.
+#[tokio::test]
+async fn an_empty_folder_gets_new_mail_when_the_empty_get_is_refused() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(FolderRole::Trash))
+        .expect("trash")
+        .id;
+    assert_eq!(j.sync_folder(trash).await.expect("first sync"), 0);
+
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(trash).await.expect("sync");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1"]);
+
+    // The account has a state now: the next delivery comes by `Email/changes`.
+    s.server
+        .deliver(email("t2", "mb-trash", "2026-11-26T09:00:00Z", false));
+    j.sync_folder(trash).await.expect("next sync");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1", "Subject t2"]);
 }
 
 #[tokio::test]

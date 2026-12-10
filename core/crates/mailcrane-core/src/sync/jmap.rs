@@ -905,7 +905,7 @@ impl<'a> JmapSyncer<'a> {
             // RFC 8620 §5.1 allows `ids: []` and requires a state. A server
             // that refuses the call (a method error) or leaves the state out
             // gets the one from the first batch in `store_into`, as before
-            // #1325, and a second query after it (#1834). A network or auth failure
+            // #1325, and a catch-up after it (#1834, #1902). A network or auth failure
             // ends the sync, so a passing one doesn't bring the race back.
             match mailcrane_jmap::email_state(&self.session, &self.auth, &self.config).await {
                 Ok(state) if !state.is_empty() => {
@@ -919,7 +919,7 @@ impl<'a> JmapSyncer<'a> {
             }
         }
         // Still none: the first batch's state will be kept, and it is read after
-        // the query, so this run queries again once it's kept (#1834).
+        // the query, so this run catches up once it's kept (#1834).
         let fallback = self.store.jmap_state(self.account, EMAIL)?.is_none();
         let page = mailcrane_jmap::query_mailbox(
             &self.session,
@@ -941,19 +941,28 @@ impl<'a> JmapSyncer<'a> {
         // What the folder held before this run: rows stored below its newest
         // message filled a gap, they didn't arrive, so they don't notify (#1347, #1348).
         let mark = self.store.folder_mark(folder)?;
-        let result = match self.store_into(folder, mailbox, &missing, false).await {
-            // Before the gap acknowledgement: a row the catch-up stores below the
-            // mark filled a gap too (#1834 self-review).
-            Ok(stored)
-                if fallback
-                    && matches!(self.store.jmap_state(self.account, EMAIL), Ok(Some(_))) =>
-            {
-                self.catch_up(folder, mailbox, limit)
+        let mut result = self.store_into(folder, mailbox, &missing, false).await;
+        // Still no Email state when the run fetched no batch (an empty folder, or
+        // one whose ids it all held): the folder stays unsynced, so the next sync
+        // runs its first sync again and lists what arrived since. Marked synced,
+        // no sync would fetch for it: `Email/changes` needs a state (#1901).
+        let mut stateless = false;
+        if let (true, Ok(stored)) = (fallback, &result) {
+            let stored = *stored;
+            result = match self.store.jmap_state(self.account, EMAIL) {
+                // Before the gap acknowledgement: a row the catch-up stores below
+                // the mark filled a gap too (#1834 self-review).
+                Ok(Some(_)) => self
+                    .catch_up(folder, mailbox, limit, &page)
                     .await
-                    .map(|more| stored.saturating_add(more))
-            }
-            other => other,
-        };
+                    .map(|more| stored.saturating_add(more)),
+                Ok(None) => {
+                    stateless = true;
+                    Ok(stored)
+                }
+                Err(e) => Err(e.into()),
+            };
+        }
         if let Some(mark) = mark {
             // Also after a failure: a give-up makes the rows stored so far notifiable.
             let acked = self
@@ -969,6 +978,13 @@ impl<'a> JmapSyncer<'a> {
             }
         }
         let stored = result?;
+        if stateless {
+            tracing::info!(
+                folder = folder.0,
+                "no Email state yet; the folder syncs again"
+            );
+            return Ok(stored);
+        }
         self.store.mark_folder_synced(folder)?;
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
         if let Err(e) = self.store.folder_synced_at(folder, started) {
@@ -978,31 +994,43 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// After a first sync that kept its first batch's state (#1834): an email
-    /// delivered between the query and that batch is covered by the state, so
-    /// `Email/changes` won't report it, but the query didn't list it. A second
-    /// query, run after the state was kept, does; this stores the ids it lists
-    /// that the folder doesn't hold. Anything delivered later is reported by
-    /// `Email/changes` (RFC 8620 §5.2, from the kept state). A failure leaves
-    /// the folder unsynced, and the first sync it runs again queries after the
-    /// state too. The query is `Email/query` (RFC 8621 §4.4), as in `first_sync`.
+    /// added to the folder between `page`'s query and that batch is covered by
+    /// the state, so `Email/changes` won't report it, but the query didn't list
+    /// it. This stores the ones the folder doesn't hold, from what
+    /// `Email/queryChanges` (RFC 8620 §5.6) reports added since `page`'s query
+    /// state, at any position, so an email with an old `receivedAt` moved in
+    /// is found too (#1902). A server that can't tell gets a second
+    /// `Email/query` (RFC 8621 §4.4) instead, which lists only the newest
+    /// `limit`. Anything added later is reported by `Email/changes` (RFC 8620
+    /// §5.2, from the kept state); an email added after the kept state and
+    /// before this call is stored here and fetched once more by the next
+    /// `Email/changes` pass, which is harmless. A failure leaves the folder
+    /// unsynced, and the first sync it runs again catches up after the state
+    /// too.
     async fn catch_up(
         &mut self,
         folder: FolderId,
         mailbox: &str,
         limit: u32,
+        page: &mailcrane_jmap::EmailPage,
     ) -> Result<usize, SyncError> {
-        let page = mailcrane_jmap::query_mailbox(
-            &self.session,
-            &self.auth,
-            &self.config,
-            mailbox,
-            0,
-            limit,
-        )
-        .await?;
-        let held = self.store.jmap_ids_in_folder(folder, &page.ids)?;
-        let missing: Vec<String> = page
-            .ids
+        let ids = match self.added_since(mailbox, page).await? {
+            Some(added) => added,
+            None => {
+                mailcrane_jmap::query_mailbox(
+                    &self.session,
+                    &self.auth,
+                    &self.config,
+                    mailbox,
+                    0,
+                    limit,
+                )
+                .await?
+                .ids
+            }
+        };
+        let held = self.store.jmap_ids_in_folder(folder, &ids)?;
+        let missing: Vec<String> = ids
             .iter()
             .filter(|id| !held.contains(*id))
             .cloned()
@@ -1011,6 +1039,38 @@ impl<'a> JmapSyncer<'a> {
             return Ok(0);
         }
         self.store_into(folder, mailbox, &missing, false).await
+    }
+
+    /// The ids `Email/queryChanges` reports added to `page`'s query since it
+    /// ran (RFC 8620 §5.6), or `None` when the server can't tell: it said so
+    /// in the query (`canCalculateChanges`, §5.5), gave no query state,
+    /// answered with a method error (`cannotCalculateChanges`,
+    /// `tooManyChanges`, or none at all) or with more than it was asked for.
+    async fn added_since(
+        &self,
+        mailbox: &str,
+        page: &mailcrane_jmap::EmailPage,
+    ) -> Result<Option<Vec<String>>, SyncError> {
+        if !page.can_calculate_changes || page.query_state.is_empty() {
+            return Ok(None);
+        }
+        match mailcrane_jmap::query_mailbox_changes(
+            &self.session,
+            &self.auth,
+            &self.config,
+            mailbox,
+            &page.query_state,
+            mailcrane_jmap::email::MAX_PAGE,
+        )
+        .await
+        {
+            Ok(changes) => Ok(Some(changes.added)),
+            Err(e @ (JmapError::Method(_) | JmapError::TooLarge)) => {
+                tracing::warn!(error = %e, "Email/queryChanges refused; the folder is queried again");
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Returns how many ids the server listed, not how many were stored:

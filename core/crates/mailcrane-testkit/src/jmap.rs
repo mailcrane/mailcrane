@@ -163,6 +163,9 @@ struct State {
     no_state_for_empty_get: bool,
     /// An `Email/get` for no ids is refused with `invalidArguments`.
     refuse_empty_get: bool,
+    /// `Email/queryChanges` is refused with `cannotCalculateChanges`, and a
+    /// mailbox query says `canCalculateChanges: false` (#1902).
+    refuse_query_changes: bool,
     /// Submissions still to refuse (`Fault::RefuseSubmissions`).
     refuse_submissions: usize,
     push_subscriptions: Vec<FakePushSubscription>,
@@ -843,6 +846,13 @@ impl FakeJmap {
     /// `invalidArguments`, although RFC 8620 §5.1 allows it (#1325 review).
     pub fn refuse_empty_get(&self) {
         lock(&self.state).refuse_empty_get = true;
+    }
+
+    /// From now on, `Email/queryChanges` is refused with
+    /// `cannotCalculateChanges`, and a mailbox query says it can't calculate
+    /// changes (RFC 8620 §5.5), as a server without the method would (#1902).
+    pub fn refuse_query_changes(&self) {
+        lock(&self.state).refuse_query_changes = true;
     }
 
     /// Adds an identity (a JSON object with at least `id` and `email`), as
@@ -1542,9 +1552,53 @@ fn method_responses(
                 .take(usize::try_from(limit).unwrap_or(usize::MAX))
                 .map(|e| e.id.as_str())
                 .collect();
+            // The Email state stands in for the query state: it changes whenever
+            // an email does, which RFC 8620 §5.5 allows.
             json!(["Email/query", {
-                "accountId": "A1", "queryState": "q1", "canCalculateChanges": false,
+                "accountId": "A1", "queryState": state.email_state(),
+                "canCalculateChanges": !state.refuse_query_changes,
                 "position": position, "ids": ids, "total": matching.len()
+            }, id])
+        }
+        // RFC 8620 §5.6 for a mailbox query, newest first: every email changed
+        // since the query state is removed, and added again at its index if it
+        // matches now. §5.6 allows reporting an unmoved id that way.
+        "Email/queryChanges" => {
+            let since = args
+                .get("sinceQueryState")
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix('e'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .filter(|n| *n <= state.version && !state.refuse_query_changes);
+            let Some(since) = since else {
+                return vec![json!(["error", {"type": "cannotCalculateChanges"}, id])];
+            };
+            let mailbox = args
+                .pointer("/filter/inMailbox")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut matching: Vec<&Stored> = state
+                .emails
+                .iter()
+                .filter(|e| e.mailboxes.contains(mailbox))
+                .collect();
+            matching.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+            let mut removed: Vec<&str> = Vec::new();
+            for (_, _, changed) in state.log.iter().filter(|(v, _, _)| *v > since) {
+                if !removed.contains(&changed.as_str()) {
+                    removed.push(changed);
+                }
+            }
+            let added: Vec<Value> = matching
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| removed.contains(&e.id.as_str()))
+                .map(|(index, e)| json!({"id": e.id, "index": index}))
+                .collect();
+            json!(["Email/queryChanges", {
+                "accountId": "A1", "oldQueryState": format!("e{since}"),
+                "newQueryState": state.email_state(), "total": matching.len(),
+                "removed": removed, "added": added
             }, id])
         }
         "Email/get" if state.emails.is_empty() => json!(["Email/get", {"list": []}, id]),
