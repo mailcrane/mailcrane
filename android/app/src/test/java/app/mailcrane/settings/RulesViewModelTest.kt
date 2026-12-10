@@ -57,7 +57,13 @@ private class FakeRules : RulesCore {
     var notices = emptyList<ServerRulesNotice>()
     val switched = mutableListOf<Long>()
 
-    override suspend fun listRules() = rules
+    /** Thrown by [listRules] (#1391 self-review: a failed first load). */
+    var listFailure: RulesFailure? = null
+
+    override suspend fun listRules(): List<RuleInfo> {
+        listFailure?.let { throw it }
+        return rules
+    }
 
     /** Thrown by [saveRule], as the core refuses a move into a folder that can't take messages (#465). */
     var saveFailure: RulesFailure? = null
@@ -243,6 +249,44 @@ class RulesViewModelTest {
             vm.previewRunOnInbox(opened(1))
             vm.confirmRun(null)
             assertEquals(listOf(1L to 10L), mailbox.ran)
+        }
+
+    @Test
+    fun aFailedFirstLoadIsNotALoadedEmptyList() =
+        runTest {
+            // #1391 self-review: an empty list after a failure says nothing about whether a rule was deleted.
+            val core = FakeRules().apply { listFailure = RulesFailure.RuleGone() }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            assertFalse(vm.state.value.loading)
+            assertFalse(vm.state.value.rulesLoaded)
+            core.listFailure = null
+            vm.refresh()
+            assertTrue(vm.state.value.rulesLoaded)
+        }
+
+    @Test
+    fun anotherRulesEditorDoesntBlockTheRun() =
+        runTest {
+            // #1391 self-review: Back during the count, then rule 2 or Add opened; the question is about rule 1.
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            vm.confirmRun(opened(2))
+            assertEquals(listOf(1L to 10L), mailbox.ran)
+            vm.previewRunOnInbox(opened(1))
+            vm.confirmRun(RuleDraft())
+            assertEquals(2, mailbox.ran.size)
+        }
+
+    @Test
+    fun aRuleLeftIncompleteWhileCountingSaysToFinishIt() =
+        runTest {
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            vm.confirmRun(opened(1).copy(name = ""))
+            assertTrue(mailbox.ran.isEmpty())
+            assertEquals(R.string.rules_run_now_incomplete to -1, vm.results.first())
         }
 
     @Test

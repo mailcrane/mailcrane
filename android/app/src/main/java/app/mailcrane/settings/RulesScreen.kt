@@ -250,6 +250,11 @@ data class RulesState(
     val rules: List<RuleInfo> = emptyList(),
     val folders: List<FolderSummary> = emptyList(),
     val loading: Boolean = true,
+    /**
+     * Whether [rules] has come from the core at least once. False while the first load runs and after it failed,
+     * when an empty list says nothing about whether a rule exists (#1391 self-review).
+     */
+    val rulesLoaded: Boolean = false,
     /** Where each rule runs, by rule id (M4-23). Missing: unmarked. */
     val locations: Map<Long, RuleRunsOn> = emptyMap(),
     /** This account's server runs another filter script, so its rules stay here. */
@@ -357,11 +362,13 @@ class RulesViewModel
         }
 
         private suspend fun reload() {
+            var loaded = true
             val rules =
                 try {
                     core.listRules()
                 } catch (_: RulesFailure) {
                     results.post(R.string.rules_failed to -1)
+                    loaded = false
                     _state.value.rules
                 }
             // Where rules run is extra information: without it, nothing is marked.
@@ -386,6 +393,7 @@ class RulesViewModel
                                 it.rule.accountId == accountId
                         },
                     loading = false,
+                    rulesLoaded = s.rulesLoaded || loaded,
                     locations = locations,
                     notice = notice,
                 )
@@ -541,8 +549,16 @@ class RulesViewModel
                 try {
                     val saved = core.listRules().firstOrNull { it.id == run.ruleId }
                     val now = saved?.rule
-                    if (now == run.counted && draft != null && !runNowAllowed(draft, saved, accountId)) {
-                        results.post(R.string.rules_edited_nothing_ran to -1)
+                    // Only the editor of this rule matters: another rule's, or Add's, holds no edits to it.
+                    val shown = draft?.takeIf { it.id == run.ruleId }
+                    if (now == run.counted && shown != null && !runNowAllowed(shown, saved, accountId)) {
+                        val why =
+                            if (shown.toInput(accountId) == null) {
+                                R.string.rules_run_now_incomplete
+                            } else {
+                                R.string.rules_edited_nothing_ran
+                            }
+                        results.post(why to -1)
                         return@launch
                     }
                     if (now != run.counted) {
@@ -589,6 +605,9 @@ internal fun runNowAllowed(
     accountId: Long,
 ): Boolean {
     if (saved == null || draft.id != saved.id) return false
+    // Untouched: the core runs exactly what is shown, even a rule Save couldn't store (a server rule with a blank
+    // name, #1391 self-review).
+    if (draft == RuleDraft.of(saved)) return true
     val shown = draft.toInput(accountId) ?: return false
     return shown == RuleDraft.of(saved).toInput(accountId)
 }
@@ -600,8 +619,8 @@ internal const val RUN_NOW_WAIT = 0
 internal const val RUN_NOW_REASON_TAG = "run-now-reason"
 
 /**
- * Why "Run on the inbox now" can't run [draft] (#1391), as a string resource, or null when it can. While the rules
- * are [loading], [RUN_NOW_WAIT]: off, with no hint (#1391 review). [openedAs] is the saved rule as the editor
+ * Why "Run on the inbox now" can't run [draft] (#1391), as a string resource, or null when it can. Until the rules
+ * have loaded ([loading]; also after a failed first load), [RUN_NOW_WAIT]: off, with no hint (#1391 review). [openedAs] is the saved rule as the editor
  * opened it (null when unknown): when the saved rule has changed since (a sync, another device), or was deleted,
  * saving the draft would overwrite the newer rule, so the hint says to open it again rather than to save (#1391
  * self-review). A draft Save can't store (a blank field, a Move with no folder, such as one cleared because its
@@ -730,7 +749,7 @@ fun RulesScreen(
                     state.rules.firstOrNull { it.id == draft.id },
                     openedAs,
                     accountId,
-                    loading = state.loading,
+                    loading = !state.rulesLoaded,
                 ),
         )
         return

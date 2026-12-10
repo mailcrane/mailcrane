@@ -99,6 +99,13 @@ class RunNowAllowedTest {
     }
 
     @Test
+    fun anUntouchedRuleSaveCouldntStoreStillRuns() {
+        // #1391 self-review: a server rule with a blank name; the core runs it as saved.
+        val blank = RuleInfo(4, saved.rule.copy(name = ""))
+        assertTrue(runNowAllowed(RuleDraft.of(blank), blank, accountId = 7))
+    }
+
+    @Test
     fun aRuleSaveCantStoreSaysToFinishIt() {
         // #1391 review: a Move whose folder was cleared (it can't take messages) is not an edit to save.
         val cleared = opened.copy(actions = listOf(ActionDraft(ActionKind.MOVE, folderId = null)))
