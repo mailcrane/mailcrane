@@ -232,8 +232,9 @@ fun MessageScreen(
                 onEdit = { composeTo(direct.prefill) },
             )
         }
-    // The compose fallback starts From the message's account too, when it's known (#1785).
-    val unsubscribeFrom by rememberUpdatedState(open?.let { knownAccountOf(it.message, accounts) }?.id)
+    // The compose fallback starts From the message's account too (#1785), even if [accounts] hasn't caught up:
+    // compose falls back itself if that account is gone or can't send.
+    val unsubscribeFrom by rememberUpdatedState(open?.message?.accountId?.takeIf { it > 0 })
     // Move offers the message's own account's folders (#1786), read for a message of another account; another
     // account's list is never kept for the next message.
     val messageAccount = open?.message?.accountId ?: 0L

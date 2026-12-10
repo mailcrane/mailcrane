@@ -32,17 +32,19 @@ internal data class DirectUnsubscribe(
 /**
  * What the dialog's Send sends for [message] (#1785): always from the message's own account, wherever it was opened
  * (a search of every account, All inboxes). Null, so the dialog's Unsubscribe opens compose, when that account isn't
- * known or the body is longer than [MAX_DIRECT_BODY].
+ * known, can't send (a device-only account: compose then offers one that can), or the body is longer than
+ * [MAX_DIRECT_BODY].
  */
 internal fun directUnsubscribeFor(
     message: MessageDetail,
     mailto: UnsubscribeMailto,
     accounts: List<AccountSummary>,
 ): DirectUnsubscribe? {
-    val account = knownAccountOf(message, accounts) ?: return null
+    val account = knownAccountOf(message, accounts)?.takeIf { it.canSend } ?: return null
     val body = mailto.body.orEmpty()
     if (body.length > MAX_DIRECT_BODY) return null
-    // A blank subject is sent and shown as "unsubscribe" (#1089 review).
+    // A blank subject is sent and shown as "unsubscribe" (#1089 review): the word list servers act on (RFC 2369
+    // §3.2's examples), so it isn't translated.
     val subject = mailto.subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
     return DirectUnsubscribe(account.id, account.email, ComposePrefill(mailto.address, subject, body, account.id))
 }

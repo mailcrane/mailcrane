@@ -78,6 +78,13 @@ class MessageAccountTest {
     }
 
     @Test
+    fun anAccountThatCantSendOffersNoDirectSend() {
+        // A device-only account's message: compose opens instead, and offers an account that can send.
+        val deviceOnly = AccountSummary(3, "fixtures@example.org", "Fixtures", canSend = false)
+        assertNull(directUnsubscribeFor(message(accountId = 3, folderId = 30), mailto, listOf(ann, deviceOnly)))
+    }
+
+    @Test
     fun theIdDecidesNotTheAddress() {
         val twin = AccountSummary(3, "ann@example.org", "Ann at work")
         val direct = directUnsubscribeFor(message(accountId = 3, folderId = 30), mailto, listOf(ann, twin))
