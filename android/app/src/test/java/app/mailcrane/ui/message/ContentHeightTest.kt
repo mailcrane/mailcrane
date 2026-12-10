@@ -84,6 +84,20 @@ class ContentHeightTest {
         assertEquals(drawn, heightPx())
     }
 
+    @Test
+    fun picturesOfTheSameHeightKeepGrowingIt() {
+        show()
+        var drawn = 0
+        for (step in 1..12) {
+            drawn += 40
+            report(drawn)
+            // The draw after the resize: the page fits the view until the next picture loads.
+            report(heightPx())
+        }
+
+        assertEquals(480, heightPx())
+    }
+
     private fun show() {
         compose.setContent {
             LazyColumn {

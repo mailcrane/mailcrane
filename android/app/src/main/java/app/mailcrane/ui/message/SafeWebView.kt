@@ -112,9 +112,9 @@ private fun Modifier.contentHeight(height: () -> Int): Modifier =
  * height (#1383 QA): the HTML, its pictures and its fonts settle after the first measure, and in a lazy list the
  * row would otherwise keep the first height, cutting the message off or drawing it over the rows below. Reports
  * once per content height. A page sized to the view (`min-height: 100vh`) grows by the same amount with every
- * layout: two reports in a row with the same overhang stop the reports for that document, and [MAX_ASKS] is the
- * backstop. Pictures loading one by one grow it by different amounts, so they keep being reported (#1383
- * self-review).
+ * layout without ever drawing at the view's height: three overhangs in a row of the same size, with no settled
+ * draw between them, stop the reports for that document, and [MAX_ASKS] is the backstop. Pictures loading one by
+ * one settle at the view's height between steps, so they keep being reported (#1383 self-review, #1612 review).
  */
 internal class ContentHeightWebView(
     context: Context,
@@ -147,7 +147,14 @@ internal class ContentHeightWebView(
         content: Int,
         viewHeight: Int = height,
     ) {
-        if (content == viewHeight || content == askedFor || asks >= MAX_ASKS || sameOverhang >= 2) return
+        if (content == viewHeight) {
+            // Settled at the view's height: a page sized to the view never does, so later equal steps (pictures
+            // of the same height loading one by one) are growth, not that loop (#1612 review).
+            lastOverhang = 0
+            sameOverhang = 0
+            return
+        }
+        if (content == askedFor || asks >= MAX_ASKS || sameOverhang >= 2) return
         val overhang = content - viewHeight
         sameOverhang = if (overhang == lastOverhang) sameOverhang + 1 else 0
         lastOverhang = overhang
