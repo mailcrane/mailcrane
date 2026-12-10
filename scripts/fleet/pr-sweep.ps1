@@ -12,7 +12,14 @@ Each row has:
 - review: cleared at the head, by review's `mailbot-review/cleared` commit status on it (#700's
   Get-ReviewClearance; only a writer can set one, rule 96);
 - QA, for a PR that touches android/: QA's `mailbot-qa/passed` status on the head (#762), not a label; wip and hold labels;
-- who it's waiting on, and how many minutes since anything happened;
+- who it's waiting on (Waiting: queue; owner for a conflict, red or cancelled CI or a queue ejection;
+  owner (wip); CI or CI (draft); owner (draft); review; owner (findings) when review's
+  `mailbot-review/findings` failure is on the head, set by findings.ps1, until a push or a clearance (#1822);
+  QA; owner (QA findings) when QA's `mailbot-qa/findings` failure is on the head, set by qa-pass.ps1 -Fail;
+  lead), and how many minutes since anything happened;
+- when the head was pushed: the later of the newest force push and the head's first `CI` run, since
+  GitHub's pushedDate is always null; with neither, the commit time, which the seat tables call
+  "committed", not "pushed" (#1822);
 - the merge queue: in it, or removed from it (with GitHub's reason) since the last push.
 
 Flags: CONFLICT, CI-FAIL (with the failed job's step; a run fast-fail cancelled after a job failed counts,
@@ -183,7 +190,7 @@ query($o: String!, $n: String!, $sq: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
-        number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt
+        number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt createdAt
         author { login } editor { login }
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path changeType } }
@@ -194,13 +201,15 @@ query($o: String!, $n: String!, $sq: String!) {
             ... on RemovedFromMergeQueueEvent { createdAt reason }
             ... on AddedToMergeQueueEvent { createdAt }
             ... on HeadRefForcePushedEvent { createdAt }
-            ... on PullRequestCommit { commit { committedDate pushedDate } }
+            ... on PullRequestCommit { commit { committedDate } }
           }
         }
         commits(last: 1) {
           nodes {
             commit {
               committedDate
+              # The head's workflow runs, for when it was pushed (Get-PushTime; pushedDate is always null, #1822).
+              checkSuites(first: 30) { nodes { workflowRun { createdAt event workflow { name } } } }
               statusCheckRollup {
                 contexts(first: 100) {
                   nodes { ... on CheckRun { name status conclusion detailsUrl startedAt completedAt } }
@@ -323,24 +332,36 @@ function Get-FirstFailedStep([string] $DetailsUrl, [string] $JobName = '') {
     return $null
 }
 
-# When the head was pushed: the newest force push or commit push we can see.
-function Get-PushedAt($Pr) {
-    $times = @()
-    foreach ($t in $Pr.timelineItems.nodes) {
-        if ($t.__typename -eq 'HeadRefForcePushedEvent') { $times += [datetime]$t.createdAt }
-        if ($t.__typename -eq 'PullRequestCommit') {
-            $when = if ($t.commit.pushedDate) { $t.commit.pushedDate } else { $t.commit.committedDate }
-            if ($when) { $times += [datetime]$when }
-        }
+# When the head reached GitHub, as @{ At (UTC); Kind }, or $null. GitHub always returns Commit.pushedDate as
+# null now, so the commit times it fell back to were only commit times: a commit made an hour before its push
+# looked an hour old (#1822). A real push time, Kind 'push', is the later of the newest force push and the
+# head's first `CI` run (event pull_request: opened, synchronize or reopened) created since the PR was
+# opened, which the push created; a re-run keeps its run's creation time, and a run made for an earlier PR
+# on the same commit doesn't count. Without such a run (none yet, or no CI), the newest commit time, Kind
+# 'commit', unless a force push is newer: an older force push is never taken for the new head's push.
+function Get-PushTime($Pr) {
+    $force = @($Pr.timelineItems.nodes) | Where-Object { $_ -and $_.__typename -eq 'HeadRefForcePushedEvent' -and $_.createdAt } |
+            ForEach-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Sort-Object | Select-Object -Last 1
+    $opened = if ($Pr.createdAt) { ([datetime]$Pr.createdAt).ToUniversalTime() } else { [datetime]::MinValue }
+    $head = (@($Pr.commits.nodes) | Select-Object -First 1).commit
+    $ciRun = $null
+    if ($head -and $head.checkSuites) {
+        $ciRun = $head.checkSuites.nodes | Where-Object { $_ -and $_.workflowRun -and $_.workflowRun.createdAt -and
+                "$($_.workflowRun.event)" -eq 'pull_request' -and "$($_.workflowRun.workflow.name)" -eq 'CI' } |
+                ForEach-Object { ([datetime]$_.workflowRun.createdAt).ToUniversalTime() } | Where-Object { $_ -ge $opened } |
+                Sort-Object | Select-Object -First 1
     }
-    if ($times.Count -eq 0) {
-        $c = $Pr.commits.nodes | Select-Object -First 1
-        if ($c) { return [datetime]$c.commit.committedDate }
-        return $null
+    if ($ciRun) { return @{ At = (@($ciRun, $force) | Where-Object { $_ } | Sort-Object | Select-Object -Last 1); Kind = 'push' } }
+    $commits = @()
+    foreach ($t in @($Pr.timelineItems.nodes)) {
+        if ($t -and $t.__typename -eq 'PullRequestCommit' -and $t.commit.committedDate) { $commits += ([datetime]$t.commit.committedDate).ToUniversalTime() }
     }
-    return ($times | Sort-Object | Select-Object -Last 1).ToUniversalTime()
+    if ($head -and $head.committedDate) { $commits += ([datetime]$head.committedDate).ToUniversalTime() }
+    $commit = $commits | Sort-Object | Select-Object -Last 1
+    if ($force -and (-not $commit -or $force -ge $commit)) { return @{ At = $force; Kind = 'push' } }
+    if ($commit) { return @{ At = $commit; Kind = 'commit' } }
+    return $null
 }
-
 # The rows and their flags, from the GraphQL answer. Pure, so the tests can call it.
 # $ClearedOf answers when review cleared a PR's head (a time, or $true/$false where the time isn't known):
 # live, it's #700's Get-ReviewClearance (the mailbot-review/cleared commit status, which only a writer can
@@ -348,7 +369,12 @@ function Get-PushedAt($Pr) {
 # Never comment text.
 $QaStallMinutes = 20
 $UnqueuedMinutes = 10
-function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null) {
+# $FindingsOf and $QaFindingsOf (#1822) answer review's or QA's findings on a PR's head (Get-ReviewFindings,
+# Get-QaFindingsState, or a fixture's), or $null; QA's may answer @{ AnsweredAt } for findings answered without
+# a push, which restarts the QA-STALL clock. Each is asked only for a PR it decides: ready, green and not cleared
+# (review's), or cleared without a QA pass (QA's), so a draft, red, queued or cleared PR costs no call.
+function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null,
+        [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null) {
     $rows = @()
     foreach ($pr in $Data.data.repository.pullRequests.nodes) {
         $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
@@ -395,7 +421,9 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         } elseif ($checks.Count -gt 0) {
             $ci = 'running'
         }
-        $pushedAt = Get-PushedAt $pr
+        $findings = $null
+        $push = Get-PushTime $pr
+        $pushedAt = if ($push) { $push.At } else { $null }
         if ($checks.Count -eq 0 -and $pushedAt -and ($At - $pushedAt).TotalMinutes -gt 5) { $flags += 'NO-CI' }
 
         # Removed from the queue after the last time it was added, with no push since: ejected.
@@ -404,7 +432,7 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $lastQueue = $queueEvents | Select-Object -Last 1
         $queued = [bool]$pr.mergeQueueEntry
         if (-not $queued -and $lastQueue -and $lastQueue.__typename -eq 'RemovedFromMergeQueueEvent' -and
-            (-not $pushedAt -or [datetime]$lastQueue.createdAt -gt $pushedAt) -and $lastQueue.reason -ne 'merged') {
+            (-not $pushedAt -or ([datetime]$lastQueue.createdAt).ToUniversalTime() -gt $pushedAt) -and $lastQueue.reason -ne 'merged') {
             $when = ([datetime]$lastQueue.createdAt).ToUniversalTime().ToString('HH:mm')
             $flags += "QUEUE-EJECTED ($($lastQueue.reason) at $when UTC)"
             $ejected = $true
@@ -420,6 +448,8 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         # $QaOf may answer with the pass's time (Get-QaPass's At, or a fixture's), which UNQUEUED counts from.
         $qa = if ($QaOf) { & $QaOf $pr } else { $null }
         $qaPassed = [bool]$qa
+        # When QA's findings on this head were answered without a push (set below, for a PR waiting on QA).
+        $qaAnsweredAt = $null
         $qaAt = if ($qa -is [datetime]) { $qa.ToUniversalTime() } elseif ($qa -is [hashtable] -and $qa.At) { ([datetime]$qa.At).ToUniversalTime() } else { $null }
         $qaDone = -not $android -or $qaPassed
         $wip = $labels -contains 'wip' -or $labels -contains 'hold'
@@ -429,8 +459,18 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             elseif ($wip) { 'owner (wip)' }
             elseif ($ci -eq 'running' -or $ci -eq 'none') { if ($pr.isDraft) { 'CI (draft)' } else { 'CI' } }
             elseif ($pr.isDraft) { 'owner (draft)' }
-            elseif (-not $cleared) { 'review' }
-            elseif (-not $qaDone) { 'QA' }
+            elseif (-not $cleared) {
+                # Review's findings on this head: the owner's turn until a push leaves them behind, or a clearance.
+                $findings = if ($FindingsOf) { & $FindingsOf $pr } else { $null }
+                if ($findings) { 'owner (findings)' } else { 'review' }
+            }
+            elseif (-not $qaDone) {
+                # QA's findings on this head (qa-pass.ps1 -Fail): the owner's turn, not QA's, so no QA-STALL.
+                # Answered without a push (findings.ps1 -Qa -Answered): QA's turn again from that time.
+                $findings = if ($QaFindingsOf) { & $QaFindingsOf $pr } else { $null }
+                $answeredAt = if ($findings -is [hashtable] -and $findings.AnsweredAt) { ([datetime]$findings.AnsweredAt).ToUniversalTime() } else { $null }
+                if ($findings -and -not $answeredAt) { 'owner (QA findings)' } else { $qaAnsweredAt = $answeredAt; 'QA' }
+            }
             else { 'lead' }
         if ($waiting -eq 'lead') { $flags += 'READY-TO-QUEUE' }
         $greenAt = if ($ciOk -and $ciOk.completedAt) { ([datetime]$ciOk.completedAt).ToUniversalTime() } else { $null }
@@ -446,9 +486,10 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         }
 
         # Rule 118 (#946): cleared and green, but QA hasn't passed this head for over $QaStallMinutes minutes,
-        # from whichever came later. Without a known clearance time, the green ci-ok alone starts it.
+        # from whichever came later. Without a known clearance time, the green ci-ok alone starts it. QA findings
+        # answered without a push hand the PR back to QA then, so that time counts too (review of #1837).
         if ($waiting -eq 'QA') {
-            $since = @($clearedAt, $greenAt | Where-Object { $_ }) | Sort-Object | Select-Object -Last 1
+            $since = @($clearedAt, $greenAt, $qaAnsweredAt | Where-Object { $_ }) | Sort-Object | Select-Object -Last 1
             if ($since) {
                 $waited = [int]($At - $since).TotalMinutes
                 if ($waited -gt $QaStallMinutes) { $flags += "QA-STALL ($waited min)" }
@@ -460,6 +501,7 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
 
         if ($cleared) { $notes += 'cleared' }
         if ($android) { $notes += if ($qaDone) { 'QA passed' } else { 'needs QA' } }
+        if ($findings -is [hashtable] -and "$($findings.Description)") { $notes += "$($findings.Description)" }
         $rows += [pscustomobject]@{
             PR = $pr.number
             Title = if ($pr.title.Length -gt 44) { $pr.title.Substring(0, 43) + '...' } else { $pr.title }
@@ -475,6 +517,8 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             Cleared = $cleared
             # Not in the table; for the idle-seat signals (#929).
             PushedAt = $pushedAt
+            # 'push' for a real push time, 'commit' when only the commit time is known (#1822).
+            PushSource = if ($push) { $push.Kind } else { $null }
         }
     }
     return , $rows
@@ -520,7 +564,7 @@ function Get-BoardField($Item, [string] $Name) {
 # PR doesn't count). A PR's seat is its board item's Seat field or, failing that, the `Owner: mailbot.<seat>`
 # line in a body the fleet account wrote and last edited. Activity on a PR with neither is listed as
 # 'unattributed', so an idle call that may be wrong is visible. Returns @{ Busy = seat -> reasons;
-# LastPush = seat -> @{ Pr; At }; Unattributed = PR numbers }.
+# LastPush = seat -> @{ Pr; At; Verb ('pushed', or 'committed' when only the commit time is known) }; Unattributed = PR numbers }.
 $PushWindow = 20
 $OwnerLine = '(?im)^\s*Owner:\s*mailbot\.(dev\d+|docs|qa)\b'
 function Get-PrSeat($Pr, [hashtable] $BoardSeat, [string] $Fleet) {
@@ -560,8 +604,10 @@ function Get-SeatSignals($Data, $PrRows, [datetime] $At, [string] $Fleet = '') {
         }
         if ($r.PushedAt) {
             $when = ([datetime]$r.PushedAt).ToUniversalTime()
-            if (-not $lastPush.ContainsKey($seat) -or $when -gt $lastPush[$seat].At) { $lastPush[$seat] = @{ Pr = $r.PR; At = $when } }
-            if (($At - $when).TotalMinutes -le $PushWindow) { & $add $seat "#$($r.PR) pushed $($when.ToString('HH:mm'))" }
+            # Only a commit time known (no CI run yet, #1822): say so, not "pushed".
+            $verb = if ("$($r.PushSource)" -eq 'commit') { 'committed' } else { 'pushed' }
+            if (-not $lastPush.ContainsKey($seat) -or $when -gt $lastPush[$seat].At) { $lastPush[$seat] = @{ Pr = $r.PR; At = $when; Verb = $verb } }
+            if (($At - $when).TotalMinutes -le $PushWindow) { & $add $seat "#$($r.PR) $verb $($when.ToString('HH:mm'))" }
         }
         if ("$($r.Waiting)" -like 'owner*' -and $r.Waiting -ne 'owner (wip)') { & $add $seat "#$($r.PR) waits on it ($($r.Waiting))" }
     }
@@ -580,7 +626,9 @@ function Get-SeatStateFile([string] $CommonDir) {
 # Why a seat counts as idle, for its row: no task, no recent push (with the last one), nothing waiting.
 function Get-IdleEvidence([string] $Seat, $Signals) {
     $push = $Signals.LastPush[$Seat]
-    $last = if ($push) { "last push #$($push.Pr) at $($push.At.ToString('HH:mm'))" } else { 'no open PR on the board' }
+    $last = if (-not $push) { 'no open PR on the board' }
+        elseif ("$($push.Verb)" -eq 'committed') { "last commit #$($push.Pr) at $($push.At.ToString('HH:mm')), push time unknown" }
+        else { "last push #$($push.Pr) at $($push.At.ToString('HH:mm'))" }
     if ($Seat -eq 'qa') { return "no PR in QA or waiting for QA" }
     $why = "no task in progress, no push in $PushWindow min ($last), nothing waiting on it"
     # Recent pushes nobody's seat claims: this seat may be behind one (no board Seat, no Owner line).
@@ -1042,7 +1090,21 @@ $qaOf = if ($Json) {
 } else {
     { param($pr) Get-QaPass $Repo $pr.headRefOid $account }.GetNewClosure()
 }
-$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf
+# Review's and QA's findings on the head (#1822): a fixture's findingsAt / findingsAtHead (qaFindingsAt /
+# qaFindingsAtHead, or qaFindingsAnsweredAt for QA's answered without a push), or the fleet account's
+# statuses, asked only for the PRs it decides.
+$findingsOf = if ($Json) {
+    { param($pr) if ($pr.findingsAt) { @{ At = [datetime]$pr.findingsAt; Description = "$($pr.findingsDescription)" } } else { [bool]$pr.findingsAtHead } }
+} else {
+    { param($pr) Get-ReviewFindings $Repo $pr.headRefOid $account }.GetNewClosure()
+}
+$qaFindingsOf = if ($Json) {
+    { param($pr) if ($pr.qaFindingsAt) { @{ At = [datetime]$pr.qaFindingsAt; Description = "$($pr.qaFindingsDescription)" } }
+        elseif ($pr.qaFindingsAnsweredAt) { @{ AnsweredAt = [datetime]$pr.qaFindingsAnsweredAt } } else { [bool]$pr.qaFindingsAtHead } }
+} else {
+    { param($pr) Get-QaFindingsState $Repo $pr.headRefOid $account }.GetNewClosure()
+}
+$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
     { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }

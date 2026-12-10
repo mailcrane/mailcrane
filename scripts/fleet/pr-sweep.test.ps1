@@ -24,12 +24,12 @@ function New-Pr {
         [string[]] $Labels = @('fleet'), [string[]] $Files = @('core/src/lib.rs'), $Checks = $null,
         [object[]] $Timeline = @(), $Queue = $null, [object[]] $Comments = @(), [object[]] $Reviews = @(),
         [string] $Updated = '2026-11-28T19:25:00Z', [string] $Pushed = '2026-11-28T19:00:00Z', [bool] $Cleared = $false,
-        [string] $ClearedAt = '', [bool] $QaPassed = $false)
+        [string] $ClearedAt = '', [bool] $QaPassed = $false, [string] $Head = $head, [object[]] $Suites = $null)
     if ($null -eq $Checks) {
         $Checks = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
     }
     @{
-        number = $Number; title = "PR $Number"; isDraft = $Draft; headRefOid = $head
+        number = $Number; title = "PR $Number"; isDraft = $Draft; headRefOid = $Head
         mergeable = $Mergeable; mergeStateStatus = $Merge; updatedAt = $Updated
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
         files = @{ nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
@@ -40,8 +40,9 @@ function New-Pr {
         # Present so the tests show they're ignored: text never clears anything (rule 96).
         reviews = @{ nodes = $Reviews }
         comments = @{ nodes = $Comments }
-        timelineItems = @{ nodes = @(@{ __typename = 'PullRequestCommit'; commit = @{ committedDate = $Pushed; pushedDate = $Pushed } }) + $Timeline }
-        commits = @{ nodes = @(@{ commit = @{ committedDate = $Pushed; statusCheckRollup = @{ contexts = @{ nodes = $Checks } } } }) }
+        # GitHub returns pushedDate as null now (#1822); the push time comes from the head's CI run ($Suites).
+        timelineItems = @{ nodes = @(@{ __typename = 'PullRequestCommit'; commit = @{ committedDate = $Pushed; pushedDate = $null } }) + $Timeline }
+        commits = @{ nodes = @(@{ commit = @{ committedDate = $Pushed; checkSuites = @{ nodes = @($Suites) }; statusCheckRollup = @{ contexts = @{ nodes = $Checks } } } }) }
     }
 }
 
@@ -810,6 +811,189 @@ Check ($lifeNoBoard -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED') "-NoBoa
 # With the fleet's account unknown, no text counts (rule 96): no spec rows, and no PR hides a ready issue.
 $unknown = (@(Get-LifecycleRows (Life-Data) $lifeNow '') | Where-Object { $_.Flag -eq 'SPECCED-UNLABELLED' }).Count
 Check ($unknown -eq 0) 'with the fleet''s account unknown, no comment counts as a spec'
+
+# #1822: review's findings on the head put the PR on its owner, not on review; QA's findings likewise.
+$oldHead = '1111111111111111111111111111111111111111'
+$newHead = '2222222222222222222222222222222222222222'
+function Find-Rows([object[]] $Prs, [scriptblock] $Findings = $null, [scriptblock] $QaFindings = $null) {
+    $d = @{ data = @{ repository = @{ pullRequests = @{ nodes = $Prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+    $asked = [System.Collections.ArrayList]::new()
+    # The findings lookups record which PRs they were asked about, to show none is asked needlessly.
+    $f = if ($Findings) { { param($pr) [void]$asked.Add("review:$($pr.number)"); & $Findings $pr }.GetNewClosure() } else { $null }
+    $q = if ($QaFindings) { { param($pr) [void]$asked.Add("qa:$($pr.number)"); & $QaFindings $pr }.GetNewClosure() } else { $null }
+    $r = Get-SweepRows $d $now { param($pr) if ($pr.clearedAt) { [datetime]$pr.clearedAt } else { [bool]$pr.clearedAtHead } } { param($pr) [bool]$pr.qaPassedAtHead } $f $q
+    return @{ Rows = $r; Asked = @($asked) }
+}
+# Findings sit on $oldHead only, as the status does on the reviewed commit.
+$onOld = { param($pr) if ($pr.headRefOid -eq $oldHead) { @{ At = [datetime]'2026-11-28T19:05:00Z'; Description = '3 findings, 1 blocking' } } else { $null } }
+$fr = Find-Rows @(
+    (New-Pr 1901 -Head $oldHead),                                                     # ready, green, findings: owner
+    (New-Pr 1902 -Head $newHead),                                                     # no findings: review
+    (New-Pr 1903 -Head $newHead -Pushed '2026-11-28T19:20:00Z'),                      # pushed after the findings: review
+    (New-Pr 1904 -Head $oldHead -Cleared $true),                                      # cleared after them: the next stage
+    (New-Pr 1905 -Head $oldHead -Cleared $true -Files @('android/app/x.kt')),         # cleared, android: QA
+    (New-Pr 1906 -Head $oldHead -Draft $true),                                        # draft
+    (New-Pr 1907 -Head $oldHead -Checks @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'x' })),  # red
+    (New-Pr 1908 -Head $oldHead -Merge 'DIRTY' -Mergeable 'CONFLICTING'),             # conflict
+    (New-Pr 1909 -Head $oldHead -Queue @{ state = 'QUEUED'; position = 1 } -Cleared $true)) $onOld
+function FRow([int] $N) { $fr.Rows | Where-Object { $_.PR -eq $N } }
+Check ((FRow 1901).Waiting -eq 'owner (findings)') "findings at the head: owner (findings) (got '$((FRow 1901).Waiting)')"
+Check ((FRow 1901).Notes -match '3 findings, 1 blocking') "the row notes the findings' description (got '$((FRow 1901).Notes)')"
+Check ((FRow 1902).Waiting -eq 'review') "no findings: review (got '$((FRow 1902).Waiting)')"
+Check ((FRow 1903).Waiting -eq 'review') "a push after the findings (a new head): back to review (got '$((FRow 1903).Waiting)')"
+Check ((FRow 1904).Waiting -eq 'lead' -and (FRow 1905).Waiting -eq 'QA') "cleared with old findings: the next stage, lead or QA (got '$((FRow 1904).Waiting)', '$((FRow 1905).Waiting)')"
+Check ((FRow 1906).Waiting -eq 'owner (draft)' -and (FRow 1907).Waiting -eq 'owner' -and (FRow 1908).Waiting -eq 'owner' -and (FRow 1909).Waiting -eq 'queue') "draft, red, conflict and queued are unchanged by findings (got '$((FRow 1906).Waiting)', '$((FRow 1907).Waiting)', '$((FRow 1908).Waiting)', '$((FRow 1909).Waiting)')"
+Check (($fr.Asked -join ',') -eq 'review:1901,review:1902,review:1903') "findings are asked only for ready, green, uncleared PRs (got '$($fr.Asked -join ',')')"
+Check ("$((FRow 1901).Flags)" -notmatch 'READY-TO-QUEUE|QA-STALL') 'a PR with findings is neither ready to queue nor stalled in QA'
+# Without a findings lookup (older callers) nothing changes.
+$plain = Find-Rows @((New-Pr 1901 -Head $oldHead))
+Check (($plain.Rows | Select-Object -First 1).Waiting -eq 'review') 'without a findings lookup a ready, uncleared PR waits on review'
+
+# QA's findings (qa-pass.ps1 -Fail): a cleared, green android PR waits on its owner, with no QA-STALL.
+$qaOnOld = { param($pr) if ($pr.headRefOid -eq $oldHead) { @{ At = [datetime]'2026-11-28T18:00:00Z'; Description = '' } } else { $null } }
+$qr = Find-Rows @(
+    (New-Pr 1911 -Head $oldHead -Cleared $true -ClearedAt '2026-11-28T18:00:00Z' -Files @('android/app/x.kt')),
+    (New-Pr 1912 -Head $newHead -Cleared $true -ClearedAt '2026-11-28T18:00:00Z' -Files @('android/app/x.kt')),
+    (New-Pr 1913 -Head $oldHead -Cleared $true -QaPassed $true -Files @('android/app/x.kt')),
+    (New-Pr 1914 -Head $oldHead -Cleared $true)) $null $qaOnOld
+function QRow([int] $N) { $qr.Rows | Where-Object { $_.PR -eq $N } }
+Check ((QRow 1911).Waiting -eq 'owner (QA findings)' -and "$((QRow 1911).Flags)" -notmatch 'QA-STALL') "a cleared, green android PR with QA findings at its head: owner (QA findings), no QA-STALL (got '$((QRow 1911).Waiting)', '$((QRow 1911).Flags)')"
+Check ((QRow 1912).Waiting -eq 'QA' -and "$((QRow 1912).Flags)" -match 'QA-STALL') "a new head after QA's findings waits on QA again, and stalls (got '$((QRow 1912).Waiting)', '$((QRow 1912).Flags)')"
+Check ((QRow 1913).Waiting -eq 'lead' -and (QRow 1914).Waiting -eq 'lead') 'a QA pass, or no android/ files, goes to the lead'
+Check (($qr.Asked -join ',') -eq 'qa:1911,qa:1912') "QA's findings are asked only for PRs waiting on QA (got '$($qr.Asked -join ',')')"
+# QA's findings answered without a push (findings.ps1 -Qa -Answered, review of #1837): back to QA, and the
+# QA-STALL clock starts when they were answered, not at the clearance.
+$qaAnswered = { param($pr) if ($pr.number -eq 1915) { @{ AnsweredAt = $now.AddMinutes(-5) } } else { @{ AnsweredAt = $now.AddMinutes(-90) } } }
+$ar = Find-Rows @(
+    (New-Pr 1915 -Head $oldHead -Cleared $true -ClearedAt '2026-11-28T15:00:00Z' -Files @('android/app/x.kt')),
+    (New-Pr 1916 -Head $oldHead -Cleared $true -ClearedAt '2026-11-28T15:00:00Z' -Files @('android/app/x.kt'))) $null $qaAnswered
+function ARow([int] $N) { $ar.Rows | Where-Object { $_.PR -eq $N } }
+Check ((ARow 1915).Waiting -eq 'QA' -and "$((ARow 1915).Flags)" -notmatch 'QA-STALL') "QA findings answered 5 minutes ago: QA, no QA-STALL (got '$((ARow 1915).Waiting)', '$((ARow 1915).Flags)')"
+Check ((ARow 1916).Waiting -eq 'QA' -and "$((ARow 1916).Flags)" -match 'QA-STALL') "QA findings answered 90 minutes ago: QA, and it stalls (got '$((ARow 1916).Waiting)', '$((ARow 1916).Flags)')"
+
+# The owner is busy with findings on its PR, and QA isn't counted busy for a PR with QA findings.
+$findData = @{
+    data = @{
+        repository = @{ pullRequests = @{ nodes = @() }; readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }
+        organization = @{ projectV2 = @{ items = @{ nodes = @((Item 1921 'dev1' 'Ready'), (Item 1922 'dev1' 'Ready')) } } }
+    }
+} | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$findRows = @(
+    [pscustomobject]@{ PR = 1921; Waiting = 'owner (findings)'; PushedAt = $sigNow.AddMinutes(-90); PushSource = 'push' },
+    [pscustomobject]@{ PR = 1922; Waiting = 'owner (QA findings)'; PushedAt = $sigNow.AddMinutes(-90); PushSource = 'push' })
+$findSig = Get-SeatSignals $findData $findRows $sigNow
+Check ((@($findSig.Busy['dev1']) -join ',') -eq '#1921 waits on it (owner (findings)),#1922 waits on it (owner (QA findings))') "findings make their owner busy (got '$(@($findSig.Busy['dev1']) -join ',')')"
+Check (-not $findSig.Busy.ContainsKey('qa')) 'QA findings are not QA work'
+$findIdle = Get-SeatRows $findData $findRows $sigNow ''
+Check (-not ($findIdle | Where-Object { $_.Seat -eq 'dev1' })) 'a seat with findings to answer is not idle'
+
+# A failure StatusContext (findings) in the rollup leaves ci-ok's green alone.
+$ctx = Find-Rows @((New-Pr 1931 -Head $newHead -Checks @(
+            @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' },
+            @{ __typename = 'StatusContext'; context = 'mailbot-review/findings'; state = 'FAILURE' })))
+Check ((($ctx.Rows | Select-Object -First 1).CI) -eq 'green') 'a findings status in the rollup is not a CI failure'
+
+# #1822: pushedDate is null now, so the push time is the head's first CI run (or the newest force push);
+# with neither, the commit time, called "committed".
+$ciSuite = { param($At, $Event = 'pull_request', $Name = 'CI') @{ workflowRun = @{ createdAt = $At; event = $Event; workflow = @{ name = $Name } } } }
+$pushPr = New-Pr 1941 -Pushed '2026-11-28T18:00:00Z' -Suites @(
+    (& $ciSuite '2026-11-28T19:12:00Z' 'pull_request_target' 'QA gate'),
+    (& $ciSuite '2026-11-28T19:10:00Z'),
+    (& $ciSuite '2026-11-28T19:25:00Z'),   # a later CI suite on the same head (a re-run or the queue): not the push
+    (& $ciSuite '2026-11-28T19:11:00Z' 'pull_request' 'Other'))
+$pt = Get-PushTime ($pushPr | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'push' -and $pt.At -eq [datetime]::Parse('2026-11-28T19:10:00Z').ToUniversalTime()) "the push time is the head's first CI run, not the commit time (got $($pt.Kind) $($pt.At.ToString('o')))"
+$forcePr = New-Pr 1942 -Pushed '2026-11-28T18:00:00Z' -Suites @((& $ciSuite '2026-11-28T19:10:00Z')) -Timeline @(@{ __typename = 'HeadRefForcePushedEvent'; createdAt = '2026-11-28T19:15:00Z' })
+$pt = Get-PushTime ($forcePr | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'push' -and $pt.At.ToString('HH:mm') -eq '19:15') "a later force push wins (got $($pt.At.ToString('HH:mm')))"
+$commitPr = New-Pr 1943 -Pushed '2026-11-28T19:20:00Z' -Suites @((& $ciSuite '2026-11-28T19:22:00Z' 'pull_request_target' 'QA gate'))
+$pt = Get-PushTime ($commitPr | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'commit' -and $pt.At.ToString('HH:mm') -eq '19:20') "with no CI run and no force push, the commit time, marked as such (got $($pt.Kind) $($pt.At.ToString('HH:mm')))"
+# An older force push and a newer head with no CI run yet: the new commit's time, never the old force push.
+$staleForce = New-Pr 1944 -Pushed '2026-11-28T19:20:00Z' -Timeline @(@{ __typename = 'HeadRefForcePushedEvent'; createdAt = '2026-11-28T09:00:00Z' })
+$pt = Get-PushTime ($staleForce | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'commit' -and $pt.At.ToString('HH:mm') -eq '19:20') "an older force push isn't the new head's push (got $($pt.Kind) $($pt.At.ToString('HH:mm')))"
+$freshForce = New-Pr 1945 -Pushed '2026-11-28T08:00:00Z' -Timeline @(@{ __typename = 'HeadRefForcePushedEvent'; createdAt = '2026-11-28T19:21:00Z' })
+$pt = Get-PushTime ($freshForce | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'push' -and $pt.At.ToString('HH:mm') -eq '19:21') "a force push newer than the commit is the push, before CI starts (got $($pt.Kind) $($pt.At.ToString('HH:mm')))"
+# A CI run made for an earlier PR on the same commit doesn't count; this PR's own run does.
+$reopened = New-Pr 1946 -Pushed '2026-11-26T10:00:00Z' -Suites @((& $ciSuite '2026-11-26T10:01:00Z'), (& $ciSuite '2026-11-28T19:02:00Z'))
+$reopened.createdAt = '2026-11-28T19:01:00Z'
+$pt = Get-PushTime ($reopened | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+Check ($pt.Kind -eq 'push' -and $pt.At.ToString('MM-dd HH:mm') -eq '11-28 19:02') "a run from before the PR was opened is ignored (got $($pt.Kind) $($pt.At.ToString('MM-dd HH:mm')))"
+# Ejected at 19:10Z, pushed at 19:15Z (its CI run): not ejected any more, in any time zone.
+$ejectPushed = New-Pr 1947 -Pushed '2026-11-28T18:00:00Z' -Suites @((& $ciSuite '2026-11-28T19:15:00Z')) -Timeline @(
+    @{ __typename = 'AddedToMergeQueueEvent'; createdAt = '2026-11-28T19:00:00Z' },
+    @{ __typename = 'RemovedFromMergeQueueEvent'; createdAt = '2026-11-28T19:10:00Z'; reason = 'merge_conflict' })
+$ej = (Find-Rows @($ejectPushed)).Rows | Select-Object -First 1
+Check ("$($ej.Flags)" -notmatch 'QUEUE-EJECTED') "a push after an ejection clears it, compared in UTC (got '$($ej.Flags)')"
+$pushRows = (Find-Rows @($pushPr, $commitPr)).Rows
+Check ((($pushRows | Where-Object { $_.PR -eq 1941 }).PushSource) -eq 'push' -and (($pushRows | Where-Object { $_.PR -eq 1943 }).PushSource) -eq 'commit') 'the rows carry where their push time came from'
+Check ("$(($pushRows | Where-Object { $_.PR -eq 1941 }).Flags)" -notmatch 'NO-CI') 'a head with CI is not NO-CI'
+$commitData = @{
+    data = @{
+        repository = @{ pullRequests = @{ nodes = @() }; readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }
+        organization = @{ projectV2 = @{ items = @{ nodes = @((Item 1951 'dev1' 'Ready'), (Item 1952 'qa' 'Ready')) } } }
+    }
+} | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$cs = Get-SeatSignals $commitData @([pscustomobject]@{ PR = 1951; Waiting = 'review'; PushedAt = $sigNow.AddMinutes(-5); PushSource = 'commit' }) $sigNow
+Check ((@($cs.Busy['dev1']) -join ',') -eq '#1951 committed 11:25') "a commit time is called a commit, not a push (got '$(@($cs.Busy['dev1']) -join ',')')"
+$cIdle = Get-SeatRows $commitData @([pscustomobject]@{ PR = 1951; Waiting = 'review'; PushedAt = $sigNow.AddMinutes(-45); PushSource = 'commit' }) $sigNow ''
+Check ((($cIdle | Where-Object { $_.Seat -eq 'dev1' }).Evidence) -match 'last commit #1951 at 10:45, push time unknown') "the idle evidence says commit (got '$(($cIdle | Where-Object { $_.Seat -eq 'dev1' }).Evidence)')"
+
+# #1822, live: the sweep asks for findings only for a ready, green, uncleared head, through the fake gh.
+$liveDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-findings-$PID"
+New-Item -ItemType Directory -Force $liveDir | Out-Null
+$sha = @{ draft = 'd' * 40; red = 'e' * 40; queued = 'f' * 40; cleared = 'c' * 40; found = 'a' * 40; plain = 'b' * 40; qafound = '9' * 40 }
+$green = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; completedAt = '2026-11-28T19:00:00Z'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
+$livePrs = @(
+    (New-Pr 1961 -Head $sha.draft -Draft $true),
+    (New-Pr 1962 -Head $sha.red -Checks @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/5/job/6' })),
+    (New-Pr 1963 -Head $sha.queued -Queue @{ state = 'QUEUED'; position = 1 }),
+    (New-Pr 1964 -Head $sha.cleared -Checks $green),
+    (New-Pr 1965 -Head $sha.found -Checks $green),
+    (New-Pr 1966 -Head $sha.plain -Checks $green),
+    (New-Pr 1967 -Head $sha.qafound -Checks $green -Files @('android/app/x.kt')))
+foreach ($p in $livePrs) { $p.baseRefName = 'main'; $p.author = @{ login = 'fleet-account' }; $p.body = '' }
+@{ data = @{ repository = @{ pullRequests = @{ nodes = $livePrs }; mergedPrs = @{ nodes = @() }; closedIssues = @{ nodes = @() }
+            readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }; openIssues = @{ nodes = @() } } } |
+    ConvertTo-Json -Depth 30 | Set-Content -LiteralPath (Join-Path $liveDir 'graphql.json') -Encoding utf8
+$st = { param($ctx, $state) "{`"context`":`"$ctx`",`"state`":`"$state`",`"created_at`":`"2026-11-28T19:05:00Z`",`"creator`":{`"login`":`"fleet-account`"}}" }
+Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.cleared).json") -Encoding utf8 -Value "[$(& $st 'mailbot-review/cleared' 'success')]"
+Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.found).json") -Encoding utf8 -Value "[$(& $st 'mailbot-review/findings' 'failure')]"
+Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.qafound).json") -Encoding utf8 -Value "[$(& $st 'mailbot-qa/findings' 'failure'),$(& $st 'mailbot-review/cleared' 'success')]"
+$fakeGh = Join-Path $liveDir 'gh.ps1'
+Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { Get-Content -Raw -LiteralPath (Join-Path $env:FAKE_DIR 'graphql.json'); exit 0 }
+if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/([0-9a-f]{40})/statuses') {
+    Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'status-calls.txt') -Value $Matches[1]
+    $f = Join-Path $env:FAKE_DIR "status-$($Matches[1]).json"
+    if (Test-Path $f) { Get-Content -Raw -LiteralPath $f } else { '[]' }
+    exit 0
+}
+exit 1
+'@
+$env:PR_SWEEP_GH = $fakeGh
+$env:FAKE_DIR = $liveDir
+$savedAccount = $env:MERGE_FLEET_ACCOUNT
+$env:MERGE_FLEET_ACCOUNT = 'fleet-account'
+Remove-Item Env:\PR_SWEEP_LIB -ErrorAction SilentlyContinue
+try {
+    $liveOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Out json -NoBoard -Now '2026-11-28T19:30:00Z') -join "`n"
+    $live = $null
+    try { $live = $liveOut | ConvertFrom-Json } catch { }
+    function LRow([int] $N) { @($live.prs) | Where-Object { $_.PR -eq $N } }
+    Check ($null -ne $live) "the live sweep prints its JSON: $liveOut"
+    Check ((LRow 1965).Waiting -eq 'owner (findings)' -and (LRow 1966).Waiting -eq 'review' -and (LRow 1964).Waiting -eq 'lead') "live: findings by the fleet account at the head give owner (findings) (got '$((LRow 1965).Waiting)', '$((LRow 1966).Waiting)', '$((LRow 1964).Waiting)')"
+    Check ((LRow 1967).Waiting -eq 'owner (QA findings)') "live: QA findings give owner (QA findings) (got '$((LRow 1967).Waiting)')"
+    $calls = @(Get-Content -LiteralPath (Join-Path $liveDir 'status-calls.txt') | Group-Object | ForEach-Object { "$($_.Name.Substring(0, 1)):$($_.Count)" } | Sort-Object)
+    # Every head is asked twice already (clearance, QA pass); findings add one only where they decide.
+    Check (($calls -join ',') -eq '9:3,a:3,b:3,c:2,d:2,e:2,f:2') "live: one more status call only for the PRs findings decide, none for draft, red, queued or cleared (got '$($calls -join ',')')"
+} finally {
+    Remove-Item Env:\PR_SWEEP_GH, Env:\FAKE_DIR -ErrorAction SilentlyContinue
+    if ($savedAccount) { $env:MERGE_FLEET_ACCOUNT = $savedAccount } else { Remove-Item Env:\MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
+    Remove-Item -Recurse -Force -LiteralPath $liveDir -ErrorAction SilentlyContinue
+}
 
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'

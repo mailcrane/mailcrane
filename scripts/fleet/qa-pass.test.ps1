@@ -11,6 +11,8 @@ $script = Join-Path $PSScriptRoot 'qa-pass.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "qa-pass-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $failed = 0
+# The cases set and clear MERGE_FLEET_ACCOUNT in this process: put the caller's back at the end.
+$savedFleetAccount = $env:MERGE_FLEET_ACCOUNT
 function Check([bool] $ok, [string] $what) {
     if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
 }
@@ -28,19 +30,26 @@ $log = Join-Path $env:FAKE_DIR 'calls.txt'
 # mailbot-review/cleared on the commit, or empty for none.
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { $env:FAKE_USER; exit 0 }
 if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/[0-9a-f]+/statuses') {
-    if ($env:FAKE_CLEARED) {
-        '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-29T10:00:00Z","creator":{"login":"' + $env:FAKE_CLEARED + '"}}]'
-    } else { '[]' }
+    # FAKE_QA_PASSED: the login that set a mailbot-qa/passed success on it (#1822), or empty;
+    # FAKE_FAIL_STATUSES: the read fails.
+    if ($env:FAKE_FAIL_STATUSES) { exit 1 }
+    $list = @()
+    if ($env:FAKE_QA_PASSED) { $list += '{"context":"mailbot-qa/passed","state":"success","description":"light","created_at":"2026-11-29T10:05:00Z","creator":{"login":"' + $env:FAKE_QA_PASSED + '"}}' }
+    if ($env:FAKE_CLEARED) { $list += '{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-29T10:00:00Z","creator":{"login":"' + $env:FAKE_CLEARED + '"}}' }
+    '[' + ($list -join ',') + ']'
     exit 0
 }
 $count = Join-Path $env:FAKE_DIR 'views.txt'
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     $n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
     Set-Content -LiteralPath $count -Value ($n + 1)
+    if ($n -ge 1 -and $env:FAKE_FAIL_REREAD) { exit 1 }
     $h = if ($n -ge 1 -and $env:FAKE_HEAD2) { $env:FAKE_HEAD2 } else { $env:FAKE_HEAD }
     $labels = if ($env:FAKE_LABELS) { $env:FAKE_LABELS } else { '[]' }
-    if ($env:FAKE_NO_LABELS) { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}' }
-    else { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '","labels":' + $labels + '}' }
+    # The PR's files (asked only by -Fail): FAKE_FILES, an android/ file by default; FAKE_NO_FILES leaves them out.
+    $files = if ($env:FAKE_NO_FILES) { '' } elseif ($env:FAKE_FILES) { ',"files":' + $env:FAKE_FILES } else { ',"files":[{"path":"android/app/src/main/Reader.kt"}]' }
+    if ($env:FAKE_NO_LABELS) { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"' + $files + '}' }
+    else { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '","labels":' + $labels + $files + '}' }
     exit 0
 }
 # FAKE_FLAKY: the first add-label and the first comment fail (a transient error); FAKE_BROKEN: they always fail.
@@ -58,13 +67,18 @@ exit 0
 '@
 
 function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN',
-        [string] $Cleared = 'fleet-bot', [string] $Labels = '', [switch] $NoLabels) {
+        [string] $Cleared = 'fleet-bot', [string] $Labels = '', [switch] $NoLabels, [string] $QaPassed = '',
+        [string] $User = 'fleet-bot', [string] $Files = '', [switch] $NoFiles, [string] $MergeAccount = '') {
+    $env:FAKE_QA_PASSED = $QaPassed
+    $env:FAKE_FILES = $Files
+    $env:FAKE_NO_FILES = $(if ($NoFiles) { '1' } else { '' })
     $env:FAKE_LABELS = $Labels
     $env:FAKE_NO_LABELS = $(if ($NoLabels) { '1' } else { '' })
     $env:QA_PASS_GH = $fake
-    $env:FAKE_USER = 'fleet-bot'
+    $env:FAKE_USER = $User
     $env:FAKE_CLEARED = $Cleared
     Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue
+    if ($MergeAccount) { $env:MERGE_FLEET_ACCOUNT = $MergeAccount }
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAD = $Head
     $env:FAKE_HEAD2 = $Head2
@@ -136,7 +150,58 @@ Check ($r.Code -eq 0 -and $r.Calls -match "statuses/$old -f state=failure -f con
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', $old, '-Revoke', '-Reason', 'x') -Head $new
 Check ($r.Code -eq 0 -and $r.Calls -match "statuses/$old -f state=failure" -and $r.Calls -notmatch 'remove-label') "revoking an older commit by its full SHA leaves the head's labels"
 
+# 5. -Fail (#1822): QA's findings on the tested head's full SHA, a fixed description, the reason in the comment.
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'the reader crashes on rotate')
+Check ($r.Code -eq 0) "-Fail records QA's findings (exit 0, got $($r.Code)): $($r.Out)"
+Check ($r.Calls -match "statuses/$old -f state=failure -f context=mailbot-qa/findings -f description=QA found problems at aaaaaaa") "-Fail's status is on the full tested SHA, context mailbot-qa/findings (got '$($r.Calls)')"
+Check ($r.Calls -match '#7 aaaaaaa: QA found problems: the reader crashes on rotate' -and $r.Calls -notmatch 'context=mailbot-qa/passed' -and $r.Calls -notmatch 'label') '-Fail posts the reason, sets no pass and touches no label'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Cleared ''
+Check ($r.Code -eq 0 -and $r.Calls -match 'context=mailbot-qa/findings') '-Fail needs no clearance: findings are findings'
+foreach ($bad in @(@('-Fail'), @('-Fail', '-Reason', ' '), @('-Fail', '-Reason', 'x', '-Level', 'light'), @('-Fail', '-Revoke', '-Reason', 'x'),
+        @('-Fail', '-Reason', 'x', '-Note', 'steps'), @('-Fail', '-Reason', 'x', '-Force'))) {
+    $r = Invoke-QaPass (@('-Pr', '7', '-Sha', 'aaaaaaa') + $bad)
+    Check ($r.Code -eq 2 -and -not $r.Calls) "-Fail refuses '$($bad -join ' ')' (exit $($r.Code))"
+}
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Head $new
+Check ($r.Code -eq 2 -and -not $r.Calls) '-Fail refuses when the head moved before the call'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -State 'CLOSED'
+Check ($r.Code -eq 2 -and -not $r.Calls) '-Fail refuses a closed PR'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -QaPassed 'fleet-bot'
+Check ($r.Code -eq 2 -and $r.Out -match 'has a QA pass' -and $r.Out -match '-Revoke' -and -not $r.Calls) "-Fail on a head with the fleet's QA pass is refused: revoke it first (got $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -QaPassed 'outsider'
+Check ($r.Code -eq 0 -and $r.Calls -match 'context=mailbot-qa/findings') "another account's pass doesn't block -Fail (rule 96)"
+$env:FAKE_FAIL_REREAD = '1'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x')
+Remove-Item Env:FAKE_FAIL_REREAD
+Check ($r.Code -eq 1 -and $r.Out -match 'QA findings status on aaaaaaa is set' -and $r.Calls -notmatch 'QA found problems:') "-Fail with a failed re-read says the status is set (got $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Head $old -Head2 $new
+Check ($r.Code -eq 2 -and $r.Out -match 'bbbbbbb' -and $r.Calls -match "statuses/$old" -and $r.Calls -notmatch "statuses/$new" -and $r.Calls -notmatch 'QA found problems:') "-Fail with a head that moves mid-call: exit 2, status only on the tested commit, no comment (got $($r.Code))"
+
+# Review of #1837: -Fail's "no QA pass on this head" check fails closed. With no fleet account, or a failed
+# statuses read, a pass can't be ruled out, so nothing is set.
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -User ''
+Check ($r.Code -eq 1 -and -not $r.Calls -and $r.Out -match 'account') "-Fail with no fleet account sets nothing (exit $($r.Code)): $($r.Out)"
+$env:FAKE_FAIL_STATUSES = '1'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x')
+Remove-Item Env:FAKE_FAIL_STATUSES
+Check ($r.Code -eq 1 -and -not $r.Calls -and $r.Out -match 'statuses') "-Fail with a failed statuses read sets nothing (exit $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -User '' -MergeAccount 'fleet-bot'
+Check ($r.Code -eq 0 -and $r.Calls -match 'context=mailbot-qa/findings') "-Fail takes the account from MERGE_FLEET_ACCOUNT (exit $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -User '' -MergeAccount 'fleet-bot' -QaPassed 'fleet-bot'
+Check ($r.Code -eq 2 -and -not $r.Calls) "-Fail sees MERGE_FLEET_ACCOUNT's pass (exit $($r.Code)): $($r.Out)"
+Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue
+
+# Review of #1837 (nit): pr-sweep reads QA's findings only on android/ PRs, so -Fail refuses a PR without
+# android/ files, and a PR whose files couldn't be read.
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -Files '[{"path":"scripts/fleet/x.ps1"},{"path":"docs/android/notes.md"}]'
+Check ($r.Code -eq 2 -and -not $r.Calls -and $r.Out -match 'android/') "-Fail refuses a PR with no android/ files (exit $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Fail', '-Reason', 'x') -NoFiles
+Check ($r.Code -eq 2 -and -not $r.Calls) "-Fail refuses when the PR's files couldn't be read (exit $($r.Code)): $($r.Out)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Files '[{"path":"scripts/fleet/x.ps1"}]'
+Check ($r.Code -eq 0) "a pass doesn't need android/ files (exit $($r.Code)): $($r.Out)"
+
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+if ($savedFleetAccount) { $env:MERGE_FLEET_ACCOUNT = $savedFleetAccount } else { Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0
