@@ -778,9 +778,11 @@ fun ConversationScreen(
         viewModel.handedOffers.collect { handed -> if (handed != null) viewModel.takeHanded(handed) }
     }
     val isClosing by rememberUpdatedState(closing)
+    val screenActivity = LocalActivity.current
     DisposableEffect(viewModel) {
         viewModel.shown()
-        onDispose { if (isClosing()) viewModel.close() }
+        // A rotation or theme change is no close: the expanded cards, folds and scroll stay (#1383 QA).
+        onDispose { if (isClosing() && screenActivity?.isChangingConfigurations != true) viewModel.close() }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { (_, folders) ->

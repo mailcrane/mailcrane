@@ -1,6 +1,8 @@
 package app.mailcrane.ui.message
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -48,7 +50,7 @@ fun SafeWebView(
     AndroidView(
         modifier = modifier,
         factory = { context ->
-            WebView(context).apply {
+            ContentHeightWebView(context).apply {
                 fitToWidth(this)
                 layoutParams =
                     ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -78,6 +80,27 @@ fun SafeWebView(
         },
         onRelease = { it.destroy() },
     )
+}
+
+/**
+ * A web view that asks for a new layout whenever its drawn content is a different height than the view (#1383
+ * QA): the HTML, its pictures and its fonts settle after the first measure, and in a lazy list the row would
+ * otherwise keep the first height, cutting the message off or drawing it over the rows below. Asks once per
+ * content height, so a view whose height is capped never loops.
+ */
+private class ContentHeightWebView(
+    context: Context,
+) : WebView(context) {
+    private var askedFor = -1
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val content = computeVerticalScrollRange()
+        if (content != height && content != askedFor) {
+            askedFor = content
+            post { requestLayout() }
+        }
+    }
 }
 
 /**
