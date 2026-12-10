@@ -36,9 +36,9 @@
     "alt": "The same inbox in dark mode, with light text on a dark background"
   },
   {
-    "file": "settings-dark.png",
-    "theme": "dark",
+    "file": "settings-light.webp",
+    "theme": "light",
     "caption": "Settings",
-    "alt": "Settings in dark mode: switches to remove tracking from links and to confirm links before opening, the choice of Follow the system, Light or Dark, wallpaper colours, and mailbox density"
+    "alt": "The top level of Settings in light theme: the accounts, then General, Notifications, Appearance, Privacy and security, Advanced and About Mailcrane, each with a one-line summary"
   }
 ]
