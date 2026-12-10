@@ -90,13 +90,17 @@ fn spans_html(spans: &[Span], out: &mut String) {
     }
 }
 
-/// The HTML body (no `<html>`/`<body>` wrapper).
+/// The HTML body (no `<html>`/`<body>` wrapper). Each paragraph and list item
+/// carries `dir="auto"` (HTML Living Standard, the `dir` attribute), so the
+/// recipient's client lays out an Arabic or Hebrew paragraph right to left
+/// and an English one left to right, whatever the sending device's direction
+/// (#1860).
 pub fn to_html(doc: &RichDoc) -> String {
     let mut out = String::new();
     for block in &doc.blocks {
         match block {
             Block::Paragraph(spans) => {
-                out.push_str("<p>");
+                out.push_str("<p dir=\"auto\">");
                 spans_html(spans, &mut out);
                 out.push_str("</p>");
             }
@@ -108,7 +112,7 @@ pub fn to_html(doc: &RichDoc) -> String {
                 };
                 out.push_str(&format!("<{tag}>"));
                 for item in items {
-                    out.push_str("<li>");
+                    out.push_str("<li dir=\"auto\">");
                     spans_html(item, &mut out);
                     out.push_str("</li>");
                 }

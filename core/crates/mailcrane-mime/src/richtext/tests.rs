@@ -188,3 +188,20 @@ fn rich_messages_are_alternative_with_text_first_and_round_trip() {
         assert_eq!(parsed.attachments.len(), usize::from(with_files));
     }
 }
+
+/// Each paragraph and list item resolves its own direction at the recipient
+/// (#1860): an Arabic paragraph right to left, an English one left to right.
+#[test]
+fn every_paragraph_and_item_sends_dir_auto() {
+    let html = to_html(&RichDoc {
+        blocks: vec![
+            Block::Paragraph(vec![span("مرحبا")]),
+            Block::Paragraph(vec![span("Hello")]),
+            Block::BulletList(vec![vec![span("بند")], vec![span("item")]]),
+            Block::NumberedList(vec![vec![span("one")]]),
+        ],
+    });
+    assert_eq!(html.matches("<p dir=\"auto\">").count(), 2, "{html}");
+    assert_eq!(html.matches("<li dir=\"auto\">").count(), 3, "{html}");
+    assert!(!html.contains("<p>") && !html.contains("<li>"), "{html}");
+}
