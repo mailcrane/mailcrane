@@ -1060,7 +1060,9 @@ private fun PlainBody(
             text = annotated,
             // Each paragraph takes its direction from its own first strong character, not the device's (#1344).
             style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
-            modifier = Modifier.padding(16.dp).testTag(tag),
+            // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest line's
+            // (#1859 QA).
+            modifier = Modifier.fillMaxWidth().padding(16.dp).testTag(tag),
         )
     }
 }

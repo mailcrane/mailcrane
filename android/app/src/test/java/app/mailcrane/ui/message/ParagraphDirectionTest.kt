@@ -16,6 +16,7 @@ import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.Priority
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -111,6 +112,14 @@ class ParagraphDirectionTest {
     fun eachPlainParagraphTakesItsOwnDirectionOnAnEnglishDevice() {
         show(MessageBody.Plain(paragraphs.joinToString("\n\n"), quoted = null))
         assertEquals(expected, directions("message-plain", paragraphs))
+    }
+
+    @Test
+    fun aShortArabicBodyEndsAtTheRightEdge() {
+        show(MessageBody.Plain("\u0645\u0631\u062D\u0628\u0627", quoted = null))
+        val result = layout("message-plain")
+        // Laid out across the full width, its one line sits in the right half (#1859 QA, row 1).
+        assertTrue(result.getLineLeft(0) > result.size.width / 2f)
     }
 
     @Test
