@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -32,16 +33,29 @@ class AccountHomeTest {
     private var adding by mutableStateOf(false)
     private var account by mutableStateOf<Long?>(1L)
 
-    /** Mirrors `MainActivity.AppContent`: Add account replaces the home while it's open. */
+    /** Set by [show]: `MainActivity`'s success path, the shown account's state dropped as Add account closes. */
+    private var accountAdded: () -> Unit = {}
+
+    /** Not observed: the account a recreated app opens on, read only by the composition after a restore. */
+    private var recreatedOn: Long? = null
+
     private fun show() {
-        compose.setContent {
-            val states = rememberAccountHomeStates(account)
-            val id = account
-            when {
-                adding -> Text("Add account")
-                id != null -> AccountHome(states, id) { Home(id) }
-                else -> Text("Welcome")
-            }
+        compose.setContent { Host() }
+    }
+
+    /** Mirrors `MainActivity.AppContent`: Add account replaces the home while it's open. */
+    @Composable
+    private fun Host() {
+        val id = recreatedOn ?: account
+        val states = rememberAccountHomeStates(id)
+        accountAdded = {
+            id?.let(states::removeState)
+            adding = false
+        }
+        when {
+            adding -> Text("Add account")
+            id != null -> AccountHome(states, id) { Home(id) }
+            else -> Text("Welcome")
         }
     }
 
@@ -87,10 +101,11 @@ class AccountHomeTest {
         show()
         openSettings(1)
         adding = true
-        compose.waitForIdle()
-        // The new account is shown once it's added; the one Settings was opened in is dropped.
+        compose.onNodeWithText("Add account").assertIsDisplayed()
+        // Add account closes first; the new account is shown only once it's read, a frame or more later.
+        compose.runOnIdle { accountAdded() }
+        compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
         account = 2L
-        adding = false
         compose.onNodeWithText("Mailbox of 2").assertIsDisplayed()
         account = 1L
         compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
@@ -103,6 +118,27 @@ class AccountHomeTest {
         account = null
         compose.onNodeWithText("Welcome").assertIsDisplayed()
         // A new account given the same id doesn't open on the removed one's Settings.
+        account = 1L
+        compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun recreatedOnAnotherAccountDropsTheRestoredOne() {
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent { Host() }
+        openSettings(1)
+        adding = true
+        compose.onNodeWithText("Add account").assertIsDisplayed()
+        // The process is recreated with Add account open, on another account (the start view's choice).
+        recreatedOn = 2L
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText("Add account").assertIsDisplayed()
+        adding = false
+        compose.onNodeWithText("Mailbox of 2").assertIsDisplayed()
+        account = 2L
+        compose.waitForIdle()
+        // The first account, switched to later, doesn't open on the Settings page saved before.
+        recreatedOn = null
         account = 1L
         compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
     }
