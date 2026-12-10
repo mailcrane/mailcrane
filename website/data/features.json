@@ -204,18 +204,25 @@
         },
         {
           "title": "Sender pictures and density",
-          "text": "Initials on a steady colour, or your contacts' photos if you allow it, never images from the internet. Prefer more on screen? Pick Compact."
+          "text": "Initials on a steady colour, or your contacts' photos if you allow it, never images from the internet. Prefer more on screen? Pick Compact.",
+          "shots": [
+            "sender-pictures",
+            "compact"
+          ]
         },
         {
           "title": "Date headers",
-          "text": "Mail is grouped under Today, Yesterday, This week and then by month, in your language.",
+          "text": "Mail is grouped under Today, Yesterday, This week and then by month, with dates and times in your phone's format.",
           "screens": [
             "inbox-light.png"
           ]
         },
         {
           "title": "Ready offline",
-          "text": "Recent mail downloads in the background (on Wi-Fi by default) so it opens at once, and anything you do offline is sent when you're back."
+          "text": "Recent mail downloads in the background (on Wi-Fi by default) so it opens at once, and anything you do offline is sent when you're back.",
+          "shots": [
+            "offline"
+          ]
         },
         {
           "title": "Messages that moved",
@@ -312,7 +319,7 @@
         },
         {
           "title": "Rules on your server",
-          "text": "If your provider supports ManageSieve, rules run on the server, so mail is sorted even while your phone is off. Your other filters are left alone.",
+          "text": "If your provider supports ManageSieve, your rules run on the server, so mail is sorted even while your phone is off. A rule the server can't run stays on your phone. If the server already runs another filter, Mailcrane leaves it on and keeps your rules on the phone, unless you choose Use on server: that turns the other filter off but keeps it, so you can turn it back on in your provider's settings.",
           "highlight": true
         },
         {
@@ -404,7 +411,7 @@
         },
         {
           "title": "In your language",
-          "text": "Translations through Weblate, so anyone can help, once the Weblate project opens.",
+          "text": "The app is in English for now. Dates and times already follow your phone's language and region, and right-to-left languages get a right-to-left layout. Translations will come through Weblate, so anyone can help, once the Weblate project opens.",
           "soon": true
         }
       ]
