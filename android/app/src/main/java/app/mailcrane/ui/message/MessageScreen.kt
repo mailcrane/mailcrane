@@ -158,7 +158,11 @@ fun MessageScreen(
     messageId: Long,
     onBack: () -> Unit,
     folders: List<FolderSummary> = emptyList(),
-    /** The account it belongs to: the list of that account shows its Undo after Archive or Delete (#1008). */
+    /**
+     * The screen's account. Archive and Delete hand their Undo over as the message's own account, from the core;
+     * this one stands in only until the message is read (#1008, #1068). Not the message's account for one opened
+     * from a search of every account (#1785, #1786).
+     */
     accountId: Long,
     /**
      * The message was archived, deleted or moved (M4-15); the caller shows what comes next. Its id is the one

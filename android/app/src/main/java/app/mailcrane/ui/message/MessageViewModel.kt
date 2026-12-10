@@ -405,6 +405,13 @@ class MessageViewModel
          */
         val confirmForGood: StateFlow<Long?> = _confirmForGood.asStateFlow()
 
+        /**
+         * The message [confirmForGood] asked about and its account, read before the core was asked. It stands in
+         * only when no message is shown at the user's yes (a reload may have left none): the shown message's own
+         * account wins (#1790 self-review).
+         */
+        private var askedAbout: Pair<Long, Long>? = null
+
         /** An Archive or Delete is on its way: more are ignored until the screen leaves or it's refused. */
         private var leaving = false
 
@@ -729,7 +736,8 @@ class MessageViewModel
 
         /**
          * Moves the message to the account's Archive folder, then [MessageEffect.Left]. Held like a swipe, so the
-         * list shows "Archived · Undo" for it, a message of [accountId] (#1008).
+         * list shows "Archived · Undo" for it (#1008), as a message of its own account; [accountId], the screen's,
+         * stands in only until the message is read (#1068).
          */
         fun archive(accountId: Long) = actWithUndo(MessageAction.Archive, SwipeAction.ARCHIVE, accountId)
 
@@ -750,8 +758,13 @@ class MessageViewModel
             accountId: Long,
         ) {
             _confirmForGood.value = null
+            val asked = askedAbout
+            askedAbout = null
             if (id != messageId || leaving) return
             leaving = true
+            // Its account: the shown message's if there is one, else as read when the question was asked, as a
+            // reload while the dialog shows or while the core is asked again may leave none shown (#1790 review).
+            val account = accountOf(asked?.takeIf { it.first == id }?.second ?: accountId)
             viewModelScope.launch {
                 val folder = (_state.value as? MessageState.Ready)?.message?.folderId ?: 0L
                 val stillForGood =
@@ -769,7 +782,7 @@ class MessageViewModel
                 if (stillForGood) {
                     act(MessageAction.Delete, close = { MessageEffect.Left(it) })
                 } else {
-                    actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
+                    actWithUndo(MessageAction.Delete, SwipeAction.DELETE, account)
                 }
             }
         }
@@ -777,6 +790,7 @@ class MessageViewModel
         /** The "Delete for good?" question was dismissed: the message stays (#1068). */
         fun cancelDeleteForGood() {
             _confirmForGood.value = null
+            askedAbout = null
         }
 
         /**
@@ -794,6 +808,8 @@ class MessageViewModel
             leaving = true
             // The message this acts on, read once: a body fetch may follow it to a new id meanwhile (#748).
             val id = messageId
+            // Its account, read now: once the call returns, a reload may have left the state Loading (#1068 review).
+            val account = accountOf(accountId)
             viewModelScope.launch {
                 try {
                     // Asked of the core every time: it reads each message's own folder, so this doesn't need the
@@ -806,13 +822,14 @@ class MessageViewModel
                         // Nothing to undo, so ask first (#1068): nothing is deleted until the user confirms. State,
                         // not a one-off effect, so it can't wait unread and pop up at a later open (#1088 review).
                         leaving = false
+                        askedAbout = id to account
                         _confirmForGood.value = id
                         return@launch
                     }
                     core.swipeAction(id, action, undoable = true)
                     val offer = UndoOffer(id, swipe, offeredAt)
                     val left = undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS)
-                    if (left > 0) handOff.handToList(offer, accountId)
+                    if (left > 0) handOff.handToList(offer, account)
                     effects.post(MessageEffect.Left(id))
                 } catch (e: ActionFailure) {
                     leaving = false
@@ -820,6 +837,14 @@ class MessageViewModel
                 }
             }
         }
+
+        /**
+         * The account of the message shown: its own, from the core, as the conversation hands over (#839). A
+         * message of another account, opened from a search of every account, isn't the screen's (#1068). [screen]
+         * stands in until the message is read.
+         */
+        private fun accountOf(screen: Long): Long =
+            (_state.value as? MessageState.Ready)?.message?.accountId?.takeIf { it > 0 } ?: screen
 
         private fun oneMessage(
             id: Long,
@@ -1197,6 +1222,7 @@ class MessageViewModel
             }
             // Left with "Delete for good?" up: the question goes with the screen (#1088 review).
             _confirmForGood.value = null
+            askedAbout = null
         }
 
         private suspend fun decideLink(
