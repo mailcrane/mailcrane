@@ -84,6 +84,30 @@ function Get-QaPass([string] $Repo, [string] $Head, [string] $Account) {
     return $null
 }
 
+# $Head's statuses, newest first, or $null when the read failed (review of #1837). A commit with no statuses
+# is an empty list, not $null, so a guard that must fail closed can tell "nothing set" from "couldn't read".
+function Read-HeadStatuses([string] $Repo, [string] $Head) {
+    $raw = Invoke-Gh @('api', "repos/$Repo/commits/$Head/statuses?per_page=100")
+    if ($null -eq $raw) { return $null }
+    try { $parsed = $raw | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    # Windows PowerShell hands a JSON array on as one object: foreach unrolls it.
+    $list = @(foreach ($s in $parsed) { $s })
+    return , $list
+}
+
+# The newest status of $Context in $Statuses (Read-HeadStatuses' list) when it's in $State and set by
+# $Account, else $null. The newest one for the context decides; with no account nothing counts (#830).
+function Find-FleetStatus($Statuses, [string] $Context, [string] $State, [string] $Account) {
+    if (-not "$Account".Trim()) { return $null }
+    foreach ($s in @($Statuses)) {
+        if ($s.context -ne $Context) { continue }
+        if ($s.state -ne $State) { return $null }
+        if ("$($s.creator.login)" -ne "$Account".Trim()) { return $null }
+        return $s
+    }
+    return $null
+}
+
 $ReviewFindingsContext = 'mailbot-review/findings'
 $QaFindingsContext = 'mailbot-qa/findings'
 

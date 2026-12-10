@@ -21,12 +21,14 @@ head (review-clearance.ps1's Get-QaPass), and this script:
 
 -Revoke takes a pass back: the status on -Sha becomes failure, and the comment gives -Reason.
 
--Fail records that QA found problems on -Sha (#1822): with the same head checks as a pass (but no clearance
-check), it sets `mailbot-qa/findings` to failure on that full SHA and posts -Reason. pr-sweep then shows the
-PR as waiting on its owner, `owner (QA findings)`, not on QA (and no QA-STALL), until a push leaves the
-status on the old commit, or a pass. A head that has QA's pass is refused: -Revoke it first, since
-auto-queue and the queue gate read only the pass. It takes no -Level, -Note or -Force. The red status means "QA has findings", not a CI failure: no gate
-reads it.
+-Fail records that QA found problems on -Sha (#1822): with the same head checks as a pass (but no
+clearance check), and only on a PR that touches android/ (the only PRs pr-sweep reads QA's findings on), it
+sets `mailbot-qa/findings` to failure on that full SHA and posts -Reason. pr-sweep then shows the PR as
+waiting on its owner, `owner (QA findings)`, not on QA (and no QA-STALL), until a push leaves the status on
+the old commit, a pass, or the owner's `findings.ps1 -Qa -Answered` (answered without a push). A head that
+has QA's pass is refused: -Revoke it first, since auto-queue and the queue gate read only the pass; so is a
+head whose pass can't be ruled out (no fleet account, or its statuses couldn't be read). It takes no
+-Level, -Note or -Force. The red status means "QA has findings", not a CI failure: no gate reads it.
 
 Exit codes: 0 done, 2 refused (the reason is printed), 1 an error.
 
@@ -105,8 +107,10 @@ function Add-Comment([string] $Body) {
 }
 
 # $After: what was already set when this is the re-read, so a failed read doesn't hide it.
+# -Fail also reads the PR's files: pr-sweep reads QA's findings only on a PR that touches android/.
 function Get-Head([string] $After = '') {
-    $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid,labels')
+    $fields = if ($Fail) { 'state,headRefOid,labels,files' } else { 'state,headRefOid,labels' }
+    $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', $fields)
     if (-not $json) { Exit-Error $(if ($After) { "$After is set, but #$Pr couldn't be read again to check its head hadn't moved" } else { "#$Pr couldn't be read" }) }
     return ($json | ConvertFrom-Json)
 }
@@ -146,11 +150,21 @@ if (-not $head.StartsWith($Sha)) {
 $short = $head.Substring(0, 7)
 
 if ($Fail) {
+    # pr-sweep reads QA's findings only on a PR that touches android/ (no QA otherwise), so findings on any
+    # other PR would show nowhere while it's queued (review of #1837). Files that couldn't be read refuse too.
+    if ($null -eq $view.PSObject.Properties['files']) { Exit-Refused "its files couldn't be read, so it can't be checked for android/ changes" }
+    if (-not @($view.files | Where-Object { "$($_.path)" -like 'android/*' })) {
+        Exit-Refused "it touches no android/ files, so it has no QA step and pr-sweep never reads QA's findings on it. Tell its owner and review instead."
+    }
     # A pass on this head would still let it merge (auto-queue and the queue gate read only the pass): take it
-    # back first, so the two never disagree.
+    # back first, so the two never disagree. The check fails closed (review of #1837): with no fleet account,
+    # or statuses that couldn't be read, a pass can't be ruled out, so nothing is set.
     . (Join-Path $PSScriptRoot 'review-clearance.ps1')
     $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
-    if ($account -and (Get-QaPass $Repo $head $account)) {
+    if (-not $account) { Exit-Error "the fleet account couldn't be read (MERGE_FLEET_ACCOUNT unset and gh api user failed), so $short can't be checked for a QA pass; nothing is set" }
+    $statuses = Read-HeadStatuses $Repo $head
+    if ($null -eq $statuses) { Exit-Error "the statuses of $short couldn't be read, so it can't be checked for a QA pass; nothing is set" }
+    if (Find-FleetStatus $statuses $QaStatusContext 'success' $account) {
         Exit-Refused "$short has a QA pass. Take it back first (qa-pass.ps1 -Pr $Pr -Sha $short -Revoke -Reason ""...""), then record the findings."
     }
     # The findings go on the tested commit by its full SHA; the description holds no free text (#811).

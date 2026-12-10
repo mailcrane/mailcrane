@@ -47,6 +47,25 @@ $script:statuses = '[' + (Status 'mailbot-review/cleared' 'fleet-account' 'failu
 Check ($null -eq (Get-ReviewFindings 'o/r' 'abc' 'fleet-account')) "a revoked clearance or QA's findings aren't review's findings"
 $script:statuses = '[' + (Status 'mailbot-review/findings' 'fleet-account' 'failure') + ',' + (Status 'mailbot-qa/passed' 'fleet-account' 'failure') + ']'
 Check ($null -eq (Get-QaFindings 'o/r' 'abc' 'fleet-account')) "review's findings or a revoked QA pass aren't QA's findings"
+# QA's findings answered without a push (findings.ps1 -Qa -Answered, review of #1837): a newer success is none.
+$script:statuses = '[' + (Status 'mailbot-qa/findings' 'fleet-account' 'success') + ',' + (Status 'mailbot-qa/findings' 'fleet-account' 'failure') + ']'
+Check ($null -eq (Get-QaFindings 'o/r' 'abc' 'fleet-account')) 'QA findings answered without a push (a newer success) are none'
+
+# Read-HeadStatuses and Find-FleetStatus (review of #1837): the guards that must fail closed tell a failed
+# read ($null) apart from a commit with no statuses (an empty list).
+$script:statuses = $null
+Check ($null -eq (Read-HeadStatuses 'o/r' 'abc')) 'a failed statuses read is $null'
+$script:statuses = '[]'
+$list = Read-HeadStatuses 'o/r' 'abc'
+Check ($null -ne $list -and @($list).Count -eq 0) 'no statuses is an empty list, not $null'
+$script:statuses = '[' + (Status 'mailbot-review/cleared' 'fleet-account') + ',' + (Status 'mailbot-qa/passed' 'a-writer') + ']'
+$list = Read-HeadStatuses 'o/r' 'abc'
+Check ($null -ne (Find-FleetStatus $list 'mailbot-review/cleared' 'success' 'fleet-account')) "the fleet account's newest success is found"
+Check ($null -eq (Find-FleetStatus $list 'mailbot-qa/passed' 'success' 'fleet-account')) "another writer's status isn't"
+Check ($null -eq (Find-FleetStatus $list 'mailbot-review/cleared' 'failure' 'fleet-account')) "another state isn't"
+Check ($null -eq (Find-FleetStatus $list 'mailbot-review/cleared' 'success' '')) 'no account finds nothing'
+$script:statuses = '[' + (Status 'mailbot-review/cleared' 'fleet-account' 'failure') + ',' + (Status 'mailbot-review/cleared' 'fleet-account') + ']'
+Check ($null -eq (Find-FleetStatus (Read-HeadStatuses 'o/r' 'abc') 'mailbot-review/cleared' 'success' 'fleet-account')) 'the newest status decides (a revoked clearance)'
 
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
