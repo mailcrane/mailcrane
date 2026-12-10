@@ -54,6 +54,7 @@ import app.mailcrane.work.SnoozeWaker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -1657,17 +1658,19 @@ class MessageViewModelTest {
     @Test
     fun snoozeAndUnsnoozeRescheduleTheBackgroundWake() =
         runTest {
-            val scheduled = mutableListOf<Long?>()
+            // The schedule runs off the main thread: each one is read from here as it comes.
+            val scheduled = Channel<Long?>(Channel.UNLIMITED)
             val snoozes = FakeSnoozes().apply { next = 1_800_000_600 }
-            val waker = SnoozeWaker(snoozes, { emptyList() }, { scheduled += it })
+            val waker = SnoozeWaker(snoozes, { emptyList() }, { scheduled.trySend(it) })
             val vm = messageViewModel(FakeMessageCore(), snoozeWakes = waker)
             vm.snooze(1_800_000_600)
             assertEquals(MessageEffect.Close, vm.effects.first())
-            assertEquals(listOf<Long?>(1_800_000_600), scheduled)
+            assertEquals(1_800_000_600L, scheduled.receive())
             snoozes.next = null
             vm.unsnooze()
             assertEquals(MessageEffect.Close, vm.effects.first())
-            assertEquals(listOf<Long?>(1_800_000_600, null), scheduled)
+            assertEquals(null, scheduled.receive())
+            assertTrue(scheduled.tryReceive().isFailure)
         }
 
     @Test

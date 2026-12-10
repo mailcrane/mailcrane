@@ -3,7 +3,7 @@
 #![allow(clippy::expect_used)] // test helpers may panic
 
 use mailcrane_core::oauth::{begin, complete, OAuthError, OAuthProvider, TokenCache};
-use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
+use mailcrane_core::secrets::{Secret, SecretError, SecretKey, SecretStore};
 use mailcrane_testkit::{FakeTokenEndpoint, MemorySecretStore};
 use std::time::Duration;
 
@@ -113,6 +113,34 @@ async fn refresh_tokens_live_only_in_secure_storage_and_are_used_to_refresh() {
         "rotated refresh token saved"
     );
     assert!(!format!("{fresh:?}").contains("access-"));
+}
+
+/// #1601: a refresh whose token can't be read because secure storage is locked
+/// for now is `StorageLocked` (temporary), not `Storage`, and keeps the token.
+#[tokio::test]
+async fn a_locked_secret_store_is_a_temporary_refresh_failure() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let secrets = MemorySecretStore::new();
+    let cache = TokenCache::new();
+    let roots = [server.root_cert_der().to_vec()];
+    let tokens = sign_in(&server).await;
+    cache.save(&secrets, DB, 4, &tokens, 0).expect("save");
+    for (error, expected) in [
+        (SecretError::Unavailable, OAuthError::StorageLocked),
+        (SecretError::Invalidated, OAuthError::Storage),
+    ] {
+        secrets.fail_with(Some(error));
+        let result = cache
+            .access_token(&secrets, DB, 4, &provider(&server), 10_000, &roots, T)
+            .await;
+        assert_eq!(result, Err(expected));
+    }
+    secrets.fail_with(None);
+    assert!(stored(&secrets, 4).is_some(), "the refresh token is kept");
+    let after = cache
+        .access_token(&secrets, DB, 4, &provider(&server), 10_000, &roots, T)
+        .await;
+    assert!(after.is_ok(), "it refreshes once unlocked");
 }
 
 #[tokio::test]

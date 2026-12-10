@@ -70,8 +70,8 @@ class OutboxWorker(
          * already do beside [schedule]'s.
          *
          * KEEP still drops this request while an earlier one under the same name waits or runs; the running
-         * one reads the queued accounts again after each pass ([outboxWork]), so mail queued while it lives is
-         * still sent. Not REPLACE (it can cancel a running send, leaving a message "sending"), nor
+         * one reads the queued accounts again after each pass ([outboxWork]) and retries if any are left, so mail
+         * queued while it lives is still sent. Not REPLACE (it can cancel a running send, leaving a message "sending"), nor
          * APPEND_OR_REPLACE (an appended request waits behind a retrying one, and builds chains, #1830).
          */
         fun scheduleNew(context: Context) = enqueue(context, NEW_NAME)
@@ -95,37 +95,38 @@ private const val MAX_PASSES = 3
 
 /**
  * One background outbox run (#1829): sends every account with queued mail, then reads the accounts again and
- * sends the ones it hasn't tried yet (mail queued meanwhile, whose own request KEEP may have dropped), for at
- * most [MAX_PASSES] passes. `success()` only when every send left nothing and no untried account is left;
+ * sends those queued meanwhile (whose own request KEEP may have dropped), an account already sent this run
+ * included, for at most [MAX_PASSES] passes. An account whose send left mail (waiting out its retry delay) or
+ * threw isn't sent again in this run. `success()` only when every send left nothing and the outbox reads empty;
  * otherwise `retry()`, as when the accounts can't be read. "Left" is a flag, never a sum that could wrap.
  */
 internal suspend fun outboxWork(
     accounts: suspend () -> List<Long>,
     send: suspend (Long) -> UInt,
 ): ListenableWorker.Result {
-    val tried = mutableSetOf<Long>()
-    var anyLeft = false
+    // Accounts whose send left mail or failed: they wait for the retry.
+    val waiting = mutableSetOf<Long>()
     for (pass in 0..MAX_PASSES) {
-        val untried =
+        val queued =
             try {
                 accounts()
             } catch (_: OutboxFailure) {
                 return ListenableWorker.Result.retry()
-            }.filter { it !in tried }
+            }
+        val toSend = queued.filter { it !in waiting }
         // The read after the last pass only checks: anything new then waits for the retry.
-        if (untried.isEmpty() || pass == MAX_PASSES) {
-            val done = !anyLeft && untried.isEmpty()
+        if (toSend.isEmpty() || pass == MAX_PASSES) {
+            val done = waiting.isEmpty() && queued.isEmpty()
             return if (done) ListenableWorker.Result.success() else ListenableWorker.Result.retry()
         }
-        for (account in untried) {
-            tried += account
+        for (account in toSend) {
             val left =
                 try {
                     send(account)
                 } catch (_: SyncFailure) {
                     1u
                 }
-            if (left != 0u) anyLeft = true
+            if (left != 0u) waiting += account
         }
     }
     return ListenableWorker.Result.retry()

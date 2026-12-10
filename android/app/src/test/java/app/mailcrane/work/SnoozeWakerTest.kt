@@ -160,6 +160,19 @@ class SnoozeWakerTest {
             assertEquals(emptyList<List<Long>>(), posted)
         }
 
+    /** #1426 review: a reschedule never replaces a running background wake; only the wake itself does. */
+    @Test
+    fun rescheduleGoesThroughTheScheduleThatSparesARunningWake() =
+        runTest {
+            val spared = mutableListOf<Long?>()
+            val split = SnoozeWaker(core, ::post, { scheduled += it }, { spared += it })
+            split.reschedule()
+            assertEquals(listOf<Long?>(2_000), spared)
+            assertEquals(emptyList<Long?>(), scheduled)
+            split.wake()
+            assertEquals(listOf<Long?>(2_000), scheduled)
+        }
+
     @Test
     fun aRescheduleWhoseReadFailsLeavesTheScheduleAlone() =
         runTest {

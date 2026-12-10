@@ -36,7 +36,10 @@ class OutboxWorkerTest {
     private val success = ListenableWorker.Result.success()
     private val retry = ListenableWorker.Result.retry()
 
-    /** Accounts queued in order, a send per account returning its remaining count, and the sends made. */
+    /**
+     * The accounts with queued mail, in order, and the sends made. A send returns [onSend]'s count (after its
+     * side effects), and an account whose send leaves nothing leaves the queue, as in the core.
+     */
     private class Fake(
         var queued: List<Long>,
     ) {
@@ -50,9 +53,13 @@ class OutboxWorkerTest {
                     reads++
                     queued
                 },
-                send = {
-                    sent += it
-                    onSend(it)
+                send = { account ->
+                    sent += account
+                    val before = queued
+                    val left = onSend(account)
+                    // Gone unless the send queued it again.
+                    if (left == 0u && account in before) queued = queued - account
+                    left
                 },
             )
     }
@@ -62,11 +69,29 @@ class OutboxWorkerTest {
         runBlocking {
             val fake = Fake(listOf(1L))
             fake.onSend = { account ->
-                if (account == 1L) fake.queued = listOf(1L, 2L)
+                if (account == 1L) fake.queued = fake.queued + 2L
                 0u
             }
             assertEquals(success, fake.run())
             assertEquals(listOf(1L, 2L), fake.sent)
+        }
+
+    /** #1829 review: mail queued again for an account this run already sent is sent too, not left behind. */
+    @Test
+    fun anAccountQueuedAgainAfterItsSendIsSentAgain() =
+        runBlocking {
+            val fake = Fake(listOf(1L, 2L))
+            var requeued = false
+            fake.onSend = { account ->
+                if (account == 2L && !requeued) {
+                    requeued = true
+                    fake.queued = fake.queued + 1L
+                }
+                0u
+            }
+            assertEquals(success, fake.run())
+            assertEquals(listOf(1L, 2L, 1L), fake.sent)
+            assertEquals(emptyList<Long>(), fake.queued)
         }
 
     @Test
@@ -88,6 +113,8 @@ class OutboxWorkerTest {
             val fake = Fake(listOf(1L, 2L))
             fake.onSend = { if (it == 1L) UInt.MAX_VALUE else 1u }
             assertEquals(retry, fake.run())
+            // Each is sent once: mail left waits out its delay, for the retry.
+            assertEquals(listOf(1L, 2L), fake.sent)
         }
 
     @Test
@@ -114,18 +141,6 @@ class OutboxWorkerTest {
             assertEquals(success, fake.run())
             assertEquals(emptyList<Long>(), fake.sent)
             assertEquals(1, fake.reads)
-        }
-
-    @Test
-    fun anAccountRemovedBetweenPassesIsNotSent() =
-        runBlocking {
-            val fake = Fake(listOf(1L))
-            fake.onSend = {
-                fake.queued = listOf(2L)
-                0u
-            }
-            assertEquals(success, fake.run())
-            assertEquals(listOf(1L, 2L), fake.sent)
         }
 
     @Before

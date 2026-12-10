@@ -68,4 +68,8 @@ pub enum OAuthError {
     /// Secure storage failed.
     #[error("secure storage error")]
     Storage,
+    /// Secure storage is locked for now (`SecretError::Unavailable`, before the
+    /// first unlock after a reboot, #1601): temporary, unlike [`Self::Storage`].
+    #[error("secure storage is locked")]
+    StorageLocked,
 }

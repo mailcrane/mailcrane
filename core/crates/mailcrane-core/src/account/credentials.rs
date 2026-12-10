@@ -252,6 +252,8 @@ pub async fn refresh_token(
         .map(|_| ())
         .map_err(|e| match e {
             OAuthError::Storage => CredentialError::Storage,
+            // Locked for now (#1601): temporary, never a refusal.
+            OAuthError::StorageLocked => CredentialError::Unavailable,
             // Couldn't reach the provider now, or it answered with something
             // that isn't a token reply (an outage): a cached token may still
             // work, and the connection will say if not. Only a clear refusal

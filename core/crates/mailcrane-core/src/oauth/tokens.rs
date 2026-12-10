@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::flow::{refresh, Tokens};
 use super::{OAuthError, OAuthProvider};
-use crate::secrets::{Secret, SecretKey, SecretStore};
+use crate::secrets::{Secret, SecretError, SecretKey, SecretStore};
 
 /// Refresh this long before the access token expires.
 const EARLY_SECS: i64 = 5 * 60;
@@ -191,7 +191,7 @@ impl TokenCache {
                     &SecretKey::oauth_refresh_token(account),
                     &Secret::from_string(refresh.clone()),
                 )
-                .map_err(|_| OAuthError::Storage)?;
+                .map_err(storage_error)?;
         }
         let lifetime = tokens.expires_in.unwrap_or(DEFAULT_LIFETIME_SECS);
         let expires_at = now.saturating_add(i64::try_from(lifetime).unwrap_or(i64::MAX));
@@ -442,6 +442,15 @@ impl TokenCache {
     }
 }
 
+/// A secure-storage failure as an [`OAuthError`]: locked for now is
+/// temporary (#1601), anything else is a storage failure.
+fn storage_error(error: SecretError) -> OAuthError {
+    match error {
+        SecretError::Unavailable => OAuthError::StorageLocked,
+        SecretError::Invalidated | SecretError::Other { .. } => OAuthError::Storage,
+    }
+}
+
 /// The account's stored refresh token, or `None` if there is none.
 /// `ReauthRequired` for one that isn't text (no provider would take it).
 fn stored_refresh_token(
@@ -450,7 +459,7 @@ fn stored_refresh_token(
 ) -> Result<Option<zeroize::Zeroizing<String>>, OAuthError> {
     let Some(stored) = secrets
         .get(&SecretKey::oauth_refresh_token(account))
-        .map_err(|_| OAuthError::Storage)?
+        .map_err(storage_error)?
     else {
         return Ok(None);
     };

@@ -19,6 +19,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.mailcrane.MainActivity
@@ -39,6 +40,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -62,6 +64,7 @@ class SnoozeWaker internal constructor(
     private val core: MailboxCore,
     private val notify: suspend (List<WokenMessage>) -> List<Long>,
     private val schedule: (Long?) -> Unit,
+    private val scheduleUnlessRunning: (Long?) -> Unit = schedule,
 ) : SnoozeWakeSchedule {
     @Inject
     constructor(
@@ -72,6 +75,7 @@ class SnoozeWaker internal constructor(
         core,
         gatedSnoozeNotices(context, settings),
         { SnoozeWorker.scheduleAt(context, it) },
+        { SnoozeWorker.scheduleUnlessRunning(context, it) },
     )
 
     /** Wakes what's due, notifies, and schedules the background job for the next wake time. */
@@ -90,7 +94,9 @@ class SnoozeWaker internal constructor(
      */
     override suspend fun reschedule() {
         try {
-            schedule(core.nextSnoozeWake())
+            val next = core.nextSnoozeWake()
+            // Never cancels a running SnoozeWorker (#1426 review): it schedules the next wake itself as it ends.
+            withContext(Dispatchers.IO) { scheduleUnlessRunning(next) }
         } catch (_: SnoozeFailure) {
             // The database failed: the schedule stays as it was, and the next wake or snooze sets it again.
         }
@@ -306,6 +312,28 @@ class SnoozeWorker(
                     .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
                     .build()
             work.enqueueUniqueWork(NAME, ExistingWorkPolicy.REPLACE, request)
+        }
+
+        /**
+         * [scheduleAt], unless the job is running now (#1426 review): replacing it would cancel a wake part-way,
+         * between its notices and their ack or before its replay, and the running job schedules the next wake
+         * itself as it ends ([snoozeWork]). Blocking: call it off the main thread.
+         */
+        fun scheduleUnlessRunning(
+            context: Context,
+            wakeAt: Long?,
+        ) {
+            val running =
+                try {
+                    WorkManager
+                        .getInstance(context)
+                        .getWorkInfosForUniqueWork(NAME)
+                        .get()
+                        .any { it.state == WorkInfo.State.RUNNING }
+                } catch (_: ExecutionException) {
+                    false
+                }
+            if (!running) scheduleAt(context, wakeAt)
         }
     }
 }

@@ -44,6 +44,7 @@ import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -957,10 +958,11 @@ class MessageViewModel
             viewModelScope.launch {
                 try {
                     block()
-                    // The background wake follows the new next wake time, so the message comes back at its time
-                    // with the app closed (#1426). Before the close, which can end this scope.
-                    snoozeWakes.reschedule()
                     effects.post(MessageEffect.Close)
+                    // The background wake follows the new next wake time, so the message comes back at its time
+                    // with the app closed (#1426). After the close, so the screen never waits on it, and finished
+                    // even if the closing screen ends this scope.
+                    withContext(NonCancellable) { snoozeWakes.reschedule() }
                 } catch (e: SnoozeFailure) {
                     val reason =
                         when (e) {

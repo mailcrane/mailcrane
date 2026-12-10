@@ -83,7 +83,8 @@ impl From<core::OAuthError> for OAuthFailure {
             E::Network => Self::Network,
             E::Tls => Self::Tls,
             E::Refused | E::Malformed => Self::Refused,
-            E::Storage => Self::Storage,
+            // The sign-in screen says the same for both: a new sign-in can't save its token now.
+            E::Storage | E::StorageLocked => Self::Storage,
         }
     }
 }
