@@ -1,13 +1,11 @@
 package app.mailcrane.settings.groups
 
-import androidx.compose.foundation.clickable
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import app.mailcrane.R
+import app.mailcrane.settings.OpeningRow
 import app.mailcrane.settings.SettingsScreenId
 
 /**
@@ -22,13 +20,11 @@ internal fun AdvancedScreen(
 ) {
     GroupScaffold(SettingsScreenId.Advanced.title, onBack) {
         Highlightable(listOf("background_download")) { sections.advanced() }
-        ListItem(
-            headlineContent = { Text(stringResource(SettingsScreenId.PushWakeUps.title)) },
-            supportingContent = { Text(stringResource(R.string.settings_push_wake_ups_row_summary)) },
-            modifier =
-                Modifier
-                    .clickable { onOpen(SettingsScreenId.PushWakeUps) }
-                    .testTag("group-${SettingsScreenId.PushWakeUps.name}"),
+        OpeningRow(
+            title = stringResource(SettingsScreenId.PushWakeUps.title),
+            summary = stringResource(R.string.settings_push_wake_ups_row_summary),
+            onClick = { onOpen(SettingsScreenId.PushWakeUps) },
+            modifier = Modifier.testTag("group-${SettingsScreenId.PushWakeUps.name}"),
         )
         sections.debugTools()
     }

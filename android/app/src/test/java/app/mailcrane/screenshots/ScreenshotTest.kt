@@ -34,6 +34,8 @@ import app.mailcrane.core.SettingsSource
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.AccountColorContent
 import app.mailcrane.settings.AccountColorState
+import app.mailcrane.settings.AccountsSection
+import app.mailcrane.settings.DisplayNameRowContent
 import app.mailcrane.settings.LocalSwipePreviewNow
 import app.mailcrane.settings.RulesList
 import app.mailcrane.settings.RulesState
@@ -41,6 +43,7 @@ import app.mailcrane.settings.SaveSentContent
 import app.mailcrane.settings.SettingsContent
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SignatureContent
+import app.mailcrane.settings.SignatureRowContent
 import app.mailcrane.settings.SignatureState
 import app.mailcrane.settings.groups.GroupSections
 import app.mailcrane.settings.groups.GroupSettings
@@ -52,6 +55,8 @@ import app.mailcrane.ui.account.SetupStep
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
+import app.mailcrane.ui.compose.RecipientChip
+import app.mailcrane.ui.compose.RecipientFieldState
 import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.messagelist.MessageListContent
@@ -149,8 +154,55 @@ class ScreenshotTest {
             )
         }
 
+    /** #1450: the list beside the open message (here message 2), as the list pane of a tablet shows it. */
     @Test
-    fun settings() = capture("settings") { SettingsContent(onBack = {}) }
+    fun messageListCurrent() =
+        capture("message_list_current") {
+            MessageListContent(
+                state = MessageListState(messages = (1L..6L).map(::message), isLoading = false),
+                title = "Inbox",
+                snackbar = SnackbarHostState(),
+                onRefresh = {},
+                onLoadMore = {},
+                onCompose = {},
+                onOpenSearch = {},
+                openMessageIds = setOf(2),
+            )
+        }
+
+    /** #1451: compose on a wide screen keeps to a readable width, centred. */
+    @Test
+    @Config(qualifiers = "en-rGB-w1280dp-h800dp-mdpi")
+    fun composeWide() =
+        capture("compose_wide") {
+            ComposeContent(
+                ComposeUiState(
+                    accounts = listOf(AccountSummary(1, "ann@example.org", "Ann")),
+                    fromAccountId = 1,
+                    to =
+                        RecipientFieldState(
+                            chips = listOf(RecipientChip("Bob <bob@example.net>", "Bob", "bob@example.net", null)),
+                        ),
+                    subject = "Plans for the week",
+                    body = "Hello Bob,\n\nSee you at lunch on Thursday.\n\nAnn",
+                ),
+                ComposeActions(),
+            )
+        }
+
+    @Test
+    fun settings() =
+        capture("settings") {
+            SettingsContent(onBack = {}) { AccountsSection(SCREENSHOT_ACCOUNTS, onAdd = {}) }
+        }
+
+    /** #1283: on a tablet the list keeps a readable width, centred. */
+    @Test
+    @Config(qualifiers = "en-rGB-w840dp-h1200dp-mdpi")
+    fun settingsTablet() =
+        capture("settings_tablet") {
+            SettingsContent(onBack = {}) { AccountsSection(SCREENSHOT_ACCOUNTS, onAdd = {}) }
+        }
 
     @Test
     fun setupGoogleWorkspace() =
@@ -238,16 +290,25 @@ class ScreenshotTest {
     @Test
     fun accountSettings() =
         capture("account_settings") {
+            // #1284: the page's rows as they come, with Your name and Signature opening their own screens.
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                DisplayNameRowContent(name = "Ann", onClick = {})
+                SignatureRowContent(enabled = true, onOpen = {})
                 SaveSentContent(current = SaveSentSetting.AUTOMATIC, onChange = {})
-                SignatureContent(
-                    state = SignatureState(loaded = true, text = "Ann\nexample.org"),
-                    onTextChange = {},
-                    onEnabledChange = {},
-                    onSave = {},
-                )
                 AccountColorContent(state = AccountColorState(chosen = null, automatic = 3), onChange = {})
             }
+        }
+
+    /** #1284: the signature on its own screen. */
+    @Test
+    fun accountSignature() =
+        capture("account_signature") {
+            SignatureContent(
+                state = SignatureState(loaded = true, text = "Ann\nexample.org"),
+                onTextChange = {},
+                onEnabledChange = {},
+                onSave = {},
+            )
         }
 
     @Test
@@ -355,5 +416,9 @@ class ScreenshotTest {
 
         /** Name, dark theme, font scale. */
         val VARIANTS = listOf(Triple("light", false, 1f), Triple("dark", true, 1f), Triple("large", false, 2f))
+
+        /** The accounts the settings goldens list (#1283). */
+        val SCREENSHOT_ACCOUNTS =
+            listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "ann@example.net", "Ann (work)"))
     }
 }

@@ -51,7 +51,15 @@ class SettingsRegistryTest {
         val missing = stored.filter { it !in registered && it !in internalSettingKeys }
         assertEquals("settings missing from the registry", emptyList<String>(), missing)
         // And the per-account settings.
-        for (key in listOf("signature", "save_sent", "account_color", "authserv_id", "rules", "sign_in")) {
+        for (key in listOf(
+            "display_name",
+            "signature",
+            "save_sent",
+            "account_color",
+            "authserv_id",
+            "rules",
+            "sign_in",
+        )) {
             assertTrue(key, settingsRegistry.any { it.key == key && it.scope == SettingScope.Account })
         }
         assertEquals("keys are unique", registered.size, settingsRegistry.size)
@@ -73,6 +81,22 @@ class SettingsRegistryTest {
         // #816 review: punctuation, hyphens and several words.
         assertTrue("wifi", search("wifi").any { it.entry.key == "background_download" })
         assertTrue("sign off", search("sign off").any { it.entry.key == "signature" })
+        // #1284: the name recipients see, per account.
+        for (query in listOf("your name", "sender name", "from name")) {
+            assertTrue(query, search(query).any { it.entry.key == "display_name" })
+        }
+        // #1283 self-review: words the old, longer summaries carried still find their setting.
+        for ((query, key) in listOf(
+            "face unlock" to "app_lock_enabled",
+            "utm" to "clean_links",
+            "tracking parameters" to "clean_links",
+            "IMAP gateway" to "unifiedpush.enabled",
+            "JMAP" to "unifiedpush.enabled",
+            "permanent notification" to "always_on_sync",
+            "initials" to "contact_photos",
+        )) {
+            assertTrue(query, search(query).any { it.entry.key == key })
+        }
         assertTrue("dark theme", search("dark theme").any { it.entry.key == "theme_mode" })
         assertTrue("theme dark", search("theme dark").any { it.entry.key == "theme_mode" })
         assertTrue("unifiedpush", search("UnifiedPush").any { it.entry.key == "unifiedpush.enabled" })

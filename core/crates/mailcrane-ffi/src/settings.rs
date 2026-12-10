@@ -1,6 +1,7 @@
 //! Per-account settings for the apps: the signature (M2-10) and the
 //! marker colour (M4-20).
 
+use mailcrane_core::account::display_name::{self, DisplayNameError};
 use mailcrane_core::compose::signature;
 use mailcrane_store::{
     is_valid_authserv_id, AccountId, SaveSentCopy, SignatureSetting, Store, ACCOUNT_COLOR_COUNT,
@@ -34,6 +35,13 @@ pub enum SettingsFailure {
     /// The provider's authentication server name isn't a host name.
     #[error("not a server name")]
     InvalidAuthservId,
+    /// The sender name has a line break or another control character
+    /// (#1284).
+    #[error("the name has control characters")]
+    InvalidName,
+    /// The sender name is longer than 256 characters (#1284).
+    #[error("the name is too long")]
+    NameTooLong,
 }
 
 /// Whether to save sent messages to the Sent folder.
@@ -449,6 +457,77 @@ mod authserv_tests {
         assert_eq!(
             get_provider_authserv_id(path, 999),
             Err(SettingsFailure::NotFound)
+        );
+    }
+}
+
+/// Changes the account's sender name, the name in From (#1284): trimmed,
+/// and empty sends from the address alone. Returns the name as saved, to
+/// show back. Mail already in the outbox keeps the name it was built with.
+#[uniffi::export]
+pub fn set_account_display_name(
+    db_path: String,
+    account_id: i64,
+    name: String,
+) -> Result<String, SettingsFailure> {
+    let store = open(&db_path)?;
+    display_name::set_display_name(&store, AccountId(account_id), &name).map_err(|e| match e {
+        DisplayNameError::InvalidCharacters => SettingsFailure::InvalidName,
+        DisplayNameError::TooLong => SettingsFailure::NameTooLong,
+        DisplayNameError::NoSuchAccount => SettingsFailure::NotFound,
+        DisplayNameError::Storage => SettingsFailure::Storage,
+    })
+}
+
+#[cfg(test)]
+mod display_name_tests {
+    use super::*;
+    use mailcrane_store::{NewAccount, Security};
+
+    #[test]
+    fn the_sender_name_is_saved_trimmed_and_listed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let id = Store::open(&path)
+            .expect("store")
+            .insert_account(&NewAccount {
+                display_name: "Ann".into(),
+                email: "ann@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "ann".into(),
+            })
+            .expect("account")
+            .0;
+        assert_eq!(
+            set_account_display_name(path.clone(), id, "  Ann Example ".into()),
+            Ok("Ann Example".into())
+        );
+        let listed = crate::compose::list_accounts(path.clone()).expect("accounts");
+        assert_eq!(listed[0].display_name, "Ann Example");
+
+        assert_eq!(
+            set_account_display_name(path.clone(), id, "Ann\r\nBcc: x@example.net".into()),
+            Err(SettingsFailure::InvalidName)
+        );
+        assert_eq!(
+            set_account_display_name(path.clone(), id, "a".repeat(257)),
+            Err(SettingsFailure::NameTooLong)
+        );
+        assert_eq!(
+            set_account_display_name(path.clone(), 999, "Nobody".into()),
+            Err(SettingsFailure::NotFound)
+        );
+        // Refused names changed nothing.
+        let listed = crate::compose::list_accounts(path.clone()).expect("accounts");
+        assert_eq!(listed[0].display_name, "Ann Example");
+        assert_eq!(
+            set_account_display_name(path, id, " ".into()),
+            Ok(String::new())
         );
     }
 }
