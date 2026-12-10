@@ -208,6 +208,25 @@ fn jmap_auth_with(
     ))
 }
 
+/// The sign-in scopes a JMAP account's one password serves: syncing and
+/// sending (`compose::send_settings` checks the second).
+const JMAP_PASSWORD_SCOPES: [mailcrane_store::SignInScope; 2] = [
+    mailcrane_store::SignInScope::Receiving,
+    mailcrane_store::SignInScope::Sending,
+];
+
+/// Records that the JMAP server rejected the account's password (HTTP 401,
+/// RFC 9110 §15.5.2), so neither [`jmap_auth`] nor a send uses it again
+/// until the user signs in (#1814), as the IMAP paths do (#766). Other
+/// failures change nothing.
+pub(crate) fn record_rejection(store: &Store, account: AccountId, kind: events::SyncErrorKind) {
+    if kind == events::SyncErrorKind::SignInAgain {
+        for scope in JMAP_PASSWORD_SCOPES {
+            stored::record_sign_out(store, account, scope);
+        }
+    }
+}
+
 #[cfg(test)]
 mod auth_tests {
     use super::*;
@@ -249,24 +268,5 @@ mod auth_tests {
             jmap_auth_with(&store, account, |_| Ok(None)).err(),
             Some(events::SyncErrorKind::Auth)
         );
-    }
-}
-
-/// The sign-in scopes a JMAP account's one password serves: syncing and
-/// sending (`compose::send_settings` checks the second).
-const JMAP_PASSWORD_SCOPES: [mailcrane_store::SignInScope; 2] = [
-    mailcrane_store::SignInScope::Receiving,
-    mailcrane_store::SignInScope::Sending,
-];
-
-/// Records that the JMAP server rejected the account's password (HTTP 401,
-/// RFC 9110 §15.5.2), so neither [`jmap_auth`] nor a send uses it again
-/// until the user signs in (#1814), as the IMAP paths do (#766). Other
-/// failures change nothing.
-pub(crate) fn record_rejection(store: &Store, account: AccountId, kind: events::SyncErrorKind) {
-    if kind == events::SyncErrorKind::SignInAgain {
-        for scope in JMAP_PASSWORD_SCOPES {
-            stored::record_sign_out(store, account, scope);
-        }
     }
 }
