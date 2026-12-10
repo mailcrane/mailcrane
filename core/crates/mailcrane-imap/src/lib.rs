@@ -55,7 +55,8 @@ pub use fetch::{
 pub use idle::IdleOutcome;
 pub use parser::{
     parse_response, Envelope, EnvelopeAddress, FetchData, Limits, RawAttachmentName,
-    MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES,
+    MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENT_NAME_PARAMS,
+    MAX_ATTACHMENT_PARAMS,
 };
 pub use quirks::{detect as detect_quirks, FolderCommandError, ServerQuirk};
 pub use session::{

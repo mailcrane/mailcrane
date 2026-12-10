@@ -88,8 +88,12 @@ pub const MAX_ATTACHMENT_NAME_BYTES: usize = 1024;
 /// left out, like one over [`MAX_ATTACHMENT_NAME_BYTES`].
 pub const MAX_ATTACHMENT_NAME_PARAMS: usize = 64;
 /// Most file name parameters kept from one message's `BODYSTRUCTURE`, all
-/// names together (#1884). A name that would go over it is left out.
-pub const MAX_ATTACHMENT_PARAMS: usize = 512;
+/// names together (#1884): 16 for each of [`MAX_ATTACHMENT_NAMES`], room for
+/// long non-ASCII names split into RFC 2231 continuations in both `filename`
+/// and `name`. When a part's names would go over it, its `name` fallback is
+/// dropped first, and the part is left out if its `filename` still doesn't
+/// fit.
+pub const MAX_ATTACHMENT_PARAMS: usize = MAX_ATTACHMENT_NAMES * 16;
 
 /// One part's file name as `BODYSTRUCTURE` gives it (#1441): the parameters
 /// that can carry it, as sent, so they can be decoded like the full parse
@@ -106,9 +110,9 @@ pub struct RawAttachmentName {
 
 /// The parameters of `list` (`body-fld-param`, RFC 9051 §9) named `key` or
 /// `key*…`, keys lower-cased, in the order sent. A NIL value is skipped. At
-/// most one more than [`MAX_ATTACHMENT_NAME_PARAMS`] are collected: enough
-/// to tell the name is over it (#1884).
-fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
+/// most `limit` are collected: a file name passes one more than
+/// [`MAX_ATTACHMENT_NAME_PARAMS`], enough to tell it is over (#1884).
+fn named_params(list: Option<&Value>, key: &str, limit: usize) -> Vec<(String, Vec<u8>)> {
     let Some(Value::List(pairs)) = list else {
         return Vec::new();
     };
@@ -124,7 +128,7 @@ fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
             }
             _ => None,
         })
-        .take(MAX_ATTACHMENT_NAME_PARAMS.saturating_add(1))
+        .take(limit)
         .collect()
 }
 
@@ -165,7 +169,7 @@ struct Place {
 /// `application/pgp-signature`.
 fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
     let subtype = items.get(bodies);
-    let protocol = named_params(items.get(bodies + 1), "protocol");
+    let protocol = named_params(items.get(bodies + 1), "protocol", usize::MAX);
     let says = |want: &str| {
         protocol.iter().any(|(k, v)| {
             k == "protocol" && String::from_utf8_lossy(v).trim().eq_ignore_ascii_case(want)
@@ -254,8 +258,9 @@ impl Found {
             return;
         }
         let kind = Disposition::of(disposition);
-        let filename = named_params(disposition.and_then(|d| d.get(1)), "filename");
-        let name = named_params(items.get(2), "name");
+        let limit = MAX_ATTACHMENT_NAME_PARAMS.saturating_add(1);
+        let filename = named_params(disposition.and_then(|d| d.get(1)), "filename", limit);
+        let name = named_params(items.get(2), "name", limit);
         // As the full parse: the disposition's filename when it has one,
         // else the type's name.
         let has_name = if filename.is_empty() {
@@ -281,9 +286,15 @@ impl Found {
         }) {
             return;
         }
-        let name = if fits(&name) { name } else { Vec::new() };
+        let mut name = if fits(&name) { name } else { Vec::new() };
+        let room = MAX_ATTACHMENT_PARAMS.saturating_sub(self.params);
+        // Over the message's budget: the `name` fallback goes first when the
+        // part has a `filename`, the one the full parse uses.
+        if !filename.is_empty() && filename.len().saturating_add(name.len()) > room {
+            name = Vec::new();
+        }
         let params = filename.len().saturating_add(name.len());
-        if params == 0 || self.params.saturating_add(params) > MAX_ATTACHMENT_PARAMS {
+        if params == 0 || params > room {
             return;
         }
         self.params = self.params.saturating_add(params);

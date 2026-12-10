@@ -369,6 +369,36 @@ fn structure_names_cap_their_parameters_per_message() {
     );
 }
 
+/// #1884 review: when the message's budget can't take a part's `name`
+/// fallback as well, its `filename`, the name the full parse uses, is still
+/// kept.
+#[test]
+fn structure_names_over_the_budget_keep_the_filename() {
+    let params = |key: &str| {
+        (0..MAX_ATTACHMENT_NAME_PARAMS)
+            .map(|i| format!("\"{key}*{i}\" \"\""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let full = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)",
+        params("FILENAME")
+    );
+    let parts = MAX_ATTACHMENT_PARAMS / MAX_ATTACHMENT_NAME_PARAMS - 1;
+    let last = format!(
+        "(\"APPLICATION\" \"PDF\" ({}) NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"r.pdf\")) NIL)",
+        params("NAME")
+    );
+    let names = names_of(&format!("({}{last} \"MIXED\")", full.repeat(parts)));
+    assert_eq!(names.len(), parts + 1);
+    let kept = names.last().expect("the last part");
+    assert_eq!(
+        kept.filename,
+        vec![("filename".to_owned(), b"r.pdf".to_vec())]
+    );
+    assert!(kept.name.is_empty(), "the fallback is dropped");
+}
+
 /// #1654 review: PGP/MIME protocol parts aren't indexed, as the full parse
 /// drops them (#1427): the signature of a `multipart/signed`, the control
 /// and encrypted parts of a `multipart/encrypted`. Without the protocol
