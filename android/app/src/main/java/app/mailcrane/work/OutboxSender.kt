@@ -139,7 +139,8 @@ class OutboxSender
                     loop(accountId, wake)
                 }
             }
-            if (started) OutboxWorker.schedule(context)
+            // New mail gets a request of its own, with no back-off inherited from older mail (#1829).
+            if (started) OutboxWorker.scheduleNew(context)
         }
 
         private fun loop(
