@@ -731,15 +731,20 @@ pub(crate) fn send_settings(
     // A secret store that can't be read is a storage failure, as for SMTP
     // (`CredentialError::Storage`); only no password at all is "missing"
     // (#1493).
-    let password = secrets
-        .get(&SecretKey::account_password(account_id.0))
-        .map_err(|_| SendError::Storage)?
-        .ok_or(SendError::MissingCredentials)?;
+    // The secret and how it signs in, from the same side of an Update
+    // password (#1194 self-review).
+    let (password, token) = crate::account::jmap::read_secret_and_kind(|| {
+        let password = secrets
+            .get(&SecretKey::account_password(account_id.0))
+            .map_err(|_| SendError::Storage)?
+            .ok_or(SendError::MissingCredentials)?;
+        let token = store
+            .jmap_signs_in_with_token(account_id)
+            .map_err(|_| SendError::Storage)?;
+        Ok::<_, SendError>((password, token))
+    })?;
     let password =
         std::str::from_utf8(password.expose()).map_err(|_| SendError::MissingCredentials)?;
-    let token = store
-        .jmap_signs_in_with_token(account_id)
-        .map_err(|_| SendError::Storage)?;
     Ok(Transport::Jmap {
         session_url,
         auth: crate::account::jmap::jmap_auth(&account.username, password, token),
@@ -1065,7 +1070,7 @@ pub(crate) fn map_jmap(err: mailcrane_jmap::JmapError) -> SendError {
         // rejection does (#766).
         // A token-only server refusing the password is the same rejection
         // (#1194): resending it can lock the account too.
-        J::Unauthorized | J::TokenRequired => SendError::SignInAgain,
+        J::Unauthorized | J::TokenRequired | J::BearerOffered => SendError::SignInAgain,
         // HTTP 403: logged in, but not allowed (RFC 9110 §15.5.4).
         J::Forbidden => SendError::AuthFailed,
         // The server refused this message's upload, not the account (#814).

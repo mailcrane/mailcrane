@@ -162,4 +162,8 @@ pub enum Quirk {
     /// (#1194). Basic is refused with 401 and `WWW-Authenticate: Bearer`.
     /// With [`crate::FakeJmapBuilder::token`], only that token is accepted.
     BearerOnly,
+    /// JMAP: a 401 offers both schemes, `WWW-Authenticate: Basic
+    /// realm="jmap", Bearer realm="jmap"` (RFC 9110 §11.6.1): passwords and
+    /// API tokens both sign in (#1194 self-review).
+    BearerBesideBasic,
 }

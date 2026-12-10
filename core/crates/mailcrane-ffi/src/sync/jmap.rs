@@ -188,14 +188,19 @@ fn jmap_auth_with(
             return Err(events::SyncErrorKind::SignInAgain);
         }
     }
-    let password = secret(&SecretKey::account_password(account.0))
-        .map_err(|_| events::SyncErrorKind::Auth)?
-        .ok_or(events::SyncErrorKind::Auth)?;
+    // The secret and how it signs in, from the same side of an Update
+    // password (#1194 self-review).
+    let (password, token) = mailcrane_core::account::jmap::read_secret_and_kind(|| {
+        let password = secret(&SecretKey::account_password(account.0))
+            .map_err(|_| events::SyncErrorKind::Auth)?
+            .ok_or(events::SyncErrorKind::Auth)?;
+        let token = store
+            .jmap_signs_in_with_token(account)
+            .map_err(|_| events::SyncErrorKind::Storage)?;
+        Ok::<_, events::SyncErrorKind>((password, token))
+    })?;
     let password =
         std::str::from_utf8(password.expose()).map_err(|_| events::SyncErrorKind::Auth)?;
-    let token = store
-        .jmap_signs_in_with_token(account)
-        .map_err(|_| events::SyncErrorKind::Storage)?;
     Ok(mailcrane_core::account::jmap::jmap_auth(
         &row.details.username,
         password,

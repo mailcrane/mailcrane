@@ -62,7 +62,9 @@ async fn bearer_only(token: &str) -> FakeJmap {
 #[test]
 fn only_a_fastmail_shaped_secret_looks_like_a_token() {
     assert!(looks_like_token(TOKEN));
-    for not in ["", "app-password", "FMU1-upper", " fmu1-space", PLAIN_TOKEN] {
+    // Spaces around a pasted token don't hide it (#1194 self-review).
+    assert!(looks_like_token(" fmu1-space\n"));
+    for not in ["", "app-password", "FMU1-upper", PLAIN_TOKEN] {
         assert!(!looks_like_token(not), "{not}");
     }
 }
@@ -177,6 +179,53 @@ async fn a_password_where_a_token_is_wanted_says_so() {
         &options(&server),
     )
     .await;
+    assert_eq!(
+        wrong,
+        Err(AddAccountError::AuthFailed {
+            server: Protocol::Imap
+        })
+    );
+}
+
+/// #1194 self-review: a token pasted with spaces around it signs in as
+/// the token alone, now and at every later request.
+#[tokio::test]
+async fn a_token_pasted_with_spaces_signs_in_without_them() {
+    let server = bearer_only(TOKEN).await;
+    let pasted = format!(" {TOKEN}\n");
+    let checked = check_jmap_account(&config(&server), &secret(&pasted), &options(&server))
+        .await
+        .expect("checked");
+    assert!(checked.signs_in_with_token);
+    assert!(matches!(
+        jmap_auth("alice@example.org", &pasted, true),
+        mailcrane_jmap::Auth::Bearer(ref t) if t == TOKEN
+    ));
+}
+
+/// #1194 self-review: a server whose 401 offers Basic and Bearer gets a
+/// token without the Fastmail prefix as a Bearer token after Basic is
+/// refused, and a wrong password there is a wrong password, not a request
+/// for a token.
+#[tokio::test]
+async fn a_server_offering_both_schemes_takes_a_plain_token() {
+    let server = FakeJmap::builder()
+        .quirk(Quirk::BearerBesideBasic)
+        .user("alice@example.org", "app-password")
+        .token(PLAIN_TOKEN)
+        .start()
+        .await
+        .expect("fake jmap");
+    let checked = check_jmap_account(&config(&server), &secret(PLAIN_TOKEN), &options(&server))
+        .await
+        .expect("checked");
+    assert!(checked.signs_in_with_token);
+    let password = check_jmap_account(&config(&server), &secret("app-password"), &options(&server))
+        .await
+        .expect("checked");
+    assert!(!password.signs_in_with_token);
+    let wrong =
+        check_jmap_account(&config(&server), &secret("fake-wrong"), &options(&server)).await;
     assert_eq!(
         wrong,
         Err(AddAccountError::AuthFailed {

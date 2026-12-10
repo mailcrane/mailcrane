@@ -353,6 +353,8 @@ struct Config {
     token: Option<String>,
     /// [`Quirk::BearerOnly`]: Basic is refused, with a Bearer challenge.
     bearer_only: bool,
+    /// [`Quirk::BearerBesideBasic`]: a 401 offers both schemes.
+    bearer_beside_basic: bool,
     redirect_session: bool,
     redirect_to: Option<String>,
     session_host: String,
@@ -520,6 +522,7 @@ impl FakeJmapBuilder {
             user: self.user,
             token: self.token,
             bearer_only: self.quirks.contains(&Quirk::BearerOnly),
+            bearer_beside_basic: self.quirks.contains(&Quirk::BearerBesideBasic),
             redirect_session: self.redirect_session,
             redirect_to: self.redirect_to,
             session_host: self.session_host,
@@ -1667,10 +1670,17 @@ async fn jmap_response(
         .and_then(|value| value.to_str().ok());
     if !authorized(auth, &config) || lock(&config.state).password_revoked {
         let mut refused = reply(StatusCode::UNAUTHORIZED, String::new(), None);
-        if config.bearer_only {
+        let challenge = if config.bearer_only {
+            Some("Bearer realm=\"jmap\"")
+        } else if config.bearer_beside_basic {
+            Some("Basic realm=\"jmap\", Bearer realm=\"jmap\"")
+        } else {
+            None
+        };
+        if let Some(challenge) = challenge {
             refused.headers_mut().insert(
                 hyper::header::WWW_AUTHENTICATE,
-                hyper::header::HeaderValue::from_static("Bearer realm=\"jmap\""),
+                hyper::header::HeaderValue::from_static(challenge),
             );
         }
         return Ok(refused);
