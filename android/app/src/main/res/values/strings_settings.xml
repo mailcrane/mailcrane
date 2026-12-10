@@ -48,6 +48,21 @@
     <string name="settings_notifications_account_open">open notification sound and vibration</string>
     <!-- #1503: more words Settings search finds each account's sound and vibration rows by, comma-separated like the other search_syn strings. -->
     <string name="search_syn_notification_sound">notification, ringtone, tone</string>
+    <!-- #1284: the sender name on each account's page, and the dialog that edits it. -->
+    <string name="account_page_name_header">Your name</string>
+    <string name="account_page_name_not_set">Not set</string>
+    <string name="account_name_field">Name</string>
+    <string name="account_name_help">People see this name on the mail you send from this account. Mail already waiting in the Outbox keeps the name it had.</string>
+    <string name="account_name_save">Save</string>
+    <string name="account_name_cancel">Cancel</string>
+    <string name="account_name_invalid">A name can’t have line breaks, tabs or other control characters.</string>
+    <string name="account_name_too_long">That name is too long. Keep it to 256 characters.</string>
+    <string name="account_name_failed">The name couldn’t be saved.</string>
+    <!-- #1284: more words Settings search finds Your name by, comma-separated like the other search_syn strings. -->
+    <string name="search_syn_sender_name">sender name, from name</string>
+    <!-- #1284: the Signature row's value on each account's page; it opens the signature's own page. -->
+    <string name="account_page_signature_on">On</string>
+    <string name="account_page_signature_off">Off</string>
     <!-- #1462: added below accounts_remove_text in the Remove account dialog when the account's Outbox holds messages that haven't gone yet. -->
     <plurals name="accounts_remove_unsent">
         <item quantity="one">%d message in its Outbox hasn\'t been sent yet. It is deleted too and never sent.</item>
@@ -57,6 +72,16 @@
     <string name="accounts_remove_unsent_unknown">Messages in its Outbox that haven\'t been sent yet are deleted too and never sent.</string>
     <!-- #1324: a toast when a notification or widget row of a removed account is tapped. -->
     <string name="open_request_account_removed">That account was removed from this device.</string>
+    <!-- #1283: under Push wake-ups, the explanation that used to be its switch's summary. -->
+    <string name="push_footer">Mailcrane is woken without keeping a connection open. JMAP accounts are told the push address and push by themselves. IMAP servers don\'t: they need a push gateway on your side that watches your mailbox and sends to that address.</string>
+    <!-- #1283 self-review: search words the shortened switch summaries no longer carry, comma-separated. -->
+    <string name="search_syn_utm">utm, parameters</string>
+    <string name="search_syn_face">face, face unlock, widgets</string>
+    <string name="search_syn_push_gateway">IMAP, JMAP, gateway</string>
+    <string name="search_syn_always_on">permanent notification, connection, 15 minutes</string>
+    <string name="search_syn_initials">initials</string>
+    <!-- #1284 self-review: added under account_name_help on a JMAP account, whose server addresses may carry names of their own. -->
+    <string name="account_name_help_jmap">An address that has its own name on the server sends with that name instead.</string>
     <!-- #1460: Server settings can change an IMAP account's servers. Above the servers, when they can be edited. -->
     <string name="account_page_server_editable">The servers this account connects to. Mailcrane checks new settings before saving them.</string>
     <!-- #1460: above the servers of an account that signs in with Google or Microsoft. -->
@@ -81,4 +106,6 @@
     <!-- #1460: asked before saving a new incoming server. -->
     <string name="account_page_server_new_title">Use a new incoming server?</string>
     <string name="account_page_server_new_text">Mail on this device is downloaded again from the new server. Changes not yet sent to the old server are dropped.</string>
+    <!-- #1777 review: on the Signature page when the account's settings couldn't be read. -->
+    <string name="account_signature_unreadable">Couldn’t read this account’s signature.</string>
 </resources>

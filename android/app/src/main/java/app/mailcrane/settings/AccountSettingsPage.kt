@@ -8,9 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -36,6 +34,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -64,7 +63,6 @@ import app.mailcrane.ui.account.SignInAgainBanner
 import app.mailcrane.ui.account.SignInAgainViewModel
 import app.mailcrane.ui.account.UpdatePasswordDialog
 import app.mailcrane.ui.components.MailcraneTopBar
-import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.text.isolate
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -79,9 +77,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** What an account's page can open in its place (#775). */
-enum class AccountSubPage { RULES, SERVER }
+enum class AccountSubPage { RULES, SERVER, SIGNATURE }
 
-/** Lets the page's sections open its Rules and Server settings pages (#775). */
+/** Lets the page's sections open its Rules, Server settings and Signature pages (#775, #1284). */
 interface AccountPageScope {
     /** Whether Rules was opened on this visit: its own view model then has the current rules. */
     val rulesOpened: Boolean
@@ -91,8 +89,8 @@ interface AccountPageScope {
 
 /**
  * One account's own page (#396, an entity screen since #775): titled with the account's name and address,
- * then everything about that account and nothing else ([sections]: by default the status line, Sign-in,
- * Signature, Notifications, Sent copies, Colour, Rules, Server settings and Advanced), and Remove last.
+ * then everything about that account and nothing else ([sections]: by default the status line, Sign-in, Your
+ * name, Signature, Notifications, Sent copies, Colour, Rules and Server settings, #1284), and Remove last.
  * Every option edits [account] only, whichever mailbox was open behind Settings.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -103,18 +101,23 @@ internal fun AccountSettingsPage(
     onRemove: (Long) -> Unit,
     onChanged: () -> Unit = {},
     /**
-     * The registry key Search opened this page for (#881): that row is highlighted, and `rules` opens the
-     * Rules page directly.
+     * The registry key Search opened this page for (#881): that row is highlighted, and `rules` and
+     * `signature` open their pages directly (#1284), as `authserv_id` opens Server settings, where its field is.
      */
     highlight: String? = null,
     sections: @Composable AccountPageScope.(Long) -> Unit = { _ -> AccountRows(account, onChanged) },
     /** The Remove dialog's warning about the account's unsent Outbox messages (#1462), or null for none. */
     removeWarning: @Composable (Long) -> String? = { id -> unsentWarning(id) },
+    /** Server settings, given the highlight to show and what Back does. */
+    serverPage: @Composable (highlight: String?, onLeave: () -> Unit) -> Unit = { shown, leave ->
+        AccountServerPage(account.id, shown, leave)
+    },
 ) {
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
     val openRules = highlight == RULES_KEY
-    var subPage by rememberSaveable { mutableStateOf(if (openRules) AccountSubPage.RULES else null) }
+    var subPage by rememberSaveable { mutableStateOf(subPageFor(highlight)) }
     var rulesOpened by rememberSaveable { mutableStateOf(openRules) }
+    var serverHighlightShown by rememberSaveable { mutableStateOf(false) }
     val scope =
         remember {
             object : AccountPageScope {
@@ -140,47 +143,16 @@ internal fun AccountSettingsPage(
                 return@PageViewModels
             }
             AccountSubPage.SERVER -> {
-                val pageViewModel = accountPageViewModel(account.id)
-                val page by pageViewModel.state.collectAsStateWithLifecycle()
-                // Server settings edits (#1460), in this page's store, so a check still running after Back
-                // finishes and its result shows when the page opens again.
-                val editor =
-                    hiltViewModel<ServerEditViewModel, ServerEditViewModel.Factory>(
-                        key = "server-edit-${account.id}",
-                        creationCallback = { factory -> factory.create(account.id) },
-                    )
-                val edit by editor.state.collectAsStateWithLifecycle()
-                // Leaving: the saved confirmation has been seen (#1747 review).
-                val leave = {
-                    editor.leave()
+                // Search's highlight is for the first opening only (#1777 review).
+                serverPage(highlight.takeIf { !serverHighlightShown }) {
+                    serverHighlightShown = true
                     subPage = null
                 }
-                BackHandler { leave() }
-                // Saved: show the servers as stored now.
-                LaunchedEffect(edit.saved) { if (edit.saved) pageViewModel.refresh() }
-                ServerSettingsView(
-                    details = page.details,
-                    failed = page.detailsFailed,
-                    onBack = leave,
-                    edit = edit,
-                    actions =
-                        ServerEditActions(
-                            onEdit = { page.details?.let(editor::startEditing) },
-                            onImapHostChange = editor::onImapHostChange,
-                            onImapPortChange = editor::onImapPortChange,
-                            onImapSecurityChange = editor::onImapSecurityChange,
-                            onSmtpHostChange = editor::onSmtpHostChange,
-                            onSmtpPortChange = editor::onSmtpPortChange,
-                            onSmtpSecurityChange = editor::onSmtpSecurityChange,
-                            onPasswordChange = editor::onPasswordChange,
-                            onTogglePasswordVisible = editor::onTogglePasswordVisible,
-                            onSave = editor::save,
-                            onConfirmNewServer = editor::confirmNewServer,
-                            onKeepEditing = editor::keepEditing,
-                            onDiscard = editor::discard,
-                            onBackInForm = editor::onBack,
-                        ),
-                )
+                return@PageViewModels
+            }
+            AccountSubPage.SIGNATURE -> {
+                BackHandler { subPage = null }
+                SignatureScreen(accountId = account.id, onBack = { subPage = null })
                 return@PageViewModels
             }
             null -> Unit
@@ -214,14 +186,10 @@ internal fun AccountSettingsPage(
                 )
             },
         ) { padding ->
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .verticalScroll(pageScroll, flingBehavior = tapThroughFling())
-                    .testTag("account-settings-${account.id}"),
-            ) {
-                CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
+            // As wide as the other settings screens, centred on a wide screen (#1283).
+            SettingsList(padding, pageScroll, Modifier.testTag("account-settings-${account.id}")) {
+                // A key that opened a sub-page was shown there: coming back doesn't light it up again (#1777 review).
+                CompositionLocalProvider(LocalSettingsHighlight provides highlight.takeIf { subPageFor(it) == null }) {
                     scope.sections(account.id)
                 }
                 // Last, and it asks first (P7).
@@ -267,6 +235,15 @@ internal fun AccountSettingsPage(
     }
 }
 
+/** The sub-page Search opens directly for the registry key [highlight], or null for a row on the page itself. */
+internal fun subPageFor(highlight: String?): AccountSubPage? =
+    when (highlight) {
+        RULES_KEY -> AccountSubPage.RULES
+        SIGNATURE_KEY -> AccountSubPage.SIGNATURE
+        AUTHSERV_KEY -> AccountSubPage.SERVER
+        else -> null
+    }
+
 /**
  * Gives [content] a view model store of its own for one opening of an account's page (#500): lifecycle's
  * `rememberViewModelStoreOwner()` (#518). It is cleared when the page leaves the composition (Back, or
@@ -311,6 +288,79 @@ private fun unsentWarning(accountId: Long): String? {
         !counted || read.unsentUnknown || unsent == null -> stringResource(R.string.accounts_remove_unsent_unknown)
         unsent != null && unsent > 0 -> pluralStringResource(R.plurals.accounts_remove_unsent, unsent, unsent)
         else -> null
+    }
+}
+
+/** An account's Server settings, with this page's view models. */
+@Composable
+private fun AccountServerPage(
+    accountId: Long,
+    highlight: String?,
+    onLeave: () -> Unit,
+) {
+    AccountServerPageContent(
+        pageViewModel = accountPageViewModel(accountId),
+        // Server settings edits (#1460), in this page's store, so a check still running after Back
+        // finishes and its result shows when the page opens again.
+        editor =
+            hiltViewModel<ServerEditViewModel, ServerEditViewModel.Factory>(
+                key = "server-edit-$accountId",
+                creationCallback = { factory -> factory.create(accountId) },
+            ),
+        highlight = highlight,
+        onLeave = onLeave,
+        // The authentication server name, under the servers it is about (#1284).
+        advanced = { Highlightable(listOf(AUTHSERV_KEY)) { AccountAdvancedSection(accountId) } },
+    )
+}
+
+/** Server settings for [pageViewModel]'s account: it loads the servers whichever way it was opened. */
+@Composable
+internal fun AccountServerPageContent(
+    pageViewModel: AccountPageViewModel,
+    editor: ServerEditViewModel,
+    highlight: String?,
+    onLeave: () -> Unit,
+    advanced: @Composable () -> Unit,
+) {
+    val page by pageViewModel.state.collectAsStateWithLifecycle()
+    val edit by editor.state.collectAsStateWithLifecycle()
+    // Leaving: the saved confirmation has been seen (#1747 review).
+    val leave = {
+        editor.leave()
+        onLeave()
+    }
+    BackHandler { leave() }
+    // Every way in loads the servers: Search opens this page without the account page's rows, which load
+    // them otherwise (#1777 review).
+    LaunchedEffect(pageViewModel) { pageViewModel.refresh() }
+    // Saved: show the servers as stored now.
+    LaunchedEffect(edit.saved) { if (edit.saved) pageViewModel.refresh() }
+    CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
+        ServerSettingsView(
+            details = page.details,
+            failed = page.detailsFailed,
+            onBack = leave,
+            edit = edit,
+            actions =
+                ServerEditActions(
+                    onEdit = { page.details?.let(editor::startEditing) },
+                    onImapHostChange = editor::onImapHostChange,
+                    onImapPortChange = editor::onImapPortChange,
+                    onImapSecurityChange = editor::onImapSecurityChange,
+                    onSmtpHostChange = editor::onSmtpHostChange,
+                    onSmtpPortChange = editor::onSmtpPortChange,
+                    onSmtpSecurityChange = editor::onSmtpSecurityChange,
+                    onPasswordChange = editor::onPasswordChange,
+                    onTogglePasswordVisible = editor::onTogglePasswordVisible,
+                    onSave = editor::save,
+                    onConfirmNewServer = editor::confirmNewServer,
+                    onKeepEditing = editor::keepEditing,
+                    onDiscard = editor::discard,
+                    onBackInForm = editor::onBack,
+                ),
+            advanced = advanced,
+        )
     }
 }
 
@@ -371,17 +421,19 @@ private fun AccountPageScope.AccountRows(
         onOpen = { open(it) },
         onUpdatePassword = { updatingPassword = true },
         signInAgain = { SignInAgainBanner(account, onSignedIn = onChanged) },
-        signature = { SignatureSection(account.id) },
+        yourName = {
+            DisplayNameSection(account, onChanged = onChanged, jmap = state.details?.protocol == AccountProtocol.JMAP)
+        },
+        signature = { SignatureRow(account.id, onOpen = { open(AccountSubPage.SIGNATURE) }) },
         sentCopies = { SaveSentSection(account.id) },
         colour = { AccountColorSection(account.id, onChanged = onChanged) },
-        advanced = { AccountAdvancedSection(account.id) },
     )
 }
 
 /**
- * The rows of an account's page, in #772's order: the status line, Sign-in, Signature, Notifications,
- * Sent copies, Colour, Rules, Server settings and Advanced. The editable sections come in as slots.
- * Encryption joins them once #824/#529 give it its flag.
+ * The rows of an account's page, one line each, in #1284's order: the status line, Sign-in, Your name, Signature,
+ * Notifications, Sent copies, Colour, Rules and Server settings. The rows that read their own settings come in as
+ * slots. Encryption joins them once #824/#529 give it its flag.
  */
 @Composable
 internal fun AccountRowsContent(
@@ -390,10 +442,10 @@ internal fun AccountRowsContent(
     onNotifications: () -> Unit,
     onOpen: (AccountSubPage) -> Unit,
     signInAgain: @Composable () -> Unit,
+    yourName: @Composable () -> Unit,
     signature: @Composable () -> Unit,
     sentCopies: @Composable () -> Unit,
     colour: @Composable () -> Unit,
-    advanced: @Composable () -> Unit,
     /** Opens Update password for a password account (#766). */
     onUpdatePassword: () -> Unit = {},
 ) {
@@ -401,30 +453,30 @@ internal fun AccountRowsContent(
     Highlightable(listOf("sign_in")) {
         SignInRow(account, state.details?.signIn, state.detailsFailed, signInAgain, onUpdatePassword)
     }
-    Highlightable(listOf("signature")) { signature() }
+    Highlightable(listOf(DISPLAY_NAME_KEY)) { yourName() }
+    Highlightable(listOf(SIGNATURE_KEY)) { signature() }
     OpeningRow(
-        title = R.string.account_page_notifications_header,
+        title = stringResource(R.string.account_page_notifications_header),
         summary = stringResource(R.string.account_page_notifications_summary),
-        tag = "account-notifications",
         onClick = onNotifications,
+        modifier = Modifier.testTag("account-notifications"),
     )
     Highlightable(listOf("save_sent")) { sentCopies() }
     Highlightable(listOf("account_color")) { colour() }
     OpeningRow(
-        title = R.string.account_page_rules_header,
+        title = stringResource(R.string.account_page_rules_header),
         summary =
             state.ruleCount?.let { pluralStringResource(R.plurals.account_page_rules_count, it, it) }
                 ?: stringResource(R.string.account_page_rules_unknown),
-        tag = "account-rules",
         onClick = { onOpen(AccountSubPage.RULES) },
+        modifier = Modifier.testTag("account-rules"),
     )
     OpeningRow(
-        title = R.string.account_page_server_header,
+        title = stringResource(R.string.account_page_server_header),
         summary = stringResource(R.string.account_page_server_summary),
-        tag = "account-server",
         onClick = { onOpen(AccountSubPage.SERVER) },
+        modifier = Modifier.testTag("account-server"),
     )
-    Highlightable(listOf("authserv_id")) { advanced() }
 }
 
 /** The protocol and whether the account is signed in: "IMAP · Signed in", or "Sign in again". */
@@ -457,8 +509,9 @@ private fun StatusLine(
 }
 
 /**
- * How the account signs in. An account a server signed out shows the Sign in again banner (#740, #766), whose
- * action fits the account; a password account that's signed in can still change its password here.
+ * How the account signs in, as one row titled Sign-in (#1284). An account a server signed out shows the Sign in
+ * again banner (#740, #766), whose action fits the account; a password account that's signed in can still change
+ * its password here.
  */
 @Composable
 private fun SignInRow(
@@ -469,53 +522,32 @@ private fun SignInRow(
     onUpdatePassword: () -> Unit,
 ) {
     if (account.needsSignIn) {
-        SectionTitle(R.string.account_page_sign_in_header)
         signInAgain()
         return
     }
-    // Nothing to say yet while loading: no heading over nothing (#859 review).
+    // Nothing to say yet while loading: no row over nothing (#859 review).
     if (kind == null && !failed) return
-    SectionTitle(R.string.account_page_sign_in_header)
-    when (kind) {
-        SignInKind.OAUTH -> ListItem(headlineContent = { Text(stringResource(R.string.account_page_sign_in_google)) })
-        SignInKind.PASSWORD -> {
-            ListItem(headlineContent = { Text(stringResource(R.string.account_page_sign_in_password)) })
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.account_page_update_password)) },
-                supportingContent = { Text(stringResource(R.string.account_page_update_password_summary)) },
-                modifier = Modifier.clickable(onClick = onUpdatePassword).testTag("account-update-password"),
-            )
+    val how =
+        when (kind) {
+            SignInKind.OAUTH -> R.string.account_page_sign_in_google
+            SignInKind.PASSWORD -> R.string.account_page_sign_in_password
+            null -> R.string.account_page_details_failed
         }
-        null -> ListItem(headlineContent = { Text(stringResource(R.string.account_page_details_failed)) })
-    }
-}
-
-@Composable
-private fun SectionTitle(title: Int) {
-    Text(
-        text = stringResource(title),
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier =
-            Modifier
-                .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp)
-                .semantics { heading() },
-    )
-}
-
-/** A row that opens something: its title as a section heading, then what it opens. */
-@Composable
-private fun OpeningRow(
-    title: Int,
-    summary: String,
-    tag: String,
-    onClick: () -> Unit,
-) {
-    SectionTitle(title)
     ListItem(
-        headlineContent = { Text(summary) },
-        modifier = Modifier.clickable(onClick = onClick).testTag(tag),
+        headlineContent = { Text(stringResource(R.string.account_page_sign_in_header)) },
+        supportingContent = { Text(stringResource(how)) },
     )
+    if (kind == SignInKind.PASSWORD) {
+        // Opens a dialog on this page, so no chevron (#1283: a chevron opens a screen).
+        ListItem(
+            headlineContent = { Text(stringResource(R.string.account_page_update_password)) },
+            supportingContent = { Text(stringResource(R.string.account_page_update_password_summary)) },
+            modifier =
+                Modifier
+                    .clickable(role = Role.Button, onClick = onUpdatePassword)
+                    .testTag("account-update-password"),
+        )
+    }
 }
 
 /**
@@ -633,3 +665,12 @@ internal fun showsAddressApart(account: AccountSummary): Boolean =
 
 /** The Rules entry's registry key: Search opens the Rules page itself (#881). */
 private const val RULES_KEY = "rules"
+
+/** The Signature entry's registry key: Search opens the Signature page itself (#1284). */
+internal const val SIGNATURE_KEY = "signature"
+
+/** The sender name's registry key (#1284). */
+internal const val DISPLAY_NAME_KEY = "display_name"
+
+/** The authentication server name's registry key: Search opens Server settings, where the field is (#1284). */
+internal const val AUTHSERV_KEY = "authserv_id"

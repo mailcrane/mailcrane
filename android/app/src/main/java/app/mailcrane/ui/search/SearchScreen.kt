@@ -61,6 +61,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -95,6 +96,7 @@ import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.colourFlagName
+import app.mailcrane.ui.components.colourFlagNames
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
@@ -571,6 +573,8 @@ fun SearchScreen(
     accounts: List<AccountSummary> = emptyList(),
     /** How many times search has been opened; a new value means a fresh search (#397, #481 review). */
     opening: Int = 0,
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
     viewModel: SearchViewModel =
         hiltViewModel<SearchViewModel, SearchViewModel.Factory>(
             key = "search-$accountId",
@@ -641,6 +645,7 @@ fun SearchScreen(
                 onAccount = viewModel::onAccount,
                 onLabel = viewModel::onLabel,
             ),
+        openMessageIds = openMessageIds,
     )
 }
 
@@ -685,6 +690,8 @@ fun SearchContent(
     snackbar: SnackbarHostState = remember { SnackbarHostState() },
     /** An Undo tapped, told at the click so a rotation in the same frame can't lose it (#1135). */
     onUndoTapped: (offer: Any) -> Unit = {},
+    /** The message open in the other pane, marked in the list (#1450): by its ids; none in one pane. */
+    openMessageIds: Set<Long> = emptySet(),
 ) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -809,6 +816,7 @@ fun SearchContent(
                         onOpenMessage = onOpenMessage,
                         onOpenDraft = onOpenDraft,
                         accounts = chips.accounts,
+                        openMessageIds = openMessageIds,
                         // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
                         noMessages =
                             if (results.isEmpty() && !state.searchingServer) {
@@ -871,6 +879,7 @@ private fun Results(
     onOpenDraft: (Long) -> Unit,
     /** Every account, to name a result's account when search spans them all (#1420). */
     accounts: List<AccountSummary>,
+    openMessageIds: Set<Long> = emptySet(),
     noMessages: (@Composable () -> Unit)? = null,
 ) {
     val locale = LocalConfiguration.current.locales[0]
@@ -906,6 +915,7 @@ private fun Results(
                 locale = locale,
                 modifier = Modifier.clickable { onOpenMessage(message.id) },
                 accountLabel = accountLabels[message.accountId],
+                current = message.id in openMessageIds,
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }
@@ -1019,21 +1029,29 @@ internal fun SearchChips(
             modifier = Modifier.testTag("chip-date"),
         )
         // Colour flags (#262): `label:` in the query.
-        val label = filters.label
+        val colours = chosenColours(filters)
         Box {
+            val (name, count) = colourChipText(filters)
+            val shown = if (count != null) stringResource(name, count) else stringResource(name)
+            // The dots tell the colours by hue alone, and "Colours: 2" doesn't name them, so TalkBack hears
+            // the chip's text and then every name (#1126, P8). Its text first, so Voice Access still finds it
+            // by what it shows (label in name). One colour's text is already its name.
+            val names = colourFlagNames(colours, LocalResources.current)
+            val describedText = stringResource(R.string.search_chip_colours_described, shown, names)
+            val described = describedText.takeIf { colours.size > 1 }
             FilterChip(
-                selected = label != null,
+                selected = colours.isNotEmpty() || filters.label != null,
                 onClick = { pickingLabel = true },
-                // One colour's dot; none for several, where one dot would mislead (#1117 review).
+                // A dot per chosen colour (#1126); there are only five, so all of them always show.
                 leadingIcon =
-                    label?.takeIf { filters.labelCount <= 1u }?.let { chosen ->
-                        { ColourFlagDots(listOf(chosen)) }
+                    colours.takeIf { it.isNotEmpty() }?.let { chosen ->
+                        { ColourFlagDots(chosen, max = ColourFlag.entries.size) }
                     },
-                label = {
-                    val (name, count) = colourChipText(filters)
-                    Text(if (count != null) stringResource(name, count) else stringResource(name), maxLines = 1)
-                },
-                modifier = Modifier.testTag("chip-colour"),
+                label = { Text(shown, maxLines = 1) },
+                modifier =
+                    Modifier
+                        .testTag("chip-colour")
+                        .then(described?.let { Modifier.semantics { contentDescription = it } } ?: Modifier),
             )
             DropdownMenu(expanded = pickingLabel, onDismissRequest = { pickingLabel = false }) {
                 DropdownMenuItem(
@@ -1273,14 +1291,28 @@ internal fun SearchNoResultsState(
 }
 
 /**
+ * The colours the query chooses, in query order (#1126). [SearchFilters.labels] lists them all; should a
+ * caller have filled only [SearchFilters.label], it stands in when it is the only one (one dot for several
+ * would mislead, #1117 review).
+ */
+internal fun chosenColours(filters: SearchFilters): List<ColourFlag> =
+    filters.labels.ifEmpty {
+        listOfNotNull(filters.label?.takeIf { filters.labelCount <= 1u })
+    }
+
+/**
  * The Colour chip's text (#1059): the colour's name for one, "Colours: N" for several (picking from
  * the menu replaces them all), or "Colour" for none. The string and, for several, the count.
  */
 internal fun colourChipText(filters: SearchFilters): Pair<Int, Int?> {
-    val chosen = filters.label
+    // The text names exactly the colours the dots show (#1126 self-review, #1778 review). Only with none listed
+    // does the core's count stand in, with no dots. Capped, so a count past Int's range stays a count.
+    val colours = chosenColours(filters)
+    val count =
+        if (colours.isNotEmpty()) colours.size else minOf(filters.labelCount, Int.MAX_VALUE.toUInt()).toInt()
     return when {
-        filters.labelCount > 1u -> R.string.search_chip_colours to filters.labelCount.toInt()
-        chosen != null -> colourFlagName(chosen) to null
+        count > 1 -> R.string.search_chip_colours to count
+        colours.size == 1 -> colourFlagName(colours.single()) to null
         else -> R.string.search_chip_colour to null
     }
 }

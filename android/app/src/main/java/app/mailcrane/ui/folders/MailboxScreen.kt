@@ -515,6 +515,7 @@ fun MailboxScreen(
             }
             val list: @Composable () -> Unit = {
                 val thread = openThread
+                val openMessageIds = rememberMarkedMessages(layout, shownId, messageId)
                 when {
                     layout != MailLayout.ONE_PANE && showSearch ->
                         saved.SaveableStateProvider(SEARCH_KEY) {
@@ -526,6 +527,7 @@ fun MailboxScreen(
                                 onOpenDraft = { onOpenDraft(DraftRequest(draftId = it)) },
                                 accounts = accounts,
                                 opening = searchOpenings,
+                                openMessageIds = openMessageIds,
                             )
                         }
                     layout != MailLayout.ONE_PANE && thread != null ->
@@ -537,6 +539,7 @@ fun MailboxScreen(
                                 onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                                 onShownMessages = { threadOrder = it },
                                 closing = { openThread == null || openMessage == null },
+                                openMessageIds = openMessageIds,
                             )
                         }
                     else ->
@@ -562,6 +565,7 @@ fun MailboxScreen(
                                     },
                                 onSignInExpired = onAccountsChanged,
                                 accountLabels = accountLabels,
+                                openMessageIds = openMessageIds,
                                 folderId = selected.id,
                                 title =
                                     if (selected.id == UNIFIED_FOLDER_ID) {
@@ -666,6 +670,28 @@ internal fun openRequestFolder(
     if (selected.id == UNIFIED_FOLDER_ID || selected.role == FolderRole.INBOX) return null
     return folders.firstOrNull { it.role == FolderRole.INBOX }?.id
 }
+
+/**
+ * The messages the list marks as open beside it (#1450): the one the reader shows ([shownId], the copy once it
+ * followed a move, #1025) and the one asked for ([messageId]). Both, as the list may still hold either row after a
+ * move (#1450 self-review); they're the same message. None in one pane, where the list isn't shown with it.
+ */
+internal fun markedMessages(
+    layout: MailLayout,
+    shownId: Long?,
+    messageId: Long?,
+): Set<Long> = if (layout == MailLayout.ONE_PANE) emptySet() else setOfNotNull(shownId, messageId)
+
+/**
+ * [markedMessages], the same set until one of its inputs changes (#1768 review): a new one on every recomposition
+ * of the mailbox would make every row of the list redraw with it.
+ */
+@Composable
+internal fun rememberMarkedMessages(
+    layout: MailLayout,
+    shownId: Long?,
+    messageId: Long?,
+): Set<Long> = remember(layout, shownId, messageId) { markedMessages(layout, shownId, messageId) }
 
 /** The key of the search results' saved state; there is one search at a time (#1312). */
 private const val SEARCH_KEY = "search"

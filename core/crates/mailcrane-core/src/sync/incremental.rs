@@ -553,11 +553,16 @@ impl FolderSyncer<'_> {
             // compare (#1510). A timeout counts too: on a slow link, reading
             // such an answer (or past it) outlasts `command_timeout` every
             // time. A timeout for another reason costs one compare, which
-            // the pool's retry on a new connection runs at once. Only this
+            // the pool's retry on a new connection runs at once. One line over
+            // the line cap counts too: RFC 7162 §3.2.10 sets no length for
+            // `VANISHED (EARLIER)`, so a folder with many non-adjacent expunges
+            // sends the same too-long line on every sync (#1752). Only this
             // answer: a later step over a cap keeps the mod-sequence, since
             // its changes are already applied or owed and its own commands
             // are windowed.
-            Err(e @ (ImapError::ResponseTooLarge | ImapError::Timeout)) => {
+            Err(
+                e @ (ImapError::ResponseTooLarge | ImapError::LineTooLong | ImapError::Timeout),
+            ) => {
                 // A store write, so it holds even if the connection is gone.
                 if let Err(forget) = self.store.forget_folder_modseq(folder) {
                     tracing::warn!(folder = folder.0, error = %forget, "mod-sequence not forgotten");

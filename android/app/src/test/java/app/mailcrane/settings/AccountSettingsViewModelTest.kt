@@ -19,6 +19,7 @@ import app.mailcrane.core.SettingsFailure
 import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -37,7 +38,13 @@ internal class FakeSettings : AccountSettingsCore {
     var stored = AccountSignature("Ann", true)
     var failure: SettingsFailure? = null
 
-    override suspend fun getSignature(accountId: Long): AccountSignature = stored
+    /** Thrown when the settings are read, as a failed database would. */
+    var readFailure: SettingsFailure? = null
+
+    override suspend fun getSignature(accountId: Long): AccountSignature {
+        readFailure?.let { throw it }
+        return stored
+    }
 
     override suspend fun setSignature(
         accountId: Long,
@@ -91,6 +98,28 @@ internal class FakeSettings : AccountSettingsCore {
         authservId = cleaned
         return cleaned
     }
+
+    var displayName = "Ann"
+    var nameFailure: SettingsFailure? = null
+    val namesSavedFor = mutableListOf<Long>()
+
+    /** When set, a name save waits for it, as a slow database would. */
+    var nameGate: CompletableDeferred<Unit>? = null
+
+    override suspend fun setDisplayName(
+        accountId: Long,
+        name: String,
+    ): String {
+        nameGate?.await()
+        nameFailure?.let { throw it }
+        // Like the core (#1284): trimmed, and a control character or more than 256 characters is refused.
+        val cleaned = name.trim()
+        if (cleaned.any { it.isISOControl() }) throw SettingsFailure.InvalidName()
+        if (cleaned.codePointCount(0, cleaned.length) > 256) throw SettingsFailure.NameTooLong()
+        namesSavedFor += accountId
+        displayName = cleaned
+        return cleaned
+    }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -115,6 +144,99 @@ class AccountSettingsViewModelTest {
         assertEquals(AccountSignature("Ann\nExample Ltd", false), core.stored)
         assertEquals(SaveStatus.SAVED, vm.state.value.status)
         assertFalse(vm.state.value.dirty)
+    }
+
+    /** #1284: the name is saved trimmed for this account, and the page is told so it reloads the account. */
+    @Test
+    fun savesTheNameAndSaysSo() {
+        val core = FakeSettings()
+        val vm = AccountSettingsViewModel(core, 3)
+        var told = 0
+        vm.saveDisplayName("  Ann Example  ") { told++ }
+        assertEquals("Ann Example", core.displayName)
+        assertEquals(listOf(3L), core.namesSavedFor)
+        assertEquals("Ann Example", vm.state.value.savedName)
+        assertEquals(null, vm.state.value.nameError)
+        assertEquals(1, told)
+    }
+
+    /** #1284: each refusal has its own message, nothing is saved, and the dialog isn't closed. */
+    @Test
+    fun aRefusedNameSaysWhyAndChangesNothing() {
+        val core = FakeSettings()
+        val vm = AccountSettingsViewModel(core, 3)
+        var told = 0
+        vm.saveDisplayName("Ann\u0007") { told++ }
+        assertEquals(NameError.INVALID_CHARACTERS, vm.state.value.nameError)
+        vm.saveDisplayName("x".repeat(257)) { told++ }
+        assertEquals(NameError.TOO_LONG, vm.state.value.nameError)
+        core.nameFailure = SettingsFailure.Storage()
+        vm.saveDisplayName("Ann Example") { told++ }
+        assertEquals(NameError.FAILED, vm.state.value.nameError)
+        assertEquals("Ann", core.displayName)
+        assertEquals(null, vm.state.value.savedName)
+        assertEquals(0, told)
+        // Typing again, or closing the dialog, clears it.
+        vm.clearNameError()
+        assertEquals(null, vm.state.value.nameError)
+    }
+
+    /**
+     * #1777 review: a save that comes back after its dialog was cancelled and the dialog opened again neither closes
+     * the new one nor shows its refusal there, and Save can't send a second one meanwhile.
+     */
+    @Test
+    fun aNameSaveThatFinishesLateLeavesTheNextDialogAlone() {
+        val core = FakeSettings()
+        val vm = AccountSettingsViewModel(core, 3)
+        var told = 0
+        vm.openNameDialog()
+        core.nameGate = CompletableDeferred()
+        vm.saveDisplayName("Ann\tB") { told++ }
+        assertTrue(vm.state.value.savingName)
+        // A second tap while it runs sends nothing.
+        vm.saveDisplayName("Ann B") { told++ }
+        // Cancel, then open the dialog again.
+        vm.closeNameDialog()
+        vm.openNameDialog()
+        core.nameGate?.complete(Unit)
+        assertEquals(null, vm.state.value.nameError)
+        assertFalse(vm.state.value.savingName)
+        assertTrue(vm.state.value.nameDialogOpen)
+        assertEquals(emptyList<Long>(), core.namesSavedFor)
+
+        core.nameGate = CompletableDeferred()
+        vm.saveDisplayName("Ann B") { told++ }
+        vm.closeNameDialog()
+        vm.openNameDialog()
+        core.nameGate?.complete(Unit)
+        // Saved and announced, but the dialog now showing stays open.
+        assertEquals("Ann B", vm.state.value.savedName)
+        assertEquals(1, told)
+        assertTrue(vm.state.value.nameDialogOpen)
+
+        // In the same dialog, a save closes it.
+        vm.saveDisplayName("Ann C") { told++ }
+        assertEquals(2, told)
+        assertFalse(vm.state.value.nameDialogOpen)
+    }
+
+    /**
+     * #1777 review: whether the name dialog is open lives in the view model, so a save that finishes while the
+     * screen is rebuilt (a rotation: the view model stays, the composition doesn't) closes the dialog it came from.
+     */
+    @Test
+    fun aNameSaveThatFinishesAfterARotationClosesItsDialog() {
+        val core = FakeSettings()
+        val vm = AccountSettingsViewModel(core, 3)
+        vm.openNameDialog()
+        core.nameGate = CompletableDeferred()
+        vm.saveDisplayName("Ann B")
+        // The rebuilt screen reads the same view model: still open while the save runs.
+        assertTrue(vm.state.value.nameDialogOpen)
+        core.nameGate?.complete(Unit)
+        assertFalse(vm.state.value.nameDialogOpen)
+        assertEquals("Ann B", vm.state.value.savedName)
     }
 
     @Test

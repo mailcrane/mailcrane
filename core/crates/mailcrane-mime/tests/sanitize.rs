@@ -423,6 +423,21 @@ fn sanitize_deep_a_in_select_falls_back() -> R {
     Ok(())
 }
 
+/// #1754, #1773: a misnested `<a>` beside a `<select>`, repeated, nests two
+/// levels deeper each round; the depth guard used to count it too low.
+#[test]
+fn sanitize_deep_misnested_a_beside_select_falls_back() -> R {
+    let html = read_fixture("deep-misnested-a-beside-select.html")?;
+    let out = run(&html, false);
+    assert!(
+        out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("deep text"));
+    Ok(())
+}
+
 /// #1296 round 2: a second `<a>` under eight `<div>`s leaves a clone of the
 /// first on the list; repeated, the clones pile up past the limit.
 #[test]

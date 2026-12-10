@@ -306,7 +306,7 @@ pub struct SearchFilters {
     pub before_day: Option<i64>,
     /// `account:`.
     pub account: Option<String>,
-    /// The first `label:` colour flag (#262), for the chip.
+    /// The first `label:` colour flag (#262): the first of `labels`.
     #[uniffi(default = None)]
     pub label: Option<crate::actions::ColourFlag>,
     /// How many `label:` colours the query has (#1059): the chip shows the
@@ -318,6 +318,11 @@ pub struct SearchFilters {
     /// characters, so the search can say the date wasn't understood.
     #[uniffi(default = [])]
     pub unreadable_dates: Vec<String>,
+    /// Every `label:` colour flag in the query, in query order, each once
+    /// (#1126): the chip shows a dot for each and TalkBack names them all.
+    /// Last, with a default, so positional Kotlin callers stay as they are.
+    #[uniffi(default = [])]
+    pub labels: Vec<crate::actions::ColourFlag>,
 }
 
 /// The filters `query` uses. Never fails.
@@ -339,6 +344,13 @@ pub fn search_filters(query: String) -> SearchFilters {
             .map(crate::actions::ColourFlag::from),
         label_count: u32::try_from(q.labels.len()).unwrap_or(u32::MAX),
         unreadable_dates: q.unreadable_dates,
+        // The parser keeps each colour once, in query order.
+        labels: q
+            .labels
+            .iter()
+            .copied()
+            .map(crate::actions::ColourFlag::from)
+            .collect(),
     }
 }
 
@@ -425,6 +437,7 @@ mod tests {
                 label: None,
                 label_count: 0,
                 unreadable_dates: vec![],
+                labels: vec![],
             }
         );
         let q = search_with_flag(q, SearchFlag::Unread, false);
@@ -436,6 +449,22 @@ mod tests {
             search_with_dates("x".into(), Some(i64::MAX), Some(-1)),
             "x before:1969-12-31"
         );
+    }
+
+    #[test]
+    fn search_filters_lists_every_label() {
+        // #1126: the chip shows every colour the query has, in query order, each once.
+        use crate::actions::ColourFlag;
+        let f = search_filters("lunch label:work label:later".into());
+        assert_eq!(f.labels, vec![ColourFlag::Work, ColourFlag::Later]);
+        assert_eq!(f.label, Some(ColourFlag::Work), "label stays the first");
+        assert_eq!(f.label_count, 2);
+        assert_eq!(
+            search_filters("label:work label:work".into()).labels,
+            vec![ColourFlag::Work]
+        );
+        assert!(search_filters("lunch".into()).labels.is_empty());
+        assert!(search_filters("lunch label:".into()).labels.is_empty());
     }
 
     #[test]
