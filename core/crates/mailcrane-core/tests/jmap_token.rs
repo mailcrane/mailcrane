@@ -203,27 +203,18 @@ async fn a_token_pasted_with_spaces_signs_in_without_them() {
     ));
 }
 
-/// #1194 self-review: a server whose 401 offers Basic and Bearer gets a
-/// token without the Fastmail prefix as a Bearer token after Basic is
-/// refused, and a wrong password there is a wrong password, not a request
-/// for a token.
+/// #1194 review: a server whose 401 offers Basic and Bearer takes a
+/// password and a Fastmail-shaped token, and a wrong password there is
+/// tried once, as Basic only: never twice, never sent as a token (#766).
 #[tokio::test]
-async fn a_server_offering_both_schemes_takes_a_plain_token() {
+async fn a_server_offering_both_schemes_tries_a_wrong_password_once() {
     let server = FakeJmap::builder()
         .quirk(Quirk::BearerBesideBasic)
         .user("alice@example.org", "app-password")
-        .token(PLAIN_TOKEN)
+        .token(TOKEN)
         .start()
         .await
         .expect("fake jmap");
-    let checked = check_jmap_account(&config(&server), &secret(PLAIN_TOKEN), &options(&server))
-        .await
-        .expect("checked");
-    assert!(checked.signs_in_with_token);
-    let password = check_jmap_account(&config(&server), &secret("app-password"), &options(&server))
-        .await
-        .expect("checked");
-    assert!(!password.signs_in_with_token);
     let wrong =
         check_jmap_account(&config(&server), &secret("fake-wrong"), &options(&server)).await;
     assert_eq!(
@@ -232,6 +223,22 @@ async fn a_server_offering_both_schemes_takes_a_plain_token() {
             server: Protocol::Imap
         })
     );
+    let schemes: Vec<_> = server
+        .requests()
+        .await
+        .into_iter()
+        .map(|r| r.scheme)
+        .collect();
+    assert_eq!(schemes, vec![Some("Basic".to_string())]);
+
+    let checked = check_jmap_account(&config(&server), &secret(TOKEN), &options(&server))
+        .await
+        .expect("checked");
+    assert!(checked.signs_in_with_token);
+    let password = check_jmap_account(&config(&server), &secret("app-password"), &options(&server))
+        .await
+        .expect("checked");
+    assert!(!password.signs_in_with_token);
 }
 
 #[tokio::test]
@@ -402,4 +409,55 @@ async fn update_password_takes_a_token_in_place_of_a_password() {
         .await
         .expect("updated");
     assert!(store.jmap_signs_in_with_token(account).expect("read"));
+}
+
+/// A secret store whose reads always fail, as Android's keystore does after
+/// a restore to a new phone (`SecretStoreException.Invalidated`).
+struct UnreadableSecrets(MemorySecretStore);
+
+impl SecretStore for UnreadableSecrets {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.0.put(key, value)
+    }
+
+    fn get(&self, _: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        Err(mailcrane_core::secrets::SecretError::Unavailable)
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.0.delete(key)
+    }
+}
+
+/// #1194 review: a password account whose old secret can't be read still
+/// takes a token in Update password, the case it exists to recover from.
+#[tokio::test]
+async fn update_password_takes_a_token_when_the_old_secret_is_unreadable() {
+    use mailcrane_core::account::setup::SetupOptions;
+    use mailcrane_core::account::stored::update_password;
+    let server = bearer_only(TOKEN).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = token_account(&server, &store, &MemorySecretStore::new()).await;
+    store
+        .set_jmap_signs_in_with_token(account, false)
+        .expect("kind");
+    let secrets = UnreadableSecrets(MemorySecretStore::new());
+    let setup = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+    update_password(&store, &secrets, account, &secret(TOKEN), &setup)
+        .await
+        .expect("updated");
+    assert!(store.jmap_signs_in_with_token(account).expect("read"));
+    let saved = secrets
+        .0
+        .get(&SecretKey::account_password(account.0))
+        .expect("read")
+        .expect("saved");
+    assert_eq!(saved.expose(), TOKEN.as_bytes());
 }

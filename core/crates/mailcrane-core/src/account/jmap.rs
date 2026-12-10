@@ -173,20 +173,19 @@ pub async fn check_jmap_account(
     let auth = jmap_auth(&config.username, password_text, token);
     let signs_in_with_token = match mailcrane_jmap::discover(url.as_str(), &auth, &client).await {
         Ok(_) => token,
-        // Refused as a password by a server that takes Bearer tokens, only
-        // or beside passwords: tried once as a token (#1194 self-review).
-        Err(first @ (JmapError::TokenRequired | JmapError::BearerOffered)) => {
+        // Refused as a password by a server that takes only Bearer tokens:
+        // tried once as a token. A server that takes passwords too gets no
+        // second try, so a mistyped password costs one refused login, not
+        // two, and never goes out as a token (#766, #1194 review).
+        Err(JmapError::TokenRequired) => {
             let bearer = jmap_auth(&config.username, password_text, true);
             match mailcrane_jmap::discover(url.as_str(), &bearer, &client).await {
                 Ok(_) => true,
-                // A server that takes only tokens: say it wants one. One that
-                // takes passwords too: the password was wrong.
-                Err(JmapError::Unauthorized) if matches!(first, JmapError::TokenRequired) => {
+                Err(JmapError::Unauthorized) => {
                     return Err(AddAccountError::TokenRequired {
                         server: Protocol::Imap,
                     })
                 }
-                Err(JmapError::Unauthorized) => return Err(map_error(JmapError::Unauthorized)),
                 Err(e) => return Err(map_error(e)),
             }
         }
@@ -197,9 +196,7 @@ pub async fn check_jmap_account(
             let basic = jmap_auth(&config.username, password_text, false);
             match mailcrane_jmap::discover(url.as_str(), &basic, &client).await {
                 Ok(_) => false,
-                Err(JmapError::TokenRequired | JmapError::BearerOffered) => {
-                    return Err(map_error(JmapError::Unauthorized))
-                }
+                Err(JmapError::TokenRequired) => return Err(map_error(JmapError::Unauthorized)),
                 Err(e) => return Err(map_error(e)),
             }
         }
@@ -267,9 +264,7 @@ pub fn save_jmap_account(
 fn map_error(e: JmapError) -> AddAccountError {
     let server = Protocol::Imap;
     match e {
-        JmapError::Unauthorized | JmapError::BearerOffered => {
-            AddAccountError::AuthFailed { server }
-        }
+        JmapError::Unauthorized => AddAccountError::AuthFailed { server },
         JmapError::TokenRequired => AddAccountError::TokenRequired { server },
         JmapError::Forbidden => AddAccountError::AccountRefused { server },
         JmapError::Tls => AddAccountError::TlsFailure { server },

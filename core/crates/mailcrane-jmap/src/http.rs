@@ -142,8 +142,6 @@ pub(crate) struct Response {
     /// §3) and not `Basic` (RFC 7617 §2): the server takes only API tokens
     /// (#1194). A server offering both refused the password itself.
     pub wants_token: bool,
-    /// The challenges offer `Bearer`, alone or beside `Basic` (#1194).
-    pub offers_bearer: bool,
     pub body: Vec<u8>,
 }
 
@@ -231,14 +229,13 @@ async fn send_inner(
         .get(hyper::header::LOCATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let (offers_bearer, offers_basic) = challenges(
+    let wants_token = wants_token(
         response
             .headers()
             .get_all(hyper::header::WWW_AUTHENTICATE)
             .iter()
             .filter_map(|v| v.to_str().ok()),
     );
-    let wants_token = offers_bearer && !offers_basic;
     let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
         .collect()
         .await
@@ -256,7 +253,6 @@ async fn send_inner(
         status,
         location,
         wants_token,
-        offers_bearer,
         body: collected.to_bytes().to_vec(),
     })
 }
@@ -267,21 +263,37 @@ async fn send_inner(
 /// case-insensitive, §11.1). A parameter such as `realm="a, Bearer b"` may
 /// also match; that only costs the setup check one more try with the same
 /// secret on the same host.
-#[cfg(test)]
 fn wants_token<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
-    let (bearer, basic) = challenges(values);
+    let (mut bearer, mut basic) = (false, false);
+    for value in values {
+        for part in unquoted_parts(value) {
+            let scheme = part.trim_start().split([' ', '\t']).next().unwrap_or("");
+            bearer |= scheme.eq_ignore_ascii_case("bearer");
+            basic |= scheme.eq_ignore_ascii_case("basic");
+        }
+    }
     bearer && !basic
 }
 
-/// Whether the `WWW-Authenticate` values offer `Bearer`, and `Basic`.
-fn challenges<'a>(values: impl IntoIterator<Item = &'a str>) -> (bool, bool) {
-    let (mut bearer, mut basic) = (false, false);
-    for part in values.into_iter().flat_map(|v| v.split(',')) {
-        let scheme = part.trim_start().split([' ', '\t']).next().unwrap_or("");
-        bearer |= scheme.eq_ignore_ascii_case("bearer");
-        basic |= scheme.eq_ignore_ascii_case("basic");
+/// `value` split at the commas outside quoted strings, so a comma inside a
+/// parameter (`error_description="no, Basic is off"`) never starts a
+/// scheme (RFC 9110 §5.6.4, #1194 review).
+fn unquoted_parts(value: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut quoted, mut escaped) = (Vec::new(), 0, false, false);
+    for (i, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
     }
-    (bearer, basic)
+    parts.push(&value[start..]);
+    parts
 }
 
 /// Whether a request to `to` may carry the credentials the user gave for
@@ -471,10 +483,6 @@ pub(crate) async fn get_following(
             401 if r.wants_token && matches!(auth, Auth::Basic { .. }) => {
                 return Err(JmapError::TokenRequired)
             }
-            // A password refused by a server that takes tokens too.
-            401 if r.offers_bearer && matches!(auth, Auth::Basic { .. }) => {
-                return Err(JmapError::BearerOffered)
-            }
             401 => return Err(JmapError::Unauthorized),
             403 => return Err(JmapError::Forbidden),
             other => return Err(JmapError::Http(other)),
@@ -576,12 +584,13 @@ mod tests {
         ] {
             assert!(!wants_token(not.clone()), "{not:?}");
         }
-        // Bearer beside Basic is still offered, for setup's one token try.
-        assert_eq!(
-            challenges(["Basic realm=\"mail\", Bearer realm=\"mail\""]),
-            (true, true)
-        );
-        assert_eq!(challenges(["Basic realm=\"mail\""]), (false, true));
+        // A comma inside a quoted parameter starts no scheme (#1194 review).
+        assert!(wants_token([
+            "Bearer realm=\"jmap\", error_description=\"no, Basic auth is off\""
+        ]));
+        assert!(wants_token([
+            "Bearer realm=\"a \\\" b\", error_description=\"x, Basic y\""
+        ]));
     }
 
     #[test]

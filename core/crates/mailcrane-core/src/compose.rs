@@ -1070,7 +1070,7 @@ pub(crate) fn map_jmap(err: mailcrane_jmap::JmapError) -> SendError {
         // rejection does (#766).
         // A token-only server refusing the password is the same rejection
         // (#1194): resending it can lock the account too.
-        J::Unauthorized | J::TokenRequired | J::BearerOffered => SendError::SignInAgain,
+        J::Unauthorized | J::TokenRequired => SendError::SignInAgain,
         // HTTP 403: logged in, but not allowed (RFC 9110 §15.5.4).
         J::Forbidden => SendError::AuthFailed,
         // The server refused this message's upload, not the account (#814).

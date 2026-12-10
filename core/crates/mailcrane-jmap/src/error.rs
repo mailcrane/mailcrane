@@ -23,12 +23,6 @@ pub enum JmapError {
     /// an API token, as Fastmail does (#1194).
     #[error("the server wants an API token")]
     TokenRequired,
-    /// HTTP 401 on the session to a username and password, from a server
-    /// whose challenges offer `Bearer` beside `Basic` (RFC 9110 §11.6.1):
-    /// the password was refused, and an API token may still sign in
-    /// (#1194).
-    #[error("authentication failed; the server also takes API tokens")]
-    BearerOffered,
     /// HTTP 403 on the session or an API request: the server knows the
     /// account but won't let it in (#766).
     #[error("the server refused this account")]

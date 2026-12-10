@@ -218,8 +218,12 @@ pub async fn update_password(
             return keep_new_password(store, secrets, account, password);
         }
         let key = crate::secrets::SecretKey::account_password(account.0);
+        // An old secret that can't be read (a restore to a new phone, a
+        // wiped key) is no reason to refuse its replacement: put back as
+        // none if the kind can't be written (#1194 review). Read before the
+        // lock, so no request waits on the keystore.
+        let old = secrets.get(&key).ok().flatten();
         return crate::account::jmap::swap_secret_and_kind(|| {
-            let old = secrets.get(&key).map_err(|_| AddAccountError::SaveFailed)?;
             keep_new_secret(store, secrets, account, password, || {
                 store
                     .set_jmap_signs_in_with_token(account, checked.signs_in_with_token)
