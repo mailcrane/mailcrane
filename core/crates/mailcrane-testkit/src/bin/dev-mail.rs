@@ -118,7 +118,32 @@ fn parse_args() -> Result<Args, String> {
 /// Loads the certificates from `state`, or makes and saves new ones when
 /// they are missing, broken or expired. Returns whether they are new (the
 /// CA must then be installed again).
+///
+/// Every worktree shares one state folder (#1515), so two runs can start
+/// at once against an empty one. Making new certificates holds
+/// [`StateLock`], and the run that waited for it reads the set the other
+/// one made, instead of making a second CA over it.
 fn certificates(state: &Path) -> Result<(DevCertificates, bool), String> {
+    if let Some(saved) = saved_certificates(state, false) {
+        return Ok((saved, false));
+    }
+    std::fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
+    let _lock = StateLock::take(state)?;
+    if let Some(saved) = saved_certificates(state, true) {
+        return Ok((saved, false));
+    }
+    let dev = DevCertificates::generate(&NAMES)?;
+    // Each file is replaced whole. A run stopped between two of them
+    // leaves a mixed set, which `saved_certificates` refuses next time.
+    save(&state.join(LEAF_KEY_FILE), &dev.leaf_key_der, true)?;
+    save(&state.join(LEAF_FILE), &dev.leaf_der, false)?;
+    save(&state.join(CA_FILE), &dev.ca_der, false)?;
+    Ok((dev, true))
+}
+
+/// The working set of certificates saved in `state`, if there is one. With
+/// `report`, says why a saved set can't be used.
+fn saved_certificates(state: &Path, report: bool) -> Option<DevCertificates> {
     let read = |name: &str| std::fs::read(state.join(name));
     let files = [read(CA_FILE), read(LEAF_FILE), read(LEAF_KEY_FILE)];
     if let [Ok(ca_der), Ok(leaf_der), Ok(leaf_key_der)] = &files {
@@ -128,26 +153,73 @@ fn certificates(state: &Path) -> Result<(DevCertificates, bool), String> {
             leaf_key_der: leaf_key_der.clone(),
         };
         match NAMES.iter().try_for_each(|name| saved.check(name)) {
-            Ok(()) => return Ok((saved, false)),
-            Err(reason) => println!(
+            Ok(()) => return Some(saved),
+            Err(reason) if report => println!(
                 "dev-mail: the certificates in {} don't work ({reason}); making new ones.",
                 state.display()
             ),
+            Err(_) => {}
         }
-    } else if files.iter().any(Result::is_ok) {
+    } else if report && files.iter().any(Result::is_ok) {
         println!(
             "dev-mail: some certificate files in {} are missing; making new ones.",
             state.display()
         );
     }
-    let dev = DevCertificates::generate(&NAMES)?;
-    std::fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
-    // Each file is replaced whole. A run stopped between two of them
-    // leaves a mixed set, which `check` refuses next time.
-    save(&state.join(LEAF_KEY_FILE), &dev.leaf_key_der, true)?;
-    save(&state.join(LEAF_FILE), &dev.leaf_der, false)?;
-    save(&state.join(CA_FILE), &dev.ca_der, false)?;
-    Ok((dev, true))
+    None
+}
+
+/// The lock file a run holds while it makes new certificates (#1515).
+const LOCK_FILE: &str = "certificates.lock";
+/// A lock older than this was left by a run that was stopped: making the
+/// certificates takes well under a second.
+const STALE_LOCK: Duration = Duration::from_secs(30);
+/// How long a run waits for another run's lock before giving up.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// Held while new certificates are made; removed when dropped.
+struct StateLock(PathBuf);
+
+impl StateLock {
+    /// Creates the lock file in `state`, waiting while another run holds it.
+    fn take(state: &Path) -> Result<Self, String> {
+        let path = state.join(LOCK_FILE);
+        let started = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|time| time.elapsed().ok())
+                        .is_some_and(|age| age > STALE_LOCK);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if started.elapsed() > LOCK_WAIT {
+                        return Err(format!(
+                            "{} is held by another dev-mail run; delete it if none is running",
+                            path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Writes `bytes` to a temporary file next to `path`, then renames it over
@@ -935,6 +1007,39 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o077, 0, "key is owner-only: {mode:o}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1515: two runs against one empty state folder end up with one CA:
+    /// the one that waited for the lock reads the other's.
+    #[test]
+    fn two_runs_at_once_make_one_ca() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailcrane-dev-mail-race-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || certificates(&dir).expect("run"))
+            })
+            .collect();
+        let results: Vec<_> = runs
+            .into_iter()
+            .map(|run| run.join().expect("thread"))
+            .collect();
+        assert_eq!(results[0].0.ca_der, results[1].0.ca_der);
+        assert_eq!(
+            results.iter().filter(|(_, new)| *new).count(),
+            1,
+            "only one run makes a CA"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(CA_FILE)).expect("ca"),
+            results[0].0.ca_der
+        );
+        assert!(!dir.join(LOCK_FILE).exists(), "the lock is removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

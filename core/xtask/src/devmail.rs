@@ -1,12 +1,15 @@
 //! `cargo xtask dev-mail`: the fake IMAP, SMTP and JMAP (#1687) servers for
 //! the Android emulator (#403, docs/dev-mail.md). The server itself is the testkit's
-//! `dev-mail` binary; this finds the paths, copies the CA certificate to any
-//! running emulator, and starts it.
+//! `dev-mail` binary; this finds the paths, installs the CA certificate on any
+//! running emulator where `adb root` works (#1515), and starts it.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
+use crate::subject_hash::{certificate_der, subject_hash_old};
 use crate::{cargo, run, say, Ctx, Error};
 
 /// Where the copied CA lands on the emulator, for Settings to install.
@@ -34,9 +37,23 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
         }
     }
 
-    let state = ctx.root.join(".dev-mail");
+    let state = state_dir(ctx);
+    let old = ctx.root.join(OLD_STATE_DIR);
+    match migrate(&old, &state) {
+        Ok(true) => say(format_args!(
+            "dev-mail: copied the CA from {} to {}, which every worktree shares (#1515).",
+            old.display(),
+            state.display()
+        )),
+        Ok(false) => {}
+        Err(e) => say(format_args!(
+            "dev-mail: couldn't copy the CA from {} to {} ({e}); a new one is made there.",
+            old.display(),
+            state.display()
+        )),
+    }
     let fixtures = ctx.root.join("tests").join("fixtures");
-    let ca = state.join("mailcrane-dev-ca.crt");
+    let ca = state.join(CA_FILE);
     // Paths go through as `OsStr`, so a folder name that isn't valid
     // Unicode still works.
     let bin: Vec<&OsStr> = [
@@ -63,10 +80,14 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
     }
     // The server's own banner can't tell that this step just made the CA,
     // so say it here, before the emulator steps.
-    if std::fs::read(&ca).ok() != before {
-        say("dev-mail: this is a NEW CA. Install it on each emulator again (docs/dev-mail.md).");
+    let ca_der = std::fs::read(&ca).unwrap_or_default();
+    if Some(&ca_der) != before.as_ref() {
+        say(
+            "dev-mail: this is a NEW CA. Emulators where adb root works get it below; \
+             install it on any other emulator again (docs/dev-mail.md).",
+        );
     }
-    prepare_emulators(&ca);
+    prepare_emulators(&mut RealAdb(adb()), &ca, &ca_der);
 
     let mut serve = bin;
     serve.push(OsStr::new("--fixtures"));
@@ -77,6 +98,188 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// The state folder of a single checkout, before #1515, relative to its
+/// root. Still the fallback when git can't name the shared one.
+const OLD_STATE_DIR: &str = ".dev-mail";
+
+/// The state folder's name inside the git directory every checkout of the
+/// repository shares (#1515).
+const SHARED_STATE_DIR: &str = "mailcrane-dev-mail";
+
+/// The CA file in the state folder. The state files must match `CA_FILE`,
+/// `LEAF_FILE` and `LEAF_KEY_FILE` in
+/// `mailcrane-testkit/src/bin/dev-mail.rs`; a test checks they do.
+const CA_FILE: &str = "mailcrane-dev-ca.crt";
+
+/// Every file of the state folder, the CA last: a run that reads the
+/// folder while it's being copied finds no CA and waits for the set
+/// rather than taking half of it.
+const STATE_FILES: [&str; 3] = ["server.key.der", "server.der", CA_FILE];
+
+/// The dev-mail state folder: one for the main checkout and every worktree
+/// (#1515), inside the git directory they share, so one CA serves them all
+/// until it expires. Each worktree used to make its own CA, and an emulator
+/// that trusted one CA failed TLS against a server started from another.
+fn state_dir(ctx: &Ctx) -> PathBuf {
+    let git = Command::new("git")
+        .arg("-C")
+        .arg(&ctx.root)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| out.stdout);
+    shared_state_dir(&ctx.root, git.as_deref())
+}
+
+/// [`state_dir`] from `git rev-parse --git-common-dir`'s output, which is
+/// the same for every checkout, or `None` when git couldn't give it: then
+/// the checkout's own `.dev-mail`, as before.
+fn shared_state_dir(root: &Path, git_output: Option<&[u8]>) -> PathBuf {
+    let common = git_output
+        .and_then(|out| std::str::from_utf8(out).ok())
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty());
+    match common {
+        // A git too old for `--path-format` prints a relative path.
+        Some(dir) => root.join(dir).join(SHARED_STATE_DIR),
+        None => root.join(OLD_STATE_DIR),
+    }
+}
+
+/// Copies the checkout's own state folder (`old`, from before #1515) into
+/// the shared one (`new`) when only the old one has a CA, so the CA
+/// already installed on an emulator keeps working. A shared folder with a
+/// CA is left alone. Returns whether it copied.
+fn migrate(old: &Path, new: &Path) -> std::io::Result<bool> {
+    if old == new || new.join(CA_FILE).exists() || !old.join(CA_FILE).is_file() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(new)?;
+    for name in STATE_FILES {
+        let from = old.join(name);
+        if from.is_file() {
+            // Copied beside it, then renamed: another run never reads half
+            // a file.
+            let tmp = new.join(format!("{name}.migrating"));
+            std::fs::copy(&from, &tmp)?;
+            std::fs::rename(&tmp, new.join(name))?;
+        }
+    }
+    Ok(true)
+}
+
+/// What one `adb` command answered.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Reply {
+    /// It ran and exited 0.
+    ok: bool,
+    /// Its stdout, then its stderr.
+    out: Vec<u8>,
+}
+
+impl Reply {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.out).into_owned()
+    }
+}
+
+/// Runs `adb`. A trait, so the tests can script the device's answers and
+/// check the exact commands, as they did for the emulator check (#575).
+trait Adb {
+    /// `adb <args>`.
+    fn run(&mut self, args: &[&str]) -> Reply;
+    /// `adb -s <serial> push <local> <remote>`, with the local path as it
+    /// is, valid Unicode or not.
+    fn push(&mut self, serial: &str, local: &Path, remote: &str) -> Reply;
+    /// Waits a moment, while adbd restarts or a TCP device reconnects.
+    fn pause(&mut self);
+}
+
+/// The real `adb`.
+struct RealAdb(PathBuf);
+
+/// The longest one adb command may take: `wait-for-device` waits forever
+/// for a device that never comes back.
+const ADB_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl RealAdb {
+    fn output(&self, command: &mut Command) -> Reply {
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(e) => {
+                return Reply {
+                    ok: false,
+                    out: format!("{}: {e}", self.0.display()).into_bytes(),
+                }
+            }
+        };
+        // Read both pipes while waiting, so a full pipe can't stall adb.
+        let readers = [
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ]
+        .map(|pipe| {
+            pipe.map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    let _ = pipe.read_to_end(&mut bytes);
+                    bytes
+                })
+            })
+        });
+        let started = Instant::now();
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if started.elapsed() < ADB_TIMEOUT => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let mut out = Vec::new();
+        for reader in readers.into_iter().flatten() {
+            out.extend(reader.join().unwrap_or_default());
+        }
+        Reply { ok, out }
+    }
+}
+
+impl Adb for RealAdb {
+    fn run(&mut self, args: &[&str]) -> Reply {
+        self.output(Command::new(&self.0).args(args))
+    }
+
+    fn push(&mut self, serial: &str, local: &Path, remote: &str) -> Reply {
+        self.output(
+            Command::new(&self.0)
+                .args(["-s", serial, "push"])
+                .arg(local)
+                .arg(remote),
+        )
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// `adb` from the SDK when it's there, otherwise from PATH.
@@ -95,32 +298,28 @@ fn adb() -> PathBuf {
     PathBuf::from("adb")
 }
 
-/// Gets every running emulator ready: copies the CA to it and forwards the
-/// server's ports with `adb reverse`, so the app reaches the server at
-/// `127.0.0.1`. On API 37 the app's connections to `10.0.2.2`, the
-/// emulator's alias for the host, never arrive (#404 QA), while `adb
-/// reverse` works. Never a physical phone: a CA on a real device would let
-/// whoever holds the server key read its traffic, so only devices that say
-/// they are emulators (`ro.kernel.qemu` or `ro.boot.qemu` is `1`) are touched, whatever their
-/// serial: a remote emulator's is `127.0.0.1:5557`, not `emulator-NNNN`
-/// (#575, docs/fleet.md).
-fn prepare_emulators(ca: &Path) {
-    let adb = adb();
-    let Ok(out) = Command::new(&adb).arg("devices").output() else {
-        say("dev-mail: adb not found. Copy the CA to the emulator yourself, and run:");
-        say_reverse_commands(UNKNOWN_SERIAL);
-        return;
-    };
-    if !out.status.success() {
+/// Gets every running emulator ready: installs the CA in its user CA store
+/// when `adb root` works there (#1515), otherwise copies it over for
+/// Settings, and forwards the server's ports with `adb reverse`, so the app
+/// reaches the server at `127.0.0.1`. On API 37 the app's connections to
+/// `10.0.2.2`, the emulator's alias for the host, never arrive (#404 QA),
+/// while `adb reverse` works. Never a physical phone: a CA on a real device
+/// would let whoever holds the server key read its traffic, so only devices
+/// that say they are emulators (`ro.kernel.qemu` or `ro.boot.qemu` is `1`)
+/// are touched, whatever their serial: a remote emulator's is
+/// `127.0.0.1:5557`, not `emulator-NNNN` (#575, docs/fleet.md).
+fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8]) {
+    let listing = adb.run(&["devices"]);
+    if !listing.ok {
         say(format_args!(
-            "dev-mail: `adb devices` failed ({}). Copy the CA to the emulator yourself, \
-             and run:",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "dev-mail: adb isn't there or `adb devices` failed ({}). Install the CA on the \
+             emulator yourself, and run:",
+            listing.text().trim()
         ));
         say_reverse_commands(UNKNOWN_SERIAL);
         return;
     }
-    let listing = String::from_utf8_lossy(&out.stdout);
+    let listing = listing.text();
     let (ready, not_ready) = devices(&listing);
     for (serial, state) in &not_ready {
         say(format_args!(
@@ -129,7 +328,7 @@ fn prepare_emulators(ca: &Path) {
         ));
     }
     let (emulators, others) =
-        emulators_among(&ready, |serial, name| device_prop(&adb, serial, name));
+        emulators_among(&ready, |serial, name| device_prop(&mut *adb, serial, name));
     for serial in &others {
         say(format_args!(
             "dev-mail: {serial} isn't an emulator (neither ro.kernel.qemu nor ro.boot.qemu is 1), \
@@ -142,39 +341,192 @@ fn prepare_emulators(ca: &Path) {
         }
         return;
     }
+    let hash = subject_hash_old(ca_der);
     for serial in emulators {
-        reverse_ports(&adb, serial);
-        let pushed = Command::new(&adb)
-            .args(["-s", serial, "push"])
-            .arg(ca)
-            .arg(DEVICE_CA)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if pushed {
-            say(format_args!(
-                "dev-mail: copied the CA to {serial} as Download/mailcrane-dev-ca.crt. \
-                 Install it once: {SETTINGS_PATH} (docs/dev-mail.md)."
-            ));
-        } else {
-            say(format_args!("dev-mail: could not copy the CA to {serial}."));
+        let installed = match &hash {
+            Some(hash) => install_ca(&mut *adb, serial, ca, ca_der, hash),
+            None => Install::Failed(format!("{} isn't a certificate", ca.display())),
+        };
+        match installed {
+            Install::Installed => say(format_args!(
+                "dev-mail: installed the CA on {serial}. If the app was running there, \
+                 force-stop it, so it reads the new CA."
+            )),
+            Install::AlreadyThere => {
+                say(format_args!(
+                    "dev-mail: the CA was already installed on {serial}."
+                ));
+            }
+            Install::NoRoot => copy_ca(&mut *adb, serial, ca),
+            Install::Failed(why) => {
+                say(format_args!(
+                    "dev-mail: couldn't install the CA on {serial} ({why})."
+                ));
+                copy_ca(&mut *adb, serial, ca);
+            }
         }
+        // Last: `adb root` and `adb unroot` restart adbd, which drops every
+        // reverse made before.
+        reverse_ports(&mut *adb, serial);
+    }
+}
+
+/// Where Android keeps the CAs the user installed: one file per CA, named
+/// `<subject_hash_old>.<n>`.
+const USER_CA_STORE: &str = "/data/misc/user/0/cacerts-added";
+
+/// How many times `adb connect` is tried for a TCP device that adbd's
+/// restart dropped.
+const CONNECT_TRIES: usize = 5;
+
+/// What [`install_ca`] did.
+#[derive(Debug, PartialEq)]
+enum Install {
+    Installed,
+    AlreadyThere,
+    /// `adb root` isn't available (a production image): Settings it is.
+    NoRoot,
+    /// Root worked but the install didn't; says why.
+    Failed(String),
+}
+
+/// Installs the CA in emulator `serial`'s user CA store as
+/// `<hash>.<lowest free n>`, unless a file there already holds it (#1515).
+/// Older CAs stay: their keys were thrown away, so they are harmless. Runs
+/// as root and puts adbd back as it was; the caller forwards the ports
+/// afterwards. The caller has checked that `serial` is an emulator.
+fn install_ca(adb: &mut dyn Adb, serial: &str, ca: &Path, ca_der: &[u8], hash: &str) -> Install {
+    let root = adb.run(&["-s", serial, "root"]);
+    let said = root.text();
+    // "adbd cannot run as root in production builds"
+    if !root.ok || said.contains("cannot run as root") {
+        return Install::NoRoot;
+    }
+    let was_root = said.contains("already running as root");
+    if !was_root && !reconnect(adb, serial) {
+        return Install::Failed(format!("{serial} didn't come back after adb root"));
+    }
+    let installed = install_as_root(adb, serial, ca, ca_der, hash);
+    if !was_root {
+        adb.run(&["-s", serial, "unroot"]);
+        // If it doesn't come back, `adb reverse` fails next and says so.
+        reconnect(adb, serial);
+    }
+    installed
+}
+
+/// The store steps of [`install_ca`], with adbd running as root.
+fn install_as_root(
+    adb: &mut dyn Adb,
+    serial: &str,
+    ca: &Path,
+    ca_der: &[u8],
+    hash: &str,
+) -> Install {
+    let shell = |adb: &mut dyn Adb, args: &[&str]| {
+        let mut full = vec!["-s", serial, "shell"];
+        full.extend_from_slice(args);
+        adb.run(&full).ok
+    };
+    let listing = adb.run(&["-s", serial, "shell", "ls", USER_CA_STORE]);
+    let names: Vec<String> = if listing.ok {
+        listing
+            .text()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        // No user CA was ever installed: make the folder as Android does.
+        let made = shell(adb, &["mkdir", "-p", USER_CA_STORE])
+            && shell(adb, &["chown", "system:system", USER_CA_STORE])
+            && shell(adb, &["chmod", "755", USER_CA_STORE]);
+        if !made {
+            return Install::Failed(format!("couldn't make {USER_CA_STORE}"));
+        }
+        Vec::new()
+    };
+    let taken = numbers_taken(&names, hash);
+    for n in &taken {
+        let path = format!("{USER_CA_STORE}/{hash}.{n}");
+        let held = adb.run(&["-s", serial, "exec-out", "cat", &path]);
+        if held.ok && certificate_der(&held.out).as_deref() == Some(ca_der) {
+            return Install::AlreadyThere;
+        }
+    }
+    let target = format!("{USER_CA_STORE}/{hash}.{}", next_free(&taken));
+    if !adb.push(serial, ca, &target).ok {
+        return Install::Failed(format!("couldn't write {target}"));
+    }
+    if !(shell(adb, &["chown", "system:system", &target]) && shell(adb, &["chmod", "644", &target]))
+    {
+        return Install::Failed(format!("couldn't set the owner and mode of {target}"));
+    }
+    // The SELinux label Android's own files get; best effort.
+    shell(adb, &["restorecon", &target]);
+    Install::Installed
+}
+
+/// The `n` of every `<hash>.<n>` among `names`, in order.
+fn numbers_taken(names: &[String], hash: &str) -> Vec<u32> {
+    let prefix = format!("{hash}.");
+    let mut taken: Vec<u32> = names
+        .iter()
+        .filter_map(|name| name.strip_prefix(&prefix)?.parse().ok())
+        .collect();
+    taken.sort_unstable();
+    taken
+}
+
+/// The lowest number not in `taken`.
+fn next_free(taken: &[u32]) -> u32 {
+    (0..).find(|n| !taken.contains(n)).unwrap_or(0)
+}
+
+/// Waits for `serial` after adbd restarted. A TCP serial such as
+/// `127.0.0.1:5557` drops then and is connected again by the same serial,
+/// never by picking another device. False if it didn't come back.
+fn reconnect(adb: &mut dyn Adb, serial: &str) -> bool {
+    adb.pause();
+    if serial.contains(':') {
+        let mut connected = false;
+        for _ in 0..CONNECT_TRIES {
+            let reply = adb.run(&["connect", serial]);
+            // "connected to …" or "already connected to …".
+            if reply.ok && reply.text().contains("connected to") {
+                connected = true;
+                break;
+            }
+            adb.pause();
+        }
+        if !connected {
+            return false;
+        }
+    }
+    adb.run(&["-s", serial, "wait-for-device"]).ok
+}
+
+/// The fallback without root: copies the CA to the emulator's Download
+/// folder, for Settings to install.
+fn copy_ca(adb: &mut dyn Adb, serial: &str, ca: &Path) {
+    if adb.push(serial, ca, DEVICE_CA).ok {
+        say(format_args!(
+            "dev-mail: copied the CA to {serial} as Download/mailcrane-dev-ca.crt. \
+             Install it once: {SETTINGS_PATH} (docs/dev-mail.md)."
+        ));
+    } else {
+        say(format_args!("dev-mail: could not copy the CA to {serial}."));
     }
 }
 
 /// `adb -s <serial> reverse tcp:P tcp:P` for each server port: on the
 /// emulator, `127.0.0.1:P` then reaches `127.0.0.1:P` on this machine.
-fn reverse_ports(adb: &Path, serial: &str) {
+fn reverse_ports(adb: &mut dyn Adb, serial: &str) {
     let failed: Vec<u16> = PORTS
         .iter()
         .copied()
         .filter(|port| {
             let spec = format!("tcp:{port}");
-            !Command::new(adb)
-                .args(["-s", serial, "reverse", &spec, &spec])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+            !adb.run(&["-s", serial, "reverse", &spec, &spec]).ok
         })
         .collect();
     if failed.is_empty() {
@@ -255,7 +607,7 @@ const QEMU_PROPS: [&str; 2] = ["ro.kernel.qemu", "ro.boot.qemu"];
 /// a phone and never gets the CA (#575): it fails closed.
 fn emulators_among<'a>(
     ready: &[&'a str],
-    prop: impl Fn(&str, &str) -> Option<String>,
+    mut prop: impl FnMut(&str, &str) -> Option<String>,
 ) -> (Vec<&'a str>, Vec<&'a str>) {
     ready.iter().copied().partition(|serial| {
         QEMU_PROPS
@@ -265,19 +617,438 @@ fn emulators_among<'a>(
 }
 
 /// `adb -s <serial> shell getprop <name>`, or `None` if adb failed.
-fn device_prop(adb: &Path, serial: &str, name: &str) -> Option<String> {
-    let out = Command::new(adb)
-        .args(["-s", serial, "shell", "getprop", name])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+fn device_prop(adb: &mut dyn Adb, serial: &str, name: &str) -> Option<String> {
+    let reply = adb.run(&["-s", serial, "shell", "getprop", name]);
+    reply.ok.then(|| reply.text())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subject_hash::tests::TEST_CA_PEM;
+
+    /// Scripted adb: logs each command as one line (`push` as
+    /// `-s <serial> push <remote>`) and answers it with `answer`.
+    struct FakeAdb<F: FnMut(&str) -> Reply> {
+        log: Vec<String>,
+        answer: F,
+    }
+
+    impl<F: FnMut(&str) -> Reply> Adb for FakeAdb<F> {
+        fn run(&mut self, args: &[&str]) -> Reply {
+            let line = args.join(" ");
+            self.log.push(line.clone());
+            (self.answer)(&line)
+        }
+
+        fn push(&mut self, serial: &str, _local: &Path, remote: &str) -> Reply {
+            let line = format!("-s {serial} push {remote}");
+            self.log.push(line.clone());
+            (self.answer)(&line)
+        }
+
+        fn pause(&mut self) {}
+    }
+
+    fn ok(out: impl Into<Vec<u8>>) -> Reply {
+        Reply {
+            ok: true,
+            out: out.into(),
+        }
+    }
+
+    fn failed(out: &str) -> Reply {
+        Reply {
+            ok: false,
+            out: out.into(),
+        }
+    }
+
+    fn test_ca() -> Vec<u8> {
+        certificate_der(TEST_CA_PEM.as_bytes()).expect("test CA")
+    }
+
+    /// The test CA's `subject_hash_old` (`subject_hash.rs` pins it).
+    const HASH: &str = "4588cdb0";
+
+    /// An emulator at `serial` on a userdebug image: it says qemu, `adb
+    /// root` works, and the store lists `store` (or doesn't exist, for
+    /// `None`), each file holding `held(name)`. Other commands succeed.
+    fn emulator<'a>(
+        serial: &'a str,
+        store: Option<&'a str>,
+        held: impl Fn(&str) -> Vec<u8> + 'a,
+    ) -> impl FnMut(&str) -> Reply + 'a {
+        move |line| {
+            let rest = line.strip_prefix(&format!("-s {serial} ")).unwrap_or(line);
+            if line == "devices" {
+                ok(format!("List of devices attached\n{serial}\tdevice\n"))
+            } else if rest == "shell getprop ro.kernel.qemu" {
+                ok("1\n")
+            } else if rest == "root" {
+                ok("restarting adbd as root\n")
+            } else if line.starts_with("connect ") {
+                ok(format!("connected to {serial}\n"))
+            } else if rest == format!("shell ls {USER_CA_STORE}") {
+                match store {
+                    Some(names) => ok(names),
+                    None => {
+                        failed("ls: /data/misc/user/0/cacerts-added: No such file or directory")
+                    }
+                }
+            } else if let Some(path) = rest.strip_prefix("exec-out cat ") {
+                ok(held(path.rsplit('/').next().unwrap_or_default()))
+            } else {
+                ok("")
+            }
+        }
+    }
+
+    fn reverses(serial: &str) -> Vec<String> {
+        PORTS
+            .iter()
+            .map(|p| format!("-s {serial} reverse tcp:{p} tcp:{p}"))
+            .collect()
+    }
+
+    fn lines(serial: &str, steps: &[&str]) -> Vec<String> {
+        steps
+            .iter()
+            .map(|step| match step.strip_prefix('!') {
+                // A command without `-s <serial>`.
+                Some(bare) => bare.to_owned(),
+                None => format!("-s {serial} {step}"),
+            })
+            .collect()
+    }
+
+    /// #1515: on a TCP emulator where root works and the store holds two
+    /// other CAs of the same name, the CA goes in as `.2`: root, connect
+    /// again, wait, push, chown and chmod, unroot, connect again, wait, and
+    /// the port forwards last.
+    #[test]
+    fn root_installs_the_ca_as_the_next_free_number_then_forwards_ports() {
+        let serial = "127.0.0.1:5557";
+        let other = b"an older CA with the same subject".to_vec();
+        let store = format!("{HASH}.0\n{HASH}.1\n");
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: emulator(serial, Some(&store), move |_| other.clone()),
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        let store = USER_CA_STORE;
+        let mut want = vec![
+            "!devices".to_owned(),
+            "shell getprop ro.kernel.qemu".to_owned(),
+        ];
+        want.extend(
+            [
+                "root",
+                &format!("!connect {serial}"),
+                "wait-for-device",
+                &format!("shell ls {store}"),
+                &format!("exec-out cat {store}/{HASH}.0"),
+                &format!("exec-out cat {store}/{HASH}.1"),
+                &format!("push {store}/{HASH}.2"),
+                &format!("shell chown system:system {store}/{HASH}.2"),
+                &format!("shell chmod 644 {store}/{HASH}.2"),
+                &format!("shell restorecon {store}/{HASH}.2"),
+                "unroot",
+                &format!("!connect {serial}"),
+                "wait-for-device",
+            ]
+            .map(str::to_owned),
+        );
+        let mut want = lines(serial, &want.iter().map(String::as_str).collect::<Vec<_>>());
+        want.extend(reverses(serial));
+        assert_eq!(adb.log, want);
+    }
+
+    /// A file in the store already holds the CA (as PEM, as one installed
+    /// by hand might): nothing is pushed, and the CA is never copied to
+    /// Download. A local serial needs no `adb connect`.
+    #[test]
+    fn a_ca_already_in_the_store_is_not_pushed_again() {
+        let serial = "emulator-5554";
+        let store = format!("{HASH}.0 {HASH}.1 0123abcd.0");
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: emulator(serial, Some(&store), |name| {
+                if name == format!("{HASH}.1") {
+                    TEST_CA_PEM.as_bytes().to_vec()
+                } else {
+                    b"another CA".to_vec()
+                }
+            }),
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        assert!(
+            !adb.log.iter().any(|l| l.contains(" push ")),
+            "{:?}",
+            adb.log
+        );
+        assert!(
+            !adb.log.iter().any(|l| l.starts_with("connect")),
+            "{:?}",
+            adb.log
+        );
+        assert!(adb.log.contains(&format!("-s {serial} unroot")));
+        assert_eq!(adb.log[adb.log.len() - PORTS.len()..], reverses(serial)[..]);
+    }
+
+    /// No user CA was ever installed: the store is made as Android makes
+    /// it, and the CA goes in as `.0`.
+    #[test]
+    fn a_missing_store_is_made_first() {
+        let serial = "emulator-5554";
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: emulator(serial, None, |_| Vec::new()),
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        let store = USER_CA_STORE;
+        let want = lines(
+            serial,
+            &[
+                &format!("shell mkdir -p {store}"),
+                &format!("shell chown system:system {store}"),
+                &format!("shell chmod 755 {store}"),
+                &format!("push {store}/{HASH}.0"),
+            ],
+        );
+        let at = adb.log.iter().position(|l| l == &want[0]).expect("mkdir");
+        assert_eq!(adb.log[at..at + want.len()], want[..]);
+    }
+
+    /// A production image refuses `adb root`: only the old fallback runs,
+    /// the copy to Download and the port forwards.
+    #[test]
+    fn root_refused_falls_back_to_the_settings_copy() {
+        let serial = "127.0.0.1:5557";
+        let mut emulator = emulator(serial, Some(""), |_| Vec::new());
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: |line: &str| {
+                if line.ends_with(" root") {
+                    // adb exits 0 here on some versions, 1 on others.
+                    ok("adbd cannot run as root in production builds\n")
+                } else {
+                    emulator(line)
+                }
+            },
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        let mut want = lines(
+            serial,
+            &[
+                "!devices",
+                "shell getprop ro.kernel.qemu",
+                "root",
+                &format!("push {DEVICE_CA}"),
+            ],
+        );
+        want.extend(reverses(serial));
+        assert_eq!(adb.log, want);
+    }
+
+    /// Root works but `/data` can't be written: adbd is put back, then the
+    /// fallback copy runs, then the forwards.
+    #[test]
+    fn a_failed_push_falls_back_after_unroot() {
+        let serial = "emulator-5554";
+        let mut emulator = emulator(serial, Some(""), |_| Vec::new());
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: |line: &str| {
+                if line.contains(&format!("push {USER_CA_STORE}")) {
+                    failed("Read-only file system")
+                } else {
+                    emulator(line)
+                }
+            },
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        let tail = lines(
+            serial,
+            &[
+                &format!("push {USER_CA_STORE}/{HASH}.0"),
+                "unroot",
+                "wait-for-device",
+                &format!("push {DEVICE_CA}"),
+            ],
+        );
+        let at = adb.log.iter().position(|l| l == &tail[0]).expect("push");
+        assert_eq!(adb.log[at..at + tail.len()], tail[..]);
+        assert_eq!(adb.log[at + tail.len()..], reverses(serial)[..]);
+    }
+
+    /// #575 with #1515: a device whose qemu properties aren't `1` gets no
+    /// command at all beyond the two property reads: no root, no push, no
+    /// reverse.
+    #[test]
+    fn a_phone_gets_nothing_beyond_the_property_reads() {
+        let serial = "R5CT0000001";
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: |line: &str| {
+                if line == "devices" {
+                    ok(format!("List of devices attached\n{serial}\tdevice\n"))
+                } else if line.contains("getprop") {
+                    ok("0\n")
+                } else {
+                    ok("")
+                }
+            },
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        assert_eq!(
+            adb.log,
+            lines(
+                serial,
+                &[
+                    "!devices",
+                    "shell getprop ro.kernel.qemu",
+                    "shell getprop ro.boot.qemu",
+                ]
+            )
+        );
+    }
+
+    /// A TCP device that never reconnects after `adb root`: no store
+    /// command is sent to whatever else answers, and the CA is copied for
+    /// Settings instead.
+    #[test]
+    fn a_device_that_never_comes_back_is_not_guessed() {
+        let serial = "127.0.0.1:5557";
+        let mut emulator = emulator(serial, Some(""), |_| Vec::new());
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: |line: &str| {
+                if line.starts_with("connect ") {
+                    ok(format!("failed to connect to {serial}\n"))
+                } else {
+                    emulator(line)
+                }
+            },
+        };
+        prepare_emulators(&mut adb, Path::new("ca.crt"), &test_ca());
+        let connects = adb.log.iter().filter(|l| l.starts_with("connect ")).count();
+        assert_eq!(connects, CONNECT_TRIES);
+        assert!(
+            !adb.log.iter().any(|l| l.contains("shell ls")),
+            "{:?}",
+            adb.log
+        );
+        assert!(adb.log.contains(&format!("-s {serial} push {DEVICE_CA}")));
+    }
+
+    #[test]
+    fn the_next_free_number_fills_the_lowest_gap() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let taken = numbers_taken(
+            &names(&["150f76ff.1", "150f76ff.0", "0123abcd.4"]),
+            "150f76ff",
+        );
+        assert_eq!(taken, [0, 1]);
+        assert_eq!(next_free(&taken), 2);
+        assert_eq!(
+            next_free(&numbers_taken(&names(&["150f76ff.1"]), "150f76ff")),
+            0
+        );
+        assert_eq!(next_free(&[]), 0);
+        // Not ours: another prefix, or not a number.
+        assert!(numbers_taken(&names(&["150f76ff.x", "150f76ff0.1"]), "150f76ff").is_empty());
+    }
+
+    /// #1515: the main checkout and a worktree get the same state folder,
+    /// as git names one common directory for both.
+    #[test]
+    fn every_checkout_shares_one_state_folder() {
+        // Absolute on every platform, as git's answer is.
+        let main = std::env::temp_dir().join("mailcrane");
+        let worktree = main.join(".worktrees").join("dev3");
+        let git_dir = main.join(".git");
+        let lf = format!("{}\n", git_dir.display());
+        let crlf = format!("{}\r\n", git_dir.display());
+        let from_main = shared_state_dir(&main, Some(lf.as_bytes()));
+        assert_eq!(from_main, git_dir.join(SHARED_STATE_DIR));
+        // Git on Windows may end with CRLF.
+        assert_eq!(
+            shared_state_dir(&worktree, Some(crlf.as_bytes())),
+            from_main
+        );
+        // A git too old for --path-format answers relative to the checkout.
+        assert_eq!(
+            shared_state_dir(&main, Some(b".git\n")),
+            main.join(".git").join(SHARED_STATE_DIR)
+        );
+        // No git: the checkout's own folder, as before.
+        assert_eq!(
+            shared_state_dir(&worktree, None),
+            worktree.join(OLD_STATE_DIR)
+        );
+        assert_eq!(
+            shared_state_dir(&worktree, Some(b"\n")),
+            worktree.join(OLD_STATE_DIR)
+        );
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mailcrane-xtask-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn the_old_folder_is_copied_into_an_empty_shared_one() {
+        let dir = temp_dir("migrate");
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        std::fs::create_dir_all(&old).expect("old");
+        for name in STATE_FILES {
+            std::fs::write(old.join(name), name).expect("write");
+        }
+        assert!(migrate(&old, &new).expect("migrate"));
+        for name in STATE_FILES {
+            assert_eq!(
+                std::fs::read(new.join(name)).expect("copied"),
+                name.as_bytes()
+            );
+        }
+        // Copied, not moved, and no temporary file left.
+        assert!(old.join(CA_FILE).is_file());
+        assert_eq!(
+            std::fs::read_dir(&new).expect("list").count(),
+            STATE_FILES.len()
+        );
+        // Once the shared folder has a CA, it's left alone.
+        std::fs::write(old.join(CA_FILE), "a newer CA").expect("write");
+        assert!(!migrate(&old, &new).expect("again"));
+        assert_eq!(
+            std::fs::read(new.join(CA_FILE)).expect("ca"),
+            CA_FILE.as_bytes()
+        );
+        // Nothing to copy, or the same folder: nothing happens.
+        assert!(!migrate(&dir.join("none"), &dir.join("other")).expect("none"));
+        assert!(!dir.join("other").exists());
+        assert!(!migrate(&new, &new).expect("same"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_state_files_are_the_servers() {
+        let server = include_str!("../../crates/mailcrane-testkit/src/bin/dev-mail.rs");
+        for (constant, name) in ["LEAF_KEY_FILE", "LEAF_FILE", "CA_FILE"]
+            .iter()
+            .zip(STATE_FILES)
+        {
+            let line = format!("const {constant}: &str = \"{name}\";");
+            assert!(server.contains(&line), "{line}");
+        }
+    }
 
     #[test]
     fn every_device_is_listed_whatever_its_serial() {
