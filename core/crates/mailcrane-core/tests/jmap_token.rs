@@ -192,7 +192,7 @@ async fn a_password_where_a_token_is_wanted_says_so() {
 #[tokio::test]
 async fn a_token_pasted_with_spaces_signs_in_without_them() {
     let server = bearer_only(TOKEN).await;
-    let pasted = format!(" {TOKEN}\n");
+    let pasted = format!("  {TOKEN} ");
     let checked = check_jmap_account(&config(&server), &secret(&pasted), &options(&server))
         .await
         .expect("checked");
