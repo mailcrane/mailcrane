@@ -1,10 +1,13 @@
 package app.mailcrane.ui.compose
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -24,6 +27,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
@@ -31,6 +36,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -49,6 +55,10 @@ import app.mailcrane.ui.text.ownDirection
 /**
  * A To, Cc or Bcc field. Finished addresses show as chips; invalid ones use the error colour and an
  * error icon, so the state never relies on colour alone.
+ *
+ * The label and [trailing] sit on the first line of chips, however many lines they take, and the empty field
+ * shares a line with the chips until it is focused or holds text, so one short recipient doesn't make the row
+ * two lines tall (#1304).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -65,18 +75,29 @@ fun RecipientField(
 ) {
     val focusManager = LocalFocusManager.current
     var focused by remember { mutableStateOf(false) }
+    val fieldFocus = remember { FocusRequester() }
     Row(
         modifier = modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.widthIn(min = 48.dp).padding(end = 8.dp),
-        )
+        // Centred on the first 48 dp line, not on all of them.
+        Box(Modifier.heightIn(min = LINE), contentAlignment = Alignment.CenterStart) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.widthIn(min = 48.dp).padding(end = 8.dp),
+            )
+        }
         FlowRow(
-            modifier = Modifier.weight(1f),
+            modifier =
+                Modifier
+                    .weight(1f)
+                    // A tap on the row's empty space types into the field. A gesture, not clickable, so the
+                    // chips and the field keep their own semantics for TalkBack.
+                    .pointerInput(enabled) {
+                        if (enabled) detectTapGestures { fieldFocus.requestFocus() }
+                    },
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
@@ -105,7 +126,9 @@ fun RecipientField(
                 modifier =
                     Modifier
                         .weight(1f)
-                        .widthIn(min = 96.dp)
+                        // Room to type once it is in use; until then it fits beside a short chip (#1304).
+                        .widthIn(min = if (focused || state.input.isNotEmpty()) 96.dp else 48.dp)
+                        .focusRequester(fieldFocus)
                         // 12 dp above and below a 24 dp line: a 48 dp touch target (M6-01, #1048).
                         .padding(vertical = 12.dp)
                         .semantics { contentDescription = label }
@@ -124,9 +147,14 @@ fun RecipientField(
                         },
             )
         }
-        trailing?.invoke()
+        if (trailing != null) {
+            Box(Modifier.heightIn(min = LINE), contentAlignment = Alignment.Center) { trailing() }
+        }
     }
 }
+
+/** One line of the field: the text field's 24 dp line with 12 dp above and below, a 48 dp touch target. */
+private val LINE = 48.dp
 
 @Composable
 private fun RecipientChipView(
