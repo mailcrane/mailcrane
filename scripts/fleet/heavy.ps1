@@ -54,7 +54,14 @@ the target folder of every live job.
 
 After a Gradle command it runs `gradlew --stop`, so no daemon keeps its memory (docs/fleet.md rule 52).
 For cargo commands it uses the fleet's shared compiler cache when sccache is installed and the seat
-doesn't already have RUSTC_WRAPPER set (#531).
+doesn't already have RUSTC_WRAPPER set (#531). Before a cargo job that uses sccache it starts the server
+and checks that it answers a real compile request (`sccache rustc -vV`, at most 30 s a call,
+MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS). No answer: it restarts the server once (the line names the seat)
+and checks again; still none, the job runs without the cache, and says so. The cache never fails a job
+(#1841). To run a cargo job without it, set MAILCRANE_HEAVY_NO_SCCACHE=1 (only `1`, spaces trimmed;
+`0` or `true` don't count): RUSTC_WRAPPER and CARGO_BUILD_RUSTC_WRAPPER are dropped for this run when
+they name sccache (another wrapper is kept), and sccache isn't called. It passes through `git push` to
+the pre-push hook as well. Gradle commands ignore it.
 
 Two other ways to call it, instead of a command:
 - heavy.ps1 -Cancel stops this seat's own running heavy job(s) (and, for Gradle, its daemons) and frees the
@@ -692,7 +699,28 @@ function Wait-ForMemory {
     }
 }
 
-if ($isCargo -and -not $env:RUSTC_WRAPPER -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+# A wrapper setting that names sccache: its file name is sccache or sccache.exe, any case, with or
+# without a folder (#1841).
+function Test-NamesSccache([string] $Value) {
+    if (-not $Value) { return $false }
+    $leaf = @($Value.Trim().Trim('"') -split '[\\/]')[-1]
+    return ($leaf -ieq 'sccache' -or $leaf -ieq 'sccache.exe')
+}
+# This run, and what it starts, without sccache; any other wrapper is left alone.
+function Remove-SccacheWrapper {
+    foreach ($name in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER') {
+        if (Test-NamesSccache ([Environment]::GetEnvironmentVariable($name))) { Remove-Item "Env:\$name" -ErrorAction SilentlyContinue }
+    }
+}
+# The opt-out (#1841): a seat inherits RUSTC_WRAPPER=sccache from start-fleet, and in PowerShell an empty
+# value deletes the variable, so it takes a switch of its own. Only `1` counts.
+$noSccache = $isCargo -and ("$env:MAILCRANE_HEAVY_NO_SCCACHE".Trim() -eq '1')
+if ($noSccache) {
+    Remove-SccacheWrapper
+    Write-Host 'heavy: running without sccache (MAILCRANE_HEAVY_NO_SCCACHE=1).'
+}
+
+if ($isCargo -and -not $noSccache -and -not $env:RUSTC_WRAPPER -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
     # The main checkout, also from a worktree: the cache is shared by every seat. Outside a repository
     # git writes to stderr, which must not stop the run.
     $ErrorActionPreference = 'Continue'
@@ -720,7 +748,66 @@ Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
 
 # sccache's server is shared by every seat: started here, before the job object, it's never in a run's
 # job, so stopping one run never stops it under another (#1673). Already running is fine.
-if ($env:RUSTC_WRAPPER -eq 'sccache' -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+# For a cargo job the server must also answer (#1841): a server that accepts connections but drops every
+# compile request ("Failed to send data to or receive data from server", os error 10054) failed every
+# clippy run in one worktree for an hour, while `sccache --show-stats` still answered. So it's probed with
+# the request cargo makes first, restarted once if it doesn't answer, and left out of this run if it
+# still doesn't. Here, before the job object and the mutex wait, so a restart never happens while this
+# run holds a slot, and the time it takes counts against the same deadline.
+$probeSeconds = if ($env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS) { [double]$env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS } else { 30 }
+# One sccache call, never longer than $probeSeconds: a call still running then is abandoned (stopped)
+# and counts as failed. Ok is a zero exit with no "failed to send" line; Line is the first error line.
+function Invoke-Sccache([string] $Exe, [string[]] $CallArgs) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = ($CallArgs -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try { $p = [System.Diagnostics.Process]::Start($psi) }
+    catch { return [pscustomobject]@{ Ok = $false; Line = "couldn't run sccache: $($_.Exception.Message)" } }
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit([int]($probeSeconds * 1000))) {
+        try { $p.Kill() } catch {}
+        return [pscustomobject]@{ Ok = $false; Line = "no answer within $probeSeconds s" }
+    }
+    # The output is read to its end, but a process it started (the server, after --start-server) may
+    # still hold the pipe: what has come within 2 s is enough.
+    $null = [System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 2000)
+    $text = @(foreach ($t in $errTask, $outTask) { if ($t.Status -eq 'RanToCompletion') { $t.Result } }) -join "`n"
+    $lines = @($text -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $dropped = [bool]($lines | Where-Object { $_ -match 'Failed to send data to or receive data from server' })
+    $ok = ($p.ExitCode -eq 0) -and -not $dropped
+    $line = @($lines | Where-Object { $_ -match 'error' }) + @($lines) | Select-Object -First 1
+    if (-not $line) { $line = "exit code $($p.ExitCode)" }
+    return [pscustomobject]@{ Ok = $ok; Line = $line }
+}
+$sccacheExe = $null
+if ($isCargo -and (Test-NamesSccache $env:RUSTC_WRAPPER)) {
+    $found = Get-Command $env:RUSTC_WRAPPER.Trim().Trim('"') -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { $sccacheExe = $found.Source }
+}
+if ($sccacheExe) {
+    $null = Invoke-Sccache $sccacheExe @('--start-server')
+    $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+    if (-not $probe.Ok) {
+        # Every seat shares the server, so a restart can break another seat's compile in flight: the line
+        # names this seat, so that failure can be traced here.
+        Write-Host "heavy: sccache didn't answer ($($probe.Line)); $(Get-Seat) is restarting its server once."
+        $null = Invoke-Sccache $sccacheExe @('--stop-server')
+        $null = Invoke-Sccache $sccacheExe @('--start-server')
+        $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+        if ($probe.Ok) {
+            Write-Host 'heavy: sccache answers after the restart.'
+        } else {
+            Write-Host "heavy: sccache isn't answering ($($probe.Line)); running this job without it."
+            Remove-SccacheWrapper
+        }
+    }
+} elseif (-not $isCargo -and $env:RUSTC_WRAPPER -eq 'sccache' -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+    # Gradle and other commands: unchanged, the server is only started.
     $ErrorActionPreference = 'Continue'
     & sccache --start-server 2>&1 | Out-Null
     $ErrorActionPreference = 'Stop'
