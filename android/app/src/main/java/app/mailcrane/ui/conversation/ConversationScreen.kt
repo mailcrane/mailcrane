@@ -46,7 +46,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -56,6 +58,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -130,9 +133,9 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -293,6 +296,7 @@ class ConversationViewModel
                 _revealedFolds.value = emptySet()
                 // Nothing shown until that read: the screen opens at its first expanded message.
                 _messages.value = null
+                _loadFailed.value = false
                 reload()
             }
             closed = false
@@ -358,7 +362,8 @@ class ConversationViewModel
             val message = follows[swiped.id]?.let { (id, folder) -> swiped.copy(id = id, folderId = folder) } ?: swiped
             when (action) {
                 SwipeAction.MOVE -> startMove(message)
-                SwipeAction.ARCHIVE -> archive(message)
+                // Through [acting], as the card's Archive and Delete: one action at a time per message.
+                SwipeAction.ARCHIVE -> archiveInline(message)
                 // Asks first for a message in Trash, as the reader and the list do (#1383, rule 72).
                 SwipeAction.DELETE -> deleteInline(message)
                 else -> {
@@ -404,6 +409,17 @@ class ConversationViewModel
         // Main thread only: the rows each held message keeps away, by its id: its own and, for a copy a card followed
         // it to, the original's row the swipe was on.
         private val holds = HashMap<Long, Set<Long>>()
+
+        // Main thread only: the expanded cards composed now. A rotation keeps them, so it never reads them again.
+        private val cardsOn = HashSet<Long>()
+
+        /** [id]'s card is composed: true when it wasn't already, so a card back after leaving reads again. */
+        fun cardOn(id: Long): Boolean = cardsOn.add(id)
+
+        /** [id]'s card left the screen for good (scrolled away, collapsed, closed), not for a rotation. */
+        fun cardOff(id: Long) {
+            cardsOn -= id
+        }
 
         private fun hold(id: Long) {
             val rows = follows.filterValues { (copy, _) -> copy == id }.keys + id
@@ -492,6 +508,8 @@ class ConversationViewModel
                         // Still acting and held: the question and then the confirmed delete let go (#1383 review).
                         forGood -> {
                             asked = true
+                            // One question at a time: an older one still open counts as a No.
+                            cancelDeleteForGood()
                             _confirmForGood.value = message
                         }
                         // Runs even once closed: its Undo reaches the list (#815).
@@ -606,8 +624,9 @@ class ConversationViewModel
             swipe: SwipeAction,
         ): Deferred<Boolean> {
             _undo.update { it.copy(inFlight = it.inFlight + 1) }
-            // Whether the core applied it.
-            return viewModelScope.async {
+            // Whether the core applied it. A launch, not an async: a failure no caller awaits still surfaces.
+            val applied = CompletableDeferred<Boolean>()
+            viewModelScope.launch {
                 // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
                 val offeredAt = clock.now()
                 val refused = runSwipeAction(core, messageId, action, undoable)
@@ -620,7 +639,8 @@ class ConversationViewModel
                         val offer = UndoOffer(messageId, swipe, offeredAt)
                         if (undoTimeLeft(offer) > 0) handOff.handToList(offer, accountId)
                     }
-                    return@async refused == null
+                    applied.complete(refused == null)
+                    return@launch
                 }
                 _undo.update {
                     it.copy(
@@ -630,8 +650,9 @@ class ConversationViewModel
                     )
                 }
                 if (refused != null) notices.post(refused)
-                refused == null
+                applied.complete(refused == null)
             }
+            return applied
         }
 
         /**
@@ -1093,8 +1114,11 @@ private fun ExpandedMessageBody(
     // the list only prefetched below the screen shows its progress line. Saved, so a rotation shows the body at once.
     var opened by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(shown) { if (shown) opened = true }
+    // Loading takes the screen's height, so the cards below a loading one are off screen and never count as shown
+    // before it has its real size (#1383 review).
+    val loadingHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
     if (!opened && !shown) {
-        ExpandedMessageCard(state = MessageState.Loading, onRetry = {})
+        ExpandedMessageCard(state = MessageState.Loading, onRetry = {}, loadingHeight = loadingHeight)
         return
     }
     val viewModel =
@@ -1107,17 +1131,27 @@ private fun ExpandedMessageBody(
     val context = LocalContext.current
     val resources = LocalResources.current
     val activity = LocalActivity.current
+    // Back after leaving (scrolled back, expanded again, back from "Open message"), and once on screen enough: read
+    // again as the reader does (#372 QA), which opens the inline images closed below again and marks read a message
+    // marked unread since (#1383 review). Never for a rotation, and the body stays shown meanwhile, so nothing jumps.
+    var back by remember { mutableStateOf(false) }
     DisposableEffect(viewModel) {
-        // Shown again (scrolled back, expanded again, back from "Open message"): read again as the reader does
-        // (#372 QA), which opens its inline images again after the close below and marks read a message marked
-        // unread since (#1383 review). The first call is the view model's own first read.
-        viewModel.onShown()
+        back = conversation.cardOn(message.id)
         onDispose {
             // Scrolled away, collapsed or closed: a link or file still waiting never opens by itself later, when the
             // card shows again (#696, #1547). A rotation keeps it.
             val leaving = activity?.isChangingConfigurations != true
             viewModel.onHidden(leftForGood = leaving)
-            if (leaving) viewModel.closeDecryptedAttachments()
+            if (leaving) {
+                viewModel.closeDecryptedAttachments()
+                conversation.cardOff(message.id)
+            }
+        }
+    }
+    LaunchedEffect(back, shown) {
+        if (back && shown) {
+            back = false
+            viewModel.onShown(keepShown = true)
         }
     }
     // "Mark as read: After 2 seconds" (M4-15): counts only while this message is on screen enough and the app is in
@@ -1172,6 +1206,7 @@ private fun ExpandedMessageBody(
     var quoteShown by rememberSaveable { mutableStateOf(false) }
     ExpandedMessageCard(
         state = state,
+        loadingHeight = loadingHeight,
         onRetry = viewModel::load,
         headerExpanded = headerExpanded,
         onToggleHeader = { headerExpanded = !headerExpanded },
@@ -1257,10 +1292,15 @@ internal fun ExpandedMessageCard(
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
     actions: CardActions = CardActions(),
+    /** How tall a loading card is: the screen's height in a conversation, so nothing under it counts as shown. */
+    loadingHeight: Dp = 0.dp,
 ) {
     Column(Modifier.fillMaxWidth().testTag(EXPANDED_CARD)) {
         when (state) {
-            MessageState.Loading -> LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp))
+            MessageState.Loading ->
+                Box(Modifier.fillMaxWidth().heightIn(min = loadingHeight)) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp))
+                }
             is MessageState.Failed ->
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                     Text(stringResource(errorText(state.kind)))

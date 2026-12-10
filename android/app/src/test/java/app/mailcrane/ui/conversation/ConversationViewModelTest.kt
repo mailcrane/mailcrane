@@ -31,6 +31,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -687,5 +688,44 @@ class ConversationViewModelTest {
                     .map { it.id },
             )
             assertEquals(9L, vm.moveTargets.value!!.first)
+        }
+
+    /** #1383 self-review: a second "Delete for good?" replaces the first, which counts as a No and lets its row go. */
+    @Test
+    fun aSecondDeleteForGoodQuestionLetsTheFirstGo() =
+        runTest {
+            val core = FakeThreadCore().apply { deletedForGood = 1 }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(1))
+            vm.deleteInline(threadMessage(2))
+            assertEquals(2L, vm.confirmForGood.value?.id)
+            assertEquals(setOf(2L), vm.held.value)
+            vm.cancelDeleteForGood()
+            vm.deleteInline(threadMessage(1))
+            assertEquals("the first can be deleted again", 1L, vm.confirmForGood.value?.id)
+        }
+
+    /** #1383 self-review: an Archive swipe while the card's Delete runs starts nothing. */
+    @Test
+    fun anArchiveSwipeWhileADeleteRunsStartsNothing() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core = FakeThreadCore().apply { swipeGate = gate }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            vm.swipe(threadMessage(2), SwipeAction.ARCHIVE)
+            gate.complete(Unit)
+            assertEquals(listOf(Triple(2L, MessageAction.Delete, true)), core.swiped)
+        }
+
+    /** #1383 review (1): a card reads again when it comes back after leaving, never after a rotation. */
+    @Test
+    fun aCardReadsAgainOnlyWhenBackAfterLeaving() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            assertTrue("first shown", vm.cardOn(2))
+            assertFalse("a rotation: still on", vm.cardOn(2))
+            vm.cardOff(2)
+            assertTrue("back after leaving", vm.cardOn(2))
         }
 }

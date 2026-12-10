@@ -356,7 +356,7 @@ class MessageViewModel
          * show as read and never be marked read again (#372 QA). The first call is the open [load] in `init`
          * already covers; each later one reads the message again, as on a first open.
          */
-        fun onShown() {
+        fun onShown(keepShown: Boolean = false) {
             // Shown (again): the view model is kept per message, so a message left and come back to, after an
             // Undo, can be archived or deleted again (#1040 review).
             leaving = false
@@ -365,7 +365,12 @@ class MessageViewModel
                 return
             }
             markedRead = false
-            reload()
+            // A conversation's card keeps its body on screen while it reads again, so the list never jumps (#1383).
+            if (keepShown && _state.value is MessageState.Ready) {
+                loadFrom(savedFailure(), keepShown = true)
+            } else {
+                reload()
+            }
         }
 
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
@@ -489,11 +494,14 @@ class MessageViewModel
         private fun reload() = loadFrom(savedFailure())
 
         /** Loads the message, downloading the body first if needed, showing [savedFailure] or the loading state. */
-        private fun loadFrom(savedFailure: MessageState.Failed?) {
+        private fun loadFrom(
+            savedFailure: MessageState.Failed?,
+            keepShown: Boolean = false,
+        ) {
             loading?.cancel()
             dropInlineParts()
             inlineClosed = false
-            _state.value = savedFailure ?: MessageState.Loading
+            if (!keepShown) _state.value = savedFailure ?: MessageState.Loading
             loading =
                 viewModelScope.launch {
                     try {
