@@ -208,11 +208,11 @@ pub(crate) async fn attach_with(
     sign_in_id: &str,
     account_id: i64,
 ) -> Result<(), OAuthFailure> {
-    let (tokens, _) = sessions()
+    let (tokens, finished) = sessions()
         .finished
         .remove(sign_in_id)
         .ok_or(OAuthFailure::NoSuchSignIn)?;
-    token_cache()
+    let saved = token_cache()
         .save_signed_in(
             secrets,
             scope,
@@ -221,7 +221,15 @@ pub(crate) async fn attach_with(
             now(),
             mailcrane_core::account::stored::OAUTH_TIMEOUT,
         )
-        .await?;
+        .await;
+    if let Err(core::OAuthError::Network) = saved {
+        // The refresh it waited for never ended: the sign-in can be used
+        // again, rather than done again in the browser.
+        sessions()
+            .finished
+            .insert(sign_in_id.to_owned(), (tokens, finished));
+    }
+    saved?;
     Ok(())
 }
 

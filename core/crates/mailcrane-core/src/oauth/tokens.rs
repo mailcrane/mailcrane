@@ -460,21 +460,29 @@ impl TokenCache {
 
     /// Tries again to write `refresh`, a refresh token kept in memory
     /// because its write failed (#1827); once written, it's no longer kept.
+    /// Not for an account removed meanwhile: a removal it raced is undone
+    /// (#1508).
     fn write_unsaved(
         &self,
         secrets: &dyn SecretStore,
         key: &(String, i64),
         refresh: &zeroize::Zeroizing<String>,
     ) {
-        let put = secrets.put(
-            &SecretKey::oauth_refresh_token(key.1),
-            &Secret::from_string(refresh.to_string()),
-        );
+        if self.lock().removed.contains(key) {
+            return;
+        }
+        let secret_key = SecretKey::oauth_refresh_token(key.1);
+        let put = secrets.put(&secret_key, &Secret::from_string(refresh.to_string()));
         if put.is_err() {
             tracing::warn!(account = key.1, "still couldn't store a new refresh token");
             return;
         }
         let mut inner = self.lock();
+        if inner.removed.contains(key) {
+            drop(inner);
+            let _ = secrets.delete(&secret_key);
+            return;
+        }
         if inner
             .unsaved
             .get(key)

@@ -2,7 +2,8 @@
 //! receiving can work while sending is refused.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::error::StoreError;
 use crate::{AccountId, Store};
@@ -15,17 +16,36 @@ use rusqlite::params;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignInEpoch(u64);
 
-/// How many times each account (by database, `Store::cache_scope`, and
-/// account) has signed in again in this process. Its lock also makes
-/// checking an epoch and recording a sign-out one step against
-/// [`Store::clear_sign_in_needed`] (#1820). Sign-ins in another process
-/// aren't seen; the app has one.
-fn sign_ins() -> MutexGuard<'static, HashMap<(String, i64), u64>> {
-    static SIGN_INS: OnceLock<Mutex<HashMap<(String, i64), u64>>> = OnceLock::new();
-    SIGN_INS
+/// One account's sign-ins in this process (#1820): how many times it signed
+/// in again, and a lock that makes checking that count and recording a
+/// sign-out one step against [`Store::clear_sign_in_needed`]. Per account,
+/// so a write waiting on the database holds up no other account, and the
+/// count is read without the lock.
+#[derive(Default)]
+struct Gate {
+    lock: Mutex<()>,
+    sign_ins: AtomicU64,
+}
+
+impl Gate {
+    fn hold(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// The [`Gate`] of `account` in the database `scope` (`Store::cache_scope`).
+/// Sign-ins in another process aren't seen; the app has one.
+fn gate(scope: &str, account: AccountId) -> Arc<Gate> {
+    type Gates = Mutex<HashMap<(String, i64), Arc<Gate>>>;
+    static GATES: OnceLock<Gates> = OnceLock::new();
+    let mut gates = GATES
         .get_or_init(Mutex::default)
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(|p| p.into_inner());
+    gates
+        .entry((scope.to_owned(), account.0))
+        .or_default()
+        .clone()
 }
 
 /// What a sign-in is needed for.
@@ -122,8 +142,8 @@ impl Store {
     /// The sign-in a credential of `account` read from now on belongs to
     /// (#1820): take it before reading the credential.
     pub fn sign_in_epoch(&self, account: AccountId) -> SignInEpoch {
-        let key = (self.cache_scope().to_owned(), account.0);
-        SignInEpoch(sign_ins().get(&key).copied().unwrap_or(0))
+        let gate = gate(self.cache_scope(), account);
+        SignInEpoch(gate.sign_ins.load(Ordering::SeqCst))
     }
 
     /// [`Store::set_sign_in_needed`] for a credential read under `epoch`:
@@ -138,16 +158,14 @@ impl Store {
         now: i64,
         epoch: SignInEpoch,
     ) -> Result<bool, StoreError> {
-        let key = (self.cache_scope().to_owned(), account.0);
+        let gate = gate(self.cache_scope(), account);
         // Held while recording, so a sign-in can't clear between the check
         // and the write.
-        let sign_ins = sign_ins();
-        if sign_ins.get(&key).copied().unwrap_or(0) != epoch.0 {
+        let _held = gate.hold();
+        if gate.sign_ins.load(Ordering::SeqCst) != epoch.0 {
             return Ok(false);
         }
-        let recorded = self.set_sign_in_needed(account, scope, method, now);
-        drop(sign_ins);
-        recorded
+        self.set_sign_in_needed(account, scope, method, now)
     }
 
     /// The scopes `account` needs signing in again for, receiving first.
@@ -195,15 +213,13 @@ impl Store {
     /// ([`Store::set_sign_in_needed_since`], #1820).
     pub fn clear_sign_in_needed(&self, account: AccountId) -> Result<(), StoreError> {
         {
-            let mut sign_ins = sign_ins();
+            let gate = gate(self.cache_scope(), account);
+            let _held = gate.hold();
             self.conn.execute(
                 "DELETE FROM sign_in_needed WHERE account_id = ?1",
                 params![account.0],
             )?;
-            let epoch = sign_ins
-                .entry((self.cache_scope().to_owned(), account.0))
-                .or_default();
-            *epoch = epoch.wrapping_add(1);
+            gate.sign_ins.fetch_add(1, Ordering::SeqCst);
         }
         self.conn.execute(
             "UPDATE outbox SET next_attempt_at = 0
