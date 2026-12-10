@@ -442,7 +442,8 @@ class MessageViewModel
 
         /**
          * A Share or a Print the core is still reading for, or whose sheet or print dialog is up or opening (#1407
-         * review and QA): a second tap waits for it to end.
+         * review and QA): a second tap waits for it to end. Either one held keeps the other from opening too: Print
+         * sits under Share in More, and a quick second tap lands on it while the menu fades (#1407 QA, PR #1789).
          */
         private val sharing = SheetGuard()
         private val printing = SheetGuard()
@@ -572,8 +573,8 @@ class MessageViewModel
          */
         fun share() {
             val id = messageId
-            // One at a time: a second tap while the core reads doesn't open a second sheet.
-            if (!sharing.take()) return
+            // One at a time: a second tap while the core reads doesn't open a second sheet, nor while Print is up.
+            if (printing.held() || !sharing.take()) return
             val generation = openGeneration.get()
             viewModelScope.launch {
                 var shown = false
@@ -606,7 +607,8 @@ class MessageViewModel
         fun print(labels: PrintLabels) {
             val ready = _state.value as? MessageState.Ready ?: return
             val id = messageId
-            if (!printing.take()) return
+            // Not over the share sheet either: a quick second tap on Share lands here as the menu fades (#1407 QA).
+            if (sharing.held() || !printing.take()) return
             val generation = openGeneration.get()
             viewModelScope.launch {
                 var shown = false
@@ -1347,6 +1349,8 @@ private class SheetGuard {
     private val stage = AtomicReference(Stage.FREE)
 
     fun take(): Boolean = stage.compareAndSet(Stage.FREE, Stage.READING)
+
+    fun held(): Boolean = stage.get() != Stage.FREE
 
     fun shown(): Boolean = stage.compareAndSet(Stage.READING, Stage.SHOWN)
 

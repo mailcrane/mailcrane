@@ -1289,7 +1289,10 @@ class MessageViewModelTest {
             assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
         }
 
-    /** #1407 review: a second tap while the core reads opens no second sheet or print job. */
+    /**
+     * #1407 review: a second tap while the core reads opens no second sheet or print job, and no Print while Share
+     * reads (or the reverse): one sheet at a time (#1407 QA, PR #1789).
+     */
     @Test
     fun aSecondTapWhileBusyDoesNothing() =
         runTest {
@@ -1301,15 +1304,16 @@ class MessageViewModelTest {
             vm.print(LABELS)
             vm.print(LABELS)
             assertEquals(1, core.calls.count { it.startsWith("share(") })
-            assertEquals(1, core.calls.count { it.startsWith("print(") })
+            assertEquals(0, core.calls.count { it.startsWith("print(") })
             gate.complete(Unit)
-            val shown =
-                vm.effects
-                    .taken()
-                    .take(2)
-                    .toList()
-            assertEquals(setOf(MessageEffect.Share::class, MessageEffect.Print::class), shown.map { it::class }.toSet())
-            // Back from the sheet and the dialog: the next tap works again.
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            // Back from the sheet: Print takes a tap, and Share waits for it.
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            vm.share()
+            assertEquals(1, core.calls.count { it.startsWith("print(") })
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
+            assertTrue(vm.effects.first() is MessageEffect.Print)
             vm.backFromTheSheet()
             vm.share()
             assertEquals(2, core.calls.count { it.startsWith("share(") })
@@ -1317,7 +1321,9 @@ class MessageViewModelTest {
 
     /**
      * #1407 QA case 10: a second quick tap, landing after the core answered but while the sheet or print dialog
-     * opens, makes no second request: one tap, one sheet, one Back. The screen frees them when it's back in front.
+     * opens, makes no second request: one tap, one sheet, one Back. That holds for a tap on Print too, which sits under
+     * Share in More and takes a quick second tap as the menu fades (PR #1789 QA: Print opened over the chooser). The
+     * screen frees them when it's back in front.
      */
     @Test
     fun twoQuickTapsMakeOneRequest() =
@@ -1328,10 +1334,8 @@ class MessageViewModelTest {
             assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
             vm.share()
             vm.print(LABELS)
-            assertTrue(vm.effects.first() is MessageEffect.Print)
-            vm.print(LABELS)
             assertEquals(1, core.calls.count { it.startsWith("share(") })
-            assertEquals(1, core.calls.count { it.startsWith("print(") })
+            assertEquals("no Print over the share sheet", 0, core.calls.count { it.startsWith("print(") })
             assertTrue(
                 "no second sheet or dialog",
                 vm.effects.items.value
@@ -1339,10 +1343,20 @@ class MessageViewModelTest {
             )
 
             vm.backFromTheSheet()
-            vm.share()
             vm.print(LABELS)
+            assertTrue(vm.effects.first() is MessageEffect.Print)
+            vm.print(LABELS)
+            vm.share()
+            assertEquals(1, core.calls.count { it.startsWith("print(") })
+            assertEquals("no share sheet over the print dialog", 1, core.calls.count { it.startsWith("share(") })
+            assertTrue(
+                vm.effects.items.value
+                    .isEmpty(),
+            )
+
+            vm.backFromTheSheet()
+            vm.share()
             assertEquals(2, core.calls.count { it.startsWith("share(") })
-            assertEquals(2, core.calls.count { it.startsWith("print(") })
         }
 
     /**
@@ -1370,7 +1384,7 @@ class MessageViewModelTest {
             assertEquals(2, core.calls.count { it.startsWith("share(") })
         }
 
-    /** #1407 QA review: a sheet or print that couldn't open frees its own action only. */
+    /** #1407 QA review: a sheet or print that couldn't open takes a tap again, on either action. */
     @Test
     fun aSheetThatCouldNotOpenFreesOnlyItsOwnAction() =
         runTest {
@@ -1378,16 +1392,19 @@ class MessageViewModelTest {
             val vm = messageViewModel(core)
             vm.share()
             vm.effects.first()
+            vm.shareNotOpened()
             vm.print(LABELS)
             vm.effects.first()
+            vm.share()
+            assertEquals("print held", 1, core.calls.count { it.startsWith("share(") })
+            // Share's late failure frees nothing Print holds.
             vm.shareNotOpened()
             vm.share()
-            vm.print(LABELS)
-            assertEquals(2, core.calls.count { it.startsWith("share(") })
-            assertEquals("print still held", 1, core.calls.count { it.startsWith("print(") })
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
             vm.printNotStarted()
-            vm.print(LABELS)
-            assertEquals(2, core.calls.count { it.startsWith("print(") })
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+            assertEquals(1, core.calls.count { it.startsWith("print(") })
         }
 
     /** #1407 review: a print whose page loads after the reader was left for good opens no dialog; a rotation does. */
