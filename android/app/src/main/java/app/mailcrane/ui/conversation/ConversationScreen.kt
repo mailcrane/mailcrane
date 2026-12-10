@@ -273,6 +273,13 @@ class ConversationViewModel
         // the original's id, so a swipe on its header acts on the copy, as the card's buttons do (#1383 review).
         private val follows = HashMap<Long, Pair<Long, Long>>()
 
+        // Main thread only: the rows each held message keeps away, by its id: its own and, for a copy a card followed
+        // it to, the original's row the swipe was on.
+        private val holds = HashMap<Long, Set<Long>>()
+
+        // Main thread only: the expanded cards composed now. A rotation keeps them, so it never reads them again.
+        private val cardsOn = HashSet<Long>()
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -405,13 +412,6 @@ class ConversationViewModel
             viewModelScope.launch { letGo(message.id, archived.await()) }
             return archived
         }
-
-        // Main thread only: the rows each held message keeps away, by its id: its own and, for a copy a card followed
-        // it to, the original's row the swipe was on.
-        private val holds = HashMap<Long, Set<Long>>()
-
-        // Main thread only: the expanded cards composed now. A rotation keeps them, so it never reads them again.
-        private val cardsOn = HashSet<Long>()
 
         /** [id]'s card is composed: true when it wasn't already, so a card back after leaving reads again. */
         fun cardOn(id: Long): Boolean = cardsOn.add(id)
