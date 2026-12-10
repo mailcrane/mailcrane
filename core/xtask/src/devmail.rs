@@ -259,10 +259,19 @@ impl StateLock {
 impl Drop for StateLock {
     fn drop(&mut self) {
         // A run that held it past STALE_LOCK may have lost it to a waiter:
-        // that waiter's lock is left alone.
-        if std::fs::read(&self.path).ok().as_deref() == Some(self.token.as_bytes()) {
-            let _ = std::fs::remove_file(&self.path);
+        // that waiter's lock is left alone. It's renamed away before the
+        // token is read, so a waiter's lock made between the read and the
+        // removal can't be the one removed; one that was moved goes back.
+        let mut moved = self.path.as_os_str().to_owned();
+        moved.push(format!(".drop-{}", self.token));
+        let moved = PathBuf::from(moved);
+        if std::fs::rename(&self.path, &moved).is_err() {
+            return;
         }
+        if std::fs::read(&moved).ok().as_deref() != Some(self.token.as_bytes()) {
+            let _ = std::fs::hard_link(&moved, &self.path);
+        }
+        let _ = std::fs::remove_file(&moved);
     }
 }
 
@@ -480,8 +489,12 @@ fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8], state: &Path) 
     }
     let hash = subject_hash_old(ca_der);
     for serial in emulators {
+        // The emulator's lock, when the install took it: held until the
+        // ports are forwarded, so a waiting run's adbd restart can't drop
+        // them.
+        let mut held = None;
         let installed = match &hash {
-            Some(hash) => install_ca(&mut *adb, serial, ca, ca_der, hash, state),
+            Some(hash) => install_ca(&mut *adb, serial, ca, ca_der, hash, state, &mut held),
             None => Install::Failed(format!("{} isn't a certificate", ca.display())),
         };
         match installed {
@@ -492,7 +505,8 @@ fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8], state: &Path) 
             Install::Recorded => {
                 say(format_args!(
                     "dev-mail: the CA was installed on {serial} since it last booted, so adbd \
-                     wasn't restarted."
+                     wasn't restarted. If you removed it since, run `adb -s {serial} shell \
+                     setprop {CA_MARK} ''` and run this again."
                 ));
             }
             Install::AlreadyThere => {
@@ -511,6 +525,7 @@ fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8], state: &Path) 
         // Last: `adb root` and `adb unroot` restart adbd, which drops every
         // reverse made before.
         reverse_ports(&mut *adb, serial);
+        drop(held);
     }
 }
 
@@ -546,11 +561,12 @@ enum Install {
 /// never there for a CA that isn't.
 const CA_MARK: &str = "debug.mailcrane.dev_ca";
 
-/// How long a run waits for another run to finish with one emulator's adbd
-/// (each adb command may take up to [`ADB_TIMEOUT`]), and when its lock
-/// counts as left by a stopped run.
+/// How long a run waits for another run to finish with one emulator's adbd.
 const EMULATOR_LOCK_WAIT: Duration = Duration::from_secs(300);
-const EMULATOR_LOCK_STALE: Duration = Duration::from_secs(600);
+/// When an emulator's lock counts as left by a stopped run: longer than a
+/// run can hold it, about 40 adb commands of up to [`ADB_TIMEOUT`] each
+/// (root, reconnects, `id -u`, the store, unroot, reconnects, the forwards).
+const EMULATOR_LOCK_STALE: Duration = Duration::from_secs(60 * ADB_TIMEOUT.as_secs());
 
 /// How many times `id -u` is asked after `adb root`, a pause between each,
 /// before adbd counts as not restarted as root.
@@ -586,7 +602,8 @@ fn file_safe(serial: &str) -> String {
 ///
 /// adbd is restarted at most once per boot of the emulator for one CA:
 /// never when [`CA_MARK`] already names it, and one run at a time, under a
-/// lock per emulator in `state`.
+/// lock per emulator in `state`, which is left in `held` for the caller to
+/// release after forwarding the ports.
 fn install_ca(
     adb: &mut dyn Adb,
     serial: &str,
@@ -594,6 +611,7 @@ fn install_ca(
     ca_der: &[u8],
     hash: &str,
     state: &Path,
+    held: &mut Option<StateLock>,
 ) -> Install {
     let mark = ca_mark(ca_der);
     if marked(adb, serial, &mark) {
@@ -612,10 +630,12 @@ fn install_ca(
             EMULATOR_LOCK_WAIT,
         )
     });
-    let _lock = match lock {
-        Ok(lock) => lock,
+    match lock {
+        Ok(lock) => *held = Some(lock),
+        // Still held after the wait: the other run may have installed it.
+        Err(_) if marked(adb, serial, &mark) => return Install::Recorded,
         Err(e) => return Install::Failed(e.to_string()),
-    };
+    }
     // Another run may have installed it while this one waited.
     if marked(adb, serial, &mark) {
         return Install::Recorded;
@@ -653,12 +673,14 @@ fn set_mark(adb: &mut dyn Adb, serial: &str, mark: &str) {
 /// answer before the old adbd has gone, so the answer is checked: `id -u`
 /// is `0`, asked again after a pause until it is.
 fn runs_as_root(adb: &mut dyn Adb, serial: &str) -> bool {
-    for _ in 0..ROOT_TRIES {
+    for tried in 1..=ROOT_TRIES {
         let id = adb.run(&["-s", serial, "shell", "id", "-u"]);
         if id.ok && String::from_utf8_lossy(&id.out).trim() == "0" {
             return true;
         }
-        adb.pause();
+        if tried < ROOT_TRIES {
+            adb.pause();
+        }
     }
     false
 }

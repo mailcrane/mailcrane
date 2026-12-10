@@ -235,10 +235,19 @@ impl StateLock {
 impl Drop for StateLock {
     fn drop(&mut self) {
         // A run that held it past STALE_LOCK may have lost it to a waiter:
-        // that waiter's lock is left alone.
-        if std::fs::read(&self.path).ok().as_deref() == Some(self.token.as_bytes()) {
-            let _ = std::fs::remove_file(&self.path);
+        // that waiter's lock is left alone. It's renamed away before the
+        // token is read, so a waiter's lock made between the read and the
+        // removal can't be the one removed; one that was moved goes back.
+        let mut moved = self.path.as_os_str().to_owned();
+        moved.push(format!(".drop-{}", self.token));
+        let moved = PathBuf::from(moved);
+        if std::fs::rename(&self.path, &moved).is_err() {
+            return;
         }
+        if std::fs::read(&moved).ok().as_deref() != Some(self.token.as_bytes()) {
+            let _ = std::fs::hard_link(&moved, &self.path);
+        }
+        let _ = std::fs::remove_file(&moved);
     }
 }
 
