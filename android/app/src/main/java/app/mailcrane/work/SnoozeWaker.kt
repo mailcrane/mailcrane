@@ -291,6 +291,10 @@ internal suspend fun wakeInBackground(
  * Runs inside [gate]'s waking window (#1874 review), so no other schedule cancels it part-way and its final
  * read of the next wake time sees every snooze made meanwhile. A job cancelled or [stopped] before it starts
  * waking ends at once: the request that replaced it wakes instead.
+ *
+ * A wake that woke nothing although the next wake time was already due when it started never schedules itself
+ * at once: it checks again [SNOOZE_STUCK_RECHECK_SECS] after [now] (#1874 QA, where it ran about 25 times a
+ * second at full CPU). The core no longer reports a time it won't wake; this keeps any future gap from looping.
  */
 internal suspend fun snoozeWork(
     core: MailboxCore,
@@ -298,14 +302,17 @@ internal suspend fun snoozeWork(
     schedule: (Long?) -> Unit,
     gate: WakeScheduleGate = wakeScheduleGate,
     stopped: () -> Boolean = { false },
+    now: () -> Long = { System.currentTimeMillis() / 1_000 },
     replayLater: () -> Unit,
 ): ListenableWorker.Result {
     val token = gate.startWaking(stopped) ?: return ListenableWorker.Result.success()
     return try {
+        val startedAt = now()
+        var woke = false
         val left =
             wakeInBackground(
                 // Replayed below, once, then by SnoozeReplayWorker (not the app's own loop too).
-                wake = core::wakeDueSnoozesWithoutReplay,
+                wake = { core.wakeDueSnoozesWithoutReplay().also { woke = it.isNotEmpty() } },
                 notify = notify,
                 ack = core::ackWokenSnoozes,
                 replay = core::replayActionsNow,
@@ -313,7 +320,9 @@ internal suspend fun snoozeWork(
         gate.endWaking(token) {
             // Before the schedule: it may cancel this job, and the code after it with it.
             if (left > 0u) replayLater()
-            schedule(core.nextSnoozeWake())
+            val next = core.nextSnoozeWake()
+            val stuck = !woke && next != null && next <= startedAt
+            schedule(if (stuck) startedAt + SNOOZE_STUCK_RECHECK_SECS else next)
         }
         ListenableWorker.Result.success()
     } catch (_: SnoozeFailure) {
@@ -328,6 +337,12 @@ internal suspend fun snoozeWork(
         }
     }
 }
+
+/**
+ * How long [snoozeWork] waits before it checks again when a wake took nothing although a wake time was due
+ * (#1874 QA); the core's own recheck for a snooze it can't wake yet is the same 15 minutes.
+ */
+internal const val SNOOZE_STUCK_RECHECK_SECS = 15L * 60
 
 /** How many passes over the account list one [snoozeReplayWork] run makes at most. */
 internal const val SNOOZE_REPLAY_PASSES = 3

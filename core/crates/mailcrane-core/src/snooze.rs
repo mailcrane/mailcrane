@@ -185,7 +185,9 @@ pub fn learn_from_keywords(store: &Store, account: AccountId) -> Result<usize, S
 
 /// Wakes every snooze due at `now` (after learning wake times from the
 /// server's keywords). Their messages are hidden from the Snoozed folder
-/// until [`sync_snoozes`] moves them back.
+/// until [`sync_snoozes`] moves them back. One snoozed offline that the
+/// server never had comes back on this device at once (#1874 QA,
+/// [`Store::take_due_snoozes`]).
 ///
 /// Returns every "back from snooze" notice the app hasn't acknowledged yet,
 /// these included, for a notification (#1350): each comes back on every
@@ -204,7 +206,9 @@ pub fn wake_due(
     // (#1368).
     let mut changed: Vec<FolderId> = Vec::new();
     for due in store.take_due_snoozes(now)? {
-        if let Some(folder) = due.hidden_in {
+        // A snooze the server never had comes back here and now, in the
+        // folder it never left (#1874 QA).
+        for folder in [due.hidden_in, due.shown_in].into_iter().flatten() {
             if !changed.contains(&folder) {
                 changed.push(folder);
             }
