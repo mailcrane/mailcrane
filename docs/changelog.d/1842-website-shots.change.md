@@ -1,0 +1,1 @@
+The website shows screenshots of sender initials, Compact density and a message opened offline, and says plainly that the app is in English for now and how rules on the server treat your other filters.

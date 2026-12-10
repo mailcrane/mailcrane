@@ -76,6 +76,17 @@
     "source": "mailcrane/qa-screenshots pr-944/af4d0ed/sheet-light.png and sheet-dark.png (PR #944)"
   },
   {
+    "id": "compact",
+    "light": "qa/compact-light.webp",
+    "dark": "qa/compact-dark.webp",
+    "caption": "Compact density",
+    "alt": "The inbox in light theme with Compact density: no sender pictures, each message on two tight lines with the sender, then the subject and the start of the preview, under Today, Yesterday, This week and December headers.",
+    "alt_dark": "The same Compact inbox in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots issue-1842/compact-light.png (issue #1842); mailcrane/qa-screenshots issue-1842/compact-dark.png (issue #1842)"
+  },
+  {
     "id": "compose",
     "light": "qa/compose-light.webp",
     "dark": "qa/compose-dark.webp",
@@ -238,6 +249,17 @@
     "source": "mailcrane/qa-screenshots pr-1529/277428d/notif-light.png (PR #1529); mailcrane/qa-screenshots pr-1529/277428d/notif-dark.png (PR #1529)"
   },
   {
+    "id": "offline",
+    "light": "qa/offline-light.webp",
+    "dark": "qa/offline-dark.webp",
+    "caption": "A message opened with the network off",
+    "alt": "A message opened in light theme while the phone has no network: the status bar shows no Wi-Fi or mobile signal, and the message “Re: Lunch on Friday?” from Carol Example shows in full, with Reply, Reply all and Forward.",
+    "alt_dark": "The same message, opened with the network off, in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots issue-1842/offline-light.png (issue #1842); mailcrane/qa-screenshots issue-1842/offline-dark.png (issue #1842)"
+  },
+  {
     "id": "outbox",
     "light": "qa/outbox-light.webp",
     "dark": "qa/outbox-dark.webp",
@@ -345,6 +367,17 @@
     "width": 540,
     "height": 1200,
     "source": "mailcrane/qa-screenshots pr-627/4daa6c3/sel-light.png (PR #627); mailcrane/qa-screenshots pr-627/4daa6c3/sel-dark.png (PR #627)"
+  },
+  {
+    "id": "sender-pictures",
+    "light": "qa/sender-pictures-light.webp",
+    "dark": "qa/sender-pictures-dark.webp",
+    "caption": "Sender initials",
+    "alt": "The inbox in light theme with Comfortable density: each sender has a round picture with their initials on a steady colour, such as AE for Ana Example and GC for Garden Centre, beside the subject and a preview line.",
+    "alt_dark": "The same inbox with sender initials in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots issue-1842/sender-pictures-light.png (issue #1842); mailcrane/qa-screenshots issue-1842/sender-pictures-dark.png (issue #1842)"
   },
   {
     "id": "server-settings",
