@@ -322,6 +322,53 @@ fn structure_attachment_names_are_capped() {
     assert_eq!(names[0].filename[0].1.len(), MAX_ATTACHMENT_NAME_BYTES);
 }
 
+/// #1884: a part's name keeps at most `MAX_ATTACHMENT_NAME_PARAMS`
+/// parameters. Empty values add no bytes, so thousands of `filename ""` used
+/// to pass the byte cap; a part with more is left out, not cut, like a name
+/// over the byte cap (a cut RFC 2231 list can't be decoded).
+#[test]
+fn structure_names_cap_their_parameters() {
+    let part = |params: &str| {
+        format!("(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)", params.trim_end())
+    };
+    let pieces = |n: usize, value: &str| -> String {
+        (0..n)
+            .map(|i| format!("\"FILENAME*{i}\" \"{value}\" "))
+            .collect()
+    };
+    let empties = "\"FILENAME\" \"\" ".repeat(4000);
+    let s = format!(
+        "({}{}{} \"MIXED\")",
+        part(&empties),
+        part(&pieces(MAX_ATTACHMENT_NAME_PARAMS, "a")),
+        part(&pieces(MAX_ATTACHMENT_NAME_PARAMS + 1, "b")),
+    );
+    let names = names_of(&s);
+    assert_eq!(names.len(), 1, "only the part at the cap is kept");
+    assert_eq!(names[0].filename.len(), MAX_ATTACHMENT_NAME_PARAMS);
+    assert!(names[0].filename.iter().all(|(_, v)| v == b"a"));
+}
+
+/// #1884: a message keeps at most `MAX_ATTACHMENT_PARAMS` name parameters in
+/// all, so many parts each just under the per-name cap stay bounded too.
+#[test]
+fn structure_names_cap_their_parameters_per_message() {
+    let part = (0..MAX_ATTACHMENT_NAME_PARAMS)
+        .map(|i| format!("\"FILENAME*{i}\" \"\" "))
+        .collect::<String>();
+    let part = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)",
+        part.trim_end()
+    );
+    let names = names_of(&format!("({} \"MIXED\")", part.repeat(40)));
+    let kept: usize = names.iter().map(|n| n.filename.len() + n.name.len()).sum();
+    assert!(kept <= MAX_ATTACHMENT_PARAMS, "{kept} kept");
+    assert_eq!(
+        names.len(),
+        MAX_ATTACHMENT_PARAMS / MAX_ATTACHMENT_NAME_PARAMS
+    );
+}
+
 /// #1654 review: PGP/MIME protocol parts aren't indexed, as the full parse
 /// drops them (#1427): the signature of a `multipart/signed`, the control
 /// and encrypted parts of a `multipart/encrypted`. Without the protocol

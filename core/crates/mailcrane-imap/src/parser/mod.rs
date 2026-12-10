@@ -14,7 +14,7 @@ mod fetch;
 pub(crate) use fetch::MAX_FLAGS;
 pub use fetch::{
     Envelope, EnvelopeAddress, FetchData, RawAttachmentName, MAX_ATTACHMENT_NAMES,
-    MAX_ATTACHMENT_NAME_BYTES,
+    MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENT_NAME_PARAMS, MAX_ATTACHMENT_PARAMS,
 };
 
 /// Size limits applied while reading responses.

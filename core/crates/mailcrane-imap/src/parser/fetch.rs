@@ -82,6 +82,14 @@ pub const MAX_ATTACHMENT_NAMES: usize = 100;
 /// Most bytes, as sent, of one file name's parameters (#1441). A longer
 /// name is left out rather than cut, as a cut encoded name can't be decoded.
 pub const MAX_ATTACHMENT_NAME_BYTES: usize = 1024;
+/// Most parameters of one file name, `filename` or `name` (#1884). One is
+/// usual, and RFC 2231 §3 continuations need a few; empty values add no
+/// bytes, so without this a name could hold thousands. A name with more is
+/// left out, like one over [`MAX_ATTACHMENT_NAME_BYTES`].
+pub const MAX_ATTACHMENT_NAME_PARAMS: usize = 64;
+/// Most file name parameters kept from one message's `BODYSTRUCTURE`, all
+/// names together (#1884). A name that would go over it is left out.
+pub const MAX_ATTACHMENT_PARAMS: usize = 512;
 
 /// One part's file name as `BODYSTRUCTURE` gives it (#1441): the parameters
 /// that can carry it, as sent, so they can be decoded like the full parse
@@ -97,7 +105,9 @@ pub struct RawAttachmentName {
 }
 
 /// The parameters of `list` (`body-fld-param`, RFC 9051 §9) named `key` or
-/// `key*…`, keys lower-cased, in the order sent. A NIL value is skipped.
+/// `key*…`, keys lower-cased, in the order sent. A NIL value is skipped. At
+/// most one more than [`MAX_ATTACHMENT_NAME_PARAMS`] are collected: enough
+/// to tell the name is over it (#1884).
 fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
     let Some(Value::List(pairs)) = list else {
         return Vec::new();
@@ -114,6 +124,7 @@ fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
             }
             _ => None,
         })
+        .take(MAX_ATTACHMENT_NAME_PARAMS.saturating_add(1))
         .collect()
 }
 
@@ -122,6 +133,8 @@ fn named_params(list: Option<&Value>, key: &str) -> Vec<(String, Vec<u8>)> {
 struct Found {
     attached: bool,
     names: Vec<RawAttachmentName>,
+    /// The parameters `names` holds, for [`MAX_ATTACHMENT_PARAMS`].
+    params: usize,
 }
 
 /// The multipart a part sits in, as far as the full parse's attachment rule
@@ -255,7 +268,10 @@ impl Found {
         }
         let size =
             |p: &[(String, Vec<u8>)]| p.iter().fold(0usize, |n, (_, v)| n.saturating_add(v.len()));
-        let fits = |p: &[(String, Vec<u8>)]| size(p) <= MAX_ATTACHMENT_NAME_BYTES;
+        // Bytes and parameters both: empty values add no bytes (#1884).
+        let fits = |p: &[(String, Vec<u8>)]| {
+            p.len() <= MAX_ATTACHMENT_NAME_PARAMS && size(p) <= MAX_ATTACHMENT_NAME_BYTES
+        };
         // The name the full parse would pick is too long: leave the part
         // out rather than index another name for it.
         if !fits(if filename.is_empty() {
@@ -266,9 +282,12 @@ impl Found {
             return;
         }
         let name = if fits(&name) { name } else { Vec::new() };
-        if !filename.is_empty() || !name.is_empty() {
-            self.names.push(RawAttachmentName { filename, name });
+        let params = filename.len().saturating_add(name.len());
+        if params == 0 || self.params.saturating_add(params) > MAX_ATTACHMENT_PARAMS {
+            return;
         }
+        self.params = self.params.saturating_add(params);
+        self.names.push(RawAttachmentName { filename, name });
     }
 }
 
