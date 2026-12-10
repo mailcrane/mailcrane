@@ -79,6 +79,14 @@ async fn a_rejected_password_on_a_jmap_send_signs_the_account_out_for_sending() 
             .expect("read"),
         "a send's 401 must record the sign-out"
     );
+    // One password for both (#1814 review): syncing stops too, and the app
+    // shows the account signed out for receiving, not still syncing.
+    assert!(
+        store
+            .needs_sign_in_for(account, SignInScope::Receiving)
+            .expect("read"),
+        "a JMAP send's 401 must sign receiving out too"
+    );
 
     // The next send stops before any request: no second try of the
     // rejected password.

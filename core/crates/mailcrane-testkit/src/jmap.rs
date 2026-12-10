@@ -710,9 +710,10 @@ impl FakeJmap {
         lock(&self.state).lost_blobs.insert(blob_id.to_owned());
     }
 
-    /// From now on, every request answers HTTP 401 (RFC 9110 §15.5.2), as
-    /// after the user revoked the password at the provider mid-session
-    /// (#1814 review).
+    /// From now on, every request that checks the password answers HTTP
+    /// 401 (RFC 9110 §15.5.2), as after the user revoked it at the provider
+    /// mid-session (#1814 review). An `open_session` fake still serves its
+    /// session, and a `RejectLogin` fault answers as before.
     pub fn revoke_password(&self) {
         lock(&self.state).password_revoked = true;
     }

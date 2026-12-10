@@ -946,11 +946,7 @@ pub async fn send(
     let result = send_prepared(prepared).await;
     if matches!(result, Err(SendError::SignInAgain)) {
         // The server rejected the credentials (#867 review): no more logins.
-        crate::account::stored::record_sign_out(
-            store,
-            draft.account_id,
-            mailcrane_store::SignInScope::Sending,
-        );
+        crate::account::stored::record_send_sign_out(store, draft.account_id);
     }
     result
 }

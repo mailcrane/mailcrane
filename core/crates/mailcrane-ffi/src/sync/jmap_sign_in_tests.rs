@@ -212,7 +212,8 @@ fn a_send_rejection_stops_jmap_syncing_too() {
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, path, account) = jmap_engine(&dir, &server);
-    // What a JMAP send's 401 records (`compose::send`, the outbox).
+    // What a JMAP send's 401 records (`compose::send`, the outbox; core
+    // `tests/jmap_send_sign_in.rs` covers the send side).
     Store::open(&path)
         .expect("store")
         .set_sign_in_needed(account, SignInScope::Sending, SignInMethod::Password, 1)
@@ -287,12 +288,17 @@ fn a_password_rejected_when_a_download_connects_marks_the_jmap_account_for_sign_
     let runtime = runtime_for_fakes();
     let server = server_with_mail(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let listener = Arc::new(Collect::default());
+    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     let inbox = synced_inbox(&engine, account);
     server.revoke_password();
 
     download_inbox(&engine, inbox);
     assert!(signed_out(&path, account), "a 401 must record the sign-out");
+    assert!(
+        prompted(&listener, account),
+        "the app must be asked to sign in"
+    );
 }
 
 /// A download rejected with 401 after the session was fetched records the
@@ -302,10 +308,15 @@ fn a_password_rejected_during_a_download_marks_the_jmap_account_for_sign_in() {
     let runtime = runtime_for_fakes();
     let server = server_with_mail(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let listener = Arc::new(Collect::default());
+    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     let inbox = synced_inbox(&engine, account);
     server.unauthorize_downloads();
 
     download_inbox(&engine, inbox);
     assert!(signed_out(&path, account), "a 401 must record the sign-out");
+    assert!(
+        prompted(&listener, account),
+        "the app must be asked to sign in"
+    );
 }

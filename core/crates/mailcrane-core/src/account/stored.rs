@@ -144,6 +144,20 @@ pub fn record_sign_out(store: &Store, account: AccountId, scope: SignInScope) {
     }
 }
 
+/// Records that the server rejected `account`'s credentials on a send
+/// (`SendError::SignInAgain`). A JMAP account sends and receives with one
+/// password, so it is signed out for both, as a 401 on its sync is
+/// (#1814 review); other accounts only for sending (#766).
+pub fn record_send_sign_out(store: &Store, account: AccountId) {
+    record_sign_out(store, account, SignInScope::Sending);
+    if matches!(
+        store.account_protocol(account),
+        Ok(Some(mailcrane_store::Protocol::Jmap { .. }))
+    ) {
+        record_sign_out(store, account, SignInScope::Receiving);
+    }
+}
+
 /// Saves a new password for password account `account` once it logs in to
 /// the account's own stored servers, then lets every scope log in again
 /// (#766, #867 review). The server and username are the stored ones; only the

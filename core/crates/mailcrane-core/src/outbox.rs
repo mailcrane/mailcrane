@@ -398,11 +398,7 @@ pub fn record(
         // (not failed, not counted as an attempt) until the user signs in
         // again; the outbox shows why. No login is tried meanwhile.
         Err(SendError::SignInAgain) => {
-            crate::account::stored::record_sign_out(
-                store,
-                message.account_id,
-                mailcrane_store::SignInScope::Sending,
-            );
+            crate::account::stored::record_send_sign_out(store, message.account_id);
             let retry_at = now.saturating_add(SIGNED_OUT_RECHECK_SECS);
             store.outbox_retry_at(
                 id,
