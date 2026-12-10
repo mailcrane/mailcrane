@@ -28,6 +28,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
 
 /** #1802: a message web view whose renderer dies is dropped, the app keeps running, and Retry shows it again. */
 @RunWith(RobolectricTestRunner::class)
@@ -152,6 +154,25 @@ class SafeWebViewRenderGoneTest {
         compose.onNodeWithTag("message-html-retry", useUnmergedTree = true).performClick()
         compose.waitForIdle()
         assertEquals(body, webViews().single().loaded())
+    }
+
+    @Test
+    fun aMemoryStopLongAfterTheSilentReloadReloadsSilentlyAgain() {
+        // The app in the background for an hour, stopped for memory twice: no loop, so no notice (#1855 self-review).
+        compose.setContent {
+            SafeWebView(body, allowRemote = false, inlinePart = { null }, onOpenLink = {})
+        }
+        compose.waitForIdle()
+        assertTrue(kill(webViews().single(), crashed = false))
+        val second = webViews().single()
+
+        ShadowSystemClock.advanceBy(Duration.ofMillis(SILENT_RELOAD_WINDOW_MS + 1))
+        assertTrue(kill(second, crashed = false))
+
+        compose.onNodeWithTag("message-html-gone", useUnmergedTree = true).assertDoesNotExist()
+        val third = webViews().single()
+        assertNotSame(second, third)
+        assertEquals(body, third.loaded())
     }
 
     @Test

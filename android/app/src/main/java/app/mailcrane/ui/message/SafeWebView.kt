@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
@@ -24,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -48,6 +50,13 @@ private const val CID_HOST = "part"
 private val EXTERNAL_LINK_SCHEMES = setOf("https", "http", "mailto")
 
 /**
+ * A renderer stopped for memory again within this long of a silent reload of the same HTML is a loop: the notice
+ * shows instead (#1802). Internal for tests.
+ */
+internal const val SILENT_RELOAD_WINDOW_MS = 30_000L
+private const val NO_SILENT_RELOAD = -1L
+
+/**
  * Shows sanitised message HTML (a complete document from the core) in a web view that can't run
  * JavaScript, can't read files, keeps no cookies, never navigates, and makes no network request
  * unless [allowRemote]; even then only `https:` images load, as the document's CSP allows.
@@ -69,15 +78,18 @@ fun SafeWebView(
     // The renderer died (#1802): the dead view leaves the composition at once (generation counts up, whatever the
     // HTML), so it's destroyed and never used again, even if new HTML arrives before the next frame. After a crash a
     // notice with Retry takes its place. When the system only stopped it to free memory, a new view loads the same
-    // HTML at once, but only once per HTML: a message that keeps running out of memory shows the notice rather than
-    // loop. Retry makes a new web view for the same HTML. The notice and the silent reload are per HTML, across
-    // rotation.
+    // HTML at once, unless it already did so for this HTML in the last [SILENT_RELOAD_WINDOW_MS]: a message that keeps
+    // running out of memory shows the notice rather than loop, while a stop hours later (the app in the background)
+    // reloads silently again. Retry makes a new web view for the same HTML. The notice and the silent reload are per
+    // HTML, across rotation.
     var generation by rememberSaveable { mutableIntStateOf(0) }
     var gone by rememberSaveable(html) { mutableStateOf(false) }
-    var reloadedSilently by rememberSaveable(html) { mutableStateOf(false) }
+    var silentReloadAt by rememberSaveable(html) { mutableLongStateOf(NO_SILENT_RELOAD) }
     val onGone by rememberUpdatedState { crashed: Boolean ->
         generation++
-        if (crashed || reloadedSilently) gone = true else reloadedSilently = true
+        val now = SystemClock.elapsedRealtime()
+        val justReloaded = silentReloadAt != NO_SILENT_RELOAD && now - silentReloadAt < SILENT_RELOAD_WINDOW_MS
+        if (crashed || justReloaded) gone = true else silentReloadAt = now
     }
     if (gone) {
         RenderGoneNotice(
