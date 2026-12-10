@@ -312,6 +312,14 @@ val settingsRegistry: List<SettingEntry> =
             screen = SettingsScreenId.Account,
             scope = SettingScope.Account,
         ),
+        // The account page's trusted image senders (#555).
+        SettingEntry(
+            TRUSTED_IMAGES_KEY,
+            R.string.settings_trusted_images_header,
+            R.string.settings_trusted_images_explain,
+            screen = SettingsScreenId.Account,
+            scope = SettingScope.Account,
+        ),
         SettingEntry(
             "rules",
             R.string.settings_rules_header,

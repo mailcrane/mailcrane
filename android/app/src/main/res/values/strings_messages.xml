@@ -62,4 +62,9 @@
     <string name="message_print_to">To</string>
     <string name="message_print_cc">Cc</string>
     <string name="message_print_date">Date</string>
+    <!-- #555: the remote-images banner's menu, offered when the sender's mail passed authentication. -->
+    <string name="message_images_more">More image options</string>
+    <string name="message_images_always_address">Always show images from %1$s</string>
+    <string name="message_images_always_domain">Always show images from anyone at %1$s</string>
+    <string name="message_images_trust_failed">Couldn’t save that. This sender’s images still ask first.</string>
 </resources>

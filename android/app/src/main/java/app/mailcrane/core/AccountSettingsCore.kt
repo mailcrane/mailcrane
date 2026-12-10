@@ -57,6 +57,16 @@ interface AccountSettingsCore {
         accountId: Long,
         name: String,
     ): String
+
+    /** The senders whose images always load for the account (#555), oldest first. @throws TrustedImagesFailure */
+    suspend fun listTrustedImageSenders(accountId: Long): List<TrustedImageSender> = emptyList()
+
+    /** Asks before loading images from this sender again (#555). @throws TrustedImagesFailure */
+    suspend fun untrustImageSender(
+        accountId: Long,
+        kind: TrustKind,
+        value: String,
+    ) {}
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -105,4 +115,13 @@ class UniffiAccountSettingsCore(
         accountId: Long,
         name: String,
     ): String = withContext(io) { setAccountDisplayName(dbPath, accountId, name) }
+
+    override suspend fun listTrustedImageSenders(accountId: Long): List<TrustedImageSender> =
+        withContext(io) { listTrustedImageSenders(dbPath, accountId) }
+
+    override suspend fun untrustImageSender(
+        accountId: Long,
+        kind: TrustKind,
+        value: String,
+    ) = withContext(io) { untrustImageSender(dbPath, accountId, kind, value) }
 }

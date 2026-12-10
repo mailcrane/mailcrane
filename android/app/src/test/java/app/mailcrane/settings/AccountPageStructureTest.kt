@@ -72,6 +72,7 @@ class AccountPageStructureTest {
                     sentCopies = { Text("SENT-COPIES") },
                     colour = { Text("COLOUR") },
                     onUpdatePassword = { shown += "update-password" },
+                    trustedImages = { Text("TRUSTED-IMAGES") },
                 )
             }
         }
@@ -96,6 +97,7 @@ class AccountPageStructureTest {
                             signature = { Text("SIGNATURE") },
                             sentCopies = { Text("SENT-COPIES") },
                             colour = { Text("COLOUR") },
+                            trustedImages = { Text("TRUSTED-IMAGES") },
                         )
                     }
                 }
@@ -112,7 +114,7 @@ class AccountPageStructureTest {
                         )
                 }.map { it.key }
         assertEquals(
-            listOf("display_name", "signature", "save_sent", "account_color", "sign_in"),
+            listOf("display_name", "signature", "save_sent", "account_color", TRUSTED_IMAGES_KEY, "sign_in"),
             onThePage,
         )
         val shownAs =
@@ -121,6 +123,7 @@ class AccountPageStructureTest {
                 "signature" to "SIGNATURE",
                 "save_sent" to "SENT-COPIES",
                 "account_color" to "COLOUR",
+                TRUSTED_IMAGES_KEY to "TRUSTED-IMAGES",
                 "sign_in" to "Signs in with a password",
             )
         for (each in onThePage) {
@@ -153,6 +156,8 @@ class AccountPageStructureTest {
                 "COLOUR",
                 "Rules",
                 "Server settings",
+                // #555: after the rows, the list of senders whose images load without asking.
+                "TRUSTED-IMAGES",
             )
         val tops = order.map(::top)
         assertEquals(order, order.sortedBy { tops[order.indexOf(it)] })

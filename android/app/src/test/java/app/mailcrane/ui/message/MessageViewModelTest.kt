@@ -11,6 +11,7 @@ import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FollowedBody
+import app.mailcrane.core.ImageTrustOffer
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.LinkCheck
 import app.mailcrane.core.LinkChecker
@@ -31,6 +32,8 @@ import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.SnoozeInfo
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.core.TrustKind
+import app.mailcrane.core.TrustedImagesFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UnsubscribeFailure
 import app.mailcrane.core.UnsubscribeInfo
@@ -200,6 +203,25 @@ private class FakeMessageCore(
     /** A trusted sender's images load without the tap (#555): what the core reports. */
     var imagesAllowed = false
 
+    /** Who the core offers to trust (#555): set when the sender's mail passed authentication. */
+    var offer: ImageTrustOffer? = null
+
+    /** Every sender trusted, as (account, kind, value) (#555). */
+    val trusted = mutableListOf<Triple<Long, TrustKind, String>>()
+
+    /** When true, trusting a sender fails as a storage error would. */
+    var trustFails = false
+
+    override suspend fun trustImageSender(
+        accountId: Long,
+        kind: TrustKind,
+        value: String,
+    ) {
+        if (trustFails) throw TrustedImagesFailure.Storage()
+        trusted += Triple(accountId, kind, value)
+        imagesAllowed = true
+    }
+
     /** The sender check's verdict to report, or null for no chip (M5-08). */
     var verdict: AuthVerdict? = null
 
@@ -219,7 +241,8 @@ private class FakeMessageCore(
             when {
                 !downloaded -> MessageBody.NotDownloaded
                 plain -> MessageBody.Plain("Hello")
-                else -> html(if (allowRemote) 0u else remoteBlocked, allowRemote)
+                // As the real core: a trusted sender's body comes with its images, nothing blocked (#555).
+                else -> html(if (allowRemote || imagesAllowed) 0u else remoteBlocked, allowRemote)
             }
         val check =
             verdict?.let {
@@ -234,7 +257,12 @@ private class FakeMessageCore(
                     dmarcDomain = null,
                 )
             }
-        return detail(body, seen).copy(senderCheck = check, imagesAllowed = imagesAllowed, accountId = accountId)
+        return detail(body, seen).copy(
+            senderCheck = check,
+            imagesAllowed = imagesAllowed,
+            imageTrustOffer = offer,
+            accountId = accountId,
+        )
     }
 
     override suspend fun fetchBody(messageId: Long) {
@@ -1161,6 +1189,86 @@ class MessageViewModelTest {
             vm.print(LABELS)
             assertEquals("print($ID, remote=false)", core.calls.last())
             assertTrue((vm.effects.first() as MessageEffect.Print).allowRemote)
+        }
+
+    /** #555: a trusted sender's images load without the tap, and "Show images" isn't offered. */
+    @Test
+    fun aTrustedSendersImagesLoadWithoutTheTap() {
+        val core = FakeMessageCore().apply { imagesAllowed = true }
+        val state = ready(messageViewModel(core))
+        assertTrue(state.remoteShown)
+        assertFalse(state.showRemoteBanner)
+        assertFalse(state.remoteAllowed)
+    }
+
+    /** #555: with no offer (the mail didn't pass authentication), "Always show images" saves nothing. */
+    @Test
+    fun withoutAnOfferTrustingSavesNothing() {
+        val core = FakeMessageCore().apply { accountId = ACCOUNT }
+        val trust = SenderTrustChanges()
+        val vm = messageViewModel(core = core, trust = trust)
+        vm.trustImages(TrustKind.ADDRESS)
+        assertEquals(emptyList<Triple<Long, TrustKind, String>>(), core.trusted)
+        assertEquals(0L, trust.version.value)
+        assertTrue(ready(vm).showRemoteBanner)
+    }
+
+    /**
+     * #555: trusting the offered address saves it for the message's account, tells every open message, and this one
+     * shows its images; once the sender is removed (Settings bumps the same changes), it asks again.
+     */
+    @Test
+    fun trustingTheAddressSavesItAndShowsTheImagesUntilRemoved() {
+        val core =
+            FakeMessageCore().apply {
+                accountId = ACCOUNT
+                offer = ImageTrustOffer("ana@example.org", "example.org")
+            }
+        val trust = SenderTrustChanges()
+        val vm = messageViewModel(core = core, trust = trust)
+        assertTrue(ready(vm).showRemoteBanner)
+
+        vm.trustImages(TrustKind.ADDRESS)
+        assertEquals(listOf(Triple(ACCOUNT, TrustKind.ADDRESS, "ana@example.org")), core.trusted)
+        assertEquals(1L, trust.version.value)
+        assertTrue(ready(vm).remoteShown)
+        assertFalse(ready(vm).showRemoteBanner)
+
+        core.imagesAllowed = false
+        trust.changed()
+        assertFalse(ready(vm).remoteShown)
+        assertTrue(ready(vm).showRemoteBanner)
+    }
+
+    /** #555: "anyone at the domain" saves the offered domain, not the address. */
+    @Test
+    fun trustingTheDomainSavesTheDomain() {
+        val core =
+            FakeMessageCore().apply {
+                accountId = ACCOUNT
+                offer = ImageTrustOffer("ana@example.org", "example.org")
+            }
+        val vm = messageViewModel(core = core)
+        vm.trustImages(TrustKind.DOMAIN)
+        assertEquals(listOf(Triple(ACCOUNT, TrustKind.DOMAIN, "example.org")), core.trusted)
+    }
+
+    /** #555: a save that fails says so, and the message still asks. */
+    @Test
+    fun aFailedTrustSaysSoAndStillAsks() =
+        runTest {
+            val core =
+                FakeMessageCore().apply {
+                    accountId = ACCOUNT
+                    offer = ImageTrustOffer("ana@example.org", "example.org")
+                    trustFails = true
+                }
+            val trust = SenderTrustChanges()
+            val vm = messageViewModel(core = core, trust = trust)
+            vm.trustImages(TrustKind.ADDRESS)
+            assertEquals(MessageEffect.TrustFailed, vm.effects.first())
+            assertEquals(0L, trust.version.value)
+            assertTrue(ready(vm).showRemoteBanner)
         }
 
     /**
