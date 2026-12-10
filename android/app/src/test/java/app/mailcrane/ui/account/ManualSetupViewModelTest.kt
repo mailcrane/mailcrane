@@ -89,6 +89,9 @@ class ManualSetupViewModelTest {
                 ) to SetupError(SetupFailure.AUTH_FAILED, MailServer.SMTP),
                 AddAccountException.AppPasswordRequired(MailServer.SMTP) to
                     SetupError(SetupFailure.APP_PASSWORD_REQUIRED, MailServer.SMTP),
+                // #1194: a JMAP server that wants an API token says so.
+                AddAccountException.TokenRequired(MailServer.IMAP) to
+                    SetupError(SetupFailure.TOKEN_REQUIRED, MailServer.IMAP),
                 // #885: the server's words ride beside the failure; they don't change it.
                 SetupRefusedException(AddAccountException.AuthFailed(MailServer.IMAP), "Use an app password") to
                     SetupError(SetupFailure.AUTH_FAILED, MailServer.IMAP, serverMessage = "Use an app password"),

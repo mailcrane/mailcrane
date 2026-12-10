@@ -62,6 +62,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0054_search_attachment_names.sql"),
     include_str!("../migrations/0055_jmap_identities.sql"),
     include_str!("../migrations/0056_snooze_notice_ids.sql"),
+    include_str!("../migrations/0057_jmap_bearer.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -642,13 +643,19 @@ mod tests {
         // later migration changes on purpose is left out of the compare:
         // pending_ops (0031 adds its keyword column, with its own oracle),
         // drafts (0053 adds retired_by_op, #1476), the search index with its
-        // triggers (0054 adds attachment_names, with its own oracle) and
-        // outbox (0055 adds the identity columns, #1661).
+        // triggers (0054 adds attachment_names, with its own oracle),
+        // outbox (0055 adds the identity columns, #1661) and accounts (0057
+        // adds jmap_bearer, #1194).
         run(&mut conn, MIGRATIONS)?;
         assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let after_schema = schema(&conn)?;
         for (kind, name, sql) in &before_schema {
-            if kind == "table" && matches!(name.as_str(), "pending_ops" | "drafts" | "outbox") {
+            if kind == "table"
+                && matches!(
+                    name.as_str(),
+                    "pending_ops" | "drafts" | "outbox" | "accounts"
+                )
+            {
                 continue;
             }
             if name.starts_with("messages_fts") {

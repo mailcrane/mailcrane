@@ -41,6 +41,9 @@ enum class SetupFailure {
     /** The server wants an app password, not the account's own (SMTP 534, #814). */
     APP_PASSWORD_REQUIRED,
 
+    /** A JMAP server wants an API token, not the password, as Fastmail does (#1194). */
+    TOKEN_REQUIRED,
+
     /** The server doesn't allow logging in this way (LOGINDISABLED): not a wrong password (#766). */
     LOGIN_DISABLED,
 
@@ -513,6 +516,7 @@ internal fun Throwable.toSetupError(): SetupError =
         is AddAccountException.StartTlsNotOffered -> SetupError(SetupFailure.STARTTLS_NOT_OFFERED, server)
         is AddAccountException.AuthFailed -> SetupError(SetupFailure.AUTH_FAILED, server)
         is AddAccountException.AppPasswordRequired -> SetupError(SetupFailure.APP_PASSWORD_REQUIRED, server)
+        is AddAccountException.TokenRequired -> SetupError(SetupFailure.TOKEN_REQUIRED, server)
         is AddAccountException.LoginDisabled -> SetupError(SetupFailure.LOGIN_DISABLED, server)
         is AddAccountException.AccountRefused -> SetupError(SetupFailure.ACCOUNT_REFUSED, server)
         is AddAccountException.Timeout -> SetupError(SetupFailure.TIMEOUT, server)

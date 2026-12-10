@@ -33,6 +33,9 @@ pub struct JmapSentRequest {
     pub host: String,
     /// Whether the request carried an `Authorization` header at all.
     pub authorized: bool,
+    /// The `Authorization` scheme as sent (`Basic`, `Bearer`), never the
+    /// credentials themselves (#1194).
+    pub scheme: Option<String>,
 }
 
 /// A mailbox the fake serves from `Mailbox/get`.
@@ -321,6 +324,7 @@ pub struct FakeJmapBuilder {
     faults: Vec<Fault>,
     quirks: Vec<Quirk>,
     user: Option<(String, String)>,
+    token: Option<String>,
     mailboxes: Vec<FakeMailbox>,
     emails: Vec<FakeEmail>,
     redirect_session: bool,
@@ -345,6 +349,10 @@ struct Config {
     port: u16,
     faults: Vec<Fault>,
     user: Option<(String, String)>,
+    /// Only this Bearer token is accepted; any is without it.
+    token: Option<String>,
+    /// [`Quirk::BearerOnly`]: Basic is refused, with a Bearer challenge.
+    bearer_only: bool,
     redirect_session: bool,
     redirect_to: Option<String>,
     session_host: String,
@@ -367,6 +375,11 @@ impl FakeJmapBuilder {
     }
     pub fn quirk(mut self, quirk: Quirk) -> Self {
         self.quirks.push(quirk);
+        self
+    }
+    /// Only this Bearer token is accepted (#1194); without it, any is.
+    pub fn token(mut self, token: &str) -> Self {
+        self.token = Some(token.into());
         self
     }
     /// Only these Basic credentials are accepted (Bearer tokens still are).
@@ -505,6 +518,8 @@ impl FakeJmapBuilder {
             port: addr.port(),
             faults: self.faults,
             user: self.user,
+            token: self.token,
+            bearer_only: self.quirks.contains(&Quirk::BearerOnly),
             redirect_session: self.redirect_session,
             redirect_to: self.redirect_to,
             session_host: self.session_host,
@@ -601,6 +616,7 @@ impl FakeJmap {
             faults: Vec::new(),
             quirks: Vec::new(),
             user: None,
+            token: None,
             mailboxes: Vec::new(),
             emails: Vec::new(),
             redirect_session: false,
@@ -985,12 +1001,15 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 
 fn authorized(value: Option<&str>, config: &Config) -> bool {
     let Some(v) = value else { return false };
-    if v.starts_with("Bearer ") {
-        return true;
+    if let Some(token) = v.strip_prefix("Bearer ") {
+        return config.token.as_deref().is_none_or(|t| t == token);
     }
     let Some(encoded) = v.strip_prefix("Basic ") else {
         return false;
     };
+    if config.bearer_only {
+        return false;
+    }
     match &config.user {
         None => true,
         Some((user, pass)) => {
@@ -1622,6 +1641,11 @@ async fn jmap_response(
             .unwrap_or_default()
             .to_owned(),
         authorized: headers.contains_key(hyper::header::AUTHORIZATION),
+        scheme: headers
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(' ').next())
+            .map(str::to_owned),
     });
     let session_path = path == "/.well-known/jmap" || path == "/jmap/session";
     if config.open_session && session_path {
@@ -1642,7 +1666,14 @@ async fn jmap_response(
         .get(hyper::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     if !authorized(auth, &config) || lock(&config.state).password_revoked {
-        return Ok(reply(StatusCode::UNAUTHORIZED, String::new(), None));
+        let mut refused = reply(StatusCode::UNAUTHORIZED, String::new(), None);
+        if config.bearer_only {
+            refused.headers_mut().insert(
+                hyper::header::WWW_AUTHENTICATE,
+                hyper::header::HeaderValue::from_static("Bearer realm=\"jmap\""),
+            );
+        }
+        return Ok(refused);
     }
     let is_post = method == Method::POST.as_str();
     Ok(match path.as_str() {

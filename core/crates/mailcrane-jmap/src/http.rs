@@ -138,6 +138,10 @@ fn tls_config(extra_roots: &[Vec<u8>]) -> Result<Arc<rustls::ClientConfig>, Jmap
 pub(crate) struct Response {
     pub status: u16,
     pub location: Option<String>,
+    /// The `WWW-Authenticate` challenges offer the `Bearer` scheme (RFC 6750
+    /// §3) and not `Basic` (RFC 7617 §2): the server takes only API tokens
+    /// (#1194). A server offering both refused the password itself.
+    pub wants_token: bool,
     pub body: Vec<u8>,
 }
 
@@ -225,6 +229,13 @@ async fn send_inner(
         .get(hyper::header::LOCATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let wants_token = wants_token(
+        response
+            .headers()
+            .get_all(hyper::header::WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
     let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
         .collect()
         .await
@@ -241,8 +252,25 @@ async fn send_inner(
     Ok(Response {
         status,
         location,
+        wants_token,
         body: collected.to_bytes().to_vec(),
     })
+}
+
+/// Whether the `WWW-Authenticate` values name the `Bearer` scheme among
+/// their challenges and not `Basic` (RFC 9110 §11.6.1: a comma-separated
+/// list, each challenge a scheme token, then its parameters; schemes are
+/// case-insensitive, §11.1). A parameter such as `realm="a, Bearer b"` may
+/// also match; that only costs the setup check one more try with the same
+/// secret on the same host.
+fn wants_token<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
+    let (mut bearer, mut basic) = (false, false);
+    for part in values.into_iter().flat_map(|v| v.split(',')) {
+        let scheme = part.trim_start().split([' ', '\t']).next().unwrap_or("");
+        bearer |= scheme.eq_ignore_ascii_case("bearer");
+        basic |= scheme.eq_ignore_ascii_case("basic");
+    }
+    bearer && !basic
 }
 
 /// Whether a request to `to` may carry the credentials the user gave for
@@ -427,6 +455,11 @@ pub(crate) async fn get_following(
                 current = next_hop(&current, r.location.as_deref())?;
             }
             200..=299 | 401 | 403 if !ours => return Err(JmapError::InvalidUrl),
+            // A password refused by a server that takes only API tokens
+            // (#1194).
+            401 if r.wants_token && matches!(auth, Auth::Basic { .. }) => {
+                return Err(JmapError::TokenRequired)
+            }
             401 => return Err(JmapError::Unauthorized),
             403 => return Err(JmapError::Forbidden),
             other => return Err(JmapError::Http(other)),
@@ -501,6 +534,32 @@ mod tests {
             ("foobar", "Zm9vYmFy"),
         ] {
             assert_eq!(base64(input.as_bytes()), want);
+        }
+    }
+
+    /// #1194: a 401's `WWW-Authenticate` names Bearer among its challenges,
+    /// in any case, beside anything but Basic (RFC 9110 §11.6.1); a server
+    /// that also offers Basic refused the password, not the scheme.
+    #[test]
+    fn finds_a_bearer_challenge() {
+        for offered in [
+            vec!["Bearer"],
+            vec!["bearer realm=\"jmap\""],
+            vec!["Negotiate, Bearer realm=\"mail\""],
+            vec!["Negotiate", "Bearer"],
+        ] {
+            assert!(wants_token(offered.clone()), "{offered:?}");
+        }
+        for not in [
+            vec![""],
+            vec!["Basic realm=\"mail\""],
+            vec!["Bearerish"],
+            vec!["Negotiate"],
+            vec!["Basic realm=\"mail\", Bearer realm=\"mail\""],
+            vec!["Basic realm=\"mail\",Bearer"],
+            vec!["Bearer", "basic realm=\"mail\""],
+        ] {
+            assert!(!wants_token(not.clone()), "{not:?}");
         }
     }
 

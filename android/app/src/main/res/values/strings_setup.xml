@@ -13,4 +13,9 @@
     <string name="setup_auto_jmap_source_well_known">From %1$s’s own website.</string>
     <!-- The other choice beside JMAP when both were found (#1652) -->
     <string name="setup_auto_imap_option">Use IMAP and SMTP</string>
+    <!-- JMAP accounts: the secret field takes a password or an API token (#1194) -->
+    <string name="setup_password_or_token">Password or API token</string>
+    <string name="setup_jmap_token_hint">For Fastmail, make an API token in Settings → Privacy &amp; Security.</string>
+    <!-- A JMAP server refused the password and asks for an API token (#1194) -->
+    <string name="setup_error_token_required">This server wants an API token, not a password. Make one in your account’s settings (for Fastmail: Settings → Privacy &amp; Security → API tokens) and enter it here.</string>
 </resources>

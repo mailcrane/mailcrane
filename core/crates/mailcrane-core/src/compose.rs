@@ -737,12 +737,12 @@ pub(crate) fn send_settings(
         .ok_or(SendError::MissingCredentials)?;
     let password =
         std::str::from_utf8(password.expose()).map_err(|_| SendError::MissingCredentials)?;
+    let token = store
+        .jmap_signs_in_with_token(account_id)
+        .map_err(|_| SendError::Storage)?;
     Ok(Transport::Jmap {
         session_url,
-        auth: mailcrane_jmap::Auth::Basic {
-            username: account.username,
-            password: password.to_owned(),
-        },
+        auth: crate::account::jmap::jmap_auth(&account.username, password, token),
         config: mailcrane_jmap::ClientConfig {
             timeout: options.timeout,
             extra_roots: options.extra_root_certs.clone(),
@@ -1063,7 +1063,9 @@ pub(crate) fn map_jmap(err: mailcrane_jmap::JmapError) -> SendError {
         // `SignInAgain` has the send paths record it for sending, so no
         // send or retry resends it (#1814 review), as SMTP's explicit
         // rejection does (#766).
-        J::Unauthorized => SendError::SignInAgain,
+        // A token-only server refusing the password is the same rejection
+        // (#1194): resending it can lock the account too.
+        J::Unauthorized | J::TokenRequired => SendError::SignInAgain,
         // HTTP 403: logged in, but not allowed (RFC 9110 §15.5.4).
         J::Forbidden => SendError::AuthFailed,
         // The server refused this message's upload, not the account (#814).

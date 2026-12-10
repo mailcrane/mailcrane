@@ -501,17 +501,26 @@ class SignInAgainTest {
             val details =
                 object : AccountDetailsCore {
                     override suspend fun accountDetails(accountId: Long): AccountDetails? =
-                        if (accountId == 7L) {
-                            AccountDetails(
-                                protocol = AccountProtocol.IMAP,
-                                signIn = SignInKind.PASSWORD,
-                                username = "ann",
-                                incoming = ServerConfig("imap.example.org", 993u, ConnectionSecurity.TLS),
-                                outgoing = null,
-                                localOnly = false,
-                            )
-                        } else {
-                            null
+                        when (accountId) {
+                            7L ->
+                                AccountDetails(
+                                    protocol = AccountProtocol.IMAP,
+                                    signIn = SignInKind.PASSWORD,
+                                    username = "ann",
+                                    incoming = ServerConfig("imap.example.org", 993u, ConnectionSecurity.TLS),
+                                    outgoing = null,
+                                    localOnly = false,
+                                )
+                            9L ->
+                                AccountDetails(
+                                    protocol = AccountProtocol.JMAP,
+                                    signIn = SignInKind.PASSWORD,
+                                    username = "ann",
+                                    incoming = ServerConfig("api.example.org", 443u, ConnectionSecurity.TLS),
+                                    outgoing = null,
+                                    localOnly = false,
+                                )
+                            else -> null
                         }
 
                     override suspend fun unsentCount(accountId: Long): Int = 0
@@ -519,7 +528,28 @@ class SignInAgainTest {
             val vm = SignInAgainViewModel(SignInAgainCore(), inbox, live, details)
             assertEquals(AccountDetailsLoader("ann", "imap.example.org"), vm.detailsFor(7))
             assertEquals(AccountDetailsLoader(), vm.detailsFor(8))
+            assertEquals(AccountDetailsLoader("ann", "api.example.org", jmap = true), vm.detailsFor(9))
         }
+
+    /** #1194: a JMAP account's Update password takes an API token too, and says where to make one. */
+    @Test
+    fun aJmapAccountsDialogAsksForAPasswordOrToken() {
+        compose.setContent {
+            MailcraneTheme {
+                UpdatePasswordContent(
+                    username = "ann@example.org",
+                    server = "api.example.org",
+                    checking = false,
+                    error = null,
+                    onSave = {},
+                    onDismiss = {},
+                    jmap = true,
+                )
+            }
+        }
+        compose.onNodeWithText("Password or API token").assertExists()
+        compose.onNodeWithText("make an API token", substring = true).assertExists()
+    }
 
     @Test
     fun aSyncThatFindsTheSignInExpiredSaysSo() {

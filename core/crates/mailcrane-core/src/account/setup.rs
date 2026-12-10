@@ -127,6 +127,12 @@ pub enum AddAccountError {
     /// settings (#814).
     #[error("the {server:?} server needs an app password")]
     AppPasswordRequired { server: Protocol },
+    /// A JMAP server refused the password and asks for a Bearer token
+    /// (`WWW-Authenticate: Bearer`, RFC 6750 §3), and the secret didn't
+    /// sign in as a token either: it wants an API token, as Fastmail does
+    /// (#1194).
+    #[error("the {server:?} server wants an API token")]
+    TokenRequired { server: Protocol },
     /// The server doesn't allow logging in this way at all (`LOGINDISABLED`,
     /// RFC 9051 §7.2.2): a server policy, not a wrong password (#766).
     #[error("the {server:?} server doesn't allow login")]

@@ -226,7 +226,8 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
     {
         let conn = rusqlite::Connection::open(&path).expect("open");
         conn.execute_batch(
-            "DROP TABLE jmap_identities;
+            "ALTER TABLE accounts DROP COLUMN jmap_bearer;
+             DROP TABLE jmap_identities;
              DROP TABLE jmap_identity_state;
              ALTER TABLE drafts DROP COLUMN identity_id;
              ALTER TABLE drafts DROP COLUMN identity_email;
