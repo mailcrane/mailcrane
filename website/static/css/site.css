@@ -1666,9 +1666,10 @@ a.store-button:hover {
   font-size: 0.95rem;
 }
 
-/* The dialog: the card's details, with larger screenshots. */
+/* The dialog: the card's details, with larger screenshots. Its width fits what it shows (#1862):
+   site.js sets data-layout and --shots. */
 .feature-dialog {
-  width: min(920px, calc(100vw - 32px));
+  width: min(600px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
   padding: 0;
   overflow: auto;
@@ -1679,8 +1680,41 @@ a.store-button:hover {
   box-shadow: var(--shadow);
 }
 
+/* A strong dim and a light blur in both themes, so the cards behind don't read as part of the dialog. */
 .feature-dialog::backdrop {
-  background: rgb(10 14 26 / 55%);
+  background: rgb(5 8 16 / 72%);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+/* One phone: beside the text. Several: each screen column is 240px with 18px between, plus 44px of
+   padding, the 2px border and 20px to spare for a scrollbar, so three phones stay on one row. */
+.feature-dialog[data-layout="one"] {
+  width: min(720px, calc(100vw - 32px));
+}
+
+.feature-dialog[data-layout="many"] {
+  width: min(max(600px, calc(var(--shots, 1) * 258px + 48px)), 920px, calc(100vw - 32px));
+}
+
+.feature-dialog[data-layout="one"] .feature-dialog-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 240px;
+  gap: 28px;
+  align-items: start;
+}
+
+.feature-dialog-aside:empty {
+  display: none;
+}
+
+.feature-dialog .feature-dialog-aside .feature-shots {
+  grid-template-columns: 1fr;
+}
+
+/* The other theme's file of a screen pair stays hidden (the rules for the page's theme are above). */
+.phone-frame .shot-dark {
+  display: none;
 }
 
 .feature-dialog-inner {
@@ -1744,6 +1778,24 @@ a.store-button:hover {
 
   .feature-dialog-inner {
     padding: 16px 16px 22px;
+  }
+}
+
+/* Too narrow for a readable text column beside the phone (under about 260px of text): the single
+   screenshot goes under the text, centred. */
+@media (max-width: 760px) {
+  .feature-dialog[data-layout="one"] .feature-dialog-columns {
+    display: block;
+  }
+
+  .feature-dialog .feature-dialog-aside .feature-shots {
+    grid-template-columns: minmax(0, 240px);
+    justify-content: center;
+    margin-top: 4px;
+  }
+
+  .feature-dialog-aside figcaption {
+    text-align: center;
   }
 }
 

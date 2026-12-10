@@ -72,7 +72,22 @@ function openFeature(card) {
   featureDialog.querySelector(".feature-dialog-text").textContent = text ? text.textContent : "";
   const bodySlot = featureDialog.querySelector(".feature-dialog-body");
   bodySlot.replaceChildren(...(body ? [body.cloneNode(true)] : []));
-  bodySlot.querySelectorAll("img").forEach((img) => img.removeAttribute("loading"));
+  // The box fits what it shows (#1862): one phone sits beside the text in a narrower box, a tablet or
+  // several screens go under it, and the width follows the number of screens.
+  const asideSlot = featureDialog.querySelector(".feature-dialog-aside");
+  asideSlot.replaceChildren();
+  const shots = bodySlot.querySelector(".feature-shots");
+  const count = shots ? shots.children.length : 0;
+  // A tablet screenshot spans the whole row, so only phones count as columns for the width.
+  const phones = shots ? shots.querySelectorAll(":scope > li:not(:has(.tablet-frame))").length : 0;
+  let layout = "none";
+  if (count === 1 && !shots.querySelector(".tablet-frame")) layout = "one";
+  else if (count > 0) layout = "many";
+  featureDialog.dataset.layout = layout;
+  featureDialog.style.setProperty("--shots", String(Math.max(phones, 1)));
+  if (layout === "one") asideSlot.append(shots);
+  // Load every screen now, the other theme's file too, so a theme change while it's open shows no empty frame.
+  featureDialog.querySelectorAll(".feature-dialog-columns img").forEach((img) => img.removeAttribute("loading"));
   // A second card opened over the first (a hashchange while open): the first isn't expanded any more.
   if (featureOpener) featureOpener.setAttribute("aria-expanded", "false");
   featureOpener = card.querySelector("summary");
@@ -117,6 +132,7 @@ if (canDialog) {
       featureOpener.focus();
     }
     featureDialog.querySelector(".feature-dialog-body").replaceChildren();
+    featureDialog.querySelector(".feature-dialog-aside").replaceChildren();
     // Only a hash the dialog put there: one from a real navigation keeps its history entry.
     if (featureSetHash && window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
     featureSetHash = false;

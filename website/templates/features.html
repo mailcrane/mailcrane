@@ -65,6 +65,20 @@
             <ul class="feature-shots">
               {%- for id in item.shots %}{% for s in qa %}{% if s.id == id %}
               {%- set frame = "phone-frame" %}{% if s.width > s.height %}{% set frame = "phone-frame tablet-frame" %}{% endif %}
+              {%- if s.alt_dark %}{% set dark_alt = s.alt_dark %}{% elif s.light %}{% set dark_alt = s.alt ~ ", in the dark theme" %}{% else %}{% set dark_alt = s.alt %}{% endif %}
+              {#- A screen with both themes is one figure that shows the file for the page's theme (#1862),
+                  like the card's thumbnail. A card about the themes ("both_themes") shows the two side by side. -#}
+              {%- if s.light and s.dark and not item.both_themes %}
+              <li>
+                <figure>
+                  <div class="{{ frame }} shot-has-dark">
+                    <img class="shot-light" src="{{ get_url(path='screens/' ~ s.light) }}" alt="{{ s.alt }}" width="{{ s.width }}" height="{{ s.height }}" loading="lazy" decoding="async">
+                    <img class="shot-dark" src="{{ get_url(path='screens/' ~ s.dark) }}" alt="{{ dark_alt }}" width="{{ s.width }}" height="{{ s.height }}" loading="lazy" decoding="async">
+                  </div>
+                  <figcaption>{{ s.caption }}</figcaption>
+                </figure>
+              </li>
+              {%- else %}
               {%- if s.light %}
               <li>
                 <figure>
@@ -77,7 +91,6 @@
               {%- endif %}
               {%- if s.dark %}
               {#- A dark-only screen's alt is its own; a pair's dark alt is alt_dark, or the light one, marked. -#}
-              {%- if s.alt_dark %}{% set dark_alt = s.alt_dark %}{% elif s.light %}{% set dark_alt = s.alt ~ ", in the dark theme" %}{% else %}{% set dark_alt = s.alt %}{% endif %}
               <li>
                 <figure>
                   <div class="{{ frame }} phone-dark">
@@ -86,6 +99,7 @@
                   <figcaption>{{ s.caption }} <span class="theme-tag">Dark</span></figcaption>
                 </figure>
               </li>
+              {%- endif %}
               {%- endif %}
               {%- endif %}{% endfor %}{% endfor %}
             </ul>
@@ -127,9 +141,16 @@
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
         </button>
       </div>
-      <p class="feature-dialog-status"></p>
-      <p class="feature-dialog-text"></p>
-      <div class="feature-dialog-body"></div>
+      {#- site.js sets data-layout on the dialog from the number of screens (#1862): "one" puts a single
+          phone in the aside, beside the text; the others keep the screens under the text. -#}
+      <div class="feature-dialog-columns">
+        <div class="feature-dialog-copy">
+          <p class="feature-dialog-status"></p>
+          <p class="feature-dialog-text"></p>
+          <div class="feature-dialog-body"></div>
+        </div>
+        <div class="feature-dialog-aside"></div>
+      </div>
     </div>
   </dialog>
 
