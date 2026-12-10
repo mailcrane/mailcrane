@@ -1450,6 +1450,8 @@ impl SyncEngine {
                 HoldErrors(ListenerAdapter(self.listener.clone())),
             );
             let extra_root_cert = self.extra_root_cert();
+            // Before any login reads the credential (#1820).
+            let epoch = ctx.0.sign_in_epoch(account);
             let login = || imap_login(&ctx.0, account, extra_root_cert.as_deref());
             self.pool
                 .run(account, login, retry, &ctx, |session, (store, listener)| {
@@ -1462,10 +1464,11 @@ impl SyncEngine {
                     }
                     if kind == events::SyncErrorKind::SignInAgain {
                         // A rejected login on the pool's path too (#867 review).
-                        stored::record_sign_out(
+                        stored::record_sign_out_since(
                             &ctx.0,
                             account,
                             mailcrane_store::SignInScope::Receiving,
+                            epoch,
                         );
                     }
                     self.report(account, kind)

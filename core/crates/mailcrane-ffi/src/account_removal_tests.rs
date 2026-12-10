@@ -410,7 +410,7 @@ async fn a_sign_in_attached_after_removal_stores_nothing() {
     let (path, id) = account(&dir, true);
     remove_account_with(&path, &secrets, id).expect("removed");
     assert_eq!(
-        crate::oauth::attach_with(&secrets, &Store::scope_of(&path), &sign_in_id, id),
+        crate::oauth::attach_with(&secrets, &Store::scope_of(&path), &sign_in_id, id).await,
         Err(crate::oauth::OAuthFailure::ReauthRequired)
     );
     assert_gone(&path, &secrets, id);

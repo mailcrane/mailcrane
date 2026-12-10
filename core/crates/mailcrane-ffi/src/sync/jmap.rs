@@ -92,6 +92,8 @@ impl SyncEngine {
                 self.report(account, kind)
             }
         };
+        // Before the credential is read (#1820).
+        let epoch = store.sign_in_epoch(account);
         let auth = jmap_auth(store, account).map_err(report)?;
         let mut config = ClientConfig::default();
         if let Some(der) = self.extra_root_cert() {
@@ -113,7 +115,7 @@ impl SyncEngine {
             .map_err(|e| {
                 let kind = e.kind();
                 if access != JmapAccess::Lookup {
-                    record_rejection(store, account, kind);
+                    record_rejection(store, account, kind, epoch);
                 }
                 report(kind)
             })?;
@@ -126,7 +128,7 @@ impl SyncEngine {
             }
             result.map_err(|e| {
                 if access != JmapAccess::Lookup {
-                    record_rejection(store, account, e.kind());
+                    record_rejection(store, account, e.kind(), epoch);
                 }
                 SyncFailure::from(e)
             })
@@ -218,11 +220,18 @@ const JMAP_PASSWORD_SCOPES: [mailcrane_store::SignInScope; 2] = [
 /// Records that the JMAP server rejected the account's password (HTTP 401,
 /// RFC 9110 §15.5.2), so neither [`jmap_auth`] nor a send uses it again
 /// until the user signs in (#1814), as the IMAP paths do (#766). Other
-/// failures change nothing.
-pub(crate) fn record_rejection(store: &Store, account: AccountId, kind: events::SyncErrorKind) {
+/// failures change nothing. `epoch` was read before the rejected password
+/// ([`Store::sign_in_epoch`]): if the user signed in again since, the
+/// rejection was of the old password, and nothing is recorded (#1820).
+pub(crate) fn record_rejection(
+    store: &Store,
+    account: AccountId,
+    kind: events::SyncErrorKind,
+    epoch: mailcrane_store::SignInEpoch,
+) {
     if kind == events::SyncErrorKind::SignInAgain {
         for scope in JMAP_PASSWORD_SCOPES {
-            stored::record_sign_out(store, account, scope);
+            stored::record_sign_out_since(store, account, scope, epoch);
         }
     }
 }

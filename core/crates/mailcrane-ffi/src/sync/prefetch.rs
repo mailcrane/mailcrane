@@ -366,7 +366,8 @@ enum Link<'a> {
         /// while the server still reports this.
         uidvalidity: Option<i64>,
     },
-    Jmap(Box<JmapSyncer<'a>>),
+    /// With the sign-in its password was read under (#1820).
+    Jmap(Box<JmapSyncer<'a>>, mailcrane_store::SignInEpoch),
 }
 
 impl Link<'_> {
@@ -417,7 +418,7 @@ impl Link<'_> {
                         PoolError::Connect(_) => CoreSyncError::Imap(ImapError::CannotConnect),
                     })
             }
-            Link::Jmap(syncer) => runtime.block_on(syncer.prefetch_batch(batch, max_size)),
+            Link::Jmap(syncer, _) => runtime.block_on(syncer.prefetch_batch(batch, max_size)),
         }
     }
 }
@@ -430,8 +431,9 @@ fn rejected(
     listener: &ListenerAdapter,
     account: AccountId,
     kind: events::SyncErrorKind,
+    epoch: mailcrane_store::SignInEpoch,
 ) {
-    jmap::record_rejection(store, account, kind);
+    jmap::record_rejection(store, account, kind, epoch);
     if kind == events::SyncErrorKind::SignInAgain {
         listener.on_event(events::CoreEvent::SyncError {
             account_id: account,
@@ -450,6 +452,8 @@ async fn connect<'a>(
 ) -> Option<Link<'a>> {
     match store.account_protocol(job.account) {
         Ok(Some(Protocol::Jmap { session_url })) => {
+            // Before the password is read (#1820).
+            let epoch = store.sign_in_epoch(job.account);
             let auth = match jmap::jmap_auth(store, job.account) {
                 Ok(auth) => auth,
                 Err(kind) => {
@@ -472,10 +476,10 @@ async fn connect<'a>(
             )
             .await
             {
-                Ok(syncer) => Some(Link::Jmap(Box::new(syncer))),
+                Ok(syncer) => Some(Link::Jmap(Box::new(syncer), epoch)),
                 Err(e) => {
                     // A rejected password stops the next login too (#1814).
-                    rejected(store, listener, job.account, e.kind());
+                    rejected(store, listener, job.account, e.kind(), epoch);
                     log_failure("prefetch connect", &e, None);
                     None
                 }
@@ -541,7 +545,10 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         let Some(open) = link.as_mut() else {
             break;
         };
-        let jmap = matches!(open, Link::Jmap(_));
+        let jmap = match open {
+            Link::Jmap(_, epoch) => Some(*epoch),
+            Link::Imap { .. } => None,
+        };
         let result = open.batch(&runtime, job, &store, batch, limits.max_size);
         drop(guard);
         // Some bodies may be saved even when a later one failed.
@@ -556,8 +563,8 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             Err(e) => {
                 // A password rejected mid-download (#1814 review); an IMAP
                 // link's logins are the pool's.
-                if jmap {
-                    rejected(&store, &listener, job.account, e.kind());
+                if let Some(epoch) = jmap {
+                    rejected(&store, &listener, job.account, e.kind(), epoch);
                 }
                 log_failure("prefetch", &e, None);
                 break;

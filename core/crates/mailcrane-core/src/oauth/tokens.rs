@@ -59,6 +59,12 @@ struct Inner {
     /// running. A removal leaves it: a refresh still out must keep the
     /// account's one lock until it finishes.
     flights: HashMap<(String, i64), FlightEntry>,
+    /// Refresh tokens a refresh got back but couldn't write to the secret
+    /// store (#1827). The provider may already have taken back the one it
+    /// replaced, which is still the stored one, so the next refresh sends
+    /// this one, after trying the write again. In memory only: gone when the
+    /// process ends.
+    unsaved: HashMap<(String, i64), zeroize::Zeroizing<String>>,
 }
 
 /// One account's entry in [`Inner::flights`].
@@ -185,13 +191,68 @@ impl TokenCache {
         tokens: &Tokens,
         now: i64,
     ) -> Result<AccessToken, OAuthError> {
+        self.keep(secrets, scope, account, tokens, now, false)
+    }
+
+    /// [`TokenCache::save`] for a sign-in (#1826): waits for a refresh of the
+    /// same account that is out, as a second refresh would, so a refresh
+    /// refused meanwhile can't compare the stored token, see the old one,
+    /// and then delete the one this sign-in saved. `timeout` is the
+    /// refresh's: it makes at most two requests of that long.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_signed_in(
+        &self,
+        secrets: &dyn SecretStore,
+        scope: &str,
+        account: i64,
+        tokens: &Tokens,
+        now: i64,
+        timeout: Duration,
+    ) -> Result<AccessToken, OAuthError> {
+        let key = (scope.to_owned(), account);
+        let waited = timeout.saturating_mul(3);
+        let Ok(mut flight) = tokio::time::timeout(waited, self.flight(key)).await else {
+            return Err(OAuthError::Network);
+        };
+        let saved = self.save(secrets, scope, account, tokens, now);
+        if saved.is_ok() {
+            // Signed in: a refresh failure from before is over.
+            flight.answered();
+        }
+        saved
+    }
+
+    /// [`TokenCache::save`]. `refreshed`: the tokens came from a refresh,
+    /// so a new refresh token that can't be written is kept in memory
+    /// instead (#1827), with the access token: the provider may already
+    /// have taken back the one it replaced. A sign-in's fails instead, and
+    /// the user can sign in again.
+    fn keep(
+        &self,
+        secrets: &dyn SecretStore,
+        scope: &str,
+        account: i64,
+        tokens: &Tokens,
+        now: i64,
+        refreshed: bool,
+    ) -> Result<AccessToken, OAuthError> {
+        let mut unsaved = None;
         if let Some(refresh) = &tokens.refresh_token {
-            secrets
-                .put(
-                    &SecretKey::oauth_refresh_token(account),
-                    &Secret::from_string(refresh.clone()),
-                )
-                .map_err(|_| OAuthError::Storage)?;
+            let put = secrets.put(
+                &SecretKey::oauth_refresh_token(account),
+                &Secret::from_string(refresh.clone()),
+            );
+            match put {
+                Ok(()) => {}
+                Err(_) if refreshed => {
+                    tracing::warn!(
+                        account,
+                        "couldn't store a new refresh token; kept in memory"
+                    );
+                    unsaved = Some(zeroize::Zeroizing::new(refresh.clone()));
+                }
+                Err(_) => return Err(OAuthError::Storage),
+            }
         }
         let lifetime = tokens.expires_in.unwrap_or(DEFAULT_LIFETIME_SECS);
         let expires_at = now.saturating_add(i64::try_from(lifetime).unwrap_or(i64::MAX));
@@ -205,6 +266,7 @@ impl TokenCache {
         // secret that the removal deletes after it.
         let mut inner = self.lock();
         if inner.removed.contains(&key) {
+            inner.unsaved.remove(&key);
             drop(inner);
             // Only when this save wrote a token: without one, the stored
             // token is the removal's to delete, and stays if the removal
@@ -220,6 +282,16 @@ impl TokenCache {
             }
             return Err(OAuthError::ReauthRequired);
         }
+        // A new refresh token replaces one kept in memory, written or not.
+        match unsaved {
+            Some(refresh) => {
+                inner.unsaved.insert(key.clone(), refresh);
+            }
+            None if tokens.refresh_token.is_some() => {
+                inner.unsaved.remove(&key);
+            }
+            None => {}
+        }
         inner.tokens.insert(key, (token.clone(), expires_at));
         Ok(token)
     }
@@ -233,6 +305,7 @@ impl TokenCache {
         let key = (scope.to_owned(), account);
         let mut inner = self.lock();
         inner.tokens.remove(&key);
+        inner.unsaved.remove(&key);
         inner.removed.insert(key);
     }
 
@@ -322,14 +395,30 @@ impl TokenCache {
         timeout: Duration,
     ) -> Result<AccessToken, OAuthError> {
         let key = (scope.to_owned(), account);
-        let mut sent = stored_refresh_token(secrets, account)?.ok_or(OAuthError::ReauthRequired)?;
+        // A rotated token that couldn't be written goes first (#1827): the
+        // stored one may be taken back already. Its write is tried again.
+        let unsaved = self.lock().unsaved.get(&key).cloned();
+        let mut sent = match unsaved {
+            Some(unsaved) => {
+                self.write_unsaved(secrets, &key, &unsaved);
+                unsaved
+            }
+            None => stored_refresh_token(secrets, account)?.ok_or(OAuthError::ReauthRequired)?,
+        };
         // A refused token that is no longer the stored one gives way to the
         // stored one, once.
         for _ in 0..2 {
             match refresh(provider, &sent, extra_roots, timeout).await {
-                Ok(tokens) => return self.save(secrets, scope, account, &tokens, now),
+                Ok(tokens) => return self.keep(secrets, scope, account, &tokens, now, true),
                 Err(OAuthError::ReauthRequired) => {}
                 Err(e) => return Err(e),
+            }
+            // The refused one was the newest the account had, kept in memory
+            // only: it's dead, and so is the older one stored.
+            if self.take_unsaved(&key, &sent) {
+                self.forget(scope, account);
+                let _ = secrets.delete(&SecretKey::oauth_refresh_token(account));
+                return Err(OAuthError::ReauthRequired);
             }
             let Ok(now_stored) = stored_refresh_token(secrets, account) else {
                 // Refused, and the store can't say whether the refused token
@@ -367,6 +456,46 @@ impl TokenCache {
         // stored one was never refused, so it stays, and the next try should
         // work. A passing failure, not a sign-out (#1639 review).
         Err(OAuthError::Network)
+    }
+
+    /// Tries again to write `refresh`, a refresh token kept in memory
+    /// because its write failed (#1827); once written, it's no longer kept.
+    fn write_unsaved(
+        &self,
+        secrets: &dyn SecretStore,
+        key: &(String, i64),
+        refresh: &zeroize::Zeroizing<String>,
+    ) {
+        let put = secrets.put(
+            &SecretKey::oauth_refresh_token(key.1),
+            &Secret::from_string(refresh.to_string()),
+        );
+        if put.is_err() {
+            tracing::warn!(account = key.1, "still couldn't store a new refresh token");
+            return;
+        }
+        let mut inner = self.lock();
+        if inner
+            .unsaved
+            .get(key)
+            .is_some_and(|kept| same_secret(kept.as_bytes(), refresh.as_bytes()))
+        {
+            inner.unsaved.remove(key);
+        }
+    }
+
+    /// Stops keeping `key`'s unwritten refresh token if it is `sent`, and
+    /// says whether it was.
+    fn take_unsaved(&self, key: &(String, i64), sent: &str) -> bool {
+        let mut inner = self.lock();
+        let kept = inner
+            .unsaved
+            .get(key)
+            .is_some_and(|kept| same_secret(kept.as_bytes(), sent.as_bytes()));
+        if kept {
+            inner.unsaved.remove(key);
+        }
+        kept
     }
 
     /// The cached access token for `key` if it's good for more than 5 minutes.

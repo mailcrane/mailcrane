@@ -823,3 +823,174 @@ async fn a_caller_waiting_through_a_removal_keeps_nothing() {
     assert_eq!(cache.cached(DB, 9, 10_000), None);
     assert_eq!(server.grants(), ["authorization_code", "refresh_token"]);
 }
+
+/// A secret store that, on its `arm_on`-th read, reads first and then lets
+/// a sign-in run (`reached`), waiting for it to save (`saved`, or a short
+/// while, as a sign-in that waits for the refresh doesn't save meanwhile)
+/// before it answers with what it read: a sign-in landing between a refused
+/// refresh's re-read and its delete.
+struct SignInDuringRead {
+    inner: MemorySecretStore,
+    reads: std::sync::atomic::AtomicUsize,
+    arm_on: usize,
+    reached: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    saved: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl SecretStore for SignInDuringRead {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.put(key, value)
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        use std::sync::atomic::Ordering;
+        let read = self.inner.get(key);
+        if self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.arm_on {
+            if let Some(reached) = self.reached.lock().expect("lock").take() {
+                let _ = reached.send(());
+            }
+            let saved = self.saved.lock().expect("lock");
+            let _ = saved.recv_timeout(Duration::from_millis(500));
+        }
+        read
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #1826: the user signs in again while a refresh with the old, revoked
+/// token is being refused. The sign-in's save lands after the refresh read
+/// the stored token again (still the old one) and before it deletes it:
+/// the new token must survive, and its access token stay cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_saved_while_a_refusal_checks_the_stored_token_keeps_the_new_one() {
+    use std::sync::Arc;
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let roots = [server.root_cert_der().to_vec()];
+    let p = provider(&server);
+    let old = sign_in(&server).await;
+    // The user revoked access, then signs in again.
+    server.revoke_all();
+    let again = sign_in(&server).await;
+    let r2 = again.refresh_token.clone().expect("refresh token");
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+    let secrets = Arc::new(SignInDuringRead {
+        inner: MemorySecretStore::new(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        // The refresh's first read is the token it sends; the second, after
+        // the refusal, is the re-read.
+        arm_on: 2,
+        reached: std::sync::Mutex::new(Some(reached_tx)),
+        saved: std::sync::Mutex::new(saved_rx),
+    });
+    let cache = Arc::new(TokenCache::new());
+    cache.save(&*secrets, DB, 7, &old, 0).expect("save");
+    let signing_in = {
+        let (cache, secrets) = (cache.clone(), secrets.clone());
+        tokio::spawn(async move {
+            reached_rx.await.expect("re-read reached");
+            let saved = cache
+                .save_signed_in(&*secrets, DB, 7, &again, 10_000, T)
+                .await;
+            let _ = saved_tx.send(());
+            saved
+        })
+    };
+    let refreshed = cache
+        .access_token(&*secrets, DB, 7, &p, 10_000, &roots, T)
+        .await;
+    let saved = signing_in.await.expect("sign-in task").expect("signed in");
+    assert_eq!(refreshed, Err(OAuthError::ReauthRequired));
+    assert_eq!(
+        stored(&secrets.inner, 7),
+        Some(r2),
+        "the new refresh token survives the refusal of the old one"
+    );
+    assert_eq!(cache.cached(DB, 7, 10_000), Some(saved));
+}
+
+/// A secret store whose next write fails while `fail_next` is set.
+struct PutFailsOnce {
+    inner: MemorySecretStore,
+    fail_next: std::sync::atomic::AtomicBool,
+}
+
+impl SecretStore for PutFailsOnce {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(mailcrane_core::secrets::SecretError::Unavailable);
+        }
+        self.inner.put(key, value)
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        self.inner.get(key)
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #1827: the provider rotates R1 to R2 (and takes R1 back), but writing R2
+/// fails once. The access token is still kept, and the next refresh sends
+/// R2, not the dead R1, so the account isn't signed out; R2 (or what it
+/// rotated to) is written then.
+#[tokio::test]
+async fn a_rotated_token_whose_write_failed_once_doesnt_sign_the_account_out() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let roots = [server.root_cert_der().to_vec()];
+    let p = provider(&server);
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: std::sync::atomic::AtomicBool::new(false),
+    };
+    let cache = TokenCache::new();
+    let tokens = sign_in(&server).await;
+    let r1 = tokens.refresh_token.clone().expect("refresh token");
+    cache.save(&secrets, DB, 7, &tokens, 0).expect("save");
+    secrets
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = cache
+        .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+        .await;
+    assert_eq!(
+        first.as_ref().ok(),
+        cache.cached(DB, 7, 10_000).as_ref(),
+        "the refreshed access token is kept: {first:?}"
+    );
+    assert!(first.is_ok());
+    assert_eq!(
+        stored(&secrets.inner, 7),
+        Some(r1.clone()),
+        "R2's write failed"
+    );
+    // An hour on, the access token needs refreshing again.
+    let second = cache
+        .access_token(&secrets, DB, 7, &p, 20_000, &roots, T)
+        .await;
+    assert!(second.is_ok(), "still signed in: {second:?}");
+    let now_stored = stored(&secrets.inner, 7).expect("a refresh token is stored");
+    assert_ne!(now_stored, r1, "the dead R1 is replaced");
+    assert_eq!(
+        server.grants(),
+        ["authorization_code", "refresh_token", "refresh_token"],
+        "no refused refresh"
+    );
+}

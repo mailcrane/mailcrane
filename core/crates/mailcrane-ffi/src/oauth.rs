@@ -199,8 +199,10 @@ pub(crate) async fn complete_with(
 /// by its `Store::cache_scope`: the refresh token in secure storage, the
 /// access token in memory. The sign-in id is then used up. Not exported
 /// (#1453): only `add_account_google` and `sign_in_again` call it, after
-/// they check the token logs in to the account.
-pub(crate) fn attach_with(
+/// they check the token logs in to the account. Waits for a refresh of the
+/// account that is out, so a refusal of the old token can't delete the new
+/// one (#1826).
+pub(crate) async fn attach_with(
     secrets: &dyn mailcrane_core::secrets::SecretStore,
     scope: &str,
     sign_in_id: &str,
@@ -210,7 +212,16 @@ pub(crate) fn attach_with(
         .finished
         .remove(sign_in_id)
         .ok_or(OAuthFailure::NoSuchSignIn)?;
-    token_cache().save(secrets, scope, account_id, &tokens, now())?;
+    token_cache()
+        .save_signed_in(
+            secrets,
+            scope,
+            account_id,
+            &tokens,
+            now(),
+            mailcrane_core::account::stored::OAUTH_TIMEOUT,
+        )
+        .await?;
     Ok(())
 }
 
@@ -312,13 +323,15 @@ mod tests {
         );
 
         let secrets = MemorySecretStore::new();
-        attach_with(&secrets, "file:test.db", &id, 42).expect("attach");
+        attach_with(&secrets, "file:test.db", &id, 42)
+            .await
+            .expect("attach");
         assert_eq!(
             secrets.keys(),
             vec![SecretKey::oauth_refresh_token(42).as_str().to_owned()]
         );
         assert_eq!(
-            attach_with(&secrets, "file:test.db", &id, 42),
+            attach_with(&secrets, "file:test.db", &id, 42).await,
             Err(OAuthFailure::NoSuchSignIn)
         );
     }

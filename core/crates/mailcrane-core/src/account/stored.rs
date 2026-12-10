@@ -17,7 +17,7 @@ use crate::account::credentials::{
 use crate::events::{CoreEvent, EventListener, SyncErrorKind};
 use crate::secrets::SecretStore;
 use crate::sync::{log_failure, ImapLogin, SyncError};
-use mailcrane_store::{SignInMethod, SignInScope};
+use mailcrane_store::{SignInEpoch, SignInMethod, SignInScope};
 
 /// How long refreshing an OAuth access token may take (M3-02).
 pub const OAUTH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -117,9 +117,11 @@ pub async fn connect(
     {
         return Err(SyncErrorKind::SignInAgain);
     }
+    // Before the credential is read (#1820).
+    let epoch = store.sign_in_epoch(account);
     let result = log_in(store, secrets, account, extra_root_cert).await;
     if matches!(result, Err(SyncErrorKind::SignInAgain)) {
-        record_sign_out(store, account, SignInScope::Receiving);
+        record_sign_out_since(store, account, SignInScope::Receiving, epoch);
     }
     result
 }
@@ -127,19 +129,37 @@ pub async fn connect(
 /// Records that the server signed `account` out for `scope` (#766). Best
 /// effort: the error is reported either way.
 pub fn record_sign_out(store: &Store, account: AccountId, scope: SignInScope) {
+    record_sign_out_with(store, account, |method, now| {
+        store.set_sign_in_needed(account, scope, method, now)
+    });
+}
+
+/// [`record_sign_out`] for a credential read under `epoch`
+/// ([`Store::sign_in_epoch`]): nothing is recorded if the account signed in
+/// again since, so a request still out with the old credential can't sign
+/// it out again (#1820).
+pub fn record_sign_out_since(
+    store: &Store,
+    account: AccountId,
+    scope: SignInScope,
+    epoch: SignInEpoch,
+) {
+    record_sign_out_with(store, account, |method, now| {
+        store.set_sign_in_needed_since(account, scope, method, now, epoch)
+    });
+}
+
+/// [`record_sign_out`]'s method and time, recorded by `record`.
+fn record_sign_out_with(
+    store: &Store,
+    account: AccountId,
+    record: impl FnOnce(SignInMethod, i64) -> Result<bool, StoreError>,
+) {
     let method = match store.oauth_provider(account) {
         Ok(Some(_)) => SignInMethod::OAuth,
         _ => SignInMethod::Password,
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0);
-    if store
-        .set_sign_in_needed(account, scope, method, now)
-        .is_err()
-    {
+    if record(method, unix_now()).is_err() {
         tracing::warn!(account = account.0, "couldn't record the sign-out");
     }
 }

@@ -473,7 +473,10 @@ async fn add_oauth_with(
     core::check_oauth_account(config, &token, options).await?;
     let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
     let id = core::save_oauth_account(&store, config, provider)?;
-    if crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, id.0).is_err() {
+    if crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, id.0)
+        .await
+        .is_err()
+    {
         let _ = store.delete_account(id);
         return Err(AddAccountError::SaveFailed);
     }
@@ -580,6 +583,7 @@ pub(crate) async fn sign_in_again_with(
     }
     let scope = Store::scope_of(db_path);
     crate::oauth::attach_with(secrets, &scope, sign_in_id, account_id)
+        .await
         .map_err(|_| AddAccountError::SaveFailed)?;
     // Removed between that check and the attach (#1416): the refresh token
     // just stored goes again. A read error keeps it: a removal in this
