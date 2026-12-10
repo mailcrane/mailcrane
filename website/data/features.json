@@ -384,6 +384,7 @@
           "title": "Dark mode and Material You",
           "text": "Light, dark or follow the system, with colours from your wallpaper on Android 12 and later. HTML mail stays readable in dark mode.",
           "highlight": true,
+          "both_themes": true,
           "shots": [
             "conversation",
             "notification-settings",
