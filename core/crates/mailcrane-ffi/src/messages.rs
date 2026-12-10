@@ -764,7 +764,7 @@ use mailcrane_mime::cid_url;
 /// than the viewport, whatever their `width` or `min-width`. Tables keep
 /// their width, so a fixed 600 or 900 px newsletter still zooms out to fit
 /// as a whole (#342).
-fn html_document(body: &str, allow_remote: bool) -> String {
+pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
     let remote = if allow_remote { " https:" } else { "" };
     format!(
         "<!DOCTYPE html><html><head>\
@@ -829,7 +829,8 @@ pub fn get_message(
 }
 
 /// [`get_message`] with the key wrap to unwrap secret keys through (`None`: not installed).
-fn get_message_with(
+/// The reader's Print builds on it too (#1407).
+pub(crate) fn get_message_with(
     db_path: &str,
     message_id: i64,
     allow_remote: bool,
@@ -1051,17 +1052,17 @@ struct Listed {
 }
 
 /// What an OpenPGP message's body is built from (#526).
-struct Protected<'a> {
+pub(crate) struct Protected<'a> {
     /// Decrypted, with its content.
     decrypted: bool,
     /// The protection covers everything shown.
     whole: bool,
-    body: ProtectedBody<'a>,
+    pub(crate) body: ProtectedBody<'a>,
     /// The content as a parsed MIME entity, when it is one.
-    entity: Option<mailcrane_mime::ParsedMessage>,
+    pub(crate) entity: Option<mailcrane_mime::ParsedMessage>,
 }
 
-enum ProtectedBody<'a> {
+pub(crate) enum ProtectedBody<'a> {
     /// Nothing decrypted (only signed, not decrypted, or its protection couldn't be read): the
     /// stored message, as usual. Nothing in it was decrypted, so there's nothing for unprotected
     /// parts to exfiltrate, and ciphertext the app can't open stays there to copy elsewhere.
@@ -1073,7 +1074,7 @@ enum ProtectedBody<'a> {
 }
 
 impl<'a> Protected<'a> {
-    fn of(opened: Option<&'a pgp::Opened>) -> Self {
+    pub(crate) fn of(opened: Option<&'a pgp::Opened>) -> Self {
         let Some(opened) = opened else {
             return Self {
                 decrypted: false,
@@ -1389,11 +1390,11 @@ impl DecryptedEntity {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mailcrane_store::{Flags, NewAccount, NewFolder, NewMessageHeader, Security};
 
-    fn header(folder: FolderId, uid: u32, date: i64) -> NewMessageHeader {
+    pub(crate) fn header(folder: FolderId, uid: u32, date: i64) -> NewMessageHeader {
         NewMessageHeader {
             folder_id: folder,
             uid,
@@ -1419,7 +1420,7 @@ mod tests {
 
     /// A database with one account and one folder; returns its path and the
     /// folder. The file is removed when the guard drops.
-    fn setup() -> (tempfile::TempDir, String, FolderId) {
+    pub(crate) fn setup() -> (tempfile::TempDir, String, FolderId) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("m.db").to_string_lossy().into_owned();
         let store = Store::open(&path).expect("store");
@@ -1598,12 +1599,12 @@ mod tests {
 
     /// Stores `raw` as the body of a new message in `folder`, with the
     /// attachment metadata `parse_message` finds, as `fetch_body` does.
-    fn with_body(path: &str, folder: FolderId, uid: u32, raw: &[u8]) -> i64 {
+    pub(crate) fn with_body(path: &str, folder: FolderId, uid: u32, raw: &[u8]) -> i64 {
         with_header_and_body(path, &header(folder, uid, 1_000), raw)
     }
 
     /// [`with_body`] with a header row of the caller's.
-    fn with_header_and_body(path: &str, row: &NewMessageHeader, raw: &[u8]) -> i64 {
+    pub(crate) fn with_header_and_body(path: &str, row: &NewMessageHeader, raw: &[u8]) -> i64 {
         let store = Store::open(path).expect("store");
         let id = store.upsert_message_header(row).expect("insert");
         let Ok(parsed) = parse_message(raw) else {
@@ -1638,7 +1639,7 @@ mod tests {
         id.0
     }
 
-    fn fixture(dir: &str, name: &str) -> Vec<u8> {
+    pub(crate) fn fixture(dir: &str, name: &str) -> Vec<u8> {
         let path = format!(
             "{}/../../../tests/fixtures/{dir}/{name}",
             env!("CARGO_MANIFEST_DIR")
@@ -1646,7 +1647,7 @@ mod tests {
         std::fs::read(path).expect("fixture")
     }
 
-    fn html_message(html: &str) -> Vec<u8> {
+    pub(crate) fn html_message(html: &str) -> Vec<u8> {
         format!(
             "From: Ana <ana@example.org>\r\nTo: Bob <bob@example.com>\r\n\
              Cc: Cy <cy@example.net>\r\nSubject: Hi\r\nMIME-Version: 1.0\r\n\

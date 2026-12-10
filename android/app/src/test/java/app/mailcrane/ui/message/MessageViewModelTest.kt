@@ -22,9 +22,11 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageCore
 import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.PrintLabels
 import app.mailcrane.core.Priority
 import app.mailcrane.core.SenderCheck
 import app.mailcrane.core.SenderTrustChanges
+import app.mailcrane.core.ShareText
 import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.SnoozeInfo
 import app.mailcrane.core.SyncErrorKind
@@ -50,6 +52,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -128,6 +131,8 @@ private fun html(
     links = HTML_LINKS,
 )
 
+private val LABELS = PrintLabels("Subject", "From", "To", "Cc", "Date", "2 Mar 2026, 10:00")
+
 private val HTML_LINKS = listOf(LinkText("https://example.net/login", "https://example.com/login"))
 
 private class FakeMessageCore(
@@ -192,6 +197,9 @@ private class FakeMessageCore(
     /** When set, the inline images read fails with this. */
     var inlineFailure: SyncErrorKind? = null
 
+    /** A trusted sender's images load without the tap (#555): what the core reports. */
+    var imagesAllowed = false
+
     /** The sender check's verdict to report, or null for no chip (M5-08). */
     var verdict: AuthVerdict? = null
 
@@ -226,7 +234,7 @@ private class FakeMessageCore(
                     dmarcDomain = null,
                 )
             }
-        return detail(body, seen).copy(senderCheck = check, accountId = accountId)
+        return detail(body, seen).copy(senderCheck = check, imagesAllowed = imagesAllowed, accountId = accountId)
     }
 
     override suspend fun fetchBody(messageId: Long) {
@@ -289,6 +297,35 @@ private class FakeMessageCore(
         duringInlineRead()
         inlineFailure?.let { throw SyncFailure.Failed(it) }
         return parts[messageId]
+    }
+
+    /** What Share asks the core for, and what it answers (#1407); null as for a body not downloaded. */
+    var shared: ShareText? = ShareText("Hi", "Hello")
+    var printed: String? = "<html>print</html>"
+    var sharePrintFailure: SyncErrorKind? = null
+
+    override suspend fun shareText(messageId: Long): ShareText? {
+        calls += "share($messageId)"
+        sharePrintGate?.await()
+        sharePrintFailure?.let { throw SyncFailure.Failed(it) }
+        return shared
+    }
+
+    var printLabels: PrintLabels? = null
+
+    /** Holds Share and Print in the core until completed, for the double-tap test. */
+    var sharePrintGate: CompletableDeferred<Unit>? = null
+
+    override suspend fun printDocument(
+        messageId: Long,
+        allowRemote: Boolean,
+        labels: PrintLabels,
+    ): String? {
+        calls += "print($messageId, remote=$allowRemote)"
+        printLabels = labels
+        sharePrintGate?.await()
+        sharePrintFailure?.let { throw SyncFailure.Failed(it) }
+        return printed
     }
 
     override fun inlinePart(
@@ -1074,6 +1111,374 @@ class MessageViewModelTest {
             vm.openPreviewedLink()
             assertNull(vm.linkPreview.value)
             assertEquals(MessageEffect.OpenLink("https://example.com/a"), vm.effects.first())
+        }
+
+    /** #1407: Share hands the core's subject and text to the screen, as they are. */
+    @Test
+    fun shareSendsTheCoresSubjectAndText() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.share()
+            assertEquals("share($ID)", core.calls.last())
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+        }
+
+    /** #1407: Print asks for the document with the reader's own remote choice, and names the job after the subject. */
+    @Test
+    fun printUsesTheReadersRemoteChoice() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            assertEquals("print($ID, remote=false)", core.calls.last())
+            assertEquals(LABELS, core.printLabels)
+            assertEquals(
+                MessageEffect.Print("<html>print</html>", "Hi", false, ID, null),
+                (vm.effects.first() as MessageEffect.Print).copy(generation = 0),
+            )
+
+            vm.loadRemoteImages()
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            assertEquals("print($ID, remote=true)", core.calls.last())
+            assertEquals(
+                MessageEffect.Print("<html>print</html>", "Hi", true, ID, null),
+                (vm.effects.first() as MessageEffect.Print).copy(generation = 0),
+            )
+        }
+
+    /**
+     * #1407 review: a trusted sender's images show in the reader without the tap, and the core puts them in the print
+     * document, so the print's web view loads them too.
+     */
+    @Test
+    fun printLoadsATrustedSendersImages() =
+        runTest {
+            val core = FakeMessageCore()
+            core.imagesAllowed = true
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            assertEquals("print($ID, remote=false)", core.calls.last())
+            assertTrue((vm.effects.first() as MessageEffect.Print).allowRemote)
+        }
+
+    /**
+     * #1407 review: the print's `cid:` images come from the parts read when Print was tapped, so they still answer
+     * once the message is closed; a part left out for its size is read alone while the message is open.
+     */
+    @Test
+    fun printInlinePartsOutliveTheOpenMessage() =
+        runTest {
+            val logo = InlinePart("image/png", byteArrayOf(1))
+            val big = InlinePart("image/png", byteArrayOf(2))
+            val core = FakeMessageCore()
+            core.parts[ID] = mapOf("logo" to logo, "big" to null)
+            core.large[ID] = mapOf("big" to big)
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            assertEquals(big, vm.printInlinePart(print, "big"))
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertEquals(logo, vm.printInlinePart(print, "logo"))
+            assertNull(vm.printInlinePart(print, "other"))
+        }
+
+    /**
+     * #1407 review: once the message is closed, a part left out for its size isn't read alone: for an OpenPGP message
+     * that would decrypt it again and keep it open with no view showing it (#1514).
+     */
+    @Test
+    fun printReadsNoLeftOutPartOnceClosed() =
+        runTest {
+            val core = FakeMessageCore()
+            core.parts[ID] = mapOf("big" to null)
+            core.large[ID] = mapOf("big" to InlinePart("image/png", byteArrayOf(2)))
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.printInlinePart(print, "big"))
+            assertTrue("nothing read alone after the close", core.singleReads.isEmpty())
+        }
+
+    /** #1407 review: when reading the parts failed, each image is read alone, but only while the message is open. */
+    @Test
+    fun printReadsEachImageAloneWhenThePartsReadFailed() =
+        runTest {
+            val logo = InlinePart("image/png", byteArrayOf(1))
+            val core = FakeMessageCore()
+            core.large[ID] = mapOf("logo" to logo)
+            core.inlineFailure = SyncErrorKind.STORAGE
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            assertNull(print.inlineParts)
+            assertEquals(logo, vm.printInlinePart(print, "logo"))
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.printInlinePart(print, "logo"))
+            assertEquals(listOf("logo"), core.singleReads.toList())
+        }
+
+    /** #1407 review: a Share or Print the core answers after the reader was left for good doesn't pop up later. */
+    @Test
+    fun aLateShareOrPrintAfterLeavingIsDropped() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            // Leaving frees Share, so Print takes a tap while Share's read is still out (one at a time, PR #1789).
+            vm.share()
+            vm.onHidden()
+            vm.print(LABELS)
+            vm.onHidden()
+            core.shared = ShareText("Late", "late")
+            core.printed = "<html>late</html>"
+            gate.complete(Unit)
+            // The next visit's taps work, and show their own answers, not the late ones.
+            core.sharePrintGate = null
+            core.shared = ShareText("Hi", "Hello")
+            core.printed = "<html>next</html>"
+            assertTrue(
+                "nothing late was shown",
+                vm.effects.items.value
+                    .isEmpty(),
+            )
+            assertTrue("the late print read no images", core.inlineReads.isEmpty())
+            vm.share()
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            assertEquals("<html>next</html>", (vm.effects.first() as MessageEffect.Print).document)
+        }
+
+    /** #1407 review: leaving while the core reads frees Share and Print at once, so the next visit's tap works. */
+    @Test
+    fun leavingFreesShareAndPrintForTheNextVisit() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.onHidden()
+            vm.print(LABELS)
+            vm.onHidden()
+            core.sharePrintGate = null
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            assertEquals(2, core.calls.count { it.startsWith("print(") })
+            gate.complete(Unit)
+        }
+
+    /** #1407 review: a rotation keeps the message open, so a left-out image is still read alone for the print. */
+    @Test
+    fun printReadsALeftOutPartAfterARotation() =
+        runTest {
+            val big = InlinePart("image/png", byteArrayOf(2))
+            val core = FakeMessageCore()
+            core.parts[ID] = mapOf("big" to null)
+            core.large[ID] = mapOf("big" to big)
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.onHidden(leftForGood = false)
+            vm.closeDecryptedAttachments(keepOpened = true, release = {}, delete = {})
+            vm.onShown()
+            assertEquals(big, vm.printInlinePart(print, "big"))
+        }
+
+    /** #1407 review: a rotation isn't leaving: the answer still shows. */
+    @Test
+    fun aShareAnsweredAcrossARotationStillShows() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.onHidden(leftForGood = false)
+            gate.complete(Unit)
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+        }
+
+    /**
+     * #1407 review: a second tap while the core reads opens no second sheet or print job, and no Print while Share
+     * reads (or the reverse): one sheet at a time (#1407 QA, PR #1789).
+     */
+    @Test
+    fun aSecondTapWhileBusyDoesNothing() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.share()
+            vm.print(LABELS)
+            vm.print(LABELS)
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
+            assertEquals(0, core.calls.count { it.startsWith("print(") })
+            gate.complete(Unit)
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            // Back from the sheet: Print takes a tap, and Share waits for it.
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            vm.share()
+            assertEquals(1, core.calls.count { it.startsWith("print(") })
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
+            assertTrue(vm.effects.first() is MessageEffect.Print)
+            vm.backFromTheSheet()
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
+    /**
+     * #1407 QA case 10: a second quick tap, landing after the core answered but while the sheet or print dialog
+     * opens, makes no second request: one tap, one sheet, one Back. That holds for a tap on Print too, which sits under
+     * Share in More and takes a quick second tap as the menu fades (PR #1789 QA: Print opened over the chooser). The
+     * screen frees them when it's back in front.
+     */
+    @Test
+    fun twoQuickTapsMakeOneRequest() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.share()
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            vm.share()
+            vm.print(LABELS)
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
+            assertEquals("no Print over the share sheet", 0, core.calls.count { it.startsWith("print(") })
+            assertTrue(
+                "no second sheet or dialog",
+                vm.effects.items.value
+                    .isEmpty(),
+            )
+
+            vm.backFromTheSheet()
+            vm.print(LABELS)
+            assertTrue(vm.effects.first() is MessageEffect.Print)
+            vm.print(LABELS)
+            vm.share()
+            assertEquals(1, core.calls.count { it.startsWith("print(") })
+            assertEquals("no share sheet over the print dialog", 1, core.calls.count { it.startsWith("share(") })
+            assertTrue(
+                vm.effects.items.value
+                    .isEmpty(),
+            )
+
+            vm.backFromTheSheet()
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
+    /**
+     * #1407 QA review: the screen coming back while the core still reads (a rotation, an unlock, back from Home), or
+     * before the sheet it was handed has covered it, frees nothing: only a sheet it went behind does.
+     */
+    @Test
+    fun comingBackFreesOnlyASheetTheScreenWentBehind() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val core = FakeMessageCore().apply { sharePrintGate = gate }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.backFromTheSheet()
+            vm.share()
+            assertEquals("still reading", 1, core.calls.count { it.startsWith("share(") })
+            gate.complete(Unit)
+            assertEquals(MessageEffect.Share("Hi", "Hello"), vm.effects.first())
+            // Handed to the screen, the sheet not up yet: a resume alone frees nothing.
+            vm.onScreenResumed()
+            vm.share()
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
+            vm.backFromTheSheet()
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+        }
+
+    /** #1407 QA review: a sheet or print that couldn't open takes a tap again, on either action. */
+    @Test
+    fun aSheetThatCouldNotOpenFreesOnlyItsOwnAction() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.effects.first()
+            vm.shareNotOpened()
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.share()
+            assertEquals("print held", 1, core.calls.count { it.startsWith("share(") })
+            // Share's late failure frees nothing Print holds.
+            vm.shareNotOpened()
+            vm.share()
+            assertEquals(1, core.calls.count { it.startsWith("share(") })
+            vm.printNotStarted(print)
+            vm.share()
+            assertEquals(2, core.calls.count { it.startsWith("share(") })
+            assertEquals(1, core.calls.count { it.startsWith("print(") })
+        }
+
+    /**
+     * PR #1789 self-review: a print from a visit that was left, failing late, frees nothing the next visit's Print holds,
+     * so no share sheet or second print opens over it.
+     */
+    @Test
+    fun aLateFailedPrintFromALeftVisitKeepsTheNewHold() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.print(LABELS)
+            val old = vm.effects.first() as MessageEffect.Print
+            vm.onHidden()
+            val gate = CompletableDeferred<Unit>()
+            core.sharePrintGate = gate
+            vm.print(LABELS)
+            vm.printNotStarted(old)
+            vm.share()
+            vm.print(LABELS)
+            assertEquals(0, core.calls.count { it.startsWith("share(") })
+            assertEquals(2, core.calls.count { it.startsWith("print(") })
+            gate.complete(Unit)
+        }
+
+    /** #1407 review: a print whose page loads after the reader was left for good opens no dialog; a rotation does. */
+    @Test
+    fun aPrintIsNoLongerWantedOnceTheReaderIsLeft() =
+        runTest {
+            val vm = messageViewModel(FakeMessageCore())
+            vm.print(LABELS)
+            val print = vm.effects.first() as MessageEffect.Print
+            vm.onHidden(leftForGood = false)
+            vm.onShown()
+            assertTrue(vm.printStillWanted(print))
+            vm.onHidden()
+            assertFalse(vm.printStillWanted(print))
+        }
+
+    /** #1407: nothing to share or print (body gone, or the core fails): nothing opens, nothing crashes. */
+    @Test
+    fun shareAndPrintDoNothingWithoutABody() =
+        runTest {
+            val core =
+                FakeMessageCore().apply {
+                    shared = null
+                    printed = null
+                }
+            val vm = messageViewModel(core)
+            vm.share()
+            vm.print(LABELS)
+            core.shared = ShareText("Hi", "Hello")
+            core.printed = "<html>print</html>"
+            core.sharePrintFailure = SyncErrorKind.STORAGE
+            vm.share()
+            vm.print(LABELS)
+            assertTrue(
+                vm.effects.items.value
+                    .isEmpty(),
+            )
         }
 
     @Test
@@ -2207,4 +2612,10 @@ class MessageViewModelTest {
             vm.openAttachment(attachment(), cache)
             assertTrue(vm.pendingOpen.value != null || openedFiles(vm).isNotEmpty())
         }
+}
+
+/** The screen went behind the share sheet or print dialog it opened, and came back (#1407 QA). */
+private fun MessageViewModel.backFromTheSheet() {
+    onScreenPaused()
+    onScreenResumed()
 }

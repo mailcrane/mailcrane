@@ -113,6 +113,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -123,6 +124,7 @@ import app.mailcrane.core.InlinePart
 import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.PrintLabels
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
@@ -202,6 +204,12 @@ fun MessageScreen(
     val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
     val composeTo by rememberUpdatedState(onComposeTo)
     val open = state as? MessageState.Ready
+    // Share and Print need the body (#1407).
+    val downloaded = open != null && open.message.body !is MessageBody.NotDownloaded
+    // Back from the share sheet or the print dialog (#1407 QA): Share and Print take a tap again. Until then a second
+    // quick tap, landing while the sheet opens, opens no second one.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { viewModel.onScreenPaused() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.onScreenResumed() }
     // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
     LaunchedEffect(open?.message?.id, unsubscribeSent) {
         open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
@@ -290,6 +298,26 @@ fun MessageScreen(
                     resources.getString(
                         if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed,
                     ),
+                )
+            is MessageEffect.Share ->
+                if (!shareMessage(
+                        context,
+                        effect.subject,
+                        effect.text,
+                        resources.getString(R.string.message_share_chooser),
+                    )
+                ) {
+                    viewModel.shareNotOpened()
+                }
+            is MessageEffect.Print ->
+                printMessage(
+                    context = context,
+                    document = effect.document,
+                    jobName = printJobName(effect.subject, resources.getString(R.string.message_print_untitled)),
+                    allowRemote = effect.allowRemote,
+                    inlinePart = { contentId -> viewModel.printInlinePart(effect, contentId) },
+                    onNotStarted = { viewModel.printNotStarted(effect) },
+                    stillWanted = { viewModel.printStillWanted(effect) },
                 )
         }
     }
@@ -404,6 +432,12 @@ fun MessageScreen(
                 onMove = viewModel::moveTo,
                 onSnooze = { snoozing = true },
                 onColourFlags = { colouring = true },
+                // Share and Print need the body (#1407): hidden until it's downloaded.
+                onShare = viewModel::share.takeIf { downloaded },
+                onPrint =
+                    open?.takeIf { downloaded }?.let { ready ->
+                        { viewModel.print(printLabels(resources, ready.message.date)) }
+                    },
                 onCreateRule =
                     onCreateRule?.let { create ->
                         {
@@ -1317,6 +1351,28 @@ internal fun openLink(
         // No app can open it; nothing to do.
     }
 }
+
+/**
+ * The print header's words in the app's language, and the message's [date] in the device's zone and locale (#1407
+ * review): the core only lays them out.
+ */
+internal fun printLabels(
+    resources: Resources,
+    date: Long,
+): PrintLabels =
+    PrintLabels(
+        subject = resources.getString(R.string.message_print_subject),
+        from = resources.getString(R.string.message_print_from),
+        to = resources.getString(R.string.message_print_to),
+        cc = resources.getString(R.string.message_print_cc),
+        date = resources.getString(R.string.message_print_date),
+        dateText =
+            if (date <= 0) {
+                ""
+            } else {
+                formatFullDate(date, ZoneId.systemDefault(), resources.configuration.locales[0])
+            },
+    )
 
 /**
  * The full date and time for [epochSeconds] in [zone] and [locale]. Empty for a date outside the
