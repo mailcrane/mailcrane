@@ -120,6 +120,7 @@ class ParagraphDirectionTest {
         val result = layout("message-plain")
         // Laid out across the full width, its one line sits in the right half (#1859 QA, row 1).
         assertTrue(result.getLineLeft(0) > result.size.width / 2f)
+        assertEquals(result.size.width.toFloat(), result.getLineRight(0), 1f)
     }
 
     @Test
