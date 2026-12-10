@@ -2,7 +2,6 @@ package app.mailcrane.ui.message
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -30,6 +29,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -106,29 +106,58 @@ fun SafeWebView(
     }
     // New HTML loads into the same view (the `tag` check below); only a dead renderer makes a new one.
     key(generation) {
-        // The drawn content height, once known. Compose sizes the view to it, so the lazy list measures the row
-        // again; the web view's own requestLayout only re-lays out its Android holder (#1383 QA, row 16). Saved, so
-        // a card scrolled away and back starts at its height rather than growing again under the rows below it
-        // (#1612 QA); a new document, or a new width or text size (a rotation), starts afresh: the height it saved
-        // would never shrink to the page's new one.
+        // The web view takes its page's height itself (#1612 QA, root fix): it's measured WRAP_CONTENT, never at a
+        // fixed height, so Chromium lays the page out against a zero-height viewport (a `100vh` or `height: 100%`
+        // page can't grow with the view) and measures it at its content's height, which can shrink as well as grow.
+        // When that changes, its requestLayout reaches Compose, which measures the row again. The last height is
+        // saved only as a placeholder: a card scrolled away and back, or loaded again, starts at the height it had
+        // instead of growing under the rows below it, until its page is drawn (#1612 QA). A new document, or a new
+        // width or text size (a rotation), has none.
         val width = LocalConfiguration.current.screenWidthDp
-        val contentHeight = rememberSaveable(html, width, fontScale) { mutableIntStateOf(0) }
-        val currentHeight by rememberUpdatedState(contentHeight)
+        val lastHeight = rememberSaveable(html, width, fontScale) { mutableIntStateOf(0) }
+        val placeholder = remember(html, width, fontScale) { mutableIntStateOf(0) }
+        val onHeight by rememberUpdatedState { px: Int ->
+            // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
+            // page is drawn comes back at its whole height, not that partial one (#1612 self-review).
+            if (px >= placeholder.intValue) {
+                lastHeight.intValue = px
+                placeholder.intValue = 0
+            }
+        }
+        val onPageShown by rememberUpdatedState { placeholder.intValue = 0 }
         AndroidView(
-            modifier = modifier.contentHeight { contentHeight.intValue },
+            modifier = modifier.atLeast { placeholder.intValue },
             factory = { context ->
-                ContentHeightWebView(context) { currentHeight.intValue = it }.apply {
+                MessageWebView(context) { onHeight(it) }.apply {
                     fitToWidth(this)
                     layoutParams =
                         ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     // Mail is designed for a white page, whatever the app theme.
                     setBackgroundColor(Color.WHITE)
                     webViewClient =
-                        SafeWebViewClient(
+                        object : SafeWebViewClient(
                             inlinePart = { currentInlinePart(it) },
                             onOpenLink = { currentOpenLink(it) },
                             onRenderGone = { _, crashed -> onGone(crashed) },
-                        )
+                        ) {
+                            override fun onPageFinished(
+                                view: WebView,
+                                url: String?,
+                            ) {
+                                super.onPageFinished(view, url)
+                                // Once the finished page is drawn (its pictures loaded), the view's own height is
+                                // the page's: the placeholder goes, even if the page is now shorter.
+                                val document = view.tag
+                                view.postVisualStateCallback(
+                                    0,
+                                    object : WebView.VisualStateCallback() {
+                                        override fun onComplete(requestId: Long) {
+                                            if (view.tag == document) onPageShown()
+                                        }
+                                    },
+                                )
+                            }
+                        }
                 }
             },
             update = { view ->
@@ -145,9 +174,12 @@ fun SafeWebView(
                 val document = html to pageLoad
                 if (view.tag != document) {
                     view.tag = document
-                    // A new document measures itself until it draws (its saved height is 0); the same one, back on
-                    // screen in a new view, starts at the height it had.
-                    view.loaded(knownHeight = contentHeight.intValue)
+                    // The same document, back on screen in a new view or loaded again, holds the height it had
+                    // until it's drawn; a new one has none (0).
+                    placeholder.intValue = lastHeight.intValue
+                    // A new document (nothing saved for it yet) has its height told at the next layout, even if it
+                    // takes the old page's (#1612 self-review). The same one loaded again keeps its placeholder.
+                    if (lastHeight.intValue == 0) view.reportAgain()
                     // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
                     view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                 }
@@ -190,111 +222,67 @@ private fun RenderGoneNotice(
     }
 }
 
-/** Measures at [height] px once it's known (above 0), within the incoming constraints; until then as it would. */
-private fun Modifier.contentHeight(height: () -> Int): Modifier =
+/** At least [minHeight] px tall (while above 0), within the incoming constraints; otherwise as it measures. */
+private fun Modifier.atLeast(minHeight: () -> Int): Modifier =
     layout { measurable, constraints ->
-        val known = height()
-        val placeable =
-            if (known > 0) {
-                val h = known.coerceIn(constraints.minHeight, constraints.maxHeight)
-                measurable.measure(constraints.copy(minHeight = h, maxHeight = h))
-            } else {
-                measurable.measure(constraints)
-            }
-        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+        val placeable = measurable.measure(constraints)
+        val height = maxOf(placeable.height, minHeight().coerceIn(constraints.minHeight, constraints.maxHeight))
+        layout(placeable.width, height) { placeable.place(0, 0) }
     }
 
 /**
- * A web view that reports its drawn content height to [onContentHeight] whenever it differs from the view's
- * height (#1383 QA): the HTML, its pictures and its fonts settle after the first measure, and in a lazy list the
- * row would otherwise keep the first height, cutting the message off or drawing it over the rows below. Reports
- * once per content height. A page sized to the view (a `height: 100%` table, `100vh`) draws the view's height plus
- * its own content at every layout, without ever drawing at the view's height: two overhangs in a row of the same
- * size, with no settled draw between them, size the view to that overhang, its own content, and [MAX_ASKS] is the
- * backstop. Pictures loading one by one settle at the view's height between steps, so they keep being reported
- * (#1383 self-review, #1612 review and QA).
+ * A message web view that tells [onHeight] its height whenever a layout gives it a new one (#1612 QA): measured
+ * WRAP_CONTENT, that is its page's content height.
  */
-internal class ContentHeightWebView(
+internal class MessageWebView(
     context: Context,
-    private val onContentHeight: (Int) -> Unit,
+    private val onHeight: (Int) -> Unit,
 ) : WebView(context) {
-    private var askedFor = -1
-    private var asks = 0
-    private var lastOverhang = 0
-    private var lastViewHeight = -1
-    private var floor = 0
+    /** The height last told to onHeight, in px. */
+    private var reported = 0
 
     /**
-     * A new document: its heights are asked for afresh. [knownHeight] is the height it had in an earlier view (0 if
-     * none), which the view starts at: until the page settles, a smaller draw (pictures not loaded yet) never shrinks
-     * it, and a page that grows with the view, drawing twice it, stays there (#1612 self-review).
-     */
-    fun loaded(knownHeight: Int = 0) {
-        askedFor = if (knownHeight > 0) knownHeight else -1
-        asks = 0
-        // As if it had drawn at that height in a view of none: the overhang a page that grows with the view repeats.
-        lastOverhang = knownHeight
-        lastViewHeight = if (knownHeight > 0) 0 else -1
-        floor = knownHeight
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        if (reportsDraws) drew(computeVerticalScrollRange())
-    }
-
-    /**
-     * The page drew at [content] px tall in a view [viewHeight] px tall. Separate from [onDraw] so a test can stand
-     * in for the renderer (and for the view layout Robolectric doesn't run).
+     * Stands in for the renderer's content height in a test (Robolectric has none); -1 measures as a web view does.
+     * Setting it lays the view out again, as the renderer does when its page's height changes.
      */
     @VisibleForTesting
-    internal fun drew(
-        content: Int,
-        viewHeight: Int = height,
-    ) {
-        if (content == viewHeight) {
-            // Back at a known height: the page fits it (a renderer never reports less than the view) until its
-            // pictures load, and it is still the page it was then (#1612 self-review).
-            if (floor > 0) return
-            // Settled at the view's height: a page sized to the view never does, so later equal steps (pictures
-            // of the same height loading one by one) are growth, not that loop (#1612 review).
-            lastOverhang = 0
-            lastViewHeight = viewHeight
-            return
+    internal var contentHeightForTest = -1
+        set(value) {
+            field = value
+            requestLayout()
         }
-        // Smaller than a known height (before layout): never shrinks the card it comes back as.
-        if (content < floor) return
-        floor = 0
-        val overhang = content - viewHeight
-        // The same draw again in the same view (a caret, a GIF frame, or a draw before the resize lands): nothing
-        // new, whatever it was asked for then stands (#1612 self-review).
-        if (overhang == lastOverhang && viewHeight == lastViewHeight) return
-        // The view grew and the page with it, by the same overhang again, with no settled draw between: the page
-        // draws the view's height plus this much, so this much is its own content (#1612 QA: 593 px cards had grown
-        // to 1779).
-        val grows = overhang > 0 && overhang == lastOverhang
-        val wanted = if (grows) overhang else content
-        lastOverhang = overhang
-        lastViewHeight = viewHeight
-        if (wanted == askedFor || asks >= MAX_ASKS) return
-        askedFor = wanted
-        asks++
-        // After the draw, not on a view already scrolled away and released (destroyed), and not into a document
-        // loaded since.
-        val document = tag
-        post { if (isAttachedToWindow && tag == document) onContentHeight(wanted) }
+
+    /** The next layout tells [onHeight] its height, even if unchanged (a new document of the same height). */
+    fun reportAgain() {
+        reported = 0
+        requestLayout()
     }
 
-    internal companion object {
-        private const val MAX_ASKS = 32
+    override fun onMeasure(
+        widthMeasureSpec: Int,
+        heightMeasureSpec: Int,
+    ) {
+        val stand = contentHeightForTest
+        if (stand < 0) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        } else {
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), resolveSize(stand, heightMeasureSpec))
+        }
+    }
 
-        /**
-         * Off in a test that stands in for the renderer: Robolectric's own draws report the view's height, which
-         * would read as a settled page after every draw the test makes.
-         */
-        @VisibleForTesting
-        @Volatile
-        var reportsDraws = true
+    override fun onLayout(
+        changed: Boolean,
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int,
+    ) {
+        super.onLayout(changed, l, t, r, b)
+        val height = b - t
+        if (height > 0 && height != reported) {
+            reported = height
+            onHeight(height)
+        }
     }
 }
 

@@ -241,7 +241,7 @@ class ConversationViewModel
 
         private val _revealedFolds = MutableStateFlow<Set<Long>>(emptySet())
 
-        /** The folds opened into their rows (#1383), by the id of each fold's first message. */
+        /** The folds opened into their rows (#1383), by the ids of every message in each. */
         val revealedFolds: StateFlow<Set<Long>> = _revealedFolds.asStateFlow()
 
         // Whether a read has set the messages expanded at open (#1383).
@@ -274,8 +274,10 @@ class ConversationViewModel
         private val follows = HashMap<Long, Pair<Long, Long>>()
 
         // Main thread only: the rows each held message keeps away, by its id: its own and, for a copy a card followed
-        // it to, the original's row the swipe was on.
-        private val holds = HashMap<Long, Set<Long>>()
+        // it to, the original's row the swipe was on. Each hold has its own number: a second action on the same message
+        // while the first one's row waits to drop is never let go by the first (#1612 self-review).
+        private val holds = HashMap<Long, Pair<Set<Long>, Long>>()
+        private var holdNumber = 0L
 
         // Main thread only: the expanded cards composed now. A rotation keeps them, so it never reads them again.
         private val cardsOn = HashSet<Long>()
@@ -400,7 +402,7 @@ class ConversationViewModel
         // Already in Archive (or Gmail's All Mail) is the core's to say (#579): runSwipeAction shows it.
         // Its row is held while it runs (#1383 review). The result is the core's call, not the wait after it.
         private fun archive(message: MessageSummary): Deferred<Boolean> {
-            hold(message.id)
+            val held = hold(message.id)
             val archived =
                 run(
                     message.id,
@@ -409,7 +411,7 @@ class ConversationViewModel
                     undoable = true,
                     swipe = SwipeAction.ARCHIVE,
                 )
-            viewModelScope.launch { letGo(message.id, archived.await()) }
+            viewModelScope.launch { letGo(message.id, archived.await(), held) }
             return archived
         }
 
@@ -421,14 +423,23 @@ class ConversationViewModel
             cardsOn -= id
         }
 
-        private fun hold(id: Long) {
+        /** Holds [id]'s rows away; returns this hold's number, for [letGo]. */
+        private fun hold(id: Long): Long {
             val rows = follows.filterValues { (copy, _) -> copy == id }.keys + id
-            holds[id] = rows
+            val number = ++holdNumber
+            holds[id] = rows to number
             _held.update { it + rows }
+            return number
         }
 
-        private fun release(id: Long) {
-            val rows = holds.remove(id) ?: return
+        /** Gives back [id]'s rows, if its hold is still [number] (any hold when null). */
+        private fun release(
+            id: Long,
+            number: Long? = null,
+        ) {
+            val (rows, current) = holds[id] ?: return
+            if (number != null && number != current) return
+            holds.remove(id)
             _held.update { it - rows }
         }
 
@@ -439,9 +450,11 @@ class ConversationViewModel
         private suspend fun letGo(
             id: Long,
             applied: Boolean,
+            // The hold this action took: by default the one [id] has now, taken before the wait.
+            held: Long? = holds[id]?.second,
         ) {
             if (applied) delay(SWIPE_REMOVE_TIMEOUT_MS)
-            release(id)
+            release(id, held ?: return)
         }
 
         /**
@@ -627,32 +640,48 @@ class ConversationViewModel
             // Whether the core applied it. A launch, not an async: a failure no caller awaits still surfaces.
             val applied = CompletableDeferred<Boolean>()
             viewModelScope.launch {
-                // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
-                val offeredAt = clock.now()
-                val refused = runSwipeAction(core, messageId, action, undoable)
-                if (closed) {
-                    // The screen has gone: the list hears about it, within the Undo window only (#815).
-                    _undo.update { it.copy(inFlight = it.inFlight - 1) }
-                    if (refused != null) {
-                        handOff.notice(refused, accountId, clock.now())
-                    } else if (undoable) {
-                        val offer = UndoOffer(messageId, swipe, offeredAt)
-                        if (undoTimeLeft(offer) > 0) handOff.handToList(offer, accountId)
-                    }
-                    applied.complete(refused == null)
-                    return@launch
+                // Whatever ends it (a throw, a cancel), its caller hears "not applied", so it stops acting and lets
+                // its row go (#1612 self-review); a no-op once completed.
+                try {
+                    applied.complete(runAction(messageId, accountId, action, undoable, swipe))
+                } finally {
+                    applied.complete(false)
                 }
-                _undo.update {
-                    it.copy(
-                        inFlight = it.inFlight - 1,
-                        offer = if (refused == null && undoable) UndoOffer(messageId, swipe, offeredAt) else it.offer,
-                        offerAccount = if (refused == null && undoable) accountId else it.offerAccount,
-                    )
-                }
-                if (refused != null) notices.post(refused)
-                applied.complete(refused == null)
             }
             return applied
+        }
+
+        /** Runs [run]'s action: whether the core applied it. */
+        private suspend fun runAction(
+            messageId: Long,
+            accountId: Long,
+            action: MessageAction,
+            undoable: Boolean,
+            swipe: SwipeAction,
+        ): Boolean {
+            // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
+            val offeredAt = clock.now()
+            val refused = runSwipeAction(core, messageId, action, undoable)
+            if (closed) {
+                // The screen has gone: the list hears about it, within the Undo window only (#815).
+                _undo.update { it.copy(inFlight = it.inFlight - 1) }
+                if (refused != null) {
+                    handOff.notice(refused, accountId, clock.now())
+                } else if (undoable) {
+                    val offer = UndoOffer(messageId, swipe, offeredAt)
+                    if (undoTimeLeft(offer) > 0) handOff.handToList(offer, accountId)
+                }
+                return refused == null
+            }
+            _undo.update {
+                it.copy(
+                    inFlight = it.inFlight - 1,
+                    offer = if (refused == null && undoable) UndoOffer(messageId, swipe, offeredAt) else it.offer,
+                    offerAccount = if (refused == null && undoable) accountId else it.offerAccount,
+                )
+            }
+            if (refused != null) notices.post(refused)
+            return refused == null
         }
 
         /**
