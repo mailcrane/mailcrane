@@ -370,7 +370,8 @@ function Get-PushTime($Pr) {
 $QaStallMinutes = 20
 $UnqueuedMinutes = 10
 # $FindingsOf and $QaFindingsOf (#1822) answer review's or QA's findings on a PR's head (Get-ReviewFindings,
-# Get-QaFindings, or a fixture's), or $null. Each is asked only for a PR it decides: ready, green and not cleared
+# Get-QaFindingsState, or a fixture's), or $null; QA's may answer @{ AnsweredAt } for findings answered without
+# a push, which restarts the QA-STALL clock. Each is asked only for a PR it decides: ready, green and not cleared
 # (review's), or cleared without a QA pass (QA's), so a draft, red, queued or cleared PR costs no call.
 function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null,
         [scriptblock] $FindingsOf = $null, [scriptblock] $QaFindingsOf = $null) {
@@ -447,6 +448,8 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         # $QaOf may answer with the pass's time (Get-QaPass's At, or a fixture's), which UNQUEUED counts from.
         $qa = if ($QaOf) { & $QaOf $pr } else { $null }
         $qaPassed = [bool]$qa
+        # When QA's findings on this head were answered without a push (set below, for a PR waiting on QA).
+        $qaAnsweredAt = $null
         $qaAt = if ($qa -is [datetime]) { $qa.ToUniversalTime() } elseif ($qa -is [hashtable] -and $qa.At) { ([datetime]$qa.At).ToUniversalTime() } else { $null }
         $qaDone = -not $android -or $qaPassed
         $wip = $labels -contains 'wip' -or $labels -contains 'hold'
@@ -463,8 +466,10 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             }
             elseif (-not $qaDone) {
                 # QA's findings on this head (qa-pass.ps1 -Fail): the owner's turn, not QA's, so no QA-STALL.
+                # Answered without a push (findings.ps1 -Qa -Answered): QA's turn again from that time.
                 $findings = if ($QaFindingsOf) { & $QaFindingsOf $pr } else { $null }
-                if ($findings) { 'owner (QA findings)' } else { 'QA' }
+                $answeredAt = if ($findings -is [hashtable] -and $findings.AnsweredAt) { ([datetime]$findings.AnsweredAt).ToUniversalTime() } else { $null }
+                if ($findings -and -not $answeredAt) { 'owner (QA findings)' } else { $qaAnsweredAt = $answeredAt; 'QA' }
             }
             else { 'lead' }
         if ($waiting -eq 'lead') { $flags += 'READY-TO-QUEUE' }
@@ -481,9 +486,10 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         }
 
         # Rule 118 (#946): cleared and green, but QA hasn't passed this head for over $QaStallMinutes minutes,
-        # from whichever came later. Without a known clearance time, the green ci-ok alone starts it.
+        # from whichever came later. Without a known clearance time, the green ci-ok alone starts it. QA findings
+        # answered without a push hand the PR back to QA then, so that time counts too (review of #1837).
         if ($waiting -eq 'QA') {
-            $since = @($clearedAt, $greenAt | Where-Object { $_ }) | Sort-Object | Select-Object -Last 1
+            $since = @($clearedAt, $greenAt, $qaAnsweredAt | Where-Object { $_ }) | Sort-Object | Select-Object -Last 1
             if ($since) {
                 $waited = [int]($At - $since).TotalMinutes
                 if ($waited -gt $QaStallMinutes) { $flags += "QA-STALL ($waited min)" }
@@ -1085,16 +1091,18 @@ $qaOf = if ($Json) {
     { param($pr) Get-QaPass $Repo $pr.headRefOid $account }.GetNewClosure()
 }
 # Review's and QA's findings on the head (#1822): a fixture's findingsAt / findingsAtHead (qaFindingsAt /
-# qaFindingsAtHead), or the fleet account's failure status, asked only for the PRs it decides.
+# qaFindingsAtHead, or qaFindingsAnsweredAt for QA's answered without a push), or the fleet account's
+# statuses, asked only for the PRs it decides.
 $findingsOf = if ($Json) {
     { param($pr) if ($pr.findingsAt) { @{ At = [datetime]$pr.findingsAt; Description = "$($pr.findingsDescription)" } } else { [bool]$pr.findingsAtHead } }
 } else {
     { param($pr) Get-ReviewFindings $Repo $pr.headRefOid $account }.GetNewClosure()
 }
 $qaFindingsOf = if ($Json) {
-    { param($pr) if ($pr.qaFindingsAt) { @{ At = [datetime]$pr.qaFindingsAt; Description = "$($pr.qaFindingsDescription)" } } else { [bool]$pr.qaFindingsAtHead } }
+    { param($pr) if ($pr.qaFindingsAt) { @{ At = [datetime]$pr.qaFindingsAt; Description = "$($pr.qaFindingsDescription)" } }
+        elseif ($pr.qaFindingsAnsweredAt) { @{ AnsweredAt = [datetime]$pr.qaFindingsAnsweredAt } } else { [bool]$pr.qaFindingsAtHead } }
 } else {
-    { param($pr) Get-QaFindings $Repo $pr.headRefOid $account }.GetNewClosure()
+    { param($pr) Get-QaFindingsState $Repo $pr.headRefOid $account }.GetNewClosure()
 }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf
 $flagged = @($rows | Where-Object { $_.Flags })

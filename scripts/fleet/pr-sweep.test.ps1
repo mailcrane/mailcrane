@@ -861,6 +861,15 @@ Check ((QRow 1911).Waiting -eq 'owner (QA findings)' -and "$((QRow 1911).Flags)"
 Check ((QRow 1912).Waiting -eq 'QA' -and "$((QRow 1912).Flags)" -match 'QA-STALL') "a new head after QA's findings waits on QA again, and stalls (got '$((QRow 1912).Waiting)', '$((QRow 1912).Flags)')"
 Check ((QRow 1913).Waiting -eq 'lead' -and (QRow 1914).Waiting -eq 'lead') 'a QA pass, or no android/ files, goes to the lead'
 Check (($qr.Asked -join ',') -eq 'qa:1911,qa:1912') "QA's findings are asked only for PRs waiting on QA (got '$($qr.Asked -join ',')')"
+# QA's findings answered without a push (findings.ps1 -Qa -Answered, review of #1837): back to QA, and the
+# QA-STALL clock starts when they were answered, not at the clearance.
+$qaAnswered = { param($pr) if ($pr.number -eq 1915) { @{ AnsweredAt = $now.AddMinutes(-5) } } else { @{ AnsweredAt = $now.AddMinutes(-90) } } }
+$ar = Find-Rows @(
+    (New-Pr 1915 -Head $oldHead -Cleared $true -ClearedAt '2026-11-28T15:00:00Z' -Files @('android/app/x.kt')),
+    (New-Pr 1916 -Head $oldHead -Cleared $true -ClearedAt '2026-11-28T15:00:00Z' -Files @('android/app/x.kt'))) $null $qaAnswered
+function ARow([int] $N) { $ar.Rows | Where-Object { $_.PR -eq $N } }
+Check ((ARow 1915).Waiting -eq 'QA' -and "$((ARow 1915).Flags)" -notmatch 'QA-STALL') "QA findings answered 5 minutes ago: QA, no QA-STALL (got '$((ARow 1915).Waiting)', '$((ARow 1915).Flags)')"
+Check ((ARow 1916).Waiting -eq 'QA' -and "$((ARow 1916).Flags)" -match 'QA-STALL') "QA findings answered 90 minutes ago: QA, and it stalls (got '$((ARow 1916).Waiting)', '$((ARow 1916).Flags)')"
 
 # The owner is busy with findings on its PR, and QA isn't counted busy for a PR with QA findings.
 $findData = @{

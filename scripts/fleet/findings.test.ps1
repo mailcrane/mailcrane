@@ -12,6 +12,8 @@ $script = Join-Path $PSScriptRoot 'findings.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "findings-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $failed = 0
+# The cases set and clear MERGE_FLEET_ACCOUNT in this process: put the caller's back at the end.
+$savedFleetAccount = $env:MERGE_FLEET_ACCOUNT
 function Check([bool] $ok, [string] $what) {
     if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
 }
@@ -149,6 +151,7 @@ Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0) "-Qa -Answered refuses another h
 
 Remove-Item Env:FINDINGS_GH, Env:FAKE_DIR, Env:FAKE_HEAD, Env:FAKE_HEAD2, Env:FAKE_STATE, Env:FAKE_USER, Env:FAKE_CLEARED -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+if ($savedFleetAccount) { $env:MERGE_FLEET_ACCOUNT = $savedFleetAccount } else { Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0

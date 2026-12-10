@@ -11,6 +11,8 @@ $script = Join-Path $PSScriptRoot 'qa-pass.ps1'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "qa-pass-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 $failed = 0
+# The cases set and clear MERGE_FLEET_ACCOUNT in this process: put the caller's back at the end.
+$savedFleetAccount = $env:MERGE_FLEET_ACCOUNT
 function Check([bool] $ok, [string] $what) {
     if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
 }
@@ -199,6 +201,7 @@ $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Files
 Check ($r.Code -eq 0) "a pass doesn't need android/ files (exit $($r.Code)): $($r.Out)"
 
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+if ($savedFleetAccount) { $env:MERGE_FLEET_ACCOUNT = $savedFleetAccount } else { Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0
