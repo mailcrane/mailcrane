@@ -264,16 +264,18 @@ fn bidi_marks_pass_at_setup_and_in_your_name() {
 }
 
 /// A name stored before #1775 may hold an override: it still sends, with
-/// the overrides removed and every other character, marks included, kept.
+/// the overrides removed and every other character, LRM included, kept.
+/// (RLM in a Latin name goes too: see
+/// `a_stored_right_to_left_mark_reaches_from_only_in_a_right_to_left_name`.)
 #[test]
 fn a_stored_override_never_reaches_from() {
     let (store, account) = setup();
     store
-        .set_account_display_name(account, "Bob \u{202E}evil\u{2067}corp\u{2069} \u{200F}x")
+        .set_account_display_name(account, "Bob \u{202E}evil\u{2067}corp\u{2069} \u{200E}x")
         .expect("stored");
     assert_eq!(
         from_of_new_mail(&store, account),
-        named("Bob evilcorp \u{200F}x")
+        named("Bob evilcorp \u{200E}x")
     );
 }
 
@@ -533,7 +535,8 @@ fn saving_an_oauth_account_refuses_an_override_name() {
     assert!(store.list_accounts().expect("list").is_empty());
 }
 
-/// A name of only direction marks and spaces passes setup, as LRM does, but
+/// A name of only LRMs and spaces passes setup (RLM or ALM without a
+/// right-to-left letter is refused before any save), but
 /// every way of adding an account stores it as no name, so the account's
 /// title and From never show a blank name (#1775 review).
 #[test]
@@ -543,7 +546,7 @@ fn every_setup_stores_a_name_of_only_marks_as_no_name() {
     use mailcrane_core::secrets::Secret;
     use mailcrane_testkit::MemorySecretStore;
     let password = Secret::new(b"s3cret-value".to_vec());
-    for marks in ["\u{200E}", " \u{200F} ", "\u{061C}\u{200E}"] {
+    for marks in ["\u{200E}", " \u{200E} ", "\u{200E}\u{200E}"] {
         assert_eq!(validate(&manual_config(marks)), Ok(()), "{marks:?}");
         let secrets = MemorySecretStore::new();
 
