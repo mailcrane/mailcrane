@@ -1274,6 +1274,36 @@ class MessageViewModelTest {
         assertEquals(listOf(Triple(ACCOUNT, TrustKind.DOMAIN, "example.org")), core.trusted)
     }
 
+    /**
+     * #555 review: a trust change while a message is left (its decrypted copy closed) doesn't read it again, which
+     * would decrypt it with nothing showing it (#1514); shown again, it reads afresh with the new trust.
+     */
+    @Test
+    fun aMessageLeftIsNotReadAgainOnATrustChangeUntilShown() {
+        val core = FakeMessageCore()
+        val trust = SenderTrustChanges()
+        val vm = messageViewModel(core = core, trust = trust)
+        vm.onShown()
+        vm.closeDecryptedAttachments(release = {}, delete = {})
+        val before = core.gets.size
+        trust.changed()
+        assertEquals("not read while left", before, core.gets.size)
+        vm.onShown()
+        assertEquals("read again once shown", before + 1, core.gets.size)
+    }
+
+    /** #555 review: with no account id, "Always show images" says it couldn't, rather than doing nothing. */
+    @Test
+    fun trustingWithoutAnAccountSaysSo() =
+        runTest {
+            val core = FakeMessageCore().apply { offer = ImageTrustOffer("ana@example.org", "example.org") }
+            val trust = SenderTrustChanges()
+            val vm = messageViewModel(core = core, trust = trust)
+            vm.trustImages(TrustKind.ADDRESS)
+            assertEquals(MessageEffect.TrustFailed, vm.effects.first())
+            assertEquals(0L, trust.version.value)
+        }
+
     /** #555: a save that fails says so, and the message still asks. */
     @Test
     fun aFailedTrustSaysSoAndStillAsks() =

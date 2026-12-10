@@ -114,6 +114,19 @@ class TrustedImageSendersTest {
         assertTrue(vm.state.value.unreadable)
     }
 
+    /** #555 review: a sender trusted elsewhere shows on the page, and a failed read is tried again then. */
+    @Test
+    fun aTrustChangeElsewhereReadsTheListAgain() {
+        val core = FakeTrustedSenders(listOf(ANA)).apply { listFails = true }
+        val trust = SenderTrustChanges()
+        val vm = TrustedImageSendersViewModel(core, trust, 7)
+        assertTrue(vm.state.value.unreadable)
+        core.listFails = false
+        core.senders += SHOP
+        trust.changed()
+        assertEquals(TrustedImagesState(loaded = true, senders = listOf(ANA, SHOP)), vm.state.value)
+    }
+
     @Test
     fun theAccountPageRemovesAnEntryAndThenShowsTheEmptyState() {
         val core = FakeTrustedSenders(listOf(ANA))

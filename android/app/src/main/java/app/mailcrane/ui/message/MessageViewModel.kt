@@ -512,6 +512,9 @@ class MessageViewModel
 
         /** Reads the shown message again without the loading state, for example after [SenderTrustChanges]. */
         private fun refresh() {
+            // Left (its decrypted copy closed): not read again with nothing showing it, which would decrypt it again
+            // (#1514). [onShown] reads it afresh when it comes back (#555 review).
+            if (inlineClosed) return
             val ready = _state.value as? MessageState.Ready ?: return
             loading?.cancel()
             loading =
@@ -765,7 +768,11 @@ class MessageViewModel
         fun trustImages(kind: TrustKind) {
             val message = (_state.value as? MessageState.Ready)?.message ?: return
             val offer = message.imageTrustOffer ?: return
-            if (message.accountId <= 0) return
+            if (message.accountId <= 0) {
+                // No account to save it for: said, not a menu entry that does nothing (#555 review).
+                effects.post(MessageEffect.TrustFailed)
+                return
+            }
             val value =
                 when (kind) {
                     TrustKind.ADDRESS -> offer.address

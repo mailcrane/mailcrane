@@ -907,7 +907,8 @@ private fun HeaderLine(
  * than dropping under it. The button takes at most [BANNER_BUTTON_SHARE] of the width and wraps its own text
  * past that, so at 2.0 with the menu the label keeps room for whole words (#555 self-review). [offer], when the
  * sender's mail passed authentication (#555), adds a menu after the button with "Always show images from
- * <address>" and "… anyone at <domain>", which call [onTrust]. Needs a bounded width, as every message body has.
+ * <address>" and "… anyone at <domain>", which call [onTrust]. Needs a bounded width, as every message body has,
+ * and a parent that never asks for intrinsic sizes (BoxWithConstraints is a SubcomposeLayout); lifting both is #1886.
  */
 @Composable
 internal fun RemoteImagesBanner(

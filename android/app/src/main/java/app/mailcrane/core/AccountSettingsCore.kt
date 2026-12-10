@@ -66,7 +66,7 @@ interface AccountSettingsCore {
         accountId: Long,
         kind: TrustKind,
         value: String,
-    ) {}
+    ): Unit = throw TrustedImagesFailure.Storage()
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */

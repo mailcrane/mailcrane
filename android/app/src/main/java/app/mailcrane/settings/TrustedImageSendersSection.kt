@@ -39,6 +39,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,6 +76,11 @@ class TrustedImageSendersViewModel
 
         init {
             viewModelScope.launch { read() }
+            viewModelScope.launch {
+                // A sender trusted or removed elsewhere (a message's banner): the page reads the list again, which
+                // also retries a failed read (#555 review).
+                senderTrust.version.drop(1).collect { read() }
+            }
         }
 
         private suspend fun read() {
