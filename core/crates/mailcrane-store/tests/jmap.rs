@@ -80,6 +80,24 @@ fn accounts_know_their_protocol() -> R {
     Ok(())
 }
 
+/// #1194: a JMAP account signs in with its password until told it uses an
+/// API token; the kind is kept, the secret isn't stored here.
+#[test]
+fn jmap_accounts_remember_how_they_sign_in() -> R {
+    let store = Store::open_in_memory()?;
+    let jmap = store.insert_jmap_account(
+        &account("a@example.org"),
+        "https://jmap.example.org/session",
+    )?;
+    assert!(!store.jmap_signs_in_with_token(jmap)?);
+    store.set_jmap_signs_in_with_token(jmap, true)?;
+    assert!(store.jmap_signs_in_with_token(jmap)?);
+    store.set_jmap_signs_in_with_token(jmap, false)?;
+    assert!(!store.jmap_signs_in_with_token(jmap)?);
+    assert!(!store.jmap_signs_in_with_token(AccountId(99))?);
+    Ok(())
+}
+
 #[test]
 fn emails_get_per_folder_numbers_and_updates_keep_the_row() -> R {
     let store = Store::open_in_memory()?;
@@ -376,7 +394,8 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
     {
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "DROP TABLE jmap_identities;
+            "ALTER TABLE accounts DROP COLUMN jmap_bearer;
+             DROP TABLE jmap_identities;
              DROP TABLE jmap_identity_state;
              ALTER TABLE drafts DROP COLUMN identity_id;
              ALTER TABLE drafts DROP COLUMN identity_email;

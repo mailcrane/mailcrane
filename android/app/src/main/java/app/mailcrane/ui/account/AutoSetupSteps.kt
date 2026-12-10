@@ -104,7 +104,8 @@ internal fun EmailStepContent(
 }
 
 /** Refusals the confirm step answers by asking for the password again (#998). */
-private val PASSWORD_REFUSALS = setOf(SetupFailure.AUTH_FAILED, SetupFailure.APP_PASSWORD_REQUIRED)
+private val PASSWORD_REFUSALS =
+    setOf(SetupFailure.AUTH_FAILED, SetupFailure.APP_PASSWORD_REQUIRED, SetupFailure.TOKEN_REQUIRED)
 
 /** Step two: what was found, for the user to confirm before logging in. */
 @Composable
@@ -326,7 +327,7 @@ private fun PasswordField(
     FormField(
         value = state.password,
         onValueChange = actions.onPasswordChange,
-        label = R.string.setup_password,
+        label = passwordLabel(state.jmap),
         error = state.fieldErrors[Field.PASSWORD],
         enabled = enabled,
         keyboardType = KeyboardType.Password,
@@ -340,6 +341,7 @@ private fun PasswordField(
             }
         },
     )
+    if (state.jmap) JmapTokenHint()
 }
 
 @Composable

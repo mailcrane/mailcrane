@@ -101,6 +101,35 @@ impl Store {
         }
     }
 
+    /// Whether the JMAP account signs in with an API token, sent as a
+    /// Bearer token (#1194), rather than its password. `false` for an
+    /// account that isn't there.
+    pub fn jmap_signs_in_with_token(&self, account: AccountId) -> Result<bool, StoreError> {
+        let token: Option<bool> = self
+            .conn
+            .query_row(
+                "SELECT jmap_bearer FROM accounts WHERE id = ?1",
+                params![account.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(token.unwrap_or(false))
+    }
+
+    /// Records how the JMAP account signs in (#1194): `token` for an API
+    /// token, sent as a Bearer token, else its password.
+    pub fn set_jmap_signs_in_with_token(
+        &self,
+        account: AccountId,
+        token: bool,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE accounts SET jmap_bearer = ?2 WHERE id = ?1",
+            params![account.0, token],
+        )?;
+        Ok(())
+    }
+
     /// Records that `folder` is the JMAP mailbox `mailbox_id`.
     pub fn set_jmap_mailbox(&self, folder: FolderId, mailbox_id: &str) -> Result<(), StoreError> {
         self.conn.execute(

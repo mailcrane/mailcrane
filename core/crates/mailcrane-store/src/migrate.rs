@@ -62,6 +62,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0054_search_attachment_names.sql"),
     include_str!("../migrations/0055_jmap_identities.sql"),
     include_str!("../migrations/0056_snooze_notice_ids.sql"),
+    include_str!("../migrations/0057_jmap_bearer.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -371,6 +372,14 @@ mod tests {
             .collect()
     }
 
+    /// The accounts table's CREATE statement without the column 0057
+    /// appends (#1194 review); it must be there to be taken out.
+    fn without_jmap_bearer(sql: &str) -> String {
+        let column = ", jmap_bearer INTEGER NOT NULL DEFAULT 0 CHECK (jmap_bearer IN (0, 1))";
+        assert!(sql.contains(column), "no jmap_bearer column in {sql}");
+        sql.replace(column, "")
+    }
+
     /// A table's CREATE statement without AUTOINCREMENT and the quotes a
     /// rename puts around its name.
     fn normalized(sql: &str) -> String {
@@ -642,8 +651,10 @@ mod tests {
         // later migration changes on purpose is left out of the compare:
         // pending_ops (0031 adds its keyword column, with its own oracle),
         // drafts (0053 adds retired_by_op, #1476), the search index with its
-        // triggers (0054 adds attachment_names, with its own oracle) and
-        // outbox (0055 adds the identity columns, #1661).
+        // triggers (0054 adds attachment_names, with its own oracle),
+        // and outbox (0055 adds the identity columns, #1661). accounts is
+        // compared without the jmap_bearer column 0057 appends (#1194
+        // review).
         run(&mut conn, MIGRATIONS)?;
         assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let after_schema = schema(&conn)?;
@@ -659,6 +670,9 @@ mod tests {
                 .find(|(k, n, _)| k == kind && n == name)
                 .ok_or(format!("{kind} {name} is gone"))?;
             match (kind.as_str(), sql, &after.2) {
+                ("table", Some(b), Some(a)) if name == "accounts" => {
+                    assert_eq!(normalized(&without_jmap_bearer(a)), normalized(b), "{name}");
+                }
                 ("table", Some(b), Some(a)) => assert_eq!(normalized(a), normalized(b), "{name}"),
                 (_, b, a) => assert_eq!(a, b, "{kind} {name}"),
             }

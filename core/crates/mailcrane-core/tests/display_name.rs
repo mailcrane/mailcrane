@@ -500,7 +500,10 @@ fn saving_a_jmap_account_refuses_an_override_name() {
                 server: "jmap.example.org".into(),
                 username: "ann@example.org".into(),
             },
-            "https://jmap.example.org/session",
+            &mailcrane_core::account::jmap::CheckedJmap {
+                session_url: "https://jmap.example.org/session".into(),
+                signs_in_with_token: false,
+            },
             &Secret::new(b"s3cret-value".to_vec()),
         );
         assert_eq!(
@@ -564,7 +567,10 @@ fn every_setup_stores_a_name_of_only_marks_as_no_name() {
                 server: "jmap.example.org".into(),
                 username: "ann@example.org".into(),
             },
-            "https://jmap.example.org/session",
+            &mailcrane_core::account::jmap::CheckedJmap {
+                session_url: "https://jmap.example.org/session".into(),
+                signs_in_with_token: false,
+            },
             &password,
         )
         .expect("jmap");

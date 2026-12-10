@@ -21,6 +21,69 @@ pub struct JmapAccountConfig {
     pub username: String,
 }
 
+/// The start of Fastmail's API tokens (Settings, Privacy & Security, API
+/// tokens): such a secret is tried as a Bearer token first (#1194). This
+/// only orders the tries: one a server refuses is tried as a password too,
+/// so the prefix never locks out another server's password. Not a
+/// `ServerQuirk`: it changes no server behaviour we work around, only which
+/// of two standard schemes is tried first.
+const TOKEN_PREFIXES: &[&str] = &["fmu1-"];
+
+/// Whether a JMAP secret looks like an API token rather than a password.
+/// Spaces around a pasted token don't count (#1194 self-review).
+pub fn looks_like_token(secret: &str) -> bool {
+    let secret = secret.trim();
+    TOKEN_PREFIXES.iter().any(|p| secret.starts_with(p))
+}
+
+/// Held for reading while a JMAP request reads an account's secret and how
+/// it signs in, and for writing while Update password changes both (#1194
+/// self-review): otherwise a sync could pair a new token with the old
+/// password kind, be refused, and sign the account out again. Both sides
+/// only read or write local storage under it, never the network.
+static SECRET_SWAP: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Runs `read`, which reads a JMAP account's secret and its kind, so that it
+/// sees both from before or both from after an Update password.
+pub fn read_secret_and_kind<T>(read: impl FnOnce() -> T) -> T {
+    let _guard = SECRET_SWAP
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    read()
+}
+
+/// Runs `swap`, which changes a JMAP account's secret and its kind, with
+/// no [`read_secret_and_kind`] between its writes.
+pub(crate) fn swap_secret_and_kind<T>(swap: impl FnOnce() -> T) -> T {
+    let _guard = SECRET_SWAP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    swap()
+}
+
+/// How a JMAP account signs in with its secret (#1194): an API token as a
+/// Bearer token (RFC 6750 §2.1), trimmed, since a token has no spaces;
+/// else the username and password as HTTP Basic (RFC 7617).
+pub fn jmap_auth(username: &str, secret: &str, token: bool) -> Auth {
+    if token {
+        Auth::Bearer(secret.trim().to_owned())
+    } else {
+        Auth::Basic {
+            username: username.trim().to_owned(),
+            password: secret.to_owned(),
+        }
+    }
+}
+
+/// What [`check_jmap_account`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedJmap {
+    /// The session URL to save.
+    pub session_url: String,
+    /// The secret signed in as an API token (#1194), not as a password.
+    pub signs_in_with_token: bool,
+}
+
 /// Options for the check; tests add their own root certificate.
 #[derive(Debug, Clone)]
 pub struct JmapSetupOptions {
@@ -39,12 +102,18 @@ impl Default for JmapSetupOptions {
 
 /// Checks the form, then fetches the session with the credentials (which
 /// proves the login works and the server offers mail). Returns the session
-/// URL to save. Nothing is stored.
+/// URL to save and how the secret signed in. Nothing is stored.
+///
+/// The user needn't know whether they typed a password or an API token
+/// (#1194): a secret that looks like a token is sent as a Bearer token; any
+/// other goes as Basic, and if the server refuses it while asking for a
+/// Bearer token, the same secret is tried once as one, on the same URL and
+/// under the same redirect rule (#1172).
 pub async fn check_jmap_account(
     config: &JmapAccountConfig,
     password: &Secret,
     options: &JmapSetupOptions,
-) -> Result<String, AddAccountError> {
+) -> Result<CheckedJmap, AddAccountError> {
     let mut errors = Vec::new();
     if let Some(problem) = email_problem(&config.email) {
         errors.push(FieldError {
@@ -96,29 +165,60 @@ pub async fn check_jmap_account(
     let url = url.map_err(|_| AddAccountError::CannotConnect {
         server: Protocol::Imap,
     })?;
-    let auth = Auth::Basic {
-        username: config.username.trim().to_owned(),
-        password: password_text.to_owned(),
-    };
     let client = ClientConfig {
         timeout: options.timeout,
         extra_roots: options.extra_roots.clone(),
     };
-    mailcrane_jmap::discover(url.as_str(), &auth, &client)
-        .await
-        .map_err(map_error)?;
-    Ok(url.to_string())
+    let token = looks_like_token(password_text);
+    let auth = jmap_auth(&config.username, password_text, token);
+    let signs_in_with_token = match mailcrane_jmap::discover(url.as_str(), &auth, &client).await {
+        Ok(_) => token,
+        // Refused as a password by a server that takes only Bearer tokens:
+        // tried once as a token. A server that takes passwords too gets no
+        // second try, so a mistyped password costs one refused login, not
+        // two, and never goes out as a token (#766, #1194 review).
+        Err(JmapError::TokenRequired) => {
+            let bearer = jmap_auth(&config.username, password_text, true);
+            match mailcrane_jmap::discover(url.as_str(), &bearer, &client).await {
+                Ok(_) => true,
+                Err(JmapError::Unauthorized) => {
+                    return Err(AddAccountError::TokenRequired {
+                        server: Protocol::Imap,
+                    })
+                }
+                Err(e) => return Err(map_error(e)),
+            }
+        }
+        // A password that only looks like a token, on a server that takes
+        // passwords: tried once as Basic. A server that takes only tokens
+        // answers that with TokenRequired, which means the token was wrong.
+        Err(JmapError::Unauthorized) if token => {
+            let basic = jmap_auth(&config.username, password_text, false);
+            match mailcrane_jmap::discover(url.as_str(), &basic, &client).await {
+                Ok(_) => false,
+                Err(JmapError::TokenRequired) => return Err(map_error(JmapError::Unauthorized)),
+                Err(e) => return Err(map_error(e)),
+            }
+        }
+        Err(e) => return Err(map_error(e)),
+    };
+    Ok(CheckedJmap {
+        session_url: url.to_string(),
+        signs_in_with_token,
+    })
 }
 
-/// Saves a checked account: its details to the store, the password only to
-/// `secrets`. If saving the password fails, the account row is removed.
+/// Saves a checked account: its details and how it signs in to the store,
+/// the password or token only to `secrets`. If saving either fails, the
+/// account row is removed.
 pub fn save_jmap_account(
     store: &Store,
     secrets: &dyn SecretStore,
     config: &JmapAccountConfig,
-    session_url: &str,
+    checked: &CheckedJmap,
     password: &Secret,
 ) -> Result<AccountId, AddAccountError> {
+    let session_url = checked.session_url.as_str();
     let display_name = name_to_store(&config.display_name)?;
     // A JMAP account's IMAP/SMTP columns are unused (migration 0014).
     let account = NewAccount {
@@ -141,14 +241,17 @@ pub fn save_jmap_account(
     let id = store
         .insert_jmap_account(&account, session_url)
         .map_err(|_| AddAccountError::SaveFailed)?;
-    if secrets
-        .put(&SecretKey::account_password(id.0), password)
+    if store
+        .set_jmap_signs_in_with_token(id, checked.signs_in_with_token)
         .is_err()
+        || secrets
+            .put(&SecretKey::account_password(id.0), password)
+            .is_err()
     {
         if store.delete_account(id).is_err() {
             tracing::warn!(
                 account = id.0,
-                "could not remove account after secret store failure"
+                "could not remove account after a failed save"
             );
         }
         return Err(AddAccountError::SaveFailed);
@@ -162,6 +265,7 @@ fn map_error(e: JmapError) -> AddAccountError {
     let server = Protocol::Imap;
     match e {
         JmapError::Unauthorized => AddAccountError::AuthFailed { server },
+        JmapError::TokenRequired => AddAccountError::TokenRequired { server },
         JmapError::Forbidden => AddAccountError::AccountRefused { server },
         JmapError::Tls => AddAccountError::TlsFailure { server },
         JmapError::Timeout => AddAccountError::Timeout { server },

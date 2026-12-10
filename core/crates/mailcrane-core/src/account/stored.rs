@@ -203,8 +203,43 @@ pub async fn update_password(
             timeout: options.timeout,
             extra_roots: options.extra_root_certs.clone(),
         };
-        crate::account::jmap::check_jmap_account(&config, password, &jmap_options).await?;
-        return keep_new_password(store, secrets, account, password);
+        let checked =
+            crate::account::jmap::check_jmap_account(&config, password, &jmap_options).await?;
+        // A password can be replaced by an API token, or back (#1194). The
+        // kind changes right after the secret, before the sign-in banner
+        // goes, both under the swap lock, so no request pairs the new secret
+        // with the old kind (#1194 self-review). If the kind can't be
+        // written, the old secret is put back, so the account still signs
+        // in as before.
+        let was_token = store
+            .jmap_signs_in_with_token(account)
+            .map_err(|_| AddAccountError::SaveFailed)?;
+        if was_token == checked.signs_in_with_token {
+            return keep_new_password(store, secrets, account, password);
+        }
+        let key = crate::secrets::SecretKey::account_password(account.0);
+        return crate::account::jmap::swap_secret_and_kind(|| {
+            // Read under the lock, so a swap that finished meanwhile is what
+            // gets put back. An old secret that can't be read (a restore to
+            // a new phone, a wiped key) is no reason to refuse its
+            // replacement; if the kind then can't be written, the new secret
+            // stays rather than nothing (#1194 review).
+            let old = secrets.get(&key).ok();
+            keep_new_secret(store, secrets, account, password, || {
+                store
+                    .set_jmap_signs_in_with_token(account, checked.signs_in_with_token)
+                    .map_err(|_| {
+                        restore_secret(
+                            store,
+                            secrets,
+                            account,
+                            &key,
+                            old.as_ref().map(Option::as_ref),
+                        );
+                        AddAccountError::SaveFailed
+                    })
+            })
+        });
     }
     let security = |s: mailcrane_store::Security| match s {
         mailcrane_store::Security::Tls => setup::Security::Tls,
@@ -230,6 +265,34 @@ pub async fn update_password(
     keep_new_password(store, secrets, account, password)
 }
 
+/// Puts `old` back as `account`'s secret, or none if it had none, after a
+/// failed Update password; deleted again if the account was removed
+/// meanwhile, so a removed account keeps no secret (#1416, #1194
+/// self-review).
+fn restore_secret(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    key: &crate::secrets::SecretKey,
+    // `None`: the old secret couldn't be read, so the new one stays.
+    old: Option<Option<&crate::secrets::Secret>>,
+) {
+    let restored = match old {
+        Some(Some(old)) => secrets.put(key, old),
+        Some(None) => secrets.delete(key),
+        None => Ok(()),
+    };
+    if restored.is_err() {
+        tracing::warn!(account = account.0, "couldn't put the old password back");
+    }
+    if !matches!(store.get_account(account), Ok(Some(_))) && secrets.delete(key).is_err() {
+        tracing::warn!(
+            account = account.0,
+            "couldn't delete a removed account's password"
+        );
+    }
+}
+
 /// Saves the checked password and lets every scope log in again.
 fn keep_new_password(
     store: &Store,
@@ -237,7 +300,21 @@ fn keep_new_password(
     account: AccountId,
     password: &crate::secrets::Secret,
 ) -> Result<(), crate::account::setup::AddAccountError> {
+    keep_new_secret(store, secrets, account, password, || Ok(()))
+}
+
+/// [`keep_new_password`], with `also` run after the secret is written and
+/// before the account's sign-in banner is cleared; `also` undoes the write
+/// itself if it fails.
+fn keep_new_secret(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    password: &crate::secrets::Secret,
+    also: impl FnOnce() -> Result<(), crate::account::setup::AddAccountError>,
+) -> Result<(), crate::account::setup::AddAccountError> {
     put_checked_password(store, secrets, account, password)?;
+    also()?;
     store
         .clear_sign_in_needed(account)
         .map_err(|_| crate::account::setup::AddAccountError::SaveFailed)?;

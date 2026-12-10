@@ -1017,6 +1017,10 @@ fn jmap_401_asks_to_sign_in_again_and_403_is_the_providers() {
         SyncErrorKind::SignInAgain
     );
     assert_eq!(
+        SyncError::from(J::TokenRequired).kind(),
+        SyncErrorKind::SignInAgain
+    );
+    assert_eq!(
         SyncError::from(J::Forbidden).kind(),
         SyncErrorKind::AccountRefused
     );
