@@ -362,58 +362,97 @@ function ConvertTo-UtcTime([string] $Text) {
     return $null
 }
 
-# The newest push to the seat's open PRs (#1821): the commits' pushed (or, when GitHub has none,
-# committed) times and the force-pushes, on every PR whose body has 'Owner: mailbot.<seat>'. A PR
-# wrongly naming the seat can only add a push, so only make a restart less likely. Returns
-# @{ Read = $true; At = UTC time or $null; Pr = its number or 0 }.
-function Get-LatestSeatPush($Prs, [string] $Seat) {
-    $owner = "(?im)^\s*Owner:\s*mailbot\.$([regex]::Escape($Seat))\b"
-    $latest = @{ Read = $true; At = $null; Pr = 0 }
-    foreach ($pr in @($Prs)) {
-        if (-not $pr -or "$($pr.body)" -notmatch $owner) { continue }
+# The newest push to the seat's PRs since $Since (#1821), from $Data = Get-PushData's answer. GitHub no longer
+# gives a commit's push time (Commit.pushedDate is always null), so a push is read from what it starts: a CI run
+# on the PR's branch (created when the push lands), a force-push event, and failing those the commit's own time.
+# PRs are every state (a PR merged since the first wake still counts), newest-changed first. A PR is the seat's
+# when its body has 'Owner: mailbot.<s>' for an $Owners seat; a CI run on a branch with no PR seen counts too,
+# as nobody's. Anything wrongly counted only makes a restart less likely. Read = $false when $Data is $null or
+# more PRs changed since $Since than were read. Returns @{ Read; At = UTC time or $null; Pr; What }.
+$OwnerOf = '(?im)^\s*Owner:\s*mailbot\.([a-z]+\d*)\b'
+function Get-SeatPushEvidence($Data, [string[]] $Owners, [datetime] $Since) {
+    $none = @{ Read = $false; At = $null; Pr = 0; What = '' }
+    if ($null -eq $Data -or $null -eq $Data.Prs -or $null -eq $Data.Runs) { return $none }
+    $prs = @($Data.Prs | Where-Object { $_ })
+    if ($prs.Count -ge 100 -and ([datetime]$prs[-1].updatedAt).ToUniversalTime() -gt $Since) { return $none }
+    $latest = @{ Read = $true; At = $null; Pr = 0; What = '' }
+    $note = { param($at, $pr, $what) if ($at -and (-not $latest.At -or $at -gt $latest.At)) { $latest.At = $at; $latest.Pr = $pr; $latest.What = $what } }
+    $byBranch = @{}
+    foreach ($pr in $prs) {
+        $mine = "$($pr.body)" -match $OwnerOf -and $Matches[1] -in $Owners
+        if ($pr.headRefName) { $byBranch["$($pr.headRefName)"] = @{ Pr = [int]$pr.number; Mine = $mine } }
+        if (-not $mine) { continue }
         foreach ($ev in @($pr.timelineItems.nodes)) {
-            $raw = if ($ev.commit) { if ($ev.commit.pushedDate) { $ev.commit.pushedDate } else { $ev.commit.committedDate } } else { $ev.createdAt }
-            if (-not $raw) { continue }
-            $at = ([datetime]$raw).ToUniversalTime()
-            if (-not $latest.At -or $at -gt $latest.At) { $latest = @{ Read = $true; At = $at; Pr = [int]$pr.number } }
+            if (-not $ev) { continue }
+            if ($ev.commit -and $ev.commit.committedDate) { & $note ([datetime]$ev.commit.committedDate).ToUniversalTime() ([int]$pr.number) 'a commit' }
+            elseif ($ev.createdAt) { & $note ([datetime]$ev.createdAt).ToUniversalTime() ([int]$pr.number) 'a force-push' }
         }
+    }
+    foreach ($run in @($Data.Runs | Where-Object { $_ -and $_.name -eq 'CI' -and $_.created_at })) {
+        $at = ([datetime]$run.created_at).ToUniversalTime()
+        $b = $byBranch["$($run.head_branch)"]
+        if ($b -and $b.Mine) { & $note $at $b.Pr 'a CI run' }
+        elseif (-not $b) { & $note $at 0 "a CI run on $($run.head_branch), whose PR wasn't read" }
     }
     return $latest
 }
 
-# The open PRs with what Get-LatestSeatPush reads, from GitHub, or $null when they can't be read.
-function Get-OpenPrPushes([string] $Repo) {
+# What Get-SeatPushEvidence reads, from GitHub: the 100 newest-changed PRs and the pull_request CI runs since
+# $Since. $null when either can't be read, or there are more runs than 5 pages.
+function Get-PushData([string] $Repo, [datetime] $Since) {
     $owner, $name = $Repo.Split('/', 2)
-    $q = 'query($o: String!, $n: String!) { repository(owner: $o, name: $n) { pullRequests(states: OPEN, first: 100) { nodes { number body timelineItems(last: 50, itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) { nodes { __typename ... on PullRequestCommit { commit { pushedDate committedDate } } ... on HeadRefForcePushedEvent { createdAt } } } } } } }'
+    $q = 'query($o: String!, $n: String!) { repository(owner: $o, name: $n) { pullRequests(first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number body headRefName updatedAt timelineItems(last: 50, itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) { nodes { __typename ... on PullRequestCommit { commit { committedDate } } ... on HeadRefForcePushedEvent { createdAt } } } } } } }'
     $file = [IO.Path]::GetTempFileName()
+    $ErrorActionPreference = 'Continue'
     try {
         [IO.File]::WriteAllText($file, $q)
-        $ErrorActionPreference = 'Continue'
         $raw = & gh api graphql -F "query=@$file" -f "o=$owner" -f "n=$name" 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
-        $nodes = ($raw -join "`n" | ConvertFrom-Json).data.repository.pullRequests.nodes
-        if ($null -eq $nodes) { return $null }
-        return , @($nodes)
+        $prs = ($raw -join "`n" | ConvertFrom-Json).data.repository.pullRequests.nodes
+        if ($null -eq $prs) { return $null }
+        $runs = @()
+        $created = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        for ($page = 1; $page -le 5; $page++) {
+            $r = & gh api "repos/$Repo/actions/runs?event=pull_request&per_page=100&page=$page&created=%3E%3D$created" 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $r) { return $null }
+            $j = $r -join "`n" | ConvertFrom-Json
+            $runs += @($j.workflow_runs)
+            if ($runs.Count -ge [int]$j.total_count) { return @{ Prs = @($prs); Runs = $runs } }
+            if (@($j.workflow_runs).Count -eq 0) { return $null }
+        }
+        return $null
     } catch { return $null } finally { Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue }
+}
+
+# The seats whose PRs show $Seat at work (#1821): its own and, for dev1, the sub-agents' worktrees' (dev2, dev3)
+# while those don't run as seats of their own (#1234: a sub-agent runs in dev1's window).
+function Get-PushOwners([string] $Seat, [string[]] $RunningSeats) {
+    if ($Seat -ne 'dev1') { return @($Seat) }
+    return @(@('dev1') + @('dev2', 'dev3' | Where-Object { $_ -notin $RunningSeats }))
 }
 
 # Why a running seat that doesn't answer must not be restarted unattended now, or $null when it may
 # (#1821). $Window is Find-SeatWindow's answer; $Wakes the unanswered wakes as UTC; $Push is
-# Get-LatestSeatPush's answer (Read = $false when GitHub couldn't be read); $BoardChange is 'none', a UTC
+# Get-SeatPushEvidence's answer (Read = $false when GitHub couldn't be read); $BoardChange is 'none', a UTC
 # time, or $null when the lead passed none.
 $unresponsiveMinutes = 30
+# The newest wake must be this recent: older wakes say nothing about now (a seat idle by design, review or qa,
+# makes no pushes or board changes).
+$unresponsiveFreshMinutes = 90
 function Get-UnresponsiveRefusal([string] $Seat, $Window, [datetime[]] $Wakes, $Push, $BoardChange, [string[]] $HeavyHolder, $LastRestart, [datetime] $Now, [bool] $WorktreeExists = $true) {
     if ($Seat -eq 'lead') { return "the lead doesn't restart itself: the maintainer restarts the lead's window by hand" }
     if (-not $Window) { return "mailbot.$Seat isn't running as one start-fleet window: if it crashed or vanished, drop -Unresponsive" }
     $sorted = @($Wakes | Sort-Object)
     if ($sorted.Count -lt 2) { return "pass the times of at least 2 unanswered wakes with -WakeTimes" }
     if ($sorted[-1] -gt $Now) { return "a wake time ($($sorted[-1].ToString('yyyy-MM-dd HH:mm')) UTC) is in the future: give the times in UTC" }
+    if (($Now - $sorted[-1]).TotalMinutes -gt $unresponsiveFreshMinutes) { return "the last wake ($($sorted[-1].ToString('yyyy-MM-dd HH:mm')) UTC) is over $unresponsiveFreshMinutes minutes old: wake mailbot.$Seat again now" }
+    if (($Now - $sorted[-1]).TotalMinutes -gt $unresponsiveFreshMinutes) { return "the last wake ($($sorted[-1].ToString('yyyy-MM-dd HH:mm')) UTC) is over $unresponsiveFreshMinutes minutes old: wake mailbot.$Seat again now" }
     if (($sorted[-1] - $sorted[0]).TotalMinutes -lt $unresponsiveMinutes) { return "the first and last wakes must be at least $unresponsiveMinutes minutes apart: wake mailbot.$Seat again later" }
     $first = $sorted[0]
     if ($null -eq $BoardChange) { return "pass -LastBoardChange: the seat's last Synapse board change as dev_task_list shows it, in UTC, or 'none'" }
     if ($BoardChange -is [datetime] -and $BoardChange -gt $first) { return "mailbot.$Seat changed the board at $($BoardChange.ToString('HH:mm')) UTC, after the first wake ($($first.ToString('HH:mm'))): it's working" }
-    if (-not $Push -or -not $Push.Read) { return "the seat's pushes couldn't be read from GitHub, so it can't be shown idle" }
-    if ($Push.At -and $Push.At -gt $first) { return "mailbot.$Seat pushed to #$($Push.Pr) at $($Push.At.ToString('HH:mm')) UTC, after the first wake ($($first.ToString('HH:mm'))): it's working" }
+    if (-not $Push -or -not $Push.Read) { return "the seat's pushes couldn't all be read from GitHub, so it can't be shown idle" }
+    if ($Push.At -and $Push.At -gt $first) { return "mailbot.$Seat may be working: $($Push.What) on #$($Push.Pr) at $($Push.At.ToString('HH:mm')) UTC, after the first wake ($($first.ToString('HH:mm'))): it's working" }
     if (@($HeavyHolder | Where-Object { $_ -in @($Seat, "mailbot.$Seat") }).Count -gt 0) { return "mailbot.$Seat holds the heavy-job mutex: its job may still be running" }
     if (-not $WorktreeExists) { return "mailbot.$Seat's worktree is gone: a new folder could stop at a prompt, so restart it with the maintainer present" }
     if ($LastRestart -and ($Now - $LastRestart).TotalMinutes -lt $unattendedMinutes) {
@@ -741,11 +780,13 @@ if ($Restart -and $Unattended) {
             $board = ConvertTo-UtcTime $LastBoardChange
             if ($null -eq $board) { Stop-Fleet "-LastBoardChange: '$LastBoardChange' isn't a time or 'none'." }
         }
-        $prs = Get-OpenPrPushes 'mailcrane/mailcrane'
-        $push = if ($null -eq $prs) { @{ Read = $false; At = $null; Pr = 0 } } else { Get-LatestSeatPush $prs $Restart }
+        $since = if ($wakes.Count -gt 0) { @($wakes | Sort-Object)[0] } else { [datetime]::UtcNow }
+        $runningSeats = @(Get-SeatProcesses $procs | ForEach-Object { $_.seat })
+        $owners = Get-PushOwners $Restart $runningSeats
+        $push = Get-SeatPushEvidence (Get-PushData 'mailcrane/mailcrane' $since) $owners $since
         $restartWindow = Find-SeatWindow $procs $Restart
         $wakeText = (@($wakes | Sort-Object | ForEach-Object { $_.ToString('yyyy-MM-dd HH:mm') }) -join ', ')
-        $pushText = if (-not $push.Read) { "couldn't be read" } elseif ($push.At) { "#$($push.Pr) at $($push.At.ToString('yyyy-MM-dd HH:mm')) UTC" } else { 'none on an open PR with its Owner line' }
+        $pushText = if (-not $push.Read) { "couldn't all be read" } elseif ($push.At) { "$($push.What) on #$($push.Pr) at $($push.At.ToString('yyyy-MM-dd HH:mm')) UTC" } else { "none since the first wake on a PR owned by $(@($owners | ForEach-Object { "mailbot.$_" }) -join ', ')" }
         $boardText = if ($board -is [datetime]) { "$($board.ToString('yyyy-MM-dd HH:mm')) UTC" } elseif ($board) { 'none' } else { 'not given' }
         Write-Host "  evidence for mailbot.${Restart}: wakes $wakeText UTC; last push $pushText; last board change $boardText (as the lead read it)"
         $why = Get-UnresponsiveRefusal $Restart $restartWindow $wakes $push $board (Get-HeavyHolder) $lastRestart ([datetime]::UtcNow) (Test-Path -LiteralPath $seatDir)
@@ -847,7 +888,10 @@ function Initialize-Worktree([string] $Seat) {
 
 if ($restartWindow) {
     # The window and everything in it (the claude process, its shells): taskkill /T, so no child is left
-    # holding anything. The seat has said it's at a safe point, and it doesn't hold the heavy-job mutex.
+    # holding anything. The seat has said it's at a safe point (-Confirm), or two wakes went unanswered
+    # (-Unresponsive), and it doesn't hold the heavy-job mutex: asked again here, since the fetch above
+    # took time in which a seat that is working could have started a job.
+    if (@(Get-HeavyHolder | Where-Object { $_ -in @($Restart, "mailbot.$Restart") }).Count -gt 0) { Stop-Fleet "mailbot.$Restart took the heavy-job mutex meanwhile; nothing was closed." }
     & taskkill.exe /PID $restartWindow.window /T /F 2>&1 | Out-Null
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Process -Id $restartWindow.claude -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
