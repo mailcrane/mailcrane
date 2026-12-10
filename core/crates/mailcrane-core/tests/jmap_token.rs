@@ -360,6 +360,7 @@ async fn a_token_account_syncs_and_sends() {
         references: vec![],
         attachments: Vec::new(),
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         identity: None,
     };

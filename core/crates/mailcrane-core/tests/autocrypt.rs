@@ -969,6 +969,7 @@ fn a_sent_message_carries_the_header_when_the_account_has_a_key() {
         references: vec![],
         attachments: vec![],
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         priority: mailcrane_mime::Priority::Normal,
         identity: None,

@@ -189,6 +189,7 @@ mod tests {
             references: vec!["p@example.net".into()],
             attachments: Vec::new(),
             forward_attachments_of: None,
+            forward_excluded: Vec::new(),
             rich: None,
             identity: None,
         }
@@ -273,6 +274,7 @@ line two
         let (_dir, path, account) = setup();
         let draft = ComposeDraft {
             forward_attachments_of: Some(42),
+            forward_excluded: vec![2, 0],
             ..full(account)
         };
         let id = save_draft(path.clone(), None, draft.clone()).expect("saved");
@@ -282,6 +284,7 @@ line two
             attachments: draft.attachments[1..].to_vec(),
             rich: None,
             forward_attachments_of: None,
+            forward_excluded: Vec::new(),
             ..draft.clone()
         };
         assert_eq!(save_draft(path.clone(), Some(id), fewer.clone()), Ok(id));
@@ -449,5 +452,106 @@ line two
             Err(DraftFailure::NotFound)
         );
         assert_eq!(open_draft(path, 999), Err(DraftFailure::NotFound));
+    }
+
+    /// Stores a downloaded message from bob@example.net carrying `files`.
+    fn received(path: &str, account: i64, files: &[(&str, &[u8])]) -> i64 {
+        use mailcrane_store::{AccountId, Flags, NewFolder, NewMessageHeader};
+        let store = Store::open(path).expect("store");
+        let folder = store
+            .upsert_folder(&NewFolder {
+                account_id: AccountId(account),
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: None,
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        let raw = mailcrane_mime::build_message(&mailcrane_mime::OutgoingMessage {
+            from: mailcrane_mime::Address {
+                name: Some("Bob".into()),
+                email: "bob@example.net".into(),
+            },
+            to: vec![mailcrane_mime::Address {
+                name: None,
+                email: "ann@example.org".into(),
+            }],
+            subject: "Files".into(),
+            body_text: "Here you go".into(),
+            attachments: files
+                .iter()
+                .map(|(name, bytes)| mailcrane_mime::OutgoingAttachment {
+                    filename: (*name).into(),
+                    mime_type: "text/plain".into(),
+                    bytes: bytes.to_vec(),
+                })
+                .collect(),
+            ..mailcrane_mime::OutgoingMessage::default()
+        })
+        .expect("build");
+        let id = store
+            .upsert_message_header(&NewMessageHeader {
+                folder_id: folder,
+                uid: 1,
+                message_id_header: Some("files@example.net".into()),
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: "Files".into(),
+                from_name: Some("Bob".into()),
+                from_addr: Some("bob@example.net".into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date: 1_000,
+                internal_date: 1_000,
+                size: 100,
+                flags: Flags::default(),
+                keywords_json: "[]".into(),
+                has_attachments: true,
+                snippet: String::new(),
+                attachment_names: None,
+            })
+            .expect("header");
+        store.store_body(id, &raw, 1_000).expect("body");
+        id.0
+    }
+
+    /// #1349: compose lists a forward's files, and one the user removed stays out when it is
+    /// queued, so Undo send brings back only the kept one.
+    #[test]
+    fn a_removed_forwarded_file_stays_out_through_undo_send() {
+        let (_dir, path, account) = setup();
+        let message = received(&path, account, &[("a.txt", b"first"), ("b.txt", b"second")]);
+        let files = crate::compose::forward_attachments(path.clone(), message, Vec::new())
+            .expect("list")
+            .expect("downloaded");
+        let listed: Vec<(u32, &str, u64)> = files
+            .iter()
+            .map(|f| (f.position, f.filename.as_str(), f.size))
+            .collect();
+        assert_eq!(listed, [(0, "a.txt", 5), (1, "b.txt", 6)]);
+
+        let draft = ComposeDraft {
+            forward_attachments_of: Some(message),
+            forward_excluded: vec![0],
+            ..compose(account, "See below")
+        };
+        let outbox = crate::outbox::enqueue_with_delay(path.clone(), draft, 3_600, None)
+            .expect("queued");
+        let crate::outbox::UndoSendOutcome::Draft { draft_id } =
+            crate::outbox::undo_send(path.clone(), outbox).expect("undo")
+        else {
+            panic!("in time");
+        };
+        let back = get_draft(path, draft_id).expect("read");
+        let names: Vec<&str> = back.attachments.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(names, ["b.txt"]);
+        assert!(back.forward_excluded.is_empty());
     }
 }

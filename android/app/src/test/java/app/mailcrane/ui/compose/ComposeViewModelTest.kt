@@ -12,6 +12,7 @@ import app.mailcrane.core.ContactSuggestion
 import app.mailcrane.core.DraftFailure
 import app.mailcrane.core.DraftKind
 import app.mailcrane.core.DraftSummary
+import app.mailcrane.core.ForwardedFile
 import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.OutboxEntry
 import app.mailcrane.core.Priority
@@ -295,8 +296,26 @@ class ComposeViewModelTest {
                 bodyText = "\n\n$quoteHeader\n> Noon?\n",
                 inReplyTo = "m2@example.net",
                 references = listOf("m1@example.net", "m2@example.net"),
+                forwardAttachmentsOf = forwardOf.takeIf { kind == ReplyKind.FORWARD },
                 identity = replyIdentity,
             )
+        }
+
+        /** A forward's original (#1349); null forwards no files. */
+        var forwardOf: Long? = null
+
+        /** A forward's files for the user's own files (#1349); null while its body isn't downloaded. */
+        var forwarded: (List<ComposeAttachment>) -> List<ForwardedFile>? = { null }
+
+        /** The own files each read of a forward's files was given. */
+        val forwardedReads = mutableListOf<List<String>>()
+
+        override suspend fun forwardAttachments(
+            messageId: Long,
+            own: List<ComposeAttachment>,
+        ): List<ForwardedFile>? {
+            forwardedReads += own.map { it.filename }
+            return forwarded(own)
         }
     }
 
@@ -2726,6 +2745,100 @@ class ComposeViewModelTest {
 
     /** A From label without its bidi isolates (#1449), to compare with plain text. */
     private fun plain(label: String): String = withoutBidiControls(label)
+
+    // A forward's files as chips (#1349).
+
+    private fun forwardedFile(
+        position: Int,
+        name: String,
+        size: Long = 10,
+    ) = ForwardedFile(position.toUInt(), name, "application/pdf", size.toULong())
+
+    private val twoFiles = listOf(forwardedFile(0, "plan.pdf"), forwardedFile(1, "map.pdf"))
+
+    private fun forwarding(core: FakeCore): ComposeViewModel {
+        core.forwardOf = 42
+        return ComposeViewModel(core, FakeAppSettings()).apply {
+            start(1, ReplyRequest(42, ReplyKind.FORWARD, "Forwarded message:"))
+        }
+    }
+
+    @Test
+    fun aForwardShowsItsFilesAndARemovedOneStaysBehind() {
+        val core = FakeCore().apply { forwarded = { twoFiles } }
+        val vm = forwarding(core)
+        assertEquals(listOf("plan.pdf", "map.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        vm.removeForwarded(0u)
+        vm.removeForwarded(0u)
+        assertEquals(listOf("map.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        assertEquals(listOf(0u), vm.state.value.forwardExcluded)
+        vm.send()
+        assertEquals(42L, core.sent?.forwardAttachmentsOf)
+        assertEquals(listOf(0u), core.sent?.forwardExcluded)
+    }
+
+    @Test
+    fun aForwardWhoseFilesArentKnownKeepsTheLine() {
+        // Its body isn't downloaded: no chips, and the screen says the files will be included.
+        val vm = forwarding(FakeCore())
+        assertEquals(42L, vm.state.value.forwardAttachmentsOf)
+        assertNull(vm.state.value.forwardedFiles)
+        assertTrue(vm.state.value.keptForwarded.isEmpty())
+    }
+
+    @Test
+    fun aFileAttachedAgainIsListedOnceAndComesBackWhenRemoved() {
+        // The core hides a forwarded file the user attached again; removing their copy lists it again, so it never
+        // goes out unseen.
+        val mine = file("plan.pdf", 10)
+        val core =
+            FakeCore().apply {
+                forwarded = { own ->
+                    twoFiles.filter { f ->
+                        own.none { it.filename == f.filename }
+                    }
+                }
+            }
+        val vm = forwarding(core)
+        vm.addAttachments(picked(mine))
+        assertEquals(listOf("map.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        vm.removeAttachment(0)
+        assertEquals(listOf("plan.pdf", "map.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        assertEquals(listOf(emptyList(), listOf("plan.pdf"), emptyList()), core.forwardedReads)
+    }
+
+    @Test
+    fun aSavedForwardKeepsTheFilesTheUserRemoved() {
+        val core = FakeCore().apply { forwarded = { twoFiles } }
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                emptyList(),
+                "Fwd: Plans",
+                "Body",
+                priority = Priority.NORMAL,
+                forwardAttachmentsOf = 42,
+                forwardExcluded = listOf(1u),
+            )
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, draft = DraftRequest(draftId = 50))
+        assertEquals(listOf("plan.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        vm.removeForwarded(0u)
+        assertTrue(vm.state.value.keptForwarded.isEmpty())
+        vm.requestClose()
+        assertEquals(listOf(1u, 0u), core.drafts[50]?.forwardExcluded)
+    }
+
+    @Test
+    fun theSizeWarningCountsTheForwardedFilesThatGo() {
+        val core = FakeCore().apply { forwarded = { listOf(forwardedFile(0, "video.mp4", 26L * MB)) } }
+        val vm = forwarding(core)
+        assertTrue(vm.state.value.attachmentsTooLarge)
+        vm.removeForwarded(0u)
+        assertFalse(vm.state.value.attachmentsTooLarge)
+    }
 }
 
 private const val MB = 1_000_000

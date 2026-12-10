@@ -50,6 +50,9 @@ pub struct ComposeDraft {
     /// For a forward: attach the original message's attachments too (read
     /// from its downloaded body when sending).
     pub forward_attachments_of: Option<mailcrane_store::MessageId>,
+    /// For a forward: the original's files the user removed (#1349), by
+    /// [`ForwardedFile::position`]. A position past the end is ignored.
+    pub forward_excluded: Vec<u32>,
     /// Rich text (M2-09): sent as plain text plus HTML; `body_text` then
     /// holds the plain version for drafts.
     pub rich: Option<mailcrane_mime::richtext::RichDoc>,
@@ -358,7 +361,94 @@ pub struct BuiltMessage {
     pub identity_id: Option<String>,
 }
 
-/// The draft's own attachments, then the forwarded message's.
+/// One of a forward's original files as compose shows it (#1349): no bytes, which stay in the
+/// original until the message is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedFile {
+    /// Where it is in the order the reader lists the original's files: what
+    /// [`ComposeDraft::forward_excluded`] names.
+    pub position: u32,
+    /// The name it is sent with, cleaned as every outgoing name is (#711).
+    pub filename: String,
+    pub mime_type: String,
+    /// Its decoded size in bytes.
+    pub size: u64,
+}
+
+/// The files of forward original `message`, whose body is in `store`.
+/// `None` when it can't say yet: the original's body isn't downloaded, or
+/// doesn't read. An empty list when the original is gone: a saved forward
+/// that outlived it is sent without its files (#989 review). A file the user
+/// also attached (same bytes as one of `own`) is left out, since it goes
+/// once, as theirs (#1444); with that file removed from `own` it is listed
+/// again, so it never goes out unseen.
+pub fn forward_attachments(
+    store: &Store,
+    message: mailcrane_store::MessageId,
+    own: &[mailcrane_mime::OutgoingAttachment],
+) -> Result<Option<Vec<ForwardedFile>>, SendError> {
+    let files = match forwarded_files(store, message)? {
+        Original::Gone => return Ok(Some(Vec::new())),
+        Original::Unread => return Ok(None),
+        Original::Files(files) => files,
+    };
+    Ok(Some(
+        files
+            .into_iter()
+            .filter(|(_, a)| !sent_as_own(a, own))
+            .map(|(position, a)| ForwardedFile {
+                position,
+                filename: mailcrane_mime::safe_filename(a.filename.as_deref().unwrap_or_default()),
+                size: u64::try_from(a.bytes.len()).unwrap_or(u64::MAX),
+                mime_type: a.mime_type,
+            })
+            .collect(),
+    ))
+}
+
+/// What a forward's original holds for [`forwarded_files`].
+enum Original {
+    /// Deleted, or moved away, which drops the row.
+    Gone,
+    /// Its body isn't downloaded, or doesn't read.
+    Unread,
+    /// The files the reader lists, each with its position.
+    Files(Vec<(u32, mailcrane_mime::AttachmentData)>),
+}
+
+/// The files the reader lists for `message` (#1405: an inline PDF goes, an image the body
+/// shows doesn't), in its order.
+fn forwarded_files(
+    store: &Store,
+    message: mailcrane_store::MessageId,
+) -> Result<Original, SendError> {
+    if store
+        .get_message_header(message)
+        .map_err(|_| SendError::Storage)?
+        .is_none()
+    {
+        return Ok(Original::Gone);
+    }
+    let Some(raw) = store.get_body(message).map_err(|_| SendError::Storage)? else {
+        return Ok(Original::Unread);
+    };
+    let Ok(files) = mailcrane_mime::listed_attachments_of(&raw) else {
+        return Ok(Original::Unread);
+    };
+    Ok(Original::Files((0u32..).zip(files).collect()))
+}
+
+/// Whether forwarded file `a` goes as one of the user's own files instead (#1444): same bytes
+/// is the same file, whatever its name. An empty file is no proof of anything.
+fn sent_as_own(
+    a: &mailcrane_mime::AttachmentData,
+    own: &[mailcrane_mime::OutgoingAttachment],
+) -> bool {
+    !a.bytes.is_empty() && own.iter().any(|o| o.bytes == a.bytes)
+}
+
+/// The draft's own attachments, then the forwarded message's that the user
+/// didn't remove (#1349).
 fn all_attachments(
     store: &Store,
     draft: &ComposeDraft,
@@ -367,25 +457,21 @@ fn all_attachments(
     if let Some(original) = draft.forward_attachments_of {
         // A saved forward may outlive its original (deleted, or moved away, which drops the
         // row): it is sent without those files rather than never (#989 review). An original
-        // still here whose body isn't downloaded is an error, as before.
-        if store
-            .get_message_header(original)
-            .map_err(|_| SendError::Storage)?
-            .is_none()
-        {
-            return Ok(out);
-        }
-        let raw = store
-            .get_body(original)
-            .map_err(|_| SendError::Storage)?
-            .ok_or(SendError::Storage)?;
-        // The files the reader lists (#1405): an inline PDF goes, an image the body shows doesn't.
-        for a in mailcrane_mime::listed_attachments_of(&raw).map_err(|_| SendError::Storage)? {
+        // still here whose body isn't downloaded, or doesn't read, is an error, as before.
+        let files = match forwarded_files(store, original)? {
+            Original::Gone => return Ok(out),
+            Original::Unread => return Err(SendError::Storage),
+            Original::Files(files) => files,
+        };
+        for (position, a) in files {
+            // A file the user removed in compose stays behind. A position that names no
+            // file (a body re-downloaded differently) matches nothing.
+            if draft.forward_excluded.contains(&position) {
+                continue;
+            }
             // A file the user attached as well (saved from the original, say) goes once
-            // (#1444): the forwarded files show only as a line in compose, not as chips the
-            // user could see it among. Same bytes is the same file, whatever its name.
-            // An empty file is no proof of anything, so it always goes.
-            if !a.bytes.is_empty() && draft.attachments.iter().any(|own| own.bytes == a.bytes) {
+            // (#1444), and compose shows it only among their own.
+            if sent_as_own(&a, &draft.attachments) {
                 continue;
             }
             out.push(mailcrane_mime::OutgoingAttachment {
@@ -1119,6 +1205,7 @@ mod tests {
             references: vec![],
             attachments: Vec::new(),
             forward_attachments_of: None,
+            forward_excluded: Vec::new(),
             rich: None,
             identity: None,
         }

@@ -199,6 +199,10 @@ pub struct ComposeDraft {
     /// Set by `prepare_reply`; keep it when sending.
     #[uniffi(default = None)]
     pub forward_attachments_of: Option<i64>,
+    /// For a forward: the original's files the user removed (#1349), by
+    /// `ForwardedFile.position` from `forward_attachments`.
+    #[uniffi(default = [])]
+    pub forward_excluded: Vec<u32>,
     /// Rich text (M2-09). When set, the message is sent as plain text plus
     /// HTML made from it; keep `body_text` as its plain version
     /// (`rich_to_plain`) for drafts.
@@ -390,6 +394,7 @@ impl From<ComposeDraft> for core::ComposeDraft {
                 })
                 .collect(),
             forward_attachments_of: d.forward_attachments_of.map(mailcrane_store::MessageId),
+            forward_excluded: d.forward_excluded,
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
             security: d.security.map(Into::into).unwrap_or_default(),
@@ -419,6 +424,7 @@ impl From<core::ComposeDraft> for ComposeDraft {
                 })
                 .collect(),
             forward_attachments_of: d.forward_attachments_of.map(|m| m.0),
+            forward_excluded: d.forward_excluded,
             // Undo send and a saved draft keep the formatting (#975).
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
@@ -483,6 +489,65 @@ pub fn prepare_reply(
         core::ReplyError::BodyNotDownloaded => ReplyFailure::BodyNotDownloaded,
         core::ReplyError::Storage => ReplyFailure::Storage,
     })
+}
+
+/// One of a forward's original files, as compose shows it (#1349).
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ForwardedFile {
+    /// What `ComposeDraft.forward_excluded` names to leave it out.
+    pub position: u32,
+    /// The name it is sent with, already cleaned (#711). Still the sender's
+    /// text: show it isolated, as an own file's name.
+    pub filename: String,
+    pub mime_type: String,
+    /// Its size in bytes.
+    pub size: u64,
+}
+
+impl std::fmt::Debug for ForwardedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // File names are user data; keep them out of logs.
+        f.debug_struct("ForwardedFile")
+            .field("position", &self.position)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The files a forward of `message_id` carries along (#1349), for compose to
+/// show as chips. `own` is the files the user attached: one with the same
+/// bytes as a forwarded file goes once, as theirs, so that forwarded file
+/// isn't listed. `None` while the original's body isn't downloaded (or
+/// doesn't read): compose then says the files will be included, as before.
+/// An empty list when the original is gone; the forward is then sent without
+/// its files. Reads only the database.
+#[uniffi::export]
+pub fn forward_attachments(
+    db_path: String,
+    message_id: i64,
+    own: Vec<ComposeAttachment>,
+) -> Result<Option<Vec<ForwardedFile>>, SendFailure> {
+    let store = Store::open(&db_path).map_err(|_| SendFailure::Storage)?;
+    let own: Vec<mailcrane_mime::OutgoingAttachment> = own
+        .into_iter()
+        .map(|a| mailcrane_mime::OutgoingAttachment {
+            filename: a.filename,
+            mime_type: a.mime_type,
+            bytes: a.bytes,
+        })
+        .collect();
+    let files = core::forward_attachments(&store, mailcrane_store::MessageId(message_id), &own)?;
+    Ok(files.map(|files| {
+        files
+            .into_iter()
+            .map(|f| ForwardedFile {
+                position: f.position,
+                filename: f.filename,
+                mime_type: f.mime_type,
+                size: f.size,
+            })
+            .collect()
+    }))
 }
 
 /// Which recipient field an entry is in.
@@ -737,6 +802,7 @@ mod tests {
             references: vec![],
             attachments: Vec::new(),
             forward_attachments_of: None,
+            forward_excluded: Vec::new(),
             rich: None,
             identity: None,
         }

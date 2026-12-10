@@ -109,6 +109,7 @@ async fn send_one_message(s: &Setup) -> mailcrane_store::OutboxId {
         references: vec![],
         attachments: Vec::new(),
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         identity: None,
     };

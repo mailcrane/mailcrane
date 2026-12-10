@@ -296,6 +296,7 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
             rich_json: r.get(25)?,
             // A forward's attachments are already in `raw`.
             forward_of: None,
+            forward_excluded: Vec::new(),
             // Inside `raw`, the built message.
             attachments: Vec::new(),
             security: crate::DraftSecurity {

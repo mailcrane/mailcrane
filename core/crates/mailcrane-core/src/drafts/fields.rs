@@ -24,12 +24,14 @@ pub fn fields_of_compose(draft: ComposeDraft) -> DraftFields {
     DraftFields {
         attachments,
         forward_of: draft.forward_attachments_of,
+        forward_excluded: draft.forward_excluded.clone(),
         ..text_fields_of_compose(&draft)
     }
 }
 
 /// The stored fields of `draft` but its files and a forward's original (no copies of the
-/// bytes): for the outbox, whose built message holds them (#989 review).
+/// bytes): for the outbox, whose built message holds them (#989 review), the forwarded files
+/// the user kept included and the ones they removed left out (#1349).
 pub(crate) fn text_fields_of_compose(draft: &ComposeDraft) -> DraftFields {
     DraftFields {
         to: draft.to.clone(),
@@ -42,6 +44,7 @@ pub(crate) fn text_fields_of_compose(draft: &ComposeDraft) -> DraftFields {
         priority: crate::convert_priority(draft.priority),
         rich_json: draft.rich.as_ref().map(rich_to_json),
         forward_of: None,
+        forward_excluded: Vec::new(),
         attachments: Vec::new(),
         security: security_of_compose(draft.security),
         identity_id: draft.identity.as_ref().map(|i| i.identity_id.clone()),
@@ -71,6 +74,7 @@ pub fn compose_of_fields(account: AccountId, fields: DraftFields) -> ComposeDraf
         priority: crate::mime_priority(fields.priority),
         rich: fields.rich_json.as_deref().and_then(rich_from_json),
         forward_attachments_of: fields.forward_of,
+        forward_excluded: fields.forward_excluded,
         attachments: fields
             .attachments
             .into_iter()

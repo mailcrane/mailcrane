@@ -16,6 +16,7 @@ import app.mailcrane.core.ComposeIdentity
 import app.mailcrane.core.CoreLog
 import app.mailcrane.core.DraftFailure
 import app.mailcrane.core.DraftKind
+import app.mailcrane.core.ForwardedFile
 import app.mailcrane.core.IdentitySummary
 import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientEntry
@@ -213,6 +214,13 @@ data class ComposeUiState(
     val attachments: List<ComposeAttachment> = emptyList(),
     /** A forward: the original message, whose attachments go along. */
     val forwardAttachmentsOf: Long? = null,
+    /** The original's files the user removed (#1349), by [ForwardedFile.position]. Kept with a saved draft. */
+    val forwardExcluded: List<UInt> = emptyList(),
+    /**
+     * The original's files as the core lists them (#1349), minus any the user attached again; null while that
+     * isn't known (no forward, its body not downloaded, or not read yet). Screen state only.
+     */
+    val forwardedFiles: List<ForwardedFile>? = null,
     /**
      * The files of the last pick that weren't attached, and why (#1315), or null. Shown until dismissed or the next
      * pick. Screen state only: never saved with a draft, Undo send or the outbox.
@@ -246,6 +254,10 @@ data class ComposeUiState(
         }
 
     val hasValidRecipient: Boolean get() = to.hasValid || cc.hasValid || bcc.hasValid
+
+    /** The forwarded files that go along (#1349): those listed that the user didn't remove. */
+    val keptForwarded: List<ForwardedFile>
+        get() = forwardedFiles.orEmpty().filter { it.position !in forwardExcluded }
 
     val canSend: Boolean
         get() = !sending && !loadingContent && fromAccountId != null && !fromHasNoServer && hasValidRecipient
@@ -302,6 +314,9 @@ class ComposeViewModel
         private val debugTools: DebugTools = NoDebugTools,
     ) : ViewModel() {
         private var suggesting: Job? = null
+
+        /** The latest read of a forward's files (#1349); a newer one replaces it. */
+        private var forwardedJob: Job? = null
         private val _state = MutableStateFlow(ComposeUiState())
         val state: StateFlow<ComposeUiState> = _state.asStateFlow()
 
@@ -574,6 +589,8 @@ class ComposeViewModel
                     inReplyTo = draft.inReplyTo,
                     references = draft.references,
                     forwardAttachmentsOf = draft.forwardAttachmentsOf,
+                    forwardExcluded = draft.forwardExcluded,
+                    forwardedFiles = null,
                     priority = draft.priority,
                     // Its identity too (#1661); its Bcc is in the saved Bcc field already.
                     identity = draft.identity,
@@ -586,6 +603,43 @@ class ComposeViewModel
                     plainTextOnly = draft.rich == null,
                 )
             }
+            refreshForwarded()
+        }
+
+        /**
+         * Reads which of the forward original's files go along (#1349), for their chips. Read again whenever the
+         * user's own files change: one of theirs with the same bytes hides a forwarded file, and removing theirs
+         * lists it again, so a file never goes out unseen. A read that fails leaves the list unknown, and the
+         * screen says the original's files will be included, as before.
+         */
+        private fun refreshForwarded() {
+            forwardedJob?.cancel()
+            val s = _state.value
+            val original = s.forwardAttachmentsOf
+            if (original == null) {
+                _state.update { it.copy(forwardedFiles = null) }
+                return
+            }
+            val own = s.attachments
+            forwardedJob =
+                viewModelScope.launch {
+                    val files =
+                        try {
+                            core.forwardAttachments(original, own)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            runCatching { Log.w(CoreLog.TAG, "compose: forwarded files of $original not read") }
+                            null
+                        }
+                    _state.update {
+                        if (it.forwardAttachmentsOf == original && it.attachments == own) {
+                            it.copy(forwardedFiles = files)
+                        } else {
+                            it
+                        }
+                    }
+                }
         }
 
         private var saveJob: Job? = null
@@ -710,6 +764,7 @@ class ComposeViewModel
                 references = references,
                 attachments = attachments,
                 forwardAttachmentsOf = forwardAttachmentsOf,
+                forwardExcluded = forwardExcluded,
                 rich = richDoc(),
                 identity = identity,
             )
@@ -864,9 +919,12 @@ class ComposeViewModel
                     inReplyTo = draft.inReplyTo,
                     references = draft.references,
                     forwardAttachmentsOf = draft.forwardAttachmentsOf,
+                    forwardExcluded = emptyList(),
+                    forwardedFiles = null,
                     plainTextOnly = true,
                 )
             }
+            refreshForwarded()
         }
 
         private fun chipsOf(entries: List<String>): RecipientFieldState =
@@ -1012,7 +1070,10 @@ class ComposeViewModel
                 s.copy(attachments = s.attachments + added, attachNotice = refused.ifEmpty { null })
             }
             // Kept by autosave too, not only on close (#1414); nothing to save when every file was refused.
-            if (addedAny) scheduleSave()
+            if (addedAny) {
+                scheduleSave()
+                refreshForwarded()
+            }
         }
 
         /** The person closed the notice about files that weren't attached. */
@@ -1022,6 +1083,15 @@ class ComposeViewModel
 
         fun removeAttachment(index: Int) {
             _state.update { s -> s.copy(attachments = s.attachments.filterIndexed { i, _ -> i != index }) }
+            scheduleSave()
+            refreshForwarded()
+        }
+
+        /** Leaves the forward original's file at [position] out of the message (#1349). */
+        fun removeForwarded(position: UInt) {
+            _state.update { s ->
+                if (position in s.forwardExcluded) s else s.copy(forwardExcluded = s.forwardExcluded + position)
+            }
             scheduleSave()
         }
 
@@ -1201,6 +1271,7 @@ class ComposeViewModel
                     references = committed.references,
                     attachments = committed.attachments,
                     forwardAttachmentsOf = committed.forwardAttachmentsOf,
+                    forwardExcluded = committed.forwardExcluded,
                     rich = committed.richDoc(),
                     identity = committed.identity,
                 )
@@ -1272,6 +1343,7 @@ class ComposeViewModel
                     references = committed.references,
                     attachments = committed.attachments,
                     forwardAttachmentsOf = committed.forwardAttachmentsOf,
+                    forwardExcluded = committed.forwardExcluded,
                     rich = committed.richDoc(),
                     identity = committed.identity,
                 )
@@ -1578,9 +1650,14 @@ private const val MAX_SUGGESTIONS = 8
 /** Many providers refuse messages over this size (M2-04). */
 const val ATTACHMENT_WARNING_BYTES = 25_000_000L
 
-/** Whether the attached files add up to more than [ATTACHMENT_WARNING_BYTES]. */
+/**
+ * Whether the attached files add up to more than [ATTACHMENT_WARNING_BYTES], counting the forwarded files that go
+ * along (#1349).
+ */
 val ComposeUiState.attachmentsTooLarge: Boolean
-    get() = attachments.sumOf { it.bytes.size.toLong() } > ATTACHMENT_WARNING_BYTES
+    get() =
+        attachments.sumOf { it.bytes.size.toLong() } + keptForwarded.sumOf { it.size.toLong() } >
+            ATTACHMENT_WARNING_BYTES
 
 /** The rich version of the body to send, or null for plain text (none needed, or plain chosen). */
 fun ComposeUiState.richDoc(): app.mailcrane.core.RichDoc? =
