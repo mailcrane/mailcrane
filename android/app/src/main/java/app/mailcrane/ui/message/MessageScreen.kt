@@ -1419,7 +1419,7 @@ internal fun labelsFit(
 private const val MAX_DIRECT_BODY = 200
 
 /** Failures where the message isn't where it was: Back comes first (#748, #979). */
-private val GONE_KINDS =
+internal val GONE_KINDS =
     setOf(
         SyncErrorKind.MESSAGE_GONE,
         SyncErrorKind.MESSAGE_MOVED,

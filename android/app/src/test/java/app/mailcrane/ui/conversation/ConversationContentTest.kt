@@ -26,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -44,6 +45,7 @@ import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.ThreadRow
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -240,6 +242,76 @@ class ConversationContentTest {
         compose.onAllNodesWithTag(CARD_ACTIONS).assertCountEquals(0)
         compose.onNodeWithText("Try again").performClick()
         assertEquals(1, retried)
+    }
+
+    /**
+     * #1383 review (9): a card whose message moved or went says so and offers "Open message", which lets the reader
+     * say where it went and offer Go to, besides Try again (#962 review).
+     */
+    @Test
+    fun aGoneCardOffersToOpenTheMessage() {
+        var opened = 0
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L),
+                    expandedBody = {
+                        ExpandedMessageCard(
+                            state = MessageState.Failed(SyncErrorKind.MESSAGE_MOVED),
+                            onRetry = {},
+                            actions = CardActions(onOpenGone = { opened++ }),
+                        )
+                    },
+                )
+            }
+        }
+        compose.onNodeWithText("Try again").assertExists()
+        compose.onNodeWithText("Open message").performClick()
+        assertEquals(1, opened)
+    }
+
+    /**
+     * #1383 review (6): a card counts as seen only once enough of it is on screen. A long second message whose header
+     * alone peeks in below the first isn't, so it's neither read nor marked read; scrolled to, it is.
+     */
+    @Test
+    fun aCardCountsAsShownOnlyOnceEnoughOfItIsOnScreen() {
+        val shown = mutableMapOf<Long, Boolean>()
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    expanded = setOf(1L, 2L),
+                    expandedBody = { m ->
+                        shown[m.id] = this.shown
+                        Box(Modifier.fillMaxWidth().height(if (m.id == 1L) 300.dp else 2_000.dp))
+                    },
+                )
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(true, shown[1L])
+        assertEquals("only its header peeks in", false, shown[2L])
+        compose.onNodeWithTag("conversation").performScrollToIndex(1)
+        compose.waitForIdle()
+        assertEquals(true, shown[2L])
+    }
+
+    /** #1383 review (6): half an item, or half the screen for an item taller than it, counts as on screen. */
+    @Test
+    fun shownEnoughNeedsHalfTheItemOrHalfTheScreen() {
+        assertTrue("all of it", shownEnough(offset = 0, size = 100, viewportStart = 0, viewportEnd = 1_000))
+        assertTrue("half of it", shownEnough(offset = 950, size = 100, viewportStart = 0, viewportEnd = 1_000))
+        assertFalse(shownEnough(offset = 960, size = 100, viewportStart = 0, viewportEnd = 1_000))
+        assertFalse("prefetched below", shownEnough(offset = 1_000, size = 100, viewportStart = 0, viewportEnd = 1_000))
+        assertTrue("half the screen", shownEnough(offset = 500, size = 5_000, viewportStart = 0, viewportEnd = 1_000))
+        assertFalse(shownEnough(offset = 600, size = 5_000, viewportStart = 0, viewportEnd = 1_000))
+        assertTrue("half off the top", shownEnough(offset = -50, size = 100, viewportStart = 0, viewportEnd = 1_000))
     }
 
     private fun detail(
