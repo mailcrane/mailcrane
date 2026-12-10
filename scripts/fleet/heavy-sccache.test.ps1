@@ -2,7 +2,8 @@
 .SYNOPSIS
 Tests heavy.ps1's sccache handling (#1841): MAILCRANE_HEAVY_NO_SCCACHE=1 runs a cargo job without the
 cache, and before a cargo job that uses it the server is started and probed, restarted once when it
-doesn't answer, and left out of the run when it still doesn't.
+doesn't answer, and left out of the run when it still doesn't. One run restarts it at a time, never under
+another slot holder that uses it, and only with enough of the wait budget left (pre-push's 120 s is).
 
 .DESCRIPTION
 A fake sccache and a fake cargo first on PATH, never a real build. The fake sccache logs each call, and
@@ -14,6 +15,13 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $heavy = Join-Path $here 'heavy.ps1'
 $failed = $false
+# Every variable the test sets is restored at the end, so a dot-sourced run keeps the seat's own values.
+$saved = @{}
+foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE', 'DEV_SYNC_SEAT',
+    'MAILCRANE_HEAVY_MUTEX', 'MAILCRANE_HEAVY_LOCK_FILE', 'MAILCRANE_HEAVY_WATCH_SECONDS', 'MAILCRANE_HEAVY_REFUSALS_FILE',
+    'MAILCRANE_HEAVY_FREE_MB_FILE', 'MAILCRANE_HEAVY_FREE_DISK_GB') {
+    $saved[$n] = [Environment]::GetEnvironmentVariable($n)
+}
 # Its own mutex and lock file, so the tests never wait behind (or block) a real build.
 $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-sccache-test-$PID"
 $dir = Join-Path ([IO.Path]::GetTempPath()) "heavy-sccache-test-$PID"
@@ -28,10 +36,6 @@ $env:MAILCRANE_HEAVY_FREE_MB_FILE = $plentyFile
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
 $env:DEV_SYNC_SEAT = 'sccache-seat'
 $savedPath = $env:PATH
-$saved = @{}
-foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'SCCACHE_DIR', 'SCCACHE_CACHE_SIZE') {
-    $saved[$n] = [Environment]::GetEnvironmentVariable($n)
-}
 function Check([bool]$ok, [string]$what, [string]$detail) {
     if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; if ($detail) { Write-Host $detail }; $script:failed = $true }
 }
@@ -51,8 +55,10 @@ $env:MAILCRANE_FAKE_CARGO_LOG = $cargoLog
     'if defined MAILCRANE_FAKE_SCCACHE_HANG ping -n 6 127.0.0.1 >nul',
     '>> "%MAILCRANE_FAKE_SCCACHE_COUNT%" echo x',
     'for /f %%c in (''find /c /v "" ^< "%MAILCRANE_FAKE_SCCACHE_COUNT%"'') do set n=%%c',
+    'if defined MAILCRANE_FAKE_SCCACHE_FAIL_FROM if %n% GEQ %MAILCRANE_FAKE_SCCACHE_FAIL_FROM% goto fail',
     'if not defined MAILCRANE_FAKE_SCCACHE_FAIL goto pass',
     'if %n% GTR %MAILCRANE_FAKE_SCCACHE_FAIL% goto pass',
+    ':fail',
     'echo sccache: error: failed to execute compile 1>&2',
     'echo Failed to send data to or receive data from server 1>&2',
     'echo An existing connection was forcibly closed by the remote host. (os error 10054) 1>&2',
@@ -80,7 +86,7 @@ function Read-Log([string] $Path) { if (Test-Path $Path) { @(Get-Content $Path |
 function Invoke-Case([hashtable] $EnvVars, [string[]] $Command) {
     Remove-Item -Force $sccacheLog, $probeCount, $cargoLog -ErrorAction SilentlyContinue
     Get-ChildItem -LiteralPath $dir -Filter 'heavy.lock.job-*' | Remove-Item -Force -ErrorAction SilentlyContinue
-    foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'MAILCRANE_FAKE_SCCACHE_FAIL',
+    foreach ($n in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'MAILCRANE_HEAVY_NO_SCCACHE', 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM',
         'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
@@ -106,6 +112,24 @@ function Format-Case($R) {
 # The sccache calls without the job marker, and whether every call came before the job object.
 function Get-Calls($R) { @($R.Sccache | ForEach-Object { ($_ -replace ' \| job=\w+$', '').Trim() }) }
 function Test-BeforeJob($R) { -not ($R.Sccache | Where-Object { $_ -notmatch '\| job=no$' }) }
+# Another run restarting the server: a process holding the restart mutex, returned once it holds it. It
+# lets go 2 s after the file $Until exists (heavy.ps1 has reached the point the case is about: no fixed
+# delay, which a slow runner would outlast), or after $Seconds.
+$holders = @()
+$restartMutexName = "$env:MAILCRANE_HEAVY_MUTEX-sccache"
+function Start-RestartHolder([int] $Seconds, [string] $Until = '') {
+    if ($Until) { Remove-Item -Force -LiteralPath $Until -ErrorAction SilentlyContinue }
+    $ready = Join-Path $dir "holder-$([guid]::NewGuid().ToString('N')).ready"
+    $script = "`$m = [System.Threading.Mutex]::new(`$false, '$restartMutexName'); `$null = `$m.WaitOne(); " +
+        "Set-Content -LiteralPath '$ready' x; `$end = (Get-Date).AddSeconds($Seconds); " +
+        "while ((Get-Date) -lt `$end) { if ('$Until' -and (Test-Path -LiteralPath '$Until')) { Start-Sleep -Seconds 2; break }; Start-Sleep -Milliseconds 200 }; " +
+        "`$m.ReleaseMutex()"
+    $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-Command', $script)
+    $script:holders += $p
+    $until = (Get-Date).AddSeconds(20)
+    while (-not (Test-Path -LiteralPath $ready) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 100 }
+    return $p
+}
 $withWrapper = 'RUSTC_WRAPPER=[sccache] CARGO_BUILD_RUSTC_WRAPPER=[]'
 $noWrapper = 'RUSTC_WRAPPER=[] CARGO_BUILD_RUSTC_WRAPPER=[]'
 
@@ -150,18 +174,58 @@ try {
     Check ($r.Out -match [regex]::Escape("heavy: sccache isn't answering (no answer within 1 s); running this job without it.") -and @($r.Out -split "`n" | Where-Object { $_ -match 'restarting its server once' }).Count -eq 1) 'a hanging probe: abandoned after the timeout, one restart, then the "isn''t answering" line' (Format-Case $r)
     Check ($r.Seconds -lt 60) "a hanging probe: the run stays well inside the 9-minute budget ($([int]$r.Seconds) s)" (Format-Case $r)
 
-    # 7b. Another heavy job holds a slot: the shared server isn't restarted under it; this job runs uncached.
+    # 7b. Another heavy job holds a slot, with no record saying it doesn't use sccache: the shared server
+    # isn't restarted under it; this job runs uncached.
     $holder = [System.Threading.Mutex]::new($false, $env:MAILCRANE_HEAVY_MUTEX)
     $null = $holder.WaitOne(0)
     try {
         $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1' } @($fakeCargo, 'build')
     } finally { $holder.ReleaseMutex(); $holder.Dispose() }
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV' -and $r.Cargo.Count -eq 1 -and $r.Cargo[0] -eq $noWrapper) 'another job in a slot: no --stop-server, and the job runs without the wrapper' (Format-Case $r)
-    Check ($r.Out -match [regex]::Escape("another heavy job is running, so its server isn't restarted; running this job without it.")) 'another job in a slot: the log says why there was no restart' (Format-Case $r)
+    Check ($r.Out -match [regex]::Escape("another heavy job is using it, so its server isn't restarted; running this job without it.")) 'another job in a slot: the log says why there was no restart' (Format-Case $r)
+
+    # 7b2. The slot's holder is a live run whose record says it doesn't use sccache: it doesn't block the restart.
+    $holder = [System.Threading.Mutex]::new($false, $env:MAILCRANE_HEAVY_MUTEX)
+    $null = $holder.WaitOne(0)
+    $meStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+    [pscustomobject]@{ pid = $PID; pidStart = $meStart; seat = 'other-seat'; dir = $dir; command = 'cargo build'; sinceTicks = [DateTime]::UtcNow.Ticks; sccache = $false } |
+        ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $env:MAILCRANE_HEAVY_LOCK_FILE
+    try {
+        $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1' } @($fakeCargo, 'build')
+    } finally { $holder.ReleaseMutex(); $holder.Dispose(); Remove-Item -Force -LiteralPath $env:MAILCRANE_HEAVY_LOCK_FILE -ErrorAction SilentlyContinue }
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV' -and $r.Cargo[0] -eq $withWrapper) 'a slot holder that doesn''t use sccache: the server is restarted, the job keeps the wrapper' (Format-Case $r)
 
     # 7c. Too little of the wait budget left for a restart: none, the job runs uncached.
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '20' } @($fakeCargo, 'build')
     Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV' -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match 'too little of the wait budget is left') 'little budget left: no restart, the job runs without the wrapper' (Format-Case $r)
+
+    # 7c2. Pre-push's budget (prepush-clippy: 120 s) with the default probe timeout: the restart happens.
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '120' } @($fakeCargo, 'clippy')
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / --stop-server / --start-server / rustc -vV' -and $r.Cargo[0] -eq $withWrapper -and $r.Out -match 'answers after the restart') 'pre-push budget (120 s), default probe timeout: the server is restarted' (Format-Case $r)
+
+    # 7c3. Another run is restarting the server: this one waits, probes again, and doesn't restart it too.
+    $null = Start-RestartHolder 120 $probeCount
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / rustc -vV' -and $r.Cargo[0] -eq $withWrapper -and $r.Out -notmatch 'is restarting its server once') 'another run restarting: wait, probe again, no second restart, the job keeps the wrapper' (Format-Case $r)
+    Check ($r.Out -match 'another run is restarting its server, waiting for it') 'another run restarting: the log says it waits' (Format-Case $r)
+
+    # 7c4. Another run's restart outlasts what a restart costs: no restart, the job runs uncached.
+    $null = Start-RestartHolder 60
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL = '1'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '1' } @($fakeCargo, 'build')
+    foreach ($h in $holders) { Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue }
+    Check ($r.Code -eq 0 -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV' -and $r.Cargo[0] -eq $noWrapper -and $r.Out -match [regex]::Escape("another run is restarting it, so its server isn't restarted")) 'another run''s restart takes too long: no restart, the job runs without the wrapper' (Format-Case $r)
+    Check ($r.Seconds -lt 40) "another run's restart takes too long: the wait is bounded ($([int]$r.Seconds) s)" (Format-Case $r)
+
+    # 7c5. A healthy server, but another run starts restarting it before this one takes its slot: the job
+    # waits for the restart to end before it compiles.
+    $null = Start-RestartHolder 120 $env:MAILCRANE_HEAVY_LOCK_FILE
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $withWrapper -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / rustc -vV' -and $r.Out -match 'another run is restarting the sccache server; waiting for it to finish') 'a restart in progress at the slot: the job waits for it, checks again, then runs with the wrapper' (Format-Case $r)
+
+    # 7c6. The same, but that restart didn't help: the check after the wait fails, the job runs uncached.
+    $null = Start-RestartHolder 120 $env:MAILCRANE_HEAVY_LOCK_FILE
+    $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_FAKE_SCCACHE_FAIL_FROM = '2' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 0 -and $r.Cargo[0] -eq $noWrapper -and ((Get-Calls $r) -join ' / ') -eq '--start-server / rustc -vV / rustc -vV' -and $r.Out -match "sccache isn't answering \(sccache: error: failed to execute compile\); running this job without it") 'a failed restart at the slot: the check after the wait fails, the job runs without the wrapper' (Format-Case $r)
 
     # 7d. A probe timeout that isn't a number above 0 falls back to 30 s (0 would fail every probe).
     $r = Invoke-Case @{ RUSTC_WRAPPER = 'sccache'; MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS = '0' } @($fakeCargo, 'build')
@@ -184,18 +248,16 @@ try {
     Check ($r.Code -eq 0 -and $r.Sccache.Count -eq 0 -and $r.Out -notmatch 'sccache' -and $r.Cargo[0] -eq 'RUSTC_WRAPPER=[C:\nowhere\sccache.exe] CARGO_BUILD_RUSTC_WRAPPER=[]') 'sccache not installed: no probe, no line' (Format-Case $r)
 } finally {
     $env:PATH = $savedPath
-    foreach ($n in 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS',
-        'MAILCRANE_FAKE_SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_COUNT', 'MAILCRANE_FAKE_CARGO_LOG', 'DEV_SYNC_SEAT') {
+    foreach ($n in 'MAILCRANE_FAKE_SCCACHE_FAIL', 'MAILCRANE_FAKE_SCCACHE_FAIL_FROM', 'MAILCRANE_FAKE_SCCACHE_HANG', 'MAILCRANE_FAKE_CARGO_EXIT', 'MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS',
+        'MAILCRANE_FAKE_SCCACHE_LOG', 'MAILCRANE_FAKE_SCCACHE_COUNT', 'MAILCRANE_FAKE_CARGO_LOG') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
     foreach ($n in $saved.Keys) {
         if ($null -eq $saved[$n]) { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue } else { Set-Item "Env:\$n" $saved[$n] }
     }
-    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match [regex]::Escape($dir) } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    # Every heavy.ps1 run above ran in the foreground and has ended: only a mutex holder may be left.
+    foreach ($h in $holders) { Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
-    Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB -ErrorAction SilentlyContinue
 }
 
 if ($failed) { exit 1 }
