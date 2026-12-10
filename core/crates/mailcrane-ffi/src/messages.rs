@@ -10,7 +10,7 @@ use mailcrane_store::{
     BodyState, FolderId, MessageHeader, MessageId, Store, StoreError, ACCOUNT_COLOR_COUNT,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::sync::{SyncErrorKind, SyncFailure};
 
@@ -764,8 +764,28 @@ use mailcrane_mime::cid_url;
 /// than the viewport, whatever their `width` or `min-width`. Tables keep
 /// their width, so a fixed 600 or 900 px newsletter still zooms out to fit
 /// as a whole (#342).
+///
+/// Each paragraph takes its direction from its own first strong character,
+/// as `dir="auto"` would per paragraph (#1344): the body and its usual block
+/// elements are `unicode-bidi:plaintext`, so an Arabic or Hebrew paragraph
+/// is right-to-left beside an English one, and a line break (`<br>`, or a
+/// newline in a `pre`) starts a new bidi paragraph (UAX #9 P1). Lines then
+/// align to each paragraph's own start, as `text-align` is left at its
+/// `start` default: setting it would undo a sender's `align="center"`.
+/// A sender's `dir="ltr"` or `dir="rtl"`, on the block or an ancestor,
+/// still wins: those blocks are `isolate`, which keeps the `direction` it
+/// sets. A `dir="auto"` outside those keeps the per-paragraph rule; inside
+/// one it's resolved as a whole, as HTML does. A block whose inline style
+/// sets `direction` keeps it the same way. None of this is `!important`, so
+/// a sender's inline `unicode-bidi` or `text-align` keeps winning too.
+///
+/// Known limits: a list item's marker and a quote's bar stay on the side
+/// of the element's own direction (the device's, unless the sender set
+/// one), while its text aligns to its paragraph; and a `dir` on the
+/// sender's `<html>` or `<body>` doesn't survive the sanitiser.
 pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
     let remote = if allow_remote { " https:" } else { "" };
+    let bidi = paragraph_direction_css();
     format!(
         "<!DOCTYPE html><html><head>\
          <meta charset=\"utf-8\">\
@@ -774,6 +794,7 @@ pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
          img-src {CID_SCHEME}: data:{remote}; style-src 'unsafe-inline'\">\
          <meta name=\"viewport\" content=\"width=device-width\">\
          <style>body{{margin:16px;overflow-wrap:break-word}}\
+         {bidi}\
          img{{max-width:100%;height:auto}}\
          pre{{white-space:pre-wrap}}\
          pre,code,tt,kbd,samp{{white-space:pre-wrap !important}}\
@@ -785,6 +806,75 @@ pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
          blockquote{{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}}</style>\
          </head><body>{body}</body></html>"
     )
+}
+
+/// The block elements whose paragraphs [`html_document`] resolves alone (#1344):
+/// the sanitiser's kept blocks (`sanitize/policy.rs`); HTML5 sectioning tags
+/// never reach the document. Elements a sender turns into blocks with
+/// `display` aren't covered: their text takes the direction of the block
+/// around them.
+const BIDI_BLOCKS: &[&str] = &[
+    "p",
+    "div",
+    "li",
+    "dd",
+    "dt",
+    "td",
+    "th",
+    "caption",
+    "pre",
+    "blockquote",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "center",
+    "address",
+];
+
+/// [`html_document`]'s per-paragraph direction rules (#1344): the body and
+/// [`BIDI_BLOCKS`] are `plaintext`, except where the sender set a direction,
+/// by a `dir` attribute or an inline `direction`, on the block or an
+/// ancestor. Those are `isolate`, which keeps that direction. Spelled out
+/// without `:is()`, which an old WebView would drop with the whole rule.
+fn paragraph_direction_css() -> &'static str {
+    static CSS: OnceLock<String> = OnceLock::new();
+    CSS.get_or_init(|| {
+        let blocks = BIDI_BLOCKS.join(",");
+        // `i`: HTML matches `dir` values without regard to case. The sanitiser
+        // writes each kept declaration as `name:value`, lower-case name, joined
+        // by `;` (`filter_style`), so these match a `direction` declaration of
+        // `ltr`, `rtl` or `initial` (which is ltr) and nothing else: not a font
+        // named "Direction Sans", and not `inherit`, `unset` or `revert`,
+        // which set no direction of their own. Prefix matches: a later
+        // `direction` in the same style, or an invalid value starting with
+        // one of these, still counts as the sender's (rare; left as is).
+        let styled = [
+            r#"[style^="direction:ltr" i]"#,
+            r#"[style^="direction:rtl" i]"#,
+            r#"[style^="direction:initial" i]"#,
+            r#"[style*=";direction:ltr" i]"#,
+            r#"[style*=";direction:rtl" i]"#,
+            r#"[style*=";direction:initial" i]"#,
+        ];
+        let mut sender = vec!["[dir=ltr i]".to_owned(), "[dir=rtl i]".to_owned()];
+        for set in ["[dir=ltr i]", "[dir=rtl i]"].iter().chain(&styled) {
+            for block in BIDI_BLOCKS {
+                sender.push(format!("{set} {block}"));
+            }
+        }
+        for set in styled {
+            for block in BIDI_BLOCKS {
+                sender.push(format!("{block}{set}"));
+            }
+        }
+        format!(
+            "body,{blocks}{{unicode-bidi:plaintext}}{}{{unicode-bidi:isolate}}",
+            sender.join(",")
+        )
+    })
 }
 
 fn address(a: mailcrane_mime::Address) -> MessageAddress {
@@ -1956,6 +2046,90 @@ Content-Type: text/html
         assert!(html.contains("src=\"https://example.com/a.png\""));
         assert!(html.contains("img-src mailcrane-cid: data: https:;"));
         assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn each_html_paragraph_takes_its_own_direction_unless_the_sender_set_one() {
+        // #1344: `dir="auto"` per paragraph, the sender's `dir` or inline `direction` winning.
+        let html = html_document(
+            "<p>\u{0639}\u{0631}\u{0628}\u{064A}</p><p>English</p>\
+             <div dir=\"ltr\">\u{0639}\u{0631}\u{0628}\u{064A}</div>",
+            false,
+        );
+        let style = html
+            .split("<style>")
+            .nth(1)
+            .and_then(|s| s.split("</style>").next())
+            .unwrap_or_default();
+        let rules: Vec<(&str, &str)> = style.split('}').filter_map(|r| r.split_once('{')).collect();
+        let plaintext: Vec<&str> = rules
+            .iter()
+            .filter(|(_, d)| *d == "unicode-bidi:plaintext")
+            .flat_map(|(s, _)| s.split(','))
+            .collect();
+        let isolate: Vec<&str> = rules
+            .iter()
+            .filter(|(_, d)| *d == "unicode-bidi:isolate")
+            .flat_map(|(s, _)| s.split(','))
+            .collect();
+        // Loose text in the body, the plain fallback's `pre`, paragraphs, list items, cells and quotes.
+        for block in [
+            "body",
+            "p",
+            "div",
+            "li",
+            "td",
+            "th",
+            "caption",
+            "pre",
+            "blockquote",
+            "h1",
+            "h6",
+            "center",
+            "address",
+        ] {
+            assert!(plaintext.contains(&block), "{block} isn't plaintext");
+        }
+        // A sender's direction, on the block itself or an ancestor, wins over plaintext: each of these selectors
+        // has an attribute selector, so it's more specific than a bare element's.
+        for sel in [
+            "[dir=ltr i]",
+            "[dir=rtl i]",
+            "[dir=ltr i] p",
+            "[dir=rtl i] td",
+            "[dir=rtl i] pre",
+            r#"[style^="direction:rtl" i] div"#,
+            r#"[style*=";direction:ltr" i] td"#,
+            r#"p[style^="direction:ltr" i]"#,
+            r#"blockquote[style*=";direction:rtl" i]"#,
+        ] {
+            assert!(
+                isolate.contains(&sel),
+                "{sel} doesn't keep the sender's direction"
+            );
+        }
+        assert!(isolate.iter().all(|s| s.contains('[')), "{isolate:?}");
+        // A direction that sets none of its own (`inherit`, `unset`) isn't the sender's: only ltr, rtl and
+        // initial (ltr) match.
+        assert!(
+            isolate
+                .iter()
+                .filter(|s| s.contains("direction:"))
+                .all(|s| ["ltr", "rtl", "initial"]
+                    .iter()
+                    .any(|v| s.contains(&format!("direction:{v}\" i]")))),
+            "{isolate:?}"
+        );
+        assert!(isolate.contains(&r#"div[style^="direction:initial" i]"#));
+        // Sectioning tags the sanitiser drops get no rule.
+        assert!(!plaintext.contains(&"section") && !plaintext.contains(&"nav"));
+        // `dir="auto"` keeps per-paragraph resolution: it's left out of the sender rule.
+        assert!(!isolate.iter().any(|s| s.contains("auto")));
+        // Not `!important`, and alignment left at `start`, so a sender's own `text-align` or `align` still applies.
+        for (_, decls) in rules.iter().filter(|(_, d)| d.contains("unicode-bidi")) {
+            assert!(!decls.contains("!important") && !decls.contains("text-align"));
+        }
+        assert!(html.contains("<div dir=\"ltr\">"));
     }
 
     /// #441: `get_message` passes the account's Gmail-ness to the sender check, so a Google
