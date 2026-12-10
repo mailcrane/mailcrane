@@ -70,6 +70,9 @@ class TrustedImageSendersViewModel
         private val _state = MutableStateFlow(TrustedImagesState())
         val state: StateFlow<TrustedImagesState> = _state.asStateFlow()
 
+        /** Removals in flight: a second tap on the same entry does nothing (#555 self-review). */
+        private val removing = mutableSetOf<TrustedImageSender>()
+
         init {
             viewModelScope.launch { read() }
         }
@@ -82,9 +85,6 @@ class TrustedImageSendersViewModel
                 _state.update { it.copy(loaded = true, unreadable = true) }
             }
         }
-
-        /** Removals in flight: a second tap on the same entry does nothing (#555 self-review). */
-        private val removing = mutableSetOf<TrustedImageSender>()
 
         /** Stops trusting [sender]: its messages ask before loading images again. */
         fun remove(sender: TrustedImageSender) {

@@ -472,6 +472,9 @@ class MessageViewModel
         private val sharing = SheetGuard()
         private val printing = SheetGuard()
 
+        /** A save in flight: a second tap does nothing while it runs (#555 self-review). */
+        private var trusting: Job? = null
+
         init {
             // Shows where a follow found it before, at once (#1120), and checks again.
             reload()
@@ -752,9 +755,6 @@ class MessageViewModel
                     }
                 }
         }
-
-        /** A save in flight: a second tap does nothing while it runs (#555 self-review). */
-        private var trusting: Job? = null
 
         /**
          * The user chose "Always for <address>" or "Always for <domain>" in the banner (#555): the core saves the
