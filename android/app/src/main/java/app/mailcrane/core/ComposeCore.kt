@@ -45,6 +45,16 @@ interface ComposeCore {
     suspend fun signatureFor(accountId: Long): String?
 
     /**
+     * The files a forward of [messageId] carries along (#1349), for chips. One with the same bytes as a file in
+     * [own] goes once, as the user's, so it isn't listed. Null while the original's body isn't downloaded (or
+     * doesn't read); empty when the original is gone. @throws SendFailure when the database can't be read.
+     */
+    suspend fun forwardAttachments(
+        messageId: Long,
+        own: List<ComposeAttachment>,
+    ): List<ForwardedFile>? = null
+
+    /**
      * A JMAP account's identities as the last sync stored them, in the server's order (#1661, RFC 8621 §6); empty
      * for an IMAP account or one not synced yet. @throws SyncFailure when the database can't be read.
      */
@@ -200,6 +210,11 @@ class UniffiComposeCore(
 
     override suspend fun signatureFor(accountId: Long): String? =
         withContext(io) { signatureForDraft(dbPath, accountId) }
+
+    override suspend fun forwardAttachments(
+        messageId: Long,
+        own: List<ComposeAttachment>,
+    ): List<ForwardedFile>? = withContext(io) { app.mailcrane.core.forwardAttachments(dbPath, messageId, own) }
 
     override suspend fun listIdentities(accountId: Long): List<IdentitySummary> =
         withContext(io) { app.mailcrane.core.listIdentities(dbPath, accountId) }

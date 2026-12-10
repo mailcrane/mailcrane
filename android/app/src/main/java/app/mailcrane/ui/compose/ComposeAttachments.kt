@@ -31,8 +31,9 @@ import app.mailcrane.R
 import app.mailcrane.ui.text.isolate
 
 /**
- * Attached files as chips (name, size, remove), with the size warning (M2-04), and the notice naming picked files
- * that weren't attached (#1315), which shows even when nothing is attached.
+ * Attached files as chips (name, size, remove), then a forward's original files, removed the same way (#1349), with
+ * the size warning (M2-04), and the notice naming picked files that weren't attached (#1315), which shows even when
+ * nothing is attached. While a forward's files can't be listed yet, a line says they will be included.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -40,31 +41,26 @@ internal fun ComposeAttachments(
     state: ComposeUiState,
     onRemove: (Int) -> Unit,
     onDismissNotice: () -> Unit = {},
+    onRemoveForwarded: (UInt) -> Unit = {},
 ) {
     state.attachNotice?.let { AttachNotice(it, onDismissNotice) }
-    if (state.attachments.isEmpty() && state.forwardAttachmentsOf == null) return
+    val forwarded = state.keptForwarded
+    val forwardedUnknown = state.forwardAttachmentsOf != null && state.forwardedFiles == null
+    if (state.attachments.isEmpty() && forwarded.isEmpty() && !forwardedUnknown) return
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("compose-attachments")) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             state.attachments.forEachIndexed { index, a ->
                 val size = Formatter.formatShortFileSize(context, a.bytes.size.toLong())
-                val remove = stringResource(R.string.compose_remove_attachment, isolate(a.filename))
-                InputChip(
-                    selected = false,
-                    onClick = { onRemove(index) },
-                    enabled = !state.sending,
-                    label = { Text("${isolate(a.filename)} · $size", maxLines = 1) },
-                    trailingIcon = {
-                        Icon(
-                            painterResource(R.drawable.ic_mc_close),
-                            contentDescription = remove,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    },
-                )
+                AttachmentChip(a.filename, size, enabled = !state.sending) { onRemove(index) }
+            }
+            // The sender's names, cleaned by the core and isolated here like the user's own (#711).
+            forwarded.forEach { f ->
+                val size = Formatter.formatShortFileSize(context, f.size.toLong())
+                AttachmentChip(f.filename, size, enabled = !state.sending) { onRemoveForwarded(f.position) }
             }
         }
-        if (state.forwardAttachmentsOf != null) {
+        if (forwardedUnknown) {
             Text(
                 text = stringResource(R.string.compose_forward_attachments),
                 style = MaterialTheme.typography.bodySmall,
@@ -79,6 +75,30 @@ internal fun ComposeAttachments(
             )
         }
     }
+}
+
+/** One file's chip: its name and size; tapping it removes the file. */
+@Composable
+private fun AttachmentChip(
+    filename: String,
+    size: String,
+    enabled: Boolean,
+    onRemove: () -> Unit,
+) {
+    val remove = stringResource(R.string.compose_remove_attachment, isolate(filename))
+    InputChip(
+        selected = false,
+        onClick = onRemove,
+        enabled = enabled,
+        label = { Text("${isolate(filename)} · $size", maxLines = 1) },
+        trailingIcon = {
+            Icon(
+                painterResource(R.drawable.ic_mc_close),
+                contentDescription = remove,
+                modifier = Modifier.size(18.dp),
+            )
+        },
+    )
 }
 
 /**

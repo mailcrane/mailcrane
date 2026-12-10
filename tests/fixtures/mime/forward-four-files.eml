@@ -1,0 +1,46 @@
+From: Bob Example <bob@example.net>
+To: Alice <alice@example.org>
+Subject: Four files to forward
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <forward-chips@example.net>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix"
+
+--mix
+Content-Type: multipart/related; boundary="rel"
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<p><img src="cid:logo@example.net"> Four files for the plan.</p>
+--rel
+Content-Type: image/png; name="logo.png"
+Content-Disposition: inline; filename="logo.png"
+Content-ID: <logo@example.net>
+Content-Transfer-Encoding: base64
+
+iVBORyBsb2dv
+--rel--
+--mix
+Content-Type: application/pdf; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjcgcmVwb3J0
+--mix
+Content-Type: text/plain; name="notes.txt"
+Content-Disposition: attachment; filename="notes.txt"
+
+first notes
+--mix
+Content-Type: text/plain; name="notes.txt"
+Content-Disposition: attachment; filename="notes.txt"
+
+second notes
+--mix
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe
+Content-Transfer-Encoding: base64
+
+TVogZmFrZQ==
+--mix--

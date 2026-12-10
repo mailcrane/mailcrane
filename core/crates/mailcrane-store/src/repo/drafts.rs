@@ -48,6 +48,9 @@ pub struct DraftFields {
     pub rich_json: Option<String>,
     /// For a forward: the original message, whose attachments go along.
     pub forward_of: Option<crate::MessageId>,
+    /// For a forward: the original's files the user removed (#1349), by
+    /// position in the order the reader lists them. Empty sends them all.
+    pub forward_excluded: Vec<u32>,
     /// The files attached, in order. In the outbox they're inside the built
     /// message (`raw`) instead, and this is empty.
     pub attachments: Vec<DraftAttachment>,
@@ -111,10 +114,14 @@ fn split_lines(text: &str) -> Vec<String> {
 const COLS: &str = "id, account_id, to_list, cc_list, bcc_list, subject, body, in_reply_to, \
     references_list, message_id_header, server_folder_id, server_uid, dirty, attempts, \
     next_attempt_at, version, updated_at, is_conflict, priority, rich_json, forward_of, \
-    pgp_sign, pgp_encrypt, identity_id, identity_email";
+    pgp_sign, pgp_encrypt, identity_id, identity_email, forward_excluded";
 
 fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     let folder: Option<i64> = r.get(10)?;
+    let (forward_of, forward_excluded) = forward_of_row(
+        r.get::<_, Option<i64>>(20)?.map(crate::MessageId),
+        r.get::<_, Option<String>>(25)?.as_deref(),
+    );
     let uid: Option<i64> = r.get(11)?;
     let references: String = r.get(8)?;
     Ok(Draft {
@@ -130,7 +137,8 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
             references: references.split_whitespace().map(str::to_owned).collect(),
             priority: crate::Priority::parse(&r.get::<_, String>(18)?),
             rich_json: r.get(19)?,
-            forward_of: r.get::<_, Option<i64>>(20)?.map(crate::MessageId),
+            forward_of,
+            forward_excluded,
             // Read by `with_attachments`.
             attachments: Vec::new(),
             security: DraftSecurity {
@@ -150,6 +158,44 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
         updated_at: r.get(16)?,
         is_conflict: r.get::<_, i64>(17)? != 0,
     })
+}
+
+/// `forward_excluded` as stored (#1349): NULL for none, otherwise a JSON array of positions.
+pub(crate) fn excluded_to_column(excluded: &[u32]) -> Option<String> {
+    if excluded.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = excluded.iter().map(u32::to_string).collect();
+    Some(format!("[{}]", list.join(",")))
+}
+
+/// The positions in a stored `forward_excluded` (#1349), or `None` when it isn't a JSON array
+/// of non-negative integers. NULL and `[]` are both "nothing left out".
+pub(crate) fn excluded_from_column(column: Option<&str>) -> Option<Vec<u32>> {
+    let Some(text) = column else {
+        return Some(Vec::new());
+    };
+    let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    inner
+        .split(',')
+        .map(|p| p.trim().parse::<u32>().ok())
+        .collect()
+}
+
+/// A forward's original and its left-out files as a row holds them. A `forward_excluded` that
+/// doesn't read (a corrupt column) can't say which files the user removed, and sending one they
+/// removed is the worse mistake, so the row forwards none of them: no original (#1349).
+fn forward_of_row(
+    forward_of: Option<crate::MessageId>,
+    excluded: Option<&str>,
+) -> (Option<crate::MessageId>, Vec<u32>) {
+    match excluded_from_column(excluded) {
+        Some(positions) => (forward_of, positions),
+        None => (None, Vec::new()),
+    }
 }
 
 /// How many of `attachments`, from the first, fit in a draft: [`MAX_DRAFT_ATTACHMENT_BYTES`]
@@ -205,6 +251,7 @@ fn same_text(stored: &DraftFields, fields: &DraftFields) -> bool {
         priority,
         rich_json,
         forward_of,
+        forward_excluded,
         attachments: _,
         security,
         identity_id,
@@ -225,6 +272,7 @@ fn same_text(stored: &DraftFields, fields: &DraftFields) -> bool {
         && stored.priority == *priority
         && stored.rich_json == *rich_json
         && stored.forward_of == *forward_of
+        && stored.forward_excluded == *forward_excluded
         && stored.security == *security
         && stored.identity_id == *identity_id
         && stored.identity_email == *identity_email
@@ -313,8 +361,9 @@ pub(crate) fn insert_draft(
     tx.execute(
         "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
          in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
-         priority, rich_json, forward_of, pgp_sign, pgp_encrypt, identity_id, identity_email) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         priority, rich_json, forward_of, pgp_sign, pgp_encrypt, identity_id, identity_email, \
+         forward_excluded) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             account.0,
             join_lines(&fields.to),
@@ -332,7 +381,8 @@ pub(crate) fn insert_draft(
             fields.security.sign,
             fields.security.encrypt,
             fields.identity_id,
-            fields.identity_email
+            fields.identity_email,
+            excluded_to_column(&fields.forward_excluded)
         ],
     )?;
     let id = DraftId(tx.last_insert_rowid());
@@ -468,7 +518,8 @@ impl Store {
              body = ?6, in_reply_to = ?7, references_list = ?8, dirty = 1, attempts = 0, \
              next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
              rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14, \
-             identity_id = ?15, identity_email = ?16, retired_by_op = NULL WHERE id = ?1",
+             identity_id = ?15, identity_email = ?16, forward_excluded = ?17, retired_by_op = NULL \
+             WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -485,7 +536,8 @@ impl Store {
                 fields.security.sign,
                 fields.security.encrypt,
                 fields.identity_id,
-                fields.identity_email
+                fields.identity_email,
+                excluded_to_column(&fields.forward_excluded)
             ],
         )?;
         // The new version's attachments replace the old ones, as many as fit.
