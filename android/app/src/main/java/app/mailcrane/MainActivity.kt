@@ -21,7 +21,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -42,6 +41,7 @@ import app.mailcrane.security.LockUi
 import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.settings.ThemeMode
 import app.mailcrane.settings.WelcomeTestMailButton
+import app.mailcrane.ui.AccountHome
 import app.mailcrane.ui.MailHome
 import app.mailcrane.ui.StoreGate
 import app.mailcrane.ui.account.AccountsViewModel
@@ -49,6 +49,7 @@ import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
 import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
+import app.mailcrane.ui.rememberAccountHomeStates
 import app.mailcrane.ui.theme.Appearance
 import app.mailcrane.ui.theme.FollowSystemBars
 import app.mailcrane.ui.theme.LaunchThemeMirror
@@ -262,6 +263,8 @@ class MainActivity : FragmentActivity() {
             }
         }
         val id = accounts.currentId
+        // Kept while Add account replaces the home, so Back lands on the Settings page it was opened from (#1878).
+        val homeStates = rememberAccountHomeStates(id)
         NotificationPermissionPrompt(hasAccount = id != null)
         when {
             addingAccount -> {
@@ -281,7 +284,7 @@ class MainActivity : FragmentActivity() {
             accounts.accounts == null -> Surface(color = MaterialTheme.colorScheme.surface) {}
             id != null ->
                 // A new key per account, so its screens start fresh.
-                key(id) {
+                AccountHome(homeStates, id) {
                     MailHome(
                         accountId = id,
                         accounts = accounts.accounts.orEmpty(),

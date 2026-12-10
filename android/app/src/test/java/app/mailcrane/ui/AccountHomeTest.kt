@@ -1,0 +1,109 @@
+package app.mailcrane.ui
+
+import android.app.Application
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * Back from Add account opened in Settings lands in Settings, not on the mailbox (#1878): the home's saved
+ * screens are kept while Add account replaces it, and only for the account shown.
+ */
+@RunWith(RobolectricTestRunner::class)
+// A plain Application: the real one loads the native core, which these tests don't need.
+@Config(sdk = [35], application = Application::class)
+class AccountHomeTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private var adding by mutableStateOf(false)
+    private var account by mutableStateOf<Long?>(1L)
+
+    /** Mirrors `MainActivity.AppContent`: Add account replaces the home while it's open. */
+    private fun show() {
+        compose.setContent {
+            val states = rememberAccountHomeStates(account)
+            val id = account
+            when {
+                adding -> Text("Add account")
+                id != null -> AccountHome(states, id) { Home(id) }
+                else -> Text("Welcome")
+            }
+        }
+    }
+
+    /** A home whose Settings page is saved state, like `MailboxScreen`'s. */
+    @Composable
+    private fun Home(id: Long) {
+        var settings by rememberSaveable { mutableStateOf(false) }
+        if (settings) {
+            Text("Settings of $id")
+        } else {
+            TextButton(onClick = { settings = true }) { Text("Mailbox of $id") }
+        }
+    }
+
+    private fun openSettings(id: Long) {
+        compose.onNodeWithText("Mailbox of $id").performClick()
+        compose.onNodeWithText("Settings of $id").assertIsDisplayed()
+    }
+
+    @Test
+    fun backFromAddAccountLandsInSettings() {
+        show()
+        openSettings(1)
+        adding = true
+        compose.onNodeWithText("Add account").assertIsDisplayed()
+        adding = false
+        compose.onNodeWithText("Settings of 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun anotherAccountStartsFresh() {
+        show()
+        openSettings(1)
+        account = 2L
+        compose.onNodeWithText("Mailbox of 2").assertIsDisplayed()
+        // Back to the first: its screens start fresh too, as before (a switch isn't a detour).
+        account = 1L
+        compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun anAccountAddedFromSettingsStartsFresh() {
+        show()
+        openSettings(1)
+        adding = true
+        compose.waitForIdle()
+        // The new account is shown once it's added; the one Settings was opened in is dropped.
+        account = 2L
+        adding = false
+        compose.onNodeWithText("Mailbox of 2").assertIsDisplayed()
+        account = 1L
+        compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun noAccountLeftDropsTheLastOnesScreens() {
+        show()
+        openSettings(1)
+        account = null
+        compose.onNodeWithText("Welcome").assertIsDisplayed()
+        // A new account given the same id doesn't open on the removed one's Settings.
+        account = 1L
+        compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
+    }
+}
