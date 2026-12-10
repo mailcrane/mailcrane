@@ -26,6 +26,15 @@ $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $log = Join-Path $env:FAKE_DIR 'calls.txt'
 $count = Join-Path $env:FAKE_DIR 'views.txt'
+# The fleet account (FAKE_USER), and the head's statuses (FAKE_CLEARED: the login that set
+# mailbot-review/cleared on it, or empty; FAKE_FAIL_STATUSES: the read fails). Reads aren't logged.
+if ($args[0] -eq 'api' -and $args[1] -eq 'user') { $env:FAKE_USER; exit 0 }
+if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/[0-9a-f]+/statuses') {
+    if ($env:FAKE_FAIL_STATUSES) { exit 1 }
+    if ($env:FAKE_CLEARED) { '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-12-10T10:00:00Z","creator":{"login":"' + $env:FAKE_CLEARED + '"}}]' }
+    else { '[]' }
+    exit 0
+}
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     $n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
     Set-Content -LiteralPath $count -Value ($n + 1)
@@ -40,8 +49,12 @@ if ($env:FAKE_FAIL_STATUS) { exit 1 }
 exit 0
 '@
 
-function Invoke-Findings([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN') {
+function Invoke-Findings([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN',
+        [string] $User = 'fleet-bot', [string] $Cleared = '') {
     $env:FINDINGS_GH = $fake
+    $env:FAKE_USER = $User
+    $env:FAKE_CLEARED = $Cleared
+    Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAD = $Head
     $env:FAKE_HEAD2 = $Head2
@@ -107,7 +120,34 @@ $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '6', '-Blocking'
 Remove-Item Env:FAKE_FAIL_REREAD
 Check ($r.Code -eq 1 -and $r.Out -match 'mailbot-review/findings status on aaaaaaa is set' -and $r.Calls.Count -eq 1) "a failed re-read says the status is set (got $($r.Code)): $($r.Out)"
 
-Remove-Item Env:FINDINGS_GH, Env:FAKE_DIR, Env:FAKE_HEAD, Env:FAKE_HEAD2, Env:FAKE_STATE -ErrorAction SilentlyContinue
+# 8. Review of #1837: findings on a head review has already cleared would be read by nothing (pr-sweep asks
+# only uncleared heads, auto-queue reads only the clearance), so they're refused: revoke the clearance first.
+# The check fails closed: no account, or a failed statuses read, sets nothing.
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '2', '-Blocking', '1') -Cleared 'fleet-bot'
+Check ($r.Code -eq 2 -and $r.Out -match 'cleared' -and $r.Out -match 'clear.ps1' -and $r.Out -match '-Revoke' -and $r.Calls.Count -eq 0) "a head review cleared is refused, pointing to clear.ps1 -Revoke (exit $($r.Code), $($r.Calls.Count) call(s)): $($r.Out)"
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '2', '-Blocking', '1') -Cleared 'outsider'
+Check ($r.Code -eq 0 -and $r.Calls.Count -eq 1) "another account's clearance doesn't block findings (exit $($r.Code)): $($r.Out)"
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '2', '-Blocking', '1') -User ''
+Check ($r.Code -eq 1 -and $r.Calls.Count -eq 0) "no fleet account: nothing set (exit $($r.Code), $($r.Calls.Count) call(s)): $($r.Out)"
+$env:FAKE_FAIL_STATUSES = '1'
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '2', '-Blocking', '1')
+Check ($r.Code -eq 1 -and $r.Calls.Count -eq 0) "a failed statuses read: nothing set (exit $($r.Code), $($r.Calls.Count) call(s)): $($r.Out)"
+# -Answered needs neither: it only hands the PR back to review.
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered') -User ''
+Remove-Item Env:FAKE_FAIL_STATUSES
+Check ($r.Code -eq 0 -and $r.Calls.Count -eq 1) "-Answered reads no account or statuses (exit $($r.Code)): $($r.Out)"
+
+# 9. -Qa -Answered (review of #1837): the owner answers QA's findings without a push, so the PR goes back to QA.
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Answered')
+Check ($r.Code -eq 0 -and $r.Calls.Count -eq 1) "-Qa -Answered exits 0 with one call (got $($r.Code), $($r.Calls.Count)): $($r.Out)"
+Check ($r.Calls[0] -eq 'api | repos/mailcrane/mailcrane/statuses/aaaaaaa1111111111111111111111111111111aa | -f | state=success | -f | context=mailbot-qa/findings | -f | description=answered without a push: back to QA') "-Qa -Answered's status call is exactly as expected (got '$($r.Calls[0])')"
+Check ($r.Out -match 'back to QA') "it says the PR is QA's again (got '$($r.Out)')"
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Count', '2', '-Blocking', '1')
+Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0 -and $r.Out -match 'qa-pass.ps1 -Fail') "-Qa without -Answered is refused: QA records findings with qa-pass.ps1 -Fail (exit $($r.Code)): $($r.Out)"
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Answered') -Head $new
+Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0) "-Qa -Answered refuses another head (exit $($r.Code))"
+
+Remove-Item Env:FINDINGS_GH, Env:FAKE_DIR, Env:FAKE_HEAD, Env:FAKE_HEAD2, Env:FAKE_STATE, Env:FAKE_USER, Env:FAKE_CLEARED -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
