@@ -660,6 +660,13 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                 .map(|(r, l)| h.kept(r, l).0)
                 .collect();
             h.upgrade_from_37().await;
+            // A clear queued before 0038 recorded nothing about the mirror, so 0038 keeps
+            // what the app did for it: an Undo restores the mirror (in_mirror = 1). The model
+            // expects that of every clear still queued at the upgrade, not the mirror it saw
+            // (#1896, seed 0293619a: a clear of a colour that was never in the mirror).
+            for (_, _, before) in clears.values_mut() {
+                before.mirror = true;
+            }
             let after: Vec<_> = (0..3)
                 .flat_map(|r| (0..2).map(move |l| (r, l)))
                 .map(|(r, l)| h.kept(r, l).0)
