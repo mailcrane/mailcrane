@@ -7,8 +7,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -301,4 +303,213 @@ class SwipeUiTest {
         assertEquals(listOf(9L to SwipeAction.ARCHIVE), threadSwipes)
         assertTrue("not run as a single message", swiped.isEmpty())
     }
+
+    /**
+     * #1198: a conversation of one swiped away never shows again, not even for a frame, while the list drops it.
+     * The list used to drop its message first and the conversation a moment later; in between the item showed
+     * a conversation row, in a new swipe at rest, so the row was back for a split second before it went.
+     */
+    @Test
+    fun aSwipedConversationOfOneStaysAwayWhileTheListDropsIt() {
+        state =
+            state.copy(
+                grouped = true,
+                threads =
+                    state.messages.map {
+                        ThreadSummary(it.id, it.subject, listOf(it.fromName), 1u, 0u, it.date, false, false, it.id)
+                    },
+            )
+        show()
+        val start = left("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("Subject 2", useUnmergedTree = true).performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
+        assertTrue("swiped away", left("Subject 2") < start - 100f)
+
+        // Its message leaves the list before its conversation does.
+        state = state.copy(messages = state.messages.filter { it.id != 2L })
+        repeat(30) {
+            compose.mainClock.advanceTimeByFrame()
+            val shown =
+                compose
+                    .onAllNodes(
+                        hasText("Subject 2", substring = true) or hasContentDescription("Subject 2", substring = true),
+                        useUnmergedTree = true,
+                    ).fetchSemanticsNodes()
+                    .filter { it.positionInRoot.x > start - 100f }
+            assertTrue("frame $it: the row is back on screen", shown.isEmpty())
+        }
+        state = state.copy(threads = state.threads.filter { it.threadId != 2L })
+        // The list takes the item out once its exit animation ends; let it run to the end.
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        compose.onNodeWithText("Subject 2", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals("the action ran once", listOf(2L to SwipeAction.ARCHIVE), swiped)
+    }
+
+    /** #1198: a conversation of one swiped to archive that the list keeps (the action failed) still comes back. */
+    @Test
+    fun aSwipedConversationOfOneTheListKeepsComesBack() {
+        state =
+            state.copy(
+                grouped = true,
+                threads =
+                    state.messages.map {
+                        ThreadSummary(it.id, it.subject, listOf(it.fromName), 1u, 0u, it.date, false, false, it.id)
+                    },
+            )
+        show()
+        val start = left("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("Subject 2", useUnmergedTree = true).performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertTrue("away while the core works", left("Subject 2") < start - 100f)
+        compose.mainClock.advanceTimeBy(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
+        assertEquals("back in place", start, left("Subject 2"), 1f)
+    }
+
+    /**
+     * #1772 review: a conversation of one swiped away that gets a reply before the list drops it comes back at
+     * once as a conversation row, rather than staying away for the swipe's timeout.
+     */
+    @Test
+    fun aSwipedConversationOfOneThatGetsAReplyShowsAtOnce() {
+        state =
+            state.copy(
+                grouped = true,
+                threads =
+                    state.messages.map {
+                        ThreadSummary(it.id, it.subject, listOf(it.fromName), 1u, 0u, it.date, false, false, it.id)
+                    },
+            )
+        show()
+        val start = shownLeft("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose
+            .onAllNodes(subjectNode("Subject 2"), useUnmergedTree = true)
+            .onFirst()
+            .performTouchInput { swipeLeft() }
+        step(1_000)
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
+        assertTrue("swiped away", shownLeft("Subject 2") < start - 100f)
+        // A reply arrives: the conversation now holds two messages, and the list keeps it.
+        state = state.copy(threads = state.threads.map { if (it.threadId == 2L) it.copy(messageCount = 2u) else it })
+        // About 2 s after the swipe: before its 3 s timeout, so only the reply can have brought it back.
+        step(1_000)
+        assertEquals("back before the swipe's timeout", start, shownLeft("Subject 2"), 1f)
+        assertEquals("the action ran once", listOf(2L to SwipeAction.ARCHIVE), swiped)
+    }
+
+    /**
+     * #1772 self-review: a reply that takes the archived message's place in the conversation, at the same count
+     * of one, brings the row back at once too.
+     */
+    @Test
+    fun aSwipedConversationOfOneWhoseMessageAReplyReplacesShowsAtOnce() {
+        state =
+            state.copy(
+                grouped = true,
+                threads =
+                    state.messages.map {
+                        ThreadSummary(it.id, it.subject, listOf(it.fromName), 1u, 0u, it.date, false, false, it.id)
+                    },
+            )
+        show()
+        val start = shownLeft("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose
+            .onAllNodes(subjectNode("Subject 2"), useUnmergedTree = true)
+            .onFirst()
+            .performTouchInput { swipeLeft() }
+        step(1_000)
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
+        // In one read: message 2 is archived, and a reply (not loaded yet) is the conversation's only message.
+        state =
+            state.copy(
+                messages = state.messages.filter { it.id != 2L },
+                threads = state.threads.map { if (it.threadId == 2L) it.copy(newestMessageId = 99) else it },
+            )
+        // About 2 s after the swipe: before its 3 s timeout, so only the reply can have brought it back.
+        step(1_000)
+        assertEquals("back before the swipe's timeout", start, shownLeft("Subject 2"), 1f)
+    }
+
+    /**
+     * #1772 self-review: a conversation of one asked about (delete for good) that gets a reply meanwhile stays
+     * away while asked; only Cancel brings it back.
+     */
+    @Test
+    fun aConversationOfOneAskedAboutStaysAwayWhenItGetsAReply() {
+        // Its message isn't loaded, so it shows as a conversation row and swipes as the conversation.
+        val one = ThreadSummary(9, "Subject 9", listOf("Ana"), 1u, 0u, now, false, false, 99)
+        state = state.copy(grouped = true, threads = listOf(one))
+        show()
+        val start = shownLeft("Subject 9")
+        compose.mainClock.autoAdvance = false
+        compose
+            .onAllNodes(subjectNode("Subject 9"), useUnmergedTree = true)
+            .onFirst()
+            .performTouchInput { swipeLeft() }
+        step(1_000)
+        assertEquals(listOf(9L to SwipeAction.ARCHIVE), threadSwipes)
+        state = state.copy(deleteForGoodThread = 9)
+        step(500)
+        state = state.copy(threads = listOf(one.copy(messageCount = 2u)))
+        step(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
+        assertTrue("away while asked", shownLeft("Subject 9") < start - 100f)
+        state = state.copy(deleteForGoodThread = null)
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals("back after Cancel", start, shownLeft("Subject 9"), 1f)
+    }
+
+    /**
+     * #1198 self-review: a conversation swiped to delete for good stays away while asked, even when it becomes
+     * a conversation of one meanwhile (another device deleted one of its messages), and Cancel brings it back.
+     */
+    @Test
+    fun aConversationAskedAboutStaysAwayWhenItBecomesOneMessage() {
+        val two = ThreadSummary(2, "Subject 2", listOf("Ana", "Bob"), 2u, 0u, now, false, false, 2)
+        state = state.copy(grouped = true, threads = listOf(two))
+        show()
+        val start = shownLeft("Subject 2")
+        compose.mainClock.autoAdvance = false
+        compose
+            .onAllNodes(subjectNode("Subject 2"), useUnmergedTree = true)
+            .onFirst()
+            .performTouchInput { swipeLeft() }
+        // Each step lets the row's effects see the new state before the clock moves on: jumping the clock
+        // past the timeout straight after a change tested the test's timing, not the row.
+        step(1_000)
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), threadSwipes)
+        state = state.copy(deleteForGoodThread = 2)
+        step(1_000)
+        state = state.copy(threads = listOf(two.copy(messageCount = 1u)))
+        step(SWIPE_REMOVE_TIMEOUT_MS + 1_000)
+        assertTrue("away while asked", shownLeft("Subject 2") < start - 100f)
+        state = state.copy(deleteForGoodThread = null)
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals("back after Cancel", start, shownLeft("Subject 2"), 1f)
+    }
+
+    /** A frame, then [millis] more, with the UI brought up to date after each. */
+    private fun step(millis: Long) {
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(millis)
+        compose.waitForIdle()
+    }
+
+    /** A node of the row showing [subject], as a message row (text) or a conversation row (description). */
+    private fun subjectNode(subject: String) =
+        hasText(subject, substring = true) or hasContentDescription(subject, substring = true)
+
+    /** Where the row showing [subject] is, whichever row shows it. */
+    private fun shownLeft(subject: String) =
+        compose
+            .onAllNodes(subjectNode(subject), useUnmergedTree = true)
+            .fetchSemanticsNodes()
+            .minOf { it.positionInRoot.x }
 }

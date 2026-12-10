@@ -66,6 +66,7 @@ import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.components.readableWidth
 import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.launch
@@ -237,84 +238,89 @@ fun ComposeContent(
                     .consumeWindowInsets(padding)
                     .imePadding()
                     .verticalScroll(rememberScrollState()),
+            // The form keeps to a readable width on a wide screen, centred (#1451); the scroll stays full width, so
+            // a swipe in the margin scrolls it too.
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            state.error?.let { ErrorBanner(it, state.errorAddresses, actions.onDismissError) }
-            // Nothing can be edited while sending, or while a draft or reply loads: the load overwrites the
-            // whole form (#435).
-            val editable = !state.sending && !state.loadingContent
-            if (state.showFromPicker) {
-                FromPicker(
-                    state.fromChoices,
-                    state.selectedFrom,
-                    editable,
-                    actions.onFromChoice,
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            }
-            // Why Send is off: From has no server (#1493). Not dismissable; it holds while From is that account.
-            if (state.fromHasNoServer) {
-                Text(
-                    stringResource(
-                        if (state.sendableAccounts.isEmpty()) {
-                            R.string.compose_no_server_add_account
-                        } else {
-                            R.string.compose_error_no_server
-                        },
-                    ),
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                            .testTag("compose-no-server"),
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            }
-            Recipient(RecipientField.TO, R.string.compose_to, state, actions, editable) {
-                if (!state.showCcBcc) {
-                    TextButton(onClick = actions.onShowCcBcc, enabled = editable) {
-                        Text(stringResource(R.string.compose_cc_bcc))
+            Column(Modifier.readableWidth()) {
+                state.error?.let { ErrorBanner(it, state.errorAddresses, actions.onDismissError) }
+                // Nothing can be edited while sending, or while a draft or reply loads: the load overwrites the
+                // whole form (#435).
+                val editable = !state.sending && !state.loadingContent
+                if (state.showFromPicker) {
+                    FromPicker(
+                        state.fromChoices,
+                        state.selectedFrom,
+                        editable,
+                        actions.onFromChoice,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                // Why Send is off: From has no server (#1493). Not dismissable; it holds while From is that account.
+                if (state.fromHasNoServer) {
+                    Text(
+                        stringResource(
+                            if (state.sendableAccounts.isEmpty()) {
+                                R.string.compose_no_server_add_account
+                            } else {
+                                R.string.compose_error_no_server
+                            },
+                        ),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .testTag("compose-no-server"),
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                Recipient(RecipientField.TO, R.string.compose_to, state, actions, editable) {
+                    if (!state.showCcBcc) {
+                        TextButton(onClick = actions.onShowCcBcc, enabled = editable) {
+                            Text(stringResource(R.string.compose_cc_bcc))
+                        }
                     }
                 }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            if (state.showCcBcc) {
-                Recipient(RecipientField.CC, R.string.compose_cc, state, actions, editable)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Recipient(RecipientField.BCC, R.string.compose_bcc, state, actions, editable)
+                if (state.showCcBcc) {
+                    Recipient(RecipientField.CC, R.string.compose_cc, state, actions, editable)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Recipient(RecipientField.BCC, R.string.compose_bcc, state, actions, editable)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                SubjectField(
+                    state = state,
+                    onSubjectChange = actions.onSubjectChange,
+                    enabled = editable,
+                    colors = plainFieldColors(),
+                    currentState = actions.currentState,
+                )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            }
-            SubjectField(
-                state = state,
-                onSubjectChange = actions.onSubjectChange,
-                enabled = editable,
-                colors = plainFieldColors(),
-                currentState = actions.currentState,
-            )
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ComposeAttachments(state, actions.onRemoveAttachment, actions.onDismissAttachNotice)
-            if (state.loadingContent) {
-                val loading = stringResource(R.string.compose_loading_content)
-                LinearProgressIndicator(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .testTag("compose-loading")
-                            .semantics {
-                                contentDescription = loading
-                                liveRegion = LiveRegionMode.Polite
-                            },
+                ComposeAttachments(state, actions.onRemoveAttachment, actions.onDismissAttachNotice)
+                if (state.loadingContent) {
+                    val loading = stringResource(R.string.compose_loading_content)
+                    LinearProgressIndicator(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .testTag("compose-loading")
+                                .semantics {
+                                    contentDescription = loading
+                                    liveRegion = LiveRegionMode.Polite
+                                },
+                    )
+                }
+                RichBodyField(
+                    state = state,
+                    onBodyChange = actions.onBodyChange,
+                    actions = actions.rich,
+                    enabled = editable,
+                    colors = plainFieldColors(),
+                    currentState = actions.currentState,
                 )
             }
-            RichBodyField(
-                state = state,
-                onBodyChange = actions.onBodyChange,
-                actions = actions.rich,
-                enabled = editable,
-                colors = plainFieldColors(),
-                currentState = actions.currentState,
-            )
         }
     }
     if (state.confirmingDiscard) {
@@ -434,6 +440,7 @@ private fun Recipient(
         onCommit = { actions.onCommitRecipient(which) },
         onRemove = { actions.onRemoveRecipient(which, it) },
         onBackspaceWhenEmpty = { actions.onEditLastRecipient(which) },
+        modifier = Modifier.testTag("compose-recipient-${which.name.lowercase()}"),
         enabled = enabled,
         trailing = trailing,
     )

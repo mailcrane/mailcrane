@@ -224,10 +224,10 @@ class ChoiceRowTest {
                                 onNotifications = {},
                                 onOpen = {},
                                 signInAgain = {},
+                                yourName = {},
                                 signature = {},
                                 sentCopies = { SaveSentContent(SaveSentSetting.AUTOMATIC) {} },
                                 colour = { AccountColorContent(AccountColorState(chosen = null, automatic = 3)) {} },
-                                advanced = {},
                             )
                         }
                     SettingsScreenId.Top -> SettingsContent(onBack = {})
