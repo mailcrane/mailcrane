@@ -263,7 +263,8 @@ class UnsubscribeSendViewModelTest {
         val direct = checkNotNull(directUnsubscribeFor(message, mailto, accounts)) { "a direct Send is offered" }
         assertEquals("bo@example.net", direct.from)
         vm.send(message.id, direct.accountId, direct.prefill)
-        assertEquals(2L, core.queued.single().first.accountId)
+        val (draft, _) = core.queued.single()
+        assertEquals(2L, draft.accountId)
         assertEquals(setOf(6L), results.sent.value)
     }
 }
