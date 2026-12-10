@@ -1,0 +1,135 @@
+package app.mailcrane.ui.message
+
+import android.app.Application
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.AndroidComposeTestRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * #1383 QA (row 16): when an HTML body draws taller than it was first measured, the lazy list gives its row the
+ * new height, so the rows below start under the message instead of being drawn over it. Robolectric has no
+ * renderer, so the test reports the drawn height the way the real draw does.
+ */
+@RunWith(RobolectricTestRunner::class)
+// A plain Application: the real one loads the native core, which these tests don't need.
+@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
+class ContentHeightTest {
+    @get:Rule
+    val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun aBodyThatDrawsTallerPushesTheNextRowDown() {
+        compose.setContent {
+            LazyColumn {
+                item {
+                    SafeWebView(
+                        html = "<p>Lunch?</p>",
+                        allowRemote = false,
+                        inlinePart = { null },
+                        onOpenLink = {},
+                        modifier = Modifier.testTag(WEB),
+                    )
+                }
+                item { Text("Next message", Modifier.testTag(NEXT)) }
+            }
+        }
+        compose.waitForIdle()
+        val density = compose.activity.resources.displayMetrics.density
+
+        compose.runOnUiThread { webView().drew(DRAWN_PX) }
+        compose.waitForIdle()
+
+        val web = compose.onNodeWithTagBounds(WEB)
+        val next = compose.onNodeWithTagBounds(NEXT)
+        assertEquals((DRAWN_PX / density).dp.value, (web.bottom - web.top).value, 1f)
+        assertTrue("next row starts at ${next.top}, under the body ending at ${web.bottom}", next.top >= web.bottom)
+    }
+
+    @Test
+    fun aPageSizedToTheViewStopsGrowing() {
+        show()
+        // A 100vh page: every layout draws it the same 50 px taller than the view.
+        repeat(6) { report(heightPx() + 50) }
+
+        // Two reports, then the same overhang again stops them: 0 → 50 → 100, not 300.
+        assertEquals(100, heightPx())
+    }
+
+    @Test
+    fun picturesLoadingOneByOneKeepGrowingIt() {
+        show()
+        var drawn = 0
+        // Twelve pictures of different heights, more than any fixed number of asks would allow.
+        for (step in 1..12) {
+            drawn += 10 + step
+            report(drawn)
+        }
+
+        assertEquals(drawn, heightPx())
+    }
+
+    private fun show() {
+        compose.setContent {
+            LazyColumn {
+                item {
+                    SafeWebView(
+                        html = "<p>Lunch?</p>",
+                        allowRemote = false,
+                        inlinePart = { null },
+                        onOpenLink = {},
+                        modifier = Modifier.testTag(WEB),
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+    }
+
+    private fun report(px: Int) {
+        val shown = heightPx()
+        compose.runOnUiThread { webView().drew(px, viewHeight = shown) }
+        compose.waitForIdle()
+    }
+
+    /** The height Compose gave the body, in px. */
+    private fun heightPx(): Int {
+        val bounds = compose.onNodeWithTagBounds(WEB)
+        return Math.round((bounds.bottom - bounds.top).value * compose.activity.resources.displayMetrics.density)
+    }
+
+    private fun webView(): ContentHeightWebView = find(compose.activity.window.decorView)!!
+
+    private fun find(view: View): ContentHeightWebView? =
+        view as? ContentHeightWebView
+            ?: (view as? ViewGroup)?.let { group ->
+                (0 until group.childCount).firstNotNullOfOrNull { find(group.getChildAt(it)) }
+            }
+
+    private fun AndroidComposeTestRule<*, *>.onNodeWithTagBounds(tag: String) =
+        onNode(hasTestTag(tag))
+            .getUnclippedBoundsInRoot()
+
+    private companion object {
+        const val WEB = "web"
+        const val NEXT = "next"
+
+        // Taller than the first measure, but short enough that the next row is still on the (470 dp) screen.
+        const val DRAWN_PX = 300
+    }
+}

@@ -13,10 +13,15 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.viewinterop.AndroidView
 import app.mailcrane.core.InlinePart
@@ -47,10 +52,13 @@ fun SafeWebView(
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
     val currentOpenLink by rememberUpdatedState(onOpenLink)
+    // The drawn content height, once known. Compose sizes the view to it, so the lazy list measures the row
+    // again; the web view's own requestLayout only re-lays out its Android holder (#1383 QA, row 16).
+    var contentHeight by remember { mutableIntStateOf(0) }
     AndroidView(
-        modifier = modifier,
+        modifier = modifier.contentHeight { contentHeight },
         factory = { context ->
-            ContentHeightWebView(context).apply {
+            ContentHeightWebView(context) { contentHeight = it }.apply {
                 fitToWidth(this)
                 layoutParams =
                     ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -75,6 +83,8 @@ fun SafeWebView(
             if (view.tag != html) {
                 view.tag = html
                 view.loaded()
+                // The new document measures itself until it draws, not at the old one's height.
+                contentHeight = 0
                 // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
                 view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
             }
@@ -83,38 +93,74 @@ fun SafeWebView(
     )
 }
 
+/** Measures at [height] px once it's known (above 0), within the incoming constraints; until then as it would. */
+private fun Modifier.contentHeight(height: () -> Int): Modifier =
+    layout { measurable, constraints ->
+        val known = height()
+        val placeable =
+            if (known > 0) {
+                val h = known.coerceIn(constraints.minHeight, constraints.maxHeight)
+                measurable.measure(constraints.copy(minHeight = h, maxHeight = h))
+            } else {
+                measurable.measure(constraints)
+            }
+        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+    }
+
 /**
- * A web view that asks for a new layout whenever its drawn content is a different height than the view (#1383
- * QA): the HTML, its pictures and its fonts settle after the first measure, and in a lazy list the row would
- * otherwise keep the first height, cutting the message off or drawing it over the rows below. Asks once per
- * content height, and at most [MAX_ASKS] times per document, so neither a capped view nor a page sized to the view
- * (`min-height: 100vh`, which grows with every layout) loops (#1383 self-review).
+ * A web view that reports its drawn content height to [onContentHeight] whenever it differs from the view's
+ * height (#1383 QA): the HTML, its pictures and its fonts settle after the first measure, and in a lazy list the
+ * row would otherwise keep the first height, cutting the message off or drawing it over the rows below. Reports
+ * once per content height. A page sized to the view (`min-height: 100vh`) grows by the same amount with every
+ * layout: two reports in a row with the same overhang stop the reports for that document, and [MAX_ASKS] is the
+ * backstop. Pictures loading one by one grow it by different amounts, so they keep being reported (#1383
+ * self-review).
  */
-private class ContentHeightWebView(
+internal class ContentHeightWebView(
     context: Context,
+    private val onContentHeight: (Int) -> Unit,
 ) : WebView(context) {
     private var askedFor = -1
     private var asks = 0
+    private var lastOverhang = 0
+    private var sameOverhang = 0
 
     /** A new document: its heights are asked for afresh. */
     fun loaded() {
         askedFor = -1
         asks = 0
+        lastOverhang = 0
+        sameOverhang = 0
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val content = computeVerticalScrollRange()
-        if (content != height && content != askedFor && asks < MAX_ASKS) {
+        drew(computeVerticalScrollRange())
+    }
+
+    /**
+     * The page drew at [content] px tall in a view [viewHeight] px tall. Separate from [onDraw] so a test can stand
+     * in for the renderer (and for the view layout Robolectric doesn't run).
+     */
+    @VisibleForTesting
+    internal fun drew(
+        content: Int,
+        viewHeight: Int = height,
+    ) {
+        if (content == viewHeight || content == askedFor || asks >= MAX_ASKS || sameOverhang >= 2) return
+        val overhang = content - viewHeight
+        sameOverhang = if (overhang == lastOverhang) sameOverhang + 1 else 0
+        lastOverhang = overhang
+        if (sameOverhang < 2) {
             askedFor = content
             asks++
-            // Not on a view already scrolled away and released (destroyed).
-            post { if (isAttachedToWindow) requestLayout() }
+            // After the draw, and not on a view already scrolled away and released (destroyed).
+            post { if (isAttachedToWindow) onContentHeight(content) }
         }
     }
 
     private companion object {
-        const val MAX_ASKS = 8
+        const val MAX_ASKS = 32
     }
 }
 
