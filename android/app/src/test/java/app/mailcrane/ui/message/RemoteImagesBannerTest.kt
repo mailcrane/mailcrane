@@ -90,7 +90,12 @@ class RemoteImagesBannerTest {
         assertTrue("the button is after the label at $fontScale: $label, $button", button.left >= label.right)
         // The button draws 40 dp tall; its touch target is the 48 dp minimum around it.
         val node = compose.onNodeWithText("Show images").fetchSemanticsNode()
-        val touch = with(node.layoutInfo.density) { node.touchBoundsInRoot.height.toDp().value }
+        val touch =
+            with(node.layoutInfo.density) {
+                node.touchBoundsInRoot.height
+                    .toDp()
+                    .value
+            }
         assertTrue("a 48 dp touch target at $fontScale: $touch", touch >= 48f - 0.5f)
     }
 

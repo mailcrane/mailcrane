@@ -19,12 +19,12 @@ import app.mailcrane.core.MessageCore
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.PrintLabels
 import app.mailcrane.core.SenderTrustChanges
-import app.mailcrane.core.TrustKind
-import app.mailcrane.core.TrustedImagesFailure
 import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.SnoozeInfo
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.core.TrustKind
+import app.mailcrane.core.TrustedImagesFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UnsubscribeFailure
 import app.mailcrane.core.UnsubscribeInfo
