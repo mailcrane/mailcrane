@@ -399,6 +399,56 @@ fn structure_names_over_the_budget_keep_the_filename() {
     assert!(kept.name.is_empty(), "the fallback is dropped");
 }
 
+/// #1884: keys are bounded too, so one long `filename*…` key with an empty
+/// value is left out like an over-long name, and one at the cap is kept.
+#[test]
+fn structure_names_count_key_bytes() {
+    let key = format!("FILENAME*{}", "1".repeat(2_000));
+    let s = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"{key}\" \"\")) NIL)"
+    );
+    assert!(names_of(&s).is_empty());
+
+    let key = format!("FILENAME*{}", "1".repeat(MAX_ATTACHMENT_KEY_BYTES - 9));
+    let s = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"{key}\" \"a\")) NIL)"
+    );
+    assert_eq!(names_of(&s).len(), 1);
+}
+
+/// #1884: a real RFC 2231 §3 name split into 10 continuations is kept whole.
+#[test]
+fn structure_names_keep_ten_continuations() {
+    let mut params = vec!["\"FILENAME*0*\" \"utf-8''na%C3%AFve%20\"".to_owned()];
+    params.extend((1..10).map(|i| format!("\"FILENAME*{i}\" \"part{i} \"")));
+    let s = format!(
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)",
+        params.join(" ")
+    );
+    let names = names_of(&s);
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].filename.len(), 10);
+    assert_eq!(
+        names[0].filename[9],
+        ("filename*9".to_owned(), b"part9 ".to_vec())
+    );
+}
+
+/// #1884: a multipart's thousands of empty `protocol` parameters parse, and
+/// its file is still kept; the check reads only the first few.
+#[test]
+fn structure_protocol_parameters_are_capped() {
+    let protocol = "\"PROTOCOL\" \"\" ".repeat(4_000);
+    let s = format!(
+        "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+         (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL) \
+         \"SIGNED\" ({}))",
+        protocol.trim_end()
+    );
+    let names = names_of(&s);
+    assert_eq!(names.len(), 1);
+}
+
 /// #1654 review: PGP/MIME protocol parts aren't indexed, as the full parse
 /// drops them (#1427): the signature of a `multipart/signed`, the control
 /// and encrypted parts of a `multipart/encrypted`. Without the protocol

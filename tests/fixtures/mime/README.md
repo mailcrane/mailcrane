@@ -12,3 +12,7 @@ so must sit under them. Their tenant labels start with `example-`
 `bare-lf-headers.eml` ends its lines in a bare LF, not CRLF, on purpose
 (#1469). Like every `.eml` here it is byte-exact (`*.eml -text`), so keep
 an editor from converting it.
+
+`attachment-filename-flood.eml` gives one attachment 5,000 empty
+`filename=""` parameters (#1884), the hostile part IMAP's BODYSTRUCTURE
+cap is tested with.

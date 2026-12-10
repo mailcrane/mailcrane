@@ -880,3 +880,15 @@ fn plain_parts_alone_never_become_html() -> R {
     assert_eq!(plain(&only_plain), "Just text");
     Ok(())
 }
+
+/// #1884: thousands of empty `filename=""` parameters parse without a panic,
+/// and the part keeps no name, the decision IMAP's BODYSTRUCTURE scan makes
+/// for the same part (its 64-parameter cap leaves the name out).
+#[test]
+fn attachment_filename_flood() -> R {
+    let m = load("attachment-filename-flood.eml")?;
+    assert_eq!(plain(&m).trim(), "The body.");
+    assert_eq!(m.attachments.len(), 1);
+    assert_eq!(m.attachments[0].filename, None);
+    Ok(())
+}

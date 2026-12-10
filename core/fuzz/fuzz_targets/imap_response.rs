@@ -29,6 +29,9 @@ fuzz_target!(|data: &[u8]| {
                         let bytes: usize = params.iter().map(|(_, v)| v.len()).sum();
                         assert!(bytes <= mailcrane_imap::MAX_ATTACHMENT_NAME_BYTES);
                         assert!(params.len() <= mailcrane_imap::MAX_ATTACHMENT_NAME_PARAMS);
+                        assert!(params
+                            .iter()
+                            .all(|(k, _)| k.len() <= mailcrane_imap::MAX_ATTACHMENT_KEY_BYTES));
                         total += params.len();
                     }
                 }

@@ -941,6 +941,49 @@ async fn envelope_addresses_add_up_to_the_command_total() {
 }
 
 #[tokio::test]
+async fn attachment_name_parameters_add_up_to_the_command_total() {
+    // #1884: about as many kept name parameters as one message may hold:
+    // 64 empty `filename` and 64 empty `name` in each part, as the issue's
+    // atoms. The oracle is this line's own count, not `items()`: 1 a
+    // response, 1 a name, 2 a parameter.
+    use crate::parser::{MAX_ATTACHMENT_NAME_PARAMS as PER_NAME, MAX_ATTACHMENT_PARAMS};
+    let part = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" ({}) NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)",
+        ["NAME \"\""; PER_NAME].join(" "),
+        ["FILENAME \"\""; PER_NAME].join(" ")
+    );
+    let names = MAX_ATTACHMENT_PARAMS / (2 * PER_NAME);
+    let line = format!(
+        "* 1 FETCH (UID 1 BODYSTRUCTURE ({} \"MIXED\"))\r\n",
+        part.repeat(names)
+    );
+    let per_line = 1 + names + 2 * names * 2 * PER_NAME;
+    let count = crate::session::MAX_COMMAND_ITEMS / per_line + 1;
+    let (mut session, read, len) = flood(&line, count);
+    let result = search(&mut session).await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn real_attachment_names_fit_the_command_total() {
+    // #1884: as many FETCH responses as the response cap allows, each with
+    // one file name in 3 RFC 2231 pieces, as a big header sync gets.
+    let mut text = String::new();
+    for uid in 1..100_000 {
+        text.push_str(&format!(
+            "* {uid} FETCH (UID {uid} BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+             (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" \
+             (\"FILENAME*0*\" \"utf-8''r%C3%A9\" \"FILENAME*1\" \"port-\" \"FILENAME*2\" \"{uid}.pdf\")) NIL) \"MIXED\"))\r\n"
+        ));
+    }
+    let (mut session, _) = Script::new()
+        .text(&text)
+        .text("A0001 OK done\r\n")
+        .session();
+    session.noop().await.expect("fits");
+}
+
+#[tokio::test]
 async fn the_largest_real_answers_fit_the_command_total() {
     // A QRESYNC SELECT's flag changes, the one unwindowed flag answer: as
     // many FETCH responses as the response cap allows, 20 flags each

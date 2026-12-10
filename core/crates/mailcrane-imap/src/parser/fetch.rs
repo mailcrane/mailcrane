@@ -79,14 +79,23 @@ pub struct FetchData {
 
 /// Most file names kept from one message's `BODYSTRUCTURE` (#1441).
 pub const MAX_ATTACHMENT_NAMES: usize = 100;
-/// Most bytes, as sent, of one file name's parameters (#1441). A longer
-/// name is left out rather than cut, as a cut encoded name can't be decoded.
+/// Most bytes, as sent, of one file name's parameter values (#1441). A
+/// longer name is left out rather than cut, as a cut encoded name can't be
+/// decoded.
 pub const MAX_ATTACHMENT_NAME_BYTES: usize = 1024;
 /// Most parameters of one file name, `filename` or `name` (#1884). One is
 /// usual, and RFC 2231 §3 continuations need a few; empty values add no
 /// bytes, so without this a name could hold thousands. A name with more is
 /// left out, like one over [`MAX_ATTACHMENT_NAME_BYTES`].
 pub const MAX_ATTACHMENT_NAME_PARAMS: usize = 64;
+/// Most bytes of one parameter's key, after it is read as UTF-8 (#1884). An
+/// RFC 2231 §3 key such as `filename*12*` needs 12; a name with a longer key
+/// is left out, like one over [`MAX_ATTACHMENT_NAME_BYTES`], so keys are
+/// bounded too, not only values.
+pub const MAX_ATTACHMENT_KEY_BYTES: usize = 32;
+/// Most `protocol` parameters a multipart's PGP/MIME check reads (#1884): a
+/// real one has one, and empty ones would otherwise each cost a copy.
+const MAX_PROTOCOL_PARAMS: usize = 8;
 /// Most file name parameters kept from one message's `BODYSTRUCTURE`, all
 /// names together (#1884): 16 for each of [`MAX_ATTACHMENT_NAMES`], room for
 /// long non-ASCII names split into RFC 2231 continuations in both `filename`
@@ -169,7 +178,7 @@ struct Place {
 /// `application/pgp-signature`.
 fn protocol_parts(items: &[Value], bodies: usize) -> std::ops::Range<usize> {
     let subtype = items.get(bodies);
-    let protocol = named_params(items.get(bodies + 1), "protocol", usize::MAX);
+    let protocol = named_params(items.get(bodies + 1), "protocol", MAX_PROTOCOL_PARAMS);
     let says = |want: &str| {
         protocol.iter().any(|(k, v)| {
             k == "protocol" && String::from_utf8_lossy(v).trim().eq_ignore_ascii_case(want)
@@ -273,9 +282,13 @@ impl Found {
         }
         let size =
             |p: &[(String, Vec<u8>)]| p.iter().fold(0usize, |n, (_, v)| n.saturating_add(v.len()));
-        // Bytes and parameters both: empty values add no bytes (#1884).
+        // Value bytes, parameters and key bytes: an empty value or a long key
+        // costs no value bytes (#1884). `k` is already the lossy UTF-8 copy,
+        // so its length is what would be kept.
         let fits = |p: &[(String, Vec<u8>)]| {
-            p.len() <= MAX_ATTACHMENT_NAME_PARAMS && size(p) <= MAX_ATTACHMENT_NAME_BYTES
+            p.len() <= MAX_ATTACHMENT_NAME_PARAMS
+                && size(p) <= MAX_ATTACHMENT_NAME_BYTES
+                && p.iter().all(|(k, _)| k.len() <= MAX_ATTACHMENT_KEY_BYTES)
         };
         // The name the full parse would pick is too long: leave the part
         // out rather than index another name for it.
