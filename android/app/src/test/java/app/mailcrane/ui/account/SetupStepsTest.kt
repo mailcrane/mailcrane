@@ -17,6 +17,7 @@ import androidx.compose.ui.test.performTextInput
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.DiscoveredSettings
 import app.mailcrane.core.Field
+import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.MailServer
 import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SettingsSource
@@ -282,5 +283,30 @@ class SetupStepsTest {
         }
         compose.onAllNodesWithText("Message from the server", substring = true).assertCountEquals(0)
         compose.onNodeWithText("app password", substring = true).assertExists()
+    }
+
+    @Test
+    fun aRefusedNameSaysWhatIsWrongWithIt() {
+        // #1775 review: a pasted name with an invisible override is refused; the name field says so in its own words,
+        // while other fields keep the shared message.
+        compose.setContent {
+            MailcraneTheme {
+                ManualFormContent(
+                    ManualSetupUiState(
+                        email = "ana@example.org",
+                        step = SetupStep.MANUAL,
+                        fieldErrors =
+                            mapOf(
+                                Field.DISPLAY_NAME to FieldProblem.INVALID_CHARACTERS,
+                                Field.USERNAME to FieldProblem.INVALID_CHARACTERS,
+                            ),
+                    ),
+                    ManualSetupActions(),
+                )
+            }
+        }
+        compose.onNodeWithText("characters that reverse the text", substring = true).assertExists()
+        compose.onAllNodesWithText("characters that reverse the text", substring = true).assertCountEquals(1)
+        compose.onNodeWithText("Contains characters that aren’t allowed here").performScrollTo().assertExists()
     }
 }

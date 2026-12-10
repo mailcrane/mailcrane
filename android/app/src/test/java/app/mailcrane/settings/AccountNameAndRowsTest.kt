@@ -26,6 +26,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -87,13 +89,13 @@ class AccountNameAndRowsTest {
         compose.onNodeWithTag("account-name").performClick()
         compose.onNodeWithTag("account-name-field").performTextReplacement("Ann\tExample")
         compose.onNodeWithTag("account-name-save").performClick()
-        compose.onNodeWithText("A name can’t have line breaks, tabs or other control characters.").assertIsDisplayed()
+        compose.onNodeWithText(REFUSED).assertIsDisplayed()
         compose.onNodeWithTag("account-name-field").assertIsDisplayed()
         assertEquals("Ann", core.displayName)
         // Editing again clears the message.
         compose.onNodeWithTag("account-name-field").performTextReplacement("Ann Example")
         compose
-            .onAllNodesWithText("A name can’t have line breaks, tabs or other control characters.")
+            .onAllNodesWithText(REFUSED)
             .assertCountEquals(0)
     }
 
@@ -130,7 +132,7 @@ class AccountNameAndRowsTest {
         showName(core, viewModel = viewModel)
         compose.onNodeWithTag("account-name").performClick()
         compose
-            .onAllNodesWithText("A name can’t have line breaks, tabs or other control characters.")
+            .onAllNodesWithText(REFUSED)
             .assertCountEquals(0)
     }
 
@@ -215,6 +217,66 @@ class AccountNameAndRowsTest {
             .assert(hasAnyDescendant(hasTestTag(CHEVRON_TAG)).not())
     }
 
+    /**
+     * #1775: a name stored before overrides were refused shows on the row and opens in the dialog without them, keeping
+     * its LRM, and Save stores it clean instead of being refused for characters the user can't see. The characters are
+     * escaped: raw, they would reorder this source line (Trojan Source).
+     */
+    @Test
+    fun aStoredOverrideIsLeftOutOfTheRowAndDialogAndSaveStoresTheNameClean() {
+        val core = FakeSettings()
+        showName(core, account = account.copy(displayName = "Ann \u202Emoc\u2066 \u200E"))
+        compose.onNodeWithTag("account-name").assert(hasText("Ann moc \u200E"))
+        compose.onNodeWithTag("account-name").performClick()
+        compose.onNodeWithTag("account-name-field").assert(hasText("Ann moc \u200E"))
+        compose.onNodeWithTag("account-name-save").performClick()
+        compose.waitForIdle()
+        assertEquals("Ann moc \u200E", core.displayName)
+        assertEquals(listOf(account.id), core.namesSavedFor)
+        compose.onAllNodesWithText(REFUSED).assertCountEquals(0)
+    }
+
+    /** #1775 review: RLM and ALM in a name with no right-to-left letter go, as the core removes them from From. */
+    @Test
+    fun aStoredRightToLeftMarkGoesFromALatinName() {
+        val core = FakeSettings()
+        showName(core, account = account.copy(displayName = "\u200Fcom\u200F.\u061Cbank"))
+        compose.onNodeWithTag("account-name").assert(hasText("com.bank"))
+        compose.onNodeWithTag("account-name").performClick()
+        compose.onNodeWithTag("account-name-field").assert(hasText("com.bank"))
+    }
+
+    /** A Hebrew name keeps its RLM: it orders the text the way the name is written. */
+    @Test
+    fun aRightToLeftNameKeepsItsMark() {
+        val hebrew = "Dana \u05D3\u05E0\u05D4\u200F"
+        val core = FakeSettings()
+        showName(core, account = account.copy(displayName = hebrew))
+        compose.onNodeWithTag("account-name").assert(hasText(hebrew))
+        compose.onNodeWithTag("account-name").performClick()
+        compose.onNodeWithTag("account-name-field").assert(hasText(hebrew))
+    }
+
+    /**
+     * A stored name of only direction marks and spaces sends as no name (#1775 review), so it shows as "Not set", and
+     * the account's title is its address, shown once.
+     */
+    @Test
+    fun aNameOfOnlyMarksShowsAsNoName() {
+        for (marks in listOf("\u200E", " \u200F ", "\u061C\u200E", "\u202E\u200F")) {
+            val unnamed = account.copy(displayName = marks)
+            assertEquals(marks, "ann@example.org", accountName(unnamed))
+            assertFalse(marks, showsAddressApart(unnamed))
+        }
+        // A Latin name with RLM shows, and compares with the address, without it.
+        val markedAddress = account.copy(displayName = "\u200Fann@example.org")
+        assertEquals("ann@example.org", accountName(markedAddress))
+        assertFalse(showsAddressApart(markedAddress))
+        assertTrue(showsAddressApart(account))
+        showName(FakeSettings(), account = account.copy(displayName = " \u200F\u200E "))
+        compose.onNodeWithTag("account-name").assert(hasText("Not set"))
+    }
+
     @Test
     fun aSignatureNotReadYetSaysNeitherOnNorOff() {
         compose.setContent { MailcraneTheme { SignatureRowContent(enabled = null, onOpen = {}) } }
@@ -222,3 +284,7 @@ class AccountNameAndRowsTest {
         compose.onAllNodesWithText("Off").assertCountEquals(0)
     }
 }
+
+/** The Your name refusal for a control or bidi override character (#1284, #1775). */
+private const val REFUSED =
+    "A name can’t have line breaks, tabs, other control characters or characters that reverse the text."

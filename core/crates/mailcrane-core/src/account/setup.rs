@@ -238,6 +238,45 @@ pub(crate) fn has_control(value: &str) -> bool {
     value.chars().any(char::is_control)
 }
 
+/// Whether a sender name the user typed can't be kept: a control character
+/// (a line break would break out of the From header), or a character that
+/// makes From read differently in every recipient's client (#1775): a bidi
+/// override, embedding or isolate, or RLM or ALM in a name with no
+/// right-to-left letter ([`mailcrane_mime::name_reorders`]). LRM, and the
+/// marks in a right-to-left name, pass. Setup and Your name both check
+/// through this, so the two can't drift.
+pub(crate) fn name_has_invalid_characters(name: &str) -> bool {
+    has_control(name) || mailcrane_mime::name_reorders(name)
+}
+
+/// Whether `name` has nothing to show: only white space and bidi marks.
+/// Such a name would make From show a blank display name, so it counts as
+/// no name (#1775 review).
+pub(crate) fn name_is_blank(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_whitespace() || mailcrane_mime::is_bidi_control(c))
+}
+
+/// The display name a save stores for `name`, trimmed, and empty when
+/// [`name_is_blank`], so a name of only direction marks is stored as no
+/// name (#1775 review). Refuses a name [`name_has_invalid_characters`]
+/// refuses: the OAuth and JMAP saves check it again, as `save_account`
+/// runs [`validate`] again, so a caller that skipped the check can't store
+/// a name that reads reordered.
+pub(crate) fn name_to_store(name: &str) -> Result<String, AddAccountError> {
+    if name_has_invalid_characters(name) {
+        return Err(AddAccountError::Invalid(vec![FieldError {
+            field: Field::DisplayName,
+            problem: FieldProblem::InvalidCharacters,
+        }]));
+    }
+    Ok(if name_is_blank(name) {
+        String::new()
+    } else {
+        name.trim().to_owned()
+    })
+}
+
 fn check_host(host: &str, field: Field, errors: &mut Vec<FieldError>) {
     let problem = if host.is_empty() {
         Some(FieldProblem::Empty)
@@ -296,8 +335,8 @@ pub fn validate(config: &ManualAccountConfig) -> Result<(), Vec<FieldError>> {
         });
     }
     // The display name goes into From: headers, so line breaks would allow
-    // header injection.
-    if has_control(&config.display_name) {
+    // header injection, and an override would spoof it (#1775).
+    if name_has_invalid_characters(&config.display_name) {
         errors.push(FieldError {
             field: Field::DisplayName,
             problem: FieldProblem::InvalidCharacters,
@@ -654,9 +693,10 @@ pub fn save_oauth_account(
     config: &ManualAccountConfig,
     provider: &str,
 ) -> Result<AccountId, AddAccountError> {
+    let display_name = name_to_store(&config.display_name)?;
     let (imap_port, smtp_port) = ports(config)?;
     let account = NewAccount {
-        display_name: config.display_name.trim().to_owned(),
+        display_name,
         email: config.email.trim().to_owned(),
         imap_host: config.imap.host.trim().to_owned(),
         imap_port,
@@ -704,7 +744,12 @@ pub fn save_account(
     validate(config).map_err(AddAccountError::Invalid)?;
     let (imap_port, smtp_port) = ports(config)?;
     let account = NewAccount {
-        display_name: config.display_name.clone(),
+        // A name of only direction marks is stored as no name (#1775 review).
+        display_name: if name_is_blank(&config.display_name) {
+            String::new()
+        } else {
+            config.display_name.clone()
+        },
         email: config.email.clone(),
         imap_host: config.imap.host.clone(),
         imap_port,

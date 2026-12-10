@@ -13,4 +13,7 @@
     <string name="setup_auto_jmap_source_well_known">From %1$s’s own website.</string>
     <!-- The other choice beside JMAP when both were found (#1652) -->
     <string name="setup_auto_imap_option">Use IMAP and SMTP</string>
+    <!-- #1775: under the sender name on the setup form, for a pasted name that holds invisible characters which
+         reverse the text, or a line break or tab -->
+    <string name="setup_error_name_invalid_characters">A name can’t have line breaks, tabs, other control characters or characters that reverse the text. Try typing it rather than pasting it.</string>
 </resources>

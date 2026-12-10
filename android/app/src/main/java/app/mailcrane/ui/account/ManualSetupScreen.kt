@@ -208,6 +208,7 @@ internal fun ManualFormContent(
                 error = state.fieldErrors[Field.DISPLAY_NAME],
                 enabled = enabled,
                 capitalization = KeyboardCapitalization.Words,
+                messageOf = FieldProblem::nameMessage,
             )
 
             if (state.jmap) {
@@ -320,13 +321,15 @@ internal fun FormField(
     imeAction: ImeAction = ImeAction.Next,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     trailing: (@Composable () -> Unit)? = null,
+    /** The message shown for [error]: the field's own wording where the shared one says too little. */
+    messageOf: (FieldProblem) -> Int = FieldProblem::message,
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(stringResource(label)) },
         isError = error != null,
-        supportingText = error?.let { { Text(stringResource(it.message())) } },
+        supportingText = error?.let { { Text(stringResource(messageOf(it))) } },
         enabled = enabled,
         singleLine = true,
         keyboardOptions =
@@ -553,6 +556,14 @@ internal fun FieldProblem.message(): Int =
         FieldProblem.PORT_OUT_OF_RANGE -> R.string.setup_error_port_out_of_range
         FieldProblem.MALFORMED_EMAIL -> R.string.setup_error_malformed_email
     }
+
+/**
+ * The sender name's message for this problem: invisible characters that reverse the text are refused there too
+ * (#1775), and the shared "characters that aren't allowed" doesn't tell the user what to remove from a pasted name.
+ */
+@StringRes
+internal fun FieldProblem.nameMessage(): Int =
+    if (this == FieldProblem.INVALID_CHARACTERS) R.string.setup_error_name_invalid_characters else message()
 
 @StringRes
 internal fun SetupError.message(): Int {
