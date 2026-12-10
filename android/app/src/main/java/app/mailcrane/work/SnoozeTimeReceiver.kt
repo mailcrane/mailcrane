@@ -35,7 +35,8 @@ class SnoozeTimeReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                // Well inside the 10 seconds a receiver gets.
+                // Well inside the 10 seconds a receiver gets. It can fire: the reschedule only suspends (the gate's
+                // lock, the database read), with no blocking wait (#1874 review).
                 withTimeoutOrNull(RESCHEDULE_TIMEOUT_MS) { waker.reschedule() }
             } finally {
                 pending.finish()

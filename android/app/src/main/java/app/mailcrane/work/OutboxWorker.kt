@@ -8,6 +8,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.mailcrane.core.OutboxFailure
@@ -15,6 +16,7 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.databasePath
 import app.mailcrane.core.outboxAccounts
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -69,25 +71,66 @@ class OutboxWorker(
          * through [OutboxSender.sendAccount] under the per-account lock (#838 review), as [scheduleAt]'s jobs
          * already do beside [schedule]'s.
          *
-         * KEEP still drops this request while an earlier one under the same name waits or runs; the running
-         * one reads the queued accounts again after each pass ([outboxWork]) and retries if any are left, so mail
-         * queued while it lives is still sent. Not REPLACE (it can cancel a running send, leaving a message "sending"), nor
-         * APPEND_OR_REPLACE (an appended request waits behind a retrying one, and builds chains, #1830).
+         * An earlier request under this name that has failed itself and waits out its back-off is replaced by
+         * a fresh one (#1874 review): it retries whenever mail is left, a message scheduled for later included,
+         * so keeping it would hold the new mail for up to hours. One that runs or is still on its first attempt
+         * is kept ([newRequestPolicy]): the running one reads the queued accounts again after each pass
+         * ([outboxWork]) and retries if any are left, so mail queued while it lives is still sent. Never a plain
+         * REPLACE (it can cancel a running send, leaving a message "sending"), nor APPEND_OR_REPLACE (an appended
+         * request waits behind a retrying one, and builds chains, #1830).
+         *
+         * Reads the request's state without blocking and enqueues once it is read. A waiting request that starts
+         * in between is still replaced: the window is only the read.
          */
-        fun scheduleNew(context: Context) = enqueue(context, NEW_NAME)
+        fun scheduleNew(context: Context) {
+            val work = WorkManager.getInstance(context)
+            val infos = work.getWorkInfosForUniqueWork(NEW_NAME)
+            infos.addListener(
+                {
+                    val policy =
+                        try {
+                            newRequestPolicy(infos.get())
+                        } catch (_: ExecutionException) {
+                            ExistingWorkPolicy.KEEP
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            ExistingWorkPolicy.KEEP
+                        }
+                    enqueue(work, NEW_NAME, policy)
+                },
+                // On the thread that read it: enqueueing never blocks.
+                Runnable::run,
+            )
+        }
 
         private fun enqueue(
             context: Context,
             name: String,
+        ) = enqueue(WorkManager.getInstance(context), name, ExistingWorkPolicy.KEEP)
+
+        private fun enqueue(
+            work: WorkManager,
+            name: String,
+            policy: ExistingWorkPolicy,
         ) {
             val request =
                 OneTimeWorkRequestBuilder<OutboxWorker>()
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                     .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, request)
+            work.enqueueUniqueWork(name, policy, request)
         }
     }
+}
+
+/**
+ * How [OutboxWorker.scheduleNew] enqueues beside the requests [infos] under its name (#1874 review): REPLACE when
+ * one waits out its own back-off (ENQUEUED after at least one run) and none runs; otherwise KEEP.
+ */
+internal fun newRequestPolicy(infos: List<WorkInfo>): ExistingWorkPolicy {
+    val backingOff = infos.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 }
+    val running = infos.any { it.state == WorkInfo.State.RUNNING }
+    return if (backingOff && !running) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
 }
 
 /** Most send passes in one run of [outboxWork]. */
@@ -131,3 +174,4 @@ internal suspend fun outboxWork(
     }
     return ListenableWorker.Result.retry()
 }
+

@@ -129,18 +129,17 @@ class OutboxSender
         fun kick(accountId: Long) {
             val wake = wakeups.computeIfAbsent(accountId) { Channel(Channel.CONFLATED) }
             // Atomic, as kicks come from several threads: never two loops for one account (#838 review).
-            var started = false
             loops.compute(accountId) { _, running ->
                 if (running?.isActive == true) {
                     wake.trySend(Unit)
                     running
                 } else {
-                    started = true
                     loop(accountId, wake)
                 }
             }
-            // New mail gets a request of its own, with no back-off inherited from older mail (#1829).
-            if (started) OutboxWorker.scheduleNew(context)
+            // New mail gets a request of its own, with no back-off inherited from older mail (#1829), even when
+            // the account's loop already runs: the process can die before that loop sends it (#1874 review).
+            OutboxWorker.scheduleNew(context)
         }
 
         private fun loop(

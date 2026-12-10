@@ -160,17 +160,99 @@ class SnoozeWakerTest {
             assertEquals(emptyList<List<Long>>(), posted)
         }
 
-    /** #1426 review: a reschedule never replaces a running background wake; only the wake itself does. */
+    /**
+     * #1426 review, #1874 review: while a background wake runs, a snooze's reschedule is left to it (the foreground
+     * wake's schedule goes through the same gate), so nothing cancels it part-way, and its own schedule as it ends has the new time.
+     */
     @Test
-    fun rescheduleGoesThroughTheScheduleThatSparesARunningWake() =
+    fun aRescheduleWhileTheBackgroundWakeRunsIsLeftToItAndItSchedulesTheNewTime() =
         runTest {
-            val spared = mutableListOf<Long?>()
-            val split = SnoozeWaker(core, ::post, { scheduled += it }, { spared += it })
-            split.reschedule()
-            assertEquals(listOf<Long?>(2_000), spared)
+            val gate = WakeScheduleGate()
+            val waking = CompletableDeferred<Unit>()
+            val slowWake =
+                object : MailboxCore by core {
+                    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> {
+                        waking.await()
+                        return core.wakeDueSnoozesWithoutReplay()
+                    }
+                }
+            val byWorker = mutableListOf<Long?>()
+            val worker = launch { snoozeWork(slowWake, ::post, { byWorker += it }, gate) {} }
+            runCurrent()
+            core.next = 900
+            val app = SnoozeWaker(core, ::post, { scheduled += it }, gate)
+            app.reschedule()
             assertEquals(emptyList<Long?>(), scheduled)
-            split.wake()
-            assertEquals(listOf<Long?>(2_000), scheduled)
+
+            waking.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            assertEquals(listOf<Long?>(900), byWorker)
+            // The wake has ended: the next reschedule schedules again.
+            app.reschedule()
+            assertEquals(listOf<Long?>(900), scheduled)
+        }
+
+    /**
+     * #1874 review: a snooze made after the background wake read the next wake time, but before its schedule
+     * landed, is scheduled after it, never overtaken by the older time.
+     */
+    @Test
+    fun aSnoozeAfterTheWorkersLastReadIsScheduledAfterTheWorkersOwnSchedule() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val reading = CompletableDeferred<Unit>()
+            var held = true
+            val slowRead =
+                object : MailboxCore by core {
+                    override suspend fun nextSnoozeWake(): Long? {
+                        val read = core.nextSnoozeWake()
+                        if (held) reading.await()
+                        return read
+                    }
+                }
+            val order = mutableListOf<String>()
+            val worker = launch { snoozeWork(slowRead, ::post, { order += "worker $it" }, gate) {} }
+            runCurrent()
+            // The worker has read 2000 and not scheduled yet. The user snoozes until 900.
+            held = false
+            core.next = 900
+            val app = SnoozeWaker(core, ::post, { order += "app $it" }, gate)
+            val reschedule = launch { app.reschedule() }
+            runCurrent()
+            reading.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            reschedule.join()
+            assertEquals(listOf("worker 2000", "app 900"), order)
+        }
+
+    /** #1874 review: a background wake cancelled (replaced) before it starts waking wakes nothing. */
+    @Test
+    fun aWorkerCancelledBeforeItStartsWakesNothingAndLeavesTheGateOpen() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val reading = CompletableDeferred<Unit>()
+            val slowRead =
+                object : MailboxCore by core {
+                    override suspend fun nextSnoozeWake(): Long? {
+                        reading.await()
+                        return core.nextSnoozeWake()
+                    }
+                }
+            // A reschedule holds the gate while it reads; the worker waits for it, and is cancelled meanwhile.
+            val reschedule = launch { SnoozeWaker(slowRead, ::post, { scheduled += it }, gate).reschedule() }
+            runCurrent()
+            val worker = launch { snoozeWork(core, ::post, { scheduled += it }, gate) {} }
+            runCurrent()
+            worker.cancel()
+            reading.complete(Unit)
+            advanceUntilIdle()
+            reschedule.join()
+            assertEquals(false, "wake without replay" in core.calls)
+            assertEquals(emptyList<List<Long>>(), posted)
+            SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
+            assertEquals(listOf<Long?>(2_000, 2_000), scheduled)
         }
 
     @Test
@@ -335,6 +417,9 @@ class SnoozeWakerTest {
             val result = snoozeWork(failing, ::post, { core.calls += "schedule $it" }) { core.calls += "replay later" }
             assertEquals(ListenableWorker.Result.retry(), result)
             assertEquals(emptyList<String>(), core.calls)
+            // The failed wake has ended: a reschedule isn't left to it.
+            waker.reschedule()
+            assertEquals(listOf<Long?>(2_000), scheduled)
         }
 
     @Test

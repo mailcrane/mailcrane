@@ -55,7 +55,7 @@ class SnoozeWorkManagerTest {
                                     core,
                                     { woken -> woken.map { it.noticeId } },
                                     { SnoozeWorker.scheduleAt(applicationContext, it) },
-                                    { SnoozeReplayWorker.enqueue(applicationContext) },
+                                    replayLater = { SnoozeReplayWorker.enqueue(applicationContext) },
                                 )
                             }
                     }

@@ -18,11 +18,13 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.UUID
 
 /**
  * [outboxWork] with fake reads and sends, and [OutboxWorker.scheduleNew] under a test WorkManager (#1829): mail
@@ -179,5 +181,48 @@ class OutboxWorkerTest {
         // A second one while that one waits enqueues nothing new.
         OutboxWorker.scheduleNew(context)
         assertEquals(listOf(fresh.id), infos(OutboxWorker.NEW_NAME).map { it.id })
+    }
+
+    /**
+     * #1874 review: an `outbox-new` request that has itself failed (mail left: a message that keeps failing, or one
+     * scheduled for later) waits out its back-off. New mail replaces it with a fresh request rather than waiting too.
+     */
+    @Test
+    fun newMailReplacesAnOutboxNewRequestWaitingOutItsOwnBackOff() {
+        val old =
+            OneTimeWorkRequestBuilder<OutboxWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setInitialRunAttemptCount(2)
+                .build()
+        WorkManager
+            .getInstance(context)
+            .enqueueUniqueWork(OutboxWorker.NEW_NAME, ExistingWorkPolicy.KEEP, old)
+            .result
+            .get()
+
+        OutboxWorker.scheduleNew(context)
+        val waiting = infos(OutboxWorker.NEW_NAME).filterNot { it.state.isFinished }.single()
+        assertNotEquals(old.id, waiting.id)
+        assertEquals(0, waiting.runAttemptCount)
+        assertEquals(WorkInfo.State.ENQUEUED, waiting.state)
+    }
+
+    /** A running request, or one still on its first attempt, is kept: replacing a running one cancels a send. */
+    @Test
+    fun onlyARequestWaitingOutItsBackOffIsReplaced() {
+        fun info(
+            state: WorkInfo.State,
+            attempts: Int,
+        ) = WorkInfo(UUID.randomUUID(), state, emptySet(), runAttemptCount = attempts)
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(emptyList()))
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 0))))
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.RUNNING, 3))))
+        assertEquals(ExistingWorkPolicy.REPLACE, newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 1))))
+        assertEquals(
+            ExistingWorkPolicy.KEEP,
+            newRequestPolicy(listOf(info(WorkInfo.State.ENQUEUED, 1), info(WorkInfo.State.RUNNING, 0))),
+        )
+        // A finished request is no reason to replace: KEEP enqueues afresh anyway.
+        assertEquals(ExistingWorkPolicy.KEEP, newRequestPolicy(listOf(info(WorkInfo.State.FAILED, 4))))
     }
 }
