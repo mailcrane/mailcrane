@@ -224,6 +224,13 @@ $p = Get-SeatPushEvidence @{ Prs = $prs; Runs = @((& $run 'b2' '2026-12-10T03:00
 Check ($p.Read -and $null -eq $p.At) "another seat's CI run doesn't count, and a seat with no PR reads as read"
 Check (-not (Get-SeatPushEvidence $null @('dev1') $since).Read) 'GitHub unreadable: not read'
 Check (-not (Get-SeatPushEvidence @{ Prs = $prs; Runs = $null } @('dev1') $since).Read) 'CI runs unreadable: not read'
+# #1832 review: a reused branch name. The newer PR (another seat's) and an older one of dev1's on 'b1':
+# the CI run on b1 is still dev1's, whichever comes first.
+$reused = @((& $pr 9 'Owner: mailbot.qa' 'b1' '2026-12-10T02:40:00Z'), $prs[0])
+$p = Get-SeatPushEvidence @{ Prs = $reused; Runs = @((& $run 'b1' '2026-12-10T02:45:00Z')) } @('dev1') $since
+Check ($p.Pr -eq 1 -and $p.What -eq 'a CI run') "a CI run on a branch with an older PR of the seat's counts (got #$($p.Pr) $($p.What))"
+$p = Get-SeatPushEvidence @{ Prs = @($prs[0], (& $pr 9 'Owner: mailbot.qa' 'b1' '2026-12-10T00:40:00Z')); Runs = @((& $run 'b1' '2026-12-10T02:45:00Z')) } @('dev1') $since
+Check ($p.Pr -eq 1 -and $p.What -eq 'a CI run') "and an older PR of another seat's doesn't hide it (got #$($p.Pr) $($p.What))"
 $many = @(1..100 | ForEach-Object { & $pr $_ 'Owner: mailbot.qa' "x$_" '2026-12-10T02:00:00Z' })
 Check (-not (Get-SeatPushEvidence @{ Prs = $many; Runs = @() } @('dev1') $since).Read) 'over 100 PRs changed since the first wake: not all read'
 $many[-1].updatedAt = '2026-12-10T00:00:00Z'
