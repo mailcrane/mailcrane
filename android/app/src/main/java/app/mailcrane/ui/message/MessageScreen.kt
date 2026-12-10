@@ -1045,8 +1045,11 @@ private fun PlainBody(
     SelectionContainer {
         Text(
             text = annotated,
-            style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.padding(16.dp).testTag(tag),
+            // Each paragraph takes its direction from its own first strong character, not the device's (#1344).
+            style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
+            // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest line's
+            // (#1859 QA).
+            modifier = Modifier.fillMaxWidth().padding(16.dp).testTag(tag),
         )
     }
 }

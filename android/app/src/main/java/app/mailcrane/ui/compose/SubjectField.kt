@@ -20,6 +20,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import app.mailcrane.R
+import app.mailcrane.ui.text.ownDirection
 
 /**
  * The subject, with a text of its own (#429). `state.subject` moves on with every edit the field sends, but often a
@@ -62,6 +63,8 @@ internal fun SubjectField(
         },
         enabled = enabled,
         singleLine = true,
+        // What's typed takes its direction from its own first strong character, not the device's (#1344).
+        textStyle = ownDirection(),
         placeholder = { Text(stringResource(R.string.compose_subject)) },
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         colors = colors,
