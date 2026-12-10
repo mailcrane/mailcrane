@@ -549,15 +549,19 @@ line two
             forward_excluded: vec![0],
             ..compose(account, "See below")
         };
-        let outbox = crate::outbox::enqueue_with_delay(path.clone(), draft, 3_600, None)
-            .expect("queued");
+        let outbox =
+            crate::outbox::enqueue_with_delay(path.clone(), draft, 3_600, None).expect("queued");
         let crate::outbox::UndoSendOutcome::Draft { draft_id } =
             crate::outbox::undo_send(path.clone(), outbox).expect("undo")
         else {
             panic!("in time");
         };
         let back = get_draft(path, draft_id).expect("read");
-        let names: Vec<&str> = back.attachments.iter().map(|a| a.filename.as_str()).collect();
+        let names: Vec<&str> = back
+            .attachments
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect();
         assert_eq!(names, ["b.txt"]);
         assert!(back.forward_excluded.is_empty());
     }

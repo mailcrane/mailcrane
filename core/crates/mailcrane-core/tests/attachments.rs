@@ -577,7 +577,9 @@ fn a_file_the_user_attached_again_is_listed_once() {
         positions_and_names(&files),
         [(1, "notes.txt"), (2, "notes.txt"), (3, "invoicefdp.exe")]
     );
-    let files = forward_attachments(&store, id, &[]).expect("list").expect("downloaded");
+    let files = forward_attachments(&store, id, &[])
+        .expect("list")
+        .expect("downloaded");
     assert_eq!(files[0].position, 0);
 
     // Sent with theirs, it goes once, under their name.
@@ -597,7 +599,10 @@ fn a_gone_or_unread_original_lists_no_chips() {
     let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
     draft.to = vec!["carol@example.com".into()];
     store.delete_message_row(id).expect("delete");
-    assert_eq!(forward_attachments(&store, id, &[]).expect("list"), Some(Vec::new()));
+    assert_eq!(
+        forward_attachments(&store, id, &[]).expect("list"),
+        Some(Vec::new())
+    );
     assert!(sent_names(&store, &draft).is_empty());
 
     let id = store

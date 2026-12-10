@@ -2767,10 +2767,18 @@ class ComposeViewModelTest {
     fun aForwardShowsItsFilesAndARemovedOneStaysBehind() {
         val core = FakeCore().apply { forwarded = { twoFiles } }
         val vm = forwarding(core)
-        assertEquals(listOf("plan.pdf", "map.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        assertEquals(
+            listOf("plan.pdf", "map.pdf"),
+            vm.state.value.keptForwarded
+                .map { it.filename },
+        )
         vm.removeForwarded(0u)
         vm.removeForwarded(0u)
-        assertEquals(listOf("map.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        assertEquals(
+            listOf("map.pdf"),
+            vm.state.value.keptForwarded
+                .map { it.filename },
+        )
         assertEquals(listOf(0u), vm.state.value.forwardExcluded)
         vm.send()
         assertEquals(42L, core.sent?.forwardAttachmentsOf)
@@ -2783,7 +2791,10 @@ class ComposeViewModelTest {
         val vm = forwarding(FakeCore())
         assertEquals(42L, vm.state.value.forwardAttachmentsOf)
         assertNull(vm.state.value.forwardedFiles)
-        assertTrue(vm.state.value.keptForwarded.isEmpty())
+        assertTrue(
+            vm.state.value.keptForwarded
+                .isEmpty(),
+        )
     }
 
     @Test
@@ -2801,9 +2812,17 @@ class ComposeViewModelTest {
             }
         val vm = forwarding(core)
         vm.addAttachments(picked(mine))
-        assertEquals(listOf("map.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        assertEquals(
+            listOf("map.pdf"),
+            vm.state.value.keptForwarded
+                .map { it.filename },
+        )
         vm.removeAttachment(0)
-        assertEquals(listOf("plan.pdf", "map.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        assertEquals(
+            listOf("plan.pdf", "map.pdf"),
+            vm.state.value.keptForwarded
+                .map { it.filename },
+        )
         assertEquals(listOf(emptyList(), listOf("plan.pdf"), emptyList()), core.forwardedReads)
     }
 
@@ -2824,9 +2843,16 @@ class ComposeViewModelTest {
             )
         val vm = ComposeViewModel(core, FakeAppSettings())
         vm.start(1, draft = DraftRequest(draftId = 50))
-        assertEquals(listOf("plan.pdf"), vm.state.value.keptForwarded.map { it.filename })
+        assertEquals(
+            listOf("plan.pdf"),
+            vm.state.value.keptForwarded
+                .map { it.filename },
+        )
         vm.removeForwarded(0u)
-        assertTrue(vm.state.value.keptForwarded.isEmpty())
+        assertTrue(
+            vm.state.value.keptForwarded
+                .isEmpty(),
+        )
         vm.requestClose()
         assertEquals(listOf(0u, 1u), core.drafts[50]?.forwardExcluded)
     }
