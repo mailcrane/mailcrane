@@ -537,6 +537,9 @@ internal fun outboxStatus(entry: OutboxEntry): Int =
                 "too_large" -> R.string.outbox_failed_too_large
                 "invalid_sender" -> R.string.outbox_failed_sender
                 "no_key_for_alias" -> R.string.outbox_failed_no_key_for_alias
+                // Nothing reached a server in either, so not "the server refused it" (#1601).
+                "secrets_unavailable" -> R.string.outbox_failed_secrets_unavailable
+                "storage" -> R.string.outbox_failed_storage
                 else -> R.string.outbox_failed
             }
     }

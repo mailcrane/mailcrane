@@ -50,10 +50,14 @@ import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.errorText
+import app.mailcrane.work.FakeSnoozes
 import app.mailcrane.work.FolderRefresher
+import app.mailcrane.work.SnoozeWakeSchedule
+import app.mailcrane.work.SnoozeWaker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -93,8 +97,9 @@ private fun messageViewModel(
     clock: UndoClock = UndoClock { 0L },
     handOff: UndoHandOff = UndoHandOff(),
     refresher: FolderRefresher = FolderRefresher {},
+    snoozeWakes: SnoozeWakeSchedule = SnoozeWakeSchedule {},
     saved: SavedStateHandle = SavedStateHandle(),
-) = MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, refresher, saved, ID)
+) = MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, refresher, snoozeWakes, saved, ID)
 
 private const val ACCOUNT = 3L
 
@@ -1827,6 +1832,36 @@ class MessageViewModelTest {
             vm.unsnooze()
             assertEquals(MessageEffect.Close, vm.effects.first())
             assertTrue(core.calls.containsAll(listOf("snooze(1800000000)", "unsnooze")))
+        }
+
+    /** #1426: a snooze or unsnooze sets the background wake for the next wake time, so it fires with the app closed. */
+    @Test
+    fun snoozeAndUnsnoozeRescheduleTheBackgroundWake() =
+        runTest {
+            // The schedule runs off the main thread: each one is read from here as it comes.
+            val scheduled = Channel<Long?>(Channel.UNLIMITED)
+            val snoozes = FakeSnoozes().apply { next = 1_800_000_600 }
+            val waker = SnoozeWaker(snoozes, { emptyList() }, { scheduled.trySend(it) })
+            val vm = messageViewModel(FakeMessageCore(), snoozeWakes = waker)
+            vm.snooze(1_800_000_600)
+            assertEquals(MessageEffect.Close, vm.effects.first())
+            assertEquals(1_800_000_600L, scheduled.receive())
+            snoozes.next = null
+            vm.unsnooze()
+            assertEquals(MessageEffect.Close, vm.effects.first())
+            assertEquals(null, scheduled.receive())
+            assertTrue(scheduled.tryReceive().isFailure)
+        }
+
+    @Test
+    fun aFailedSnoozeReschedulesNothing() =
+        runTest {
+            var reschedules = 0
+            val core = FakeMessageCore().apply { snoozeFailure = SnoozeFailure.NoMessageId() }
+            val vm = messageViewModel(core, snoozeWakes = { reschedules++ })
+            vm.snooze(1_800_000_000)
+            assertEquals(MessageEffect.ActionRefused(ActionRefusal.CANNOT_SNOOZE), vm.effects.first())
+            assertEquals(0, reschedules)
         }
 
     @Test

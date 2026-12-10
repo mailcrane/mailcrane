@@ -94,7 +94,25 @@ pub struct DueSnooze {
     pub snooze: Snooze,
     /// The Snoozed folder whose row of the message it hid, if it found one.
     pub hidden_in: Option<FolderId>,
+    /// The folder whose hidden row of the message it showed again, for a
+    /// snooze the server never had (#1874 QA): `to_snooze` at step 0 with
+    /// its row outside Snoozed, woken on this device.
+    pub shown_in: Option<FolderId>,
 }
+
+/// How long [`Store::next_snooze_wake`] puts off a due snooze whose move to
+/// Snoozed is under way (`to_snooze` past step 0), which
+/// [`Store::take_due_snoozes`] can't take until a sync finishes that move:
+/// 15 minutes, so the background wake checks again then rather than at once
+/// (#1874 QA: an overdue row reported as due but never taken made the
+/// waker reschedule itself at once, for ever).
+pub const SNOOZE_RECHECK_SECS: i64 = 15 * 60;
+
+/// The rows [`Store::take_due_snoozes`] takes once due (in a statement on
+/// `snoozes`): on the server (`snoozed`), or not moved yet (`to_snooze` at
+/// step 0). Past step 0 a move is under way on the server, and the row is
+/// left to the sync that finishes it (#1874 QA).
+const TAKEABLE: &str = "(state = 'snoozed' OR (state = 'to_snooze' AND step = 0))";
 
 /// A stored snooze.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,8 +512,43 @@ impl Store {
         rows.map(|r| r?).collect()
     }
 
-    /// Turns every snooze due at `now` from `Snoozed` into `ToWake` and
-    /// returns them. Each is returned once. In the same transaction (#1368)
+    /// The earliest time [`Store::take_due_snoozes`] has something to take,
+    /// for scheduling the next wake (unix seconds UTC), or `None` when
+    /// nothing is snoozed. A time at or before `now` is only ever returned
+    /// for a row `take_due_snoozes(now)` takes (#1874 QA): a due row whose
+    /// move to Snoozed is under way counts at `now` plus
+    /// [`SNOOZE_RECHECK_SECS`] instead, until the sync that finishes the move
+    /// makes it takeable. Rows already woken (`to_wake`) don't count.
+    pub fn next_snooze_wake(&self, now: i64) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT MIN(CASE WHEN {TAKEABLE} THEN wake_at \
+                 ELSE MAX(wake_at, ?1 + ?2) END) \
+                 FROM snoozes WHERE state <> 'to_wake'"
+            ),
+            params![now, SNOOZE_RECHECK_SECS],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Wakes every snooze due at `now` and returns them. Each is returned
+    /// once. A snooze on the server (`Snoozed`), or one made again of a
+    /// message already in Snoozed whose server work hasn't started
+    /// (`ToSnooze` at step 0 with no hidden row), becomes `ToWake`: the next
+    /// sync moves it back. A snooze the server never had (`ToSnooze` at step
+    /// 0 with a hidden row outside Snoozed: snoozed offline and never synced)
+    /// comes back on this device (#1874 QA), unless a copy of it is in
+    /// Snoozed (snoozed again from a Gmail label: `ToWake` then). Its row is
+    /// shown again, marked unread through a queued action when the wake asks
+    /// for that, and the snooze is dropped. Nothing was moved on the server,
+    /// and a sync that read the row before this finds it gone and sends
+    /// nothing (every step is guarded, #459); a keyword it had already set
+    /// stays on the message in its own folder, where nothing reads it (as
+    /// after a refused snooze).
+    /// A snooze whose server move is under way (`ToSnooze` past step 0) is
+    /// left to the sync that finishes it.
+    ///
+    /// In the same transaction (#1368)
     /// each also gets a "back from snooze" notice, which
     /// [`Store::pending_snooze_notices`] returns until the app acknowledges
     /// it (#1350), and its message's row in the account's Snoozed folder, if
@@ -510,7 +563,7 @@ impl Store {
         let tx = self.write_tx()?;
         let due = {
             let sql = format!(
-                "SELECT {COLS} FROM snoozes WHERE state = 'snoozed' AND wake_at <= ?1 \
+                "SELECT {COLS} FROM snoozes WHERE {TAKEABLE} AND wake_at <= ?1 \
                  ORDER BY wake_at, id"
             );
             let mut stmt = tx.prepare(&sql)?;
@@ -518,7 +571,7 @@ impl Store {
             rows.map(|r| r?).collect::<Result<Vec<_>, _>>()?
         };
         let mut woken = Vec::with_capacity(due.len());
-        for s in due {
+        for mut s in due {
             let row: Option<(i64, i64)> = tx
                 .query_row(
                     SNOOZED_ROW,
@@ -526,6 +579,13 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            // Not moved, and no copy in Snoozed: the server never had it. A
+            // message snoozed again from another copy (a Gmail label) while
+            // one is in Snoozed is moved back by the sync instead.
+            if s.state == SnoozeState::ToSnooze && s.local_message_id.is_some() && row.is_none() {
+                woken.push(Self::wake_unmoved(&tx, s, now)?);
+                continue;
+            }
             let local = row.map(|(m, _)| m);
             tx.execute(
                 concat!(
@@ -544,19 +604,106 @@ impl Store {
             if let Some(m) = local {
                 tx.execute("UPDATE messages SET hidden = 1 WHERE id = ?1", params![m])?;
             }
+            // Snoozed again from another copy (a Gmail label) that never left
+            // its folder: show it again now, since the sync that finishes the
+            // wake only deletes the Snoozed copy (#1874 review).
+            let mut shown_in = None;
+            if s.state == SnoozeState::ToSnooze {
+                if let Some(copy) = s.local_message_id.take() {
+                    shown_in = tx
+                        .query_row(
+                            "UPDATE messages SET hidden = 0 \
+                             WHERE id = ?1 AND message_id_header = ?2 AND hidden = 1 \
+                             RETURNING folder_id",
+                            params![copy.0, s.message_id_header],
+                            |r| r.get(0).map(FolderId),
+                        )
+                        .optional()?;
+                    tx.execute(
+                        "UPDATE snoozes SET local_message_id = NULL WHERE id = ?1",
+                        params![s.id.0],
+                    )?;
+                }
+            }
             woken.push(DueSnooze {
                 snooze: s,
                 hidden_in: row.map(|(_, f)| FolderId(f)),
+                shown_in,
             });
         }
         tx.execute(
-            "UPDATE snoozes SET state = 'to_wake', attempts = 0, next_attempt_at = 0, \
-             step = 0, target_uidnext = NULL, rollback_since = NULL \
-             WHERE state = 'snoozed' AND wake_at <= ?1",
+            &format!(
+                "UPDATE snoozes SET state = 'to_wake', attempts = 0, next_attempt_at = 0, \
+                 step = 0, target_uidnext = NULL, rollback_since = NULL, copy_uid = NULL \
+                 WHERE {TAKEABLE} AND wake_at <= ?1"
+            ),
             params![now],
         )?;
         tx.commit()?;
         Ok(woken)
+    }
+
+    /// [`Store::take_due_snoozes`]'s wake of `s`, a snooze the server never
+    /// had (`ToSnooze` at step 0 with a hidden row), in `tx`: writes its
+    /// notice, shows its row again, queues "mark unread" when the wake asks
+    /// for it and the row is read, and drops the snooze (#1874 QA). A row a
+    /// sync has removed since (or an id that now names another message, or a
+    /// row already shown) is left alone: the next sync of its folder brings
+    /// the message back unhidden.
+    fn wake_unmoved(
+        tx: &rusqlite::Transaction<'_>,
+        s: Snooze,
+        now: i64,
+    ) -> Result<DueSnooze, StoreError> {
+        let row: Option<(i64, i64, u32, bool)> = match s.local_message_id {
+            Some(m) => tx
+                .query_row(
+                    "SELECT id, folder_id, uid, seen FROM messages \
+                     WHERE id = ?1 AND message_id_header = ?2 AND hidden = 1",
+                    params![m.0, s.message_id_header],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?,
+            None => None,
+        };
+        tx.execute(
+            concat!(
+                "INSERT INTO snooze_notices (account_id, message_id_header, woken_at, \
+                 local_message_id, subject, sender, destination_folder_id) \
+                 SELECT s.account_id, s.message_id_header, ?2, m.id, \
+                 COALESCE(NULLIF(s.subject, ''), m.subject, ''), \
+                 COALESCE(NULLIF(s.sender, ''), ",
+                kept_sender_sql!("m."),
+                ", ''), COALESCE(m.folder_id, ",
+                wake_destination_sql!(),
+                ") FROM snoozes s LEFT JOIN messages m ON m.id = ?3 WHERE s.id = ?1"
+            ),
+            params![s.id.0, now, row.map(|(m, ..)| m)],
+        )?;
+        if let Some((m, folder, uid, seen)) = row {
+            tx.execute("UPDATE messages SET hidden = 0 WHERE id = ?1", params![m])?;
+            if s.mark_unread && seen {
+                super::pending_ops::queue_in_tx(
+                    tx,
+                    s.account_id,
+                    crate::OpKind::MarkUnread,
+                    FolderId(folder),
+                    None,
+                    &[crate::OpMessage {
+                        message_id: MessageId(m),
+                        uid,
+                    }],
+                    now,
+                    now,
+                )?;
+            }
+        }
+        tx.execute("DELETE FROM snoozes WHERE id = ?1", params![s.id.0])?;
+        Ok(DueSnooze {
+            snooze: s,
+            hidden_in: None,
+            shown_in: row.map(|(_, f, ..)| FolderId(f)),
+        })
     }
 
     /// The "back from snooze" notices the app hasn't acknowledged, oldest

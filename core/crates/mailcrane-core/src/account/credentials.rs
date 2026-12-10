@@ -10,7 +10,7 @@ use std::time::Duration;
 use mailcrane_store::{AccountId, Store};
 
 use crate::oauth::{providers, token_cache, AccessToken, OAuthError, OAuthProvider};
-use crate::secrets::{SecretKey, SecretStore};
+use crate::secrets::{SecretError, SecretKey, SecretStore};
 
 /// What to sign in with. `Debug` never shows the password or token, and
 /// both are wiped from memory when dropped (#521).
@@ -38,6 +38,12 @@ pub enum CredentialError {
     /// The store or secure storage failed.
     #[error("storage error")]
     Storage,
+    /// Secure storage can't be read just now ([`SecretError::Unavailable`],
+    /// e.g. the device is locked before its first unlock): it passes by
+    /// itself, so callers treat it as temporary, never as a missing or
+    /// refused credential (#1601).
+    #[error("secure storage is unavailable")]
+    Unavailable,
     /// An OAuth account whose refresh token no longer works, or that has
     /// no fresh access token: the user must sign in again.
     #[error("sign in again")]
@@ -84,6 +90,15 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// A secret-store read failure: `Unavailable` stays temporary (#1601);
+/// anything else (`Invalidated`, `Other`) is a storage failure.
+fn secret_error(error: SecretError) -> CredentialError {
+    match error {
+        SecretError::Unavailable => CredentialError::Unavailable,
+        SecretError::Invalidated | SecretError::Other { .. } => CredentialError::Storage,
+    }
+}
+
 /// The account's credential: its password, or its cached OAuth access token
 /// (`ReauthRequired` if there is none; run [`refresh_if_needed`] first).
 pub fn credential(
@@ -102,7 +117,7 @@ pub fn credential(
     }
     let password = secrets
         .get(&SecretKey::account_password(account.0))
-        .map_err(|_| CredentialError::Storage)?
+        .map_err(secret_error)?
         .ok_or(CredentialError::Missing)?;
     let password = std::str::from_utf8(password.expose()).map_err(|_| CredentialError::Missing)?;
     Ok(Credential::Password(zeroize::Zeroizing::new(
@@ -129,7 +144,7 @@ pub fn needs_sign_in(
     }
     Ok(secrets
         .get(&SecretKey::oauth_refresh_token(account.0))
-        .map_err(|_| CredentialError::Storage)?
+        .map_err(secret_error)?
         .is_none())
 }
 
@@ -237,6 +252,8 @@ pub async fn refresh_token(
         .map(|_| ())
         .map_err(|e| match e {
             OAuthError::Storage => CredentialError::Storage,
+            // Locked for now (#1601): temporary, never a refusal.
+            OAuthError::StorageLocked => CredentialError::Unavailable,
             // Couldn't reach the provider now, or it answered with something
             // that isn't a token reply (an outage): a cached token may still
             // work, and the connection will say if not. Only a clear refusal
@@ -252,7 +269,8 @@ pub async fn refresh_token(
         Ok(()) | Err(CredentialError::ReauthRequired) => note_refused(scope, account, false),
         Err(CredentialError::Refused) => note_refused(scope, account, true),
         // Nothing learnt about the provider's answer.
-        Err(CredentialError::Missing | CredentialError::Storage) => {}
+        Err(CredentialError::Missing | CredentialError::Storage | CredentialError::Unavailable) => {
+        }
     }
     result
 }

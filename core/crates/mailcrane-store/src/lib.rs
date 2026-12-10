@@ -67,7 +67,7 @@ pub use repo::{
 };
 pub use repo::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
-    SnoozeState, Snoozing,
+    SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,
 };
 pub use repo::{IdentityAddress, IdentityChange, StoredIdentity};
 pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};

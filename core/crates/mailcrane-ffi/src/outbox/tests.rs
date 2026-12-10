@@ -452,14 +452,15 @@ async fn a_local_only_account_has_no_server_on_every_path() {
 
 #[tokio::test]
 async fn a_jmap_secret_store_that_cannot_be_read_records_storage() {
-    // #1493: a read error isn't "no password stored".
+    // #1493: a read error isn't "no password stored". One that fails for
+    // good: a store only locked for now keeps it queued (#1601).
     let s = setup(&[]).await;
     let account = account_at(&s, Kind::Jmap, down_port(false));
     let mut d = draft(&s, "Locked");
     d.account_id = account;
     let id = enqueue_with_delay(s.db_path.clone(), d, 0, None).expect("queued");
     s.secrets
-        .fail_with(Some(mailcrane_core::secrets::SecretError::Unavailable));
+        .fail_with(Some(mailcrane_core::secrets::SecretError::Invalidated));
     send_outbox_with(&s.db_path, &s.secrets, AccountId(account), &options(&s))
         .await
         .expect("status");

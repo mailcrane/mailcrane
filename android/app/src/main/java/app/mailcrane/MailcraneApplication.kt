@@ -12,7 +12,12 @@ import app.mailcrane.security.GuardedKeyWrap
 import app.mailcrane.security.KeystoreSecretStore
 import app.mailcrane.security.KeystoreWrapKeys
 import app.mailcrane.work.OutboxSender
+import app.mailcrane.work.SnoozeWaker
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -34,6 +39,8 @@ class MailcraneApplication : Application() {
     @Inject lateinit var reusedConnections: app.mailcrane.sync.ReusedConnections
 
     @Inject lateinit var staleAccounts: app.mailcrane.notify.StaleAccountSweep
+
+    @Inject lateinit var snoozeWaker: SnoozeWaker
 
     override fun onCreate() {
         super.onCreate()
@@ -71,6 +78,9 @@ class MailcraneApplication : Application() {
         // Notifications and channels of accounts no longer on this device, a late post after a removal
         // among them, go (#1324, #1439); off the main thread.
         staleAccounts.start()
+        // The background snooze wake is set for the next wake time whenever the app starts, even with no screen
+        // shown (#1426); off the main thread.
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { snoozeWaker.reschedule() }
         // Attachments opened more than a day ago (M2-04), and every decrypted one (#526): a message
         // left open when the app was stopped never deleted its own.
         val startedAt = System.currentTimeMillis()

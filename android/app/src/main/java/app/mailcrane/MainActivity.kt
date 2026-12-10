@@ -66,9 +66,11 @@ import app.mailcrane.widget.EXTRA_MESSAGE_ID
 import app.mailcrane.widget.EXTRA_OPEN_INBOX
 import app.mailcrane.work.SnoozeWaker
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 // A FragmentActivity because the system unlock prompt (androidx.biometric) needs one.
@@ -166,9 +168,14 @@ class MainActivity : FragmentActivity() {
         // Snoozed messages come back when the app opens and on the minute while it's shown (M4-06).
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                while (true) {
-                    snoozeWaker.wake()
-                    delay(SNOOZE_CHECK_MS)
+                try {
+                    while (true) {
+                        snoozeWaker.wake()
+                        delay(SNOOZE_CHECK_MS)
+                    }
+                } finally {
+                    // Leaving the screen: the background wake is set for the next wake time (#1426).
+                    withContext(NonCancellable) { snoozeWaker.reschedule() }
                 }
             }
         }

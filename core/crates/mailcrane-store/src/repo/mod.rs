@@ -56,7 +56,7 @@ pub use settings::{
 pub use sign_in::{SignInEpoch, SignInMethod, SignInNeeded, SignInScope};
 pub use snooze::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
-    SnoozeState, Snoozing,
+    SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,
 };
 pub use threads::{ThreadSummary, UnthreadedMessage};
 pub use trusted_images::{TrustKind, TrustedImageSender};

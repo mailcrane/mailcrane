@@ -31,6 +31,10 @@
     <string name="compose_error_no_key_for_alias">This From address has no key of its own, so the message can’t be signed as it. Send it from your main address.</string>
     <!-- Outbox row: not sent because it was to be signed as an alias address that has no OpenPGP key of its own (#1661, #1677). -->
     <string name="outbox_failed_no_key_for_alias">Not sent: this From address has no key of its own to sign with. Edit it to send from your main address.</string>
+    <!-- Outbox row: given up after a day because the phone's secure storage stayed locked (not unlocked since it restarted), so the password couldn't be read; nothing reached the server (#1601). -->
+    <string name="outbox_failed_secrets_unavailable">Not sent: the password couldn’t be read because the phone stayed locked. Unlock it, then retry.</string>
+    <!-- Outbox row: not sent because the app's own storage or secure storage failed; nothing reached the server (#1601). -->
+    <string name="outbox_failed_storage">Not sent: something saved on this device couldn’t be read. Retry, and if it fails again, update the account’s password.</string>
     <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
     <string name="compose_title_reply">Reply</string>
     <string name="compose_title_reply_all">Reply all</string>

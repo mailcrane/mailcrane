@@ -180,15 +180,15 @@ impl SyncEngine {
     }
 
     /// The earliest wake time of any snooze still waiting, for scheduling
-    /// the next check (unix seconds UTC), or `None`.
+    /// the next check (unix seconds UTC), or `None`. A time already past is
+    /// only returned for a snooze [`Self::wake_due_snoozes`] would wake now
+    /// (#1874 QA, `Store::next_snooze_wake`), so a wake never finds the next
+    /// one due again at once.
     pub fn next_snooze_wake(&self) -> Result<Option<i64>, SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
-        let all = snooze::list_snoozed(&store, None).map_err(|_| SnoozeFailure::Storage)?;
-        Ok(all
-            .iter()
-            .filter(|s| s.state != SnoozeState::ToWake)
-            .map(|s| s.wake_at)
-            .min())
+        store
+            .next_snooze_wake(now())
+            .map_err(|_| SnoozeFailure::Storage)
     }
 
     /// The accounts with work left for the server, in id order: those
@@ -301,6 +301,27 @@ mod tests {
         assert_eq!(engine.unsnooze_messages(vec![id]).map(|a| a.len()), Ok(1));
         assert_eq!(engine.snooze_info(id), Ok(None));
         assert_eq!(engine.unsnooze_messages(vec![id]), Ok(Vec::new()));
+    }
+
+    /// #1874 QA: snoozed offline and still unconfirmed at its wake time (the
+    /// Fixtures account never connects). On the PR's head the wake took
+    /// nothing and `next_snooze_wake` kept returning the past time, so the
+    /// background job rescheduled itself at once, for ever. Now it comes back
+    /// on this device, and nothing is due after the wake.
+    #[test]
+    fn an_overdue_unconfirmed_snooze_wakes_and_is_never_due_again() {
+        let (_dir, engine, id) = setup(Some("lunch@example.net"));
+        let wake = now() - 60;
+        assert_eq!(
+            engine.snooze_messages(vec![id], wake).map(|a| a.len()),
+            Ok(1)
+        );
+        assert_eq!(engine.next_snooze_wake(), Ok(Some(wake)), "due");
+        let woken = engine.wake_due_snoozes().expect("wake");
+        assert_eq!(woken.len(), 1, "it comes back");
+        assert_eq!(woken[0].message_id, Some(id));
+        assert_eq!(engine.snooze_info(id), Ok(None));
+        assert_eq!(engine.next_snooze_wake(), Ok(None), "nothing due again");
     }
 
     #[test]

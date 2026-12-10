@@ -39,6 +39,7 @@ import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.work.FolderRefresher
+import app.mailcrane.work.SnoozeWakeSchedule
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -266,6 +267,7 @@ class MessageViewModel
         private val clock: UndoClock,
         private val handOff: UndoHandOff,
         private val folderRefresher: FolderRefresher,
+        private val snoozeWakes: SnoozeWakeSchedule,
         private val saved: SavedStateHandle,
         @Assisted private val openedId: Long,
     ) : ViewModel() {
@@ -1019,6 +1021,10 @@ class MessageViewModel
                 try {
                     block()
                     effects.post(MessageEffect.Close)
+                    // The background wake follows the new next wake time, so the message comes back at its time
+                    // with the app closed (#1426). After the close, so the screen never waits on it, and finished
+                    // even if the closing screen ends this scope.
+                    withContext(NonCancellable) { snoozeWakes.reschedule() }
                 } catch (e: SnoozeFailure) {
                     val reason =
                         when (e) {
