@@ -165,6 +165,76 @@ Check ($null -eq (Get-UnattendedRefusal 'dev1' $false 'dev2' $null $now)) "anoth
 Check ((Get-UnattendedRefusal 'dev1' $false '' $null $now $false) -match 'worktree is gone') 'never into a missing worktree (a new folder could prompt)'
 Check ((Get-UnattendedRefusal 'dev1' $false '' $now.AddMinutes(-30) $now) -match 'at most once an hour') 'not twice within an hour'
 Check ($null -eq (Get-UnattendedRefusal 'dev1' $false '' $now.AddMinutes(-61) $now)) 'again after an hour'
+# -Unresponsive (#1821): a running seat that doesn't answer, each refusal on its own.
+$win = @{ window = 10; claude = 11 }
+$w1 = [datetime]'2026-12-10T01:08:00Z'; $w2 = [datetime]'2026-12-10T03:40:00Z'
+$wakes = [datetime[]]@($w1.ToUniversalTime(), $w2.ToUniversalTime())
+$quiet = @{ Read = $true; At = $null; Pr = 0 }
+$now2 = ([datetime]'2026-12-10T04:00:00Z').ToUniversalTime()
+$ur = { param($Seat = 'dev1', $Window = $win, $W = $wakes, $Push = $quiet, $Board = 'none', $Heavy = @(''), $Last = $null, $Wt = $true)
+    Get-UnresponsiveRefusal $Seat $Window $W $Push $Board $Heavy $Last $now2 $Wt }
+Check ($null -eq (& $ur)) 'an unresponsive seat with all the evidence may restart'
+Check ((& $ur -Seat 'lead') -match "lead doesn't restart itself") 'unresponsive: never the lead'
+Check ((& $ur -Window $null) -match 'drop -Unresponsive') 'unresponsive: not without its one start-fleet window'
+Check ((& $ur -W ([datetime[]]@($w2.ToUniversalTime()))) -match 'at least 2 unanswered wakes') 'unresponsive: one wake is not enough'
+Check ((& $ur -W ([datetime[]]@($w2.ToUniversalTime().AddMinutes(-29), $w2.ToUniversalTime()))) -match '30 minutes apart') 'unresponsive: wakes under 30 minutes apart'
+Check ($null -eq (& $ur -W ([datetime[]]@($w2.ToUniversalTime(), $w2.ToUniversalTime().AddMinutes(-30))))) 'unresponsive: exactly 30 minutes, in any order, is enough'
+Check ((& $ur -W ([datetime[]]@($w1.ToUniversalTime(), $now2.AddMinutes(5)))) -match 'in the future') 'unresponsive: a wake in the future (a local time passed as UTC)'
+Check ((& $ur -Board $null) -match 'pass -LastBoardChange') 'unresponsive: the board change must be passed'
+Check ((& $ur -Board $w1.ToUniversalTime().AddMinutes(1)) -match 'changed the board') 'unresponsive: a board change after the first wake'
+Check ($null -eq (& $ur -Board $w1.ToUniversalTime().AddMinutes(-1))) 'unresponsive: a board change before the first wake is fine'
+Check ((& $ur -Push @{ Read = $false; At = $null; Pr = 0 }) -match "couldn't all be read") 'unresponsive: GitHub unreadable'
+Check ((& $ur -Push @{ Read = $true; At = $w1.ToUniversalTime().AddMinutes(10); Pr = 1612 }) -match 'may be working: .* on #1612') 'unresponsive: a push after the first wake'
+Check ($null -eq (& $ur -Push @{ Read = $true; At = $w1.ToUniversalTime().AddMinutes(-10); Pr = 1612 })) 'unresponsive: a push before the first wake is fine'
+Check ((& $ur -Heavy @('dev1')) -match 'heavy-job mutex') 'unresponsive: never the heavy-job holder'
+Check ((& $ur -Wt $false) -match 'worktree is gone') 'unresponsive: never into a missing worktree'
+Check ((& $ur -Last $now2.AddMinutes(-59)) -match 'at most once an hour') 'unresponsive: not twice within an hour'
+Check ($null -eq (& $ur -Last $now2.AddMinutes(-61))) 'unresponsive: again after an hour'
+# Times the lead passes: UTC with or without a zone, never local time; nonsense is refused.
+Check ((ConvertTo-UtcTime '2026-12-10T01:08Z') -eq $w1.ToUniversalTime()) 'a Z time is read as UTC'
+Check ((ConvertTo-UtcTime '2026-12-10 01:08') -eq $w1.ToUniversalTime()) 'a time with no zone is UTC'
+Check ((ConvertTo-UtcTime '2026-12-10T02:08+01:00') -eq $w1.ToUniversalTime()) 'an offset is converted'
+Check ($null -eq (ConvertTo-UtcTime 'soon')) 'not a time'
+Check ((& $ur -W ([datetime[]]@($now2.AddMinutes(-200), $now2.AddMinutes(-91)))) -match 'over 90 minutes old') 'unresponsive: old wakes (yesterday''s) say nothing about now'
+# The seat's pushes (#1821 self-review): GitHub's pushedDate is always null, so CI runs carry the push time.
+$since = $w1.ToUniversalTime()
+$pr = { param($n, $body, $branch, $updated, $nodes = @()) [pscustomobject]@{ number = $n; body = $body; headRefName = $branch; updatedAt = $updated; timelineItems = [pscustomobject]@{ nodes = $nodes } } }
+$commit = { param($at) [pscustomobject]@{ commit = [pscustomobject]@{ pushedDate = $null; committedDate = $at } } }
+$run = { param($branch, $at, $name = 'CI') [pscustomobject]@{ name = $name; head_branch = $branch; created_at = $at } }
+$prs = @(
+    (& $pr 1 "x`nOwner: mailbot.dev1`n" 'b1' '2026-12-10T01:20:00Z' @((& $commit '2026-12-10T01:00:00Z'), [pscustomobject]@{ createdAt = '2026-12-10T00:14:00Z' })),
+    (& $pr 2 'Owner: mailbot.dev10' 'b2' '2026-12-10T03:00:00Z' @([pscustomobject]@{ createdAt = '2026-12-10T03:00:00Z' })),
+    (& $pr 3 'Owner: mailbot.dev2' 'b3' '2026-12-10T02:30:00Z' @(& $commit '2026-12-10T02:29:00Z'))
+)
+$p = Get-SeatPushEvidence @{ Prs = $prs; Runs = @() } @('dev1') $since
+Check ($p.Read -and $p.Pr -eq 1 -and $p.At -eq ([datetime]'2026-12-10T01:00:00Z').ToUniversalTime()) "with no CI run, dev1's newest is #1's commit time, not dev10's (got #$($p.Pr) $($p.At))"
+$p = Get-SeatPushEvidence @{ Prs = $prs; Runs = @((& $run 'b1' '2026-12-10T01:20:00Z')) } @('dev1') $since
+Check ($p.At -eq ([datetime]'2026-12-10T01:20:00Z').ToUniversalTime() -and $p.What -eq 'a CI run') "a commit made before the first wake and pushed after it: the CI run shows the push (got $($p.At) $($p.What))"
+Check ($null -ne (& $ur -Push $p)) 'unresponsive: so the restart is refused'
+$p = Get-SeatPushEvidence @{ Prs = $prs; Runs = @((& $run 'b1' '2026-12-10T01:20:00Z' 'Fuzz')) } @('dev1') $since
+Check ($p.At -eq ([datetime]'2026-12-10T01:00:00Z').ToUniversalTime()) 'only the CI workflow counts as a push'
+$p = Get-SeatPushEvidence @{ Prs = $prs; Runs = @((& $run 'b3' '2026-12-10T02:30:00Z')) } (Get-PushOwners 'dev1' @('lead', 'dev1', 'review', 'qa')) $since
+Check ($p.Pr -eq 3) "dev1's sub-agent PR (Owner: mailbot.dev2) counts for dev1 while dev2 isn't a seat (got #$($p.Pr))"
+$p = Get-SeatPushEvidence @{ Prs = $prs; Runs = @((& $run 'b3' '2026-12-10T02:30:00Z')) } (Get-PushOwners 'dev1' @('dev1', 'dev2')) $since
+Check ($p.Pr -eq 1) "but not while dev2 runs as a seat of its own (got #$($p.Pr))"
+Check ((@(Get-PushOwners 'qa' @()) -join ',') -eq 'qa') 'other seats count only their own PRs'
+$p = Get-SeatPushEvidence @{ Prs = $prs; Runs = @((& $run 'new-branch' '2026-12-10T03:00:00Z')) } @('qa') $since
+Check ($p.At -eq ([datetime]'2026-12-10T03:00:00Z').ToUniversalTime() -and $p.What -match 'new-branch') "a CI run on a branch whose PR wasn't read counts, as nobody's (got $($p.What))"
+$p = Get-SeatPushEvidence @{ Prs = $prs; Runs = @((& $run 'b2' '2026-12-10T03:00:00Z')) } @('qa') $since
+Check ($p.Read -and $null -eq $p.At) "another seat's CI run doesn't count, and a seat with no PR reads as read"
+Check (-not (Get-SeatPushEvidence $null @('dev1') $since).Read) 'GitHub unreadable: not read'
+Check (-not (Get-SeatPushEvidence @{ Prs = $prs; Runs = $null } @('dev1') $since).Read) 'CI runs unreadable: not read'
+# #1832 review: a reused branch name. The newer PR (another seat's) and an older one of dev1's on 'b1':
+# the CI run on b1 is still dev1's, whichever comes first.
+$reused = @((& $pr 9 'Owner: mailbot.qa' 'b1' '2026-12-10T02:40:00Z'), $prs[0])
+$p = Get-SeatPushEvidence @{ Prs = $reused; Runs = @((& $run 'b1' '2026-12-10T02:45:00Z')) } @('dev1') $since
+Check ($p.Pr -eq 1 -and $p.What -eq 'a CI run') "a CI run on a branch with an older PR of the seat's counts (got #$($p.Pr) $($p.What))"
+$p = Get-SeatPushEvidence @{ Prs = @($prs[0], (& $pr 9 'Owner: mailbot.qa' 'b1' '2026-12-10T00:40:00Z')); Runs = @((& $run 'b1' '2026-12-10T02:45:00Z')) } @('dev1') $since
+Check ($p.Pr -eq 1 -and $p.What -eq 'a CI run') "and an older PR of another seat's doesn't hide it (got #$($p.Pr) $($p.What))"
+$many = @(1..100 | ForEach-Object { & $pr $_ 'Owner: mailbot.qa' "x$_" '2026-12-10T02:00:00Z' })
+Check (-not (Get-SeatPushEvidence @{ Prs = $many; Runs = @() } @('dev1') $since).Read) 'over 100 PRs changed since the first wake: not all read'
+$many[-1].updatedAt = '2026-12-10T00:00:00Z'
+Check ((Get-SeatPushEvidence @{ Prs = $many; Runs = @() } @('dev1') $since).Read) 'the 100th changed before the first wake: all were read'
 $state = Join-Path $tmp 'unattended-restarts.json'
 [IO.File]::WriteAllText($state, '{"dev1":"2026-11-29T15:30:00.0000000Z"}', $utf8)
 Check ((Get-LastUnattendedRestart $state 'dev1') -eq ([datetime]'2026-11-29T15:30:00Z').ToUniversalTime()) 'the last restart is read back'
