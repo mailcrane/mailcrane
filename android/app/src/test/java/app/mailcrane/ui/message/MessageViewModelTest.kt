@@ -1624,6 +1624,27 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun theComposeFallbackStartsFromTheMessagesOwnAccount() =
+        runTest {
+            // Account 2's message, opened from a search of every account: the effect carries its account, so it
+            // stays right even if the screen has reloaded by the time compose opens (#1785 review).
+            val blank = UnsubscribeMailto("unsub@example.net", " ", null)
+            val core =
+                FakeMessageCore().apply {
+                    accountId = 2L
+                    unsubscribe = UnsubscribeInfo("news@example.net", false, blank, null)
+                }
+            val vm = messageViewModel(core)
+            ready(vm)
+            vm.unsubscribe()
+            assertEquals(
+                // A blank subject becomes "unsubscribe", as the one-tap Send does (#1089 review).
+                MessageEffect.ComposeUnsubscribe(ComposePrefill("unsub@example.net", "unsubscribe", "", 2L)),
+                vm.effects.first(),
+            )
+        }
+
+    @Test
     fun webOnlyOpensThePage() =
         runTest {
             val core =

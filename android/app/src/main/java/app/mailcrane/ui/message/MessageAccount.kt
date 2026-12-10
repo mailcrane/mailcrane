@@ -43,11 +43,16 @@ internal fun directUnsubscribeFor(
     val account = knownAccountOf(message, accounts)?.takeIf { it.canSend } ?: return null
     val body = mailto.body.orEmpty()
     if (body.length > MAX_DIRECT_BODY) return null
-    // A blank subject is sent and shown as "unsubscribe" (#1089 review): the word list servers act on (RFC 2369
-    // §3.2's examples), so it isn't translated.
-    val subject = mailto.subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
+    val subject = unsubscribeSubject(mailto.subject)
     return DirectUnsubscribe(account.id, account.email, ComposePrefill(mailto.address, subject, body, account.id))
 }
+
+/**
+ * The subject an unsubscribe email is sent with, by one tap or through compose: the list's own, else "unsubscribe" for
+ * a missing or blank one (#1089 review). That's the word list servers act on (RFC 2369 §3.2's examples), so it isn't
+ * translated.
+ */
+internal fun unsubscribeSubject(subject: String?): String = subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
 
 /**
  * The folders [message] can be moved among (#1786), from its own account: [screenFolders] when that's the screen's

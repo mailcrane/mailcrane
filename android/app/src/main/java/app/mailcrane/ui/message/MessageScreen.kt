@@ -232,16 +232,15 @@ fun MessageScreen(
                 onEdit = { composeTo(direct.prefill) },
             )
         }
-    // The compose fallback starts From the message's account too (#1785), even if [accounts] hasn't caught up:
-    // compose falls back itself if that account is gone or can't send.
-    val unsubscribeFrom by rememberUpdatedState(open?.message?.accountId?.takeIf { it > 0 })
-    // Move offers the message's own account's folders (#1786), read for a message of another account; another
-    // account's list is never kept for the next message.
+    // Move offers the message's own account's folders (#1786), read for a message of another account. The list is
+    // kept with its account and used only for that account's message, so another account's never shows, not even
+    // for the frame before the next read starts.
     val messageAccount = open?.message?.accountId ?: 0L
-    val ownFolders by produceState<List<FolderSummary>?>(null, messageAccount, accountId) {
+    val readFolders by produceState<Pair<Long, List<FolderSummary>>?>(null, messageAccount, accountId) {
         value = null
-        if (messageAccount > 0 && messageAccount != accountId) value = foldersOf(messageAccount)
+        if (messageAccount > 0 && messageAccount != accountId) value = messageAccount to foldersOf(messageAccount)
     }
+    val ownFolders = readFolders?.takeIf { it.first == messageAccount }?.second
     val messageFolders = open?.let { moveFoldersFor(it.message, accountId, folders, ownFolders) } ?: folders
 
     // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
@@ -292,7 +291,8 @@ fun MessageScreen(
                         },
                     ),
                 )
-            is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill.copy(accountId = unsubscribeFrom))
+            // The prefill carries the message's own account (#1785), set when the effect was made.
+            is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
             is MessageEffect.OpenAttachment ->
                 if (!openAttachment(context, effect.file, effect.mimeType)) {
                     snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
