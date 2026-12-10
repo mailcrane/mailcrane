@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -21,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,7 +40,9 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -80,18 +85,26 @@ fun RecipientField(
     var focused by remember { mutableStateOf(false) }
     val fieldFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    // The text field's line, as measured: its text line, which grows with the font size, and 12 dp above and
-    // below; never under a 48 dp touch target. The label and the trailing are centred on it, the row's first line.
+    // The first line of chips, as laid out, never under a 48 dp touch target: the label and the trailing are
+    // centred on it. It is as tall as its tallest item, the field's line when the field is on it, or only a chip
+    // when the field has wrapped (#1890 review). Before the first layout, the field's line from its text style
+    // (its text line and 12 dp above and below), so nothing jumps at large text.
     val density = LocalDensity.current
-    var fieldHeight by remember { mutableStateOf(0.dp) }
-    val line = fieldHeight.coerceAtLeast(48.dp)
+    val textLine = MaterialTheme.typography.bodyLarge.lineHeight
+    val placed = remember { mutableStateMapOf<Int, ItemSpan>() }
+    val line =
+        (
+            firstLineHeight(placed.filterKeys { it == FIELD_KEY || it < state.chips.size }.values)
+                ?.let { with(density) { it.toDp() } }
+                ?: with(density) { textLine.toDp() + 24.dp }
+        ).coerceAtLeast(48.dp)
     Row(
         modifier =
             modifier
                 // A tap on the row's empty space (the label, the padding, beside the chips) types into the
                 // field and brings the keyboard back. A gesture, not clickable, so the chips and the field keep
                 // their own semantics for TalkBack; their own taps don't reach it.
-                .pointerInput(enabled) {
+                .pointerInput(enabled, keyboard, fieldFocus) {
                     if (enabled) {
                         detectTapGestures {
                             fieldFocus.requestFocus()
@@ -116,7 +129,9 @@ fun RecipientField(
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             state.chips.forEachIndexed { index, chip ->
-                RecipientChipView(chip = chip, enabled = enabled, onRemove = { onRemove(index) })
+                Box(Modifier.onPlaced { placed[index] = ItemSpan.of(it) }) {
+                    RecipientChipView(chip = chip, enabled = enabled, onRemove = { onRemove(index) })
+                }
             }
             BasicTextField(
                 value = state.input,
@@ -138,11 +153,11 @@ fun RecipientField(
                     }),
                 modifier =
                     Modifier
+                        .onPlaced { placed[FIELD_KEY] = ItemSpan.of(it) }
                         .weight(1f)
                         // Room to type once it is in use; until then it fits beside a short chip (#1304).
                         .widthIn(min = if (focused || state.input.isNotEmpty()) 96.dp else 48.dp)
                         .focusRequester(fieldFocus)
-                        .onSizeChanged { fieldHeight = with(density) { it.height.toDp() } }
                         // 12 dp above and below a 24 dp line: a 48 dp touch target (M6-01, #1048).
                         .padding(vertical = 12.dp)
                         .semantics { contentDescription = label }
@@ -162,9 +177,39 @@ fun RecipientField(
             )
         }
         if (trailing != null) {
-            Box(Modifier.heightIn(min = line), contentAlignment = Alignment.Center) { trailing() }
+            // Exactly the first line's height, centred on it: a button taller than a chip at large text (its own
+            // 48 dp touch target) reaches into the row's padding rather than pushing its centre down (#1890 review).
+            Box(Modifier.height(line).wrapContentHeight(unbounded = true), contentAlignment = Alignment.Center) {
+                trailing()
+            }
         }
     }
+}
+
+/** Where the field's span is kept among the chips' (by index) for [firstLineHeight]. */
+private const val FIELD_KEY = -1
+
+/** An item's top and bottom in the chips' FlowRow, in pixels. */
+internal data class ItemSpan(
+    val top: Float,
+    val bottom: Float,
+) {
+    companion object {
+        fun of(coordinates: LayoutCoordinates): ItemSpan {
+            val top = coordinates.positionInParent().y
+            return ItemSpan(top, top + coordinates.size.height)
+        }
+    }
+}
+
+/**
+ * The height of a FlowRow's first line from its items' [spans], or null before any is placed (#1890 review). The
+ * item that ends first is on the first line, and so is every item that starts before it ends; an item on a later
+ * line starts below the whole first line. The line runs from 0 to the lowest bottom among them.
+ */
+internal fun firstLineHeight(spans: Collection<ItemSpan>): Float? {
+    val firstEnd = spans.minOfOrNull { it.bottom } ?: return null
+    return spans.filter { it.top < firstEnd }.maxOf { it.bottom }
 }
 
 @Composable

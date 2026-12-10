@@ -111,6 +111,25 @@ class RecipientFieldLayoutTest {
     }
 
     @Test
+    @Config(fontScale = 2f)
+    fun atTwiceTheFontTheLabelAndToggleStayLevelWithTheChipsWhenTheFieldWraps() {
+        // #1890 review: once the focused field wraps to line 2, the first line is only a chip tall, not a field.
+        val chips = listOf(chip("a@example.org"), chip("person2@example.org"))
+        show("one" to RecipientFieldState(chips = chips.take(1)), "two" to RecipientFieldState(chips = chips))
+        for (tag in listOf("one", "two")) {
+            field(tag).performSemanticsAction(SemanticsActions.RequestFocus)
+            compose.waitForIdle()
+            val first = bounds(inRow(tag, chips[0].label))
+            assertTrue("$tag: the field wraps", bounds(field(tag)).top >= first.bottom)
+            val chipCentre = (first.top + first.bottom) / 2
+            for (text in listOf("To", "Cc/Bcc")) {
+                val it = bounds(inRow(tag, text))
+                assertEquals("$tag: $text", chipCentre.value, ((it.top + it.bottom) / 2).value, 1f)
+            }
+        }
+    }
+
+    @Test
     fun aTapOnTheRowsEmptySpaceFocusesTheField() {
         // Spots the field doesn't cover, so the row's own tap handling is what focuses it: the label of one row,
         // and the top padding above the chip of another.
