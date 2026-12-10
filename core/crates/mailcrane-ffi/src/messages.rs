@@ -774,10 +774,15 @@ use mailcrane_mime::cid_url;
 /// `start` default: setting it would undo a sender's `align="center"`.
 /// A sender's `dir="ltr"` or `dir="rtl"`, on the block or an ancestor,
 /// still wins: those blocks are `isolate`, which keeps the `direction` it
-/// sets. Under `dir="auto"` each paragraph is resolved alone, as elsewhere.
-/// A block whose inline style sets `direction` keeps it the same way. None
-/// of this is `!important`, so a sender's inline `unicode-bidi` or
-/// `text-align` keeps winning too.
+/// sets. A `dir="auto"` outside those keeps the per-paragraph rule; inside
+/// one it's resolved as a whole, as HTML does. A block whose inline style
+/// sets `direction` keeps it the same way. None of this is `!important`, so
+/// a sender's inline `unicode-bidi` or `text-align` keeps winning too.
+///
+/// Known limits: a list item's marker and a quote's bar stay on the side
+/// of the element's own direction (the device's, unless the sender set
+/// one), while its text aligns to its paragraph; and a `dir` on the
+/// sender's `<html>` or `<body>` doesn't survive the sanitiser.
 pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
     let remote = if allow_remote { " https:" } else { "" };
     let bidi = paragraph_direction_css();
@@ -804,6 +809,8 @@ pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
 }
 
 /// The block elements whose paragraphs [`html_document`] resolves alone (#1344).
+/// Elements a sender turns into blocks with `display` aren't covered: their
+/// text takes the direction of the block around them.
 const BIDI_BLOCKS: &[&str] = &[
     "p",
     "div",
@@ -812,6 +819,7 @@ const BIDI_BLOCKS: &[&str] = &[
     "dt",
     "td",
     "th",
+    "caption",
     "pre",
     "blockquote",
     "h1",
@@ -820,6 +828,16 @@ const BIDI_BLOCKS: &[&str] = &[
     "h4",
     "h5",
     "h6",
+    "center",
+    "address",
+    "figcaption",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "main",
+    "aside",
+    "nav",
 ];
 
 /// [`html_document`]'s per-paragraph direction rules (#1344): the body and
@@ -831,15 +849,21 @@ fn paragraph_direction_css() -> &'static str {
     static CSS: OnceLock<String> = OnceLock::new();
     CSS.get_or_init(|| {
         let blocks = BIDI_BLOCKS.join(",");
-        // `i`: HTML matches `dir` values and CSS property names without regard to case.
+        // `i`: HTML matches `dir` values without regard to case. The sanitiser
+        // writes each kept declaration as `name:value`, lower-case name, joined
+        // by `;` (`filter_style`), so these two match a `direction` declaration
+        // and nothing else, not a font named "Direction Sans".
+        let styled = [r#"[style^="direction:"]"#, r#"[style*=";direction:"]"#];
         let mut sender = vec!["[dir=ltr i]".to_owned(), "[dir=rtl i]".to_owned()];
-        for set in ["[dir=ltr i]", "[dir=rtl i]", "[style*=direction i]"] {
+        for set in ["[dir=ltr i]", "[dir=rtl i]"].iter().chain(&styled) {
             for block in BIDI_BLOCKS {
                 sender.push(format!("{set} {block}"));
             }
         }
-        for block in BIDI_BLOCKS {
-            sender.push(format!("{block}[style*=direction i]"));
+        for set in styled {
+            for block in BIDI_BLOCKS {
+                sender.push(format!("{block}{set}"));
+            }
         }
         format!(
             "body,{blocks}{{unicode-bidi:plaintext}}{}{{unicode-bidi:isolate}}",
@@ -2019,8 +2043,6 @@ Content-Type: text/html
         assert!(!html.contains("<script"));
     }
 
-    /// #441: `get_message` passes the account's Gmail-ness to the sender check, so a Google
-    /// account gets Gmail's verdict without the server name setting.
     #[test]
     fn each_html_paragraph_takes_its_own_direction_unless_the_sender_set_one() {
         // #1344: `dir="auto"` per paragraph, the sender's `dir` or inline `direction` winning.
@@ -2053,10 +2075,13 @@ Content-Type: text/html
             "li",
             "td",
             "th",
+            "caption",
             "pre",
             "blockquote",
             "h1",
             "h6",
+            "center",
+            "address",
         ] {
             assert!(plaintext.contains(&block), "{block} isn't plaintext");
         }
@@ -2068,9 +2093,10 @@ Content-Type: text/html
             "[dir=ltr i] p",
             "[dir=rtl i] td",
             "[dir=rtl i] pre",
-            "[style*=direction i] div",
-            "p[style*=direction i]",
-            "blockquote[style*=direction i]",
+            r#"[style^="direction:"] div"#,
+            r#"[style*=";direction:"] td"#,
+            r#"p[style^="direction:"]"#,
+            r#"blockquote[style*=";direction:"]"#,
         ] {
             assert!(
                 isolate.contains(&sel),
@@ -2087,6 +2113,8 @@ Content-Type: text/html
         assert!(html.contains("<div dir=\"ltr\">"));
     }
 
+    /// #441: `get_message` passes the account's Gmail-ness to the sender check, so a Google
+    /// account gets Gmail's verdict without the server name setting.
     #[test]
     fn a_google_account_gets_gmails_verdict_in_get_message() {
         let (_dir, path, folder) = setup();

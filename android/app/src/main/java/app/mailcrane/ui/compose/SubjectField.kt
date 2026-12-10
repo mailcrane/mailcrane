@@ -2,7 +2,6 @@ package app.mailcrane.ui.compose
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldColors
@@ -20,8 +19,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextDirection
 import app.mailcrane.R
+import app.mailcrane.ui.text.ownDirection
 
 /**
  * The subject, with a text of its own (#429). `state.subject` moves on with every edit the field sends, but often a
@@ -65,7 +64,7 @@ internal fun SubjectField(
         enabled = enabled,
         singleLine = true,
         // What's typed takes its direction from its own first strong character, not the device's (#1344).
-        textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content),
+        textStyle = ownDirection(),
         placeholder = { Text(stringResource(R.string.compose_subject)) },
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         colors = colors,

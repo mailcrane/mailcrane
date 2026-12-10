@@ -43,7 +43,8 @@ class ParagraphDirectionTest {
     // Starts with digits, which are weak, so its first strong character is Arabic (UAX #9 P2).
     private val digitsFirst = "123 رقم"
 
-    // A RIGHT-TO-LEFT OVERRIDE left open at the end of a paragraph mustn't carry into the next (UAX #9 X8).
+    // A RIGHT-TO-LEFT OVERRIDE left open at the end of a paragraph mustn't carry into the next (UAX #9 X8); its base
+    // direction stays LTR (the override isn't a strong character), the next paragraph's runs are checked below.
     private val openOverride = "Override ‮left open"
 
     private fun message(body: MessageBody) =
@@ -110,6 +111,18 @@ class ParagraphDirectionTest {
     fun eachPlainParagraphTakesItsOwnDirectionOnAnEnglishDevice() {
         show(MessageBody.Plain(paragraphs.joinToString("\n\n"), quoted = null))
         assertEquals(expected, directions("message-plain", paragraphs))
+    }
+
+    @Test
+    fun anOverrideLeftOpenEndsWithItsParagraph() {
+        val text = paragraphs.joinToString("\n\n")
+        show(MessageBody.Plain(text, quoted = null))
+        val result = layout("message-plain")
+        val override = text.indexOf(openOverride)
+        // The override works inside its own paragraph: "left open" is drawn right to left...
+        assertEquals(Rtl, result.getBidiRunDirection(override + openOverride.indexOf("left") + 1))
+        // ...and stops there: the next paragraph's words are left to right again.
+        assertEquals(Ltr, result.getBidiRunDirection(override + openOverride.length + 3))
     }
 
     @Test
