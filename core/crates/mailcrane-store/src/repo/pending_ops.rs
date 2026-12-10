@@ -1698,6 +1698,31 @@ impl Store {
         Ok(out)
     }
 
+    /// Accounts with work left for the server, in id order (#1470): the
+    /// things `replay_actions` counts as left. A queued action, a snooze not
+    /// carried out yet (`to_snooze` or `to_wake`), a Sent copy still to
+    /// save, a changed draft, or a folder a move went to that still owes its
+    /// sync (#1448). A background retry replays these, not only the
+    /// accounts its own wake returned.
+    pub fn accounts_with_server_work(&self) -> Result<Vec<AccountId>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id FROM pending_ops \
+             UNION SELECT account_id FROM snoozes WHERE state <> 'snoozed' \
+             UNION SELECT account_id FROM outbox \
+                   WHERE state = 'sent' AND sent_copy = 'pending' \
+             UNION SELECT account_id FROM drafts WHERE dirty <> 0 \
+             UNION SELECT f.account_id FROM moved_into_unsynced u \
+                   JOIN folders f ON f.id = u.folder_id \
+             ORDER BY account_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(AccountId(r.get(0)?));
+        }
+        Ok(out)
+    }
+
     /// The action succeeded on the server: drops it, and with
     /// `remove_messages` also deletes the hidden local rows (a move or
     /// expunge that is now done; the destination's next sync brings moved

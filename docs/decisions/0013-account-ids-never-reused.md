@@ -49,6 +49,8 @@ A refresh that removes a message moved away elsewhere and then stores new mail c
 
 Tables whose ids stay inside the core (`attachments`, `snoozes`, `correspondents` and the mapping tables) are left as they are.
 
+`snooze_notices` came later (0044) with a plain key, though the app posts each "back from snooze" notice under its id: once the table emptied, the next notice took id 1 again and replaced one still in the shade (#1474). Migration 0056 rebuilds it with `AUTOINCREMENT`, keeping every row and id, and starts its counter at 1000 or the highest id left, whichever is higher: before it, ids restarted at 1 whenever the table emptied, so 1000 clears any notification still shown at upgrade time. A new table whose ids leave the database starts with `AUTOINCREMENT`, and `tests/ids_never_reused.rs` lists it.
+
 The checks #503 added (folder and UID with every delayed write) stay. They still matter for ids reused before 0027, and their tests now simulate such a database.
 
 ## Consequences

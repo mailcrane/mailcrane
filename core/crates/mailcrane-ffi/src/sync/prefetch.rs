@@ -422,6 +422,24 @@ impl Link<'_> {
     }
 }
 
+/// Records a JMAP server's rejection of the password (#1814) and, for a
+/// 401, tells the app now, so the sign-in prompt shows without waiting for
+/// the next sync, as push does (#1814 review).
+fn rejected(
+    store: &Store,
+    listener: &ListenerAdapter,
+    account: AccountId,
+    kind: events::SyncErrorKind,
+) {
+    jmap::record_rejection(store, account, kind);
+    if kind == events::SyncErrorKind::SignInAgain {
+        listener.on_event(events::CoreEvent::SyncError {
+            account_id: account,
+            kind,
+        });
+    }
+}
+
 /// What the download thread connects with: for IMAP the folder to select
 /// on the reused connection, for JMAP a session. None if that fails
 /// (logged).
@@ -456,6 +474,8 @@ async fn connect<'a>(
             {
                 Ok(syncer) => Some(Link::Jmap(Box::new(syncer))),
                 Err(e) => {
+                    // A rejected password stops the next login too (#1814).
+                    rejected(store, listener, job.account, e.kind());
                     log_failure("prefetch connect", &e, None);
                     None
                 }
@@ -521,6 +541,7 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         let Some(open) = link.as_mut() else {
             break;
         };
+        let jmap = matches!(open, Link::Jmap(_));
         let result = open.batch(&runtime, job, &store, batch, limits.max_size);
         drop(guard);
         // Some bodies may be saved even when a later one failed.
@@ -533,6 +554,11 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
         match result {
             Ok(outcome) => tried.extend(outcome.tried),
             Err(e) => {
+                // A password rejected mid-download (#1814 review); an IMAP
+                // link's logins are the pool's.
+                if jmap {
+                    rejected(&store, &listener, job.account, e.kind());
+                }
                 log_failure("prefetch", &e, None);
                 break;
             }

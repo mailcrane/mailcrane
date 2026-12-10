@@ -194,7 +194,8 @@ interface MailboxCore {
 
     /**
      * [wakeDueSnoozes] without starting the app's own replay of the woken accounts: for a caller that
-     * replays them itself and retries ([app.mailcrane.work.SnoozeWorker]), so each is replayed once.
+     * replays them itself and retries ([app.mailcrane.work.SnoozeWorker], then
+     * [app.mailcrane.work.SnoozeReplayWorker]), so each is replayed once.
      */
     suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> = wakeDueSnoozes()
 
@@ -265,9 +266,16 @@ interface MailboxCore {
     suspend fun nextSnoozeWake(): Long? = null
 
     /**
+     * The accounts with work left for the server, in id order: a queued action, or a woken snooze whose
+     * move back isn't done (#1470). [app.mailcrane.work.SnoozeReplayWorker] replays each of them.
+     * @throws SnoozeFailure
+     */
+    suspend fun accountsWithServerWork(): List<Long> = emptyList()
+
+    /**
      * Sends [accountId]'s queued actions (snoozes and wakes included) to the server now, once, and
-     * returns how many are left to retry; 1 when the sync failed. For [app.mailcrane.work.SnoozeWorker],
-     * which retries itself (#1387).
+     * returns how many are left to retry; 1 when the sync failed. For [app.mailcrane.work.SnoozeWorker]
+     * and [app.mailcrane.work.SnoozeReplayWorker], which retry through WorkManager (#1387, #1470).
      */
     suspend fun replayActionsNow(accountId: Long): UInt = 0u
 
@@ -507,6 +515,8 @@ class UniffiMailboxCore(
     override suspend fun ackWokenSnoozes(noticeIds: List<Long>) = withContext(io) { engine.ackWokenSnoozes(noticeIds) }
 
     override suspend fun nextSnoozeWake(): Long? = withContext(io) { engine.nextSnoozeWake() }
+
+    override suspend fun accountsWithServerWork(): List<Long> = withContext(io) { engine.accountsWithServerWork() }
 
     override suspend fun replayActionsNow(accountId: Long): UInt =
         withContext(io) {
@@ -771,6 +781,14 @@ class UniffiMailboxCore(
     ): InlinePart? = getInlinePart(dbPath, messageId, contentId)
 
     override fun closeMessage(messageId: Long) = closeMessage(dbPath, messageId)
+
+    override suspend fun shareText(messageId: Long): ShareText? = withContext(io) { shareText(dbPath, messageId) }
+
+    override suspend fun printDocument(
+        messageId: Long,
+        allowRemote: Boolean,
+        labels: PrintLabels,
+    ): String? = withContext(io) { printDocument(dbPath, messageId, allowRemote, labels) }
 
     override suspend fun listFolders(accountId: Long): List<FolderSummary> =
         withContext(io) { listFolders(dbPath, accountId) }

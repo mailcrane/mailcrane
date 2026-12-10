@@ -12,6 +12,7 @@ mod licences;
 mod prepush;
 mod release;
 mod strings;
+mod subject_hash;
 mod top_bar;
 
 use std::env;

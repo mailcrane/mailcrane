@@ -524,6 +524,24 @@ fn html_or_plain_html_prefers_the_html_part_and_leaves_plain_text_alone() -> R {
     Ok(())
 }
 
+/// #1407 review: the text to share is the one the reader shows: the HTML
+/// part's, not an unfilled plain part's; an HTML part with only an image and
+/// padding gives the plain part; a plain message gives its text.
+#[test]
+fn shown_text_is_the_html_parts_unless_it_has_none() -> R {
+    let filled = load("placeholder-plain-part.eml")?;
+    let text = filled.shown_text().ok_or("text")?;
+    assert!(text.contains("Hi Bob, your order has shipped."), "{text:?}");
+    assert!(!text.contains("MailBody"), "{text:?}");
+
+    let image_only = load("placeholder-image-only-html.eml")?;
+    assert_eq!(image_only.shown_text(), image_only.text_plain);
+
+    let plain = message("text/plain", "Just words")?;
+    assert_eq!(plain.shown_text(), plain.text_plain);
+    Ok(())
+}
+
 /// #1232: an HTML body followed by a PDF attachment previews as text.
 #[test]
 fn html_body_with_an_attachment_previews_as_text() -> R {

@@ -172,4 +172,21 @@ impl ParsedMessage {
             (_, plain) => plain.clone(),
         }
     }
+
+    /// The text the reader shows, to share it (#1407): the HTML to show
+    /// ([`Self::html_or_plain_html`]) sanitised with remote content off,
+    /// one line per block, since the reader shows the HTML part whenever
+    /// there is one: a `text/plain` alternative that says something else,
+    /// such as an unfilled `{{MailBody}}` placeholder, isn't what the user
+    /// read (#1277). An HTML part with no text (one image, perhaps with
+    /// padding) gives [`Self::readable_text`] instead. Links keep their text,
+    /// not their address.
+    #[must_use]
+    pub fn shown_text(&self) -> Option<String> {
+        self.html_or_plain_html()
+            .map(|html| crate::html_signature_text(html.as_unsanitised_str()))
+            // As the snippet decides it (#1277): preheader padding alone isn't text.
+            .filter(|text| !crate::snippet::snippet(text).is_empty())
+            .or_else(|| self.readable_text())
+    }
 }

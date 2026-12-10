@@ -1666,6 +1666,8 @@ pub use prefetch::{BackgroundDownload, DeviceConditions};
 #[cfg(test)]
 mod gone_tests;
 #[cfg(test)]
+mod jmap_sign_in_tests;
+#[cfg(test)]
 mod moved_tests;
 #[cfg(test)]
 mod poison_tests;
