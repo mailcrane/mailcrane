@@ -164,9 +164,7 @@ impl SyncEngine {
 /// rejection.
 pub(crate) fn jmap_auth(store: &Store, account: AccountId) -> Result<Auth, events::SyncErrorKind> {
     jmap_auth_with(store, account, |key| {
-        crate::secrets::secret_store()
-            .and_then(|s| s.get(key))
-            .map_err(|_| ())
+        crate::secrets::secret_store().and_then(|s| s.get(key))
     })
 }
 
@@ -174,7 +172,12 @@ pub(crate) fn jmap_auth(store: &Store, account: AccountId) -> Result<Auth, event
 fn jmap_auth_with(
     store: &Store,
     account: AccountId,
-    secret: impl FnOnce(&SecretKey) -> Result<Option<mailcrane_core::secrets::Secret>, ()>,
+    secret: impl FnOnce(
+        &SecretKey,
+    ) -> Result<
+        Option<mailcrane_core::secrets::Secret>,
+        mailcrane_core::secrets::SecretError,
+    >,
 ) -> Result<Auth, events::SyncErrorKind> {
     let row = store
         .get_account(account)
@@ -191,8 +194,13 @@ fn jmap_auth_with(
     // The secret and how it signs in, from the same side of an Update
     // password (#1194 self-review).
     let (password, token) = mailcrane_core::account::jmap::read_secret_and_kind(|| {
+        // Secure storage locked for now (#1601): temporary, as for no
+        // network, never a refused login.
         let password = secret(&SecretKey::account_password(account.0))
-            .map_err(|_| events::SyncErrorKind::Auth)?
+            .map_err(|e| match e {
+                mailcrane_core::secrets::SecretError::Unavailable => events::SyncErrorKind::Network,
+                _ => events::SyncErrorKind::Auth,
+            })?
             .ok_or(events::SyncErrorKind::Auth)?;
         let token = store
             .jmap_signs_in_with_token(account)
@@ -268,5 +276,42 @@ mod auth_tests {
             jmap_auth_with(&store, account, |_| Ok(None)).err(),
             Some(events::SyncErrorKind::Auth)
         );
+    }
+
+    /// #1601: a secret store that is only locked for now (before the
+    /// first unlock) is temporary, as for no network; a store that can't
+    /// read the secret for good stays a login problem.
+    #[test]
+    fn a_locked_secret_store_is_temporary_not_a_refused_login() {
+        use mailcrane_core::secrets::SecretError;
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Ana".into(),
+                    email: "ana@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "ana@example.org".into(),
+                },
+                "https://jmap.example.org/session",
+            )
+            .expect("account");
+        assert_eq!(
+            jmap_auth_with(&store, account, |_| Err(SecretError::Unavailable)).err(),
+            Some(events::SyncErrorKind::Network)
+        );
+        assert_eq!(
+            jmap_auth_with(&store, account, |_| Err(SecretError::Invalidated)).err(),
+            Some(events::SyncErrorKind::Auth)
+        );
+        // Nothing was recorded as a sign-out.
+        for scope in JMAP_PASSWORD_SCOPES {
+            assert!(!store.needs_sign_in_for(account, scope).expect("read"));
+        }
     }
 }

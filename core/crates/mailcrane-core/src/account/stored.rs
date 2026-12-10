@@ -47,6 +47,9 @@ pub fn imap_login(
         Ok(Credential::Password(mut p)) => ImapAuth::Password(Secret::new(std::mem::take(&mut *p))),
         Ok(Credential::OAuth(token)) => ImapAuth::XOAuth2(Secret::new(token.as_str())),
         Err(CredentialError::Storage) => return Err(SyncErrorKind::Storage),
+        // Secure storage locked for now (#1601): temporary, so sync retries
+        // as for no network, never a sign-out or a storage failure.
+        Err(CredentialError::Unavailable) => return Err(SyncErrorKind::Network),
         // An OAuth account with no access token: sign in again only if its
         // refresh token is gone (#663); otherwise it just couldn't be
         // refreshed (offline), so the network is to blame.
@@ -56,6 +59,7 @@ pub fn imap_login(
                 // Refused by the provider: permanent (#740 review).
                 Ok(false) if refresh_refused(store, account) => SyncErrorKind::Auth,
                 Ok(false) => SyncErrorKind::Network,
+                Err(CredentialError::Unavailable) => SyncErrorKind::Network,
                 Err(_) => SyncErrorKind::Storage,
             });
         }
@@ -675,6 +679,7 @@ async fn log_in(
             return Err(match needs_sign_in(store, secrets, account) {
                 Ok(true) => SyncErrorKind::SignInAgain,
                 Ok(false) => SyncErrorKind::Auth,
+                Err(CredentialError::Unavailable) => SyncErrorKind::Network,
                 Err(_) => SyncErrorKind::Storage,
             })
         }
@@ -682,6 +687,8 @@ async fn log_in(
         // so live updates stop instead of retrying (#740 review).
         Err(CredentialError::Refused) => return Err(SyncErrorKind::Auth),
         Err(CredentialError::Storage) => return Err(SyncErrorKind::Storage),
+        // Locked for now (#1601): temporary, as for no network.
+        Err(CredentialError::Unavailable) => return Err(SyncErrorKind::Network),
         // Not reachable now: try the cached token.
         Err(CredentialError::Missing) | Ok(()) => {}
     }

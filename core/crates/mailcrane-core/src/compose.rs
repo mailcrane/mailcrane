@@ -191,6 +191,11 @@ pub enum SendError {
     /// The local database failed.
     #[error("storage failure")]
     Storage,
+    /// Secure storage can't be read just now (the device is locked before
+    /// its first unlock, say): temporary, so the outbox keeps the message
+    /// queued and tries again (#1601).
+    #[error("secure storage is locked")]
+    SecretsUnavailable,
     /// The server could not be reached.
     #[error("cannot connect to the SMTP server")]
     CannotConnect,
@@ -630,6 +635,7 @@ pub(crate) fn smtp_settings(
     };
     let credential = credential(store, secrets, account_id).map_err(|e| match e {
         CredentialError::Storage => SendError::Storage,
+        CredentialError::Unavailable => SendError::SecretsUnavailable,
         CredentialError::Missing => SendError::MissingCredentials,
         CredentialError::Refused => SendError::AuthFailed,
         // No access token: sign in again only if the refresh token is gone
@@ -639,6 +645,7 @@ pub(crate) fn smtp_settings(
             // Refused by the provider: permanent, not "couldn't connect" (#740 review).
             Ok(false) if refresh_refused(store, account_id) => SendError::AuthFailed,
             Ok(false) => SendError::CannotConnect,
+            Err(CredentialError::Unavailable) => SendError::SecretsUnavailable,
             Err(_) => SendError::Storage,
         },
     })?;
@@ -729,14 +736,17 @@ pub(crate) fn send_settings(
         .ok_or(SendError::AccountNotFound)?
         .details;
     // A secret store that can't be read is a storage failure, as for SMTP
-    // (`CredentialError::Storage`); only no password at all is "missing"
-    // (#1493).
+    // (`CredentialError::Storage`), or temporary while it's only locked
+    // (#1601); only no password at all is "missing" (#1493).
     // The secret and how it signs in, from the same side of an Update
     // password (#1194 self-review).
     let (password, token) = crate::account::jmap::read_secret_and_kind(|| {
         let password = secrets
             .get(&SecretKey::account_password(account_id.0))
-            .map_err(|_| SendError::Storage)?
+            .map_err(|e| match e {
+                crate::secrets::SecretError::Unavailable => SendError::SecretsUnavailable,
+                _ => SendError::Storage,
+            })?
             .ok_or(SendError::MissingCredentials)?;
         let token = store
             .jmap_signs_in_with_token(account_id)

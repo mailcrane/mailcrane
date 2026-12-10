@@ -581,6 +581,10 @@ pub enum SendFailure {
     AppPasswordRequired,
     #[error("storage failure")]
     Storage,
+    /// Secure storage is locked for now (before the first unlock after a
+    /// reboot): temporary; the outbox keeps the message queued (#1601).
+    #[error("secure storage is locked")]
+    SecretsUnavailable,
     #[error("cannot connect to the server")]
     CannotConnect,
     #[error("TLS failure")]
@@ -636,6 +640,7 @@ impl From<core::SendError> for SendFailure {
             E::SignInAgain => Self::SignInAgain,
             E::AppPasswordRequired => Self::AppPasswordRequired,
             E::Storage => Self::Storage,
+            E::SecretsUnavailable => Self::SecretsUnavailable,
             E::CannotConnect => Self::CannotConnect,
             E::TlsFailure => Self::TlsFailure,
             E::StartTlsNotOffered => Self::StartTlsNotOffered,

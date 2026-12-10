@@ -401,6 +401,17 @@ class OutboxViewModelTest {
             app.mailcrane.R.string.outbox_failed_no_key_for_alias,
             outboxStatus(entry(1, OutboxEntryState.FAILED, "no_key_for_alias")),
         )
+        // #1601: secure storage locked for a whole day, and a storage failure, each say so; neither is "the server
+        // refused it", since nothing reached a server.
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_secrets_unavailable,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "secrets_unavailable")),
+        )
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_storage,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "storage")),
+        )
+        assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "secrets_unavailable")))
         // Retry is offered except where it can only fail again.
         assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "auth")))
         assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "missing_credentials")))

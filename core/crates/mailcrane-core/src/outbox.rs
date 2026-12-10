@@ -52,7 +52,8 @@ pub fn retry_delay(attempts: u32) -> i64 {
 }
 
 /// Whether trying again later may work: no connection, a timeout, TLS
-/// trouble (a captive portal looks like that), or a 4xx refusal.
+/// trouble (a captive portal looks like that), a 4xx refusal, or secure
+/// storage that is locked for now (#1601).
 /// Permanent: a 5xx refusal, failed login, every recipient refused, and
 /// anything about the message itself.
 pub fn is_temporary(error: &SendError) -> bool {
@@ -63,6 +64,7 @@ pub fn is_temporary(error: &SendError) -> bool {
             | SendError::TlsFailure
             | SendError::StartTlsNotOffered
             | SendError::Refused { temporary: true }
+            | SendError::SecretsUnavailable
     )
 }
 
@@ -80,6 +82,7 @@ pub fn error_code(error: &SendError) -> &'static str {
         SendError::SignInAgain => "sign_in_again",
         SendError::AppPasswordRequired => "app_password_required",
         SendError::Storage => "storage",
+        SendError::SecretsUnavailable => "secrets_unavailable",
         SendError::CannotConnect => "network",
         SendError::TlsFailure => "tls",
         SendError::StartTlsNotOffered => "starttls",
