@@ -1187,9 +1187,10 @@ private fun ExpandedMessageBody(
                 }
             MessageEffect.AttachmentCantOpen ->
                 snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
-            // Unsubscribe, snooze's wake and the reader's own actions are the full reader's: nothing here sends them.
+            // Unsubscribe, snooze's wake, share, print (#1407) and the reader's own actions are the full reader's:
+            // nothing here sends them.
             MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,
-            is MessageEffect.OpenUnsubscribePage,
+            is MessageEffect.OpenUnsubscribePage, is MessageEffect.Share, is MessageEffect.Print,
             -> {}
         }
     }
