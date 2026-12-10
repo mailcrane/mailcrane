@@ -329,7 +329,8 @@ class SnoozeWakerTest {
     @Test
     fun anAccountWokenDuringTheRunIsReplayedInTheSameRun() =
         runTest {
-            // Account 2's wake asks for the job while this run goes on; KEEP drops that request.
+            // Account 2's wake asks for the job while this run goes on. This run replays it itself; the
+            // request the wake appends only backs that up (and ends at once with nothing left).
             core.serverWork = listOf(1L)
             core.leftFor = {
                 if (it == 1L) core.serverWork = listOf(1L, 2L)

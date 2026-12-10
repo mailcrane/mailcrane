@@ -188,8 +188,10 @@ internal const val SNOOZE_REPLAY_PASSES = 3
 /**
  * How many runs [SnoozeReplayWorker] makes before it stops retrying (#1470 review): with its 30 s
  * exponential back-off (30 s, 1, 2, 4, 8, 16 and 32 minutes between them), about an hour of runs while
- * the network is up. Each request counts its own runs: a wake that asks for the job while one waits
- * appends a fresh request with its own count (#1809 review). An account that can't sync
+ * the network is up. WorkManager counts every start, so runs stopped part-way (the network lost
+ * mid-run) count too, and a network that keeps dropping uses them up sooner. Each request counts its
+ * own runs: a wake that asks for the job while one waits or runs appends a fresh request, which
+ * starts at 0 (#1809 review). An account that can't sync
  * for good (signed out, say) would otherwise keep it retrying for ever; the next sync or snooze wake
  * replays what is left.
  */
