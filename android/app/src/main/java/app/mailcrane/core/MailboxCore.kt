@@ -782,6 +782,12 @@ class UniffiMailboxCore(
 
     override fun closeMessage(messageId: Long) = closeMessage(dbPath, messageId)
 
+    override suspend fun trustImageSender(
+        accountId: Long,
+        kind: TrustKind,
+        value: String,
+    ) = withContext(io) { trustImageSender(dbPath, accountId, kind, value) }
+
     override suspend fun shareText(messageId: Long): ShareText? = withContext(io) { shareText(dbPath, messageId) }
 
     override suspend fun printDocument(

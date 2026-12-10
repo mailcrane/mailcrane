@@ -207,6 +207,11 @@ impl FakeTokenEndpoint {
         lock(&self.state).rotate = true;
     }
 
+    /// Stop issuing new refresh tokens: refreshes keep the one sent.
+    pub fn stop_rotating_refresh_tokens(&self) {
+        lock(&self.state).rotate = false;
+    }
+
     /// The grant types requested so far.
     pub fn grants(&self) -> Vec<String> {
         lock(&self.state).grants.clone()

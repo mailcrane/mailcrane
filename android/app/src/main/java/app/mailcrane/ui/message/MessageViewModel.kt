@@ -23,6 +23,8 @@ import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.SnoozeInfo
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.core.TrustKind
+import app.mailcrane.core.TrustedImagesFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UnsubscribeFailure
 import app.mailcrane.core.UnsubscribeInfo
@@ -43,6 +45,7 @@ import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -71,7 +74,8 @@ sealed interface MessageEffect {
      * Whether acting on it twice would be wrong (it navigates, or opens compose or another app), so the screen acts
      * on it exactly once; a snackbar is shown again rather than lost if a rotation cuts it short (#1149).
      */
-    val onlyOnce: Boolean get() = this !is ActionRefused && this !is Unsubscribed && this !is AttachmentCantOpen
+    val onlyOnce: Boolean
+        get() = this !is ActionRefused && this !is Unsubscribed && this !is AttachmentCantOpen && this !is TrustFailed
 
     /** The message was marked unread or snoozed: close it. */
     data object Close : MessageEffect
@@ -118,6 +122,9 @@ sealed interface MessageEffect {
 
     /** The attachment couldn't be saved for opening. */
     data object AttachmentCantOpen : MessageEffect
+
+    /** "Always show images" couldn't be saved (#555); the sender still asks. */
+    data object TrustFailed : MessageEffect
 
     /** Open the share sheet with the message's [subject] and plain [text], as the core gave them (#1407). */
     data class Share(
@@ -221,7 +228,16 @@ sealed interface MessageState {
          */
         val pageLoad: Int = 0,
     ) : MessageState {
-        /** Whether to offer "Load remote images". */
+        /**
+         * Whether the web view loads remote images: the user asked for this message, or the sender is trusted (#555),
+         * which the core rendered the body for already.
+         */
+        val remoteShown: Boolean get() = remoteAllowed || message.imagesAllowed
+
+        /**
+         * Whether to offer "Show images". A trusted sender's body comes with nothing blocked, so it's never offered
+         * there.
+         */
         val showRemoteBanner: Boolean
             get() = !remoteAllowed && (message.body as? MessageBody.Html)?.remoteBlocked?.let { it > 0u } == true
     }
@@ -472,6 +488,9 @@ class MessageViewModel
         private val sharing = SheetGuard()
         private val printing = SheetGuard()
 
+        /** A save in flight: a second tap does nothing while it runs (#555 self-review). */
+        private var trusting: Job? = null
+
         init {
             // Shows where a follow found it before, at once (#1120), and checks again.
             reload()
@@ -509,15 +528,21 @@ class MessageViewModel
 
         /** Reads the shown message again without the loading state, for example after [SenderTrustChanges]. */
         private fun refresh() {
+            // Left (its decrypted copy closed): not read again with nothing showing it, which would decrypt it again
+            // (#1514). [onShown] reads it afresh when it comes back (#555 review).
+            if (inlineClosed) return
             val ready = _state.value as? MessageState.Ready ?: return
             loading?.cancel()
             loading =
                 viewModelScope.launch {
                     try {
-                        val message = core.getMessage(messageId, ready.remoteAllowed)
+                        // The tap's own flag, not the shown state's: a refresh that cancels a Show images load
+                        // still loads them, and keeps the button from going dead (#555 self-review).
+                        val message = core.getMessage(messageId, remoteAllowed)
                         _state.value =
                             ready.copy(
                                 message = message,
+                                remoteAllowed = remoteAllowed,
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
                             )
@@ -731,7 +756,7 @@ class MessageViewModel
             }
         }
 
-        /** The user tapped "Load remote images". Applies to this message only. */
+        /** The user tapped "Show images". Applies to this message only. */
         fun loadRemoteImages() {
             if (remoteAllowed) return
             remoteAllowed = true
@@ -750,6 +775,41 @@ class MessageViewModel
                             )
                     } catch (e: SyncFailure.Failed) {
                         _state.value = MessageState.Failed(e.kind)
+                    }
+                }
+        }
+
+        /**
+         * The user chose "Always for <address>" or "Always for <domain>" in the banner (#555): the core saves the
+         * sender [kind] the message's [MessageDetail.imageTrustOffer] names, for the message's account, and every
+         * open message reads itself again through [SenderTrustChanges], this one with its images. Nothing without an
+         * offer: the core only offers a sender whose mail passed authentication.
+         */
+        fun trustImages(kind: TrustKind) {
+            val message = (_state.value as? MessageState.Ready)?.message ?: return
+            val offer = message.imageTrustOffer ?: return
+            if (message.accountId <= 0) {
+                // No account to save it for: said, not a menu entry that does nothing (#555 review).
+                effects.post(MessageEffect.TrustFailed)
+                return
+            }
+            val value =
+                when (kind) {
+                    TrustKind.ADDRESS -> offer.address
+                    TrustKind.DOMAIN -> offer.domain
+                }
+            if (trusting?.isActive == true) return
+            trusting =
+                viewModelScope.launch {
+                    try {
+                        // The save and the refresh are one step, as for the server name (#492 review): leaving the
+                        // message mid-save still tells the other open messages.
+                        withContext(NonCancellable) {
+                            core.trustImageSender(message.accountId, kind, value)
+                            senderTrust.changed()
+                        }
+                    } catch (_: TrustedImagesFailure) {
+                        effects.post(MessageEffect.TrustFailed)
                     }
                 }
         }

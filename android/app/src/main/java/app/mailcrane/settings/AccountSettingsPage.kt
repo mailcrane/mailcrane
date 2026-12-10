@@ -91,7 +91,8 @@ interface AccountPageScope {
 /**
  * One account's own page (#396, an entity screen since #775): titled with the account's name and address,
  * then everything about that account and nothing else ([sections]: by default the status line, Sign-in, Your
- * name, Signature, Notifications, Sent copies, Colour, Rules and Server settings, #1284), and Remove last.
+ * name, Signature, Notifications, Sent copies, Colour, Rules and Server settings, #1284, then the trusted image
+ * senders, #555), and Remove last.
  * Every option edits [account] only, whichever mailbox was open behind Settings.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -428,13 +429,14 @@ private fun AccountPageScope.AccountRows(
         signature = { SignatureRow(account.id, onOpen = { open(AccountSubPage.SIGNATURE) }) },
         sentCopies = { SaveSentSection(account.id) },
         colour = { AccountColorSection(account.id, onChanged = onChanged) },
+        trustedImages = { TrustedImageSendersSection(account.id) },
     )
 }
 
 /**
  * The rows of an account's page, one line each, in #1284's order: the status line, Sign-in, Your name, Signature,
- * Notifications, Sent copies, Colour, Rules and Server settings. The rows that read their own settings come in as
- * slots. Encryption joins them once #824/#529 give it its flag.
+ * Notifications, Sent copies, Colour, Rules and Server settings, then the trusted image senders (#555). The rows
+ * that read their own settings come in as slots. Encryption joins them once #824/#529 give it its flag.
  */
 @Composable
 internal fun AccountRowsContent(
@@ -449,6 +451,8 @@ internal fun AccountRowsContent(
     colour: @Composable () -> Unit,
     /** Opens Update password for a password account (#766). */
     onUpdatePassword: () -> Unit = {},
+    /** The senders whose images load without asking (#555). */
+    trustedImages: @Composable () -> Unit = {},
 ) {
     StatusLine(account, state.details?.protocol)
     Highlightable(listOf("sign_in")) {
@@ -478,6 +482,7 @@ internal fun AccountRowsContent(
         onClick = { onOpen(AccountSubPage.SERVER) },
         modifier = Modifier.testTag("account-server"),
     )
+    Highlightable(listOf(TRUSTED_IMAGES_KEY)) { trustedImages() }
 }
 
 /** The protocol and whether the account is signed in: "IMAP · Signed in", or "Sign in again". */

@@ -182,6 +182,7 @@ pub fn reply(
         references: message_id.into_iter().collect(),
         attachments: Vec::new(),
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         priority: Default::default(),
         identity: None,

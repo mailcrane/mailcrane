@@ -136,6 +136,7 @@ fun ComposeScreen(
                     ),
                 onRemoveAttachment = viewModel::removeAttachment,
                 onDismissAttachNotice = viewModel::dismissAttachNotice,
+                onRemoveForwarded = viewModel::removeForwarded,
             ),
         modifier = modifier,
     )
@@ -168,6 +169,8 @@ data class ComposeActions(
     val onRemoveAttachment: (Int) -> Unit = {},
     /** Closes the notice about picked files that weren't attached (#1315). */
     val onDismissAttachNotice: () -> Unit = {},
+    /** Leaves a forward's original file out, by its position (#1349). */
+    val onRemoveForwarded: (UInt) -> Unit = {},
     val onAllowContacts: () -> Unit = {},
     val onDeclineContacts: () -> Unit = {},
 )
@@ -298,7 +301,12 @@ fun ComposeContent(
                     currentState = actions.currentState,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                ComposeAttachments(state, actions.onRemoveAttachment, actions.onDismissAttachNotice)
+                ComposeAttachments(
+                    state,
+                    actions.onRemoveAttachment,
+                    actions.onDismissAttachNotice,
+                    actions.onRemoveForwarded,
+                )
                 if (state.loadingContent) {
                     val loading = stringResource(R.string.compose_loading_content)
                     LinearProgressIndicator(
