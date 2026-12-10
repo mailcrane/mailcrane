@@ -1450,13 +1450,13 @@ impl SyncEngine {
                 HoldErrors(ListenerAdapter(self.listener.clone())),
             );
             let extra_root_cert = self.extra_root_cert();
-            // The sign-in the last login read its credential under (#1820):
+            // The sign-in the login reads its credential under (#1820):
             // taken in `login`, right before the read, as the pool may wait
-            // for the account's slot first (#1872 review). A pooled
-            // connection, logged in earlier, keeps the one from here.
-            let epoch = std::cell::Cell::new(ctx.0.sign_in_epoch(account));
+            // for the account's slot first, and kept with the connection, as
+            // a pooled one reused later still has that credential (#1872
+            // review).
             let login = || {
-                epoch.set(ctx.0.sign_in_epoch(account));
+                self.pool.note_login(account, ctx.0.sign_in_epoch(account));
                 imap_login(&ctx.0, account, extra_root_cert.as_deref())
             };
             self.pool
@@ -1470,14 +1470,19 @@ impl SyncEngine {
                     }
                     // A rejected login on the pool's path too (#867 review),
                     // unless of a credential replaced since (#1872 review).
-                    if kind == events::SyncErrorKind::SignInAgain
-                        && !stored::record_sign_out_since(
-                            &ctx.0,
-                            account,
-                            mailcrane_store::SignInScope::Receiving,
-                            epoch.get(),
-                        )
-                    {
+                    // A connection always logs in before its job runs, so
+                    // the epoch is there; without it nothing is recorded.
+                    let recorded = || {
+                        self.pool.login_epoch(account).is_some_and(|epoch| {
+                            stored::record_sign_out_since(
+                                &ctx.0,
+                                account,
+                                mailcrane_store::SignInScope::Receiving,
+                                epoch,
+                            )
+                        })
+                    };
+                    if kind == events::SyncErrorKind::SignInAgain && !recorded() {
                         kind = stored::REPLACED_CREDENTIAL;
                     }
                     self.report(account, kind)

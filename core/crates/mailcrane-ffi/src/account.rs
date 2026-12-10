@@ -1557,8 +1557,10 @@ pub(crate) fn remove_account_revoking(
     // A failed removal lifts the tombstone only while the row is still
     // there: another removal (a double tap) may have deleted it meanwhile.
     let failed = || {
-        if matches!(store.get_account(id), Ok(Some(_))) {
-            cache.removal_failed(&scope, account_id);
+        match store.get_account(id) {
+            Ok(Some(_)) => cache.removal_failed(&scope, account_id),
+            Ok(None) => cache.removal_succeeded(&scope, account_id),
+            Err(_) => {}
         }
         RemoveAccountFailure::Storage
     };
@@ -1574,8 +1576,11 @@ pub(crate) fn remove_account_revoking(
             // Nor is a refresh token kept in memory (#1827) needed any more.
             cache.removal_succeeded(&scope, account_id);
         }
-        // Already gone: the tombstone stays.
-        Ok(false) => return Err(RemoveAccountFailure::NotFound),
+        // Already gone: the tombstone stays, and nothing is kept for it.
+        Ok(false) => {
+            cache.removal_succeeded(&scope, account_id);
+            return Err(RemoveAccountFailure::NotFound);
+        }
         Err(_) => return Err(failed()),
     }
     // A write that raced the first pass (a password update finishing its

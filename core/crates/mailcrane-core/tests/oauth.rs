@@ -1032,3 +1032,51 @@ async fn a_failed_removal_keeps_a_rotated_token_whose_write_failed() {
         "no refused refresh"
     );
 }
+
+/// #1872 review: R2 is kept in memory only (#1827) when a refresh with no
+/// new refresh token finishes during a removal. R2 is still good, so a
+/// removal that then fails keeps it, and the account stays signed in.
+#[tokio::test]
+async fn a_refresh_during_a_failed_removal_keeps_the_unsaved_token() {
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    server.rotate_refresh_tokens();
+    let roots = [server.root_cert_der().to_vec()];
+    let p = provider(&server);
+    let secrets = PutFailsOnce {
+        inner: MemorySecretStore::new(),
+        fail_next: std::sync::atomic::AtomicBool::new(false),
+    };
+    let fail_next_put = || {
+        secrets
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst)
+    };
+    let cache = TokenCache::new();
+    cache
+        .save(&secrets, DB, 7, &sign_in(&server).await, 0)
+        .expect("save");
+    fail_next_put();
+    cache
+        .access_token(&secrets, DB, 7, &p, 10_000, &roots, T)
+        .await
+        .expect("refreshed, R2 kept in memory");
+    // The next refresh sends R2 and gets no new refresh token; writing R2
+    // again fails too, and the removal starts while the provider holds it.
+    server.stop_rotating_refresh_tokens();
+    fail_next_put();
+    let hold = server.hold_next_refresh();
+    let refreshing = cache.access_token(&secrets, DB, 7, &p, 20_000, &roots, T);
+    let removing = async {
+        hold.reached().await;
+        cache.remove_account(DB, 7);
+        hold.release();
+    };
+    let (during, ()) = tokio::join!(refreshing, removing);
+    assert_eq!(during, Err(OAuthError::ReauthRequired));
+    // The removal fails (its secrets couldn't be deleted).
+    cache.removal_failed(DB, 7);
+    let next = cache
+        .access_token(&secrets, DB, 7, &p, 30_000, &roots, T)
+        .await;
+    assert!(next.is_ok(), "still signed in: {next:?}");
+}

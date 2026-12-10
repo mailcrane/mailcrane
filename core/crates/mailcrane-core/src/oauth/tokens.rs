@@ -266,7 +266,12 @@ impl TokenCache {
         // secret that the removal deletes after it.
         let mut inner = self.lock();
         if inner.removed.contains(&key) {
-            inner.unsaved.remove(&key);
+            // A rotated token replaced the one kept in memory, which the
+            // provider may have taken back. Without one, the one kept is
+            // still good, and a removal that fails needs it (#1872 review).
+            if tokens.refresh_token.is_some() {
+                inner.unsaved.remove(&key);
+            }
             drop(inner);
             // Only when this save wrote a token: without one, the stored
             // token is the removal's to delete, and stays if the removal
