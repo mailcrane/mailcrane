@@ -808,9 +808,11 @@ pub(crate) fn html_document(body: &str, allow_remote: bool) -> String {
     )
 }
 
-/// The block elements whose paragraphs [`html_document`] resolves alone (#1344).
-/// Elements a sender turns into blocks with `display` aren't covered: their
-/// text takes the direction of the block around them.
+/// The block elements whose paragraphs [`html_document`] resolves alone (#1344):
+/// the sanitiser's kept blocks (`sanitize/policy.rs`); HTML5 sectioning tags
+/// never reach the document. Elements a sender turns into blocks with
+/// `display` aren't covered: their text takes the direction of the block
+/// around them.
 const BIDI_BLOCKS: &[&str] = &[
     "p",
     "div",
@@ -830,14 +832,6 @@ const BIDI_BLOCKS: &[&str] = &[
     "h6",
     "center",
     "address",
-    "figcaption",
-    "section",
-    "article",
-    "header",
-    "footer",
-    "main",
-    "aside",
-    "nav",
 ];
 
 /// [`html_document`]'s per-paragraph direction rules (#1344): the body and
@@ -851,9 +845,15 @@ fn paragraph_direction_css() -> &'static str {
         let blocks = BIDI_BLOCKS.join(",");
         // `i`: HTML matches `dir` values without regard to case. The sanitiser
         // writes each kept declaration as `name:value`, lower-case name, joined
-        // by `;` (`filter_style`), so these two match a `direction` declaration
-        // and nothing else, not a font named "Direction Sans".
-        let styled = [r#"[style^="direction:"]"#, r#"[style*=";direction:"]"#];
+        // by `;` (`filter_style`), so these match a `direction` declaration of
+        // `ltr` or `rtl` and nothing else: not a font named "Direction Sans",
+        // and not `inherit` or `unset`, which set no direction of their own.
+        let styled = [
+            r#"[style^="direction:ltr" i]"#,
+            r#"[style^="direction:rtl" i]"#,
+            r#"[style*=";direction:ltr" i]"#,
+            r#"[style*=";direction:rtl" i]"#,
+        ];
         let mut sender = vec!["[dir=ltr i]".to_owned(), "[dir=rtl i]".to_owned()];
         for set in ["[dir=ltr i]", "[dir=rtl i]"].iter().chain(&styled) {
             for block in BIDI_BLOCKS {
@@ -2093,10 +2093,10 @@ Content-Type: text/html
             "[dir=ltr i] p",
             "[dir=rtl i] td",
             "[dir=rtl i] pre",
-            r#"[style^="direction:"] div"#,
-            r#"[style*=";direction:"] td"#,
-            r#"p[style^="direction:"]"#,
-            r#"blockquote[style*=";direction:"]"#,
+            r#"[style^="direction:rtl" i] div"#,
+            r#"[style*=";direction:ltr" i] td"#,
+            r#"p[style^="direction:ltr" i]"#,
+            r#"blockquote[style*=";direction:rtl" i]"#,
         ] {
             assert!(
                 isolate.contains(&sel),
@@ -2104,6 +2104,16 @@ Content-Type: text/html
             );
         }
         assert!(isolate.iter().all(|s| s.contains('[')), "{isolate:?}");
+        // A direction that sets none of its own (`inherit`, `unset`) isn't the sender's: only ltr and rtl match.
+        assert!(
+            isolate
+                .iter()
+                .filter(|s| s.contains("direction:"))
+                .all(|s| s.contains("direction:ltr\" i]") || s.contains("direction:rtl\" i]")),
+            "{isolate:?}"
+        );
+        // Sectioning tags the sanitiser drops get no rule.
+        assert!(!plaintext.contains(&"section") && !plaintext.contains(&"nav"));
         // `dir="auto"` keeps per-paragraph resolution: it's left out of the sender rule.
         assert!(!isolate.iter().any(|s| s.contains("auto")));
         // Not `!important`, and alignment left at `start`, so a sender's own `text-align` or `align` still applies.

@@ -45,7 +45,7 @@ class ParagraphDirectionTest {
 
     // A RIGHT-TO-LEFT OVERRIDE left open at the end of a paragraph mustn't carry into the next (UAX #9 X8); its base
     // direction stays LTR (the override isn't a strong character), the next paragraph's runs are checked below.
-    private val openOverride = "Override ‮left open"
+    private val openOverride = "Override \u202Eleft open"
 
     private fun message(body: MessageBody) =
         MessageDetail(
