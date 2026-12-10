@@ -118,6 +118,15 @@ class MessageAccountTest {
     }
 
     @Test
+    fun anotherAccountsListIsNeverOfferedForThisMessage() {
+        // Account 2's folders, still held when account 3's message opens (before its read starts).
+        val read = 2L to listOf(boInbox, boLists)
+        assertEquals(null, foldersReadFor(3, read))
+        assertEquals(listOf(boInbox, boLists), foldersReadFor(2, read))
+        assertEquals(null, foldersReadFor(2, null))
+    }
+
+    @Test
     fun theScreensOwnAccountsMessageMovesAmongTheScreensFolders() {
         val screenFolders = listOf(annInbox, annProjects)
         val annMessage = message(accountId = 1, folderId = 10)

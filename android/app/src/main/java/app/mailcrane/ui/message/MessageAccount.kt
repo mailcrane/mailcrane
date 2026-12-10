@@ -55,6 +55,16 @@ internal fun directUnsubscribeFor(
 internal fun unsubscribeSubject(subject: String?): String = subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
 
 /**
+ * The folders read for [messageAccount], from [read] (the account they were read for, and the list): null while
+ * they're read, or when [read] is still another account's, so that account's list never shows for this message,
+ * not even for the frame before the next read starts (#1853 review).
+ */
+internal fun foldersReadFor(
+    messageAccount: Long,
+    read: Pair<Long, List<FolderSummary>>?,
+): List<FolderSummary>? = read?.takeIf { it.first == messageAccount }?.second
+
+/**
  * The folders [message] can be moved among (#1786), from its own account: [screenFolders] when that's the screen's
  * [screenAccount], else [ownFolders], read for the message's account (none while they're read). A message with no
  * account yet (0) gets the screen's folders only if it's in one of them, as before; otherwise none, so Move is hidden

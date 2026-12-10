@@ -240,7 +240,7 @@ fun MessageScreen(
         value = null
         if (messageAccount > 0 && messageAccount != accountId) value = messageAccount to foldersOf(messageAccount)
     }
-    val ownFolders = readFolders?.takeIf { it.first == messageAccount }?.second
+    val ownFolders = foldersReadFor(messageAccount, readFolders)
     val messageFolders = open?.let { moveFoldersFor(it.message, accountId, folders, ownFolders) } ?: folders
 
     // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
