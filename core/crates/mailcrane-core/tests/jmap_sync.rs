@@ -2108,6 +2108,62 @@ async fn a_first_sync_whose_empty_get_is_refused_takes_the_first_batchs_state() 
     );
 }
 
+/// #1834: with the empty `Email/get` refused, the state comes from the first
+/// batch, fetched after the query. An email delivered between the two is in
+/// that state but not in the query, so the first sync queries again and
+/// stores it rather than leaving it for a `start_over`.
+#[tokio::test]
+async fn a_delivery_before_the_first_batch_whose_state_is_kept_is_stored() {
+    let hold = mailcrane_testkit::Hold::new();
+    let s = setup_faulted(
+        Store::open_in_memory().expect("store"),
+        // Only the list fetch asks for `blobId`.
+        &[mailcrane_testkit::Fault::HoldOnce {
+            text: "blobId".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let syncing = j.sync_folder(inbox);
+    let racing = async {
+        tokio::time::timeout(Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held Email/get");
+        s.server
+            .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+        hold.release();
+    };
+    let (synced, ()) = tokio::join!(syncing, racing);
+    synced.expect("first sync");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"]
+    );
+
+    // The next sync starts from the kept state: nothing is fetched twice.
+    let list_fetches = |s: &Setup| {
+        s.server
+            .api_bodies()
+            .iter()
+            .filter(|b| b.contains("blobId"))
+            .count()
+    };
+    let before = list_fetches(&s);
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(list_fetches(&s), before, "no email fetched again");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"]
+    );
+}
+
 #[tokio::test]
 async fn a_deleted_message_is_not_submitted_over_jmap_while_held() {
     // #1364: the JMAP send pass skips a message held after Delete; after
