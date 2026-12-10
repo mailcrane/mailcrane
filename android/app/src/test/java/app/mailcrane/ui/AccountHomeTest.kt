@@ -46,7 +46,9 @@ class AccountHomeTest {
     /** Mirrors `MainActivity.AppContent`: Add account replaces the home while it's open. */
     @Composable
     private fun Host() {
-        val id = recreatedOn ?: account
+        // Read first, always: behind `?:` it isn't read while [recreatedOn] is set, so a switch wouldn't recompose.
+        val shown = account
+        val id = recreatedOn ?: shown
         val states = rememberAccountHomeStates(id)
         accountAdded = {
             id?.let(states::removeState)
@@ -137,8 +139,8 @@ class AccountHomeTest {
         compose.onNodeWithText("Mailbox of 2").assertIsDisplayed()
         account = 2L
         compose.waitForIdle()
-        // The first account, switched to later, doesn't open on the Settings page saved before.
         recreatedOn = null
+        // The first account, switched to later, doesn't open on the Settings page saved before.
         account = 1L
         compose.onNodeWithText("Mailbox of 1").assertIsDisplayed()
     }
