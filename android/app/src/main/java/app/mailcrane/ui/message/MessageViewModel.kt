@@ -514,10 +514,13 @@ class MessageViewModel
             loading =
                 viewModelScope.launch {
                     try {
-                        val message = core.getMessage(messageId, ready.remoteAllowed)
+                        // The tap's own flag, not the shown state's: a refresh that cancels a Show images load
+                        // still loads them, and keeps the button from going dead (#555 self-review).
+                        val message = core.getMessage(messageId, remoteAllowed)
                         _state.value =
                             ready.copy(
                                 message = message,
+                                remoteAllowed = remoteAllowed,
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
                             )
@@ -727,7 +730,7 @@ class MessageViewModel
             }
         }
 
-        /** The user tapped "Load remote images". Applies to this message only. */
+        /** The user tapped "Show images". Applies to this message only. */
         fun loadRemoteImages() {
             if (remoteAllowed) return
             remoteAllowed = true
@@ -750,6 +753,9 @@ class MessageViewModel
                 }
         }
 
+        /** A save in flight: a second tap does nothing while it runs (#555 self-review). */
+        private var trusting: Job? = null
+
         /**
          * The user chose "Always for <address>" or "Always for <domain>" in the banner (#555): the core saves the
          * sender [kind] the message's [MessageDetail.imageTrustOffer] names, for the message's account, and every
@@ -765,18 +771,20 @@ class MessageViewModel
                     TrustKind.ADDRESS -> offer.address
                     TrustKind.DOMAIN -> offer.domain
                 }
-            viewModelScope.launch {
-                try {
-                    // The save and the refresh are one step, as for the server name (#492 review): leaving the
-                    // message mid-save still tells the other open messages.
-                    withContext(NonCancellable) {
-                        core.trustImageSender(message.accountId, kind, value)
-                        senderTrust.changed()
+            if (trusting?.isActive == true) return
+            trusting =
+                viewModelScope.launch {
+                    try {
+                        // The save and the refresh are one step, as for the server name (#492 review): leaving the
+                        // message mid-save still tells the other open messages.
+                        withContext(NonCancellable) {
+                            core.trustImageSender(message.accountId, kind, value)
+                            senderTrust.changed()
+                        }
+                    } catch (_: TrustedImagesFailure) {
+                        effects.post(MessageEffect.TrustFailed)
                     }
-                } catch (_: TrustedImagesFailure) {
-                    effects.post(MessageEffect.TrustFailed)
                 }
-            }
         }
 
         /**

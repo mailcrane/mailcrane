@@ -158,7 +158,8 @@ interface MessageCore {
 
     /**
      * Always loads images from [value], an address or a domain as [kind] says, for account [accountId] (#555). The
-     * core only lets a sender in whose mail passed authentication, which [MessageDetail.imageTrustOffer] names.
+     * core saves whatever it is given, so pass only a value from [MessageDetail.imageTrustOffer]: the core offers
+     * a sender there only when its mail passed authentication.
      * @throws TrustedImagesFailure
      */
     suspend fun trustImageSender(

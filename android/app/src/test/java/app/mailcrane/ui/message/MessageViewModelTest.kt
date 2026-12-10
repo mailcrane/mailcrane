@@ -233,6 +233,12 @@ private class FakeMessageCore(
         allowRemote: Boolean,
     ): MessageDetail {
         assertTrue("$messageId", messageId == ID || messageId == movedTo)
+        if (allowRemote) {
+            holdRemoteGet?.let {
+                holdRemoteGet = null
+                it.await()
+            }
+        }
         // The real core: once #1026's refresh dropped the gone original's row, it says MESSAGE_GONE (#1120).
         if (messageId == ID && rowDropped) throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
         gets += messageId
@@ -459,6 +465,9 @@ private class FakeMessageCore(
 
     /** The next action waits for this before it lands. */
     var holdNext: CompletableDeferred<Unit>? = null
+
+    /** The next read with remote images waits for this (#555 self-review). */
+    var holdRemoteGet: CompletableDeferred<Unit>? = null
 
     /** This action is refused. */
     var refuse: MessageAction? = null
@@ -1238,6 +1247,18 @@ class MessageViewModelTest {
         trust.changed()
         assertFalse(ready(vm).remoteShown)
         assertTrue(ready(vm).showRemoteBanner)
+    }
+
+    /** #555 self-review: a trust change mid-load doesn't leave "Show images" dead; the refresh loads them. */
+    @Test
+    fun aTrustChangeDuringShowImagesStillShowsThem() {
+        val core = FakeMessageCore().apply { holdRemoteGet = CompletableDeferred() }
+        val trust = SenderTrustChanges()
+        val vm = messageViewModel(core = core, trust = trust)
+        vm.loadRemoteImages()
+        trust.changed()
+        assertTrue(ready(vm).remoteAllowed)
+        assertFalse(ready(vm).showRemoteBanner)
     }
 
     /** #555: "anyone at the domain" saves the offered domain, not the address. */

@@ -83,8 +83,12 @@ class TrustedImageSendersViewModel
             }
         }
 
+        /** Removals in flight: a second tap on the same entry does nothing (#555 self-review). */
+        private val removing = mutableSetOf<TrustedImageSender>()
+
         /** Stops trusting [sender]: its messages ask before loading images again. */
         fun remove(sender: TrustedImageSender) {
+            if (!removing.add(sender)) return
             _state.update { it.copy(removeFailed = null) }
             viewModelScope.launch {
                 try {
@@ -97,6 +101,8 @@ class TrustedImageSendersViewModel
                     _state.update { s -> s.copy(senders = s.senders.filterNot { it == sender }) }
                 } catch (_: TrustedImagesFailure) {
                     _state.update { it.copy(removeFailed = sender.value) }
+                } finally {
+                    removing.remove(sender)
                 }
             }
         }

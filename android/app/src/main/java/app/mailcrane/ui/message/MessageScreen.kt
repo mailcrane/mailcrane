@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -100,6 +101,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
@@ -902,8 +904,10 @@ private fun HeaderLine(
 /**
  * "Remote images are hidden" with "Show images" after it on one line (#1879): the label takes what the button and
  * the menu leave and wraps there, both centred on it, so at large text the button stays beside the label rather
- * than dropping under it. [offer], when the sender's mail passed authentication (#555), adds a menu after the
- * button with "Always show images from <address>" and "… anyone at <domain>", which call [onTrust].
+ * than dropping under it. The button takes at most [BANNER_BUTTON_SHARE] of the width and wraps its own text
+ * past that, so at 2.0 with the menu the label keeps room for whole words (#555 self-review). [offer], when the
+ * sender's mail passed authentication (#555), adds a menu after the button with "Always show images from
+ * <address>" and "… anyone at <domain>", which call [onTrust]. Needs a bounded width, as every message body has.
  */
 @Composable
 internal fun RemoteImagesBanner(
@@ -916,18 +920,23 @@ internal fun RemoteImagesBanner(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         shape = MaterialTheme.shapes.medium,
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = if (offer == null) 8.dp else 0.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.message_remote_hidden),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.weight(1f).padding(vertical = 8.dp),
-            )
-            TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
-            if (offer != null) TrustMenu(offer, onTrust)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val buttonMax = maxWidth * BANNER_BUTTON_SHARE
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = if (offer == null) 8.dp else 0.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.message_remote_hidden),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                )
+                TextButton(onClick = onLoadRemoteImages, modifier = Modifier.widthIn(max = buttonMax)) {
+                    Text(stringResource(R.string.message_remote_load), textAlign = TextAlign.Center)
+                }
+                if (offer != null) TrustMenu(offer, onTrust)
+            }
         }
     }
 }
@@ -971,6 +980,9 @@ private fun TrustMenu(
 
 /** Test tag of the remote-images banner's menu button (#555). */
 internal const val REMOTE_IMAGES_MENU = "remote-images-menu"
+
+/** The most of the banner's width "Show images" takes before it wraps its text (#555 self-review). */
+private const val BANNER_BUTTON_SHARE = 0.4f
 
 /**
  * The quoted tail of a reply, folded behind "Show quoted text" (#1376) so the new text comes first. Nothing when

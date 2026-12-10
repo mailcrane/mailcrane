@@ -149,6 +149,8 @@ class RemoteImagesBannerTest {
         val button = button
         assertTrue("centres within 2 dp: $label, $button", abs(label.center.y - button.center.y) <= 2f)
         assertTrue("the button is after the label: $label, $button", button.left >= label.right)
+        // The button wraps its own text instead, so the label keeps room for whole words (#555 self-review).
+        assertTrue("the label keeps 120 dp: $label", label.width >= 120f)
     }
 
     @Test
