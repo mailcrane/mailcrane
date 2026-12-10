@@ -255,7 +255,13 @@ mod account {
 
         #[test]
         fn the_same_jmap_account_cannot_be_added_twice() {
-            use mailcrane_core::account::jmap::{save_jmap_account, JmapAccountConfig};
+            use mailcrane_core::account::jmap::{
+                save_jmap_account, CheckedJmap, JmapAccountConfig,
+            };
+            let checked = |url: &str| CheckedJmap {
+                session_url: url.into(),
+                signs_in_with_token: false,
+            };
             let store = Store::open_in_memory().expect("store");
             let secrets = MemorySecretStore::new();
             let config = JmapAccountConfig {
@@ -264,14 +270,14 @@ mod account {
                 server: "example.org".into(),
                 username: "alice@example.org".into(),
             };
-            let url = "https://jmap.example.org/session";
-            save_jmap_account(&store, &secrets, &config, url, &pw(PASSWORD)).expect("first");
+            let url = checked("https://jmap.example.org/session");
+            save_jmap_account(&store, &secrets, &config, &url, &pw(PASSWORD)).expect("first");
             assert_eq!(
                 save_jmap_account(
                     &store,
                     &secrets,
                     &config,
-                    "HTTPS://jmap.example.org/session",
+                    &checked("HTTPS://jmap.example.org/session"),
                     &pw(PASSWORD)
                 ),
                 Err(AddAccountError::AlreadyAdded)

@@ -2608,6 +2608,31 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aPrefillForAnotherAccountsMessageStartsFromThatAccount() {
+        // #1785: the unsubscribe email for account 2's message, opened in account 1's mailbox, starts From account 2,
+        // as that account's default identity; the screen's account never stands in.
+        val core =
+            identityCore(account = 2).apply {
+                accounts =
+                    listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe", accountId = 2))
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertEquals(annId, s.identity)
+        assertEquals("", s.body)
+    }
+
+    @Test
+    fun aPrefillForAnAccountThatIsGoneFallsBackAsAnyNewMessage() {
+        // #1785: the message's account was removed meanwhile; From falls back to one that can send.
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "unsub@example.net", subject = "unsubscribe", accountId = 9))
+        assertEquals(1L, vm.state.value.fromAccountId)
+    }
+
+    @Test
     fun aFromPickedWhileIdentitiesAreReadStaysAfterAFallback() {
         // #1680 review: From falls back to account 2 and the identities are still being read; the identity the user
         // picks meanwhile isn't reset to the default when the read ends.

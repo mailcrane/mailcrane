@@ -5,12 +5,17 @@ import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ComposeDraft
 import app.mailcrane.core.DraftKind
 import app.mailcrane.core.DraftSummary
+import app.mailcrane.core.MessageAddress
+import app.mailcrane.core.MessageBody
+import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.OutboxEntry
+import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendFailure
 import app.mailcrane.core.SendResult
 import app.mailcrane.core.UndoSendOutcome
+import app.mailcrane.core.UnsubscribeMailto
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.compose.ComposePrefill
@@ -229,4 +234,37 @@ class UnsubscribeSendViewModelTest {
                 )
             assertNull(vm.sendNow(4, prefill))
         }
+
+    @Test
+    fun anotherAccountsMessageIsSentFromThatAccount() {
+        // #1785: account 2's message, opened in account 1's mailbox (a search of every account): the dialog's Send
+        // queues a draft from account 2, the message's own, never the screen's.
+        val core = FakeSendCore()
+        val results = UnsubscribeResults()
+        val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 10), UndoClock { 0L }, results)
+        val message =
+            MessageDetail(
+                priority = Priority.NORMAL,
+                id = 6,
+                folderId = 20,
+                from = MessageAddress("News", "news@lists.example.org"),
+                to = emptyList(),
+                cc = emptyList(),
+                date = 1_764_700_000,
+                subject = "Weekly news",
+                isSeen = true,
+                isFlagged = false,
+                body = MessageBody.Plain("Hello"),
+                attachments = emptyList(),
+                accountId = 2,
+            )
+        val accounts = listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bo@example.net", "Bo"))
+        val mailto = UnsubscribeMailto("unsub@lists.example.org", null, null)
+        val direct = checkNotNull(directUnsubscribeFor(message, mailto, accounts)) { "a direct Send is offered" }
+        assertEquals("bo@example.net", direct.from)
+        vm.send(message.id, direct.accountId, direct.prefill)
+        val (draft, _) = core.queued.single()
+        assertEquals(2L, draft.accountId)
+        assertEquals(setOf(6L), results.sent.value)
+    }
 }

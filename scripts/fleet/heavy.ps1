@@ -54,7 +54,22 @@ the target folder of every live job.
 
 After a Gradle command it runs `gradlew --stop`, so no daemon keeps its memory (docs/fleet.md rule 52).
 For cargo commands it uses the fleet's shared compiler cache when sccache is installed and the seat
-doesn't already have RUSTC_WRAPPER set (#531).
+doesn't already have RUSTC_WRAPPER set (#531). Before a cargo job that uses sccache it starts the server
+and checks that it answers a real compile request (`sccache rustc -vV`, at most 15 s a call,
+MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS). No answer: it restarts the server once (the line names the seat)
+and checks again; still none, the job runs without the cache, and says so. One run restarts it at a time
+(a mutex of its own; a run that had to wait for it checks again before restarting, and so does a run
+that finds a restart under way once it holds its slot). While another heavy job that uses sccache holds
+a slot, or when less of the wait budget is left than a restart costs (3 calls plus 10 s), it doesn't
+restart the shared server and the job runs without the cache at once. A restart still breaks cargo runs
+outside heavy.ps1 (`cargo check`, rust-analyzer) that compile through it at that moment. These calls
+count against the wait budget: about 30 s with a hung server, 75 s with a restart, and up to 3 calls
+plus 10 s more (55 s) to wait for another run's restart, plus a call to check again. The cache never
+fails a job (#1841). To run a cargo job without it, set MAILCRANE_HEAVY_NO_SCCACHE=1 (only `1`, spaces
+trimmed; `0` or `true` don't count): RUSTC_WRAPPER and CARGO_BUILD_RUSTC_WRAPPER are dropped for this
+run when they name sccache (another wrapper is kept), and sccache isn't called. Only these two
+environment variables are handled: a `build.rustc-wrapper` set in a cargo config file still applies. It
+passes through `git push` to the pre-push hook as well. Gradle commands ignore it.
 
 Two other ways to call it, instead of a command:
 - heavy.ps1 -Cancel stops this seat's own running heavy job(s) (and, for Gradle, its daemons) and frees the
@@ -692,7 +707,28 @@ function Wait-ForMemory {
     }
 }
 
-if ($isCargo -and -not $env:RUSTC_WRAPPER -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+# A wrapper setting that names sccache: its file name is sccache or sccache.exe, any case, with or
+# without a folder (#1841).
+function Test-NamesSccache([string] $Value) {
+    if (-not $Value) { return $false }
+    $leaf = @($Value.Trim().Trim('"') -split '[\\/]')[-1]
+    return ($leaf -ieq 'sccache' -or $leaf -ieq 'sccache.exe')
+}
+# This run, and what it starts, without sccache; any other wrapper is left alone.
+function Remove-SccacheWrapper {
+    foreach ($name in 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER') {
+        if (Test-NamesSccache ([Environment]::GetEnvironmentVariable($name))) { Remove-Item "Env:\$name" -ErrorAction SilentlyContinue }
+    }
+}
+# The opt-out (#1841): a seat inherits RUSTC_WRAPPER=sccache from start-fleet, and in PowerShell an empty
+# value deletes the variable, so it takes a switch of its own. Only `1` counts.
+$noSccache = $isCargo -and ("$env:MAILCRANE_HEAVY_NO_SCCACHE".Trim() -eq '1')
+if ($noSccache) {
+    Remove-SccacheWrapper
+    Write-Host 'heavy: running without sccache (MAILCRANE_HEAVY_NO_SCCACHE=1).'
+}
+
+if ($isCargo -and -not $noSccache -and -not $env:RUSTC_WRAPPER -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
     # The main checkout, also from a worktree: the cache is shared by every seat. Outside a repository
     # git writes to stderr, which must not stop the run.
     $ErrorActionPreference = 'Continue'
@@ -720,7 +756,143 @@ Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
 
 # sccache's server is shared by every seat: started here, before the job object, it's never in a run's
 # job, so stopping one run never stops it under another (#1673). Already running is fine.
-if ($env:RUSTC_WRAPPER -eq 'sccache' -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+# For a cargo job the server must also answer (#1841): a server that accepts connections but drops every
+# compile request ("Failed to send data to or receive data from server", os error 10054) failed every
+# clippy run in one worktree for an hour, while `sccache --show-stats` still answered. So it's probed with
+# the request cargo makes first, restarted once if it doesn't answer, and left out of this run if it
+# still doesn't. Here, before the job object and the mutex wait, so a restart never happens while this
+# run holds a slot, and the time it takes counts against the same deadline.
+# A value that isn't a number above 0 is ignored: 0 would fail every probe and restart the shared server.
+# 15 s: a healthy server answers `rustc -vV` in well under a second, and starts within sccache's own 10 s.
+$probeSeconds = 15
+$probeSetting = 0.0
+if ([double]::TryParse("$env:MAILCRANE_HEAVY_SCCACHE_PROBE_SECONDS", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$probeSetting) -and $probeSetting -gt 0 -and $probeSetting -le 600) {
+    $probeSeconds = $probeSetting
+}
+# What a restart costs at most: --stop-server, --start-server and a probe, plus 10 s for the rest. A
+# restart needs this much of the wait budget left, and a run waits at most this long for another run's.
+$restartSeconds = 3 * $probeSeconds + 10
+# The restart's own mutex: one run restarts the shared server at a time (#1841).
+$sccacheMutexName = "$mutexName-sccache"
+# Whether the run holding this slot may be compiling through sccache, so a restart would break it. A
+# held slot counts unless its record names a live run that doesn't use sccache: a record not yet
+# written, left by a run that has gone, or from before the field, counts as using it.
+function Test-MutexFree([string] $Name) {
+    $m = [System.Threading.Mutex]::new($false, $Name)
+    try {
+        $free = $true
+        try { $free = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $free = $true }
+        if ($free) { $m.ReleaseMutex() }
+        return $free
+    } finally { $m.Dispose() }
+}
+function Test-SlotUsesSccache([string] $Name, [string] $Path) {
+    if (Test-MutexFree $Name) { return $false }
+    $h = Read-Holder $Path
+    if (-not $h) {
+        # A waiting run takes a slot for a moment to test it, and a new holder writes its record just
+        # after: half a second later, a slot still held with no record is a real holder.
+        Start-Sleep -Milliseconds 500
+        if (Test-MutexFree $Name) { return $false }
+        $h = Read-Holder $Path
+    }
+    if (-not $h -or -not $h.PSObject.Properties['sccache'] -or $h.sccache -ne $false) { return $true }
+    return (-not (Test-Alive ([int]$h.pid) ([long]$h.pidStart) -Sure))
+}
+# One sccache call, never longer than $probeSeconds in all: a call still running then is abandoned
+# (stopped) and counts as failed. Ok is a zero exit with no "failed to send" line; Line is the first
+# error line.
+function Invoke-Sccache([string] $Exe, [string[]] $CallArgs) {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = ($CallArgs -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try { $p = [System.Diagnostics.Process]::Start($psi) }
+    catch { return [pscustomobject]@{ Ok = $false; Line = "couldn't run sccache: $($_.Exception.Message)" } }
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit([Math]::Max(0, [int]($probeSeconds * 1000 - $clock.ElapsedMilliseconds)))) {
+        try { $p.Kill() } catch {}
+        return [pscustomobject]@{ Ok = $false; Line = "no answer within $probeSeconds s" }
+    }
+    # The output is read to its end, but a process it started (the server, after --start-server) may
+    # still hold the pipe: what has come within 2 s, or by the end of the call's time, is enough.
+    $readMs = [Math]::Max(0, [Math]::Min(2000, [int]($probeSeconds * 1000 - $clock.ElapsedMilliseconds)))
+    try { $null = [System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), $readMs) } catch {}
+    $text = @(foreach ($t in $errTask, $outTask) { if ($t.Status -eq 'RanToCompletion') { $t.Result } }) -join "`n"
+    $lines = @($text -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $dropped = [bool]($lines | Where-Object { $_ -match 'Failed to send data to or receive data from server' })
+    $ok = ($p.ExitCode -eq 0) -and -not $dropped
+    $line = @($lines | Where-Object { $_ -match 'error' }) + @($lines) | Select-Object -First 1
+    if (-not $line) { $line = "exit code $($p.ExitCode)" }
+    return [pscustomobject]@{ Ok = $ok; Line = $line }
+}
+$sccacheExe = $null
+if ($isCargo -and (Test-NamesSccache $env:RUSTC_WRAPPER)) {
+    $found = Get-Command $env:RUSTC_WRAPPER.Trim().Trim('"') -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { $sccacheExe = $found.Source }
+}
+if ($sccacheExe) {
+    $null = Invoke-Sccache $sccacheExe @('--start-server')
+    $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+    if (-not $probe.Ok) {
+        # One restart at a time, machine-wide: under a mutex of its own, so a run never stops the server
+        # another run has just started. A run that had to wait for it probes again first: the other run
+        # may have fixed the server meanwhile.
+        $restartMutex = [System.Threading.Mutex]::new($false, $sccacheMutexName)
+        $haveRestart = $false
+        $busyWith = $null
+        try {
+            try { $haveRestart = $restartMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $haveRestart = $true }
+            $waited = -not $haveRestart
+            $waitFor = [Math]::Min($restartSeconds, ($deadline - [DateTime]::UtcNow).TotalSeconds)
+            if ($waited -and $waitFor -gt 0) {
+                Write-Host "heavy: sccache didn't answer ($($probe.Line)); another run is restarting its server, waiting for it (at most $([int]$waitFor) s)."
+                try { $haveRestart = $restartMutex.WaitOne([TimeSpan]::FromSeconds($waitFor)) }
+                catch [System.Threading.AbandonedMutexException] { $haveRestart = $true }
+            }
+            if (-not $haveRestart) {
+                $busyWith = 'another run is restarting it'
+            } elseif ($waited) {
+                $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+            }
+            if (-not $probe.Ok -and -not $busyWith) {
+                # Every seat shares the server, so a restart breaks any other heavy job compiling through
+                # it: no restart while a run that uses it holds a slot. Nor when the restart could use up the
+                # rest of the wait budget (prepush-clippy gives 120 s): then this job runs without the cache.
+                if ((Test-SlotUsesSccache $mutexName $lockPath) -or (Test-SlotUsesSccache $mutexName2 $lockPath2)) {
+                    $busyWith = 'another heavy job is using it'
+                } elseif (($deadline - [DateTime]::UtcNow).TotalSeconds -lt $restartSeconds) {
+                    $busyWith = 'too little of the wait budget is left'
+                }
+            }
+            if (-not $probe.Ok -and $busyWith) {
+                Write-Host "heavy: sccache isn't answering ($($probe.Line)); $busyWith, so its server isn't restarted; running this job without it."
+                Remove-SccacheWrapper
+            } elseif (-not $probe.Ok) {
+                # The line names this seat, so a failure the restart causes elsewhere can be traced here.
+                Write-Host "heavy: sccache didn't answer ($($probe.Line)); $(Get-Seat) is restarting its server once."
+                $null = Invoke-Sccache $sccacheExe @('--stop-server')
+                $null = Invoke-Sccache $sccacheExe @('--start-server')
+                $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+                if ($probe.Ok) {
+                    Write-Host 'heavy: sccache answers after the restart.'
+                } else {
+                    Write-Host "heavy: sccache isn't answering ($($probe.Line)); running this job without it."
+                    Remove-SccacheWrapper
+                }
+            }
+        } finally {
+            if ($haveRestart) { $restartMutex.ReleaseMutex() }
+            $restartMutex.Dispose()
+        }
+    }
+} elseif (-not $isCargo -and $env:RUSTC_WRAPPER -eq 'sccache' -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
+    # Gradle and other commands: unchanged, the server is only started.
     $ErrorActionPreference = 'Continue'
     & sccache --start-server 2>&1 | Out-Null
     $ErrorActionPreference = 'Stop'
@@ -788,11 +960,15 @@ if ($isGradle) {
     $resolved = Resolve-Path -LiteralPath $gradlewArg -ErrorAction SilentlyContinue
     $gradlewPath = if ($resolved) { $resolved.Path } else { $gradlewArg }
 }
+# Whether this run compiles through sccache, in its record: a run that doesn't (the server is broken, or
+# the switch is set) never stops another run's restart of the server (#1841).
+$usesSccache = [bool]((Test-NamesSccache $env:RUSTC_WRAPPER) -or (Test-NamesSccache $env:CARGO_BUILD_RUSTC_WRAPPER))
 $recordWarned = $false
 function Write-Records {
     $record = [pscustomobject]@{
         pid = $PID; pidStart = $myStart; parentPid = $myParent; parentStart = $parentStart
         seat = Get-Seat; dir = Get-WorkDir; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
+        sccache = $usesSccache
     } | ConvertTo-Json -Compress
     # The record is bookkeeping for -Status, -Cancel and -Release; the mutex is the lock. A write that
     # still fails after 5 tries is reported, and the run goes on (#1636).
@@ -887,6 +1063,35 @@ try {
             if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($why)" }
             Write-Host "heavy: memory before starting: $why; letting go and waiting again."
             Start-Sleep -Milliseconds ([int]($memoryPoll * 1000))
+        }
+    }
+
+    # Another run may have started restarting the shared server after this run's probe and before it
+    # took its slot (that run's slot check didn't see it): its compile requests would be dropped, so it
+    # waits for the restart to end, at most what a restart costs. Gradle too: its cargoNdkBuild compiles
+    # through the inherited wrapper. A cargo job then checks the server again, and runs without it if it
+    # still doesn't answer (that restart may have failed); Gradle isn't probed (#1841).
+    if ($usesSccache) {
+        $restartMutex = [System.Threading.Mutex]::new($false, $sccacheMutexName)
+        $idle = $false
+        try {
+            try { $idle = $restartMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $idle = $true }
+            if (-not $idle) {
+                Write-Host 'heavy: another run is restarting the sccache server; waiting for it to finish.'
+                try { $idle = $restartMutex.WaitOne([TimeSpan]::FromSeconds($restartSeconds)) } catch [System.Threading.AbandonedMutexException] { $idle = $true }
+                if ($sccacheExe) {
+                    $probe = Invoke-Sccache $sccacheExe @('rustc', '-vV')
+                    if (-not $probe.Ok) {
+                        Write-Host "heavy: sccache isn't answering ($($probe.Line)); running this job without it."
+                        Remove-SccacheWrapper
+                        $usesSccache = $false
+                        Write-Records
+                    }
+                }
+            }
+        } finally {
+            if ($idle) { $restartMutex.ReleaseMutex() }
+            $restartMutex.Dispose()
         }
     }
 

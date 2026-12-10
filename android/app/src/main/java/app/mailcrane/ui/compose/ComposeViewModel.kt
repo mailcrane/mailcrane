@@ -345,7 +345,9 @@ class ComposeViewModel
             draft: DraftRequest? = null,
             prefill: ComposePrefill? = null,
         ) {
-            _state.update { if (it.fromAccountId == null) it.copy(fromAccountId = accountId) else it }
+            // A prefill may name its own account (#1785): an unsubscribe email starts From the message's account.
+            val startFrom = prefill?.accountId?.takeIf { draft == null } ?: accountId
+            _state.update { if (it.fromAccountId == null) it.copy(fromAccountId = startFrom) else it }
             if (prefill != null && _state.value.prefilledWith != prefill) {
                 _state.update {
                     it.withOutsideBody(prefill.body).copy(
@@ -362,7 +364,7 @@ class ComposeViewModel
                 if (_state.value.openedDraft != draft) openDraft(draft)
             } else if (prefill != null) {
                 // Starts as the default identity too, like any new message, but with no signature (#1680 review).
-                if (_state.value.identity == null) pickDefaultIdentity(accountId)
+                if (_state.value.identity == null) pickDefaultIdentity(startFrom)
             } else {
                 if (reply != null && _state.value.prefilledFor != reply) prefill(reply)
                 if (reply == null && !_state.value.signatureAdded) {

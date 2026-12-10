@@ -21,6 +21,15 @@ head (review-clearance.ps1's Get-QaPass), and this script:
 
 -Revoke takes a pass back: the status on -Sha becomes failure, and the comment gives -Reason.
 
+-Fail records that QA found problems on -Sha (#1822): with the same head checks as a pass (but no
+clearance check), and only on a PR that touches android/ (the only PRs pr-sweep reads QA's findings on), it
+sets `mailbot-qa/findings` to failure on that full SHA and posts -Reason. pr-sweep then shows the PR as
+waiting on its owner, `owner (QA findings)`, not on QA (and no QA-STALL), until a push leaves the status on
+the old commit, a pass, or the owner's `findings.ps1 -Qa -Answered` (answered without a push). A head that
+has QA's pass is refused: -Revoke it first, since auto-queue and the queue gate read only the pass; so is a
+head whose pass can't be ruled out (no fleet account, or its statuses couldn't be read). It takes no
+-Level, -Note or -Force. The red status means "QA has findings", not a CI failure: no gate reads it.
+
 Exit codes: 0 done, 2 refused (the reason is printed), 1 an error.
 
 The `gh` it runs can be swapped for a fake through $env:QA_PASS_GH (a script path), which is how
@@ -30,6 +39,7 @@ qa-pass.test.ps1 checks each case.
 scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Level verified
 scripts/fleet/qa-pass.ps1 -Pr 650 -Sha a3da672 -Level light -Note "no device check needed: flows only"
 scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Revoke -Reason "tested the wrong APK"
+scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Fail -Reason "the reader crashes on rotate"
 scripts/fleet/qa-pass.ps1 -Pr 857 -Sha d0530bc -Level light -Force -Note "the lead asked before review"
 #>
 [CmdletBinding(PositionalBinding = $false)]
@@ -42,6 +52,8 @@ param(
     # Added to the verdict comment.
     [string] $Note,
     [switch] $Revoke,
+    # QA found problems on -Sha (#1822): the owner's turn. Needs -Reason.
+    [switch] $Fail,
     [string] $Reason,
     # Record the pass although review hasn't cleared the head (rule 113): only when the lead asks.
     [switch] $Force,
@@ -94,16 +106,22 @@ function Add-Comment([string] $Body) {
     }
 }
 
-function Get-Head {
-    $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid,labels')
-    if (-not $json) { Exit-Error "#$Pr couldn't be read" }
+# $After: what was already set when this is the re-read, so a failed read doesn't hide it.
+# -Fail also reads the PR's files: pr-sweep reads QA's findings only on a PR that touches android/.
+function Get-Head([string] $After = '') {
+    $fields = if ($Fail) { 'state,headRefOid,labels,files' } else { 'state,headRefOid,labels' }
+    $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', $fields)
+    if (-not $json) { Exit-Error $(if ($After) { "$After is set, but #$Pr couldn't be read again to check its head hadn't moved" } else { "#$Pr couldn't be read" }) }
     return ($json | ConvertFrom-Json)
 }
 
 $Sha = $Sha.Trim().ToLowerInvariant()
 if ($Sha -notmatch '^[0-9a-f]{7,40}$') { Exit-Refused "-Sha must be 7 to 40 hex characters, not '$Sha'" }
 if ($Revoke -and -not "$Reason".Trim()) { Exit-Refused '-Revoke needs -Reason "why"' }
-if (-not $Revoke -and -not $Level) { Exit-Refused '-Level verified or -Level light is required' }
+if ($Fail -and $Revoke) { Exit-Refused '-Fail and -Revoke are separate: -Revoke takes a pass back, -Fail records findings' }
+if ($Fail -and ($Level -or "$Note".Trim() -or $Force)) { Exit-Refused '-Fail takes no -Level, -Note or -Force: put what QA found in -Reason' }
+if ($Fail -and -not "$Reason".Trim()) { Exit-Refused '-Fail needs -Reason "what QA found"' }
+if (-not $Revoke -and -not $Fail -and -not $Level) { Exit-Refused '-Level verified or -Level light is required' }
 $label = if ($Level -eq 'light') { 'qa-light' } else { 'qa-verified' }
 
 $view = Get-Head
@@ -130,6 +148,40 @@ if (-not $head.StartsWith($Sha)) {
     Exit-Refused "its head is $($head.Substring(0, 7)), not $($Sha.Substring(0, [Math]::Min(7, $Sha.Length))): test the new head first"
 }
 $short = $head.Substring(0, 7)
+
+if ($Fail) {
+    # pr-sweep reads QA's findings only on a PR that touches android/ (no QA otherwise), so findings on any
+    # other PR would show nowhere while it's queued (review of #1837). Files that couldn't be read refuse too.
+    if ($null -eq $view.PSObject.Properties['files']) { Exit-Refused "its files couldn't be read, so it can't be checked for android/ changes" }
+    if (-not @($view.files | Where-Object { "$($_.path)" -like 'android/*' })) {
+        Exit-Refused "it touches no android/ files, so it has no QA step and pr-sweep never reads QA's findings on it. Tell its owner and review instead."
+    }
+    # A pass on this head would still let it merge (auto-queue and the queue gate read only the pass): take it
+    # back first, so the two never disagree. The check fails closed (review of #1837): with no fleet account,
+    # or statuses that couldn't be read, a pass can't be ruled out, so nothing is set.
+    . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+    $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
+    if (-not $account) { Exit-Error "the fleet account couldn't be read (MERGE_FLEET_ACCOUNT unset and gh api user failed), so $short can't be checked for a QA pass; nothing is set" }
+    $statuses = Read-HeadStatuses $Repo $head
+    if ($null -eq $statuses) { Exit-Error "the statuses of $short couldn't be read, so it can't be checked for a QA pass; nothing is set" }
+    if (Find-FleetStatus $statuses $QaStatusContext 'success' $account) {
+        Exit-Refused "$short has a QA pass. Take it back first (qa-pass.ps1 -Pr $Pr -Sha $short -Revoke -Reason ""...""), then record the findings."
+    }
+    # The findings go on the tested commit by its full SHA; the description holds no free text (#811).
+    if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', 'state=failure', '-f', 'context=mailbot-qa/findings',
+                '-f', "description=QA found problems at $short"))) {
+        Exit-Error "the findings status couldn't be set on $short"
+    }
+    $now = "$((Get-Head "the QA findings status on $short").headRefOid)".ToLowerInvariant()
+    if ($now -ne $head) {
+        Exit-Refused "the head moved to $($now.Substring(0, [Math]::Min(7, $now.Length))) while $short was being marked. $short keeps its findings status (it was tested); the new head has none, so test it."
+    }
+    if ($null -eq (Invoke-Retried { Add-Comment "**${seat}:** #$Pr ${short}: QA found problems: $($Reason.Trim())" })) {
+        Exit-Error "#$Pr $short has its QA findings status, but the comment couldn't be posted"
+    }
+    Write-Output "qa-pass: #$Pr $short QA findings recorded (status on $head, comment); waiting on its owner."
+    exit 0
+}
 
 # force-qa (#1080 review): review or the lead want a device check, so a light pass doesn't count. The
 # labels come with the head; without them (an older gh, a cut answer) a light pass is refused too.
@@ -160,7 +212,7 @@ if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', 'state=suc
 }
 
 # The head may have moved while the status was set.
-$now = "$((Get-Head).headRefOid)".ToLowerInvariant()
+$now = "$((Get-Head "the QA pass status on $short").headRefOid)".ToLowerInvariant()
 if ($now -ne $head) {
     [void](Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--remove-label', 'qa-verified', '--remove-label', 'qa-light'))
     Exit-Refused "the head moved to $($now.Substring(0, 7)) while $short was being passed. $short keeps its status (it was tested); the new head has no QA pass, so test it."

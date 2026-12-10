@@ -98,6 +98,9 @@ pub enum AddAccountError {
     /// own password (SMTP `534`, #814).
     #[error("the server needs an app password")]
     AppPasswordRequired { server: MailServer },
+    /// A JMAP server wants an API token, not the password (#1194).
+    #[error("the server wants an API token")]
+    TokenRequired { server: MailServer },
     /// The server doesn't allow logging in this way (`LOGINDISABLED`): a
     /// server policy, not a wrong password (#766).
     #[error("the server doesn't allow login")]
@@ -210,6 +213,9 @@ impl From<core::AddAccountError> for AddAccountError {
                 server: server.into(),
             },
             E::AppPasswordRequired { server } => Self::AppPasswordRequired {
+                server: server.into(),
+            },
+            E::TokenRequired { server } => Self::TokenRequired {
                 server: server.into(),
             },
             E::LoginDisabled { server } => Self::LoginDisabled {
@@ -392,9 +398,9 @@ async fn add_jmap_with(
     use mailcrane_core::account::jmap;
     let config: jmap::JmapAccountConfig = setup.into();
     let password = Secret::from_string(password);
-    let session_url = jmap::check_jmap_account(&config, &password, options).await?;
+    let checked = jmap::check_jmap_account(&config, &password, options).await?;
     let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
-    let id = jmap::save_jmap_account(&store, secrets, &config, &session_url, &password)?;
+    let id = jmap::save_jmap_account(&store, secrets, &config, &checked, &password)?;
     Ok(id.0)
 }
 
@@ -542,7 +548,9 @@ pub(crate) async fn sign_in_again_with(
         };
         core::ManualAccountConfig {
             email: d.email,
-            display_name: d.display_name,
+            // Only the login is checked: a name stored before setup refused
+            // bidi overrides (#1775) mustn't stop signing in again.
+            display_name: String::new(),
             imap: core::ServerConfig {
                 host: d.imap_host,
                 port: u32::from(d.imap_port),
@@ -1059,6 +1067,11 @@ mod tests {
         );
         assert!(needs_sign_in(&store, &secrets, account).expect("read"));
 
+        // A name stored before setup refused bidi overrides (#1775) doesn't stop it: only the
+        // login is checked.
+        store
+            .set_account_display_name(account, "Ann \u{202E}moc")
+            .expect("old name");
         // The right account: new tokens, the same id, its settings kept.
         let (again, token) = signed_in(&tokens).await;
         let imap = imap_for(token).await;

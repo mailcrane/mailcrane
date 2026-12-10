@@ -1217,3 +1217,46 @@ fn a_draft_copy_takes_the_new_sender_name() {
         vec![(Some("Alice Example".into()), "alice@example.org".into())]
     );
 }
+
+/// #1775 review: a name stored before setup refused bidi overrides doesn't
+/// reach the From of the copy uploaded to Drafts, and neither do RLM or ALM
+/// in a name with no right-to-left letter.
+#[test]
+fn a_draft_copy_never_carries_a_reordering_name() {
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice \u{202E}moc\u{2066}".into(),
+            email: "alice@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "alice@example.org".into(),
+        })
+        .expect("account");
+    let id = save_draft(&store, account, None, &fields("Hi"), NOW).expect("saved");
+    let from = |store: &Store| {
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        let raw = message_bytes(store, &draft, NOW).expect("built");
+        let parsed = mailcrane_mime::parse_message(&raw).expect("parsed");
+        parsed
+            .from
+            .into_iter()
+            .map(|a| (a.name, a.email))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        from(&store),
+        vec![(Some("Alice moc".into()), "alice@example.org".into())]
+    );
+    store
+        .set_account_display_name(account, "\u{200F}com\u{200F}.\u{200F}bank")
+        .expect("stored");
+    assert_eq!(
+        from(&store),
+        vec![(Some("com.bank".into()), "alice@example.org".into())]
+    );
+}

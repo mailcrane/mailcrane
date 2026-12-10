@@ -137,8 +137,9 @@ impl SyncError {
                 match e {
                     J::Network => SyncErrorKind::Network,
                     J::Tls => SyncErrorKind::Tls,
-                    // HTTP 401: the credentials were rejected (#766).
-                    J::Unauthorized => SyncErrorKind::SignInAgain,
+                    // HTTP 401: the credentials were rejected (#766), also
+                    // a password where the server now wants a token (#1194).
+                    J::Unauthorized | J::TokenRequired => SyncErrorKind::SignInAgain,
                     // HTTP 403: known, but not allowed in.
                     J::Forbidden => SyncErrorKind::AccountRefused,
                     // One blob refused: that message, not the account (#814).

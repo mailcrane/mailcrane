@@ -208,6 +208,7 @@ internal fun ManualFormContent(
                 error = state.fieldErrors[Field.DISPLAY_NAME],
                 enabled = enabled,
                 capitalization = KeyboardCapitalization.Words,
+                messageOf = FieldProblem::nameMessage,
             )
 
             if (state.jmap) {
@@ -241,7 +242,7 @@ internal fun ManualFormContent(
             FormField(
                 value = state.password,
                 onValueChange = actions.onPasswordChange,
-                label = R.string.setup_password,
+                label = passwordLabel(state.jmap),
                 error = state.fieldErrors[Field.PASSWORD],
                 enabled = enabled,
                 keyboardType = KeyboardType.Password,
@@ -256,6 +257,7 @@ internal fun ManualFormContent(
                     }
                 },
             )
+            if (state.jmap) JmapTokenHint()
 
             state.error?.let { ErrorCard(it) }
 
@@ -295,6 +297,20 @@ internal fun ManualFormContent(
     }
 }
 
+/** A JMAP account signs in with its password or an API token (#1194); the core tells which. */
+@StringRes
+internal fun passwordLabel(jmap: Boolean): Int = if (jmap) R.string.setup_password_or_token else R.string.setup_password
+
+/** Where a Fastmail user makes the API token its JMAP needs (#1194). */
+@Composable
+internal fun JmapTokenHint() {
+    Text(
+        text = stringResource(R.string.setup_jmap_token_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
 @Composable
 internal fun SectionTitle(
     @StringRes text: Int,
@@ -320,13 +336,15 @@ internal fun FormField(
     imeAction: ImeAction = ImeAction.Next,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     trailing: (@Composable () -> Unit)? = null,
+    /** The message shown for [error]: the field's own wording where the shared one says too little. */
+    messageOf: (FieldProblem) -> Int = FieldProblem::message,
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(stringResource(label)) },
         isError = error != null,
-        supportingText = error?.let { { Text(stringResource(it.message())) } },
+        supportingText = error?.let { { Text(stringResource(messageOf(it))) } },
         enabled = enabled,
         singleLine = true,
         keyboardOptions =
@@ -554,6 +572,14 @@ internal fun FieldProblem.message(): Int =
         FieldProblem.MALFORMED_EMAIL -> R.string.setup_error_malformed_email
     }
 
+/**
+ * The sender name's message for this problem: invisible characters that reverse the text are refused there too
+ * (#1775), and the shared "characters that aren't allowed" doesn't tell the user what to remove from a pasted name.
+ */
+@StringRes
+internal fun FieldProblem.nameMessage(): Int =
+    if (this == FieldProblem.INVALID_CHARACTERS) R.string.setup_error_name_invalid_characters else message()
+
 @StringRes
 internal fun SetupError.message(): Int {
     // Separate strings per server, so translators can word each one naturally.
@@ -569,6 +595,7 @@ internal fun SetupError.message(): Int {
             pick(R.string.setup_error_starttls_imap, R.string.setup_error_starttls_smtp)
         SetupFailure.AUTH_FAILED -> pick(R.string.setup_error_auth_imap, R.string.setup_error_auth_smtp)
         SetupFailure.APP_PASSWORD_REQUIRED -> R.string.setup_error_app_password
+        SetupFailure.TOKEN_REQUIRED -> R.string.setup_error_token_required
         SetupFailure.LOGIN_DISABLED -> R.string.setup_error_login_disabled
         SetupFailure.ACCOUNT_REFUSED -> R.string.setup_error_account_refused
         SetupFailure.TIMEOUT -> pick(R.string.setup_error_timeout_imap, R.string.setup_error_timeout_smtp)

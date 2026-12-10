@@ -1534,6 +1534,7 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
              ALTER TABLE local_colours ADD COLUMN kept_session INTEGER;
              ALTER TABLE messages ADD COLUMN local_kept_session INTEGER;
+             ALTER TABLE accounts DROP COLUMN jmap_bearer;
              PRAGMA user_version = 38;",
         )?;
         db.execute(

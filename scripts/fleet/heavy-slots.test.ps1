@@ -15,6 +15,9 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) "heavy-slots-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 # Their own mutexes and lock files, so the tests never wait behind (or block) a real build.
 $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-slots-test-$PID"
+# Never the machine's real sccache: a probe or restart of the shared server under real jobs (#1841).
+$savedNoSccache = $env:MAILCRANE_HEAVY_NO_SCCACHE
+$env:MAILCRANE_HEAVY_NO_SCCACHE = '1'
 $env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path $dir 'heavy.lock'
 $env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
 $env:MAILCRANE_HEAVY_REFUSALS_FILE = Join-Path $dir 'refusals.csv'
@@ -189,6 +192,7 @@ $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Releas
 Check ($LASTEXITCODE -eq 0 -and $out -match 'no holder') '-Release with both slots free reports no holder'
 
 Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB -ErrorAction SilentlyContinue
+if ($null -eq $savedNoSccache) { Remove-Item Env:\MAILCRANE_HEAVY_NO_SCCACHE -ErrorAction SilentlyContinue } else { $env:MAILCRANE_HEAVY_NO_SCCACHE = $savedNoSccache }
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed) { exit 1 }
 Write-Host 'all heavy slot tests passed'

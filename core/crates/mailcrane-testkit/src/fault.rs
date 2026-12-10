@@ -158,4 +158,12 @@ pub enum Quirk {
     /// read back for the rest of the session (RFC 9051 §7.1). A test drops it
     /// on the server ([`crate::Mailbox::store_flag`]) to end that session.
     SessionOnlyKeywords,
+    /// JMAP: only a Bearer token signs in (RFC 6750), as at Fastmail
+    /// (#1194). Basic is refused with 401 and `WWW-Authenticate: Bearer`.
+    /// With [`crate::FakeJmapBuilder::token`], only that token is accepted.
+    BearerOnly,
+    /// JMAP: a 401 offers both schemes, `WWW-Authenticate: Basic
+    /// realm="jmap", Bearer realm="jmap"` (RFC 9110 §11.6.1): passwords and
+    /// API tokens both sign in (#1194 self-review).
+    BearerBesideBasic,
 }

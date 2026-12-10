@@ -38,6 +38,7 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountDetails
 import app.mailcrane.core.AccountDetailsCore
+import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AddAccountException
 import app.mailcrane.core.LiveUpdatesEngine
@@ -226,7 +227,9 @@ class SignInAgainViewModel
         /** The account's login name and incoming server, for Update password; empty if unreadable. */
         suspend fun detailsFor(accountId: Long): AccountDetailsLoader =
             try {
-                accounts.accountDetails(accountId)?.let { AccountDetailsLoader(it.username, it.incoming.host) }
+                accounts.accountDetails(accountId)?.let {
+                    AccountDetailsLoader(it.username, it.incoming.host, jmap = it.protocol == AccountProtocol.JMAP)
+                }
                     ?: AccountDetailsLoader()
             } catch (e: CancellationException) {
                 throw e
@@ -409,6 +412,7 @@ fun UpdatePasswordDialog(
     UpdatePasswordContent(
         username = details.username ?: account.email,
         server = details.server,
+        jmap = details.jmap,
         checking = step == SignInAgainStep.CHECKING,
         error = error?.let { stringResource(it.message()) },
         onSave = { viewModel.updatePassword(account.id, it) },
@@ -416,10 +420,14 @@ fun UpdatePasswordDialog(
     )
 }
 
-/** The account's login name and incoming server, for Update password; null until read, or if unreadable. */
+/**
+ * The account's login name and incoming server, for Update password; null until read, or if unreadable. [jmap]: a JMAP
+ * account, which takes an API token too (#1194).
+ */
 data class AccountDetailsLoader(
     val username: String? = null,
     val server: String? = null,
+    val jmap: Boolean = false,
 )
 
 @Composable
@@ -447,6 +455,7 @@ internal fun UpdatePasswordContent(
     error: String?,
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
+    jmap: Boolean = false,
 ) {
     // Not saveable: a password isn't kept in the saved state.
     var password by remember { mutableStateOf("") }
@@ -470,13 +479,21 @@ internal fun UpdatePasswordContent(
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text(stringResource(R.string.update_password_field)) },
+                    // A JMAP account takes an API token as well (#1194).
+                    label = {
+                        Text(
+                            stringResource(
+                                if (jmap) R.string.setup_password_or_token else R.string.update_password_field,
+                            ),
+                        )
+                    },
                     singleLine = true,
                     enabled = !checking,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp).testTag("update-password-field"),
                 )
+                if (jmap) JmapTokenHint()
                 val status =
                     when {
                         checking -> stringResource(R.string.update_password_checking)

@@ -13,6 +13,9 @@ $heavy = Join-Path $here 'heavy.ps1'
 $failed = $false
 # Its own mutex and lock file, so the tests never wait behind (or block) a real build.
 $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-server-test-$PID"
+# Never the machine's real sccache: a probe or restart of the shared server under real jobs (#1841).
+$savedNoSccache = $env:MAILCRANE_HEAVY_NO_SCCACHE
+$env:MAILCRANE_HEAVY_NO_SCCACHE = '1'
 $lockDir = Join-Path ([IO.Path]::GetTempPath()) "heavy-server-test-$PID"
 New-Item -ItemType Directory -Force $lockDir | Out-Null
 $env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path $lockDir 'heavy.lock'
@@ -224,6 +227,7 @@ try {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force $lockDir -ErrorAction SilentlyContinue
     Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB -ErrorAction SilentlyContinue
+    if ($null -eq $savedNoSccache) { Remove-Item Env:\MAILCRANE_HEAVY_NO_SCCACHE -ErrorAction SilentlyContinue } else { $env:MAILCRANE_HEAVY_NO_SCCACHE = $savedNoSccache }
 }
 
 if ($failed) { exit 1 }

@@ -18,6 +18,11 @@ pub enum JmapError {
     /// The server refused the credentials (HTTP 401).
     #[error("authentication failed")]
     Unauthorized,
+    /// HTTP 401 on the session to a username and password, with a
+    /// `WWW-Authenticate: Bearer` challenge (RFC 6750 §3): the server wants
+    /// an API token, as Fastmail does (#1194).
+    #[error("the server wants an API token")]
+    TokenRequired,
     /// HTTP 403 on the session or an API request: the server knows the
     /// account but won't let it in (#766).
     #[error("the server refused this account")]

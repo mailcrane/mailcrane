@@ -153,15 +153,29 @@ impl SyncEngine {
     }
 }
 
-/// HTTP Basic with the account's username and its password (an app
-/// password at most providers) from secure storage. `SignInAgain`, with no
-/// secret read, while the server's rejection of that password stands
-/// (#1814): every JMAP request starts here, and resending a rejected
-/// password can get the account locked or the IP blocked, as #766 found
-/// for IMAP. Sending's flag counts too: a JMAP account sends with the same
-/// password (`compose::send_settings`), so a send's 401 is the same
+/// The account's secret from secure storage, as HTTP Basic with its
+/// username and password (an app password at most providers), or as a
+/// Bearer token for an account that signs in with an API token (#1194).
+/// `SignInAgain`, with no secret read, while the server's rejection of that
+/// secret stands (#1814): every JMAP request starts here, and resending a
+/// rejected password can get the account locked or the IP blocked, as #766
+/// found for IMAP. Sending's flag counts too: a JMAP account sends with the
+/// same secret (`compose::send_settings`), so a send's 401 is the same
 /// rejection.
 pub(crate) fn jmap_auth(store: &Store, account: AccountId) -> Result<Auth, events::SyncErrorKind> {
+    jmap_auth_with(store, account, |key| {
+        crate::secrets::secret_store()
+            .and_then(|s| s.get(key))
+            .map_err(|_| ())
+    })
+}
+
+/// [`jmap_auth`] with the secret read by `secret`.
+fn jmap_auth_with(
+    store: &Store,
+    account: AccountId,
+    secret: impl FnOnce(&SecretKey) -> Result<Option<mailcrane_core::secrets::Secret>, ()>,
+) -> Result<Auth, events::SyncErrorKind> {
     let row = store
         .get_account(account)
         .map_err(|_| events::SyncErrorKind::Storage)?
@@ -174,17 +188,24 @@ pub(crate) fn jmap_auth(store: &Store, account: AccountId) -> Result<Auth, event
             return Err(events::SyncErrorKind::SignInAgain);
         }
     }
-    let password = crate::secrets::secret_store()
-        .and_then(|s| s.get(&SecretKey::account_password(account.0)))
-        .map_err(|_| events::SyncErrorKind::Auth)?
-        .ok_or(events::SyncErrorKind::Auth)?;
-    let password = std::str::from_utf8(password.expose())
-        .map_err(|_| events::SyncErrorKind::Auth)?
-        .to_owned();
-    Ok(Auth::Basic {
-        username: row.details.username,
+    // The secret and how it signs in, from the same side of an Update
+    // password (#1194 self-review).
+    let (password, token) = mailcrane_core::account::jmap::read_secret_and_kind(|| {
+        let password = secret(&SecretKey::account_password(account.0))
+            .map_err(|_| events::SyncErrorKind::Auth)?
+            .ok_or(events::SyncErrorKind::Auth)?;
+        let token = store
+            .jmap_signs_in_with_token(account)
+            .map_err(|_| events::SyncErrorKind::Storage)?;
+        Ok::<_, events::SyncErrorKind>((password, token))
+    })?;
+    let password =
+        std::str::from_utf8(password.expose()).map_err(|_| events::SyncErrorKind::Auth)?;
+    Ok(mailcrane_core::account::jmap::jmap_auth(
+        &row.details.username,
         password,
-    })
+        token,
+    ))
 }
 
 /// The sign-in scopes a JMAP account's one password serves: syncing and
@@ -203,5 +224,49 @@ pub(crate) fn record_rejection(store: &Store, account: AccountId, kind: events::
         for scope in JMAP_PASSWORD_SCOPES {
             stored::record_sign_out(store, account, scope);
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_store::NewAccount;
+
+    /// #1194: sync, push and prefetch sign in as the account was set up: a
+    /// token account sends its secret as a Bearer token, a password account
+    /// as Basic. Debug output never shows the secret.
+    #[test]
+    fn the_stored_kind_picks_bearer_or_basic() {
+        let store = Store::open_in_memory().expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Ana".into(),
+                    email: "ana@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "ana@example.org".into(),
+                },
+                "https://jmap.example.org/session",
+            )
+            .expect("account");
+        let secret = |_: &SecretKey| Ok(Some(Secret::from_string("fake-secret".into())));
+        let basic = jmap_auth_with(&store, account, secret).expect("basic");
+        assert!(matches!(basic, Auth::Basic { .. }), "{basic:?}");
+        store
+            .set_jmap_signs_in_with_token(account, true)
+            .expect("token");
+        let bearer = jmap_auth_with(&store, account, secret).expect("bearer");
+        assert!(matches!(bearer, Auth::Bearer(_)), "{bearer:?}");
+        assert!(!format!("{bearer:?}{basic:?}").contains("fake-secret"));
+        assert_eq!(
+            jmap_auth_with(&store, account, |_| Ok(None)).err(),
+            Some(events::SyncErrorKind::Auth)
+        );
     }
 }
