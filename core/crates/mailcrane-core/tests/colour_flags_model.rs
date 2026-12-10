@@ -664,6 +664,8 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
             // what the app did for it: an Undo restores the mirror (in_mirror = 1). The model
             // expects that of every clear still queued at the upgrade, not the mirror it saw
             // (#1896, seed 0293619a: a clear of a colour that was never in the mirror).
+            let queued: BTreeSet<i64> = h.ops().iter().map(|o| o.id).collect();
+            clears.retain(|id, _| queued.contains(id));
             for (_, _, before) in clears.values_mut() {
                 before.mirror = true;
             }
@@ -1160,6 +1162,35 @@ fn an_undo_of_a_clear_after_a_queued_set_keeps_the_colour() {
             Step::LocalClear(0, 1),
             Step::Undo(0),
             Step::Sync(0, 0),
+        ],
+    };
+    if let Err(e) = run_fixed(case) {
+        panic!("{e}");
+    }
+}
+
+/// #1896, seed 0293619a: a clear queued before the upgrade from schema 37 recorded nothing
+/// about the mirror, so 0038 restores the mirror on its Undo (in_mirror = 1), even for a
+/// colour that was never in it. I5 expects that, not the mirror the clear saw.
+#[test]
+fn an_undo_after_the_upgrade_restores_the_mirror_as_0038_says() {
+    let case = Case {
+        session_only: [false, true],
+        bump: false,
+        mode: 0,
+        upgrade_at: Some(9),
+        refuse_archive_reads: false,
+        steps: vec![
+            Step::LocalSet(1, 0),
+            Step::LocalClear(1, 0),
+            Step::Undo(1),
+            Step::LocalClear(0, 0),
+            Step::Replay(0, false),
+            Step::LocalSet(1, 0),
+            Step::LocalClear(1, 0),
+            Step::Undo(1),
+            Step::LocalClear(0, 0),
+            Step::Undo(0),
         ],
     };
     if let Err(e) = run_fixed(case) {
