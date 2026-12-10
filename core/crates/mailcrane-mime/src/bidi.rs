@@ -40,8 +40,9 @@ fn is_right_to_left_mark(c: char) -> bool {
 /// Arabic, Syriac, Thaana, N'Ko, Samaritan, Mandaic and the historic
 /// scripts of the right-to-left blocks (Bidi_Class R or AL, UAX #9). Without
 /// a bidi table this takes the alphabetic characters of those blocks, minus
-/// the combining marks of Hebrew, Arabic, Syriac and Thaana, which have no
-/// direction of their own; a combining mark of a rarer script still counts.
+/// every combining mark in them (General_Category M, Unicode 16): a mark
+/// such as Samaritan U+0816 is alphabetic but has no direction of its own,
+/// so it must not let a mark-only "right-to-left" name keep RLM.
 pub fn is_right_to_left_letter(c: char) -> bool {
     let rtl_block = matches!(
         u32::from(c),
@@ -49,18 +50,46 @@ pub fn is_right_to_left_letter(c: char) -> bool {
     );
     let combining = matches!(
         u32::from(c),
-        0x0591..=0x05C7
+        0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
             | 0x0610..=0x061A
             | 0x064B..=0x065F
             | 0x0670
-            | 0x06D6..=0x06E4
-            | 0x06E7..=0x06ED
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
             | 0x0711
             | 0x0730..=0x074A
             | 0x07A6..=0x07B0
             | 0x07EB..=0x07F3
-            | 0x08CA..=0x08FF
+            | 0x07FD
+            | 0x0816..=0x0819
+            | 0x081B..=0x0823
+            | 0x0825..=0x0827
+            | 0x0829..=0x082D
+            | 0x0859..=0x085B
+            | 0x0897..=0x089F
+            | 0x08CA..=0x08E1
+            | 0x08E3..=0x08FF
             | 0xFB1E
+            | 0x10A01..=0x10A03
+            | 0x10A05..=0x10A06
+            | 0x10A0C..=0x10A0F
+            | 0x10A38..=0x10A3A
+            | 0x10A3F
+            | 0x10AE5..=0x10AE6
+            | 0x10D24..=0x10D27
+            | 0x10D69..=0x10D6D
+            | 0x10EAB..=0x10EAC
+            | 0x10EFA..=0x10EFF
+            | 0x10F46..=0x10F50
+            | 0x10F82..=0x10F85
+            | 0x1E8D0..=0x1E8D6
+            | 0x1E944..=0x1E94A
     );
     rtl_block && !combining && c.is_alphabetic()
 }
@@ -163,8 +192,28 @@ mod tests {
             assert!(is_right_to_left_letter(c), "{:04X}", u32::from(c));
         }
         for c in [
-            'a', '\u{00e9}', '\u{200f}', '\u{061c}', '\u{200e}', '\u{0661}', '\u{06f1}',
-            '\u{05b0}', '\u{064b}', '\u{0670}', '\u{060c}', '\u{0f40}', '\u{4e00}',
+            'a',
+            '\u{00e9}',
+            '\u{200f}',
+            '\u{061c}',
+            '\u{200e}',
+            '\u{0661}',
+            '\u{06f1}',
+            '\u{05b0}',
+            '\u{064b}',
+            '\u{0670}',
+            '\u{060c}',
+            '\u{0f40}',
+            '\u{4e00}',
+            // Alphabetic combining marks of the rarer right-to-left scripts.
+            '\u{0816}',
+            '\u{0825}',
+            '\u{0859}',
+            '\u{08d4}',
+            '\u{10a01}',
+            '\u{10d24}',
+            '\u{1e8d0}',
+            '\u{1e944}',
         ] {
             assert!(!is_right_to_left_letter(c), "{:04X}", u32::from(c));
         }
@@ -200,6 +249,12 @@ mod tests {
                 "\u{05d3}\u{202e}x\u{200f}",
                 true,
                 "\u{05d3}x\u{200f}",
+            ),
+            (
+                "RLM, Latin and a Samaritan mark",
+                "\u{200f}com\u{200f}.\u{200f}bank\u{0816}",
+                true,
+                "com.bank\u{0816}",
             ),
             ("plain", "Ann Example", false, "Ann Example"),
         ];

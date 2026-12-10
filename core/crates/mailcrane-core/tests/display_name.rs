@@ -380,6 +380,8 @@ async fn right_to_left_marks_are_refused_in_a_name_with_no_right_to_left_letter(
         "Ann \u{200E}\u{200F}",
         // An Arabic-Indic digit isn't a letter.
         "\u{0661}\u{200F}a",
+        // A Samaritan combining mark is alphabetic but no letter.
+        "\u{200F}com\u{200F}.\u{200F}bank\u{0816}",
     ] {
         assert_eq!(validate(&manual_config(bad)), refused_at_setup(), "{bad:?}");
         assert_eq!(
@@ -510,4 +512,81 @@ fn saving_a_jmap_account_refuses_an_override_name() {
     }
     assert!(store.list_accounts().expect("list").is_empty());
     assert!(secrets.keys().is_empty());
+}
+
+/// OAuth saving checks the name again, as IMAP's and JMAP's do, rather than
+/// relying on its caller (#1775 review).
+#[test]
+fn saving_an_oauth_account_refuses_an_override_name() {
+    use mailcrane_core::account::setup::{save_oauth_account, AddAccountError};
+    let store = Store::open_in_memory().expect("store");
+    for bad in ["Bob \u{202E}evilcorp", "\u{200F}com\u{200F}.\u{200F}bank"] {
+        assert_eq!(
+            save_oauth_account(&store, &manual_config(bad), "google"),
+            Err(AddAccountError::Invalid(vec![FieldError {
+                field: Field::DisplayName,
+                problem: FieldProblem::InvalidCharacters,
+            }])),
+            "{bad:?}"
+        );
+    }
+    assert!(store.list_accounts().expect("list").is_empty());
+}
+
+/// A name of only direction marks and spaces passes setup, as LRM does, but
+/// every way of adding an account stores it as no name, so the account's
+/// title and From never show a blank name (#1775 review).
+#[test]
+fn every_setup_stores_a_name_of_only_marks_as_no_name() {
+    use mailcrane_core::account::jmap::{save_jmap_account, JmapAccountConfig};
+    use mailcrane_core::account::setup::{save_account, save_oauth_account};
+    use mailcrane_core::secrets::Secret;
+    use mailcrane_testkit::MemorySecretStore;
+    let password = Secret::new(b"s3cret-value".to_vec());
+    for marks in ["\u{200E}", " \u{200F} ", "\u{061C}\u{200E}"] {
+        assert_eq!(validate(&manual_config(marks)), Ok(()), "{marks:?}");
+        let secrets = MemorySecretStore::new();
+
+        let store = Store::open_in_memory().expect("store");
+        save_account(&store, &secrets, &manual_config(marks), &password).expect("imap");
+        let store_oauth = Store::open_in_memory().expect("store");
+        save_oauth_account(&store_oauth, &manual_config(marks), "google").expect("oauth");
+        let store_jmap = Store::open_in_memory().expect("store");
+        save_jmap_account(
+            &store_jmap,
+            &MemorySecretStore::new(),
+            &JmapAccountConfig {
+                email: "ann@example.org".into(),
+                display_name: marks.into(),
+                server: "jmap.example.org".into(),
+                username: "ann@example.org".into(),
+            },
+            "https://jmap.example.org/session",
+            &password,
+        )
+        .expect("jmap");
+
+        for (how, store) in [
+            ("imap", store),
+            ("oauth", store_oauth),
+            ("jmap", store_jmap),
+        ] {
+            let accounts = store.list_accounts().expect("list");
+            assert_eq!(accounts.len(), 1, "{how} {marks:?}");
+            assert_eq!(accounts[0].details.display_name, "", "{how} {marks:?}");
+        }
+    }
+    // A real name with LRM is stored as typed.
+    let store = Store::open_in_memory().expect("store");
+    save_account(
+        &store,
+        &MemorySecretStore::new(),
+        &manual_config("Ann\u{200E}"),
+        &password,
+    )
+    .expect("imap");
+    assert_eq!(
+        store.list_accounts().expect("list")[0].details.display_name,
+        "Ann\u{200E}"
+    );
 }

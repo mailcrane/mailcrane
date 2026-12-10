@@ -67,6 +67,17 @@ internal fun withoutNameReordering(name: String): String {
     return name.filterNot { isIsolateBreaker(it) || (marksGo && (it == '\u200F' || it == '\u061C')) }
 }
 
+/**
+ * [name] as it shows on its own: [withoutNameReordering], and empty when nothing visible is left, only white space and
+ * direction marks. The core sends such a name as no name (#1775), so it shows as "Not set" or the address rather than
+ * as a blank title.
+ */
+internal fun shownName(name: String): String =
+    withoutNameReordering(name)
+        .takeUnless { shown ->
+            shown.all { it.isWhitespace() || it == '\u200E' || it == '\u200F' || it == '\u061C' }
+        }.orEmpty()
+
 /** Whether [text] has a letter of a script written right to left: bidi class R or AL (Hebrew, Arabic and others). */
 private fun hasRightToLeftLetter(text: String): Boolean =
     text.codePoints().anyMatch { c ->

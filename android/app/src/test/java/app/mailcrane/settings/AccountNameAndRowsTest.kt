@@ -26,6 +26,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -253,6 +255,26 @@ class AccountNameAndRowsTest {
         compose.onNodeWithTag("account-name").assert(hasText(hebrew))
         compose.onNodeWithTag("account-name").performClick()
         compose.onNodeWithTag("account-name-field").assert(hasText(hebrew))
+    }
+
+    /**
+     * A stored name of only direction marks and spaces sends as no name (#1775 review), so it shows as "Not set", and
+     * the account's title is its address, shown once.
+     */
+    @Test
+    fun aNameOfOnlyMarksShowsAsNoName() {
+        for (marks in listOf("\u200E", " \u200F ", "\u061C\u200E", "\u202E\u200F")) {
+            val unnamed = account.copy(displayName = marks)
+            assertEquals(marks, "ann@example.org", accountName(unnamed))
+            assertFalse(marks, showsAddressApart(unnamed))
+        }
+        // A Latin name with RLM shows, and compares with the address, without it.
+        val markedAddress = account.copy(displayName = "\u200Fann@example.org")
+        assertEquals("ann@example.org", accountName(markedAddress))
+        assertFalse(showsAddressApart(markedAddress))
+        assertTrue(showsAddressApart(account))
+        showName(FakeSettings(), account = account.copy(displayName = " \u200F\u200E "))
+        compose.onNodeWithTag("account-name").assert(hasText("Not set"))
     }
 
     @Test

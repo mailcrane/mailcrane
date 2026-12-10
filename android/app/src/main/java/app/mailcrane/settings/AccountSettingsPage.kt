@@ -64,7 +64,7 @@ import app.mailcrane.ui.account.SignInAgainViewModel
 import app.mailcrane.ui.account.UpdatePasswordDialog
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.text.isolate
-import app.mailcrane.ui.text.withoutNameReordering
+import app.mailcrane.ui.text.shownName
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -661,12 +661,14 @@ class AccountPageViewModel
  * An account's name, or its address when it has none. A name stored before #1775 shows as From sends it, without the
  * characters that would make it read reordered.
  */
-internal fun accountName(account: AccountSummary): String =
-    withoutNameReordering(account.displayName).ifBlank { account.email }
+internal fun accountName(account: AccountSummary): String = shownName(account.displayName).ifEmpty { account.email }
 
-/** Whether the address is worth showing under the name: not when the name is the address (#396). */
+/**
+ * Whether the address is worth showing under the name: not when the name is the address (#396), nor when it has no
+ * name to show (#1775: a stored name of only direction marks).
+ */
 internal fun showsAddressApart(account: AccountSummary): Boolean =
-    account.displayName.isNotBlank() && !account.displayName.trim().equals(account.email.trim(), ignoreCase = true)
+    shownName(account.displayName).let { it.isNotEmpty() && !it.trim().equals(account.email.trim(), ignoreCase = true) }
 
 /** The Rules entry's registry key: Search opens the Rules page itself (#881). */
 private const val RULES_KEY = "rules"

@@ -39,7 +39,7 @@ import app.mailcrane.core.SettingsFailure
 import app.mailcrane.settings.groups.GroupScaffold
 import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.tabMovesFocus
-import app.mailcrane.ui.text.withoutNameReordering
+import app.mailcrane.ui.text.shownName
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -333,8 +333,8 @@ fun DisplayNameSection(
     val name = state.savedName ?: account.displayName
     // A save or refusal that comes back after the last dialog closed doesn't belong to the next one.
     // A name stored before #1775 shows, and opens in the dialog, as From sends it, so Save stores it clean rather
-    // than being refused for characters the user can't see.
-    val shown = withoutNameReordering(name)
+    // than being refused for characters the user can't see; one of only direction marks shows as "Not set".
+    val shown = shownName(name)
     DisplayNameRowContent(shown, onClick = viewModel::openNameDialog)
     if (state.nameDialogOpen) {
         DisplayNameDialog(
