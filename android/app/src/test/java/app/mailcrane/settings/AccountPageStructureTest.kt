@@ -29,10 +29,13 @@ import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.core.SettingsFailure
 import app.mailcrane.core.SignInKind
+import app.mailcrane.settings.groups.Highlightable
 import app.mailcrane.settings.groups.LocalSettingsHighlight
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -64,10 +67,10 @@ class AccountPageStructureTest {
                     onNotifications = { shown += "notifications" },
                     onOpen = { opened += it },
                     signInAgain = { Text("SIGN-IN-AGAIN-FLOW") },
+                    yourName = { Text("YOUR-NAME") },
                     signature = { Text("SIGNATURE") },
                     sentCopies = { Text("SENT-COPIES") },
                     colour = { Text("COLOUR") },
-                    advanced = { Text("ADVANCED") },
                     onUpdatePassword = { shown += "update-password" },
                 )
             }
@@ -76,7 +79,8 @@ class AccountPageStructureTest {
 
     @Test
     fun aSearchedAccountSettingIsHighlightedOnTheAccountsPage() {
-        // #881: each account-wide registry entry but Rules (which opens its own page) is one highlighted row.
+        // #881: each account-wide registry entry but Rules (which opens its own page) and the authentication
+        // server name (on Server settings since #1284) is one highlighted row.
         var key by mutableStateOf<String?>(null)
         compose.setContent {
             MailcraneTheme {
@@ -88,24 +92,35 @@ class AccountPageStructureTest {
                             onNotifications = {},
                             onOpen = {},
                             signInAgain = { Text("SIGN-IN-AGAIN-FLOW") },
+                            yourName = { Text("YOUR-NAME") },
                             signature = { Text("SIGNATURE") },
                             sentCopies = { Text("SENT-COPIES") },
                             colour = { Text("COLOUR") },
-                            advanced = { Text("ADVANCED") },
                         )
                     }
                 }
             }
         }
         val onThePage =
-            settingsRegistry.filter { it.scope == SettingScope.Account && it.key != "rules" }.map { it.key }
-        assertEquals(listOf("signature", "save_sent", "account_color", "authserv_id", "sign_in"), onThePage)
+            settingsRegistry
+                .filter {
+                    it.scope == SettingScope.Account &&
+                        it.key !in
+                        setOf(
+                            "rules",
+                            AUTHSERV_KEY,
+                        )
+                }.map { it.key }
+        assertEquals(
+            listOf("display_name", "signature", "save_sent", "account_color", "sign_in"),
+            onThePage,
+        )
         val shownAs =
             mapOf(
+                "display_name" to "YOUR-NAME",
                 "signature" to "SIGNATURE",
                 "save_sent" to "SENT-COPIES",
                 "account_color" to "COLOUR",
-                "authserv_id" to "ADVANCED",
                 "sign_in" to "Signs in with a password",
             )
         for (each in onThePage) {
@@ -125,22 +140,74 @@ class AccountPageStructureTest {
     }
 
     @Test
-    fun theRowsComeInTheOrderOf772() {
+    fun theRowsComeInTheOrderOf1284() {
         showRows()
         val order =
             listOf(
                 "IMAP · Signed in",
                 "Sign-in",
+                "YOUR-NAME",
                 "SIGNATURE",
                 "Notifications",
                 "SENT-COPIES",
                 "COLOUR",
                 "Rules",
                 "Server settings",
-                "ADVANCED",
             )
         val tops = order.map(::top)
         assertEquals(order, order.sortedBy { tops[order.indexOf(it)] })
+    }
+
+    @Test
+    fun theAuthenticationServerNameIsOnServerSettingsAndSearchOpensIt() {
+        // #1284: Search opens Server settings for it, where it is highlighted below the servers.
+        assertEquals(AccountSubPage.SERVER, subPageFor(AUTHSERV_KEY))
+        assertEquals(AccountSubPage.RULES, subPageFor("rules"))
+        assertEquals(AccountSubPage.SIGNATURE, subPageFor(SIGNATURE_KEY))
+        assertEquals(null, subPageFor(DISPLAY_NAME_KEY))
+        assertEquals(null, subPageFor(null))
+        compose.setContent {
+            MailcraneTheme {
+                CompositionLocalProvider(LocalSettingsHighlight provides AUTHSERV_KEY) {
+                    ServerSettingsView(
+                        details = IMAP_DETAILS,
+                        failed = false,
+                        onBack = {},
+                        advanced = { Highlightable(listOf(AUTHSERV_KEY)) { Text("ADVANCED") } },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("ADVANCED").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("settings-highlight").assertCountEquals(1)
+        compose.onNodeWithTag("settings-highlight").assert(hasAnyDescendant(hasText("ADVANCED")))
+        assertTrue("below the servers", top("STARTTLS") < top("ADVANCED"))
+    }
+
+    /** #1777 review: Search opens the Signature page directly, so a failed read is said rather than a blank page. */
+    @Test
+    fun anUnreadableSignatureSaysSoOnItsPage() {
+        val core = FakeSettings().apply { readFailure = SettingsFailure.Storage() }
+        val viewModel = AccountSettingsViewModel(core, 7)
+        compose.setContent { MailcraneTheme { SignatureSection(7, viewModel = viewModel) } }
+        compose.onNodeWithText("Couldn’t read this account’s signature.").assertIsDisplayed()
+    }
+
+    @Test
+    fun theAuthenticationServerNameIsHiddenWhileTheServersAreEdited() {
+        compose.setContent {
+            MailcraneTheme {
+                ServerSettingsView(
+                    details = IMAP_DETAILS,
+                    failed = false,
+                    onBack = {},
+                    edit = ServerEditState(original = IMAP_DETAILS, editing = true),
+                    advanced = { Text("ADVANCED") },
+                )
+            }
+        }
+        compose.onNodeWithTag("server-settings").assertExists()
+        compose.onAllNodesWithText("ADVANCED").assertCountEquals(0)
     }
 
     @Test
