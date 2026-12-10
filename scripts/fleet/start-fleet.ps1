@@ -898,13 +898,16 @@ if ($restartWindow) {
     # holding anything. The seat has said it's at a safe point (-Confirm), or two wakes went unanswered
     # (-Unresponsive), and it doesn't hold the heavy-job mutex: asked again here, since the fetch above
     # took time in which a seat that is working could have started a job.
-    if (@(Get-HeavyHolder | Where-Object { $_ -in @($Restart, "mailbot.$Restart") }).Count -gt 0) { Stop-Fleet "mailbot.$Restart took the heavy-job mutex meanwhile; nothing was closed." }
     if ($Unresponsive) {
-        # The pushes too (#1832 review): read again, so one made during the checks above stops it.
+        # The pushes and the window too (#1832 review), read again before the heavy-job check, which goes
+        # last since it's the quickest. A board change the seat made meanwhile isn't seen.
+        $win = Find-SeatWindow (Get-FleetProcessList '') $Restart
+        if (-not $win -or $win.window -ne $restartWindow.window -or $win.claude -ne $restartWindow.claude) { Stop-Fleet "mailbot.$Restart's window changed meanwhile; nothing was closed." }
         $again = Get-SeatPushEvidence (Get-PushData 'mailcrane/mailcrane' $since) $owners $since
         if (-not $again.Read) { Stop-Fleet "mailbot.$Restart's pushes couldn't be read again; nothing was closed." }
         if ($again.At -and $again.At -gt $firstWake) { Stop-Fleet "mailbot.$Restart pushed meanwhile ($($again.What) on #$($again.Pr) at $($again.At.ToString('HH:mm')) UTC); nothing was closed." }
     }
+    if (@(Get-HeavyHolder | Where-Object { $_ -in @($Restart, "mailbot.$Restart") }).Count -gt 0) { Stop-Fleet "mailbot.$Restart took the heavy-job mutex meanwhile; nothing was closed." }
     & taskkill.exe /PID $restartWindow.window /T /F 2>&1 | Out-Null
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Process -Id $restartWindow.claude -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
