@@ -397,6 +397,7 @@ async fn a_refused_upload_fails_that_send_not_the_account() {
         references: vec![],
         attachments: Vec::new(),
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         identity: None,
     };
@@ -473,6 +474,7 @@ async fn sending_submits_and_files_the_message_in_sent() {
         references: vec![],
         attachments: Vec::new(),
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         identity: None,
     };
@@ -547,6 +549,7 @@ async fn a_sender_without_an_identity_is_refused_clearly() {
         references: vec![],
         attachments: Vec::new(),
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         identity: None,
     };
@@ -710,6 +713,7 @@ impl Sender {
             references: vec![],
             attachments: Vec::new(),
             forward_attachments_of: None,
+            forward_excluded: Vec::new(),
             rich: None,
             identity: None,
         }

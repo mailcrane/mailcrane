@@ -17,7 +17,7 @@ use crate::account::credentials::{
 use crate::events::{CoreEvent, EventListener, SyncErrorKind};
 use crate::secrets::SecretStore;
 use crate::sync::{log_failure, ImapLogin, SyncError};
-use mailcrane_store::{SignInMethod, SignInScope};
+use mailcrane_store::{SignInEpoch, SignInMethod, SignInScope};
 
 /// How long refreshing an OAuth access token may take (M3-02).
 pub const OAUTH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -121,31 +121,65 @@ pub async fn connect(
     {
         return Err(SyncErrorKind::SignInAgain);
     }
+    // Before the credential is read (#1820).
+    let epoch = store.sign_in_epoch(account);
     let result = log_in(store, secrets, account, extra_root_cert).await;
-    if matches!(result, Err(SyncErrorKind::SignInAgain)) {
-        record_sign_out(store, account, SignInScope::Receiving);
+    if matches!(result, Err(SyncErrorKind::SignInAgain))
+        && !record_sign_out_since(store, account, SignInScope::Receiving, epoch)
+    {
+        return Err(REPLACED_CREDENTIAL);
     }
     result
 }
 
+/// What a rejection of a credential the user has replaced since reports
+/// instead of [`SyncErrorKind::SignInAgain`] (#1820, #1872 review): a
+/// passing failure, as the next try sends the new credential, so the app
+/// shows no sign-in prompt for an account that is signed in.
+pub const REPLACED_CREDENTIAL: SyncErrorKind = SyncErrorKind::Network;
+
 /// Records that the server signed `account` out for `scope` (#766). Best
 /// effort: the error is reported either way.
 pub fn record_sign_out(store: &Store, account: AccountId, scope: SignInScope) {
+    let _ = record_sign_out_with(store, account, |method, now| {
+        store.set_sign_in_needed(account, scope, method, now)
+    });
+}
+
+/// [`record_sign_out`] for a credential read under `epoch`
+/// ([`Store::sign_in_epoch`]): nothing is recorded if the account signed in
+/// again since, so a request still out with the old credential can't sign
+/// it out again (#1820). Returns `false` only when nothing was recorded
+/// because of that (or the account is gone): the caller then reports
+/// [`REPLACED_CREDENTIAL`], not a sign-in prompt (#1872 review). A failed
+/// write returns `true`: the rejection is reported either way.
+pub fn record_sign_out_since(
+    store: &Store,
+    account: AccountId,
+    scope: SignInScope,
+    epoch: SignInEpoch,
+) -> bool {
+    let recorded = record_sign_out_with(store, account, |method, now| {
+        store.set_sign_in_needed_since(account, scope, method, now, epoch)
+    });
+    !matches!(recorded, Ok(false))
+}
+
+/// [`record_sign_out`]'s method and time, recorded by `record`.
+fn record_sign_out_with(
+    store: &Store,
+    account: AccountId,
+    record: impl FnOnce(SignInMethod, i64) -> Result<bool, StoreError>,
+) -> Result<bool, StoreError> {
     let method = match store.oauth_provider(account) {
         Ok(Some(_)) => SignInMethod::OAuth,
         _ => SignInMethod::Password,
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0);
-    if store
-        .set_sign_in_needed(account, scope, method, now)
-        .is_err()
-    {
+    let recorded = record(method, unix_now());
+    if recorded.is_err() {
         tracing::warn!(account = account.0, "couldn't record the sign-out");
     }
+    recorded
 }
 
 /// Records that the server rejected `account`'s credentials on a send
@@ -626,7 +660,8 @@ fn sign_out_for_the_move(
 /// Best effort: if it fails, the account stays signed out, which sends no
 /// password anywhere.
 fn put_back_sign_ins(store: &Store, account: AccountId, before: &[mailcrane_store::SignInNeeded]) {
-    let restored = store.clear_sign_in_needed(account).is_ok()
+    // Not a sign-in: the password is the one that was there (#1872 review).
+    let restored = store.clear_sign_in_needed_unchanged(account).is_ok()
         && before.iter().all(|s| {
             store
                 .set_sign_in_needed(account, s.scope, s.method, s.since)

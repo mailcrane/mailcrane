@@ -10,4 +10,9 @@ data class ComposePrefill(
     val to: String,
     val subject: String = "",
     val body: String = "",
+    /**
+     * The account to start From with (#1785): the message's own, for an unsubscribe email. Null starts with the
+     * screen's account, as any new message does; one that can't send falls back as the picker does.
+     */
+    val accountId: Long? = null,
 ) : Serializable

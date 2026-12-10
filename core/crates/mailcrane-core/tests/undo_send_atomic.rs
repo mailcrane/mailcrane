@@ -99,6 +99,7 @@ fn queue_as(db: &Db, subject: &str, with_attachment: bool) -> OutboxId {
             Vec::new()
         },
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         identity: None,
     };

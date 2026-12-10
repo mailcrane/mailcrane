@@ -53,7 +53,7 @@ pub use settings::{
     is_valid_authserv_id, SignatureSetting, ACCOUNT_COLOR_COUNT, MAX_AUTHSERV_ID_LEN,
     MAX_SIGNATURE_BYTES,
 };
-pub use sign_in::{SignInMethod, SignInNeeded, SignInScope};
+pub use sign_in::{SignInEpoch, SignInMethod, SignInNeeded, SignInScope};
 pub use snooze::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
     SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,

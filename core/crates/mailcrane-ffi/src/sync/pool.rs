@@ -117,6 +117,11 @@ pub(crate) struct ConnectionPool {
     /// The thread closing idle connections, started on first use.
     sweeper: Mutex<Option<JoinHandle<()>>>,
     stopped: Arc<AtomicBool>,
+    /// The sign-in each account's last login read its credential under
+    /// (#1820): a pooled connection keeps using that credential after the
+    /// user signs in again, so its rejections are checked against this,
+    /// not the sign-in of the job that reused it (#1872 review).
+    login_epochs: Mutex<HashMap<i64, mailcrane_store::SignInEpoch>>,
 }
 
 impl ConnectionPool {
@@ -126,7 +131,27 @@ impl ConnectionPool {
             config: Mutex::new(PoolConfig::default()),
             sweeper: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(false)),
+            login_epochs: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Notes that `account`'s login is about to read its credential under
+    /// `epoch`. Call it in the `login` given to [`Self::run`].
+    pub(crate) fn note_login(&self, account: AccountId, epoch: mailcrane_store::SignInEpoch) {
+        self.login_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(account.0, epoch);
+    }
+
+    /// The sign-in `account`'s last login read its credential under, if it
+    /// logged in since the engine started or the account was closed.
+    pub(crate) fn login_epoch(&self, account: AccountId) -> Option<mailcrane_store::SignInEpoch> {
+        self.login_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&account.0)
+            .copied()
     }
 
     fn config(&self) -> PoolConfig {
@@ -244,6 +269,10 @@ impl ConnectionPool {
     pub(crate) fn close_account(&self, account: AccountId, reason: CloseReason) {
         let slot = self
             .slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&account.0);
+        self.login_epochs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&account.0);

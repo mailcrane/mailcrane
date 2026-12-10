@@ -75,7 +75,7 @@ pub use repo::{JmapMailboxesApplied, JmapRow, JmapUpserted, Protocol};
 pub use repo::{NewMail, MAX_NOTICE_DELIVERIES};
 pub use repo::{PgpKeyRow, WrappedPrivate};
 pub use repo::{ServerRules, ServerRulesState};
-pub use repo::{SignInMethod, SignInNeeded, SignInScope};
+pub use repo::{SignInEpoch, SignInMethod, SignInNeeded, SignInScope};
 pub use repo::{TrustKind, TrustedImageSender};
 
 use rusqlite::Connection;

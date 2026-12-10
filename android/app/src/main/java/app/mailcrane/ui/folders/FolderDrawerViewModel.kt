@@ -185,6 +185,20 @@ class FolderDrawerViewModel
             }
         }
 
+        /**
+         * Another account's stored folders (#1786): Move for its message, opened from a search of every account or
+         * All inboxes, offers only those. None if they can't be read, so Move is hidden rather than offering the
+         * wrong account's.
+         */
+        suspend fun foldersOf(accountId: Long): List<FolderSummary> =
+            try {
+                core.listFolders(accountId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+
         /** Shows [kind] if there are no folders to show instead. */
         private fun failed(kind: SyncErrorKind) {
             // Another sync was saving at the same time; nothing to show (issue #282).

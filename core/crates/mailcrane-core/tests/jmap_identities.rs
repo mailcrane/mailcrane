@@ -161,6 +161,7 @@ fn draft(s: &Setup, identity: Option<ComposeIdentity>) -> ComposeDraft {
         references: vec![],
         attachments: Vec::new(),
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         identity,
     }

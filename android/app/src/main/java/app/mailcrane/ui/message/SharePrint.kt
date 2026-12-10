@@ -182,13 +182,14 @@ private fun release(view: WebView) {
 
 /**
  * Calls [onLoaded] once, when the page has loaded, or [onGone] if its renderer dies first or later; otherwise the
- * reader's client, links ignored.
+ * reader's client, links ignored. Its own [onRenderProcessGone] handles a dead renderer, so the reader's callback is
+ * never called.
  */
 private class PrintWebViewClient(
     inlinePart: (contentId: String) -> InlinePart?,
     private val onGone: (WebView) -> Unit,
     private val onLoaded: (WebView) -> Unit,
-) : SafeWebViewClient(inlinePart, onOpenLink = {}) {
+) : SafeWebViewClient(inlinePart, onOpenLink = {}, onRenderGone = { _, _ -> }) {
     private var loaded = false
 
     /** The view is unusable now; handled, so the app isn't taken down with it (the default). */

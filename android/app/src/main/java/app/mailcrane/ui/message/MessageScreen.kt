@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -35,6 +36,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,6 +61,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -74,13 +78,6 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.IntrinsicMeasurable
-import androidx.compose.ui.layout.IntrinsicMeasureScope
-import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.Measurable
-import androidx.compose.ui.layout.MeasurePolicy
-import androidx.compose.ui.layout.MeasureResult
-import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -104,10 +101,10 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -118,8 +115,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.mailcrane.R
+import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.FolderSummary
+import app.mailcrane.core.ImageTrustOffer
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
@@ -128,6 +127,7 @@ import app.mailcrane.core.PrintLabels
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
+import app.mailcrane.core.TrustKind
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.CollectPending
@@ -175,8 +175,13 @@ fun MessageScreen(
     onOpenFolder: (Long) -> Unit = {},
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
-    /** The account's address, named in the unsubscribe confirm (#1057). */
-    accountLabel: String? = null,
+    /**
+     * Every account: the open message's own is looked up here by its id (#1785), to send its unsubscribe email
+     * from and name in the confirm.
+     */
+    accounts: List<AccountSummary> = emptyList(),
+    /** Reads another account's folders (#1786), for Move on a message of that account. */
+    foldersOf: suspend (Long) -> List<FolderSummary> = { emptyList() },
     onCreateRule: ((String) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -196,9 +201,8 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    // An unsubscribe email the dialog can send straight away (#1057): only from an account this mailbox knows the
-    // message is in; otherwise the dialog's Unsubscribe opens compose as before, where the From can be chosen (in
-    // All inboxes it may be another account's message, #1089 self-review).
+    // An unsubscribe email the dialog can send straight away (#1057): only from the message's own account, never
+    // the screen's (#1785); when that isn't known, the dialog's Unsubscribe opens compose as before.
     val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
     val unsubscribeSending by unsubscriber.sending.collectAsStateWithLifecycle()
     val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
@@ -214,27 +218,28 @@ fun MessageScreen(
     LaunchedEffect(open?.message?.id, unsubscribeSent) {
         open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
     }
-    val mailto = open?.unsubscribe?.mailto
-    val body = mailto?.body.orEmpty()
     val unsubscribeEmail =
-        if (mailto != null &&
-            accountLabel != null &&
-            body.length <= MAX_DIRECT_BODY &&
-            folders.any { it.id == open.message.folderId }
-        ) {
-            // A blank subject is sent and shown as "unsubscribe" (#1089 review).
-            val subject = mailto.subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
-            val prefill = ComposePrefill(mailto.address, subject, body)
+        open?.let { ready ->
+            val mailto = ready.unsubscribe?.mailto ?: return@let null
+            val direct = directUnsubscribeFor(ready.message, mailto, accounts) ?: return@let null
             UnsubscribeEmail(
-                from = accountLabel,
-                subject = prefill.subject,
-                body = body,
-                onSend = { unsubscriber.send(open.message.id, accountId, prefill) },
-                onEdit = { composeTo(prefill) },
+                from = direct.from,
+                subject = direct.prefill.subject,
+                body = direct.prefill.body,
+                onSend = { unsubscriber.send(ready.message.id, direct.accountId, direct.prefill) },
+                onEdit = { composeTo(direct.prefill) },
             )
-        } else {
-            null
         }
+    // Move offers the message's own account's folders (#1786), read for a message of another account. The list is
+    // kept with its account and used only for that account's message, so another account's never shows, not even
+    // for the frame before the next read starts.
+    val messageAccount = open?.message?.accountId ?: 0L
+    val readFolders by produceState<Pair<Long, List<FolderSummary>>?>(null, messageAccount, accountId) {
+        value = null
+        if (messageAccount > 0 && messageAccount != accountId) value = messageAccount to foldersOf(messageAccount)
+    }
+    val ownFolders = foldersReadFor(messageAccount, readFolders)
+    val messageFolders = open?.let { moveFoldersFor(it.message, accountId, folders, ownFolders) } ?: folders
 
     // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
     val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
@@ -284,6 +289,7 @@ fun MessageScreen(
                         },
                     ),
                 )
+            // The prefill carries the message's own account (#1785), set when the effect was made.
             is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
             is MessageEffect.OpenAttachment ->
                 if (!openAttachment(context, effect.file, effect.mimeType)) {
@@ -291,6 +297,8 @@ fun MessageScreen(
                 }
             MessageEffect.AttachmentCantOpen ->
                 snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+            MessageEffect.TrustFailed ->
+                snackbar.showSnackbar(resources.getString(R.string.message_images_trust_failed))
             is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
             is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
             is MessageEffect.Unsubscribed ->
@@ -415,7 +423,7 @@ fun MessageScreen(
             createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))
         },
         snackbar = snackbar,
-        folders = folders,
+        folders = messageFolders,
         onOpenFolder = onOpenFolder,
         onReply = { kind ->
             val ready = state as? MessageState.Ready ?: return@MessageContent
@@ -454,6 +462,7 @@ fun MessageScreen(
         unsubscribeSending = open?.message?.id in unsubscribeSending,
         onRetry = viewModel::load,
         onLoadRemoteImages = viewModel::loadRemoteImages,
+        onTrustImages = viewModel::trustImages,
         inlinePart = viewModel::inlinePart,
         onOpenLink = { viewModel.onLinkTapped(it.toString()) },
     )
@@ -486,6 +495,8 @@ fun MessageContent(
      */
     quoteShownFor: Long? = null,
     onToggleQuote: ((Long) -> Unit)? = null,
+    /** "Always show images" from the banner's menu (#555). */
+    onTrustImages: (TrustKind) -> Unit = {},
 ) {
     // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
@@ -585,6 +596,7 @@ fun MessageContent(
                         onUnsnooze,
                         onOpenAttachment,
                         onSaveAttachment,
+                        onTrustImages,
                     )
             }
         }
@@ -607,6 +619,7 @@ private fun Message(
     onUnsnooze: () -> Unit,
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
+    onTrustImages: (TrustKind) -> Unit = {},
 ) {
     val message = state.message
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
@@ -619,7 +632,7 @@ private fun Message(
         val trackers = (message.body as? MessageBody.Html)?.trackers.orEmpty()
         if (trackers.isNotEmpty()) TrackersIndicator(trackers)
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        if (state.showRemoteBanner) RemoteImagesBanner(onLoadRemoteImages)
+        if (state.showRemoteBanner) RemoteImagesBanner(onLoadRemoteImages, message.imageTrustOffer, onTrustImages)
         when (val body = message.body) {
             is MessageBody.Plain -> {
                 PlainBody(body.text, onOpenLink)
@@ -633,7 +646,7 @@ private fun Message(
                 val webView = @Composable { html: String, tag: String, m: Modifier ->
                     SafeWebView(
                         html = html,
-                        allowRemote = state.remoteAllowed,
+                        allowRemote = state.remoteShown,
                         inlinePart = inlinePart,
                         onOpenLink = onOpenLink,
                         modifier = m.fillMaxWidth().testTag(tag),
@@ -888,132 +901,89 @@ private fun HeaderLine(
     }
 }
 
+/**
+ * "Remote images are hidden" with "Show images" after it on one line (#1879): the label takes what the button and
+ * the menu leave and wraps there, both centred on it, so at large text the button stays beside the label rather
+ * than dropping under it. The button takes at most [BANNER_BUTTON_SHARE] of the width and wraps its own text
+ * past that, so at 2.0 with the menu the label keeps room for whole words (#555 self-review). [offer], when the
+ * sender's mail passed authentication (#555), adds a menu after the button with "Always show images from
+ * <address>" and "… anyone at <domain>", which call [onTrust]. Needs a bounded width, as every message body has,
+ * and a parent that never asks for intrinsic sizes (BoxWithConstraints is a SubcomposeLayout); lifting both is #1886.
+ */
 @Composable
-internal fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
+internal fun RemoteImagesBanner(
+    onLoadRemoteImages: () -> Unit,
+    offer: ImageTrustOffer? = null,
+    onTrust: (TrustKind) -> Unit = {},
+) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         shape = MaterialTheme.shapes.medium,
     ) {
-        Layout(
-            content = {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val buttonMax = maxWidth * BANNER_BUTTON_SHARE
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = if (offer == null) 8.dp else 0.dp),
+            ) {
                 Text(
                     text = stringResource(R.string.message_remote_hidden),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp),
                 )
-                TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
-            },
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-            measurePolicy = BannerMeasurePolicy,
-        )
-    }
-}
-
-/** [bannerLayout] for the label and the button, with intrinsics that follow its same two paths (#1301). */
-private object BannerMeasurePolicy : MeasurePolicy {
-    private val wrappedLabelTop = 8.dp
-
-    override fun MeasureScope.measure(
-        measurables: List<Measurable>,
-        constraints: Constraints,
-    ): MeasureResult = bannerLayout(measurables[0], measurables[1], constraints, wrappedLabelTop.roundToPx())
-
-    // One line: the label and the button side by side at their natural widths.
-    override fun IntrinsicMeasureScope.maxIntrinsicWidth(
-        measurables: List<IntrinsicMeasurable>,
-        height: Int,
-    ): Int = measurables[0].maxIntrinsicWidth(height) + measurables[1].maxIntrinsicWidth(height)
-
-    // Wrapped: the label wraps to its longest word, the button is never narrowed.
-    override fun IntrinsicMeasureScope.minIntrinsicWidth(
-        measurables: List<IntrinsicMeasurable>,
-        height: Int,
-    ): Int = maxOf(measurables[0].minIntrinsicWidth(height), measurables[1].maxIntrinsicWidth(height))
-
-    override fun IntrinsicMeasureScope.minIntrinsicHeight(
-        measurables: List<IntrinsicMeasurable>,
-        width: Int,
-    ): Int =
-        bannerIntrinsicHeight(measurables[0], measurables[1], width, wrappedLabelTop.roundToPx()) { child, w ->
-            child.minIntrinsicHeight(w)
-        }
-
-    override fun IntrinsicMeasureScope.maxIntrinsicHeight(
-        measurables: List<IntrinsicMeasurable>,
-        width: Int,
-    ): Int =
-        bannerIntrinsicHeight(measurables[0], measurables[1], width, wrappedLabelTop.roundToPx()) { child, w ->
-            child.maxIntrinsicHeight(w)
-        }
-}
-
-/**
- * The banner's height at [width] on the path [bannerLayout] would take there: one line when [width] is
- * unbounded or the one-line width fits, otherwise the label over the button. [height] is the children's min or
- * max intrinsic height, matching the query.
- */
-private fun bannerIntrinsicHeight(
-    label: IntrinsicMeasurable,
-    button: IntrinsicMeasurable,
-    width: Int,
-    wrappedLabelTop: Int,
-    height: (IntrinsicMeasurable, Int) -> Int,
-): Int {
-    // As in bannerLayout, where the button is measured within the width, so it's never wider than that.
-    val buttonWidth = button.maxIntrinsicWidth(Constraints.Infinity).coerceAtMost(width)
-    val oneLineWidth = label.maxIntrinsicWidth(Constraints.Infinity) + buttonWidth
-    return if (width == Constraints.Infinity || oneLineWidth <= width) {
-        val labelWidth = if (width == Constraints.Infinity) width else width - buttonWidth
-        maxOf(height(label, labelWidth), height(button, width))
-    } else {
-        wrappedLabelTop + height(label, width) + height(button, width)
-    }
-}
-
-/**
- * The remote-images banner's label and action (#1278): on one line, the label at the start and the button at
- * the end, when both fit at their natural widths; otherwise the label takes the whole width and the button sits
- * under it at the end, as in a Material banner. A `FlowRow` put the wrapped button at the start, where the
- * button's own content padding indented its text past the label. Neither is squeezed into a narrow column at
- * large text (#995): the label is only narrowed on the one-line path, where its whole text fits.
- *
- * On the wrapped path the label starts [wrappedLabelTop] down, so it doesn't sit against the banner's top edge;
- * the button follows right under it, since its own 48 dp touch height already leaves space above its text.
- * With unbounded width (a horizontal scroll) the banner takes its one-line width, or the incoming minimum width
- * when that is wider, with the button at its end. Its intrinsics ([BannerMeasurePolicy]) follow the same two
- * paths: the max intrinsic width is the one-line width, the min intrinsic width the wrapped one (the label's
- * longest word or the whole button, whichever is wider), and the intrinsic heights are those of the path taken
- * at the given width.
- */
-private fun MeasureScope.bannerLayout(
-    label: Measurable,
-    button: Measurable,
-    constraints: Constraints,
-    wrappedLabelTop: Int,
-): MeasureResult {
-    val loose = constraints.copy(minWidth = 0, minHeight = 0)
-    val action = button.measure(loose)
-    val oneLineWidth = label.maxIntrinsicWidth(Constraints.Infinity) + action.width
-    val width = if (constraints.hasBoundedWidth) constraints.maxWidth else maxOf(oneLineWidth, constraints.minWidth)
-    val oneLine = oneLineWidth <= width
-    return if (oneLine) {
-        val text = label.measure(loose.copy(maxWidth = width - action.width))
-        val height = maxOf(text.height, action.height).coerceIn(constraints.minHeight, constraints.maxHeight)
-        layout(width, height) {
-            text.placeRelative(0, (height - text.height) / 2)
-            action.placeRelative(width - action.width, (height - action.height) / 2)
-        }
-    } else {
-        val text = label.measure(loose)
-        val actionY = wrappedLabelTop + text.height
-        val height = (actionY + action.height).coerceIn(constraints.minHeight, constraints.maxHeight)
-        layout(width, height) {
-            text.placeRelative(0, wrappedLabelTop)
-            action.placeRelative(width - action.width, actionY)
+                TextButton(onClick = onLoadRemoteImages, modifier = Modifier.widthIn(max = buttonMax)) {
+                    Text(stringResource(R.string.message_remote_load), textAlign = TextAlign.Center)
+                }
+                if (offer != null) TrustMenu(offer, onTrust)
+            }
         }
     }
 }
+
+/** The banner's menu (#555): trust the sender's address, or anyone at its domain. */
+@Composable
+private fun TrustMenu(
+    offer: ImageTrustOffer,
+    onTrust: (TrustKind) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }, modifier = Modifier.testTag(REMOTE_IMAGES_MENU)) {
+            Icon(
+                painterResource(R.drawable.ic_mc_more),
+                contentDescription = stringResource(R.string.message_images_more),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.message_images_always_address, offer.address)) },
+                onClick = {
+                    open = false
+                    onTrust(TrustKind.ADDRESS)
+                },
+            )
+            // A message from the bare domain itself offers the same value twice: one entry is enough.
+            if (!offer.domain.equals(offer.address, ignoreCase = true)) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.message_images_always_domain, offer.domain)) },
+                    onClick = {
+                        open = false
+                        onTrust(TrustKind.DOMAIN)
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** Test tag of the remote-images banner's menu button (#555). */
+internal const val REMOTE_IMAGES_MENU = "remote-images-menu"
+
+/** The most of the banner's width "Show images" takes before it wraps its text (#555 self-review). */
+private const val BANNER_BUTTON_SHARE = 0.4f
 
 /**
  * The quoted tail of a reply, folded behind "Show quoted text" (#1376) so the new text comes first. Nothing when
@@ -1058,8 +1028,11 @@ private fun PlainBody(
     SelectionContainer {
         Text(
             text = annotated,
-            style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.padding(16.dp).testTag(tag),
+            // Each paragraph takes its direction from its own first strong character, not the device's (#1344).
+            style = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Content),
+            // The full width, so a right-to-left paragraph ends at the screen's right edge, not at the longest line's
+            // (#1859 QA).
+            modifier = Modifier.fillMaxWidth().padding(16.dp).testTag(tag),
         )
     }
 }
@@ -1492,9 +1465,6 @@ internal fun labelsFit(
     }
     return total <= maxWidth
 }
-
-/** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
-private const val MAX_DIRECT_BODY = 200
 
 /** Failures where the message isn't where it was: Back comes first (#748, #979). */
 private val GONE_KINDS =

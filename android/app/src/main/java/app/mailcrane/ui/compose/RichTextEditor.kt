@@ -42,6 +42,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.components.tabMovesFocus
+import app.mailcrane.ui.text.ownDirection
 
 /** What the rich editor's toolbar does (M2-09). */
 data class RichTextActions(
@@ -177,6 +178,8 @@ internal fun RichBodyField(
         },
         enabled = enabled,
         minLines = 8,
+        // What's typed takes its direction from its own first strong character, paragraph by paragraph (#1344).
+        textStyle = ownDirection(),
         placeholder = { Text(stringResource(R.string.compose_body)) },
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         visualTransformation =

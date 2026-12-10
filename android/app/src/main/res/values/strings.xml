@@ -138,7 +138,7 @@
     <string name="message_header_to">To</string>
     <string name="message_header_cc">Cc</string>
     <string name="message_remote_hidden">Remote images are hidden</string>
-    <string name="message_remote_load">Load remote images</string>
+    <string name="message_remote_load">Show images</string>
 
     <!-- Trackers (M5-01) -->
     <plurals name="message_trackers_blocked">

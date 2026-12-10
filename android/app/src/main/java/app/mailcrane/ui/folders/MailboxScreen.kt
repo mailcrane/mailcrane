@@ -389,7 +389,8 @@ fun MailboxScreen(
                         },
                         onReply = onReply,
                         onComposeTo = onComposeTo,
-                        accountLabel = accounts.firstOrNull { it.id == accountId }?.email,
+                        accounts = accounts,
+                        foldersOf = viewModel::foldersOf,
                         onCreateRule = {
                             ruleFrom = it
                             showRules = true

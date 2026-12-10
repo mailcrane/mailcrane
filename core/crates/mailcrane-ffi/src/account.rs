@@ -473,7 +473,10 @@ async fn add_oauth_with(
     core::check_oauth_account(config, &token, options).await?;
     let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
     let id = core::save_oauth_account(&store, config, provider)?;
-    if crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, id.0).is_err() {
+    if crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, id.0)
+        .await
+        .is_err()
+    {
         let _ = store.delete_account(id);
         return Err(AddAccountError::SaveFailed);
     }
@@ -580,6 +583,7 @@ pub(crate) async fn sign_in_again_with(
     }
     let scope = Store::scope_of(db_path);
     crate::oauth::attach_with(secrets, &scope, sign_in_id, account_id)
+        .await
         .map_err(|_| AddAccountError::SaveFailed)?;
     // Removed between that check and the attach (#1416): the refresh token
     // just stored goes again. A read error keeps it: a removal in this
@@ -1553,8 +1557,10 @@ pub(crate) fn remove_account_revoking(
     // A failed removal lifts the tombstone only while the row is still
     // there: another removal (a double tap) may have deleted it meanwhile.
     let failed = || {
-        if matches!(store.get_account(id), Ok(Some(_))) {
-            cache.removal_failed(&scope, account_id);
+        match store.get_account(id) {
+            Ok(Some(_)) => cache.removal_failed(&scope, account_id),
+            Ok(None) => cache.removal_succeeded(&scope, account_id),
+            Err(_) => {}
         }
         RemoveAccountFailure::Storage
     };
@@ -1565,9 +1571,16 @@ pub(crate) fn remove_account_revoking(
     match store.delete_account(id) {
         // Its messages' opened copies go from memory (#1514): this database's, all of them,
         // as the cache doesn't know which account a message was in.
-        Ok(true) => crate::opened_cache::forget_database(&scope),
-        // Already gone: the tombstone stays.
-        Ok(false) => return Err(RemoveAccountFailure::NotFound),
+        Ok(true) => {
+            crate::opened_cache::forget_database(&scope);
+            // Nor is a refresh token kept in memory (#1827) needed any more.
+            cache.removal_succeeded(&scope, account_id);
+        }
+        // Already gone: the tombstone stays, and nothing is kept for it.
+        Ok(false) => {
+            cache.removal_succeeded(&scope, account_id);
+            return Err(RemoveAccountFailure::NotFound);
+        }
         Err(_) => return Err(failed()),
     }
     // A write that raced the first pass (a password update finishing its
@@ -1584,8 +1597,10 @@ pub(crate) fn remove_account_revoking(
 }
 
 /// The provider and refresh token to revoke for `id`: only for a provider
-/// Mailcrane knows that publishes an RFC 7009 endpoint, and only when a
-/// refresh token is stored. A failed read revokes nothing.
+/// Mailcrane knows that publishes an RFC 7009 endpoint, and only when it
+/// has a refresh token: the one kept in memory if its write failed (#1827),
+/// as the provider may already have taken back the stored one it replaced
+/// (#1872 review), otherwise the stored one. A failed read revokes nothing.
 fn to_revoke(
     store: &mailcrane_store::Store,
     secrets: &dyn SecretStore,
@@ -1594,8 +1609,15 @@ fn to_revoke(
 ) -> Option<(mailcrane_core::oauth::OAuthProvider, Secret)> {
     let stored = store.oauth_provider(id).ok().flatten()?;
     let provider = (how.provider)(&stored).filter(|p| p.revocation_endpoint.is_some())?;
-    let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(id.0);
-    let token = secrets.get(&key).ok().flatten()?;
+    let unsaved =
+        mailcrane_core::oauth::token_cache().unsaved_refresh_token(store.cache_scope(), id.0);
+    let token = match unsaved {
+        Some(token) => token,
+        None => {
+            let key = mailcrane_core::secrets::SecretKey::oauth_refresh_token(id.0);
+            secrets.get(&key).ok().flatten()?
+        }
+    };
     Some((provider, token))
 }
 

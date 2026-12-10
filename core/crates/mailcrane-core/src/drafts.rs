@@ -126,6 +126,7 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         references: parsed.references,
         rich_json: None,
         forward_of: None,
+        forward_excluded: Vec::new(),
         attachments: attachments_in(raw),
         // A plain copy: encryption stays off, as it was when it was saved.
         security: Default::default(),

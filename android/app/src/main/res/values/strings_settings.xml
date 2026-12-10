@@ -108,4 +108,13 @@
     <string name="account_page_server_new_text">Mail on this device is downloaded again from the new server. Changes not yet sent to the old server are dropped.</string>
     <!-- #1777 review: on the Signature page when the account's settings couldn't be read. -->
     <string name="account_signature_unreadable">Couldn’t read this account’s signature.</string>
+    <!-- #555: the account page's list of senders whose images load without asking. -->
+    <string name="settings_trusted_images_header">Trusted image senders</string>
+    <string name="settings_trusted_images_explain">Images from these senders load without asking, as long as their mail passes authentication.</string>
+    <string name="settings_trusted_images_empty">No trusted senders yet. On a message, open the images menu and choose “Always show images”.</string>
+    <string name="settings_trusted_images_address">This address</string>
+    <string name="settings_trusted_images_domain">Anyone at this domain</string>
+    <string name="settings_trusted_images_remove">Remove %1$s</string>
+    <string name="settings_trusted_images_unreadable">Couldn’t read the trusted senders.</string>
+    <string name="settings_trusted_images_remove_failed">Couldn’t remove %1$s.</string>
 </resources>

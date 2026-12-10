@@ -5,7 +5,9 @@
 #![cfg(test)]
 
 use mailcrane_core::attachments::{asks_before_opening, save_attachment, AttachmentError};
-use mailcrane_core::compose::{build_for_sending, prepare_reply, ComposeDraft, ReplyKind};
+use mailcrane_core::compose::{
+    build_for_sending, forward_attachments, prepare_reply, ComposeDraft, ForwardedFile, ReplyKind,
+};
 use mailcrane_mime::{build_message, parse_message, Address, OutgoingAttachment, OutgoingMessage};
 use mailcrane_store::{
     AccountId, Flags, FolderId, MessageId, NewAccount, NewFolder, NewMessageHeader, Security, Store,
@@ -386,6 +388,7 @@ fn a_plain_draft_has_no_attachments() {
         references: vec![],
         attachments: Vec::new(),
         forward_attachments_of: None,
+        forward_excluded: Vec::new(),
         rich: None,
         identity: None,
     };
@@ -484,4 +487,146 @@ fn forwarding_takes_what_the_reader_lists() {
         draft.forward_attachments_of, None,
         "signature.asc stays behind"
     );
+}
+
+/// The names of the files `draft` sends.
+fn sent_names(store: &Store, draft: &ComposeDraft) -> Vec<Option<String>> {
+    let built = build_for_sending(store, draft).expect("build");
+    parse_message(&built.raw)
+        .expect("parse")
+        .attachments
+        .into_iter()
+        .map(|a| a.filename)
+        .collect()
+}
+
+fn positions_and_names(files: &[ForwardedFile]) -> Vec<(u32, &str)> {
+    files
+        .iter()
+        .map(|f| (f.position, f.filename.as_str()))
+        .collect()
+}
+
+/// #1349: compose lists the files a forward carries, each with its position; the logo the
+/// HTML shows isn't one, and a hostile name comes cleaned.
+#[test]
+fn a_forward_lists_its_files_by_position() {
+    let (store, _, folder) = setup();
+    let id = stored(&store, folder, &mime_fixture("forward-four-files.eml"));
+    let files = forward_attachments(&store, id, &[])
+        .expect("list")
+        .expect("downloaded");
+    assert_eq!(
+        positions_and_names(&files),
+        [
+            (0, "report.pdf"),
+            (1, "notes.txt"),
+            (2, "notes.txt"),
+            (3, "invoicefdp.exe"),
+        ]
+    );
+    assert_eq!(files[0].mime_type, "application/pdf");
+    assert_eq!(files[0].size, b"%PDF-1.7 report".len() as u64);
+    assert_eq!(files[1].size, b"first notes".len() as u64);
+}
+
+/// #1349: a removed file stays behind, named by position, so of two files with one name only
+/// the removed one goes; a position past the end changes nothing.
+#[test]
+fn a_removed_forwarded_file_is_not_sent() {
+    let (store, _, folder) = setup();
+    let id = stored(&store, folder, &mime_fixture("forward-four-files.eml"));
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    draft.to = vec!["carol@example.com".into()];
+    assert_eq!(sent_names(&store, &draft).len(), 4);
+
+    draft.forward_excluded = vec![1, 3, 99];
+    let built = build_for_sending(&store, &draft).expect("build");
+    let sent: Vec<(Option<String>, Vec<u8>)> = mailcrane_mime::attachments_of(&built.raw)
+        .expect("parse")
+        .into_iter()
+        .map(|a| (a.filename, a.bytes))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (Some("report.pdf".into()), b"%PDF-1.7 report".to_vec()),
+            (Some("notes.txt".into()), b"second notes".to_vec()),
+        ]
+    );
+
+    draft.forward_excluded = vec![0, 1, 2, 3];
+    assert!(sent_names(&store, &draft).is_empty());
+}
+
+/// #1349: a forwarded file the user attached again is listed once, as theirs; when they remove
+/// their copy it is listed as forwarded again, so it never goes out unseen.
+#[test]
+fn a_file_the_user_attached_again_is_listed_once() {
+    let (store, _, folder) = setup();
+    let id = stored(&store, folder, &mime_fixture("forward-four-files.eml"));
+    let own = OutgoingAttachment {
+        filename: "my report.pdf".into(),
+        mime_type: "application/pdf".into(),
+        bytes: b"%PDF-1.7 report".to_vec(),
+    };
+    let files = forward_attachments(&store, id, std::slice::from_ref(&own))
+        .expect("list")
+        .expect("downloaded");
+    assert_eq!(
+        positions_and_names(&files),
+        [(1, "notes.txt"), (2, "notes.txt"), (3, "invoicefdp.exe")]
+    );
+    let files = forward_attachments(&store, id, &[])
+        .expect("list")
+        .expect("downloaded");
+    assert_eq!(files[0].position, 0);
+
+    // Sent with theirs, it goes once, under their name.
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    draft.to = vec!["carol@example.com".into()];
+    draft.attachments.push(own);
+    draft.forward_excluded = vec![1, 2, 3];
+    assert_eq!(sent_names(&store, &draft), [Some("my report.pdf".into())]);
+}
+
+/// #1349: an original that's gone lists nothing and the forward still sends; one whose body
+/// isn't downloaded lists `None`, for compose's "will be included" line.
+#[test]
+fn a_gone_or_unread_original_lists_no_chips() {
+    let (store, _, folder) = setup();
+    let id = stored(&store, folder, &mime_fixture("forward-four-files.eml"));
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    draft.to = vec!["carol@example.com".into()];
+    store.delete_message_row(id).expect("delete");
+    assert_eq!(
+        forward_attachments(&store, id, &[]).expect("list"),
+        Some(Vec::new())
+    );
+    assert!(sent_names(&store, &draft).is_empty());
+
+    let id = store
+        .upsert_message_header(&NewMessageHeader {
+            folder_id: folder,
+            uid: 2,
+            message_id_header: Some("unread@example.net".into()),
+            in_reply_to: None,
+            references_json: "[]".into(),
+            thread_id: None,
+            subject: "Files".into(),
+            from_name: None,
+            from_addr: Some("bob@example.net".into()),
+            to_json: "[]".into(),
+            cc_json: "[]".into(),
+            date: 1_000,
+            internal_date: 1_000,
+            size: 10,
+            flags: Flags::default(),
+            keywords_json: "[]".into(),
+            has_attachments: true,
+            snippet: String::new(),
+            attachment_names: None,
+        })
+        .expect("header");
+    assert_eq!(forward_attachments(&store, id, &[]).expect("list"), None);
 }
