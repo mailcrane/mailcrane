@@ -77,3 +77,30 @@ fn a_signed_out_scope_is_kept_until_the_account_signs_in_again() -> R {
     assert!(!store.set_sign_in_needed(id, SignInScope::Rules, SignInMethod::OAuth, 500)?);
     Ok(())
 }
+
+#[test]
+fn a_rejection_read_before_signing_in_again_isnt_recorded() -> R {
+    // #1820: a rejection of a credential read before the account signed in
+    // again (`clear_sign_in_needed`, from any connection to the database)
+    // is of the credential the sign-in replaced.
+    use mailcrane_store::{SignInMethod, SignInScope};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mail.db");
+    let store = Store::open(&path)?;
+    let id = store.insert_account(&account("ann@example.org"))?;
+    let before = store.sign_in_epoch(id);
+    Store::open(&path)?.clear_sign_in_needed(id)?;
+    let (scope, method) = (SignInScope::Receiving, SignInMethod::OAuth);
+    assert!(!store.set_sign_in_needed_since(id, scope, method, 100, before)?);
+    assert!(store.sign_in_needed(id)?.is_empty());
+    let after = store.sign_in_epoch(id);
+    assert_ne!(before, after);
+    assert!(store.set_sign_in_needed_since(id, scope, method, 200, after)?);
+    assert!(store.needs_sign_in_for(id, scope)?);
+    // Putting sign-outs back after a failed change isn't a sign-in (#1872
+    // review): a rejection of the unchanged credential is still recorded.
+    store.clear_sign_in_needed_unchanged(id)?;
+    assert_eq!(store.sign_in_epoch(id), after);
+    assert!(store.set_sign_in_needed_since(id, scope, method, 300, after)?);
+    Ok(())
+}

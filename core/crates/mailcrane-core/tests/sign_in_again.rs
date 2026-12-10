@@ -241,3 +241,84 @@ fn a_signed_out_account_is_never_logged_in_on_the_pool_path_either() {
         Some(SyncErrorKind::SignInAgain)
     );
 }
+
+/// A secret store that runs `on_get` once, on the first read of the
+/// account's refresh token: the moment a request has read its credential.
+struct SignInAfterRead {
+    inner: MemorySecretStore,
+    on_get: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl SecretStore for SignInAfterRead {
+    fn put(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+    ) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.put(key, value)
+    }
+
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, mailcrane_core::secrets::SecretError> {
+        let read = self.inner.get(key);
+        let on_get = self.on_get.lock().expect("lock").take();
+        if let Some(on_get) = on_get {
+            on_get();
+        }
+        read
+    }
+
+    fn delete(&self, key: &SecretKey) -> Result<(), mailcrane_core::secrets::SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// #1820: a login that read the account's credential before the user signed
+/// in again, and is rejected after, doesn't sign the account out again: the
+/// rejection was of the credential the sign-in replaced.
+#[tokio::test]
+async fn a_rejection_of_a_credential_read_before_signing_in_again_isnt_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mail.db");
+    let store = Store::open(&path).expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Ann".into(),
+            email: "ann@example.org".into(),
+            imap_host: "imap.invalid".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "smtp.invalid".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "ann@example.org".into(),
+        })
+        .expect("account");
+    store
+        .set_oauth_provider(account, Some("google"))
+        .expect("provider");
+    // The login reads its credential (none left: refused), then the user
+    // signs in again, from another connection as the app does, before the
+    // login's rejection is recorded.
+    let signing_in = path.clone();
+    let secrets = SignInAfterRead {
+        inner: MemorySecretStore::new(),
+        on_get: std::sync::Mutex::new(Some(Box::new(move || {
+            Store::open(&signing_in)
+                .expect("store")
+                .clear_sign_in_needed(account)
+                .expect("signed in again");
+        }))),
+    };
+    let result = stored::connect(&store, &secrets, account, None).await;
+    // Nor is the app told to sign in again (#1872 review): a passing
+    // failure, as the next login sends the new credential.
+    assert_eq!(result.err(), Some(SyncErrorKind::Network));
+    assert!(
+        store.sign_in_needed(account).expect("read").is_empty(),
+        "the sign-in that came after the read stands"
+    );
+    // A rejection of a credential read after the sign-in is recorded.
+    let result = stored::connect(&store, &secrets, account, None).await;
+    assert_eq!(result.err(), Some(SyncErrorKind::SignInAgain));
+    assert!(!store.sign_in_needed(account).expect("read").is_empty());
+}
