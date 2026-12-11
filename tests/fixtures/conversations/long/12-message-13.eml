@@ -1,0 +1,33 @@
+From: Bob Example <bob@example.com>
+To: Test <test@example.org>
+Subject: Re: Long thread for scrolling back
+Date: Tue, 01 Dec 2026 11:15:00 +0000
+Message-ID: <thread-long-13@example.org>
+In-Reply-To: <thread-long-12@example.org>
+References: <thread-long-1@example.org> <thread-long-2@example.org> <thread-long-3@example.org> <thread-long-4@example.org> <thread-long-5@example.org> <thread-long-6@example.org> <thread-long-7@example.org> <thread-long-8@example.org> <thread-long-9@example.org> <thread-long-10@example.org> <thread-long-11@example.org> <thread-long-12@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="rel"; type="text/html"
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Message 13 of 24. One inline picture, 260 pixels tall.</p>
+<p><img src="cid:inline-13@example.org" alt="Picture 1"></p>
+<p>Expected: the pictures show (they are part of the message, not remote), and the card fits them.</p></body></html>
+--rel
+Content-Type: image/png; name="picture-1.png"
+Content-Disposition: inline; filename="picture-1.png"
+Content-ID: <inline-13@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAPAAAAEECAIAAACZQy5+AAAB+0lEQVR42u3SAQ0AAAjDsAtDCeqQ
+io+nSRUsy9xCjUiAocHQYGgwNIYGQ4OhwdBgaAwNhgZDg6HB0BgaDA2GBkODoTE0GBoMDYYGQ2No
+MDQYGgwNhsbQYGgwNBgaDI2hwdBgaDA0hgZDg6HB0GBoDA2GBkODocHQGBoMDYYGQ4OhMTQYGgwN
+hgZDY2gwNBgaDA2GxtBgaDA0GBoMjaHB0GBoMDQYGkODocHQYGgMDYYGQ4OhwdAYGgwNhgZDg6Ex
+NBgaDA2GBkNjaDA0GBoMDYbG0GBoMDQYGgyNocHQYGgwNBgaQ4OhwdBgaAytAoYGQ4OhwdAYGgwN
+hgZDg6ExNBgaDA2GBkNjaDA0GBoMDYbG0GBoMDQYGgyNocHQYGgwNBgaQ4OhwdBgaDA0hgZDg6HB
+0BgaDA2GBkODoTE0GBoMDYYGQ2NoMDQYGgwNhsbQYGgwNBgaDI2hwdBgaDA0GBpDg6HB0GBoMDSG
+BkODocHQGFoFDA2GBkODoTE0GBoMDYYGQ2NoMDQYGgwNhsbQYGgwNBgaDI2hwdBgaDA0GBpDg6HB
+0GBoMDSGBkODocHQYGgMDYYGQ4OhMTQYGgwNhgZDY2gwNBgaDA2GxtBgaDA0GBoMjaHB0GBoMDQY
+GkODocHQYGgwNIYGQ4OhwdBgaAwNhgZDg6ExtAQ0eZvKO8oBW1CPAAAAAElFTkSuQmCC
+--rel--

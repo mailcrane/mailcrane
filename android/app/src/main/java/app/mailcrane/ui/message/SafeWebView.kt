@@ -1,11 +1,15 @@
 package app.mailcrane.ui.message
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
@@ -13,6 +17,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
@@ -27,12 +32,26 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.requireLayoutCoordinates
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.relocation.BringIntoViewModifierNode
+import androidx.compose.ui.relocation.bringIntoView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
@@ -71,6 +90,7 @@ fun SafeWebView(
     onOpenLink: (Uri) -> Unit,
     modifier: Modifier = Modifier,
     darken: Boolean = false,
+    pageLoad: Int = 0,
 ) {
     val fontScale = LocalDensity.current.fontScale
     val currentInlinePart by rememberUpdatedState(inlinePart)
@@ -100,21 +120,97 @@ fun SafeWebView(
     }
     // New HTML loads into the same view (the `tag` check below); only a dead renderer makes a new one.
     key(generation) {
+        // The web view takes its page's height itself (#1612 QA, root fix): it's measured WRAP_CONTENT, never at a
+        // fixed height, so Chromium lays the page out against a zero-height viewport (a `100vh` or `height: 100%`
+        // page can't grow with the view) and measures it at its content's height, which can shrink as well as grow.
+        // When that changes, its requestLayout reaches Compose, which measures the row again. The last height is
+        // saved only as a placeholder: a card scrolled away and back, or loaded again, starts at the height it had
+        // instead of growing under the rows below it, until its page is drawn (#1612 QA). A new document, or a new
+        // width or text size (a rotation), has none.
+        val width = LocalConfiguration.current.screenWidthDp
+        // The key, not only the inputs: a saved value comes back after the activity is recreated whatever its inputs
+        // (#1612 self-review), so a rotation would bring the portrait height back as the landscape card's.
+        val lastHeight =
+            rememberSaveable(html, width, fontScale, key = "webHeight:$width:$fontScale:${html.hashCode()}") {
+                mutableIntStateOf(0)
+            }
+        val placeholder = remember(html, width, fontScale) { mutableIntStateOf(0) }
+        // The height the view last laid itself out at. Compose reads it when it measures the row, so a page that grows
+        // or shrinks resizes the row even when the view system lays the web view out on its own and its requestLayout
+        // never reaches Compose (#1612 QA: on vm1 a card stayed 801 px while its page was 6061, and a drag past those
+        // 801 px dropped it off the list).
+        val laidOut = remember(html, width, fontScale) { mutableIntStateOf(0) }
+        // True while the view settles after it's attached (#1612 QA, the jump on row 17): a view the list attaches
+        // again first lays its page out at the zoomed-out overview scale (33815 px, then 135261, for a 6061 px page),
+        // and a row that took those heights, as the list's anchor, shrank by ~128k px and threw the list 11 rows on.
+        var settling by remember(html, width, fontScale) { mutableStateOf(false) }
+        val onHeight by rememberUpdatedState { px: Int ->
+            laidOut.intValue = px
+            // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
+            // page is drawn comes back at its whole height, not that partial one (#1612 self-review).
+            if (px >= placeholder.intValue) {
+                lastHeight.intValue = px
+                placeholder.intValue = 0
+            }
+        }
+        val onPageShown by rememberUpdatedState { placeholder.intValue = 0 }
+        val onSettling by rememberUpdatedState { now: Boolean -> settling = now }
         AndroidView(
-            modifier = modifier,
+            modifier =
+                modifier.scrolledOnlyByHand().heldOrAtLeast(
+                    // While it settles after being attached: exactly the height it had, its first layouts cut off.
+                    held = { if (settling) placeholder.intValue.takeIf { it > 0 } ?: lastHeight.intValue else 0 },
+                    // Otherwise at least that height while its page loads again, and at least its last layout's.
+                    minHeight = { maxOf(placeholder.intValue, laidOut.intValue) },
+                ),
             factory = { context ->
-                WebView(context).apply {
+                MessageWebView(context, onSettling = { onSettling(it) }, onDrawn = { onPageShown() }) {
+                    onHeight(it)
+                }.apply {
                     fitToWidth(this)
                     layoutParams =
                         ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     // Mail is designed for a white page, whatever the app theme.
                     setBackgroundColor(Color.WHITE)
                     webViewClient =
-                        SafeWebViewClient(
+                        object : SafeWebViewClient(
                             inlinePart = { currentInlinePart(it) },
                             onOpenLink = { currentOpenLink(it) },
                             onRenderGone = { _, crashed -> onGone(crashed) },
-                        )
+                        ) {
+                            // The document whose load last started: a load that finishes after a newer one started
+                            // (a page load the view model asked for) isn't taken for the newer page (#1612
+                            // self-review).
+                            private var started: Any? = null
+
+                            override fun onPageStarted(
+                                view: WebView,
+                                url: String?,
+                                favicon: Bitmap?,
+                            ) {
+                                super.onPageStarted(view, url, favicon)
+                                started = view.tag
+                            }
+
+                            override fun onPageFinished(
+                                view: WebView,
+                                url: String?,
+                            ) {
+                                super.onPageFinished(view, url)
+                                // Once the finished page is drawn (its pictures loaded), the view's own height is
+                                // the page's: the placeholder goes, even if the page is now shorter.
+                                val document = started
+                                if (document != view.tag) return
+                                view.postVisualStateCallback(
+                                    0,
+                                    object : WebView.VisualStateCallback() {
+                                        override fun onComplete(requestId: Long) {
+                                            if (view.tag == document) (view as? MessageWebView)?.pageDrawn()
+                                        }
+                                    },
+                                )
+                            }
+                        }
                 }
             },
             update = { view ->
@@ -126,8 +222,20 @@ fun SafeWebView(
                 }
                 view.setBackgroundColor(if (darken) Color.TRANSPARENT else Color.WHITE)
                 (view.webViewClient as? SafeWebViewClient)?.allowRemote = allowRemote
-                if (view.tag != html) {
-                    view.tag = html
+                // A page load the view model asks for (images refused while the message was closed, #1612 QA)
+                // loads the same HTML again, at the height it had.
+                val document = html to pageLoad
+                if (view.tag != document) {
+                    view.tag = document
+                    // The same document, back on screen in a new view or loaded again, holds the height it had
+                    // until it's drawn; a new one has none (0).
+                    placeholder.intValue = lastHeight.intValue
+                    // Held at that height until its page is drawn, however long it loads (#1612 QA, 6699db5: a page
+                    // loading for more than the settle time came out of it before its zoomed-out layouts).
+                    if (lastHeight.intValue > 0) (view as? MessageWebView)?.loadingAtKnownHeight()
+                    // A new document (nothing saved for it yet) has its height told at the next layout, even if it
+                    // takes the old page's (#1612 self-review). The same one loaded again keeps its placeholder.
+                    if (lastHeight.intValue == 0) view.reportAgain()
                     // No base URL: the page has an opaque origin and nothing to resolve relative URLs against.
                     view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                 }
@@ -167,6 +275,294 @@ private fun RenderGoneNotice(
                 Text(stringResource(R.string.message_list_retry))
             }
         }
+    }
+}
+
+/**
+ * Keeps the list around a message from scrolling when its page asks for part of itself to be shown (#1612 QA): a
+ * web view (Chromium, or its accessibility tree once a service such as uiautomator reads it) asks for a rectangle on
+ * screen, and Compose scrolls the conversation or the reader to it, so one slow drag on a tall card skipped the rest
+ * of it. In touch mode the list moves by the user's hand only. With touch exploration on (TalkBack), another
+ * accessibility service the user turned on (Switch Access, Voice Access: #1612 review), or a keyboard moving focus
+ * (not in touch mode), the request still scrolls, so the link focus moves to comes on screen.
+ */
+private fun Modifier.scrolledOnlyByHand(): Modifier = this then ScrolledOnlyByHandElement
+
+private data object ScrolledOnlyByHandElement : ModifierNodeElement<ScrolledOnlyByHandNode>() {
+    override fun create() = ScrolledOnlyByHandNode()
+
+    override fun update(node: ScrolledOnlyByHandNode) = Unit
+}
+
+private class ScrolledOnlyByHandNode :
+    Modifier.Node(),
+    BringIntoViewModifierNode,
+    CompositionLocalConsumerModifierNode {
+    override suspend fun bringIntoView(
+        childCoordinates: LayoutCoordinates,
+        boundsProvider: () -> Rect?,
+    ) {
+        val accessibility = currentValueOf(LocalContext).getSystemService(AccessibilityManager::class.java)
+        if (currentValueOf(LocalView).isInTouchMode && !movesFocus(accessibility)) return
+        val mine = requireLayoutCoordinates()
+        bringIntoView {
+            boundsProvider()?.let { Rect(mine.localPositionOf(childCoordinates, it.topLeft), it.size) }
+        }
+    }
+}
+
+/**
+ * True when a service may move focus to part of a page: touch exploration, or any accessibility service the user turned
+ * on. A test's UiAutomation (uiautomator) has no installed service behind it (no resolve info), so it doesn't count:
+ * it reads the page's accessibility tree, which is what made the page ask to be shown in the first place.
+ */
+private fun movesFocus(accessibility: AccessibilityManager?): Boolean =
+    accessibility != null &&
+        (
+            accessibility.isTouchExplorationEnabled ||
+                accessibility.isEnabled &&
+                accessibility
+                    .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                    .any { it.resolveInfo != null }
+        )
+
+/**
+ * Exactly [held] px tall while that is above 0, the view clipped to it whatever height it lays itself out at (#1612
+ * QA); otherwise at least [minHeight] px (while above 0), and as it measures. Always within the incoming constraints.
+ */
+private fun Modifier.heldOrAtLeast(
+    held: () -> Int,
+    minHeight: () -> Int,
+): Modifier =
+    clipToBounds().layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        val hold = held()
+        val height =
+            if (hold > 0) {
+                hold.coerceIn(constraints.minHeight, constraints.maxHeight)
+            } else {
+                maxOf(placeable.height, minHeight().coerceIn(constraints.minHeight, constraints.maxHeight))
+            }
+        layout(placeable.width, height) { placeable.place(0, 0) }
+    }
+
+/**
+ * A message web view that tells [onHeight] its height whenever a layout gives it a new one (#1612 QA): measured
+ * WRAP_CONTENT, that is its page's content height. Once attached it settles first: until its layouts have stopped
+ * changing its height for [SETTLE_MS], it tells none of them, and [onSettling] says so. A view attached again lays
+ * its page out at the zoomed-out overview scale before its own (#1612 QA: 33815 px, then 135261, for a 6061 px page),
+ * all within ~80 ms.
+ */
+internal class MessageWebView(
+    context: Context,
+    private val onSettling: (Boolean) -> Unit = {},
+    private val onDrawn: () -> Unit = {},
+    private val onHeight: (Int) -> Unit,
+) : WebView(context) {
+    /** The height last told to onHeight, in px. */
+    private var reported = 0
+
+    /** The height of the last layout, told or not, in px. */
+    private var latest = 0
+
+    private var settling = false
+
+    /**
+     * True from a load at a height the card already had until that page is drawn (#1612 QA, 6699db5): it settles
+     * only after that, since the page's zoomed-out layouts come once it loads, which can take longer than [SETTLE_MS].
+     */
+    private var awaitingDraw = false
+
+    /**
+     * True once the view is laid out at a width since it was attached (#1612 QA, d1531fe). The list composes and
+     * measures a card ahead of time (prefetch) without laying it out: its settle timers start only once it's on screen,
+     * so its zoomed-out layouts there are still held, however long it waited.
+     */
+    private var placed = false
+
+    private val settled: Runnable =
+        Runnable {
+            removeCallbacks(settleDeadline)
+            settling = false
+            onSettling(false)
+            if (latest > 0 && latest != reported) {
+                reported = latest
+                onHeight(latest)
+            }
+        }
+
+    /** A page that never stops changing height (pictures one after another) settles anyway (#1612 self-review). */
+    private val settleDeadline: Runnable =
+        Runnable {
+            if (awaitingDraw) {
+                // Never drawn in time: it settles as an attached view does, not on whatever its last layout was.
+                awaitingDraw = false
+                if (settling) {
+                    postDelayed(settled, SETTLE_MS)
+                    postDelayed(settleDeadline, SETTLE_MAX_MS)
+                }
+            } else if (settling) {
+                settled.run()
+            }
+        }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // Laid out again even at an unchanged size, so [placed] is set once it's on screen and the timers start.
+        requestLayout()
+        startSettling()
+    }
+
+    /** Its page loads again at the height the card had: it settles only once that page is drawn ([pageDrawn]). */
+    fun loadingAtKnownHeight() {
+        awaitingDraw = true
+        if (isAttachedToWindow) startSettling()
+    }
+
+    /** The page loaded last is drawn: [onDrawn] is told, and a view waiting for it starts to settle once placed. */
+    fun pageDrawn() {
+        onDrawn()
+        if (!awaitingDraw) return
+        awaitingDraw = false
+        if (settling && placed) {
+            removeCallbacks(settled)
+            removeCallbacks(settleDeadline)
+            postDelayed(settled, SETTLE_MS)
+            postDelayed(settleDeadline, SETTLE_MAX_MS)
+        }
+    }
+
+    private fun startSettling() {
+        settling = true
+        onSettling(true)
+        removeCallbacks(settled)
+        removeCallbacks(settleDeadline)
+        if (placed) startTimers()
+    }
+
+    private fun startTimers() {
+        if (awaitingDraw) {
+            // A page that's never drawn (a stuck renderer) doesn't hold the card for ever.
+            postDelayed(settleDeadline, DRAW_MAX_MS)
+        } else {
+            postDelayed(settled, SETTLE_MS)
+            postDelayed(settleDeadline, SETTLE_MAX_MS)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        placed = false
+        removeCallbacks(settled)
+        removeCallbacks(settleDeadline)
+        // Not held while detached (#1612 self-review): attached again, it settles again.
+        if (settling) {
+            settling = false
+            onSettling(false)
+        }
+        super.onDetachedFromWindow()
+    }
+
+    /** Settles again as a view the list attaches again does, its page already loaded (#1612 QA, the jump). */
+    @VisibleForTesting
+    internal fun attachedAgainForTest() = onAttachedToWindow()
+
+    /**
+     * As a card the list composed and measured ahead of time (prefetch): attached, its layouts not yet on screen, until
+     * this is set back to false. Robolectric lays out every attached view, so a test can't leave one unplaced.
+     */
+    @VisibleForTesting
+    internal var offScreenForTest = false
+        set(value) {
+            field = value
+            if (value) placed = false
+        }
+
+    /** Changes the stand-in page height with no layout at all (#1612 self-review): only something else lays it out. */
+    @VisibleForTesting
+    internal fun pageHeightUnseenForTest(px: Int) {
+        stand = px
+    }
+
+    /**
+     * Stands in for the renderer's content height in a test (Robolectric has none); -1 measures as a web view does.
+     * Setting it lays the view out again, as the renderer does when its page's height changes.
+     */
+    @VisibleForTesting
+    internal var contentHeightForTest
+        get() = stand
+        set(value) {
+            stand = value
+            requestLayout()
+        }
+    private var stand = -1
+
+    /**
+     * Lays the view out at a page of [px] by itself, with no requestLayout (#1612 QA): as on a device, where the view
+     * system measured and laid out a web view whose page grew and Compose was never told.
+     */
+    @VisibleForTesting
+    internal fun layOutByItselfForTest(px: Int) {
+        stand = px
+        val across = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY)
+        measure(across, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        layout(left, top, right, top + measuredHeight)
+    }
+
+    /** The next layout tells [onHeight] its height, even if unchanged (a new document of the same height). */
+    fun reportAgain() {
+        reported = 0
+        requestLayout()
+    }
+
+    override fun onMeasure(
+        widthMeasureSpec: Int,
+        heightMeasureSpec: Int,
+    ) {
+        val stand = stand
+        if (stand < 0) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        } else {
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), resolveSize(stand, heightMeasureSpec))
+        }
+    }
+
+    override fun onLayout(
+        changed: Boolean,
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int,
+    ) {
+        super.onLayout(changed, l, t, r, b)
+        if (!placed && r - l > 0 && !offScreenForTest) {
+            placed = true
+            if (settling) startTimers()
+        }
+        val height = b - t
+        if (height <= 0) return
+        val moved = height != latest
+        latest = height
+        if (settling) {
+            // Still changing: settles that long after this layout instead (once its page is drawn).
+            if (moved && !awaitingDraw) {
+                removeCallbacks(settled)
+                postDelayed(settled, SETTLE_MS)
+            }
+        } else if (height != reported) {
+            reported = height
+            onHeight(height)
+        }
+    }
+
+    companion object {
+        /** How long a view's layouts must leave its height alone before it counts as settled, in ms. */
+        const val SETTLE_MS = 250L
+
+        /** The longest a view settles after it's attached, however often its height changes, in ms. */
+        const val SETTLE_MAX_MS = 1_000L
+
+        /** The longest a view waits for a page loading at a known height to be drawn before it settles, in ms. */
+        const val DRAW_MAX_MS = 5_000L
     }
 }
 

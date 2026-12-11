@@ -1,0 +1,13 @@
+From: Ann Example <ann@example.org>
+To: Test <test@example.org>
+Subject: Re: Long thread for scrolling back
+Date: Tue, 01 Dec 2026 09:30:00 +0000
+Message-ID: <thread-long-6@example.org>
+In-Reply-To: <thread-long-5@example.org>
+References: <thread-long-1@example.org> <thread-long-2@example.org> <thread-long-3@example.org> <thread-long-4@example.org> <thread-long-5@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Message 6 of 24. A short reply.
+
+Expected: a short card in the "Long thread for scrolling back" conversation.

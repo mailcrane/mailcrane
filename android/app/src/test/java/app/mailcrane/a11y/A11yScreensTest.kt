@@ -603,7 +603,6 @@ class A11yScreensTest {
                 title = "Train times for the trip",
                 messages = listOf(conversationMessage(1, "Frank Example"), conversationMessage(2, "Tess Example")),
                 onBack = {},
-                onOpenMessage = {},
             )
         }
 }
