@@ -2012,7 +2012,13 @@ class ComposeViewModelTest {
         vm.onBodyChange("Thanks!\n\n" + vm.state.value.body)
         vm.start(2, session = 2)
         // The reply's own account is the fake message's; what matters is that the typing is kept.
-        assertTrue("the typing is kept: ${core.saves}", core.saves.single().second.bodyText.startsWith("Thanks!"))
+        assertTrue(
+            "the typing is kept: ${core.saves}",
+            core.saves
+                .single()
+                .second.bodyText
+                .startsWith("Thanks!"),
+        )
         assertEquals("", vm.state.value.body)
     }
 
