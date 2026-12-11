@@ -360,6 +360,9 @@ class ComposeViewModel
         private var startedSession: Long? = null
         private var closedSession: Long? = null
 
+        /** Moved on by [reset], so an account list read for the message closed doesn't pick the next one's sender. */
+        private var startGeneration = 0L
+
         /**
          * Opens the screen for [accountId]. Keeps what is already typed (e.g. after rotation) and only
          * picks the sender if none is picked yet. [session] names one opening of the screen: a start for the
@@ -403,6 +406,7 @@ class ComposeViewModel
                     addSignature(accountId, pickDefault = true)
                 }
             }
+            val generation = startGeneration
             viewModelScope.launch {
                 val accounts =
                     try {
@@ -413,6 +417,8 @@ class ComposeViewModel
                         // Only hides the From picker (#792): the draft keeps its account.
                         emptyList()
                     }
+                // Arrived after the message closed (#1981 self-review): its fallback would be the next one's From.
+                if (generation != startGeneration) return@launch
                 val before = _state.value.fromAccountId
                 // A reply, forward or draft keeps its own account even if it can't send: it says why, and the
                 // picker offers the others, rather than moving it silently (a forward's attachments and the
@@ -1498,6 +1504,7 @@ class ComposeViewModel
         /** Clears the message once the screen has handled [ComposeUiState.result], ready for the next one. */
         fun reset() {
             closedSession = startedSession
+            startGeneration++
             // A load still running belongs to the old message (#435): stop it, and its end mustn't unlock anything.
             loadJob?.cancel()
             loadGeneration++

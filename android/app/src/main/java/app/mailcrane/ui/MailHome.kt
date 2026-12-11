@@ -84,9 +84,10 @@ fun MailHome(
     var prefill by rememberSaveable { mutableStateOf<ComposePrefill?>(null) }
     // A new one for each opening of Compose (#1981): the closing screen, its arguments cleared as it fades out,
     // can't start the next message, and a Compose opened during that fade starts afresh.
-    var composeSession by rememberSaveable { mutableLongStateOf(0L) }
+    // Counted on from a random start: never the last id again, nor, likely, one a longer-lived Compose closed.
+    var composeSession by rememberSaveable { mutableLongStateOf(Random.nextLong()) }
     val openCompose = {
-        composeSession = Random.nextLong()
+        composeSession++
         composing = true
     }
     var notice by rememberSaveable { mutableStateOf<String?>(null) }

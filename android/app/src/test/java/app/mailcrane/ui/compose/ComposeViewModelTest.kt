@@ -66,7 +66,13 @@ class ComposeViewModelTest {
         var sent: ComposeDraft? = null
         var outcome: suspend () -> SendResult = { SendResult(emptyList()) }
 
-        override suspend fun listAccounts() = accounts
+        /** While set, the account list waits for it (#1981 self-review). */
+        var accountsGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun listAccounts(): List<AccountSummary> {
+            accountsGate?.await()
+            return accounts
+        }
 
         var contacts: List<ContactSuggestion> = emptyList()
 
@@ -1266,6 +1272,24 @@ class ComposeViewModelTest {
         assertEquals("the next message starts From the account on screen", 1L, vm.state.value.fromAccountId)
         vm.start(1, session = 2)
         assertEquals("starting it again (rotation) keeps it", 1L, vm.state.value.fromAccountId)
+    }
+
+    @Test
+    fun anAccountListArrivingAfterTheCloseLeavesNoSenderForTheNextOne() {
+        // #1981 self-review: Compose closed before its account list arrived, and the late list then picked the first
+        // account that can send for the next message, which kept it.
+        val ann = AccountSummary(1, "ann@example.org", "Ann")
+        val core = FakeCore(accounts = listOf(ann, AccountSummary(3, "bea@example.org", "Bea")))
+        val gate = CompletableDeferred<Unit>()
+        core.accountsGate = gate
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(3, session = 1)
+        vm.reset()
+        gate.complete(Unit)
+        assertNull("the closed message's list picks no sender", vm.state.value.fromAccountId)
+        core.accountsGate = null
+        vm.start(3, session = 2)
+        assertEquals(3L, vm.state.value.fromAccountId)
     }
 
     @Test
