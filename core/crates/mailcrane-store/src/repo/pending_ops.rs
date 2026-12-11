@@ -210,6 +210,13 @@ pub struct QueuedOps {
 /// copies of the same Message-ID, such as Gmail's All Mail or a Sent copy,
 /// can still be moved. The apps ask the same question to disable those
 /// actions (#504). Snoozed is matched by `snoozed_folder_sql!`, mailcrane-core's rule (#653).
+///
+/// Before the move back starts (step 0), the copy in Snoozed is locked too
+/// (#1840): it is the row the wake's destination lists until the move lands
+/// (`woken_rows`), and a move of it queued from that list would compete with
+/// the wake's own. So is a copy in Snoozed that a queued move is taking out
+/// of it, which the destination also lists (a wake on an account with no
+/// snooze replay, #1918): a second move of it would cross the first.
 fn waking_copy(
     conn: &rusqlite::Connection,
     message: MessageId,
@@ -221,11 +228,17 @@ fn waking_copy(
              ON msg.message_id_header = s.message_id_header \
              JOIN folders f ON f.id = msg.folder_id \
              WHERE msg.id = ?1 AND s.account_id = ?2 AND f.account_id = ?2 \
-             AND s.state = 'to_wake' AND s.step > 0 AND (f.id = ",
+             AND s.state = 'to_wake' AND ((s.step > 0 AND f.id = ",
             wake_destination_sql!(),
-            " OR ",
+            ") OR ",
             snoozed_folder_sql!(),
-            "))"
+            ")) OR EXISTS (SELECT 1 FROM messages msg \
+             JOIN folders f ON f.id = msg.folder_id \
+             JOIN pending_op_messages pm ON pm.message_id = msg.id AND pm.uid = msg.uid \
+             JOIN pending_ops o ON o.id = pm.op_id AND o.folder_id = msg.folder_id \
+             WHERE msg.id = ?1 AND f.account_id = ?2 AND o.kind = 'move' AND ",
+            snoozed_folder_sql!(),
+            ")"
         ),
         params![message.0, account.0],
         |r| r.get(0),
@@ -440,16 +453,20 @@ const WAITS_FOR_SIGN_IN: &str = concat!("NOT (", signed_in!(), ") AND (", server
 ///   synced moves alone (M3-04).
 macro_rules! server_work {
     () => {
-        "EXISTS (SELECT 1 FROM pending_ops p WHERE p.account_id = a.id) \
-         OR (a.local_only = 0 AND EXISTS (SELECT 1 FROM moved_into_unsynced u \
-             JOIN folders f ON f.id = u.folder_id WHERE f.account_id = a.id)) \
-         OR (a.local_only = 0 AND a.protocol = 'imap' AND ( \
-             EXISTS (SELECT 1 FROM snoozes s \
-                 WHERE s.account_id = a.id AND s.state <> 'snoozed') \
-             OR EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = a.id \
-                 AND o.state = 'sent' AND o.sent_copy = 'pending') \
-             OR EXISTS (SELECT 1 FROM drafts d \
-                 WHERE d.account_id = a.id AND d.dirty <> 0)))"
+        concat!(
+            "EXISTS (SELECT 1 FROM pending_ops p WHERE p.account_id = a.id) \
+             OR (a.local_only = 0 AND EXISTS (SELECT 1 FROM moved_into_unsynced u \
+                 JOIN folders f ON f.id = u.folder_id WHERE f.account_id = a.id)) \
+             OR (",
+            snooze_replay_sql!("a"),
+            " AND ( \
+                 EXISTS (SELECT 1 FROM snoozes s \
+                     WHERE s.account_id = a.id AND s.state <> 'snoozed') \
+                 OR EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = a.id \
+                     AND o.state = 'sent' AND o.sent_copy = 'pending') \
+                 OR EXISTS (SELECT 1 FROM drafts d \
+                     WHERE d.account_id = a.id AND d.dirty <> 0)))"
+        )
     };
 }
 use server_work;
