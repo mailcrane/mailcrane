@@ -351,8 +351,11 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
 }
 
 /// Failed tries after which a deferred Sent copy no longer wakes the app
-/// at its retry time (#1974 review); syncs still retry it.
-pub const COPY_WAKE_ATTEMPTS: u32 = 5;
+/// at its retry time (#1974 review); syncs still retry it. The copy's
+/// back-off doubles from 5 s up to 10 minutes, so 20 tries cover about two
+/// hours of a server that can't be reached; syncs and snooze replays that
+/// fail count too.
+pub const COPY_WAKE_ATTEMPTS: u32 = 20;
 
 impl Store {
     /// Puts a message in the outbox, queued and due at `now` (or at its
@@ -776,7 +779,7 @@ impl Store {
     /// server-held message's copy waits for its time, and a deferred one
     /// for its retry, up to [`COPY_WAKE_ATTEMPTS`] failed tries (#1974
     /// review: a copy that can never be saved, as on a server refusing a
-    /// Sent folder, would otherwise wake the phone every few minutes
+    /// Sent folder, would otherwise wake the phone every 10 minutes
     /// forever; after that only syncs retry it, as before). `None` when none
     /// waits for a later time (one due now is the next pass's to save).
     pub fn next_sent_copy_at(

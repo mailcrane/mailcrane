@@ -207,10 +207,11 @@ class OutboxWorkerTest {
     @Test
     fun aRunThatCameEarlyForItsCopyRetries() =
         runBlocking {
-            val fake = Fake(emptyList()).apply {
-                next = { 500L }
-                ownAt = 500L
-            }
+            val fake =
+                Fake(emptyList()).apply {
+                    next = { 500L }
+                    ownAt = 500L
+                }
             assertEquals(retry, fake.run())
             assertEquals(emptyList<Long>(), fake.woken)
         }
@@ -241,10 +242,15 @@ class OutboxWorkerTest {
             assertEquals(success, unread)
             val tried = mutableListOf<Long>()
             val failed =
-                outboxWork({ emptyList() }, { 0u }, { listOf(1L, 2L) }) {
-                    tried += it
-                    if (it == 1L) throw SyncFailure.Failed(SyncErrorKind.NETWORK)
-                }
+                outboxWork(
+                    accounts = { emptyList() },
+                    send = { 0u },
+                    copyAccounts = { listOf(1L, 2L) },
+                    save = {
+                        tried += it
+                        if (it == 1L) throw SyncFailure.Failed(SyncErrorKind.NETWORK)
+                    },
+                )
             assertEquals(success, failed)
             assertEquals(listOf(1L, 2L), tried)
         }
