@@ -340,12 +340,14 @@ class AttachmentReaderTest {
         }
 
     @Test
-    fun aShareWithoutAGrantReadsOnlyWhatAnyoneMayRead() =
+    fun aShareWithoutAGrantReadsNothing() =
         runTest {
             // #1341 review: a provider also lets in a URI grant Mailcrane already holds (from an earlier Attach pick),
-            // so a share that didn't grant access itself may only attach a link any app could read.
+            // even one with no read permission in its manifest (MediaProvider checks in code), so a share that didn't
+            // grant its links itself attaches none of them.
             declareProvider(AUTHORITY, "org.example.files")
-            serve("small") { CountingStream(23) }
+            val opened = CountingStream(23)
+            serve("small") { opened }
             Robolectric.buildContentProvider(MustNotOpen::class.java).create(DOCS)
             declareProvider(DOCS, "org.example.docs", readPermission = "org.example.docs.READ")
             val picked =
@@ -359,22 +361,22 @@ class AttachmentReaderTest {
                     shared = true,
                     granted = false,
                 )
-            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+            assertEquals(emptyList<Any>(), picked.files)
             assertEquals(
-                listOf(
-                    RefusedFile("picked", RefusedReason.NOT_ALLOWED),
-                    RefusedFile("hidden", RefusedReason.NOT_ALLOWED),
-                ),
+                listOf("small", "picked", "hidden").map { RefusedFile(it, RefusedReason.NOT_ALLOWED) },
                 picked.refused,
             )
+            assertEquals("never opened", 0L, opened.read)
         }
 
     @Test
     fun aSharedReadThatNeverEndsIsGivenUpAfterTheTimeout() =
         runBlocking {
-            // #1341 review: a provider that never answers kept Send off until Compose closed.
+            // #1341 review: a provider that never answers kept Send off until Compose closed. What was read by then
+            // is kept; the file still being read, and every one after it, is refused.
             val release = CountDownLatch(1)
-            serve("small") {
+            serve("small") { CountingStream(23) }
+            serve("liar") {
                 object : InputStream() {
                     override fun read(): Int {
                         release.await()
@@ -386,13 +388,16 @@ class AttachmentReaderTest {
                 val picked =
                     readSharedFiles(
                         app,
-                        listOf(uri("small")),
+                        listOf(uri("small"), uri("liar"), uri("exact")),
                         MAX_ATTACHMENT_BYTES,
                         granted = true,
-                        timeoutMillis = 300,
+                        timeoutMillis = 500,
                     )
-                assertEquals(emptyList<Any>(), picked.files)
-                assertEquals(listOf(RefusedFile("small", RefusedReason.UNREADABLE)), picked.refused)
+                assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+                assertEquals(
+                    listOf("liar", "exact").map { RefusedFile(it, RefusedReason.UNREADABLE) },
+                    picked.refused,
+                )
             } finally {
                 release.countDown()
             }

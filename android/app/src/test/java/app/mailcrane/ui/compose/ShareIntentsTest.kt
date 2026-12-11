@@ -1,6 +1,7 @@
 package app.mailcrane.ui.compose
 
 import android.app.Application
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
@@ -219,7 +220,7 @@ class ShareIntentsTest {
 
     @Test
     fun aShareRemembersWhetherItGrantedItsFiles() {
-        // #1341 review: without the grant flag, only links anyone may read are attached.
+        // #1341 review: a share that didn't grant its links has none of them read.
         val one = Uri.parse("content://org.example.files/one.pdf")
         val plain = shareRequestOf(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, one)) as ShareRequest.Open
         assertFalse(plain.prefill.filesGranted)
@@ -227,9 +228,28 @@ class ShareIntentsTest {
             shareRequestOf(
                 Intent(Intent.ACTION_SEND)
                     .putExtra(Intent.EXTRA_STREAM, one)
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    .apply { clipData = ClipData.newRawUri("", one) },
             ) as ShareRequest.Open
         assertTrue(granted.prefill.filesGranted)
+        // The flag grants only the ClipData's links: a stream the sender left out of it was never checked.
+        val other =
+            shareRequestOf(
+                Intent(Intent.ACTION_SEND)
+                    .putExtra(Intent.EXTRA_STREAM, one)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    .apply { clipData = ClipData.newPlainText("", "hello") },
+            ) as ShareRequest.Open
+        assertFalse(other.prefill.filesGranted)
+    }
+
+    @Test
+    fun anOpenQuoteInOneExtraDoesNotSwallowTheAddressesAfterIt() {
+        // #1341 review: joined into To, an open quote ran over every address after it.
+        val intent =
+            Intent(Intent.ACTION_SEND)
+                .putExtra(Intent.EXTRA_EMAIL, arrayOf("\"Bob", "a@example.org", "<b@example.org"))
+        assertEquals("a@example.org", (shareRequestOf(intent) as ShareRequest.Open).prefill.to)
     }
 
     @Test

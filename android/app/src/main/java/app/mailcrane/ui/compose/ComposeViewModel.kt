@@ -1123,10 +1123,11 @@ class ComposeViewModel
             if (_state.value.sharedFiles != files) return
             _state.update { it.copy(sharedFiles = null) }
             addAttachments(picked)
-            // Closed while they were read (#1341 review): it closes now, the draft saved with them.
+            // Closed while they were read (#1341 review): it closes now, the draft saved with them. With a file left
+            // out it stays open instead, so its notice is seen rather than closed away.
             if (_state.value.closeWhenRead) {
                 _state.update { it.copy(closeWhenRead = false) }
-                requestClose()
+                if (picked.refused.isEmpty()) requestClose()
             }
         }
 

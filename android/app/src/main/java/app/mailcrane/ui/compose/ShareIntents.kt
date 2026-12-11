@@ -183,9 +183,25 @@ fun shareRequestOf(intent: Intent?): ShareRequest? {
             textCut = body?.second ?: base.textCut,
             attachments = files,
             signature = true,
-            filesGranted = files.isNotEmpty() && (intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0,
+            filesGranted = files.isNotEmpty() && grantsAll(intent, files),
         ),
     )
+}
+
+/**
+ * Whether the share granted every one of its [files] (#1341 review): it carries `FLAG_GRANT_READ_URI_PERMISSION` and
+ * each link is in its ClipData. The system checks the sender's access only for the intent's data and ClipData, not
+ * for `EXTRA_STREAM`, so a sender that set ClipData of its own could otherwise pass the flag with a stream it can't
+ * read. `Intent.migrateExtraStreamToClipData` copies every stream into the ClipData for an ordinary sender.
+ */
+private fun grantsAll(
+    intent: Intent,
+    files: List<String>,
+): Boolean {
+    if ((intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0) return false
+    val clip = readOrNull { intent.clipData } ?: return false
+    val granted = (0 until clip.itemCount).mapNotNullTo(HashSet()) { clip.getItemAt(it).uri?.toString() }
+    return files.all(granted::contains)
 }
 
 /**
@@ -217,7 +233,7 @@ internal fun ShareRequest.logLine(): String =
     when (this) {
         is ShareRequest.Open -> {
             val p = prefill
-            val recipients = p.to.split(',').count { it.isNotBlank() } + p.cc.size + p.bcc.size
+            val recipients = splitAddresses(p.to).count { it.isNotBlank() } + p.cc.size + p.bcc.size
             "share read: $recipients recipients, ${p.attachments.size} files"
         }
         ShareRequest.Refused -> "share refused: over the limits"
@@ -247,7 +263,8 @@ private fun addressesExtra(
 
 /**
  * [list] split at each `,` or `;` that isn't inside a quoted display name or `<…>` (RFC 5322 §3.4), so
- * `"Doe, John" <j@example.org>` stays one address. Linear; a quote left open runs to the end.
+ * `"Doe, John" <j@example.org>` stays one address. Linear. A last part with a quote or `<` left open is dropped: it
+ * isn't an address, and joined into Compose's To it would swallow every address after it (#1341 review).
  */
 internal fun splitAddresses(list: String): List<String> {
     val parts = mutableListOf<String>()
@@ -282,7 +299,7 @@ internal fun splitAddresses(list: String): List<String> {
         }
         i++
     }
-    parts += part.toString()
+    if (!quoted && !angle) parts += part.toString()
     return parts
 }
 

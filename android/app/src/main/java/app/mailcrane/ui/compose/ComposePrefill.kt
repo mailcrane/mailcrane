@@ -33,9 +33,9 @@ data class ComposePrefill(
     /** The shared text was cut to the limit (#1341); the user is told. */
     val textCut: Boolean = false,
     /**
-     * The share's intent carried `FLAG_GRANT_READ_URI_PERMISSION` (#1341 review), so the system checked that the
-     * sender could read the [attachments] itself. Without it, only links anyone may read are attached: Mailcrane's
-     * own access (a grant from an earlier pick) must never read a file for a sender that couldn't.
+     * The share granted every one of its [attachments] (#1341 review): `FLAG_GRANT_READ_URI_PERMISSION` with each
+     * link in its ClipData, so the system checked that the sender could read them itself. Without it, none is read:
+     * Mailcrane's own access (a grant from an earlier pick) must never read a file for a sender that couldn't.
      */
     val filesGranted: Boolean = false,
 ) : Serializable

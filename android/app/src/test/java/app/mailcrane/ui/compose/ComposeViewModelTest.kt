@@ -2470,6 +2470,26 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun closingWhileTheSharedFilesAreReadStaysOpenWhenOneIsLeftOut() {
+        // #1341 review (self-review): closing at once would hide the notice that a file wasn't attached.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        vm.sharedFilesRead(
+            vm.state.value.sharedFiles!!,
+            PickedFiles(listOf(sharedFile()), listOf(RefusedFile("b.pdf", RefusedReason.UNREADABLE))),
+        )
+        assertNull(vm.state.value.result)
+        assertEquals(
+            listOf("b.pdf"),
+            vm.state.value.attachNotice
+                ?.map { it.name },
+        )
+        assertFalse(vm.state.value.closeWhenRead)
+    }
+
+    @Test
     fun aClosedShareIsADraftWithItsCcBccAndFiles() {
         // Path 5: closed, saved to Drafts, reopened.
         val core = identityCore()
