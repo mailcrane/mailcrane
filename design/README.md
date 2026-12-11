@@ -55,7 +55,7 @@ Change a brand colour in `colors.json`, then run `python3 design/gen_theme.py` t
 | `ui-icons/android-vector/` | The same icons as tintable VectorDrawables, `ic_mc_*.xml` | `android/app/src/main/res/drawable` |
 | `illustrations/` | Empty inbox, no results, welcome (SVG, and PNG @3x) | Empty states |
 
-The 34 UI icons: account, archive, attach, back, check, close, compose, drafts, error, expand, filter, folder, forward, important, inbox, label, mail, mail_open, menu, more, print, refresh, reply, reply_all, search, select_all, sent, settings, share, snooze, spam, star, star_filled, trash.
+The 35 UI icons: account, archive, attach, back, check, close, compose, drafts, error, expand, filter, folder, forward, important, inbox, label, mail, mail_open, menu, more, print, priority_high, refresh, reply, reply_all, search, select_all, sent, settings, share, snooze, spam, star, star_filled, trash.
 
 ## Splash screens
 

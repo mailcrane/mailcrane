@@ -159,6 +159,8 @@ data class FilledContent(
     val forwardExcluded: List<UInt> = emptyList(),
     val bodyStyles: List<CharStyle> = emptyList(),
     val plainTextOnly: Boolean = false,
+    /** The priority it was filled with (#264): picking another is the user's change, as formatting is. */
+    val priority: Priority = Priority.NORMAL,
 )
 
 /**
@@ -355,6 +357,7 @@ data class ComposeUiState(
                 forwardExcluded = forwardExcluded,
                 bodyStyles = formattingOf(body, bodyStyles),
                 plainTextOnly = plainTextOnly,
+                priority = priority,
             )
 
     /** Who the message is from now, in [FilledSender]'s terms (#1986 review). */
@@ -1583,6 +1586,13 @@ class ComposeViewModel
         }
 
         fun setPlainTextOnly(plain: Boolean) = _state.update { it.copy(plainTextOnly = plain) }
+
+        /** Sends the message with [priority] (#264); kept with its draft (#949), so a change is saved like an edit. */
+        fun setPriority(priority: Priority) {
+            if (_state.value.priority == priority) return
+            _state.update { it.copy(priority = priority) }
+            scheduleSave()
+        }
 
         fun dismissError() {
             bannerHadMarks = false
