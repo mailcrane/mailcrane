@@ -8,10 +8,18 @@ Takes a machine-wide named mutex, runs the command, and releases it when it ends
 Ctrl+C. A run whose process was killed leaves the mutex abandoned, which the next run takes over.
 
 There are two slots, two named mutexes: Global\mailcrane-heavy-job (slot 1) and Global\mailcrane-heavy-job-2
-(slot 2). A cargo job takes slot 1, or slot 2 when another cargo job holds slot 1 and at least 4 GB of
-memory is available at that moment (MAILCRANE_HEAVY_MIN_FREE_MB_SECOND changes the limit). So two cargo
+(slot 2). A cargo job takes slot 1, or slot 2 when another cargo job holds slot 1 and at least 6 GB of
+memory is available at that moment (MAILCRANE_HEAVY_MIN_FREE_MB_SECOND changes the limit; 4 GB until #1971). So two cargo
 jobs may run together. Any other job (Gradle first of all, and a test script) takes both slots, so it runs
 alone and no cargo job starts beside it.
+
+Fewer build threads (#1971): every heavy job gets CARGO_BUILD_JOBS=4 (Gradle's cargo-ndk build inherits
+it), and a Gradle command --max-workers=2 right after its gradlew, unless the caller set them already as
+the variable or the flag, or Gradle's org.gradle.workers.max in GRADLE_OPTS or JAVA_OPTS (then theirs wins). A
+[build] jobs in a cargo config or org.gradle.workers.max in gradle.properties is overridden: set the variable
+or the flag instead. A Gradle command whose gradlew isn't
+a separate argument (powershell -Command "cd android; ./gradlew ...") is run as it is, with a note: the
+flag can't be added there safely.
 
 The work always runs in its own powershell.exe, a child of whatever called this script (the PowerShell
 tool's shell, Git Bash, a terminal). So the run is never a long-lived shell, and its watchdog can always
@@ -19,14 +27,17 @@ stop it, and everything it started, as one tree (#649).
 
 Waiting never holds the mutex (#649):
 - Before a Gradle command it waits until at least 4 GB of memory is available (MAILCRANE_HEAVY_MIN_FREE_MB
-  changes the limit), and before any other heavy command until at least 1.5 GB is
-  (MAILCRANE_HEAVY_MIN_FREE_MB_OTHER), saying every 30 s what uses the most, and only then takes the mutex.
+  changes the limit), and before any other heavy command until at least 2 GB is
+  (MAILCRANE_HEAVY_MIN_FREE_MB_OTHER; 1.5 GB until #1971), checking every 15 s. disk-sweep.ps1 never
+  waits for memory: it uses almost none and is what frees the disk. While it waits it says every 30 s
+  what uses the most, and only then takes the mutex. Claude Code stops background processes (QA's tunnel, dev-mail)
+  when memory runs low, so no job starts into that (#1971).
   Once it holds the mutex it checks memory again; if another job took it meanwhile, it lets go and waits
   again. "Available" counts the standby cache, which Windows hands back at once, as the memory that's
   really usable; "free" alone left out 1.5 GB or more and refused builds that fit (#763).
 - It waits at most 9 minutes in all (MAILCRANE_HEAVY_MAX_WAIT_SECONDS), for memory or for the mutex,
   then exits 3 with "busy, try later". It never waits forever: if available memory is more than 1 GB
-  below the gate when it starts, it exits 3 at once, since a wait would rarely end in a build (#809), and it ends before a seat's harness would
+  below Gradle's gate when it starts, or under 512 MB before any other job, it exits 3 at once, since a wait would rarely end in a build (#809), and it ends before a seat's harness would
   move it to the background at 10 minutes, where it invites TaskStop.
 
 The holder writes who it is to %LOCALAPPDATA%\mailcrane\heavy.lock (slot 1) or heavy-2.lock (slot 2),
@@ -523,17 +534,23 @@ $exclusive = (-not $isCargo) -or $isXtaskCi
 # 22:58). The maintainer lowered Gradle's gate from 5.5 GB to 4 GB on 4 Dec (12:11 UTC). Both are
 # parameters, to lower with data.
 $DefaultMinGradleMB = 4096   # 4 GB (maintainer decision, 4 Dec 12:11 UTC)
-$DefaultMinOtherMB = 1536    # 1.5 GB
+# 2 GB (#1971): Claude Code stopped QA's tunnel and dev-mail for low memory twice with a 1.5 GB floor. The
+# maintainer set 2 GB on 11 Dec (#qa, 11:48), with the thread limits below doing the rest.
+$DefaultMinOtherMB = 2048
 # More than this below its gate at the start, a job doesn't wait at all (#809): the memory rarely comes
 # back within the 9 minutes, and the wait only delayed the push that lets CI build it.
 $FailFastMarginMB = 1024
+# A non-Gradle job is refused at once only under 512 MB, as with the 1.5 GB floor before #1971: between
+# that and its 2 GB floor it waits (#1971 review).
+$FailFastOtherMB = 512
 $minGradle = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { $DefaultMinGradleMB }
-$DefaultMinSecondMB = 4096   # 4 GB: a cargo job takes the second slot only with this much available
+$DefaultMinSecondMB = 6144   # 6 GB (#1971, from 4): a cargo job takes the second slot only with this much available
 $minSecond = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_SECOND) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_SECOND } else { $DefaultMinSecondMB }
 $minOther = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER } else { $DefaultMinOtherMB }
 $minFree = if ($isGradle) { $minGradle } else { $minOther }
 $needs = if ($isGradle) { 'Gradle needs' } else { 'the floor is' }
-$memoryPoll = if ($env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS } else { 30 }
+$failFastUnder = if ($isGradle) { $minGradle - $FailFastMarginMB } else { [Math]::Min($FailFastOtherMB, $minOther - $FailFastMarginMB) }
+$memoryPoll = if ($env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS } else { 15 }
 $mutexPoll = if ($env:MAILCRANE_HEAVY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_POLL_SECONDS } else { 15 }
 # 540 s: under the 600 s after which a seat's harness moves a command to the background, where it
 # invites TaskStop (how today's orphan started).
@@ -685,11 +702,14 @@ function Wait-ForMemory {
     # Far below the gate on the first known reading: refuse at once instead of waiting it out (#809).
     # An unknown reading never refuses (#1636): it waits, and the next known one is checked.
     $checkedFar = $false
+    # The table of what uses the most is printed every 30 s, not on every 15 s poll (#1977 review): it all
+    # lands in a seat's context.
+    $nextTable = [DateTime]::MinValue
     while ($true) {
         $free = Get-FreeMB
         if (-not $checkedFar -and $null -ne $free) {
             $checkedFar = $true
-            if ($free -lt $minFree - $FailFastMarginMB) {
+            if ($free -lt $failFastUnder) {
                 Write-Refusal $free
                 Write-Host ("heavy: not enough memory for a local build ({0:N1} GB available, needs {1:N1}): push and let CI compile (rule 99)." -f ($free / 1024), ($minFree / 1024))
                 $script:code = 3
@@ -699,12 +719,39 @@ function Wait-ForMemory {
         if ($null -ne $free -and $free -ge $minFree) { return }
         $shown = if ($null -eq $free) { 'no reading of available memory' } else { "$free MB available" }
         if ([DateTime]::UtcNow -ge $deadline) { Write-Refusal $free; Exit-Busy "memory ($shown, $needs $minFree MB)" }
-        Write-Host "heavy: waiting for memory: $shown ($(Get-StrictFreeMB) MB free), $needs $minFree MB. Using the most:"
-        Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
-            Write-Host ("heavy:   {0,-24} {1,6} MB (pid {2})" -f $_.ProcessName, [int]($_.WorkingSet64 / 1MB), $_.Id)
+        if ([DateTime]::UtcNow -ge $nextTable) {
+            Write-Host "heavy: waiting for memory: $shown ($(Get-StrictFreeMB) MB free), $needs $minFree MB. Using the most:"
+            Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
+                Write-Host ("heavy:   {0,-24} {1,6} MB (pid {2})" -f $_.ProcessName, [int]($_.WorkingSet64 / 1MB), $_.Id)
+            }
+            $nextTable = [DateTime]::UtcNow.AddSeconds([Math]::Max(30, $memoryPoll))
         }
         Start-Sleep -Milliseconds ([int]($memoryPoll * 1000))
     }
+}
+
+# Build threads (#1971): every job gets CARGO_BUILD_JOBS, Gradle commands --max-workers, unless set.
+$DefaultCargoJobs = 4
+$DefaultGradleWorkers = 2
+
+# The arguments with --max-workers=N added when gradlew is the command itself (at the end) or one whole
+# argument (cmd /c gradlew.bat assembleDebug: right after it, so it never lands on a later command), and
+# nothing sets it already. Otherwise they are left as they are, with a note.
+function Add-GradleWorkers([string] $Exe, [string[]] $Arguments) {
+    $set = @($Arguments | Where-Object { $_ -match '(^|\s)--max-workers(=|\s|$)' -or $_ -match 'org\.gradle\.workers\.max' })
+    if ($set.Count -gt 0) { return $Arguments }
+    # Set through Gradle's own variables (#1977 review): the flag would override it with no word.
+    if ("$env:GRADLE_OPTS $env:JAVA_OPTS" -match 'org\.gradle\.workers\.max') { return $Arguments }
+    $flag = "--max-workers=$DefaultGradleWorkers"
+    $whole = '(^|[\\/])gradlew(\.bat)?$'
+    if ($Exe -match $whole) { return @($Arguments) + @($flag) }
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        if ($Arguments[$i] -match $whole) {
+            return @($Arguments | Select-Object -First ($i + 1)) + @($flag) + @($Arguments | Select-Object -Skip ($i + 1))
+        }
+    }
+    Write-Host "heavy: couldn't find gradlew or gradlew.bat as a separate argument, so $flag wasn't added; add it yourself (#1971)."
+    return $Arguments
 }
 
 # A wrapper setting that names sccache: its file name is sccache or sccache.exe, any case, with or
@@ -1001,7 +1048,7 @@ function Release-Slots {
 }
 try {
     while (-not $held) {
-        Wait-ForMemory
+        if (-not $isSweep) { Wait-ForMemory }
         $reported = $null
         $needMB = $minFree
         if ($exclusive) {
@@ -1022,9 +1069,11 @@ try {
                 if ($line -ne $reported) { Write-Host $line; $reported = $line }
             }
         } else {
-            # A cargo job: slot 1 when slot 2 is free (it runs alone, 1.5 GB floor); when the other slot is held,
-            # whichever slot it takes is the second job's, and needs room for it (4 GB), checked at that moment.
-            # Memory is read only when a slot could be taken, never in a tight loop.
+            # A cargo job: slot 1 when slot 2 is free (it runs alone, 2 GB floor); when the other slot is held,
+            # whichever slot it takes is the second job's, and needs room for it (6 GB), checked at that moment.
+            # Memory is read only when a slot could be taken, never in a tight loop: after a short reading, not
+            # again for $memoryPoll (#1977 review: with the 6 GB gate a seat often waits here).
+            $nextRead = [DateTime]::UtcNow
             $second = [Math]::Max($minSecond, $minFree)
             $pollMs = [Math]::Max(100, [Math]::Min(2000, [int]($mutexPoll * 1000)))
             $nextLine = [DateTime]::UtcNow
@@ -1036,12 +1085,18 @@ try {
                         $have1 = $true; break
                     }
                     # An unknown reading ($null) is not "enough": the slot is let go and the wait goes on.
-                    $freeNow = Get-FreeMB
-                    if ($null -ne $freeNow -and $freeNow -ge $second) { $have1 = $true; $needMB = $second; break }
+                    if ([DateTime]::UtcNow -ge $nextRead) {
+                        $freeNow = Get-FreeMB
+                        if ($null -ne $freeNow -and $freeNow -ge $second) { $have1 = $true; $needMB = $second; break }
+                        $nextRead = [DateTime]::UtcNow.AddSeconds($memoryPoll)
+                    }
                     $mutex1.ReleaseMutex()
                 } elseif (Wait-Mutex $mutex2 0) {
-                    $freeNow = Get-FreeMB
-                    if ($null -ne $freeNow -and $freeNow -ge $second) { $have2 = $true; $needMB = $second; break }
+                    if ([DateTime]::UtcNow -ge $nextRead) {
+                        $freeNow = Get-FreeMB
+                        if ($null -ne $freeNow -and $freeNow -ge $second) { $have2 = $true; $needMB = $second; break }
+                        $nextRead = [DateTime]::UtcNow.AddSeconds($memoryPoll)
+                    }
                     $mutex2.ReleaseMutex()
                 }
                 if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holders) }
@@ -1055,9 +1110,10 @@ try {
             Write-Records
         }
         $held = $true
-        # Checked again while holding the slot: another job may have taken the memory meanwhile.
+        # Checked again while holding the slot: another job may have taken the memory meanwhile. Not for
+        # disk-sweep, which never waits for memory.
         $freeNow = Get-FreeMB
-        if ($null -eq $freeNow -or $freeNow -lt $needMB) {
+        if (-not $isSweep -and ($null -eq $freeNow -or $freeNow -lt $needMB)) {
             Release-Slots
             $why = if ($null -eq $freeNow) { 'no reading of available memory' } else { "it dropped again under $needMB MB" }
             if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($why)" }
@@ -1098,6 +1154,10 @@ try {
     # Tells the wrapped command it runs inside the mutex (disk-sweep.ps1 -Apply checks it, #721). It
     # guards against mistakes, not malice: anyone can set it.
     $env:MAILCRANE_HEAVY = '1'
+    # Fewer build threads (#1971), so a build's peak leaves room for everything else. The caller's own
+    # setting wins. Every job, not only cargo: Gradle's cargoNdkBuild and a cargo inside cmd /c inherit it.
+    if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = "$DefaultCargoJobs" }
+    if ($isGradle) { $arguments = @(Add-GradleWorkers $exe $arguments) }
     if ($serverBuilds) {
         # A known server (#1210): only its build, here; the server runs after the mutex is released.
         foreach ($build in $serverBuilds) {
