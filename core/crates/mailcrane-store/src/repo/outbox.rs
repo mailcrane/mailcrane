@@ -580,19 +580,24 @@ impl Store {
     /// message's own `not_before`, when the server sends it, so the Sent
     /// folder never shows it before it has gone. `rejected` lists
     /// recipients the server refused.
+    ///
+    /// Only from `sending` and undecided, as the hand-over's claim left it
+    /// (#1978): a write tried again later never overwrites a message that
+    /// moved on meanwhile (deleted, or queued again by hand). False if it
+    /// wasn't, and nothing is written.
     pub fn outbox_held(
         &self,
         id: OutboxId,
         rejected: &[String],
         now: i64,
-    ) -> Result<(), StoreError> {
-        self.conn.execute(
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
             "UPDATE outbox SET state = 'sent', rejected = ?2, sent_at = ?3, last_error = NULL, \
              schedule_mode = 'server', sent_copy = 'pending', copy_next_attempt_at = not_before \
-             WHERE id = ?1",
+             WHERE id = ?1 AND state = 'sending' AND schedule_mode = 'pending'",
             params![id.0, lines(rejected), now],
         )?;
-        Ok(())
+        Ok(n > 0)
     }
 
     /// A hand-over to the server that didn't happen, or one a stopped app

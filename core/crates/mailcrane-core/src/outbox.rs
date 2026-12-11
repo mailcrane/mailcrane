@@ -21,7 +21,8 @@ mod schedule;
 
 pub use save_sent::{save_sent_copies, SaveReport, SENT_FOLDER_NAME};
 pub use schedule::{
-    decide_scheduled, decide_scheduled_marking, reschedule, schedule, schedule_protected,
+    decide_scheduled, decide_scheduled_marking, record_held, reschedule, schedule,
+    schedule_protected, RECORD_PAUSES,
 };
 
 use mailcrane_imap::{SearchAnswer, Session};
@@ -656,6 +657,12 @@ fn is_hand_over(message: &OutboxMessage, now: i64) -> bool {
 /// server, so the FFI runs it even when IMAP can't be reached (#1940
 /// review); [`recover_interrupted_except`] runs it too. Returns how many it
 /// gave to the device.
+///
+/// A hold the server accepted but whose record failed on every try
+/// (#1978) looks the same. The FFI marks those `in_flight` for the life of
+/// the process and records them on a later pass, so they are left alone
+/// here; a process killed between the server's accept and the write leaves
+/// one this gives to the device: at most one extra copy, never a lost one.
 pub fn recover_interrupted_holds(
     store: &Store,
     account: AccountId,

@@ -133,7 +133,7 @@ fn a_held_message_is_one_write_and_its_copy_waits_for_its_time() -> R {
     assert!(store.claim_scheduled(id, AT)?);
     assert!(store.requeue_hold(id, AT, "network")?);
     assert!(store.claim_scheduled(id, AT)?);
-    store.outbox_held(id, &["carol@example.com".to_owned()], NOW)?;
+    assert!(store.outbox_held(id, &["carol@example.com".to_owned()], NOW)?);
     let m = row(&store, id)?;
     assert_eq!(
         (m.state, m.schedule_mode, m.sent_copy, m.sent_at),
@@ -163,6 +163,42 @@ fn a_held_message_is_one_write_and_its_copy_waits_for_its_time() -> R {
         (after.state, after.schedule_mode, after.not_before),
         (before.state, before.schedule_mode, before.not_before)
     );
+    Ok(())
+}
+
+/// #1978: a hold recorded late (its first write failed) lands only on the
+/// hand-over as its claim left it, never on a message that moved on.
+#[test]
+fn outbox_held_writes_only_a_claimed_undecided_message() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let id = scheduled(&store, ann, 1)?;
+    let before = row(&store, id)?;
+    assert!(!store.outbox_held(id, &[], NOW)?, "queued, not claimed");
+    assert_eq!(row(&store, id)?, before, "nothing written");
+    // A device send in progress isn't a hand-over.
+    assert!(store.decide_schedule_mode(id, AT, ScheduleMode::Device)?);
+    store.set_outbox_state(id, OutboxState::Sending)?;
+    let device = row(&store, id)?;
+    assert!(!store.outbox_held(id, &[], NOW)?, "sending, but decided");
+    assert_eq!(row(&store, id)?, device, "nothing written");
+    // Recorded once: a second write doesn't apply.
+    let other = scheduled(&store, ann, 2)?;
+    assert!(store.claim_scheduled(other, AT)?);
+    assert!(store.outbox_held(other, &[], NOW)?);
+    assert!(!store.outbox_held(other, &[], NOW + 60)?);
+    assert_eq!(
+        row(&store, other)?.sent_at,
+        Some(NOW),
+        "the first write stands"
+    );
+    // Gone (Undo, Delete): nothing to write.
+    let gone = scheduled(&store, ann, 3)?;
+    assert!(store.claim_scheduled(gone, AT)?);
+    store.set_outbox_state(gone, OutboxState::Queued)?;
+    assert!(store.take_outbox(gone)?.is_some());
+    assert!(!store.outbox_held(gone, &[], NOW)?);
+    assert!(store.get_outbox(gone)?.is_none());
     Ok(())
 }
 

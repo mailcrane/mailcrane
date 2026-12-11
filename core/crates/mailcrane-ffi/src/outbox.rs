@@ -36,9 +36,46 @@ fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usi
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A hold the server accepted whose record failed on every try (#1978):
+/// what [`outbox::record_held`] needs to record it later.
+#[derive(Debug, Clone)]
+struct Unrecorded {
+    account: AccountId,
+    rejected: Vec<String>,
+    /// The hand-over time, kept from the first attempt.
+    at: i64,
+}
+
+/// The holds this process couldn't record (#1978), by database and id, as
+/// [`IN_FLIGHT`]. Left `sending` and undecided, they look like a hand-over
+/// a stopped app cut off, which recovery gives to the device: it would send
+/// the message on top of the server's copy. So they count as in flight for
+/// recovery, [`decide_scheduled`] tries to record them on every pass, and
+/// [`status`] counts them as held so the sender comes back for that within
+/// [`outbox::HOLD_RECHECK_SECS`]. Lost with the process: a new one's
+/// recovery gives them to the device, at most one extra copy (#1940).
+static UNRECORDED: Mutex<BTreeMap<(String, i64), Unrecorded>> = Mutex::new(BTreeMap::new());
+
+fn unrecorded_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), Unrecorded>> {
+    UNRECORDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn is_unrecorded(scope: &str, id: OutboxId) -> bool {
+    unrecorded_set().contains_key(&(scope.to_owned(), id.0))
+}
+
 /// Whether this process is sending message `id` of the database `scope`
-/// right now.
+/// right now, or holds a record of its hand-over it couldn't write yet
+/// (#1978): either way recovery leaves it alone.
 fn is_in_flight(scope: &str, id: OutboxId) -> bool {
+    in_flight_set().contains_key(&(scope.to_owned(), id.0)) || is_unrecorded(scope, id)
+}
+
+/// Whether this process is sending message `id` right now (not counting
+/// unrecorded holds).
+fn is_sending_now(scope: &str, id: OutboxId) -> bool {
     in_flight_set().contains_key(&(scope.to_owned(), id.0))
 }
 
@@ -479,8 +516,10 @@ fn purge_deleted(db_path: &str) {
 /// scheduled message whose time has passed goes to the device and out in
 /// this same pass. Core leaves them undecided while the account is signed
 /// out for sending (#766) or the server can't be reached. Each hand-over is
-/// marked in flight (#1940), so recovery leaves it alone. Its own function
-/// so the `Store` is dropped before the due loop opens one per message.
+/// marked in flight (#1940), so recovery leaves it alone. A hold the server
+/// accepted but the store couldn't record (#1978) is kept in [`UNRECORDED`]
+/// and recorded first on a later pass. Its own function so the `Store` is
+/// dropped before the due loop opens one per message.
 async fn decide_scheduled(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -489,10 +528,49 @@ async fn decide_scheduled(
 ) -> Result<(), mailcrane_store::StoreError> {
     let store = Store::open(db_path)?;
     let scope = Store::scope_of(db_path);
-    outbox::decide_scheduled_marking(&store, secrets, account, options, now(), &|id| {
-        InFlight::mark(&scope, id)
-    })
+    record_unrecorded(&store, &scope, account);
+    outbox::decide_scheduled_marking(
+        &store,
+        secrets,
+        account,
+        options,
+        now(),
+        &|id| InFlight::mark(&scope, id),
+        &|id, rejected, at| {
+            unrecorded_set().insert(
+                (scope.clone(), id.0),
+                Unrecorded {
+                    account,
+                    rejected: rejected.to_vec(),
+                    at,
+                },
+            );
+        },
+    )
     .await
+}
+
+/// Tries again to record the account's holds this process couldn't record
+/// (#1978). Each is forgotten once recorded, or once its message is no
+/// longer `sending` and undecided (deleted, or changed meanwhile: nothing is
+/// written then); one that fails again is kept for the next pass.
+fn record_unrecorded(store: &Store, scope: &str, account: AccountId) {
+    let waiting: Vec<(i64, Unrecorded)> = unrecorded_set()
+        .iter()
+        .filter(|((s, _), u)| s == scope && u.account == account)
+        .map(|((_, id), u)| (*id, u.clone()))
+        .collect();
+    for (id, hold) in waiting {
+        match outbox::record_held(store, OutboxId(id), &hold.rejected, hold.at) {
+            Ok(_) => {
+                unrecorded_set().remove(&(scope.to_owned(), id));
+            }
+            Err(_) => tracing::warn!(
+                account = account.0,
+                "still couldn't record a hold the server accepted"
+            ),
+        }
+    }
 }
 
 fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {
@@ -518,7 +596,9 @@ fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure
         store.account_protocol(account),
         Ok(Some(mailcrane_store::Protocol::Imap))
     ) && !store.is_local_account(account).unwrap_or(false);
-    let in_flight = |id| !checked || is_in_flight(scope, id);
+    // A hold this process couldn't record (#1978) counts as held, whatever
+    // the protocol: the next pass records it.
+    let in_flight = |id| !is_unrecorded(scope, id) && (!checked || is_sending_now(scope, id));
     let pending = outbox::status(&store, account, now(), &in_flight)
         .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {
