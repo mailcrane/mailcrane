@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import androidx.browser.customtabs.CustomTabsIntent
 import app.mailcrane.BuildConfig
 import app.mailcrane.core.OAuthFailure
@@ -209,12 +210,18 @@ object OAuthSignIn {
         return begin(owner, url.getQueryParameter("state"))
     }
 
-    private fun open(
+    // The tab opens in a task of its own (#1953 review): MainActivity is singleTask, so a launcher tap brings
+    // its task back to MainActivity and closes what's above it, which would close a tab left open there while
+    // the user fetched a 2FA code. In its own task it stays in Recents; the redirect still comes back to us.
+    @VisibleForTesting
+    internal fun open(
         context: Context,
         url: Uri,
     ): Boolean =
         try {
-            CustomTabsIntent.Builder().build().launchUrl(context, url)
+            val tab = CustomTabsIntent.Builder().build()
+            tab.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            tab.launchUrl(context, url)
             true
         } catch (_: ActivityNotFoundException) {
             try {
