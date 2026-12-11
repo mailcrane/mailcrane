@@ -104,8 +104,7 @@ impl Session {
 
     /// `UID SEARCH HEADER Message-ID <id>` in the selected folder (RFC 9051
     /// §6.4.4): the UIDs of messages with that Message-ID, ascending. `id`
-    /// is without angle brackets. An answer with neither `* SEARCH` nor
-    /// `* ESEARCH` is a transient [`ChangeError::Refused`] (#1753).
+    /// is without angle brackets.
     pub async fn uid_search_message_id(&mut self, id: &str) -> Result<Vec<u32>, ChangeError> {
         self.uid_search_message_id_in(id, false).await
     }
@@ -133,11 +132,10 @@ impl Session {
             return Err(ChangeError::Refused { transient: false });
         }
         // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753). With
-        // neither, what the folder holds is unknown, not empty: a caller
-        // that appends what it didn't find would make a copy.
-        let Some(mut uids) = done.search_hits() else {
-            return Err(ChangeError::Refused { transient: true });
-        };
+        // neither, nothing found, as before: some servers leave out an
+        // empty `* SEARCH`, and an error here would hold up replay and the
+        // Sent copy on every run.
+        let mut uids = done.search_hits().unwrap_or_default();
         uids.sort_unstable();
         uids.dedup();
         Ok(uids)

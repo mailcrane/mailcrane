@@ -696,6 +696,9 @@ impl Cursor<'_> {
         }
         let mut uid = false;
         let mut all = Vec::new();
+        let mut seen_all = false;
+        // MIN, MAX or a COUNT above 0: something matched (RFC 4731 §3.1).
+        let mut matched = false;
         let mut first = true;
         while !self.at_eol() {
             if !spaced {
@@ -719,19 +722,31 @@ impl Cursor<'_> {
                     let set =
                         self.take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b',' | b'*'));
                     all = parse_uid_ranges(set)?;
+                    seen_all = true;
                 }
-                // Read past, whatever they hold.
-                "MIN" | "MAX" | "COUNT" => {
-                    self.take_while(|b| b.is_ascii_digit());
+                // Read past. `MODSEQ` is RFC 7162 §3.1.5.
+                "MIN" | "MAX" | "COUNT" | "MODSEQ" => {
+                    let value = self.take_while(|b| b.is_ascii_digit());
+                    if value.is_empty() {
+                        return None;
+                    }
+                    matched |= name != "MODSEQ" && value.iter().any(|&b| b != b'0');
                 }
                 // RFC 4466 `search-ret-data-ext`: a value of any shape, so
-                // nothing after it can be told apart. What came before stands.
-                _ => {
+                // nothing after it can be told apart. An `ALL` read before
+                // it stands; without one, the answer can't be read: taking
+                // it as "nothing matched" would read every UID as gone.
+                _ if seen_all => {
                     self.skip_to_end();
                     return Some(Untagged::Esearch { tag, uid, all });
                 }
+                _ => return None,
             }
             spaced = self.spaces();
+        }
+        // Matches counted but not listed: the UIDs are unknown, not absent.
+        if matched && !seen_all {
+            return None;
         }
         self.crlf().ok()?;
         Some(Untagged::Esearch { tag, uid, all })

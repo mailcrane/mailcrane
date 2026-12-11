@@ -406,9 +406,11 @@ pub(crate) struct Done {
 impl Done {
     /// What a `UID SEARCH` found: the numbers of every `* SEARCH` (RFC
     /// 9051 §7.3.2) and of every `* ESEARCH (TAG "<this tag>") UID ALL ..`
-    /// (§7.3.4), which an IMAP4rev2 server sends instead (#1753). An
-    /// ESEARCH for another command, or without `UID` (sequence numbers),
-    /// is not an answer to this one. `None` if the answer held neither:
+    /// (§7.3.4), which an IMAP4rev2 server sends instead (#1753). One with
+    /// no `(TAG ..)` counts too: the correlator is optional in the grammar
+    /// (§9, `esearch-response`), and the session runs one command at a
+    /// time. An ESEARCH for another command, or without `UID` (sequence
+    /// numbers), is not an answer to this one. `None` if the answer held neither:
     /// the server must send one, even empty, so the UIDs are unknown, not
     /// absent. Unsorted, with any repeats; the ranges were counted against
     /// [`MAX_COMMAND_ITEMS`] as they arrived, so expanding them is bounded.
@@ -418,10 +420,10 @@ impl Done {
             match untagged {
                 Untagged::Search(list) => hits.get_or_insert_with(Vec::new).extend_from_slice(list),
                 Untagged::Esearch {
-                    tag: Some(tag),
+                    tag,
                     uid: true,
                     all,
-                } if *tag == self.tag => {
+                } if tag.as_ref().is_none_or(|t| *t == self.tag) => {
                     let out = hits.get_or_insert_with(Vec::new);
                     for &(low, high) in all {
                         out.extend(low..=high);

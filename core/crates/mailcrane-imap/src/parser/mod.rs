@@ -161,8 +161,10 @@ pub enum Untagged {
     /// RFC 4731 §3.1): how an IMAP4rev2 server answers `SEARCH` (#1753).
     /// `all` holds the `ALL` set as inclusive ranges `(low, high)` with
     /// `low <= high`, empty when the server sent none (nothing matched).
-    /// `MIN`, `MAX`, `COUNT` and extension data are read past. One that
-    /// can't be read is [`Untagged::Other`].
+    /// `MIN`, `MAX`, `COUNT`, `MODSEQ` and, after `ALL`, extension data
+    /// are read past. One that can't be read is [`Untagged::Other`], and so
+    /// is one that counts matches (`MIN`, `MAX`, a `COUNT` above 0) or
+    /// carries extension data without an `ALL`: its UIDs are unknown.
     Esearch {
         /// The tag of the command this answers, from `(TAG ..)`.
         tag: Option<String>,

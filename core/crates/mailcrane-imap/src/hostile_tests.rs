@@ -2121,21 +2121,38 @@ async fn an_esearch_answer_is_read_on_an_imap4rev2_server() {
 }
 
 /// #1753: an ESEARCH with no `ALL` is an answer: nothing matched (RFC 9051
-/// §6.4.4). One for another command, or in sequence numbers (no `UID`), is
-/// not, and neither is no answer at all: the window's UIDs are unknown.
+/// §6.4.4); so is one without the optional `(TAG ..)`. One for another
+/// command, in sequence numbers (no `UID`), or that counts matches or holds
+/// data it can't read without listing them, is not, and neither is no
+/// answer at all: the window's UIDs are unknown, not absent.
 #[tokio::test]
 async fn only_this_commands_uid_esearch_answers_it() {
-    let mut session = rev2_scan_script(&["* ESEARCH (TAG \"A0001\") UID\r\n"]);
-    let scan = session
-        .uid_search_newest_scan(100, 1, 1_000, &[], usize::MAX)
-        .await
-        .expect("scanned");
-    assert_eq!((scan.uids.len(), scan.unanswered), (0, false));
+    for (answer, uids) in [
+        ("* ESEARCH (TAG \"A0001\") UID\r\n", Vec::new()),
+        ("* ESEARCH (TAG \"A0001\") UID COUNT 0\r\n", Vec::new()),
+        ("* ESEARCH UID ALL 5\r\n", vec![5]),
+        (
+            "* ESEARCH (TAG \"A0001\") UID MODSEQ 917 ALL 5\r\n",
+            vec![5],
+        ),
+        (
+            "* ESEARCH (TAG \"A0001\") UID ALL 5 XEXT (1 2)\r\n",
+            vec![5],
+        ),
+    ] {
+        let mut session = rev2_scan_script(&[answer]);
+        let scan = session
+            .uid_search_newest_scan(100, 1, 1_000, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert_eq!((scan.uids, scan.unanswered), (uids, false), "{answer:?}");
+    }
     for answer in [
         "* ESEARCH (TAG \"A0009\") UID ALL 5\r\n",
         "* ESEARCH (TAG \"A0001\") ALL 5\r\n",
-        "* ESEARCH UID ALL 5\r\n",
         "* ESEARCH (TAG \"A0001\") UID ALL 1:*\r\n",
+        "* ESEARCH (TAG \"A0001\") UID MIN 1 MAX 5000 COUNT 4200\r\n",
+        "* ESEARCH (TAG \"A0001\") UID XEXT (1 2) ALL 5\r\n",
         "",
     ] {
         let mut session = rev2_scan_script(&[answer]);
