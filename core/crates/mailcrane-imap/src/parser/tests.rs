@@ -539,6 +539,82 @@ fn search_lists_uids() {
 }
 
 #[test]
+fn esearch_answer_is_read_with_its_tag() {
+    // RFC 9051 §7.3.4, the example in #1753.
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A0005\") UID ALL 1:20,25\r\n"),
+        Untagged::Esearch {
+            tag: Some("A0005".into()),
+            uid: true,
+            all: vec![(1, 20), (25, 25)],
+        }
+    );
+    // Nothing matched: no ALL (RFC 9051 §6.4.4).
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A7\") UID\r\n"),
+        Untagged::Esearch {
+            tag: Some("A7".into()),
+            uid: true,
+            all: Vec::new(),
+        }
+    );
+    // MIN, MAX and COUNT are read past, in any order.
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A8\") UID MIN 3 ALL 3,9:10 COUNT 3 MAX 10\r\n"),
+        Untagged::Esearch {
+            tag: Some("A8".into()),
+            uid: true,
+            all: vec![(3, 3), (9, 10)],
+        }
+    );
+    // Not readable: `*` has no place in a set of UIDs that exist; matches
+    // counted but not listed (MODSEQ is sent only when something
+    // matched); extension data before any `ALL`; `ALL` twice.
+    for line in [
+        "* ESEARCH (TAG \"A9\") UID ALL 1:*\r\n",
+        "* ESEARCH (TAG \"A9\") UID COUNT 4200\r\n",
+        "* ESEARCH (TAG \"A9\") UID MIN 1 MAX 9\r\n",
+        "* ESEARCH (TAG \"A9\") UID XEXT (1 2) ALL 3\r\n",
+        "* ESEARCH (TAG \"A9\") UID COUNT\r\n",
+        "* ESEARCH (TAG \"A9\") UID MODSEQ 917\r\n",
+        "* ESEARCH (TAG \"A9\") UID ALL 1:3 ALL 5\r\n",
+    ] {
+        assert_eq!(
+            fetch(line),
+            Untagged::Other {
+                name: "ESEARCH".into()
+            },
+            "{line:?}"
+        );
+    }
+}
+
+/// #1753: answers from an IMAP4rev2 server, one per line, each with what
+/// its UID set holds (empty: nothing matched).
+#[test]
+fn esearch_fixture_is_read() {
+    let raw = include_str!("../../../../../tests/fixtures/imap/esearch-imap4rev2.imap");
+    let want: [&[(u32, u32)]; 5] = [
+        &[(1, 20), (25, 25)],
+        &[],
+        &[(3, 3), (9, 10)],
+        &[(7, 7)],
+        &[(4, 4)],
+    ];
+    let lines: Vec<&str> = raw
+        .split_inclusive("\r\n")
+        .filter(|l| l.starts_with("* "))
+        .collect();
+    assert_eq!(lines.len(), want.len());
+    for (line, want) in lines.into_iter().zip(want) {
+        let Untagged::Esearch { uid: true, all, .. } = fetch(line) else {
+            panic!("expected a UID ESEARCH: {line}");
+        };
+        assert_eq!(all, want, "{line}");
+    }
+}
+
+#[test]
 fn modseq_is_read_from_fetch() {
     // RFC 7162 §3.1.4.1
     let Untagged::Fetch(d) = fetch("* 4 FETCH (UID 12 FLAGS (\\Seen) MODSEQ (624140003))\r\n")
@@ -785,6 +861,28 @@ fn encode(r: &Response) -> Vec<u8> {
                         out.extend_from_slice(format!(" {uid}").as_bytes());
                     }
                 }
+                Untagged::Esearch { tag, uid, all } => {
+                    out.extend_from_slice(b"ESEARCH");
+                    if let Some(tag) = tag {
+                        out.extend_from_slice(format!(" (TAG \"{tag}\")").as_bytes());
+                    }
+                    if *uid {
+                        out.extend_from_slice(b" UID");
+                    }
+                    if !all.is_empty() {
+                        let set: Vec<String> = all
+                            .iter()
+                            .map(|(a, b)| {
+                                if a == b {
+                                    a.to_string()
+                                } else {
+                                    format!("{a}:{b}")
+                                }
+                            })
+                            .collect();
+                        out.extend_from_slice(format!(" ALL {}", set.join(",")).as_bytes());
+                    }
+                }
                 Untagged::Vanished { earlier, uids } => {
                     out.extend_from_slice(b"VANISHED ");
                     if *earlier {
@@ -879,6 +977,19 @@ fn response() -> impl Strategy<Value = Response> {
                 .collect::<Vec<_>>())
         )
             .prop_map(|(earlier, uids)| Response::Untagged(Untagged::Vanished { earlier, uids })),
+        (
+            prop::option::of("[A-Za-z0-9]{1,8}"),
+            any::<bool>(),
+            prop::collection::vec((1u32.., 1u32..), 0..6).prop_map(|ranges| ranges
+                .into_iter()
+                .map(|(a, b)| (a.min(b), a.max(b)))
+                .collect::<Vec<_>>())
+        )
+            .prop_map(|(tag, uid, all)| Response::Untagged(Untagged::Esearch {
+                tag,
+                uid,
+                all
+            })),
     ]
 }
 

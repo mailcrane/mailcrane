@@ -2087,3 +2087,82 @@ async fn an_over_cap_starttls_answer_leaves_no_connection() {
     );
     server.await.expect("server");
 }
+
+/// A scripted IMAP4rev2 server for `uid_search_newest_scan`: each answer is
+/// the untagged lines for one window, in order (#1753).
+fn rev2_scan_script(answers: &[&str]) -> Session {
+    let mut script = Script::new();
+    for (n, lines) in answers.iter().enumerate() {
+        script = script
+            .text(lines)
+            .text(&format!("A{:04} OK done\r\n", n + 1));
+    }
+    script.session_as(&["IMAP4rev2"], Duration::from_secs(60)).0
+}
+
+/// #1753: an IMAP4rev2 server answers `UID SEARCH` with `* ESEARCH (TAG ..)
+/// UID ALL <set>` (RFC 9051 §6.4.4, §7.3.4), not `* SEARCH`. Before the fix
+/// every window read as empty: no new mail, and the CONDSTORE compare took
+/// every stored message as expunged.
+#[tokio::test]
+async fn an_esearch_answer_is_read_on_an_imap4rev2_server() {
+    // 5,000 messages: windows 905:* and 1:904.
+    let mut session = rev2_scan_script(&[
+        "* ESEARCH (TAG \"A0001\") UID ALL 4999:5000\r\n",
+        "* ESEARCH (TAG \"A0002\") UID ALL 2:3,7\r\n",
+    ]);
+    let mut scan = session
+        .uid_search_newest_scan(5_000, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert!(!scan.unanswered);
+    scan.uids.sort_unstable();
+    assert_eq!(scan.uids, [2, 3, 7, 4999, 5000]);
+}
+
+/// #1753: an ESEARCH with no `ALL` is an answer: nothing matched (RFC 9051
+/// §6.4.4); so is one without the optional `(TAG ..)`. One for another
+/// command, in sequence numbers (no `UID`), or that counts matches or holds
+/// data it can't read without listing them, is not, and neither is no
+/// answer at all: the window's UIDs are unknown, not absent.
+#[tokio::test]
+async fn only_this_commands_uid_esearch_answers_it() {
+    for (answer, uids) in [
+        ("* ESEARCH (TAG \"A0001\") UID\r\n", Vec::new()),
+        ("* ESEARCH (TAG \"A0001\") UID COUNT 0\r\n", Vec::new()),
+        ("* ESEARCH UID ALL 5\r\n", vec![5]),
+        (
+            "* ESEARCH (TAG \"A0001\") UID MODSEQ 917 ALL 5\r\n",
+            vec![5],
+        ),
+        (
+            "* ESEARCH (TAG \"A0001\") UID ALL 5 XEXT (1 2)\r\n",
+            vec![5],
+        ),
+    ] {
+        let mut session = rev2_scan_script(&[answer]);
+        let scan = session
+            .uid_search_newest_scan(100, 1, 1_000, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert_eq!((scan.uids, scan.unanswered), (uids, false), "{answer:?}");
+    }
+    for answer in [
+        "* ESEARCH (TAG \"A0009\") UID ALL 5\r\n",
+        "* ESEARCH (TAG \"A0001\") ALL 5\r\n",
+        "* ESEARCH (TAG \"A0001\") UID ALL 1:*\r\n",
+        "* ESEARCH (TAG \"A0001\") UID MIN 1 MAX 5000 COUNT 4200\r\n",
+        "* ESEARCH (TAG \"A0001\") UID XEXT (1 2) ALL 5\r\n",
+        "* ESEARCH (TAG \"A0001\") UID MODSEQ 917\r\n",
+        "* ESEARCH (TAG \"A0001\") UID ALL 1:3 ALL 5\r\n",
+        "",
+    ] {
+        let mut session = rev2_scan_script(&[answer]);
+        let scan = session
+            .uid_search_newest_scan(100, 1, 1_000, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert!(scan.uids.is_empty(), "{answer:?}");
+        assert!(scan.unanswered, "{answer:?}");
+    }
+}

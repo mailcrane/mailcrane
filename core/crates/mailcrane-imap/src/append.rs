@@ -2,7 +2,7 @@
 //! and sent copies.
 
 use crate::command::Arg;
-use crate::parser::{Code, StatusKind, Untagged};
+use crate::parser::{Code, StatusKind};
 use crate::session::Session;
 use crate::store_cmds::ChangeError;
 
@@ -131,15 +131,11 @@ impl Session {
         if done.status != StatusKind::Ok {
             return Err(ChangeError::Refused { transient: false });
         }
-        let mut uids: Vec<u32> = done
-            .untagged
-            .iter()
-            .filter_map(|u| match u {
-                Untagged::Search(list) => Some(list.iter().copied()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753). With
+        // neither, nothing found, as before: some servers leave out an
+        // empty `* SEARCH`, and an error here would hold up replay and the
+        // Sent copy on every run.
+        let mut uids = done.search_hits().unwrap_or_default();
         uids.sort_unstable();
         uids.dedup();
         Ok(uids)

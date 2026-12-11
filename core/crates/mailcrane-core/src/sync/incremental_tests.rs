@@ -2551,3 +2551,75 @@ async fn a_qresync_select_failing_otherwise_keeps_the_modseq() {
         );
     }
 }
+
+/// A CONDSTORE check whose UID SEARCH gets no answer of its own (only an
+/// ESEARCH for another tag) keeps every stored message: what the server
+/// holds is unknown, not empty (#1753, #1922 review).
+#[tokio::test]
+async fn a_condstore_check_with_no_search_answer_deletes_nothing() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(INBOX, raws(10))
+        .quirk(Quirk::NoQresync)
+        .start()
+        .await
+        .expect("fake imap starts");
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+
+    let unanswering = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .quirk(Quirk::NoQresync)
+        .quirk(Quirk::EsearchOtherTag)
+        .start()
+        .await
+        .expect("unanswering imap starts");
+    let mut session = connect(&unanswering).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Condstore);
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        (1..=10).collect::<Vec<u32>>()
+    );
+}
+
+/// #1753: an IMAP4rev2 server answers `UID SEARCH` with `* ESEARCH`, not
+/// `* SEARCH` (RFC 9051 §6.4.4, §7.3.4). Before the fix every search read
+/// as empty: the first sync stored nothing, new mail never came, and the
+/// CONDSTORE expunge check took every stored message as gone.
+#[tokio::test]
+async fn each_strategy_reads_an_esearch_answer() {
+    for (quirk, strategy) in STRATEGIES {
+        let mut builder = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .folder(INBOX, raws(10))
+            .quirk(Quirk::Esearch);
+        if let Some(quirk) = quirk {
+            builder = builder.quirk(quirk);
+        }
+        let imap = builder.start().await.expect("fake imap starts");
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            (1..=10).collect::<Vec<u32>>(),
+            "{quirk:?}"
+        );
+
+        mailbox.deliver(INBOX, raw(11)).await;
+        mailbox.expunge(INBOX, 5).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!((report.strategy, report.new), (strategy, 1), "{quirk:?}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            [1, 2, 3, 4, 6, 7, 8, 9, 10, 11],
+            "{quirk:?}"
+        );
+    }
+}

@@ -395,9 +395,45 @@ impl std::fmt::Debug for Session {
 
 /// The untagged responses and the tagged result of one command.
 pub(crate) struct Done {
+    /// The command's tag, which an `ESEARCH` answer names (RFC 9051
+    /// §7.3.4).
+    pub(crate) tag: String,
     pub(crate) untagged: Vec<Untagged>,
     pub(crate) status: StatusKind,
     pub(crate) text: RespText,
+}
+
+impl Done {
+    /// What a `UID SEARCH` found: the numbers of every `* SEARCH` (RFC
+    /// 9051 §7.3.2) and of every `* ESEARCH (TAG "<this tag>") UID ALL ..`
+    /// (§7.3.4), which an IMAP4rev2 server sends instead (#1753). One with
+    /// no `(TAG ..)` counts too: the correlator is optional in the grammar
+    /// (§9, `esearch-response`), and the session runs one command at a
+    /// time. An ESEARCH for another command, or without `UID` (sequence
+    /// numbers), is not an answer to this one. `None` if the answer held neither:
+    /// the server must send one, even empty, so the UIDs are unknown, not
+    /// absent. Unsorted, with any repeats; the ranges were counted against
+    /// [`MAX_COMMAND_ITEMS`] as they arrived, so expanding them is bounded.
+    pub(crate) fn search_hits(&self) -> Option<Vec<u32>> {
+        let mut hits: Option<Vec<u32>> = None;
+        for untagged in &self.untagged {
+            match untagged {
+                Untagged::Search(list) => hits.get_or_insert_with(Vec::new).extend_from_slice(list),
+                Untagged::Esearch {
+                    tag,
+                    uid: true,
+                    all,
+                } if tag.as_ref().is_none_or(|t| *t == self.tag) => {
+                    let out = hits.get_or_insert_with(Vec::new);
+                    for &(low, high) in all {
+                        out.extend(low..=high);
+                    }
+                }
+                _ => {}
+            }
+        }
+        hits
+    }
 }
 
 fn valid_credential(value: &str) -> bool {
@@ -1411,6 +1447,7 @@ async fn exchange_counted(
                     text,
                 }) if t == tag => {
                     return Ok(Done {
+                        tag: t,
                         untagged,
                         status,
                         text,
@@ -1450,6 +1487,7 @@ async fn exchange_counted(
                 text,
             }) if t == tag => {
                 return Ok(Done {
+                    tag: t,
                     untagged,
                     status,
                     text,
@@ -1551,6 +1589,12 @@ fn items(u: &Untagged) -> usize {
                 .saturating_add(names)
         }
         Untagged::Search(list) => list.len(),
+        // Each UID a range stands for, as `* SEARCH` would list it: the
+        // collectors expand them (#1753).
+        Untagged::Esearch { all, .. } => all.iter().fold(0usize, |n, (a, b)| {
+            let len = usize::try_from(b.saturating_sub(*a)).unwrap_or(usize::MAX);
+            n.saturating_add(len.saturating_add(1))
+        }),
         Untagged::Vanished { uids, .. } => uids.len(),
         Untagged::FetchMalformed { .. }
         | Untagged::Exists(_)

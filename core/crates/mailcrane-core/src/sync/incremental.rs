@@ -636,16 +636,23 @@ impl FolderSyncer<'_> {
             self.fetch_flags_windowed(&stored, Some(modseq)).await?
         };
         log_skipped(&fetched);
-        let present: HashSet<u32> = self
+        let scan = self
             .session
-            .uid_search_newest(info.exists, cached.low, cached.high, &[], usize::MAX)
-            .await?
-            .into_iter()
-            .collect();
-        let expunged: Vec<u32> = stored
-            .into_iter()
-            .filter(|uid| !present.contains(uid))
-            .collect();
+            .uid_search_newest_scan(info.exists, cached.low, cached.high, &[], usize::MAX)
+            .await?;
+        // A window with no answer (neither `* SEARCH` nor this command's
+        // `* ESEARCH`) says nothing about what it holds: delete nothing
+        // rather than every stored message in it (#1753).
+        let expunged: Vec<u32> = if scan.unanswered {
+            tracing::warn!("a UID SEARCH got no answer; no message is taken as expunged");
+            Vec::new()
+        } else {
+            let present: HashSet<u32> = scan.uids.into_iter().collect();
+            stored
+                .into_iter()
+                .filter(|uid| !present.contains(uid))
+                .collect()
+        };
         let rows = to_rows(&fetched, cached.high);
         let applied = self.apply(folder, &expunged, &rows)?;
         let changed = applied.changed;
