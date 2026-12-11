@@ -2323,6 +2323,103 @@ async fn mail_before_another_folder_keeps_the_state_is_stored() {
     assert_eq!(subjects(&s.store, trash), ["Subject t1"]);
 }
 
+/// #1907 review: a folder marked synced with no Email state runs its first
+/// sync again, and the batch keeps the state. t2, delivered while that batch
+/// is held, is covered by the state but wasn't listed by the query, and the
+/// catch-up that would store it fails. The folder stays marked, so the next
+/// sync doesn't run the first sync: the catch-up runs again there, and stores t2.
+#[tokio::test]
+async fn a_failed_catch_up_in_a_folder_synced_with_no_state_runs_again() {
+    let hold = mailcrane_testkit::Hold::new();
+    let s = setup_faulted(
+        Store::open_in_memory().expect("store"),
+        &[mailcrane_testkit::Fault::HoldOnce {
+            text: "blobId".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = folder_of(&s, "mb-trash");
+    assert_eq!(j.sync_folder(trash).await.expect("first sync"), 0);
+    assert!(is_synced(&s, trash));
+
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    let syncing = j.sync_folder(trash);
+    let racing = async {
+        tokio::time::timeout(Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held Email/get");
+        s.server
+            .deliver(email("t2", "mb-trash", "2026-11-26T09:00:00Z", false));
+        s.server.fail_email_get_for("t2");
+        hold.release();
+    };
+    let (synced, ()) = tokio::join!(syncing, racing);
+    synced.expect_err("the catch-up fails");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1"]);
+    assert!(s
+        .store
+        .jmap_state(s.account, "Email")
+        .expect("state")
+        .is_some());
+
+    s.server.accept_api();
+    j.sync_folder(trash).await.expect("next sync");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1", "Subject t2"]);
+}
+
+/// #1907 review: on a server that refuses an empty `Email/get`, syncing one
+/// empty folder leaves another one synced empty marked: the marks don't move
+/// from folder to folder while the account has no state.
+#[tokio::test]
+async fn empty_folders_synced_with_no_state_keep_their_marks() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = folder_of(&s, "mb-trash");
+    let drafts = folder_of(&s, "mb-drafts");
+    j.sync_folder(trash).await.expect("trash");
+    j.sync_folder(drafts).await.expect("drafts");
+    j.sync_folder(trash).await.expect("trash again");
+    assert!(is_synced(&s, trash));
+    assert!(is_synced(&s, drafts));
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+}
+
+/// #1907 review: a first sync run again in a folder marked synced, while the
+/// account has no Email state, doesn't stamp the folder as synced now: its
+/// orphan colour hides keep the age they had (#1261).
+#[tokio::test]
+async fn a_first_sync_run_again_leaves_the_synced_stamp() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("mail.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = folder_of(&s, "mb-trash");
+    j.sync_folder(trash).await.expect("first sync");
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    let stamp = |conn: &rusqlite::Connection| -> Option<i64> {
+        conn.query_row(
+            "SELECT synced_at FROM folders WHERE id = ?1",
+            [trash.0],
+            |r| r.get(0),
+        )
+        .expect("synced_at")
+    };
+    assert!(stamp(&conn).is_some());
+    conn.execute("UPDATE folders SET synced_at = 1 WHERE id = ?1", [trash.0])
+        .expect("stamp");
+    j.sync_folder(trash).await.expect("run again");
+    assert_eq!(stamp(&conn), Some(1));
+}
+
 #[tokio::test]
 async fn a_deleted_message_is_not_submitted_over_jmap_while_held() {
     // #1364: the JMAP send pass skips a message held after Delete; after
