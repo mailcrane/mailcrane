@@ -1250,6 +1250,25 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aClosedComposeLeavesNoSenderForTheNextOne() {
+        // #1981: closing a reply from account 2 cleared Compose's arguments while the screen faded out, which
+        // started the reset message again From 2; the next Compose, opened from account 1, kept that sender.
+        val ann = AccountSummary(1, "ann@example.org", "Ann")
+        val core = FakeCore(accounts = listOf(ann, AccountSummary(2, "ann@example.net", "")))
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(2, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"), session = 1)
+        assertEquals(2L, vm.state.value.fromAccountId)
+        vm.reset()
+        // The closing screen, its arguments cleared, starts its session again.
+        vm.start(2, session = 1)
+        assertNull("a closed session picks no sender", vm.state.value.fromAccountId)
+        vm.start(1, session = 2)
+        assertEquals("the next message starts From the account on screen", 1L, vm.state.value.fromAccountId)
+        vm.start(1, session = 2)
+        assertEquals("starting it again (rotation) keeps it", 1L, vm.state.value.fromAccountId)
+    }
+
+    @Test
     fun theFromPickerOffersOnlyAccountsThatCanSend() {
         // #1493: the "Load test mail" account is kept on this device only and has no server.
         val fixtures = AccountSummary(1, "fixtures@example.org", "Fixtures", canSend = false)

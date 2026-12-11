@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -53,6 +54,7 @@ import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import java.io.Serializable
+import kotlin.random.Random
 
 /**
  * The signed-in part of the app: the mailbox, and the compose screen, which grows out of the compose
@@ -80,6 +82,13 @@ fun MailHome(
     var reply by rememberSaveable { mutableStateOf<ReplyRequest?>(null) }
     var draft by rememberSaveable { mutableStateOf<DraftRequest?>(null) }
     var prefill by rememberSaveable { mutableStateOf<ComposePrefill?>(null) }
+    // A new one for each opening of Compose (#1981): the closing screen, its arguments cleared as it fades out,
+    // can't start the next message, and a Compose opened during that fade starts afresh.
+    var composeSession by rememberSaveable { mutableLongStateOf(0L) }
+    val openCompose = {
+        composeSession = Random.nextLong()
+        composing = true
+    }
     var notice by rememberSaveable { mutableStateOf<String?>(null) }
     val resources = LocalResources.current
     // A sent message still waiting while Undo is offered. It keeps when it was sent, not only how long it
@@ -110,7 +119,7 @@ fun MailHome(
             } else {
                 draft = DraftRequest(draftId = it)
                 reply = null
-                composing = true
+                openCompose()
             }
         },
         onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
@@ -161,6 +170,7 @@ fun MailHome(
                     reply = reply,
                     draft = draft,
                     prefill = prefill,
+                    session = composeSession,
                     onDone = { result ->
                         showResult(result)
                         composing = false
@@ -189,25 +199,25 @@ fun MailHome(
                         reply = null
                         draft = null
                         prefill = null
-                        composing = true
+                        openCompose()
                     },
                     onReply = {
                         reply = it
                         draft = null
                         prefill = null
-                        composing = true
+                        openCompose()
                     },
                     onOpenDraft = {
                         draft = it
                         reply = null
                         prefill = null
-                        composing = true
+                        openCompose()
                     },
                     onComposeTo = {
                         prefill = it
                         reply = null
                         draft = null
-                        composing = true
+                        openCompose()
                     },
                     composeFabModifier = shared,
                     notice = notice,

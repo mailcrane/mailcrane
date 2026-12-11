@@ -71,7 +71,10 @@ import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.launch
 
-/** Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. */
+/**
+ * Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. [session] is new for
+ * each opening of the screen (#1981).
+ */
 @Composable
 fun ComposeScreen(
     accountId: Long,
@@ -80,10 +83,13 @@ fun ComposeScreen(
     reply: ReplyRequest? = null,
     draft: DraftRequest? = null,
     prefill: ComposePrefill? = null,
+    session: Long? = null,
     viewModel: ComposeViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    LaunchedEffect(viewModel, accountId, reply, draft, prefill) { viewModel.start(accountId, reply, draft, prefill) }
+    LaunchedEffect(viewModel, session, accountId, reply, draft, prefill) {
+        viewModel.start(accountId, reply, draft, prefill, session)
+    }
     LaunchedEffect(state.result) {
         state.result?.let {
             viewModel.reset()
