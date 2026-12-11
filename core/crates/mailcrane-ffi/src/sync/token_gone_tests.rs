@@ -13,7 +13,7 @@
 use super::prefetch_tests::runtime_for_fakes;
 use super::tests::{Collect, Platform};
 use super::*;
-use crate::secrets::install_secret_store;
+use crate::secrets::{install_secret_store, PlatformSecretStore};
 use mailcrane_store::{NewAccount, NewSnooze, SignInMethod, SignInScope};
 use mailcrane_testkit::FakeImap;
 
@@ -78,8 +78,19 @@ fn a_token_gone_oauth_account_is_replayed_once_then_left_until_it_signs_in() {
     )
     .expect("to wake");
     // No refresh token and no access token (none cached for this new
-    // database), and no sign-out recorded.
-    install_secret_store(Arc::new(Platform::default()));
+    // database), and no sign-out recorded. The store holds the passwords
+    // the tests running alongside log in with (`pw` for low ids), so
+    // installing it doesn't fail their logins.
+    let platform = Platform::default();
+    for id in 1..=8 {
+        platform
+            .put(
+                SecretKey::account_password(id).as_str().to_owned(),
+                b"pw".to_vec(),
+            )
+            .expect("password");
+    }
+    install_secret_store(Arc::new(platform));
     assert_eq!(store.sign_in_needed(account).expect("read"), Vec::new());
     let engine = SyncEngine::new(path.clone(), Arc::new(Collect::default()));
     *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
