@@ -84,6 +84,17 @@ async fn a_refused_sign_in_is_sign_in_again_on_connect_with_no_request() {
     let (store, secrets, account) = oauth_account();
     let result = stored::connect(&store, &secrets, account, None).await;
     assert_eq!(result.err(), Some(SyncErrorKind::SignInAgain));
+    // Recorded after this first failure (#1920): the store can't read the
+    // keychain, so without the row a background retry would try again.
+    let rows = store.sign_in_needed(account).expect("read");
+    assert_eq!(
+        rows.iter().map(|r| (r.scope, r.method)).collect::<Vec<_>>(),
+        vec![(
+            mailcrane_store::SignInScope::Receiving,
+            mailcrane_store::SignInMethod::OAuth
+        )],
+        "{rows:?}"
+    );
 }
 
 #[test]
