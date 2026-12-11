@@ -2305,3 +2305,336 @@ async fn a_hold_record_takes_back_a_message_a_recovery_queued_meanwhile() {
     assert_eq!(send_due_at(&s, NOW + 3_600).await.sent, 0);
     assert_eq!(s.smtp.sent().await.len(), sent, "only the server's copy");
 }
+
+// ---- Scheduled send: asked again soon after a try that may pass (#1973)
+
+const DAY: i64 = 86_400;
+
+fn next_look(s: &Setup, now: i64) -> Option<i64> {
+    status(&s.store, s.account, now, &|_| false)
+        .expect("status")
+        .next_attempt_at
+}
+
+fn recheck_of(s: &Setup, account: AccountId) -> (Option<i64>, i64) {
+    s.store.schedule_recheck(account).expect("recheck")
+}
+
+#[tokio::test]
+async fn recheck_soon_after_secure_storage_was_locked() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    s.secrets
+        .fail_with(Some(mailcrane_core::secrets::SecretError::Unavailable));
+    decide_at(&s, NOW).await;
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + DAY)
+    );
+    assert_eq!(next_look(&s, NOW), Some(NOW + 300));
+}
+
+#[tokio::test]
+async fn recheck_soon_after_the_probe_failed() {
+    // The connection drops at EHLO: the FUTURERELEASE probe fails.
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + DAY)
+    );
+    assert!(s.smtp.sent().await.is_empty());
+    assert_eq!(next_look(&s, NOW), Some(NOW + 300));
+}
+
+/// A second hand-over failure gives that message to the device; the next
+/// one, not tried in that pass, still gets the early look (#1973 review):
+/// 5 minutes, as the probe before it worked and started the count again
+/// (#2004 review).
+#[tokio::test]
+async fn recheck_soon_after_a_second_hand_over_failure() {
+    let s = holding(&[Fault::TempFailure]).await;
+    let first = schedule(&s.store, &draft(&s, "First"), NOW + DAY, NOW).expect("scheduled");
+    let next = schedule(&s.store, &draft(&s, "Next"), NOW + 2 * DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    decide_at(&s, NOW + 300).await;
+    assert_eq!(mode_of(&s, first).1, ScheduleMode::Device);
+    assert_eq!(
+        mode_of(&s, next),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 2 * DAY)
+    );
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300 + 300), 1));
+    assert_eq!(next_look(&s, NOW + 300), Some(NOW + 600));
+}
+
+#[tokio::test]
+async fn recheck_soon_after_a_first_hand_over_failure() {
+    let s = holding(&[Fault::TempFailure]).await;
+    schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300), 1));
+    assert_eq!(next_look(&s, NOW), Some(NOW + 300));
+}
+
+/// Each look `status` names fails again: the gaps, worked out by hand,
+/// are 300 · 2^(n-1) seconds, at most an hour.
+#[tokio::test]
+async fn recheck_gaps_double_up_to_an_hour() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    let mut at = NOW;
+    for gap in [300, 600, 1_200, 2_400, 3_600, 3_600] {
+        decide_at(&s, at).await;
+        let next = next_look(&s, at).expect("a next look");
+        assert_eq!(next - at, gap, "after the try at {at}");
+        at = next;
+    }
+}
+
+#[tokio::test]
+async fn recheck_never_past_the_message_nor_a_loop_nor_past_an_hour() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    let id = schedule(&s.store, &draft(&s, "Soon"), NOW + 900, NOW).expect("scheduled");
+    for _ in 0..3 {
+        decide_at(&s, NOW).await;
+    }
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 1_200), 3));
+    assert_eq!(next_look(&s, NOW), Some(NOW + 900), "capped at its time");
+    // Moved later: the cap follows the row as it is now.
+    reschedule(&s.store, id, NOW + DAY).expect("moved");
+    assert_eq!(next_look(&s, NOW), Some(NOW + 1_200));
+    // Past the stored time with no pass since (one failed early, or is
+    // still running): taken as a fourth failed try, so the back-off's next
+    // gap (40 minutes), never a wake-up loop at `now` nor a flat 5-minute
+    // one (#2004 self-review).
+    assert_eq!(next_look(&s, NOW + 2_000), Some(NOW + 2_000 + 2_400));
+    // The clock set back 10 hours: an hour at most, the longest gap, not
+    // the stored time 10 hours and 20 minutes away.
+    let back = NOW - 10 * 3_600;
+    assert_eq!(next_look(&s, back), Some(back + 3_600));
+    // Deleted: nothing undecided left, so no early look.
+    delete(&s.store, id, NOW).expect("deleted");
+    assert_eq!(next_look(&s, NOW), None);
+}
+
+/// A pass that decides every message clears the recheck: one held by the
+/// server, one too far ahead for it (a week at most), given to the device.
+#[tokio::test]
+async fn recheck_cleared_once_a_pass_decides_them() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    let held = schedule(&s.store, &draft(&s, "Held"), NOW + DAY, NOW).expect("scheduled");
+    let far = schedule(&s.store, &draft(&s, "Far"), NOW + 8 * DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    decide_at(&s, NOW + 300).await;
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300 + 600), 2));
+    s.smtp.set_faults(Vec::new());
+    decide_at(&s, NOW + 900).await;
+    assert_eq!(state(&s, held).schedule_mode, ScheduleMode::Server);
+    assert_eq!(state(&s, far).schedule_mode, ScheduleMode::Device);
+    assert_eq!(recheck_of(&s, s.account), (None, 0));
+    assert_eq!(
+        next_look(&s, NOW + 900),
+        Some(NOW + 8 * DAY),
+        "its own time"
+    );
+}
+
+#[tokio::test]
+async fn recheck_only_for_the_failing_account() {
+    let s = holding(&[]).await;
+    // Nothing listens on port 1: its probe can't connect.
+    let failing = account_at(&s, "dan@example.org", 1, Security::Tls, false);
+    schedule(&s.store, &draft(&s, "Fine"), NOW + DAY, NOW).expect("scheduled");
+    schedule(
+        &s.store,
+        &draft_from(&s, failing, "Failing"),
+        NOW + DAY,
+        NOW,
+    )
+    .expect("scheduled");
+    decide_at(&s, NOW).await;
+    decide_scheduled(&s.store, &s.secrets, failing, &options(&s), NOW)
+        .await
+        .expect("decide");
+    assert_eq!(recheck_of(&s, s.account), (None, 0));
+    assert_eq!(recheck_of(&s, failing), (Some(NOW + 300), 1));
+    let failing_next = status(&s.store, failing, NOW, &|_| false).expect("status");
+    assert_eq!(failing_next.next_attempt_at, Some(NOW + 300));
+    assert_eq!(
+        next_look(&s, NOW),
+        None,
+        "held by the server: nothing to do"
+    );
+}
+
+/// A JMAP account's scheduled messages go to the device before any probe:
+/// never noted, and a count left from before is cleared (#2004 review).
+#[tokio::test]
+async fn recheck_never_noted_for_a_jmap_account() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    let jmap = s
+        .store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: String::new(),
+                email: "erin@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "erin@example.org".into(),
+            },
+            "https://jmap.example.invalid/session",
+        )
+        .expect("jmap account");
+    let id = schedule(&s.store, &draft_from(&s, jmap, "Later"), NOW + DAY, NOW).expect("scheduled");
+    // A count left from before (#2004 review): the decision clears it.
+    s.store.note_schedule_recheck(jmap, NOW).expect("note");
+    decide_scheduled(&s.store, &s.secrets, jmap, &options(&s), NOW)
+        .await
+        .expect("decide");
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Device);
+    assert_eq!(recheck_of(&s, jmap), (None, 0));
+}
+
+/// #2004 review: passes overlap. One whose list was read while another
+/// pass handed a message over finds nothing undecided, and must not end the
+/// look the other pass notes when that hand-over fails for now: the message
+/// would otherwise wait until its own time.
+#[tokio::test]
+async fn recheck_kept_while_another_pass_hands_one_over() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    // The other pass: claimed, failed for now, queued again with its error.
+    assert!(s.store.claim_scheduled(id, NOW + DAY).expect("claim"));
+    s.store.note_schedule_recheck(s.account, NOW).expect("note");
+    // This pass reads nothing undecided while it is being handed over.
+    decide_at(&s, NOW).await;
+    assert!(s
+        .store
+        .requeue_hold(id, NOW + DAY, "network")
+        .expect("requeue"));
+    assert!(state(&s, id).last_error.is_some());
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300), 1));
+    assert_eq!(next_look(&s, NOW), Some(NOW + 300));
+    assert!(s.smtp.sent().await.is_empty());
+}
+
+/// #2004 review: a night of failed probes, then one the server answers and
+/// a hand-over that fails for now: that first failure waits 5 minutes
+/// (#1940), not the hour the earlier failures had reached.
+#[tokio::test]
+async fn recheck_after_failed_probes_waits_five_minutes_for_a_hand_over() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    let mut at = NOW;
+    for _ in 0..5 {
+        decide_at(&s, at).await;
+        at = next_look(&s, at).expect("a next look");
+    }
+    assert_eq!(recheck_of(&s, s.account).1, 5);
+    s.smtp.set_faults(vec![Fault::TempFailure]);
+    decide_at(&s, at).await;
+    assert_eq!(recheck_of(&s, s.account), (Some(at + 300), 1));
+    assert_eq!(next_look(&s, at), Some(at + 300));
+}
+
+/// A server that refuses outright (a `554` greeting, RFC 5321 §3.1).
+fn refusing_server() -> u16 {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.write_all(b"554 No SMTP service here\r\n");
+        }
+    });
+    port
+}
+
+/// #2004 review: a probe the server refuses outright notes no early look
+/// (it would wake the app hourly for nothing), and ends one an earlier
+/// failure left, which would otherwise stay past and wake the app every
+/// few minutes (#2004 self-review); the message stays undecided and the
+/// device sends it at its time.
+#[tokio::test]
+async fn recheck_not_noted_when_the_probe_is_refused_outright() {
+    let s = holding(&[]).await;
+    let refusing = account_at(
+        &s,
+        "dan@example.org",
+        refusing_server(),
+        Security::Starttls,
+        false,
+    );
+    let id =
+        schedule(&s.store, &draft_from(&s, refusing, "Later"), NOW + DAY, NOW).expect("scheduled");
+    // An earlier probe failed for now.
+    s.store.note_schedule_recheck(refusing, NOW).expect("note");
+    decide_scheduled(&s.store, &s.secrets, refusing, &options(&s), NOW + 300)
+        .await
+        .expect("decide");
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + DAY)
+    );
+    assert_eq!(recheck_of(&s, refusing), (None, 0));
+}
+
+/// #2004 review: no password stored gives the messages to the device; a
+/// count left from earlier failures is cleared with them.
+#[tokio::test]
+async fn recheck_cleared_when_they_go_to_the_device_for_a_missing_password() {
+    let s = holding(&[]).await;
+    s.secrets
+        .delete(&SecretKey::account_password(s.account.0))
+        .expect("delete");
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    s.store.note_schedule_recheck(s.account, NOW).expect("note");
+    decide_at(&s, NOW).await;
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Device);
+    assert_eq!(recheck_of(&s, s.account), (None, 0));
+}
+
+/// #2004 review: signed out (an OAuth refresh token gone, or a 535 on the
+/// hand-over), the count starts again: the first failure after the user
+/// signs in waits 5 minutes. The messages stay undecided.
+#[tokio::test]
+async fn recheck_count_starts_again_when_signed_out() {
+    let s = holding(&[]).await;
+    s.store
+        .set_oauth_provider(s.account, Some("google"))
+        .expect("provider");
+    schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    for _ in 0..3 {
+        s.store.note_schedule_recheck(s.account, NOW).expect("note");
+    }
+    decide_at(&s, NOW).await;
+    assert_eq!(recheck_of(&s, s.account).1, 0);
+
+    let s = holding(&[Fault::RejectLogin]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    for _ in 0..3 {
+        s.store.note_schedule_recheck(s.account, NOW).expect("note");
+    }
+    decide_at(&s, NOW).await;
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Pending);
+    assert_eq!(recheck_of(&s, s.account).1, 0);
+}
+
+/// #2004 self-review: the last undecided message fails its hand-over a
+/// second time and goes to the device: nothing is left to ask about, so the
+/// look ends and no count is left over to lengthen the next one.
+#[tokio::test]
+async fn recheck_ends_when_the_last_one_goes_to_the_device() {
+    let s = holding(&[Fault::TempFailure]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300), 1));
+    decide_at(&s, NOW + 300).await;
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Device);
+    assert_eq!(recheck_of(&s, s.account), (None, 0));
+}

@@ -1,1 +1,1 @@
-Read and follow [AGENTS.md](AGENTS.md). It holds all the rules for working in this repository.
+Read and follow [AGENTS.md](AGENTS.md). It holds the rules for working in this repository. A review sub-agent (such as one `/code-review` starts) reads only the AGENTS.md sections it needs: always §3, §4 and §8, plus those its diff touches. Find their line ranges with the Grep tool (pattern `^## `), then read just those.

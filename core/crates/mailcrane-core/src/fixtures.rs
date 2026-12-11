@@ -105,8 +105,19 @@ pub fn import_fixtures(
     };
     let inbox = store.upsert_folder(&inbox_folder(account_id, 0))?;
     let sent = store.upsert_folder(&sent_folder(account_id, 0))?;
-    store.forget_folder(inbox)?;
-    store.forget_folder(sent)?;
+    // Empty Archive and Trash (#1612), so Archive and Delete have somewhere
+    // to go; a new load empties them too.
+    let archive = store.upsert_folder(&folder(
+        account_id,
+        "Archive",
+        "Archive",
+        FolderRole::Archive,
+        0,
+    ))?;
+    let trash = store.upsert_folder(&folder(account_id, "Trash", "Trash", FolderRole::Trash, 0))?;
+    for id in [inbox, sent, archive, trash] {
+        store.forget_folder(id)?;
+    }
 
     let count = i64::try_from(wanted.len()).unwrap_or(i64::MAX).max(1);
     let mut imported = 0usize;

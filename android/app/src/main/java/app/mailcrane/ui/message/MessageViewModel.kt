@@ -223,6 +223,11 @@ sealed interface MessageState {
         val unsubscribing: Boolean = false,
         /** The message's snooze, if it is snoozed (M4-06). */
         val snooze: SnoozeInfo? = null,
+        /**
+         * Counts the times the body's page must load again with the same HTML: a card back on screen asked for its
+         * inline images while the message was still closed (#1612 QA).
+         */
+        val pageLoad: Int = 0,
     ) : MessageState {
         /**
          * Whether the web view loads remote images: the user asked for this message, or the sender is trusted (#555),
@@ -397,7 +402,7 @@ class MessageViewModel
          * show as read and never be marked read again (#372 QA). The first call is the open [load] in `init`
          * already covers; each later one reads the message again, as on a first open.
          */
-        fun onShown() {
+        fun onShown(keepShown: Boolean = false) {
             // Shown (again): the view model is kept per message, so a message left and come back to, after an
             // Undo, can be archived or deleted again (#1040 review).
             leaving = false
@@ -406,7 +411,12 @@ class MessageViewModel
                 return
             }
             markedRead = false
-            reload()
+            // A conversation's card keeps its body on screen while it reads again, so the list never jumps (#1383).
+            if (keepShown && _state.value is MessageState.Ready) {
+                loadFrom(savedFailure(), keepShown = true)
+            } else {
+                reload()
+            }
         }
 
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
@@ -458,6 +468,12 @@ class MessageViewModel
 
         /** The message left the screen: no image is read or kept until it's loaded again (#1377 review). */
         @Volatile private var inlineClosed = false
+
+        /**
+         * An image was refused because the message was closed: its page loads again once the message is read. Taken
+         * when a read publishes, so a refusal while it runs counts, and a read cancelled or failed leaves it.
+         */
+        private val refusedWhileClosed = AtomicBoolean(false)
 
         /** Counts the core's reads of the inline images. */
         private val inlineReads = AtomicLong()
@@ -548,11 +564,14 @@ class MessageViewModel
         private fun reload() = loadFrom(savedFailure())
 
         /** Loads the message, downloading the body first if needed, showing [savedFailure] or the loading state. */
-        private fun loadFrom(savedFailure: MessageState.Failed?) {
+        private fun loadFrom(
+            savedFailure: MessageState.Failed?,
+            keepShown: Boolean = false,
+        ) {
             loading?.cancel()
             dropInlineParts()
             inlineClosed = false
-            _state.value = savedFailure ?: MessageState.Loading
+            if (!keepShown) _state.value = savedFailure ?: MessageState.Loading
             loading =
                 viewModelScope.launch {
                     try {
@@ -587,6 +606,7 @@ class MessageViewModel
                                 remoteAllowed,
                                 unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
+                                pageLoad = pageLoadAfterRead(),
                             )
                         if (settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
@@ -1083,6 +1103,12 @@ class MessageViewModel
             return null
         }
 
+        /** The body page's load count for a read publishing now: one more if an image was refused while closed. */
+        private fun pageLoadAfterRead(): Int {
+            val pageLoad = (_state.value as? MessageState.Ready)?.pageLoad ?: 0
+            return if (refusedWhileClosed.getAndSet(false)) pageLoad + 1 else pageLoad
+        }
+
         /**
          * Deletes the decrypted attachments this screen wrote (#526), off the main thread, and has the core drop
          * the decrypted copy it keeps while the message is read (#1514), through [release] (off the main thread
@@ -1341,10 +1367,23 @@ class MessageViewModel
         fun inlinePart(contentId: String): InlinePart? {
             val id = messageId
             val open = inlineOpen.get()
-            if (inlineClosed) return null
-            val parts = inlinePartsFor(id, open)?.parts ?: return null
+            if (inlineClosed) {
+                refusedWhileClosed.set(true)
+                return null
+            }
+            val parts = inlinePartsFor(id, open)?.parts ?: return overtaken(open)
             if (contentId !in parts) return null
-            return parts[contentId] ?: largeInlinePart(id, open, contentId)
+            return parts[contentId] ?: largeInlinePart(id, open, contentId) ?: overtaken(open)
+        }
+
+        /**
+         * Nothing for a request a reload or close overtook (#1612 self-review): if the message is open again, the
+         * card that kept its page (a conversation card scrolled back) loads it once more after the read, as for a
+         * request refused while closed, so its image isn't left broken.
+         */
+        private fun overtaken(open: Long): InlinePart? {
+            if (inlineOpen.get() != open) refusedWhileClosed.set(true)
+            return null
         }
 
         /** This open's images, read once for every request; null when a close or reload overtook the request. */

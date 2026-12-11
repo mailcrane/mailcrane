@@ -79,6 +79,7 @@ Gmail's servers are set by Google, and a JMAP account's server comes from its ad
 
 - IMAP and SMTP accounts, JMAP accounts (such as Fastmail) and Gmail, with settings found for you.
 - Several accounts at once, each with its own colour, name and signature.
+- Conversations show their messages one under the other. The newest message and every unread one are open. The others are one-line rows: tap a row to open it, tap its header to close it. A run of four or more older rows folds into "N earlier messages"; tap that to show them.
 - Reading mail. HTML messages are cleaned before they're shown and never run scripts. Pictures from the internet load only when you ask, or always for senders you trust. Quoted reply text is folded away.
 - Writing, replying and forwarding, with attachments, drafts, Undo send and an Outbox for mail that's waiting to go.
 - Archive, delete and move, with Undo; snooze; colour flags; rules.
@@ -90,7 +91,6 @@ Gmail's servers are set by Google, and a JMAP account's server comes from its ad
 
 These are known and tracked. You don't need to report them, but tell us on the issue if one gets in your way.
 
-- **Conversations** open as a list of messages, and each message opens on its own screen. Showing them inline, newest open and the rest folded, is [#1383](https://github.com/mailcrane/mailcrane/issues/1383).
 - **Sharing to Mailcrane** from another app, and opening `mailto:` links in it, don't work yet ([#1341](https://github.com/mailcrane/mailcrane/issues/1341)).
 - **Microsoft accounts** (Outlook.com, Hotmail, Microsoft 365) can't sign in yet ([#45](https://github.com/mailcrane/mailcrane/issues/45)).
 - **iCloud, Yahoo and AOL** work with an app password you make yourself; guided setup for them isn't built yet ([#47](https://github.com/mailcrane/mailcrane/issues/47)).

@@ -272,6 +272,7 @@ fn the_conversation_fixtures_group_into_conversations() {
     assert_eq!(count_of("Lunch on Friday?"), [2]);
     assert_eq!(count_of("Release plans"), [4]);
     assert_eq!(count_of("Train times for the trip"), [2]);
+    assert_eq!(count_of("Long thread for scrolling back"), [24]);
     // The reply in Sent is part of the same conversation.
     let trip = threads
         .iter()
@@ -329,4 +330,21 @@ fn an_lf_only_fixture_imports_with_its_subject() {
         .expect("body")
         .expect("stored");
     assert_eq!(raw, eml("plain-lf"), "stored as the CRLF message");
+}
+
+#[test]
+fn the_fixtures_account_has_an_empty_archive_and_trash() {
+    let store = Store::open_in_memory().expect("store");
+    let report = import_fixtures(&store, &repository_fixtures(), NOW).expect("import");
+    let folders = store.list_folders(report.account_id).expect("folders");
+    for role in [FolderRole::Archive, FolderRole::Trash] {
+        let folder = folders
+            .iter()
+            .find(|f| f.details.role == Some(role))
+            .expect("folder");
+        assert!(store
+            .list_messages(folder.id, 10, 0)
+            .expect("list")
+            .is_empty());
+    }
 }

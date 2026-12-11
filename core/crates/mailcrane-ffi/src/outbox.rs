@@ -502,8 +502,11 @@ pub struct OutboxStatus {
     /// of what went out rather than wait for the held ones.
     pub held: u32,
     /// When to look again (Unix seconds), if anything is left: when the
-    /// next queued message is due, or a few minutes from now when one left
-    /// `sending` is to be checked again, whichever comes first.
+    /// next queued message is due, a few minutes from now when one left
+    /// `sending` is to be checked again, or when the server is to be asked
+    /// again to hold scheduled messages a try couldn't decide (#1973: 5
+    /// minutes, doubling to an hour, never past their time), whichever
+    /// comes first.
     pub next_attempt_at: Option<i64>,
 }
 
