@@ -86,7 +86,9 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 ///   FFI ([`decide_scheduled_marking`]'s `unrecorded`) keeps it from
 ///   recovery and records it on a later pass, but a process killed between
 ///   the server's accept and the write still gives at most one extra copy,
-///   never a lost one.
+///   never a lost one. This function itself passes no `unrecorded`, so a
+///   caller of it (or of [`super::send_due`]) that runs recovery later can
+///   still send such a message twice: only the FFI tracks them.
 pub async fn decide_scheduled(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -107,8 +109,10 @@ pub async fn decide_scheduled(
 }
 
 /// The pauses between tries of recording a hold the server accepted
-/// (#1978): a busy or briefly full database may take the write a moment
-/// later. Three tries in all.
+/// (#1978): a briefly full disk or a failed write may take it a moment
+/// later. A busy database has already waited out the connection's busy
+/// timeout before a try fails, so the pass may wait that long per try.
+/// Three tries in all.
 pub const RECORD_PAUSES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
 
 /// [`decide_scheduled`], calling `mark` for each message just before its
@@ -229,15 +233,25 @@ pub async fn decide_scheduled_marking<G>(
                 // hand-over, and its Sent copy waits for its time (#1940).
                 // Tried again if it fails (#1978): left unrecorded, recovery
                 // would give it to the device, and it would go out twice.
-                if let Err(error) =
-                    record_held_retrying(store, message.id, &report.rejected, now).await
-                {
-                    tracing::warn!(
+                match record_held_retrying(store, message.id, &report.rejected, now).await {
+                    Ok(true) => {}
+                    // Moved on during the hand-over (deleted, or taken by a
+                    // recovery `mark` didn't keep out): the server holds it
+                    // anyway, so say so.
+                    Ok(false) => tracing::warn!(
                         account = account.0,
-                        "couldn't record a hold the server accepted"
-                    );
-                    unrecorded(message.id, &report.rejected, now);
-                    return Err(error);
+                        "a hold the server accepted found its message moved on"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            account = account.0,
+                            "couldn't record a hold the server accepted"
+                        );
+                        unrecorded(message.id, &report.rejected, now);
+                        // The rest wait for the next pass: the store is
+                        // failing, so their holds couldn't be recorded either.
+                        return Err(error);
+                    }
                 }
                 continue;
             }

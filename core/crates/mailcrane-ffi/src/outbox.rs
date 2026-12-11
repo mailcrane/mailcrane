@@ -528,7 +528,7 @@ async fn decide_scheduled(
 ) -> Result<(), mailcrane_store::StoreError> {
     let store = Store::open(db_path)?;
     let scope = Store::scope_of(db_path);
-    record_unrecorded(&store, &scope, account);
+    record_unrecorded(&store, &scope);
     outbox::decide_scheduled_marking(
         &store,
         secrets,
@@ -550,14 +550,16 @@ async fn decide_scheduled(
     .await
 }
 
-/// Tries again to record the account's holds this process couldn't record
-/// (#1978). Each is forgotten once recorded, or once its message is no
+/// Tries again to record the holds this process couldn't record, for every
+/// account in `scope` (#1978). Each is forgotten once recorded, or once its message is no
 /// longer `sending` and undecided (deleted, or changed meanwhile: nothing is
 /// written then); one that fails again is kept for the next pass.
-fn record_unrecorded(store: &Store, scope: &str, account: AccountId) {
+fn record_unrecorded(store: &Store, scope: &str) {
     let waiting: Vec<(i64, Unrecorded)> = unrecorded_set()
         .iter()
-        .filter(|((s, _), u)| s == scope && u.account == account)
+        // Every account's, not only the one being sent: a removed
+        // account's entries are then forgotten (its message is gone).
+        .filter(|((s, _), _)| s == scope)
         .map(|((_, id), u)| (*id, u.clone()))
         .collect();
     for (id, hold) in waiting {
@@ -566,7 +568,7 @@ fn record_unrecorded(store: &Store, scope: &str, account: AccountId) {
                 unrecorded_set().remove(&(scope.to_owned(), id));
             }
             Err(_) => tracing::warn!(
-                account = account.0,
+                account = hold.account.0,
                 "still couldn't record a hold the server accepted"
             ),
         }
