@@ -122,15 +122,34 @@
     <string name="account_page_server_new_text">Mail on this device is downloaded again from the new server. Changes not yet sent to the old server are dropped.</string>
     <!-- #1777 review: on the Signature page when the account's settings couldn't be read. -->
     <string name="account_signature_unreadable">Couldn’t read this account’s signature.</string>
-    <!-- #555: the account page's list of senders whose images load without asking. -->
+    <!-- #555: the senders whose pictures load without asking; their own page since #2024. -->
     <string name="settings_trusted_images_header">Trusted image senders</string>
-    <string name="settings_trusted_images_explain">Images from these senders load without asking, as long as their mail passes authentication.</string>
-    <string name="settings_trusted_images_empty">No trusted senders yet. On a message, open the images menu and choose “Always show images”.</string>
-    <string name="settings_trusted_images_address">This address</string>
-    <string name="settings_trusted_images_domain">Anyone at this domain</string>
+    <string name="settings_trusted_images_explain">Pictures from these senders load without asking, as long as their mail passes authentication.</string>
+    <string name="settings_trusted_images_empty">When a message’s pictures are blocked, choose Always on the banner to add its sender here.</string>
+    <string name="settings_trusted_images_address">Only this address</string>
     <string name="settings_trusted_images_remove">Remove %1$s</string>
     <string name="settings_trusted_images_unreadable">Couldn’t read the trusted senders.</string>
     <string name="settings_trusted_images_remove_failed">Couldn’t remove %1$s.</string>
+    <!-- #2024: the page's title, and the row that opens it on an account's page and on Privacy & security. -->
+    <string name="settings_trusted_images_title">Pictures from senders you trust</string>
+    <!-- #2024: under a trusted domain. %1$s: the domain, such as example.com -->
+    <string name="settings_trusted_images_domain_only">Only %1$s, not its subdomains</string>
+    <!-- #2024: how many senders an account's list (or every account's) holds. -->
+    <plurals name="settings_trusted_images_count">
+        <item quantity="one">%d sender</item>
+        <item quantity="other">%d senders</item>
+    </plurals>
+    <!-- #2024: the count when the list is empty. -->
+    <string name="settings_trusted_images_none">None yet</string>
+    <!-- #2024: on Privacy & security's row and the page: trust is never shared between accounts. -->
+    <string name="settings_trusted_images_per_account">Each account keeps its own list.</string>
+    <!-- #2024: the search field, shown once the page holds more than 10 senders. -->
+    <string name="settings_trusted_images_search">Search senders</string>
+    <!-- #2024: when no sender matches the search. %1$s: what was typed -->
+    <string name="settings_trusted_images_no_match">No senders match “%1$s”.</string>
+    <!-- #2024: the snackbar after a removal, with Undo. %1$s: the address or domain -->
+    <string name="settings_trusted_images_removed">Removed %1$s</string>
+    <string name="settings_trusted_images_undo">Undo</string>
     <!-- Under a bundled dataset's name, such as Public Suffix List (#1655). %1$s: its version, a date or a commit; %2$s: its licence, such as MPL-2.0 -->
     <string name="about_licence_data">Data %1$s · %2$s</string>
     <!-- Above a licence text, before the web address where the library or data can be obtained (shown after it, left to right) -->

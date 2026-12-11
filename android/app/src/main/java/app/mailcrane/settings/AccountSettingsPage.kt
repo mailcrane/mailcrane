@@ -77,10 +77,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-/** What an account's page can open in its place (#775). */
-enum class AccountSubPage { RULES, SERVER, SIGNATURE }
+/** What an account's page can open in its place (#775); its trusted picture senders since #2024. */
+enum class AccountSubPage { RULES, SERVER, SIGNATURE, TRUSTED_IMAGES }
 
-/** Lets the page's sections open its Rules, Server settings and Signature pages (#775, #1284). */
+/**
+ * Lets the page's sections open its Rules, Server settings, Signature (#775, #1284) and trusted picture senders
+ * (#2024) pages.
+ */
 interface AccountPageScope {
     /** Whether Rules was opened on this visit: its own view model then has the current rules. */
     val rulesOpened: Boolean
@@ -92,7 +95,7 @@ interface AccountPageScope {
  * One account's own page (#396, an entity screen since #775): titled with the account's name and address,
  * then everything about that account and nothing else ([sections]: by default the status line, Sign-in, Your
  * name, Signature, Notifications, Sent copies, Colour, Rules and Server settings, #1284, then the trusted image
- * senders, #555), and Remove last.
+ * senders' row, #555 and #2024), and Remove last.
  * Every option edits [account] only, whichever mailbox was open behind Settings.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -155,6 +158,16 @@ internal fun AccountSettingsPage(
             AccountSubPage.SIGNATURE -> {
                 BackHandler { subPage = null }
                 SignatureScreen(accountId = account.id, onBack = { subPage = null })
+                return@PageViewModels
+            }
+            AccountSubPage.TRUSTED_IMAGES -> {
+                BackHandler { subPage = null }
+                // The row's own view model, so the page and the count it showed agree (#2024).
+                TrustedImageSendersPage(
+                    listOf(account),
+                    onBack = { subPage = null },
+                    key = trustedImagesKey(account.id),
+                )
                 return@PageViewModels
             }
             null -> Unit
@@ -252,18 +265,18 @@ internal fun subPageFor(highlight: String?): AccountSubPage? =
  * after Remove) and kept across a rotation through its parent, so a later page for the same account
  * starts from that account's saved settings. Saved state is per owner, and Hilt's factory and extras
  * come from the activity, so `hiltViewModel` works as before. Keyed by the account, so another
- * account's page never shares it.
+ * account's page never shares it; [key] is any other page's name (the trusted picture senders', #2024).
  */
 @Composable
 internal fun PageViewModels(
-    accountId: Long,
+    key: Any,
     content: @Composable () -> Unit,
 ) {
     if (LocalViewModelStoreOwner.current == null) {
         content()
         return
     }
-    key(accountId) {
+    key(key) {
         val owner = rememberViewModelStoreOwner()
         CompositionLocalProvider(LocalViewModelStoreOwner provides owner) { content() }
     }
@@ -429,14 +442,14 @@ private fun AccountPageScope.AccountRows(
         signature = { SignatureRow(account.id, onOpen = { open(AccountSubPage.SIGNATURE) }) },
         sentCopies = { SaveSentSection(account.id) },
         colour = { AccountColorSection(account.id, onChanged = onChanged) },
-        trustedImages = { TrustedImageSendersSection(account.id) },
+        trustedImages = { TrustedImagesRow(account, onOpen = { open(AccountSubPage.TRUSTED_IMAGES) }) },
     )
 }
 
 /**
  * The rows of an account's page, one line each, in #1284's order: the status line, Sign-in, Your name, Signature,
- * Notifications, Sent copies, Colour, Rules and Server settings, then the trusted image senders (#555). The rows
- * that read their own settings come in as slots. Encryption joins them once #824/#529 give it its flag.
+ * Notifications, Sent copies, Colour, Rules and Server settings, then the trusted image senders' row (#555, #2024).
+ * The rows that read their own settings come in as slots. Encryption joins them once #824/#529 give it its flag.
  */
 @Composable
 internal fun AccountRowsContent(
@@ -451,7 +464,7 @@ internal fun AccountRowsContent(
     colour: @Composable () -> Unit,
     /** Opens Update password for a password account (#766). */
     onUpdatePassword: () -> Unit = {},
-    /** The senders whose images load without asking (#555). */
+    /** The row to the senders whose images load without asking (#555), with their count (#2024). */
     trustedImages: @Composable () -> Unit = {},
 ) {
     StatusLine(account, state.details?.protocol)
