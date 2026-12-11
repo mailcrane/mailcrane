@@ -676,13 +676,32 @@ async fn a_jmap_account_sends_a_scheduled_message_from_the_device() {
         mode_and_state(&s, id),
         (ScheduleMode::Device, OutboxState::Queued)
     );
+
+    // Signed out for sending: deciding needs no login, so it is still
+    // decided (#1938 self-review).
+    let out = account_at(&s, Kind::Jmap, refused_port());
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_sign_in_needed(
+            AccountId(out),
+            mailcrane_store::SignInScope::Sending,
+            mailcrane_store::SignInMethod::Password,
+            1,
+        )
+        .expect("signed out");
+    let id = schedule_in(&s, out, "JMAP out", now() + 3_600);
+    pass(&s, out).await;
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Device, OutboxState::Queued)
+    );
 }
 
 #[tokio::test]
 async fn a_database_error_while_deciding_still_sends_the_other_mail() {
-    // #1938 self-review: the decision fails (the store refuses to mark the
-    // scheduled one for the device), yet the due message goes out, and the
-    // pass then reports the storage error.
+    // #1938 self-review and review: the decision fails (the store refuses
+    // to mark the scheduled one for the device), yet the due message goes
+    // out, and the pass still returns the status the app schedules by.
     let s = setup(&[]).await;
     let scheduled = schedule_in(&s, s.account, "Later", now() + 3_600);
     let due = enqueue_with_delay(s.db_path.clone(), draft(&s, "Now"), 0, None).expect("queued");
@@ -693,8 +712,12 @@ async fn a_database_error_while_deciding_still_sends_the_other_mail() {
              WHEN NEW.schedule_mode = 'device' BEGIN SELECT RAISE(ABORT, 'test'); END;",
         )
         .expect("trigger");
-    let result = send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s)).await;
-    assert_eq!(result.err(), Some(failed(events::SyncErrorKind::Storage)));
+    let status = pass(&s, s.account).await;
+    assert_eq!(status.remaining, 1);
+    assert_eq!(
+        status.next_attempt_at,
+        Some(stored(&s, scheduled).not_before)
+    );
     assert_eq!(s.smtp.sent().await.len(), 1);
     assert_eq!(stored(&s, due).state, OutboxState::Sent);
     assert_eq!(
@@ -880,4 +903,27 @@ fn a_message_marked_twice_stays_in_flight_until_both_are_done() {
     assert!(is_in_flight(&scope, id), "compose still sends it");
     drop(compose);
     assert!(!is_in_flight(&scope, id));
+}
+
+#[tokio::test]
+async fn an_account_signed_out_for_sending_is_not_asked_to_hold() {
+    // #766, #1938 review: no login with the refused password, so no hold;
+    // the message waits undecided until the user signs in again.
+    let s = setup_with(&[], &[Quirk::FutureRelease]).await;
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_sign_in_needed(
+            AccountId(s.account),
+            mailcrane_store::SignInScope::Sending,
+            mailcrane_store::SignInMethod::Password,
+            1,
+        )
+        .expect("signed out");
+    let id = schedule_in(&s, s.account, "Held", now() + 3_600);
+    pass(&s, s.account).await;
+    assert!(s.smtp.sent().await.is_empty(), "no login, no hold");
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Pending, OutboxState::Queued)
+    );
 }
