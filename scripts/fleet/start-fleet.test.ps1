@@ -506,7 +506,10 @@ foreach ($c in $routine) { Check ((Get-Verdict $c) -eq 'allow') "allowed: $c (go
 $emuRules = @('Bash(scripts/fleet/emu.ps1 *)', 'Bash(powershell -NoProfile -File scripts/fleet/emu.ps1 *)', 'Bash(pwsh -NoProfile -File scripts/fleet/emu.ps1 *)')
 Check (@($emuRules | Where-Object { @($lists.allow) -cnotcontains $_ }).Count -eq 0) "the emu.ps1 patterns are in the shared allow list"
 Check (@($lists.deny) -ccontains 'Bash(adb install*)') "Bash(adb install*) is still in the shared deny list"
-foreach ($c in 'powershell -NoProfile -File scripts/fleet/emu.ps1 install -Apk a.apk', 'scripts/fleet/emu.ps1 dev-mail start') {
+# #2011: QA's restart after a memory kill (restore) and its session end (shutdown) never wait on a prompt.
+foreach ($c in 'powershell -NoProfile -File scripts/fleet/emu.ps1 install -Apk a.apk', 'scripts/fleet/emu.ps1 dev-mail start',
+    'scripts/fleet/emu.ps1 restore', 'scripts/fleet/emu.ps1 restore -NoDevMail', 'powershell -NoProfile -File scripts/fleet/emu.ps1 restore',
+    'scripts/fleet/emu.ps1 shutdown', 'powershell -NoProfile -File scripts/fleet/emu.ps1 shutdown') {
     Check ((Get-Verdict $c) -eq 'allow' -and (Get-Verdict $c 'PowerShell') -eq 'allow') "allowed: $c"
 }
 # The role's own rebase push and golden recording are never refused, but always asked, though 'git push *' allows.
