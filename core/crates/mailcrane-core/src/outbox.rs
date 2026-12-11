@@ -475,7 +475,8 @@ pub struct OutboxReport {
 
 /// How often a message left `sending` is looked at again (#1932): one held
 /// because the Sent search got no answer (#1924), or one a failed recovery
-/// left. Recovery runs again before the next pass.
+/// left. The sender runs recovery again before its next pass while
+/// recovery hasn't succeeded (Android's `AccountSends`).
 pub const HOLD_RECHECK_SECS: i64 = 5 * 60;
 
 /// What is left of the account's outbox, for the sender's next pass
@@ -578,10 +579,12 @@ pub async fn send_due(
 ///
 /// A search or SELECT that fails for any reason but a refusal (`NO` or
 /// `BAD`: a dropped connection, a timeout, a reply that isn't IMAP) stops
-/// the check (#1932): that message and the rest are held the same way, as
-/// they may be in Sent, and the error is returned. A refused search reads
-/// as "not in Sent", and a refused SELECT of Sent as "can't check", as
-/// before: the message is sent again.
+/// the check (#1932): that message and the rest are treated as if no
+/// answer came, so they are held while young enough to wait, and those
+/// past their day are queued again as a held one would be. The error is
+/// returned. A refused search (or one that can't be sent, a Message-ID the
+/// command can't carry) reads as "not in Sent", and a refused SELECT of
+/// Sent as "can't check", as before: the message is sent again.
 pub async fn recover_interrupted(
     store: &Store,
     session: &mut Session,
@@ -644,9 +647,10 @@ pub async fn recover_interrupted_except(
             {
                 Ok(answer) => answer,
                 // A refused search: "not in Sent", sent again rather than lost.
-                Err(ChangeError::Refused { .. } | ChangeError::Imap(ImapError::CommandFailed)) => {
-                    SearchAnswer::Hits(Vec::new())
-                }
+                Err(
+                    ChangeError::Refused { .. }
+                    | ChangeError::Imap(ImapError::CommandFailed | ImapError::InvalidInput),
+                ) => SearchAnswer::Hits(Vec::new()),
                 // A dropped connection or the like: this one and the rest
                 // may be in Sent, so none is sent again now (#1932).
                 Err(ChangeError::Imap(e)) => {
@@ -657,6 +661,10 @@ pub async fn recover_interrupted_except(
         } else {
             SearchAnswer::Hits(Vec::new())
         };
+        // A send may have started on it while the search was out.
+        if in_flight(message.id) {
+            continue;
+        }
         match answer {
             SearchAnswer::Hits(uids) if !uids.is_empty() => {
                 store.outbox_sent(message.id, &[], now)?;

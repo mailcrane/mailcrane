@@ -12,7 +12,7 @@ use mailcrane_core::events;
 use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
 use mailcrane_core::secrets::SecretStore;
 use mailcrane_store::{AccountId, OutboxId, OutboxState, ScheduleMode, SentCopy, Store};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// The outbox messages this process is sending right now (#1932), by
@@ -20,10 +20,16 @@ use std::sync::Mutex;
 /// A message is marked before its claim makes it `sending`, so recovery
 /// ([`SyncEngine::recover_outbox`]) never takes it for one a stopped app
 /// left, and never queues it again while it goes out. Process-wide, not per
-/// [`SyncEngine`]: the apps make an engine per call.
-static IN_FLIGHT: Mutex<BTreeSet<(String, i64)>> = Mutex::new(BTreeSet::new());
+/// [`SyncEngine`]: the apps make an engine per call. Counted, as compose
+/// and the background sender can both mark one message (only one of them
+/// claims it): the mark holds until the last of them is done.
+///
+/// Scheduled messages handed to the server (`decide_scheduled`) aren't
+/// marked: on Android the background sender runs that and recovery one at a
+/// time per account (`AccountSends`), so they never overlap.
+static IN_FLIGHT: Mutex<BTreeMap<(String, i64), usize>> = Mutex::new(BTreeMap::new());
 
-fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeSet<(String, i64)>> {
+fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usize>> {
     // A panic while it was held leaves the set itself whole.
     IN_FLIGHT
         .lock()
@@ -33,7 +39,7 @@ fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeSet<(String, i64)>> {
 /// Whether this process is sending message `id` of the database `scope`
 /// right now.
 fn is_in_flight(scope: &str, id: OutboxId) -> bool {
-    in_flight_set().contains(&(scope.to_owned(), id.0))
+    in_flight_set().contains_key(&(scope.to_owned(), id.0))
 }
 
 /// Marks a message as being sent by this process until it is dropped, on
@@ -45,14 +51,20 @@ struct InFlight {
 impl InFlight {
     fn mark(scope: &str, id: OutboxId) -> Self {
         let key = (scope.to_owned(), id.0);
-        in_flight_set().insert(key.clone());
+        *in_flight_set().entry(key.clone()).or_insert(0) += 1;
         Self { key }
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        in_flight_set().remove(&self.key);
+        let mut set = in_flight_set();
+        match set.get_mut(&self.key) {
+            Some(count) if *count > 1 => *count -= 1,
+            _ => {
+                set.remove(&self.key);
+            }
+        }
     }
 }
 

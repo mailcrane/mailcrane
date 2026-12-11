@@ -717,7 +717,7 @@ fn left_sending(s: &Setup, subject: &str) -> OutboxId {
 /// Whether this process marks nothing of `s`'s database as being sent.
 fn nothing_in_flight(s: &Setup) -> bool {
     let scope = Store::scope_of(&s.db_path);
-    in_flight_set().iter().all(|(other, _)| *other != scope)
+    in_flight_set().keys().all(|(other, _)| *other != scope)
 }
 
 /// #1932: a message held `sending` (the Sent search got no answer, #1924)
@@ -864,4 +864,20 @@ async fn the_in_flight_mark_is_cleared_on_every_path() {
         .expect("pass");
     assert!(nothing_in_flight(&s), "sender: not prepared");
     assert!(s.smtp.sent().await.is_empty());
+}
+
+/// #1932 self-review: compose and the background sender can both mark one
+/// message (only one claims it). The one done first must not clear the
+/// mark while the other still sends it.
+#[test]
+fn a_message_marked_twice_stays_in_flight_until_both_are_done() {
+    let dir = tempfile::tempdir().expect("dir");
+    let scope = Store::scope_of(dir.path().join("twice.db"));
+    let id = OutboxId(7);
+    let compose = InFlight::mark(&scope, id);
+    let sender = InFlight::mark(&scope, id);
+    drop(sender);
+    assert!(is_in_flight(&scope, id), "compose still sends it");
+    drop(compose);
+    assert!(!is_in_flight(&scope, id));
 }
