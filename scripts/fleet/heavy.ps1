@@ -26,7 +26,7 @@ stop it, and everything it started, as one tree (#649).
 
 Waiting never holds the mutex (#649):
 - Before a Gradle command it waits until at least 4 GB of memory is available (MAILCRANE_HEAVY_MIN_FREE_MB
-  changes the limit), and before any other heavy command until at least 3 GB is
+  changes the limit), and before any other heavy command until at least 2 GB is
   (MAILCRANE_HEAVY_MIN_FREE_MB_OTHER; 1.5 GB until #1971), checking every 15 s. disk-sweep.ps1 never
   waits for memory: it uses almost none and is what frees the disk. It and saying what uses the
   most, and only then takes the mutex. Claude Code stops background processes (QA's tunnel, dev-mail)
@@ -533,13 +533,14 @@ $exclusive = (-not $isCargo) -or $isXtaskCi
 # 22:58). The maintainer lowered Gradle's gate from 5.5 GB to 4 GB on 4 Dec (12:11 UTC). Both are
 # parameters, to lower with data.
 $DefaultMinGradleMB = 4096   # 4 GB (maintainer decision, 4 Dec 12:11 UTC)
-# 3 GB (#1971): Claude Code stopped QA's tunnel and dev-mail for low memory twice with a 1.5 GB floor.
-$DefaultMinOtherMB = 3072
+# 2 GB (#1971): Claude Code stopped QA's tunnel and dev-mail for low memory twice with a 1.5 GB floor. The
+# maintainer set 2 GB on 11 Dec (#qa, 11:48), with the thread limits below doing the rest.
+$DefaultMinOtherMB = 2048
 # More than this below its gate at the start, a job doesn't wait at all (#809): the memory rarely comes
 # back within the 9 minutes, and the wait only delayed the push that lets CI build it.
 $FailFastMarginMB = 1024
 # A non-Gradle job is refused at once only under 512 MB, as with the 1.5 GB floor before #1971: between
-# that and its 3 GB floor it waits (#1971 review).
+# that and its 2 GB floor it waits (#1971 review).
 $FailFastOtherMB = 512
 $minGradle = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { $DefaultMinGradleMB }
 $DefaultMinSecondMB = 6144   # 6 GB (#1971, from 4): a cargo job takes the second slot only with this much available
@@ -1059,7 +1060,7 @@ try {
                 if ($line -ne $reported) { Write-Host $line; $reported = $line }
             }
         } else {
-            # A cargo job: slot 1 when slot 2 is free (it runs alone, 3 GB floor); when the other slot is held,
+            # A cargo job: slot 1 when slot 2 is free (it runs alone, 2 GB floor); when the other slot is held,
             # whichever slot it takes is the second job's, and needs room for it (6 GB), checked at that moment.
             # Memory is read only when a slot could be taken, never in a tight loop.
             $second = [Math]::Max($minSecond, $minFree)

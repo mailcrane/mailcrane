@@ -178,16 +178,16 @@ Check ($run.HasExited -and (Test-Path $built)) 'gradle starts once 4 GB is avail
 $started = Get-Date
 '3500' | Set-Content $freeFile
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
-Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 30) 'a non-Gradle command does not wait at 3500 MB available (above its 3 GB floor; under Gradle''s 4 GB)'
-# Under the 3 GB floor (#1971; 1.5 GB before), every heavy command waits (#763), even 2 GB under it.
+Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 30) 'a non-Gradle command does not wait at 3500 MB available (above its 2 GB floor; under Gradle''s 4 GB)'
+# Under the 2 GB floor (#1971; 1.5 GB before), every heavy command waits (#763), even 1 GB under it.
 '1000' | Set-Content $freeFile
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0') -join "`n"
-Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory \(1000 MB available, the floor is 3072 MB\)') "a cargo-style command under the 3 GB floor waits, then exits 3 (exit $LASTEXITCODE)"
+Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory \(1000 MB available, the floor is 2048 MB\)') "a cargo-style command under the 2 GB floor waits, then exits 3 (exit $LASTEXITCODE)"
 Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 '1000' | Set-Content $freeFile
 # 5. Waiting for memory doesn't hold the mutex: another command runs meanwhile (#649). 3500 MB is within
-#    1 GB under Gradle's 4 GB (so it waits, #809) and over the 3 GB floor the other command needs.
+#    1 GB under Gradle's 4 GB (so it waits, #809) and over the 2 GB floor the other command needs.
 '3500' | Set-Content $freeFile
 Remove-Item -Force $built -ErrorAction SilentlyContinue
 $run = Start-Heavy 'gradle-waits' @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug')

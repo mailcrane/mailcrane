@@ -110,7 +110,7 @@ $t = Read-Times $log
 $ok = ($t.Count -eq 4 -and $t['start a'] -lt $t['end b'] -and $t['start b'] -lt $t['end a'])
 Check $ok 'two cargo jobs overlap when 6 GB is available' (Format-Runs $p $log)
 
-# 2. With 4000 MB (over the 3 GB floor, under 6 GB) the second waits for the first, in either order.
+# 2. With 4000 MB (over the 2 GB floor, under 6 GB) the second waits for the first, in either order.
 Set-Free 4000
 $log = Get-NewLog
 $p = @((Start-Run 'cargo' 'a' $log), (Start-Run 'cargo' 'b' $log))

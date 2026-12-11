@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Tests heavy.ps1's low-memory limits (#1971): every job gets CARGO_BUILD_JOBS=4 and a Gradle command
---max-workers=2 (right after its gradlew) unless the caller set them, every job waits while less than 3 GB is available and starts as
+--max-workers=2 (right after its gradlew) unless the caller set them, every job waits while less than 2 GB is available and starts as
 soon as there is enough, and a wait that runs out exits 3.
 
 .DESCRIPTION
@@ -100,17 +100,17 @@ try {
     # (Not the exit code: the daemon stop after it runs the whole string and fails, a bug of its own, #1972.)
     Check ($r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle assembleDebug' -and $r.Out -match "as a separate argument, so --max-workers=2 wasn't added") 'gradlew inside a longer string runs unchanged, with a note' (Format-Case $r)
 
-    # 3. Under 3 GB available a non-Gradle job waits and says why; above the fail-fast margin it waits out the
+    # 3. Under 2 GB available a non-Gradle job waits and says why; above the fail-fast margin it waits out the
     #    budget and exits 3 (busy).
-    $r = Invoke-Case '2500' @{ MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3' } @('cmd.exe', '/c', 'echo', 'ran')
-    Check ($r.Code -eq 3 -and $r.Out -notmatch '(?m)^ran' -and $r.Out -match '3072 MB') 'a job waits under 3 GB available, says so, and exits 3 when the wait runs out' (Format-Case $r)
+    $r = Invoke-Case '1800' @{ MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3' } @('cmd.exe', '/c', 'echo', 'ran')
+    Check ($r.Code -eq 3 -and $r.Out -notmatch '(?m)^ran' -and $r.Out -match '2048 MB') 'a job waits under 2 GB available, says so, and exits 3 when the wait runs out' (Format-Case $r)
     # A cargo job alone too (the floor is the same for every non-Gradle job).
-    $r = Invoke-Case '2500' @{ MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3' } @($fakeCargo, 'build')
-    Check ($r.Code -eq 3 -and $r.Log.Count -eq 0) 'a cargo job alone waits under 3 GB available too' (Format-Case $r)
+    $r = Invoke-Case '1800' @{ MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 3 -and $r.Log.Count -eq 0) 'a cargo job alone waits under 2 GB available too' (Format-Case $r)
 
     # 4. Memory frees up during the wait: the job starts at once (within a poll or two), not after the budget.
     Remove-Item -Force $log -ErrorAction SilentlyContinue
-    '2500' | Set-Content $freeFile
+    '1800' | Set-Content $freeFile
     $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '60'
     $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy, $fakeCargo, 'check')
     $null = $p.Handle
@@ -124,11 +124,11 @@ try {
     Check ($early -eq 0 -and $p.HasExited -and $p.ExitCode -eq 0 -and @(Read-Log).Count -eq 1 -and $after -lt 15) "a waiting job starts once memory frees up ($([int]$after) s after)" "     ran before: $early; exit: $(if ($p.HasExited) { $p.ExitCode } else { 'still running' })"
     if (-not $p.HasExited) { $p | Stop-Process -Force }
 
-    # 5. At 3 GB a job runs.
-    $r = Invoke-Case '3072' @{} @($fakeCargo, 'test')
-    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1) 'a job runs with 3 GB available' (Format-Case $r)
+    # 5. At 2 GB a job runs.
+    $r = Invoke-Case '2048' @{} @($fakeCargo, 'test')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1) 'a job runs with 2 GB available' (Format-Case $r)
 
-    # 6. Far under the floor (#1971 review): a non-Gradle job still waits down to 512 MB, as before the 3 GB
+    # 6. Far under the floor (#1971 review): a non-Gradle job still waits down to 512 MB, as before the 2 GB
     #    floor, and is refused at once only under that.
     $r = Invoke-Case '1000' @{ MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3' } @($fakeCargo, 'build')
     Check ($r.Code -eq 3 -and $r.Log.Count -eq 0 -and $r.Out -match 'busy: memory \(1000 MB available' -and $r.Out -notmatch 'not enough memory') 'a cargo job at 1000 MB waits (not refused at once)' (Format-Case $r)

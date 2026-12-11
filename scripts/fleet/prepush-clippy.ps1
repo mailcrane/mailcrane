@@ -11,7 +11,7 @@ prepush.ps1 and prepush.sh (the git pre-push hook) both run this, after ktlint a
 - Which crates: each changed crate by its package name (core/crates/<dir>/ and core/xtask/). The whole
   workspace when core/Cargo.toml, core/Cargo.lock or core/clippy.toml changed.
 - It runs `cargo clippy -p <crate>... --all-targets -- -D warnings` in core/ through heavy.ps1, so it waits
-  for the machine-wide mutex and the 3 GB memory gate (#1971), with the seat's own CARGO_TARGET_DIR. It waits
+  for the machine-wide mutex and the 2 GB memory gate (#1971), with the seat's own CARGO_TARGET_DIR. It waits
   at most MAILCRANE_PREPUSH_CLIPPY_WAIT seconds (default 120), not heavy.ps1's 9 minutes: a push shouldn't
   hang that long.
 - When heavy.ps1 is busy (its exit 3: no slot or not enough memory in time), clippy is skipped with a
