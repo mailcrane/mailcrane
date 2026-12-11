@@ -98,3 +98,76 @@ pub(crate) fn unread_moving_into(dest: &str) -> String {
              AND d.hidden = 0 AND d.deleted = 0))"
     )
 }
+
+/// SQL (#1840): the rows a woken message is listed by in its wake destination
+/// while the move back is pending, offline included, as columns `id` (the
+/// row), `dest` (the folder that lists it) and `seen` (whether it shows read),
+/// for the destinations `w.dest` meets `dest` (a condition on `w`). Each is
+/// the message's hidden row in its account's Snoozed folder:
+/// - a woken snooze (`to_wake`, IMAP's `sync_snoozes` still to move it): the
+///   destination is `wake_destination_sql!` (its original folder, else the
+///   Inbox), and it shows unread when the wake marks it so, unless the user
+///   has read it since (a queued "mark read" of the row);
+/// - with `moves`, a row a queued move is taking out of Snoozed on an account
+///   with no snooze replay (JMAP, local-only: its wake or unsnooze queues
+///   one, #1918), with no snooze left (not a move the user queued while it
+///   was snoozed): the destination is the move's. Its unread count is already `unread_moving_into`'s, so counts
+///   leave `moves` off.
+///
+/// Never in Snoozed itself, never a `\Deleted` row, one row per snooze (the
+/// one `take_due_snoozes` hid), none a queued move or delete of its own
+/// is taking elsewhere, and none whose Message-ID already has a visible row in
+/// the destination (the real copy has synced: the same dedupe as
+/// `unread_moving_into`). A snooze with no row in Snoozed lists nothing. The
+/// `to_wake` branch starts from `idx_snoozes_state_wake`.
+pub(crate) fn woken_rows(dest: &str, moves: bool) -> String {
+    let queued = |kinds: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM pending_op_messages pm JOIN pending_ops p ON p.id = pm.op_id \
+             WHERE pm.message_id = m.id AND pm.uid = m.uid AND p.folder_id = m.folder_id \
+             AND p.kind IN ({kinds}))"
+        )
+    };
+    let woken = format!(
+        concat!(
+            "SELECT m.id AS id, m.folder_id AS folder_id, m.message_id_header AS header, \
+             CASE WHEN s.mark_unread = 1 AND NOT {read} THEN 0 ELSE m.seen END AS seen, ",
+            wake_destination_sql!(),
+            " AS dest FROM snoozes s \
+             JOIN messages m ON m.message_id_header = s.message_id_header \
+             JOIN folders f ON f.id = m.folder_id \
+             WHERE s.state = 'to_wake' AND f.account_id = s.account_id \
+             AND m.hidden = 1 AND m.deleted = 0 AND ",
+            snoozed_folder_sql!(),
+            " AND m.id = (SELECT k.id FROM messages k WHERE k.folder_id = m.folder_id \
+             AND k.message_id_header = m.message_id_header AND k.deleted = 0 \
+             ORDER BY k.id LIMIT 1) AND NOT {moved}"
+        ),
+        read = queued("'mark_read'"),
+        moved = queued("'move', 'expunge'"),
+    );
+    let moving = if moves {
+        concat!(
+            " UNION ALL SELECT m.id, m.folder_id, m.message_id_header, m.seen, o.dest_folder_id \
+             FROM pending_ops o JOIN pending_op_messages pm ON pm.op_id = o.id \
+             JOIN messages m ON m.id = pm.message_id AND m.uid = pm.uid \
+               AND m.folder_id = o.folder_id \
+             JOIN folders f ON f.id = m.folder_id JOIN accounts a ON a.id = f.account_id \
+             WHERE o.kind = 'move' AND m.hidden = 1 AND m.deleted = 0 \
+             AND NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.account_id = f.account_id \
+               AND z.message_id_header = m.message_id_header) AND NOT ",
+            snooze_replay_sql!("a"),
+            " AND ",
+            snoozed_folder_sql!()
+        )
+    } else {
+        ""
+    };
+    format!(
+        "SELECT DISTINCT w.id AS id, w.dest AS dest, w.seen AS seen FROM ({woken}{moving}) w \
+         WHERE w.dest IS NOT NULL AND w.dest <> w.folder_id AND ({dest}) \
+         AND NOT (w.header IS NOT NULL AND EXISTS (SELECT 1 FROM messages d \
+           WHERE d.folder_id = w.dest AND d.message_id_header = w.header \
+           AND d.hidden = 0 AND d.deleted = 0))"
+    )
+}

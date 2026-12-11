@@ -13,7 +13,13 @@
 //! [`wake_due`] runs when the app opens, on a timer while it is open, and in
 //! background sync. It returns the messages that woke, for a notification;
 //! the next [`sync_snoozes`] moves them back to their folder (or the Inbox
-//! if it's gone), removes the keyword and marks them unread.
+//! if it's gone), removes the keyword and marks them unread. Until then,
+//! offline included, that folder lists them (#1840).
+//!
+//! An account whose sync has no snooze step (JMAP, local-only:
+//! [`Store::has_snooze_replay`]) gets no [`sync_snoozes`]: its wakes and
+//! unsnoozes are finished on the device instead, with a queued move back
+//! that its replay carries out (#1918), and it learns nothing from keywords.
 
 mod keyword;
 mod server;
@@ -77,6 +83,7 @@ pub fn snooze(
     listener: &dyn EventListener,
 ) -> Result<Vec<AccountId>, SnoozeError> {
     let mut plans = Vec::with_capacity(messages.len());
+    let mut listed: Vec<FolderId> = Vec::new();
     for id in messages {
         let header = store
             .get_message_header(*id)?
@@ -92,6 +99,14 @@ pub fn snooze(
             .ok_or(SnoozeError::UnknownMessage)?;
         let folders = store.list_folders(folder.details.account_id)?;
         let in_snoozed = crate::folder_match::is_snoozed(&folders, &folder);
+        // A woken message is listed by its destination until its move back
+        // lands, by its hidden row in Snoozed (#1840): snoozed again, it
+        // stays in Snoozed ([`Store::snooze_messages`]) and leaves that list.
+        if in_snoozed {
+            if let Some(dest) = store.woken_listed_in(*id)? {
+                listed.push(dest);
+            }
+        }
         plans.push((
             NewSnooze {
                 account_id: folder.details.account_id,
@@ -110,10 +125,12 @@ pub fn snooze(
     }
     let mut changed: Vec<FolderId> = Vec::new();
     let mut accounts: Vec<AccountId> = Vec::new();
-    for (plan, folder) in &plans {
+    for folder in plans.iter().map(|(_, f)| f).chain(&listed) {
         if !changed.contains(folder) {
             changed.push(*folder);
         }
+    }
+    for (plan, _) in &plans {
         if !accounts.contains(&plan.account_id) {
             accounts.push(plan.account_id);
         }
@@ -145,17 +162,32 @@ pub fn unsnooze(
         let folder = store
             .get_folder(header.details.folder_id)?
             .ok_or(SnoozeError::UnknownMessage)?;
-        if store.request_unsnooze(folder.details.account_id, mid, now)? {
-            if !accounts.contains(&folder.details.account_id) {
-                accounts.push(folder.details.account_id);
+        let account = folder.details.account_id;
+        // Where it goes back to, which lists it until the move lands (#1840).
+        let back_in = store.snooze_destination(account, mid)?;
+        if store.request_unsnooze(account, mid, now)? {
+            if !accounts.contains(&account) {
+                accounts.push(account);
             }
-            let folders = store.list_folders(folder.details.account_id)?;
-            if crate::folder_match::is_snoozed(&folders, &folder) {
+            // Hidden from Snoozed while a server wake moves it back, which
+            // its destination lists it until (#1840). With no snooze replay
+            // the queued move back hides it (#1918); a snooze dropped before
+            // it reached the server leaves it where it is.
+            let folders = store.list_folders(account)?;
+            if crate::folder_match::is_snoozed(&folders, &folder)
+                && store.has_snooze_replay(account)?
+                && store
+                    .get_snooze(account, mid)?
+                    .is_some_and(|s| s.state == SnoozeState::ToWake)
+            {
                 store.set_message_hidden(*id, true)?;
             }
             listener.on_event(CoreEvent::MessagesChanged {
                 folder_id: folder.id,
             });
+            if let Some(dest) = back_in.filter(|d| *d != folder.id) {
+                listener.on_event(CoreEvent::MessagesChanged { folder_id: dest });
+            }
         }
     }
     Ok(accounts)
@@ -163,7 +195,13 @@ pub fn unsnooze(
 
 /// Records wake times that other installs put in keywords on messages in
 /// the account's Snoozed folder (as last synced). Returns how many were new.
+/// None on an account with no snooze replay (JMAP, local-only, #1918): the
+/// install that set the keyword wakes it, and a second move back from here
+/// would race it.
 pub fn learn_from_keywords(store: &Store, account: AccountId) -> Result<usize, StoreError> {
+    if !store.has_snooze_replay(account)? {
+        return Ok(0);
+    }
     let Some(folder) = snoozed_folder(store, account)? else {
         return Ok(0);
     };
@@ -185,9 +223,12 @@ pub fn learn_from_keywords(store: &Store, account: AccountId) -> Result<usize, S
 
 /// Wakes every snooze due at `now` (after learning wake times from the
 /// server's keywords). Their messages are hidden from the Snoozed folder
-/// until [`sync_snoozes`] moves them back. One snoozed offline that the
-/// server never had comes back on this device at once (#1874 QA,
-/// [`Store::take_due_snoozes`]).
+/// until [`sync_snoozes`] moves them back, and listed by the folder they go
+/// back to meanwhile (#1840). One snoozed offline that the server never had
+/// comes back on this device at once (#1874 QA), and one of an account with
+/// no snooze replay gets a queued move back (#1918,
+/// [`Store::take_due_snoozes`]). Sends `MessagesChanged` for each folder
+/// whose list changed.
 ///
 /// Returns every "back from snooze" notice the app hasn't acknowledged yet,
 /// these included, for a notification (#1350): each comes back on every
@@ -208,7 +249,10 @@ pub fn wake_due(
     for due in store.take_due_snoozes(now)? {
         // A snooze the server never had comes back here and now, in the
         // folder it never left (#1874 QA).
-        for folder in [due.hidden_in, due.shown_in].into_iter().flatten() {
+        for folder in [due.hidden_in, due.shown_in, due.back_in]
+            .into_iter()
+            .flatten()
+        {
             if !changed.contains(&folder) {
                 changed.push(folder);
             }
