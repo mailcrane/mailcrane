@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -55,6 +56,7 @@ import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import java.io.Serializable
+import kotlin.random.Random
 
 /**
  * The signed-in part of the app: the mailbox, and the compose screen, which grows out of the compose
@@ -85,6 +87,27 @@ fun MailHome(
     var reply by rememberSaveable { mutableStateOf<ReplyRequest?>(null) }
     var draft by rememberSaveable { mutableStateOf<DraftRequest?>(null) }
     var prefill by rememberSaveable { mutableStateOf<ComposePrefill?>(null) }
+    // A new one for each opening of Compose (#1981): the closing screen, its arguments cleared as it fades out,
+    // can't start the next message, and a Compose opened during that fade starts afresh.
+    // Counted on from a random start: never the last id again, nor, likely, one a longer-lived Compose closed.
+    var composeSession by rememberSaveable { mutableLongStateOf(Random.nextLong()) }
+
+    // Sets what Compose opens with, under a new session. False, changing nothing, while Compose is already open
+    // (#1983 review): a tap on the mailbox as Compose fades in would otherwise swap the message under the first one,
+    // keeping its From and signature.
+    fun openCompose(
+        newReply: ReplyRequest? = null,
+        newDraft: DraftRequest? = null,
+        newPrefill: ComposePrefill? = null,
+    ): Boolean {
+        if (composing) return false
+        reply = newReply
+        draft = newDraft
+        prefill = newPrefill
+        composeSession++
+        composing = true
+        return true
+    }
     var notice by rememberSaveable { mutableStateOf<String?>(null) }
     val resources = LocalResources.current
     // A sent message still waiting while Undo is offered. It keeps when it was sent, not only how long it
@@ -113,9 +136,7 @@ fun MailHome(
                 // the draft would drop what the user is typing, so this one stays in Drafts.
                 undoNotes.value += resources.getString(R.string.undo_send_kept_in_drafts)
             } else {
-                draft = DraftRequest(draftId = it)
-                reply = null
-                composing = true
+                openCompose(newDraft = DraftRequest(draftId = it))
             }
         },
         onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
@@ -126,10 +147,7 @@ fun MailHome(
     val opened by rememberUpdatedState(onShareOpened)
     LaunchedEffect(shareRequest, composing) {
         val share = shareToOpen(shareRequest, composing) ?: return@LaunchedEffect
-        prefill = share
-        reply = null
-        draft = null
-        composing = true
+        openCompose(newPrefill = share)
         // Said on the snackbar that shows over Compose, like Undo's notes.
         if (share.textCut) undoNotes.value += shareTextCutNote(resources)
         opened()
@@ -179,6 +197,7 @@ fun MailHome(
                     reply = reply,
                     draft = draft,
                     prefill = prefill,
+                    session = composeSession,
                     onDone = { result ->
                         showResult(result)
                         composing = false
@@ -204,30 +223,17 @@ fun MailHome(
                     onStartShown = onStartShown,
                     onFolderShown = onFolderShown,
                     onCompose = {
-                        reply = null
-                        draft = null
-                        prefill = null
-                        composing = true
+                        openCompose()
                     },
                     onReply = {
-                        reply = it
-                        draft = null
-                        prefill = null
-                        composing = true
+                        openCompose(newReply = it)
                     },
                     onOpenDraft = {
-                        draft = it
-                        reply = null
-                        prefill = null
-                        composing = true
+                        openCompose(newDraft = it)
                     },
                     onComposeTo = {
-                        prefill = it
-                        reply = null
-                        draft = null
-                        composing = true
                         // A mail link in a message, cut to the limit (#1341 review), says so as a share does.
-                        if (it.textCut) undoNotes.value += shareTextCutNote(resources)
+                        if (openCompose(newPrefill = it) && it.textCut) undoNotes.value += shareTextCutNote(resources)
                     },
                     composeFabModifier = shared,
                     notice = notice,
