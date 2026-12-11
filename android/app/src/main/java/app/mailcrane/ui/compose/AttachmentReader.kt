@@ -2,12 +2,19 @@ package app.mailcrane.ui.compose
 
 import android.content.ContentResolver
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Process
 import android.provider.OpenableColumns
 import app.mailcrane.core.ComposeAttachment
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
@@ -30,7 +37,16 @@ enum class RefusedReason {
 
     /** The same contents as a file already attached (#1442). */
     ALREADY_ATTACHED,
+
+    /** Not a `content://` link, or one to this app's own files (#1341): never opened. */
+    NOT_ALLOWED,
+
+    /** Past the [MAX_SHARED_FILES] one pick or share can add (#1341): never opened. */
+    TOO_MANY,
 }
+
+/** The most files one pick or share reads (#1341); each one past it is refused as [RefusedReason.TOO_MANY]. */
+internal const val MAX_SHARED_FILES = 50
 
 /** A picked file that wasn't attached: its [name] as the providing app gave it, and its [size] when known. */
 data class RefusedFile(
@@ -56,23 +72,163 @@ suspend fun readAttachments(
     context: Context,
     uris: List<Uri>,
     budget: Long = MAX_ATTACHMENT_BYTES,
+    shared: Boolean = false,
+    granted: Boolean = true,
+): PickedFiles = readInto(context, uris, budget, shared, granted, ReadSoFar())
+
+/**
+ * What a read has settled so far, file by file in order (#1341 review), so a shared read given up after its timeout
+ * keeps the files already read. Written by the read, read by the caller that gave up on it, so it is locked.
+ */
+private class ReadSoFar {
+    private val files = mutableListOf<ComposeAttachment>()
+    private val refused = mutableListOf<RefusedFile>()
+    private var settled = 0
+
+    @Synchronized
+    fun read(file: ComposeAttachment) {
+        files += file
+        settled++
+    }
+
+    @Synchronized
+    fun refused(file: RefusedFile) {
+        refused += file
+        settled++
+    }
+
+    /** What was read, and every link not settled yet refused with [reason]. */
+    @Synchronized
+    fun picked(
+        uris: List<Uri>,
+        reason: RefusedReason? = null,
+    ): PickedFiles =
+        PickedFiles(
+            files.toList(),
+            refused.toList() +
+                if (reason == null) emptyList() else uris.drop(settled).map { RefusedFile(unopenedName(it), reason) },
+        )
+}
+
+private suspend fun readInto(
+    context: Context,
+    uris: List<Uri>,
+    budget: Long,
+    shared: Boolean,
+    granted: Boolean,
+    soFar: ReadSoFar,
 ): PickedFiles =
     withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
-        val files = mutableListOf<ComposeAttachment>()
-        val refused = mutableListOf<RefusedFile>()
         var left = budget.coerceIn(0, MAX_ATTACHMENT_BYTES)
-        for (uri in uris) {
+        for ((index, uri) in uris.withIndex()) {
+            // A read given up on (readSharedFiles' timeout) stops here, before the next file.
+            ensureActive()
+            // Refused before anything is asked of the provider (#1341): a link another app shared may point at
+            // this app's own files, which its own process could read.
+            val reason =
+                when {
+                    shared && index >= MAX_SHARED_FILES -> RefusedReason.TOO_MANY
+                    !mayRead(context, uri, granted = !shared || granted) -> RefusedReason.NOT_ALLOWED
+                    else -> null
+                }
+            if (reason != null) {
+                soFar.refused(RefusedFile(unopenedName(uri), reason))
+                continue
+            }
             when (val read = readOne(resolver, uri, left)) {
                 is ReadOutcome.Read -> {
-                    files += read.file
+                    soFar.read(read.file)
                     left -= read.file.bytes.size
                 }
-                is ReadOutcome.Refused -> refused += read.file
+                is ReadOutcome.Refused -> soFar.refused(read.file)
             }
         }
-        PickedFiles(files, refused)
+        soFar.picked(uris)
     }
+
+/**
+ * Whether [uri] may be read for an attachment (#1341): only a `content://` link, and only one whose provider isn't
+ * this app's. A file path (`file://`, which could name the app's private files), any other scheme, and a link to
+ * any provider of this package (its FileProvider isn't exported, but its own process can read it) are refused. The
+ * `userId@` an authority may start with is stripped first, as the system does. A provider the system doesn't show
+ * this app (package visibility) isn't this app's, and opening it decides.
+ *
+ * A provider guarded by a permission this app holds (READ_CONTACTS, for the contacts provider) is refused too: this
+ * app could read it without the sender's grant, so a sender with no access could have it attach the user's contacts.
+ * Nothing tells a grant apart from that access, so a contact shared with a grant is refused as well (#1341 review).
+ *
+ * Not [granted] (a share that didn't grant this link, see [ComposePrefill.filesGranted]), nothing is read. A
+ * provider's read check also passes on any URI grant this app holds (`ContentProvider.enforceReadPermissionInner`
+ * ends in `checkUriPermission`, and providers that check in code, such as MediaProvider, accept grants too), such as
+ * one from an earlier Attach pick, so a sender that never had the file could otherwise have it attached (#1341
+ * review). With the grant, the system checked the sender's own access before the intent was delivered
+ * (`UriGrantsManagerService.checkGrantUriPermissionUnlocked`); `Intent.migrateExtraStreamToClipData` grants every
+ * stream of a `SEND` or `SEND_MULTIPLE` that way.
+ */
+internal fun mayRead(
+    context: Context,
+    uri: Uri,
+    granted: Boolean = true,
+): Boolean {
+    if (!granted || !uri.scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)) return false
+    val authority = uri.authority?.substringAfterLast('@')?.takeIf(String::isNotEmpty) ?: return false
+    val provider =
+        try {
+            context.packageManager.resolveContentProvider(authority, 0)
+        } catch (_: Exception) {
+            // Can't tell whose it is: refused, never read.
+            return false
+        } ?: return true
+    if (provider.packageName == context.packageName || provider.applicationInfo?.uid == Process.myUid()) return false
+    val path = uri.path.orEmpty()
+    val guards =
+        listOfNotNull(provider.readPermission) +
+            provider.pathPermissions
+                .orEmpty()
+                .filter { it.match(path) }
+                .mapNotNull { it.readPermission }
+    return guards.none { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+}
+
+/** How long the files of one share may take to read (#1341 review): a provider that never answers can't keep Send off. */
+internal const val SHARED_READ_TIMEOUT_MS = 30_000L
+
+/** Reads that outlive a timed-out [readSharedFiles]: a blocked provider call can't be interrupted, only left. */
+private val sharedReads = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/**
+ * Reads the files another app shared (#1341), as [readAttachments] with the share's limits. One that hasn't ended
+ * after [timeoutMillis] (real time) is given up: the files read by then are kept, every other one is refused as
+ * [RefusedReason.UNREADABLE], and the read left running is cancelled at its next file.
+ */
+suspend fun readSharedFiles(
+    context: Context,
+    uris: List<Uri>,
+    budget: Long,
+    granted: Boolean,
+    timeoutMillis: Long = SHARED_READ_TIMEOUT_MS,
+): PickedFiles {
+    // The application's context: a read left running after the timeout mustn't hold the activity.
+    val app = context.applicationContext
+    val soFar = ReadSoFar()
+    val read = sharedReads.async { readInto(app, uris, budget, shared = true, granted = granted, soFar) }
+    return try {
+        withContext(Dispatchers.IO) { withTimeoutOrNull(timeoutMillis) { read.await() } }
+            ?: soFar.picked(uris, RefusedReason.UNREADABLE).also { read.cancel() }
+    } catch (e: CancellationException) {
+        read.cancel()
+        throw e
+    }
+}
+
+/** A name for a link refused without opening it (#1341): its last path part, cut short, or "attachment". */
+private fun unopenedName(uri: Uri): String =
+    runCatching { uri.lastPathSegment }
+        .getOrNull()
+        ?.takeIf(String::isNotBlank)
+        ?.take(MAX_UNOPENED_NAME)
+        ?: FALLBACK_NAME
 
 private sealed interface ReadOutcome {
     data class Read(
@@ -169,3 +325,6 @@ internal fun countAtMost(
 private const val FALLBACK_NAME = "attachment"
 
 private const val READ_CHUNK = 64 * 1024
+
+/** The most of a link's path shown as the name of a file refused without opening it. */
+private const val MAX_UNOPENED_NAME = 100

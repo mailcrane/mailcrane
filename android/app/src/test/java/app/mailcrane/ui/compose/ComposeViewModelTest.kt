@@ -1275,6 +1275,28 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aShareOrMailLinkAfterAClosedComposeStartsFromTheAccountOnScreen() {
+        // #1981, item 4: a share (#1341) or a mail link opened after a Compose on another account starts From the
+        // account shown, and a hand-picked From in it survives a rotation.
+        val ann = AccountSummary(1, "ann@example.org", "Ann")
+        val core = FakeCore(accounts = listOf(ann, AccountSummary(2, "ann@example.net", "")))
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "bob@example.net"), session = 1)
+        vm.reset()
+        vm.start(1, session = 1)
+        val share = ComposePrefill(to = "", body = "Shared text", signature = true)
+        vm.start(2, prefill = share, session = 2)
+        assertEquals("a share starts From the account shown", 2L, vm.state.value.fromAccountId)
+        vm.onFromChange(1)
+        vm.start(2, prefill = share, session = 2)
+        assertEquals("a rotation keeps the From picked by hand", 1L, vm.state.value.fromAccountId)
+        vm.reset()
+        vm.start(2, session = 2)
+        vm.start(2, prefill = ComposePrefill(to = "bob@example.net"), session = 3)
+        assertEquals("a mail link starts From the account shown", 2L, vm.state.value.fromAccountId)
+    }
+
+    @Test
     fun anAccountListArrivingAfterTheCloseLeavesNoSenderForTheNextOne() {
         // #1981 self-review: Compose closed before its account list arrived, and the late list then picked the first
         // account that can send for the next message, which kept it.
@@ -2407,6 +2429,187 @@ class ComposeViewModelTest {
         val s = vm.state.value
         assertEquals(annId, s.identity)
         assertEquals("", s.body)
+    }
+
+    // Shares and mail links from other apps (#1341).
+
+    private val shared =
+        ComposePrefill(
+            to = "to@example.net",
+            subject = "Shared",
+            body = "Look at this",
+            cc = listOf("cc@example.net"),
+            bcc = listOf("bcc@example.net"),
+            attachments = listOf("content://org.example.files/a.pdf"),
+            signature = true,
+        )
+
+    private fun sharedFile() = ComposeAttachment("a.pdf", "application/pdf", byteArrayOf(1, 2, 3))
+
+    @Test
+    fun aShareFillsEveryFieldWithTheSignatureAndShowsCcAndBcc() {
+        // Path 4: the chips, subject, body and signature, and the files waiting to be read in.
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = shared)
+        val s = vm.state.value
+        assertEquals(listOf("to@example.net"), s.to.chips.map { it.email })
+        assertEquals(listOf("cc@example.net"), s.cc.chips.map { it.email })
+        assertEquals(listOf("bcc@example.net"), s.bcc.chips.map { it.email })
+        assertTrue("a Cc or Bcc from a share is never hidden", s.showCcBcc)
+        assertEquals("Shared", s.subject)
+        assertEquals("Look at this\n\n-- \nAnn", s.body)
+        assertEquals(annId, s.identity)
+        assertEquals(listOf("content://org.example.files/a.pdf"), s.sharedFiles)
+    }
+
+    @Test
+    fun anEmptyShareStartsAsANewMessageWithTheSignatureAndNoChip() {
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "", signature = true))
+        val s = vm.state.value
+        assertEquals(emptyList<String>(), s.to.chips.map { it.email })
+        assertFalse(s.showCcBcc)
+        assertEquals("\n\n-- \nAnn", s.body)
+        assertNull(s.sharedFiles)
+    }
+
+    @Test
+    fun aSharesFilesAreAddedOnceEvenIfTheReadFinishesTwice() {
+        // A rotation during the read starts it again: the second result adds nothing, and says nothing.
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = shared)
+        val links = vm.state.value.sharedFiles!!
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        assertEquals(
+            listOf("a.pdf"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+        assertNull(vm.state.value.sharedFiles)
+        assertNull("no \"already attached\" notice", vm.state.value.attachNotice)
+        // Started again with the same share (a rotation): nothing is waiting to be read again.
+        vm.start(1, prefill = shared)
+        assertNull(vm.state.value.sharedFiles)
+        assertEquals(1, vm.state.value.attachments.size)
+    }
+
+    @Test
+    fun aSharesRefusedFilesAreListed() {
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = shared)
+        val refused = listOf(RefusedFile("x", RefusedReason.NOT_ALLOWED), RefusedFile("y", RefusedReason.TOO_MANY))
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(refused = refused))
+        assertEquals(refused, vm.state.value.attachNotice)
+    }
+
+    @Test
+    fun sendWaitsForTheSharedFilesAndTheyCountAsContent() {
+        // #1341 review: sent while they were read, the message went without them; closed, it was dropped unasked.
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "to@example.net", attachments = shared.attachments))
+        assertFalse(vm.state.value.canSend)
+        assertTrue(vm.state.value.hasContent)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertTrue(vm.state.value.canSend)
+    }
+
+    @Test
+    fun closingWhileTheSharedFilesAreReadSavesTheDraftWithThem() {
+        // #1341 review: closed before the read ended, it said "Draft saved" and the draft had no files.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        assertNull("waits for the read", vm.state.value.result)
+        assertTrue(core.drafts.isEmpty())
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf"),
+            core.drafts.values
+                .single()
+                .attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
+    fun closingWhileTheSharedFilesAreReadStaysOpenWhenOneIsLeftOut() {
+        // #1341 review (self-review): closing at once would hide the notice that a file wasn't attached.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        vm.sharedFilesRead(
+            vm.state.value.sharedFiles!!,
+            PickedFiles(listOf(sharedFile()), listOf(RefusedFile("b.pdf", RefusedReason.UNREADABLE))),
+        )
+        assertNull(vm.state.value.result)
+        assertEquals(
+            listOf("b.pdf"),
+            vm.state.value.attachNotice
+                ?.map { it.name },
+        )
+        assertFalse(vm.state.value.closeWhenRead)
+    }
+
+    @Test
+    fun aClosedShareIsADraftWithItsCcBccAndFiles() {
+        // Path 5: closed, saved to Drafts, reopened.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        val (id, saved) = core.drafts.entries.single()
+        assertEquals(listOf("to@example.net"), saved.to)
+        assertEquals(listOf("cc@example.net"), saved.cc)
+        assertEquals(listOf("bcc@example.net"), saved.bcc)
+        assertEquals(listOf("a.pdf"), saved.attachments.map { it.filename })
+        val reopened = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = id)) }
+        val s = reopened.state.value
+        assertEquals(listOf("cc@example.net"), s.cc.chips.map { it.email })
+        assertEquals(listOf("bcc@example.net"), s.bcc.chips.map { it.email })
+        assertEquals(listOf("a.pdf"), s.attachments.map { it.filename })
+        assertNull(s.sharedFiles)
+    }
+
+    @Test
+    fun aSentShareGoesToItsToCcAndBcc() {
+        // Path 6.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        vm.send()
+        assertEquals(listOf("to@example.net"), core.sent?.to)
+        assertEquals(listOf("cc@example.net"), core.sent?.cc)
+        assertEquals(listOf("bcc@example.net"), core.sent?.bcc)
+    }
+
+    @Test
+    fun aShareForAnAccountThatIsGoneGetsTheFallbackAccountsSignature() {
+        // As fallingBackFromARemovedAccountGivesTheFallbackAccountsSignature: account 1 is gone when the account
+        // list loads, and its late signature is dropped. A share is a message to a person, so account 2's goes in
+        // (an unsubscribe prefill gets none there).
+        val scheduler = steppedScheduler()
+        val first = CompletableDeferred<Unit>()
+        val core =
+            FakeCore().apply {
+                accounts = listOf(AccountSummary(2, "bea@example.org", "Bea"))
+                signatures = mapOf(1L to "Ann", 2L to "Bea")
+                signatureGates[1L] = first
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        scheduler.runCurrent()
+        assertEquals(2L, vm.state.value.fromAccountId)
+        first.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals("Look at this\n\n-- \nBea", vm.state.value.body)
+        assertEquals("Bea", vm.state.value.signature)
     }
 
     @Test

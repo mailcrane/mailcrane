@@ -49,6 +49,12 @@ import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
 import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
+import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.compose.ShareRequest
+import app.mailcrane.ui.compose.logLine
+import app.mailcrane.ui.compose.saveShare
+import app.mailcrane.ui.compose.shareOnCreate
+import app.mailcrane.ui.compose.shareRequestOf
 import app.mailcrane.ui.rememberAccountHomeStates
 import app.mailcrane.ui.theme.Appearance
 import app.mailcrane.ui.theme.FollowSystemBars
@@ -89,6 +95,21 @@ class MainActivity : FragmentActivity() {
     /** A message to open, from a widget tap (M4-11): (account, message). */
     private var openRequest by mutableStateOf<Pair<Long, Long>?>(null)
 
+    /** A share or mail link from another app (#1341), not shown yet: Compose opens with it after the lock. */
+    private var shareRequest by mutableStateOf<ComposePrefill?>(null)
+
+    /**
+     * Takes [request], a share read from an intent or the saved state (#1341). A refused mail link opens nothing and
+     * says so.
+     */
+    private fun takeShare(request: ShareRequest) {
+        NavLog.event(request.logLine())
+        when (request) {
+            is ShareRequest.Open -> shareRequest = request.prefill
+            ShareRequest.Refused -> Toast.makeText(this, R.string.share_link_refused, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun readOpenRequest(intent: Intent?) {
         val message = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
         val account = intent?.getLongExtra(EXTRA_ACCOUNT_ID, 0L) ?: 0L
@@ -105,7 +126,9 @@ class MainActivity : FragmentActivity() {
         // waiting (#934 review), so it can't fire later by itself.
         setIntent(intent)
         val before = openRequest
-        readOpenRequest(intent)
+        // A share wins over an open request in the same intent (#1341): its extras aren't read as one.
+        val share = shareRequestOf(intent)
+        if (share != null) takeShare(share) else readOpenRequest(intent)
         if (openRequest === before) openRequest = null
     }
 
@@ -126,6 +149,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        // A share not shown yet survives too (#1341).
+        saveShare(shareRequest, outState)
         // A request not shown yet survives the Activity being recreated (#926).
         val request = openRequest ?: return
         outState.putLongArray(STATE_OPEN_REQUEST, longArrayOf(request.first, request.second))
@@ -140,10 +165,15 @@ class MainActivity : FragmentActivity() {
         applySystemBarStyle(systemDark)
         super.onCreate(savedInstanceState)
         StartLog.activityRecreated = savedInstanceState != null
+        // A share or mail link (#1341), new or kept across a recreation, never one reopened from Recents.
+        val share = shareOnCreate(intent, savedInstanceState)
+        share?.let(::takeShare)
         if (savedInstanceState == null) {
             // Reopened from Recents, the task's first intent comes back, extras and all: not a new request
-            // (#934 review).
-            if (intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) readOpenRequest(intent)
+            // (#934 review). A share wins over an open request in the same intent (#1341).
+            if (share == null && intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+                readOpenRequest(intent)
+            }
         } else {
             // Checked as a new one is; and not brought back when reopened from Recents (#934 review).
             val fromHistory = intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
@@ -269,6 +299,14 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+        // A share with no account to send from opens nothing past the Welcome screen and says so, once (#1341); one
+        // that comes while the accounts are being read waits for them.
+        LaunchedEffect(shareRequest, accounts.accounts, accounts.currentId) {
+            if (shareRequest == null || accounts.accounts == null || accounts.currentId != null) return@LaunchedEffect
+            shareRequest = null
+            NavLog.event("share dropped: no account")
+            Toast.makeText(this@MainActivity, R.string.share_needs_account, Toast.LENGTH_LONG).show()
+        }
         val id = accounts.currentId
         // Kept while Add account replaces the home, so Back lands on the Settings page it was opened from (#1878).
         val homeStates = rememberAccountHomeStates(id, known = accounts.accounts != null)
@@ -307,6 +345,8 @@ class MainActivity : FragmentActivity() {
                         startFolderId = accounts.startFolderId,
                         onStartShown = accountsModel::startShown,
                         onFolderShown = accountsModel::folderShown,
+                        shareRequest = shareRequest,
+                        onShareOpened = { shareRequest = null },
                     )
                 }
             else ->
