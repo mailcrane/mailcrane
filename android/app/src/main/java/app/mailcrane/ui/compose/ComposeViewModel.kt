@@ -234,8 +234,13 @@ data class ComposeUiState(
     /** The share that gave [sharedFiles] granted access to them (#1341 review): see [ComposePrefill.filesGranted]. */
     val sharedFilesGranted: Boolean = false,
     /**
-     * Closing waits for [sharedFiles] (#1341 review): the person closed while they were read, so the draft is saved
-     * with them once they are, rather than without them.
+     * Files picked with Attach (#1960), as links, still to be read in by the screen; null once read. Screen state
+     * only, like [sharedFiles]: never saved with a draft, Undo send or the outbox.
+     */
+    val pickedFiles: List<String>? = null,
+    /**
+     * Closing waits for [sharedFiles] and [pickedFiles] (#1341 review, #1960): the person closed while they were
+     * read, so the draft is saved with them once they are, rather than without them.
      */
     val closeWhenRead: Boolean = false,
     /** Bold, italic and links of [body], one per character (M2-09). */
@@ -271,12 +276,13 @@ data class ComposeUiState(
     val keptForwarded: List<ForwardedFile>
         get() = forwardedFiles.orEmpty().filter { it.position !in forwardExcluded }
 
-    // Off while shared files are still being read (#1341 review): sent then, the message would go without them.
+    // Off while shared or picked files are still being read (#1341 review, #1960): sent then, the message would go
+    // without them.
     val canSend: Boolean
         get() =
             !sending &&
                 !loadingContent &&
-                sharedFiles == null &&
+                !readsPending &&
                 fromAccountId != null &&
                 !fromHasNoServer &&
                 hasValidRecipient
@@ -292,7 +298,10 @@ data class ComposeUiState(
 
     val hasContent: Boolean
         // A draft with only a file is kept too (#1554 review).
-        get() = hasText || attachments.isNotEmpty() || !sharedFiles.isNullOrEmpty()
+        get() = hasText || attachments.isNotEmpty() || !sharedFiles.isNullOrEmpty() || !pickedFiles.isNullOrEmpty()
+
+    /** Shared or picked files are still being read (#1960): Send waits, and so does closing. */
+    val readsPending: Boolean get() = sharedFiles != null || pickedFiles != null
 
     // The identity's own Bcc entries aren't typed content (#1680 review): a new message with only them is empty.
     private val hasText: Boolean
@@ -1144,12 +1153,44 @@ class ComposeViewModel
         ) {
             if (_state.value.sharedFiles != files) return
             _state.update { it.copy(sharedFiles = null) }
+            filesRead(picked)
+        }
+
+        /**
+         * The person picked [uris] with Attach (#1960): they wait in [ComposeUiState.pickedFiles] until the screen
+         * has read them, after any picked before. A cancelled picker (none) changes nothing.
+         */
+        fun filesPicked(uris: List<String>) {
+            if (uris.isEmpty()) return
+            _state.update { it.copy(pickedFiles = it.pickedFiles.orEmpty() + uris) }
+        }
+
+        /**
+         * The files picked with Attach were read (#1960): [picked] is added, once. A result for a list that is no
+         * longer waiting (a pick added meanwhile, a read started again after a rotation, or the message ended)
+         * changes nothing.
+         */
+        fun pickedFilesRead(
+            files: List<String>,
+            picked: PickedFiles,
+        ) {
+            if (_state.value.pickedFiles != files) return
+            _state.update { it.copy(pickedFiles = null) }
+            filesRead(picked)
+        }
+
+        private fun filesRead(picked: PickedFiles) {
             addAttachments(picked)
-            // Closed while they were read (#1341 review): it closes now, the draft saved with them. With a file left
-            // out it stays open instead, so its notice is seen rather than closed away.
-            if (_state.value.closeWhenRead) {
+            // Closed while they were read (#1341 review): it closes now, the draft saved with them, once no other read
+            // is left (#1960). With a file left out it stays open instead, so its notice is seen rather than closed
+            // away; the notice wins over a close the other read would make.
+            val s = _state.value
+            if (!s.closeWhenRead) return
+            if (picked.refused.isNotEmpty()) {
                 _state.update { it.copy(closeWhenRead = false) }
-                if (picked.refused.isEmpty()) requestClose()
+            } else if (!s.readsPending) {
+                _state.update { it.copy(closeWhenRead = false) }
+                requestClose()
             }
         }
 
@@ -1476,9 +1517,9 @@ class ComposeViewModel
         fun requestClose() {
             val s = _state.value
             if (s.sending || s.result != null) return
-            // Shared files still being read (#1341 review): saved now, the draft would have none of them. The read
-            // ends within readSharedFiles' timeout and closes then.
-            if (s.sharedFiles != null) {
+            // Shared or picked files still being read (#1341 review, #1960): saved now, the draft would have none of
+            // them. Each read ends within its timeout, and the last one closes.
+            if (s.readsPending) {
                 _state.update { it.copy(closeWhenRead = true) }
                 return
             }

@@ -412,6 +412,48 @@ class AttachmentReaderTest {
         }
 
     @Test
+    fun aPickedReadThatNeverEndsIsGivenUpAfterTheTimeout() =
+        runBlocking {
+            // #1960: a provider that never answers can't keep Send off for a pick either.
+            val release = CountDownLatch(1)
+            serve("small") { CountingStream(23) }
+            serve("liar") {
+                object : InputStream() {
+                    override fun read(): Int {
+                        release.await()
+                        return -1
+                    }
+                }
+            }
+            try {
+                val picked =
+                    readPickedFiles(
+                        app,
+                        listOf(uri("small"), uri("liar"), uri("exact")),
+                        MAX_ATTACHMENT_BYTES,
+                        timeoutMillis = 500,
+                    )
+                assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+                assertEquals(
+                    listOf("liar", "exact").map { RefusedFile(it, RefusedReason.UNREADABLE) },
+                    picked.refused,
+                )
+            } finally {
+                release.countDown()
+            }
+        }
+
+    @Test
+    fun aPickHasNoShareFileCountCap() =
+        runBlocking {
+            // #1960: the picker's own links, so a share's 50-file cap doesn't apply; only the size limit does.
+            serve("small") { CountingStream(23) }
+            val picked = readPickedFiles(app, List(MAX_SHARED_FILES + 1) { uri("small") }, MAX_ATTACHMENT_BYTES)
+            assertEquals(MAX_SHARED_FILES + 1, picked.files.size)
+            assertTrue(picked.refused.isEmpty())
+        }
+
+    @Test
     fun anotherAppsProviderIsRead() =
         runTest {
             declareProvider(AUTHORITY, "org.example.files")

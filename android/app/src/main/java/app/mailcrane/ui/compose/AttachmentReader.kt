@@ -122,7 +122,7 @@ private suspend fun readInto(
         val resolver = context.contentResolver
         var left = budget.coerceIn(0, MAX_ATTACHMENT_BYTES)
         for ((index, uri) in uris.withIndex()) {
-            // A read given up on (readSharedFiles' timeout) stops here, before the next file.
+            // A read given up on (readTimed's timeout) stops here, before the next file.
             ensureActive()
             // Refused before anything is asked of the provider (#1341): a link another app shared may point at
             // this app's own files, which its own process could read.
@@ -194,7 +194,13 @@ internal fun mayRead(
 /** How long the files of one share may take to read (#1341 review): a provider that never answers can't keep Send off. */
 internal const val SHARED_READ_TIMEOUT_MS = 30_000L
 
-/** Reads that outlive a timed-out [readSharedFiles]: a blocked provider call can't be interrupted, only left. */
+/**
+ * How long the files of one Attach pick may take to read (#1960): longer than a share's, as the person chose them
+ * and a cloud provider downloads on open, but a provider that never answers still can't keep Send off.
+ */
+internal const val PICK_READ_TIMEOUT_MS = 120_000L
+
+/** Reads that outlive a timed-out [readTimed]: a blocked provider call can't be interrupted, only left. */
 private val sharedReads = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 /**
@@ -208,11 +214,31 @@ suspend fun readSharedFiles(
     budget: Long,
     granted: Boolean,
     timeoutMillis: Long = SHARED_READ_TIMEOUT_MS,
+): PickedFiles = readTimed(context, uris, budget, shared = true, granted = granted, timeoutMillis = timeoutMillis)
+
+/**
+ * Reads the files of an Attach pick (#1960), as [readAttachments], given up after [timeoutMillis] (real time) as
+ * [readSharedFiles] is. The system picker granted the links, and a share's file count cap doesn't apply.
+ */
+suspend fun readPickedFiles(
+    context: Context,
+    uris: List<Uri>,
+    budget: Long,
+    timeoutMillis: Long = PICK_READ_TIMEOUT_MS,
+): PickedFiles = readTimed(context, uris, budget, shared = false, granted = true, timeoutMillis = timeoutMillis)
+
+private suspend fun readTimed(
+    context: Context,
+    uris: List<Uri>,
+    budget: Long,
+    shared: Boolean,
+    granted: Boolean,
+    timeoutMillis: Long,
 ): PickedFiles {
     // The application's context: a read left running after the timeout mustn't hold the activity.
     val app = context.applicationContext
     val soFar = ReadSoFar()
-    val read = sharedReads.async { readInto(app, uris, budget, shared = true, granted = granted, soFar) }
+    val read = sharedReads.async { readInto(app, uris, budget, shared, granted, soFar) }
     return try {
         withContext(Dispatchers.IO) { withTimeoutOrNull(timeoutMillis) { read.await() } }
             ?: soFar.picked(uris, RefusedReason.UNREADABLE).also { read.cancel() }

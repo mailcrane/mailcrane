@@ -44,7 +44,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -70,7 +69,6 @@ import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.readableWidth
 import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.ltrIsolate
-import kotlinx.coroutines.launch
 
 /**
  * Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. [session] is new for
@@ -101,14 +99,11 @@ fun ComposeScreen(
     val askPermission =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { viewModel.contactsAnswered() }
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    // A pick goes into the view model's state before it is read (#1960), so Send stays off until it is in, closing
+    // waits for it, and a rotation reads it again rather than losing it.
     val pickFiles =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            // Only what fits beside the files already attached is read in (#1315).
-            val attached =
-                viewModel.state.value.attachments
-                    .sumOf { it.bytes.size.toLong() }
-            scope.launch { viewModel.addAttachments(readAttachments(context, uris, MAX_ATTACHMENT_BYTES - attached)) }
+            viewModel.filesPicked(uris.map(Uri::toString))
         }
     // Files another app shared (#1341), read in like a pick, with what is left of the limit. A rotation during the
     // read starts it again; nothing was added yet, so nothing is attached twice. Closing waits for it (the view
@@ -122,6 +117,18 @@ fun ComposeScreen(
                 .sumOf { it.bytes.size.toLong() }
         val picked = readSharedFiles(context, shared.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached, granted)
         viewModel.sharedFilesRead(shared, picked)
+    }
+    // Files picked with Attach (#1960), read the same way: only what fits beside the files already attached is read
+    // in (#1315). A second pick during the read starts it again with both picks; only the read of the whole list is
+    // taken, so nothing is attached twice.
+    val pickedFiles = state.pickedFiles
+    LaunchedEffect(viewModel, pickedFiles) {
+        if (pickedFiles.isNullOrEmpty()) return@LaunchedEffect
+        val attached =
+            viewModel.state.value.attachments
+                .sumOf { it.bytes.size.toLong() }
+        val picked = readPickedFiles(context, pickedFiles.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached)
+        viewModel.pickedFilesRead(pickedFiles, picked)
     }
     ComposeContent(
         state = state,

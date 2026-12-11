@@ -2609,6 +2609,144 @@ class ComposeViewModelTest {
         assertEquals(listOf("bcc@example.net"), core.sent?.bcc)
     }
 
+    // Files picked with Attach, read after the picker returns (#1960).
+
+    private val link = "content://org.example.files/document/a.txt"
+
+    private fun pickedFile() = ComposeAttachment("a.txt", "text/plain", "hello".toByteArray())
+
+    private fun readyToSend(core: FakeCore = FakeCore()) =
+        started(core).apply { onRecipientInput(RecipientField.TO, "bob@example.net") }
+
+    @Test
+    fun sendIsOffWhileAPickIsReadAndNothingGoesOut() {
+        // #1960: Send stayed on during the read, so the message could go without the file just chosen.
+        val core = FakeCore()
+        val vm = readyToSend(core)
+        assertTrue(vm.state.value.canSend)
+        vm.filesPicked(listOf(link))
+        assertFalse("Send is off during a pick", vm.state.value.canSend)
+        assertTrue(vm.state.value.hasContent)
+        vm.send()
+        vm.schedule(1_900_000_000)
+        assertNull(core.sent)
+        assertTrue(core.scheduled.isEmpty())
+        assertNull(vm.state.value.result)
+    }
+
+    @Test
+    fun aReadPickIsAttachedOnceAndSendComesBack() {
+        val vm = readyToSend()
+        vm.filesPicked(listOf(link))
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertTrue(vm.state.value.canSend)
+        assertNull(vm.state.value.pickedFiles)
+        assertEquals(listOf("a.txt"), vm.state.value.attachments.map { it.filename })
+        // The same read ending again (a rotation started it again) adds nothing.
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertEquals(1, vm.state.value.attachments.size)
+        assertNull(vm.state.value.attachNotice)
+    }
+
+    @Test
+    fun aCancelledPickerChangesNothing() {
+        val vm = readyToSend()
+        vm.filesPicked(emptyList())
+        assertNull(vm.state.value.pickedFiles)
+        assertTrue(vm.state.value.canSend)
+    }
+
+    @Test
+    fun closingDuringAPickSavesTheDraftWithTheFileOnceItIsRead() {
+        val core = FakeCore()
+        val vm = readyToSend(core)
+        vm.filesPicked(listOf(link))
+        vm.requestClose()
+        assertNull("waits for the read", vm.state.value.result)
+        assertTrue(core.drafts.isEmpty())
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        val saved = core.drafts.values.single()
+        assertEquals(listOf("a.txt"), saved.attachments.map { it.filename })
+        assertEquals("hello", String(saved.attachments.single().bytes))
+    }
+
+    @Test
+    fun closingDuringAPickStaysOpenWhenAFileIsRefused() {
+        val core = FakeCore()
+        val vm = readyToSend(core)
+        vm.filesPicked(listOf(link))
+        vm.requestClose()
+        vm.pickedFilesRead(listOf(link), picked(refused = listOf(RefusedFile("a.txt", RefusedReason.UNREADABLE))))
+        assertNull(vm.state.value.result)
+        assertEquals(listOf("a.txt"), vm.state.value.attachNotice?.map { it.name })
+        assertFalse(vm.state.value.closeWhenRead)
+        assertTrue(vm.state.value.canSend)
+    }
+
+    @Test
+    fun closingWaitsForBothAShareAndAPick() {
+        // #1960: the read that ends first mustn't close Compose while the other still runs.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.filesPicked(listOf(link))
+        vm.requestClose()
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertNull("the pick is still read", vm.state.value.result)
+        assertTrue(core.drafts.isEmpty())
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf", "a.txt"),
+            core.drafts.values
+                .single()
+                .attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
+    fun closingWaitsForBothWhenThePickEndsFirst() {
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.filesPicked(listOf(link))
+        vm.requestClose()
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertNull("the share is still read", vm.state.value.result)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+    }
+
+    @Test
+    fun aSecondPickDuringTheFirstReadAttachesBothOnce() {
+        val vm = readyToSend()
+        val second = "content://org.example.files/document/b.txt"
+        vm.filesPicked(listOf(link))
+        vm.filesPicked(listOf(second))
+        assertEquals(listOf(link, second), vm.state.value.pickedFiles)
+        // The first read's result is for a list no longer waiting: the read started again with both takes it.
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertFalse(vm.state.value.canSend)
+        assertTrue(vm.state.value.attachments.isEmpty())
+        val b = ComposeAttachment("b.txt", "text/plain", "world".toByteArray())
+        vm.pickedFilesRead(listOf(link, second), picked(pickedFile(), b))
+        assertTrue(vm.state.value.canSend)
+        assertEquals(listOf("a.txt", "b.txt"), vm.state.value.attachments.map { it.filename })
+    }
+
+    @Test
+    fun aPickReadEndingAfterResetAttachesNothingToTheNextMessage() {
+        val vm = readyToSend()
+        vm.filesPicked(listOf(link))
+        vm.reset()
+        assertNull(vm.state.value.pickedFiles)
+        vm.start(1)
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertTrue(vm.state.value.attachments.isEmpty())
+    }
+
     @Test
     fun aShareForAnAccountThatIsGoneGetsTheFallbackAccountsSignature() {
         // As fallingBackFromARemovedAccountGivesTheFallbackAccountsSignature: account 1 is gone when the account
