@@ -598,9 +598,7 @@ fn interrupted(s: &Setup, subject: &str) -> (OutboxId, i64) {
 fn held_error(result: &Result<usize, mailcrane_core::sync::SyncError>) -> bool {
     matches!(
         result,
-        Err(mailcrane_core::sync::SyncError::Imap(
-            mailcrane_imap::ImapError::Protocol
-        ))
+        Err(mailcrane_core::sync::SyncError::SearchUnanswered)
     )
 }
 

@@ -226,6 +226,45 @@ fn only_idempotent_jobs_are_retried_after_a_connection_failure() {
     assert_eq!(engine.pool.opened(account), opened + 1);
 }
 
+/// #1933 review: a search the server didn't answer fails as a later
+/// retry (`Timeout`), not a protocol error, and keeps the connection: no
+/// new login, and the next search on it works.
+#[test]
+fn a_search_with_no_answer_keeps_the_connection() {
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", raws(3))
+            .fault(mailcrane_testkit::Fault::EsearchUnreadableOnce(
+                "ZEBRAFISH".into(),
+            ))
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let account = account_of(&path, folder);
+    assert_eq!(engine.sync_folder(folder.0), Ok(3));
+
+    let failed = engine.search_server(folder.0, "zebrafish".into());
+    assert_eq!(
+        failed.map(|found| found.asked),
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::Timeout
+        })
+    );
+    assert!(engine.pool.is_open(account));
+    let (opened, logged_in) = (engine.pool.opened(account), logins(&runtime, &imap));
+    let found = engine
+        .search_server(folder.0, "zebrafish".into())
+        .expect("asked again");
+    assert!(found.asked);
+    assert_eq!(engine.pool.opened(account), opened);
+    assert_eq!(logins(&runtime, &imap), logged_in);
+}
+
 #[test]
 fn opens_searches_and_syncs_together_leak_no_connections() {
     let runtime = runtime_for_fakes();

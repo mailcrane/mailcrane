@@ -811,7 +811,7 @@ impl FolderSyncer<'_> {
             // stored `UIDNEXT` stays: the next sync asks again (#1923).
             if scan.unanswered {
                 tracing::warn!(folder = folder.0, "new-mail search got no answer");
-                return Err(SyncError::Imap(ImapError::Protocol));
+                return Err(SyncError::SearchUnanswered);
             }
             let mut uids = scan.uids;
             // Oldest first, so an interrupted fetch leaves no gap below the
@@ -828,7 +828,7 @@ impl FolderSyncer<'_> {
         let scan = self.session.uid_scan_up(start, top).await?;
         if scan.unanswered && scan.next.is_none_or(|next| next <= start) {
             tracing::warn!(folder = folder.0, "new-mail search got no answer");
-            return Err(SyncError::Imap(ImapError::Protocol));
+            return Err(SyncError::SearchUnanswered);
         }
         Ok((self.fetch_batches(folder, &scan.uids).await?, scan.next))
     }

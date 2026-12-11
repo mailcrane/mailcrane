@@ -2696,7 +2696,7 @@ async fn new_mail_behind_an_unanswered_search_is_stored_by_the_next_sync() {
         .sync_changes(folder)
         .await;
         assert!(
-            matches!(failed, Err(SyncError::Imap(ImapError::Protocol))),
+            matches!(failed, Err(SyncError::SearchUnanswered)),
             "{quirk:?}: {failed:?}"
         );
         assert_eq!(stored_uidnext(&store, folder), uidnext, "{quirk:?}");
@@ -2927,7 +2927,7 @@ async fn a_first_sync_with_no_answer_at_all_fails_and_stores_nothing() {
     .sync_changes(folder)
     .await;
     assert!(
-        matches!(failed, Err(SyncError::Imap(ImapError::Protocol))),
+        matches!(failed, Err(SyncError::SearchUnanswered)),
         "{failed:?}"
     );
     assert!(store.list_uids(folder).expect("uids").is_empty());
@@ -2966,7 +2966,7 @@ async fn an_unanswered_top_window_costs_one_search() {
     .sync_changes(folder)
     .await;
     assert!(
-        matches!(failed, Err(SyncError::Imap(ImapError::Protocol))),
+        matches!(failed, Err(SyncError::SearchUnanswered)),
         "{failed:?}"
     );
     assert_eq!(uid_searches_after(&unreadable, skip).await, 1);

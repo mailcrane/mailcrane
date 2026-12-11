@@ -80,6 +80,12 @@ pub enum SyncError {
         /// The folder the session has selected, if any.
         selected: Option<String>,
     },
+    /// The server didn't answer a `UID SEARCH` it had to answer (RFC 9051
+    /// §6.4.4), so what it would have found is unknown (#1923, #1924). The
+    /// connection is fine: the session stays, and the work is tried again
+    /// later.
+    #[error("the server didn't answer a search")]
+    SearchUnanswered,
 }
 
 impl SyncError {
@@ -98,6 +104,7 @@ impl SyncError {
             SyncError::UnknownPushSubscription => "UnknownPushSubscription",
             SyncError::Random => "Random",
             SyncError::WrongFolder { .. } => "WrongFolder",
+            SyncError::SearchUnanswered => "SearchUnanswered",
         }
     }
 
@@ -159,6 +166,9 @@ impl SyncError {
             SyncError::Random => SyncErrorKind::Protocol,
             // This app lost track of its own selection: a retry selects again.
             SyncError::WrongFolder { .. } => SyncErrorKind::Protocol,
+            // The server didn't answer in time to be of use; a later try
+            // asks again (#1933 review). Not a broken server or connection.
+            SyncError::SearchUnanswered => SyncErrorKind::Timeout,
         }
     }
 }
@@ -616,7 +626,7 @@ impl<'a> FolderSyncer<'a> {
         // A scan stopped at its round cap was answered: nothing is there.
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
             tracing::warn!("newest-mail search got no answer");
-            return Err(SyncError::Imap(ImapError::Protocol));
+            return Err(SyncError::SearchUnanswered);
         }
         Ok(scan.uids)
     }

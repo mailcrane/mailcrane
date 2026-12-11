@@ -5,7 +5,7 @@
 
 use mailcrane_core::events::{CoreEvent, EventListener};
 use mailcrane_core::search::{local_search, parse_query};
-use mailcrane_core::sync::{drop_other_copies, FolderSyncer, ServerSearch, SyncConfig};
+use mailcrane_core::sync::{drop_other_copies, FolderSyncer, ServerSearch, SyncConfig, SyncError};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, BodyState, FolderId, MessageId, NewAccount, Security, Store};
 use mailcrane_testkit::{FakeImap, Fault};
@@ -560,7 +560,10 @@ async fn a_server_search_with_no_answer_is_an_error_not_no_matches() {
         .search_server(inbox, &parse_query("zebrafish"))
         .await;
     session.logout().await;
-    assert!(failed.is_err(), "{failed:?}");
+    assert!(
+        matches!(failed, Err(SyncError::SearchUnanswered)),
+        "{failed:?}"
+    );
 
     let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
     assert!(found.asked);

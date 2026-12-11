@@ -22,7 +22,7 @@ mod schedule;
 pub use save_sent::{save_sent_copies, SaveReport, SENT_FOLDER_NAME};
 pub use schedule::{decide_scheduled, reschedule, schedule, schedule_protected};
 
-use mailcrane_imap::{ImapError, SearchAnswer, Session};
+use mailcrane_imap::{SearchAnswer, Session};
 use mailcrane_store::{
     AccountId, DraftFields, DraftId, FolderRole, NewOutboxMessage, OutboxId, OutboxMessage,
     OutboxState, Store, StoreError,
@@ -573,7 +573,7 @@ pub async fn recover_interrupted(
         }
     }
     if held {
-        return Err(crate::sync::SyncError::Imap(ImapError::Protocol));
+        return Err(crate::sync::SyncError::SearchUnanswered);
     }
     Ok(found)
 }

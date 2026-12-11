@@ -1262,14 +1262,15 @@ async fn a_lower_exists_mid_scan_still_scans_down_to_the_first_message() {
             .text("A0002 OK done\r\n")
             .session();
         let uids = session
-            .uid_search_newest(5_000, 1, 10_000, &[], usize::MAX)
+            .uid_search_newest_scan(5_000, 1, 10_000, &[], usize::MAX)
             .await
-            .expect("scanned");
+            .expect("scanned")
+            .uids;
         assert_eq!(uids, [5000, 4999, 3, 2], "EXISTS {exists}");
     }
 }
 
-/// A scripted server for `uid_search_newest`: each answer is the untagged
+/// A scripted server for `uid_search_newest_scan`: each answer is the untagged
 /// lines for one window, in order; the session and what it writes come back.
 fn scan_script(answers: &[&str]) -> (Session, Arc<Mutex<Vec<u8>>>) {
     let mut script = Script::new();
@@ -1299,9 +1300,10 @@ async fn a_vanished_range_repeated_by_the_server_counts_once() {
             let first = format!("* SEARCH 5000 4999\r\n{vanished}");
             let (mut session, written) = scan_script(&[&first, "* SEARCH 3 2\r\n"]);
             let uids = session
-                .uid_search_newest(5_000, 1, 10_000, &keys, usize::MAX)
+                .uid_search_newest_scan(5_000, 1, 10_000, &keys, usize::MAX)
                 .await
-                .expect("scanned");
+                .expect("scanned")
+                .uids;
             assert_eq!(uids, [5000, 4999, 3, 2], "{vanished:?} {keys:?}");
             let sent = sent(&written);
             let second = sent.lines().nth(1).unwrap_or_default();
@@ -1322,9 +1324,10 @@ async fn expunge_and_vanished_in_one_answer_both_lower_the_count() {
         + &"* 1 EXPUNGE\r\n".repeat(99);
     let (mut session, written) = scan_script(&[&first, "* SEARCH 3 2\r\n"]);
     let uids = session
-        .uid_search_newest(5_000, 1, 10_000, &[], usize::MAX)
+        .uid_search_newest_scan(5_000, 1, 10_000, &[], usize::MAX)
         .await
-        .expect("scanned");
+        .expect("scanned")
+        .uids;
     assert_eq!(uids, [5000, 4999, 3, 2]);
     assert!(sent(&written).contains("A0002 UID SEARCH 1:900\r\n"));
 }
@@ -1336,9 +1339,10 @@ async fn a_vanished_range_over_the_whole_uid_space_ends_the_scan() {
     let first = "* SEARCH 5000 4999\r\n* VANISHED 1:4294967295,4294967295:1\r\n";
     let (mut session, written) = scan_script(&[first]);
     let uids = session
-        .uid_search_newest(5_000, 1, 10_000, &[], usize::MAX)
+        .uid_search_newest_scan(5_000, 1, 10_000, &[], usize::MAX)
         .await
-        .expect("scanned");
+        .expect("scanned")
+        .uids;
     assert_eq!(uids, [5000, 4999]);
     assert_eq!(sent(&written).lines().count(), 1, "one window only");
 }
@@ -1355,9 +1359,10 @@ async fn a_scan_without_a_message_count_goes_by_uid_in_windows() {
         "* SEARCH 1 3\r\n",
     ]);
     let uids = session
-        .uid_search_newest(0, 1, 10_000, &[], usize::MAX)
+        .uid_search_newest_scan(0, 1, 10_000, &[], usize::MAX)
         .await
-        .expect("scanned");
+        .expect("scanned")
+        .uids;
     assert_eq!(uids, [10_000, 9000, 5000, 3, 1]);
     assert_eq!(
         sent(&written),
@@ -1374,9 +1379,10 @@ async fn the_uid_scan_stops_at_want_keeps_the_keys_and_the_range() {
     let (mut session, written) = scan_script(&["* SEARCH 5 50 99 100 200\r\n"]);
     let keys = [crate::SearchKey::Unseen];
     let uids = session
-        .uid_search_newest(0, 10, 100, &keys, 2)
+        .uid_search_newest_scan(0, 10, 100, &keys, 2)
         .await
-        .expect("scanned");
+        .expect("scanned")
+        .uids;
     assert_eq!(uids, [100, 99]);
     assert_eq!(
         sent(&written),
@@ -1391,18 +1397,20 @@ async fn the_uid_scan_sends_nothing_for_an_empty_range_and_survives_the_top_uid(
     let (mut session, written) = scan_script(&[]);
     for (low, high) in [(1, 0), (5, 4), (0, 10)] {
         let uids = session
-            .uid_search_newest(0, low, high, &[], usize::MAX)
+            .uid_search_newest_scan(0, low, high, &[], usize::MAX)
             .await
-            .expect("scanned");
+            .expect("scanned")
+            .uids;
         assert!(uids.is_empty());
     }
     assert!(sent(&written).is_empty());
 
     let (mut session, written) = scan_script(&["* SEARCH 4294967295\r\n"]);
     let uids = session
-        .uid_search_newest(0, u32::MAX - 5, u32::MAX, &[], usize::MAX)
+        .uid_search_newest_scan(0, u32::MAX - 5, u32::MAX, &[], usize::MAX)
         .await
-        .expect("scanned");
+        .expect("scanned")
+        .uids;
     assert_eq!(uids, [u32::MAX]);
     assert_eq!(
         sent(&written),
@@ -1419,9 +1427,10 @@ async fn the_uid_scan_stops_at_the_round_cap() {
     answers.resize(windows * 4, "* SEARCH\r\n");
     let (mut session, written) = scan_script(&answers);
     let uids = session
-        .uid_search_newest(0, 1, 50_000_000, &[], usize::MAX)
+        .uid_search_newest_scan(0, 1, 50_000_000, &[], usize::MAX)
         .await
-        .expect("scanned");
+        .expect("scanned")
+        .uids;
     assert_eq!(uids, [49_999_999]);
     assert_eq!(sent(&written).lines().count(), windows * 4);
 }
@@ -1435,9 +1444,10 @@ async fn the_uid_scan_goes_on_below_the_window_cap() {
     answers.push("* SEARCH 7\r\n");
     let (mut session, written) = scan_script(&answers);
     let uids = session
-        .uid_search_newest(0, 1, 50_000_000, &[], 1)
+        .uid_search_newest_scan(0, 1, 50_000_000, &[], 1)
         .await
-        .expect("scanned");
+        .expect("scanned")
+        .uids;
     assert_eq!(uids, [7]);
     assert_eq!(sent(&written).lines().count(), windows + 1);
 }

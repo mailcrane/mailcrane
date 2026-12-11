@@ -15,7 +15,7 @@ use crate::session::{expect_ok, Session};
 pub const SEARCH_WINDOW: u32 = 4096;
 
 /// The most `UID SEARCH` windows one round of a UID scan sends when `SELECT`
-/// gave no usable message count (#1506); [`Session::uid_search_newest`] makes
+/// gave no usable message count (#1506); [`Session::uid_search_newest_scan`] makes
 /// up to four rounds, so a sparse or hostile UID space can't cost unbounded
 /// round trips.
 pub const MAX_UID_WINDOWS: u32 = 256;
@@ -363,26 +363,13 @@ impl Session {
     /// round and at most four rounds, while fewer than `want` are found
     /// (RFC 9051 §6.4.4; #1506). Callers pass the highest UID that
     /// can exist (`UIDNEXT` - 1) as `high`.
-    pub async fn uid_search_newest(
-        &mut self,
-        exists: u32,
-        low: u32,
-        high: u32,
-        keys: &[SearchKey],
-        want: usize,
-    ) -> Result<Vec<u32>, ImapError> {
-        Ok(self
-            .uid_search_newest_scan(exists, low, high, keys, want)
-            .await?
-            .uids)
-    }
-
-    /// [`Session::uid_search_newest`], saying in [`UidScan::unanswered`]
-    /// whether the scan stopped at a window with no answer it could read
-    /// (#1753, #1923): then `uids` holds only what is above that window,
-    /// and a caller must not take a UID it didn't find as expunged, nor
-    /// store anything that moves past the gap. `next` is always `None`; a
-    /// UID scan stopped at its round cap sets `unanswered` too.
+    ///
+    /// [`UidScan::unanswered`] says whether the scan stopped at a window
+    /// with no answer it could read (#1753, #1923): then `uids` holds only
+    /// what is above that window, and a caller must not take a UID it
+    /// didn't find as expunged, nor store anything that moves past the gap.
+    /// `next` is always `None`; a UID scan stopped at its round cap sets
+    /// `unanswered` and [`UidScan::capped`].
     pub async fn uid_search_newest_scan(
         &mut self,
         exists: u32,
@@ -434,7 +421,7 @@ impl Session {
         })
     }
 
-    /// One pass of [`Session::uid_search_newest`], saying where a UID scan
+    /// One pass of [`Session::uid_search_newest_scan`], saying where a UID scan
     /// was cut short by [`MAX_UID_WINDOWS`].
     async fn uid_search_newest_once(
         &mut self,
@@ -547,7 +534,7 @@ impl Session {
         })
     }
 
-    /// The scan of [`Session::uid_search_newest`] by UID, for a folder whose
+    /// The scan of [`Session::uid_search_newest_scan`] by UID, for a folder whose
     /// message count is 0 or unknown (#1506).
     async fn uid_search_by_uid(
         &mut self,

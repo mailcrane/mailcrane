@@ -130,7 +130,7 @@ impl FolderSyncer<'_> {
         // (#1923). What was found above such a window is still shown. A
         // scan stopped at its round cap was answered: nothing found.
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
-            return Err(SyncError::Imap(mailcrane_imap::ImapError::Protocol));
+            return Err(SyncError::SearchUnanswered);
         }
         let mut found = scan.uids;
         // Newest first: higher UIDs are newer.
