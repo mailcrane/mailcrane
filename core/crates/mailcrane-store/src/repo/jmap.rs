@@ -593,12 +593,15 @@ impl Store {
 
     /// Marks a JMAP folder as synced once, when its first sync has stored
     /// every email it fetched. Storing an email doesn't, so a first sync cut
-    /// off part way runs again (#1327). Sets the folder's count of failed
-    /// first syncs back to 0 (#1347).
+    /// off part way runs again (#1327). The first mark sets the folder's count
+    /// of failed first syncs back to 0 (#1347); marking a folder marked already,
+    /// as a first sync run again does, keeps it, since it then counts that
+    /// folder's catch-ups that make no progress (#1912).
     pub fn mark_folder_synced(&self, folder: FolderId) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE folders SET uidvalidity = COALESCE(uidvalidity, 1), uidnext = COALESCE(uidnext, 1), \
-             first_sync_failures = 0 WHERE id = ?1",
+             first_sync_failures = CASE WHEN uidvalidity IS NULL THEN 0 ELSE first_sync_failures END \
+             WHERE id = ?1",
             params![folder.0],
         )?;
         Ok(())

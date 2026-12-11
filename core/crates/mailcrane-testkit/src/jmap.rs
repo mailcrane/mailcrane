@@ -152,6 +152,11 @@ struct State {
     fail_email_get_only: Option<String>,
     /// The body of every API request answered, oldest first (#1347).
     api_bodies: Vec<String>,
+    /// When not 0, API requests with an `Email/query` call answer this HTTP status (#1912).
+    fail_email_query_status: u16,
+    /// The body of every API request failed by `fail_email_get` or
+    /// `fail_email_query_with`, oldest first (#1912).
+    failed_api_bodies: Vec<String>,
     /// Emails left out of `Email/set` replies (in neither the done nor the
     /// not-done map, against RFC 8620 §5.3), with whether the change is
     /// still carried out (#448).
@@ -776,10 +781,24 @@ impl FakeJmap {
         state.fail_email_get_only = Some(id.to_owned());
     }
 
-    /// Ends [`Self::refuse_api`] and [`Self::fail_email_get`]: API requests are answered again.
+    /// From now on, every API request with an `Email/query` call answers HTTP `status`, as a
+    /// server failing on a folder's query does (#1912). Ended by [`Self::accept_api`].
+    pub fn fail_email_query_with(&self, status: u16) {
+        lock(&self.state).fail_email_query_status = status;
+    }
+
+    /// The body of every API request [`Self::fail_email_get`] or
+    /// [`Self::fail_email_query_with`] failed, oldest first (#1912).
+    pub fn failed_api_bodies(&self) -> Vec<String> {
+        lock(&self.state).failed_api_bodies.clone()
+    }
+
+    /// Ends [`Self::refuse_api`], [`Self::fail_email_get`] and [`Self::fail_email_query_with`]:
+    /// API requests are answered again.
     pub fn accept_api(&self) {
         let mut state = lock(&self.state);
         state.refuse_api = false;
+        state.fail_email_query_status = 0;
         state.fail_email_get = false;
         state.fail_email_get_status = 0;
         state.fail_email_get_only = None;
@@ -1757,13 +1776,21 @@ async fn jmap_response(
             hold_if_asked(&config, &bytes).await;
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let failing = {
-                let state = lock(&config.state);
+                let mut state = lock(&config.state);
                 let named = state
                     .fail_email_get_only
                     .as_ref()
                     .is_none_or(|id| text.contains(&format!("\"{id}\"")));
-                (state.fail_email_get && named && text.contains("\"Email/get\""))
+                let failing = (state.fail_email_get && named && text.contains("\"Email/get\""))
                     .then_some(state.fail_email_get_status)
+                    .or_else(|| {
+                        (state.fail_email_query_status != 0 && text.contains("\"Email/query\""))
+                            .then_some(state.fail_email_query_status)
+                    });
+                if failing.is_some() {
+                    state.failed_api_bodies.push(text.clone());
+                }
+                failing
             };
             if let Some(status) = failing {
                 let status = StatusCode::from_u16(if status == 0 { 500 } else { status })
