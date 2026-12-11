@@ -1,6 +1,8 @@
 package app.mailcrane.ui.message
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Application
+import android.content.pm.ResolveInfo
 import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
@@ -67,6 +69,32 @@ class WebViewScrollRequestTest {
     }
 
     @Test
+    fun withSwitchAccessOnTheRequestStillScrolls() {
+        // #1612 review: Switch Access and Voice Access move focus in touch mode with touch exploration off.
+        enableService(installed = true)
+        showScrolledIntoTheCard()
+        touched()
+        val before = list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset
+
+        askForPageBottom()
+
+        assertNotEquals(before, list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset)
+    }
+
+    @Test
+    fun aTestsUiAutomationAloneDoesNotScroll() {
+        // uiautomator reading the page is what made it ask to be shown (QA's row 17), so it mustn't let it scroll.
+        enableService(installed = false)
+        showScrolledIntoTheCard()
+        touched()
+        val before = list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset
+
+        askForPageBottom()
+
+        assertEquals(before, list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset)
+    }
+
+    @Test
     fun aKeyboardMovingFocusStillScrolls() {
         showScrolledIntoTheCard()
         assertFalse("a keyboard leaves touch mode", webView().isInTouchMode)
@@ -75,6 +103,19 @@ class WebViewScrollRequestTest {
         askForPageBottom()
 
         assertNotEquals(before, list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset)
+    }
+
+    /** An accessibility service is on: an installed one (resolve info), or a UiAutomation, which has none. */
+    private fun enableService(installed: Boolean) {
+        val service = AccessibilityServiceInfo()
+        if (installed) {
+            val field = AccessibilityServiceInfo::class.java.getDeclaredField("mResolveInfo")
+            field.isAccessible = true
+            field.set(service, ResolveInfo())
+        }
+        val manager = shadowOf(compose.activity.getSystemService(AccessibilityManager::class.java))
+        manager.setEnabled(true)
+        manager.setEnabledAccessibilityServiceList(listOf(service))
     }
 
     /**

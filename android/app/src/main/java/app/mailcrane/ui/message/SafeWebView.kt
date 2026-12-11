@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
@@ -281,8 +282,9 @@ private fun RenderGoneNotice(
  * Keeps the list around a message from scrolling when its page asks for part of itself to be shown (#1612 QA): a
  * web view (Chromium, or its accessibility tree once a service such as uiautomator reads it) asks for a rectangle on
  * screen, and Compose scrolls the conversation or the reader to it, so one slow drag on a tall card skipped the rest
- * of it. In touch mode the list moves by the user's hand only. With touch exploration on (TalkBack), or a keyboard
- * moving focus (not in touch mode), the request still scrolls, so the link focus moves to comes on screen.
+ * of it. In touch mode the list moves by the user's hand only. With touch exploration on (TalkBack), another
+ * accessibility service the user turned on (Switch Access, Voice Access: #1612 review), or a keyboard moving focus
+ * (not in touch mode), the request still scrolls, so the link focus moves to comes on screen.
  */
 private fun Modifier.scrolledOnlyByHand(): Modifier = this then ScrolledOnlyByHandElement
 
@@ -301,13 +303,28 @@ private class ScrolledOnlyByHandNode :
         boundsProvider: () -> Rect?,
     ) {
         val accessibility = currentValueOf(LocalContext).getSystemService(AccessibilityManager::class.java)
-        if (currentValueOf(LocalView).isInTouchMode && accessibility?.isTouchExplorationEnabled != true) return
+        if (currentValueOf(LocalView).isInTouchMode && !movesFocus(accessibility)) return
         val mine = requireLayoutCoordinates()
         bringIntoView {
             boundsProvider()?.let { Rect(mine.localPositionOf(childCoordinates, it.topLeft), it.size) }
         }
     }
 }
+
+/**
+ * True when a service may move focus to part of a page: touch exploration, or any accessibility service the user turned
+ * on. A test's UiAutomation (uiautomator) has no installed service behind it (no resolve info), so it doesn't count:
+ * it reads the page's accessibility tree, which is what made the page ask to be shown in the first place.
+ */
+private fun movesFocus(accessibility: AccessibilityManager?): Boolean =
+    accessibility != null &&
+        (
+            accessibility.isTouchExplorationEnabled ||
+                accessibility.isEnabled &&
+                accessibility
+                    .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                    .any { it.resolveInfo != null }
+        )
 
 /**
  * Exactly [held] px tall while that is above 0, the view clipped to it whatever height it lays itself out at (#1612
