@@ -2153,6 +2153,8 @@ async fn only_this_commands_uid_esearch_answers_it() {
         "* ESEARCH (TAG \"A0001\") UID ALL 1:*\r\n",
         "* ESEARCH (TAG \"A0001\") UID MIN 1 MAX 5000 COUNT 4200\r\n",
         "* ESEARCH (TAG \"A0001\") UID XEXT (1 2) ALL 5\r\n",
+        "* ESEARCH (TAG \"A0001\") UID MODSEQ 917\r\n",
+        "* ESEARCH (TAG \"A0001\") UID ALL 1:3 ALL 5\r\n",
         "",
     ] {
         let mut session = rev2_scan_script(&[answer]);

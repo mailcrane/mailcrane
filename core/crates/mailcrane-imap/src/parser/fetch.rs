@@ -697,7 +697,8 @@ impl Cursor<'_> {
         let mut uid = false;
         let mut all = Vec::new();
         let mut seen_all = false;
-        // MIN, MAX or a COUNT above 0: something matched (RFC 4731 §3.1).
+        // MIN, MAX, a COUNT above 0, or MODSEQ (sent only when something
+        // matched, RFC 7162 §3.1.5): something matched (RFC 4731 §3.1).
         let mut matched = false;
         let mut first = true;
         while !self.at_eol() {
@@ -718,6 +719,9 @@ impl Cursor<'_> {
             match name.as_str() {
                 // A set of UIDs that exist: `*` (the highest in use) has no
                 // place in it, and `parse_uid_ranges` refuses it.
+                // Each return item comes once (RFC 4731 §3.1): a second
+                // `ALL` is malformed, and half-reading it would drop UIDs.
+                "ALL" if seen_all => return None,
                 "ALL" => {
                     let set =
                         self.take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b',' | b'*'));
@@ -730,7 +734,7 @@ impl Cursor<'_> {
                     if value.is_empty() {
                         return None;
                     }
-                    matched |= name != "MODSEQ" && value.iter().any(|&b| b != b'0');
+                    matched |= name == "MODSEQ" || value.iter().any(|&b| b != b'0');
                 }
                 // RFC 4466 `search-ret-data-ext`: a value of any shape, so
                 // nothing after it can be told apart. An `ALL` read before

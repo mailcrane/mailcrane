@@ -2136,14 +2136,19 @@ async fn handle_uid_text(
                 )
                 .map(|m| m.uid.to_string())
                 .collect();
-            if quirks.contains(&Quirk::Esearch) {
+            if quirks.contains(&Quirk::Esearch) || quirks.contains(&Quirk::EsearchOtherTag) {
                 let all = if uids.is_empty() {
                     String::new()
                 } else {
                     format!(" ALL {}", uids.join(","))
                 };
+                let to = if quirks.contains(&Quirk::EsearchOtherTag) {
+                    format!("other-{tag}")
+                } else {
+                    tag.to_string()
+                };
                 return format!(
-                    "* ESEARCH (TAG \"{tag}\") UID{all}\r\n{tag} OK UID SEARCH completed\r\n"
+                    "* ESEARCH (TAG \"{to}\") UID{all}\r\n{tag} OK UID SEARCH completed\r\n"
                 )
                 .into_bytes();
             }

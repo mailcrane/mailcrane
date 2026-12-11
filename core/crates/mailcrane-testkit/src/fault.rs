@@ -170,4 +170,7 @@ pub enum Quirk {
     /// `* ESEARCH (TAG "<tag>") UID [ALL <uids>]` in place of `* SEARCH`
     /// (RFC 9051 §6.4.4, §7.3.4; #1753).
     Esearch,
+    /// IMAP: answer `UID SEARCH` with an `* ESEARCH` for another command's
+    /// tag only, so the command itself gets no answer (#1922 review).
+    EsearchOtherTag,
 }

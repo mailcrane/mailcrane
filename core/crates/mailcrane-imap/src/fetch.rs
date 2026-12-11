@@ -36,7 +36,8 @@ pub struct UidScan {
     pub next: Option<u32>,
     /// Whether a window's answer held neither `* SEARCH` nor this
     /// command's `* ESEARCH`, which the server must send even when nothing
-    /// matched (RFC 9051 §6.4.4): what that window holds is unknown, so a
+    /// matched (RFC 9051 §6.4.4), or a UID scan stopped at its round cap
+    /// with UIDs below it unscanned: what that range holds is unknown, so a
     /// caller must not read a UID missing from `uids` as gone (#1753).
     pub unanswered: bool,
 }
@@ -371,7 +372,8 @@ impl Session {
 
     /// [`Session::uid_search_newest`], saying in [`UidScan::unanswered`]
     /// whether a window got no answer, for a caller that takes a UID it
-    /// didn't find as expunged (#1753). `next` is always `None`.
+    /// didn't find as expunged (#1753). `next` is always `None`; a UID scan
+    /// stopped at its round cap sets `unanswered`.
     pub async fn uid_search_newest_scan(
         &mut self,
         exists: u32,
@@ -400,6 +402,8 @@ impl Session {
             }
             if rounds >= MAX_UID_ROUNDS {
                 tracing::warn!(rounds, "stopped the UID scan at the round cap");
+                // The UIDs below `top` weren't scanned (#1922 review).
+                unanswered = true;
                 break;
             }
             let more = self

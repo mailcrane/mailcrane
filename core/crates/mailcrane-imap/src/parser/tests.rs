@@ -568,13 +568,16 @@ fn esearch_answer_is_read_with_its_tag() {
         }
     );
     // Not readable: `*` has no place in a set of UIDs that exist; matches
-    // counted but not listed; extension data before any `ALL`.
+    // counted but not listed (MODSEQ is sent only when something
+    // matched); extension data before any `ALL`; `ALL` twice.
     for line in [
         "* ESEARCH (TAG \"A9\") UID ALL 1:*\r\n",
         "* ESEARCH (TAG \"A9\") UID COUNT 4200\r\n",
         "* ESEARCH (TAG \"A9\") UID MIN 1 MAX 9\r\n",
         "* ESEARCH (TAG \"A9\") UID XEXT (1 2) ALL 3\r\n",
         "* ESEARCH (TAG \"A9\") UID COUNT\r\n",
+        "* ESEARCH (TAG \"A9\") UID MODSEQ 917\r\n",
+        "* ESEARCH (TAG \"A9\") UID ALL 1:3 ALL 5\r\n",
     ] {
         assert_eq!(
             fetch(line),
