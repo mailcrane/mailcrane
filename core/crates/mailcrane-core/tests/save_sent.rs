@@ -288,6 +288,36 @@ async fn the_sent_folder_gets_exactly_one_identical_copy_with_seen() {
     assert_eq!(copy_state(&s, id), SentCopy::Saved);
 }
 
+/// #1924: the search for an existing copy gets an ESEARCH that can't be
+/// read, so whether a copy is there is unknown: one is appended anyway (a
+/// second copy is only clutter, a missing one loses the record), exactly
+/// once, and the copy is marked saved.
+#[tokio::test]
+async fn an_unanswered_copy_search_still_appends_exactly_one_copy() {
+    let imap = imap_builder()
+        .folder("Sent", vec![])
+        .special_use("Sent", "\\Sent")
+        .fault(Fault::EsearchUnreadableOnce("HEADER MESSAGE-ID".into()))
+        .start()
+        .await
+        .expect("imap");
+    let s = setup(imap).await;
+    let id = send_one_message(&s).await;
+    let skip = s.imap.received_commands().await.len();
+    assert_eq!(save(&s, &s.imap, NOW).await.saved, 1);
+    let appends = s
+        .imap
+        .received_commands()
+        .await
+        .iter()
+        .skip(skip)
+        .filter(|c| *c == "APPEND")
+        .count();
+    assert_eq!(appends, 1);
+    assert_eq!(s.imap.mailbox().messages("Sent").await.len(), 1);
+    assert_eq!(copy_state(&s, id), SentCopy::Saved);
+}
+
 #[tokio::test]
 async fn gmail_saves_sent_mail_itself_so_nothing_is_appended() {
     let imap = imap_builder()

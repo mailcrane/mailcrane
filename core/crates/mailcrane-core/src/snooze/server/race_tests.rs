@@ -190,7 +190,9 @@ async fn the_copy_uid_is_kept_when_the_step_write_after_a_move_loses() {
     let uids = session
         .uid_search_message_id("lunch@example.net")
         .await
-        .expect("search");
+        .expect("search")
+        .hits()
+        .expect("answered");
     let copy = session
         .uid_move_returning(&uids, "INBOX")
         .await
@@ -312,4 +314,46 @@ async fn creating_snoozed_reports_a_move_its_folder_list_undid() {
         reason: crate::events::SyncErrorKind::NotFound,
     }));
     assert!(store.pending_ops(account).expect("ops").is_empty());
+}
+
+/// #1924: a due wake whose Message-ID search in Snoozed gets an ESEARCH it
+/// can't read. Whether the message is there is unknown, so nothing is
+/// moved, flagged or rolled back on a guess, and the row keeps its step to
+/// be tried again.
+#[tokio::test]
+async fn a_wake_with_no_search_answer_changes_nothing_and_keeps_its_step() {
+    let (imap, store, account) = Box::pin(snoozed_and_due()).await;
+    let before = row(&store, account);
+    let inbox_before = imap.mailbox().messages("INBOX").await;
+    let snoozed_before = imap.mailbox().messages("Snoozed").await;
+    assert_eq!(snoozed_before.len(), 1);
+    let unreadable = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .quirk(mailcrane_testkit::Quirk::EsearchUnreadable)
+        .start()
+        .await
+        .expect("imap");
+
+    let mut session = connect(&unreadable).await;
+    let _ = Box::pin(sync_snoozes(
+        &store,
+        &mut session,
+        &Quiet,
+        account,
+        WAKE + 120,
+        SyncConfig::default(),
+    ))
+    .await;
+    session.logout().await;
+
+    let inbox = imap.mailbox().messages("INBOX").await;
+    let snoozed = imap.mailbox().messages("Snoozed").await;
+    assert_eq!(
+        (inbox.len(), snoozed.len()),
+        (inbox_before.len(), snoozed_before.len())
+    );
+    assert_eq!(snoozed[0].flags, snoozed_before[0].flags, "nothing flagged");
+    let after = row(&store, account);
+    assert_eq!((after.state, after.step), (before.state, before.step));
 }

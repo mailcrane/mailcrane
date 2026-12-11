@@ -35,8 +35,9 @@ struct Shared {
     received: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
-    /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`, `BeforeClosedOnce`
-    /// and `FloodBeforeTaggedOnce` faults that have fired.
+    /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`, `BeforeClosedOnce`,
+    /// `FloodBeforeTaggedOnce`, `SearchWithoutAnswerOnce` and `EsearchUnreadableOnce` faults
+    /// that have fired.
     fired: std::sync::Mutex<Vec<String>>,
 }
 use tokio::task::JoinHandle;
@@ -722,6 +723,36 @@ async fn handle_imap_command(
         }
     }
     for fault in faults {
+        let (text, unreadable) = match fault {
+            Fault::SearchWithoutAnswerOnce(text) => (text, false),
+            Fault::EsearchUnreadableOnce(text) => (text, true),
+            _ => continue,
+        };
+        let key = format!("search-unanswered:{unreadable}:{text}");
+        let first = line.starts_with("UID SEARCH")
+            && line.contains(&text.to_ascii_uppercase())
+            && match shared.fired.lock() {
+                Ok(mut fired) if !fired.contains(&key) => {
+                    fired.push(key);
+                    true
+                }
+                _ => false,
+            };
+        if first {
+            let answer = if unreadable {
+                format!("* ESEARCH (TAG \"{tag}\") UID ALL 3:\r\n")
+            } else {
+                String::new()
+            };
+            stream
+                .write_all(format!("{answer}{tag} OK UID SEARCH completed\r\n").as_bytes())
+                .await
+                .map_err(|error| error.to_string())?;
+            stream.flush().await.map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    }
+    for fault in faults {
         if let Fault::Delay(duration) = fault {
             tokio::time::sleep(*duration).await;
         }
@@ -742,8 +773,9 @@ async fn handle_imap_command(
             // IMAP4rev2 includes MOVE and UID EXPUNGE (RFC 9051 §1), so a server
             // without either speaks only IMAP4rev1; it keeps SPECIAL-USE through
             // LIST-EXTENDED (RFC 6154 §5.1).
-            let mut caps = if quirks.contains(&Quirk::NoMove) || quirks.contains(&Quirk::NoUidplus)
-            {
+            let mut caps = if quirks.contains(&Quirk::Imap4Rev2Only) {
+                "IMAP4rev2".to_string()
+            } else if quirks.contains(&Quirk::NoMove) || quirks.contains(&Quirk::NoUidplus) {
                 "IMAP4rev1 LIST-EXTENDED".to_string()
             } else {
                 "IMAP4rev2 IMAP4rev1".to_string()
@@ -2136,6 +2168,15 @@ async fn handle_uid_text(
                 )
                 .map(|m| m.uid.to_string())
                 .collect();
+            if quirks.contains(&Quirk::SearchWithoutAnswer) {
+                return format!("{tag} OK UID SEARCH completed\r\n").into_bytes();
+            }
+            if quirks.contains(&Quirk::EsearchUnreadable) {
+                return format!(
+                    "* ESEARCH (TAG \"{tag}\") UID ALL 3:\r\n{tag} OK UID SEARCH completed\r\n"
+                )
+                .into_bytes();
+            }
             if quirks.contains(&Quirk::Esearch) || quirks.contains(&Quirk::EsearchOtherTag) {
                 let all = if uids.is_empty() {
                     String::new()

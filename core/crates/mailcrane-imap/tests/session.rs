@@ -398,22 +398,25 @@ async fn fetch_search_range_and_headers() {
     let info = session.select("INBOX").await.expect("selects");
     assert_eq!(
         session
-            .uid_search_newest(info.exists, 2, 4, &[], usize::MAX)
+            .uid_search_newest_scan(info.exists, 2, 4, &[], usize::MAX)
             .await
-            .expect("search"),
+            .expect("search")
+            .uids,
         [4, 3, 2]
     );
     assert_eq!(
         session
-            .uid_search_newest(info.exists, 1, 5, &[], 2)
+            .uid_search_newest_scan(info.exists, 1, 5, &[], 2)
             .await
-            .expect("newest two"),
+            .expect("newest two")
+            .uids,
         [5, 4]
     );
     assert!(session
-        .uid_search_newest(info.exists, 9, 5, &[], usize::MAX)
+        .uid_search_newest_scan(info.exists, 9, 5, &[], usize::MAX)
         .await
         .expect("empty")
+        .uids
         .is_empty());
 
     let fetched = session.uid_fetch_headers(&[1, 5]).await.expect("fetch");
@@ -467,7 +470,7 @@ async fn fetch_on_a_dropped_connection_is_an_error_not_a_hang() {
 }
 
 #[tokio::test]
-async fn uid_search_newest_works_in_windows_that_fit_the_line_limit() {
+async fn uid_search_newest_scan_works_in_windows_that_fit_the_line_limit() {
     // Two full windows and a bit: one `* SEARCH` line for all of them would
     // be longer than the 64 KiB line limit if UIDs were long; here it is
     // the window count that's checked.
@@ -480,9 +483,10 @@ async fn uid_search_newest_works_in_windows_that_fit_the_line_limit() {
     let top = u32::try_from(count).expect("fits");
 
     let all = session
-        .uid_search_newest(info.exists, 1, top, &[], usize::MAX)
+        .uid_search_newest_scan(info.exists, 1, top, &[], usize::MAX)
         .await
-        .expect("search all");
+        .expect("search all")
+        .uids;
     assert_eq!(all.len(), count);
     assert_eq!(all.first(), Some(&top));
     assert_eq!(all.last(), Some(&1));
@@ -496,24 +500,26 @@ async fn uid_search_newest_works_in_windows_that_fit_the_line_limit() {
     // The newest 5: one window, one round trip.
     let before = searches(&imap.received_commands().await);
     let newest = session
-        .uid_search_newest(info.exists, 1, top, &[], 5)
+        .uid_search_newest_scan(info.exists, 1, top, &[], 5)
         .await
-        .expect("newest");
+        .expect("newest")
+        .uids;
     assert_eq!(newest, (top - 4..=top).rev().collect::<Vec<_>>());
     assert_eq!(searches(&imap.received_commands().await), before + 1);
 
     // A range in the newest window: the scan stops below it.
     let before = searches(&imap.received_commands().await);
     let range = session
-        .uid_search_newest(info.exists, top - 20, top - 10, &[], usize::MAX)
+        .uid_search_newest_scan(info.exists, top - 20, top - 10, &[], usize::MAX)
         .await
-        .expect("range");
+        .expect("range")
+        .uids;
     assert_eq!(range, (top - 20..=top - 10).rev().collect::<Vec<_>>());
     assert_eq!(searches(&imap.received_commands().await), before + 1);
 
     // With keys: CHARSET first, then the window, then the keys.
     let found = session
-        .uid_search_newest(
+        .uid_search_newest_scan(
             info.exists,
             1,
             u32::MAX,
@@ -521,7 +527,8 @@ async fn uid_search_newest_works_in_windows_that_fit_the_line_limit() {
             usize::MAX,
         )
         .await
-        .expect("keyed search");
+        .expect("keyed search")
+        .uids;
     assert_eq!(found, [top]);
 }
 

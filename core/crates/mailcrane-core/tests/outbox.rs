@@ -541,6 +541,159 @@ async fn an_interrupted_send_not_in_sent_is_sent_again() {
     assert_eq!(s.smtp.sent().await.len(), 1);
 }
 
+/// [`imap_with_sent`] holding `message_ids` in Sent, with `quirks` and
+/// `faults`.
+async fn imap_with_sent_as(message_ids: &[&str], quirks: &[Quirk], faults: &[Fault]) -> FakeImap {
+    let sent = message_ids
+        .iter()
+        .map(|id| {
+            format!("From: ann@example.org\r\nSubject: x\r\nMessage-ID: <{id}>\r\n\r\nx\r\n")
+                .into_bytes()
+        })
+        .collect();
+    let mut builder = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![])
+        .folder("Sent", sent)
+        .special_use("Sent", "\\Sent");
+    for quirk in quirks {
+        builder = builder.quirk(*quirk);
+    }
+    for fault in faults {
+        builder = builder.fault(fault.clone());
+    }
+    builder.start().await.expect("fake imap")
+}
+
+/// [`recover`] at `now`, returning what `recover_interrupted` returned.
+async fn try_recover(
+    s: &Setup,
+    imap: &FakeImap,
+    now: i64,
+) -> Result<usize, mailcrane_core::sync::SyncError> {
+    let mut config = ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
+        .with_extra_root_cert(imap.root_cert_der().to_vec());
+    config.command_timeout = HANG_GUARD;
+    let mut session =
+        mailcrane_imap::Session::connect(&config, USER, &mailcrane_imap::Secret::new(PASSWORD))
+            .await
+            .expect("connects");
+    let listed = session.list_folders().await.expect("list");
+    save_folders(&s.store, s.account, &listed).expect("save");
+    let result = recover_interrupted(&s.store, &mut session, s.account, now).await;
+    session.logout().await;
+    result
+}
+
+/// A message the app was sending when it stopped, and when it was due.
+fn interrupted(s: &Setup, subject: &str) -> (OutboxId, i64) {
+    let id = enqueue(&s.store, &draft(s, subject), 0, NOW).expect("queued");
+    s.store
+        .set_outbox_state(id, OutboxState::Sending)
+        .expect("state");
+    let m = state(s, id);
+    (id, m.next_attempt_at.max(m.not_before))
+}
+
+fn held_error(result: &Result<usize, mailcrane_core::sync::SyncError>) -> bool {
+    matches!(
+        result,
+        Err(mailcrane_core::sync::SyncError::SearchUnanswered)
+    )
+}
+
+/// #1924: the Sent search gets no answer from a server that had to send
+/// one (an ESEARCH it can't read, one for another command, or nothing from
+/// an IMAP4rev2-only server). The message may have gone out, so it is held:
+/// left `sending`, not sent again, and the check fails so it is run again.
+/// Before the fix it was queued again and the recipients got it twice.
+#[tokio::test]
+async fn an_interrupted_send_with_no_search_answer_is_held() {
+    for quirks in [
+        vec![Quirk::EsearchUnreadable],
+        vec![Quirk::EsearchOtherTag],
+        vec![Quirk::SearchWithoutAnswer, Quirk::Imap4Rev2Only],
+    ] {
+        let s = setup(&[]).await;
+        let (id, due) = interrupted(&s, "Crash");
+        let message_id = state(&s, id).message_id_header;
+        let imap = imap_with_sent_as(&[&message_id], &quirks, &[]).await;
+        let now = due + GIVE_UP_AFTER_SECS - 1;
+        let result = try_recover(&s, &imap, now).await;
+        assert!(held_error(&result), "{quirks:?}: {result:?}");
+        assert_eq!(state(&s, id).state, OutboxState::Sending, "{quirks:?}");
+        assert_eq!(send_due_at(&s, now).await.sent, 0, "{quirks:?}");
+        assert!(s.smtp.sent().await.is_empty(), "{quirks:?}");
+    }
+}
+
+/// #1924: a rev1 server that leaves out an empty `* SEARCH` (the default
+/// fake lists IMAP4rev1, so it stays in rev1 mode) is read as "not in
+/// Sent", as before: the message is sent again, once.
+#[tokio::test]
+async fn an_interrupted_send_with_no_answer_from_a_rev1_server_is_sent_again() {
+    let s = setup(&[]).await;
+    let (id, _) = interrupted(&s, "Crash");
+    let imap = imap_with_sent_as(&[], &[Quirk::SearchWithoutAnswer], &[]).await;
+    assert_eq!(try_recover(&s, &imap, NOW + 100).await.expect("recover"), 0);
+    assert_eq!(state(&s, id).state, OutboxState::Queued);
+    assert_eq!(send_due_at(&s, NOW + 200).await.sent, 1);
+    assert_eq!(s.smtp.sent().await.len(), 1);
+}
+
+/// #1924: held for at most a day after it was due; after that a lost
+/// message is worse than a duplicate, and it is sent again, once.
+#[tokio::test]
+async fn an_interrupted_send_held_for_a_day_is_sent_again() {
+    let s = setup(&[]).await;
+    let (id, due) = interrupted(&s, "Crash");
+    let imap = imap_with_sent_as(&[], &[Quirk::EsearchUnreadable], &[]).await;
+    let now = due + GIVE_UP_AFTER_SECS;
+    assert_eq!(try_recover(&s, &imap, now).await.expect("recover"), 0);
+    assert_eq!(state(&s, id).state, OutboxState::Queued);
+    assert_eq!(send_due_at(&s, now + 100).await.sent, 1);
+    assert_eq!(s.smtp.sent().await.len(), 1);
+}
+
+/// #1924: one interrupted message found in Sent and one whose search got no
+/// answer: the found one is marked sent and its recipients recorded, the
+/// other is held, and the check fails.
+#[tokio::test]
+async fn an_unanswered_search_holds_only_its_own_message() {
+    let s = setup(&[]).await;
+    let (found, _) = interrupted(&s, "Found");
+    let (unknown, due) = interrupted(&s, "Unknown");
+    let found_id = state(&s, found).message_id_header;
+    let unknown_id = state(&s, unknown).message_id_header;
+    let imap = imap_with_sent_as(
+        &[&found_id],
+        &[],
+        &[Fault::EsearchUnreadableOnce(unknown_id)],
+    )
+    .await;
+    let now = due + 100;
+    assert!(
+        mailcrane_core::contacts::suggest(&s.store, Some(s.account), "bob", 10, now)
+            .expect("suggest")
+            .is_empty()
+    );
+    let result = try_recover(&s, &imap, now).await;
+    assert!(held_error(&result), "{result:?}");
+    assert_eq!(state(&s, found).state, OutboxState::Sent);
+    assert_eq!(state(&s, unknown).state, OutboxState::Sending);
+    let contacts = mailcrane_core::contacts::suggest(&s.store, Some(s.account), "bob", 10, now)
+        .expect("suggest");
+    assert_eq!(
+        contacts
+            .iter()
+            .map(|c| c.email.as_str())
+            .collect::<Vec<_>>(),
+        ["bob@example.net"]
+    );
+    assert_eq!(send_due_at(&s, now).await.sent, 0);
+    assert!(s.smtp.sent().await.is_empty());
+}
+
 #[tokio::test]
 async fn a_failed_message_can_be_edited_as_a_draft_or_deleted() {
     let s = setup(&[Fault::PermFailure]).await;
