@@ -135,10 +135,14 @@ class ComposeViewModelTest {
             uploadsSoon += accountId
         }
 
+        /** Every save asked for (#1989), with the draft it named, in order. */
+        val saves = mutableListOf<Pair<Long?, ComposeDraft>>()
+
         override suspend fun saveDraft(
             draftId: Long?,
             draft: ComposeDraft,
         ): Long {
+            saves += draftId to draft
             // A draft that's gone can't be saved again, as in the core.
             if (draftId != null && draftId !in drafts) throw DraftFailure.NotFound()
             // Saved with another account, it moves as the core's does (#1254): a new draft, the old one gone.
@@ -1332,6 +1336,269 @@ class ComposeViewModelTest {
         gate.complete(Unit)
         assertEquals("the newest list stays", listOf(ann), vm.state.value.accounts)
         assertEquals(1L, vm.state.value.fromAccountId)
+    }
+
+    /** Two accounts, 1 and 2, as for an account switch with Compose open (#1989). */
+    private fun twoAccounts() =
+        FakeCore(
+            accounts = listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "ann@example.net", "")),
+        )
+
+    @Test
+    fun aComposeLeftOpenOnAnotherAccountIsSavedThereAndTheNextStartsClean() {
+        // #1989: the account changed while Compose was open, so its screen left without closing it; the next Compose,
+        // on account 2, kept account 1's From and text.
+        val core = twoAccounts()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "ann@example.org")
+        vm.onBodyChange("hi")
+        vm.start(2, session = 2)
+        val s = vm.state.value
+        assertEquals("From is the account on screen", 2L, s.fromAccountId)
+        assertTrue(s.to.isEmpty)
+        assertEquals("", s.body)
+        assertNull(s.draftId)
+        val (draftId, saved) = core.saves.single()
+        assertNull(draftId)
+        assertEquals(1L, saved.accountId)
+        assertEquals(listOf("ann@example.org"), saved.to)
+        assertEquals("hi", saved.bodyText)
+        assertTrue("its draft goes to the server soon", 1L in core.uploadsSoon)
+    }
+
+    @Test
+    fun aReplyOnAnotherAccountNeverWritesOverTheDraftLeftOpen() {
+        // #1989: a reply opened on account 2 after Compose was left open on account 1 kept 1's draftId, and its first
+        // autosave wrote the reply over 1's saved draft.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = twoAccounts().apply { nextDraftId = 7 }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "ann@example.org")
+        vm.onBodyChange("hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(7L, vm.state.value.draftId)
+        vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"), session = 2)
+        scheduler.runCurrent()
+        assertTrue(
+            vm.state.value.body
+                .contains("Noon?"),
+        )
+        assertTrue("the reply has no draft yet", vm.state.value.draftId == null)
+        vm.onBodyChange("Yes. " + vm.state.value.body)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertTrue(
+            "no save into draft 7 with the reply: ${core.saves}",
+            core.saves.none { (id, d) -> id == 7L && d.bodyText != "hi" },
+        )
+        assertEquals("hi", core.drafts.getValue(7).bodyText)
+        assertEquals(1L, core.drafts.getValue(7).accountId)
+        val reply = vm.state.value.draftId
+        assertTrue("the reply is a draft of its own: $reply", reply != null && reply != 7L)
+        assertTrue(
+            core.drafts
+                .getValue(reply!!)
+                .bodyText
+                .startsWith("Yes. "),
+        )
+    }
+
+    @Test
+    fun aReplyNeverTakesOverAnotherMessagesDraft() {
+        // #1989, defence in depth: even with no session to tell the messages apart, a reply starts with no draftId.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = twoAccounts().apply { nextDraftId = 7 }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1)
+        vm.onBodyChange("hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(7L, vm.state.value.draftId)
+        vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        scheduler.runCurrent()
+        val s = vm.state.value
+        assertNull(s.draftId)
+        assertNull(s.openedDraft)
+        assertEquals("m2@example.net", s.inReplyTo)
+        vm.onBodyChange("Yes. " + s.body)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals("hi", core.drafts.getValue(7).bodyText)
+        assertTrue(vm.state.value.draftId != 7L)
+    }
+
+    @Test
+    fun aMailLinkNeverTakesOverAnotherMessagesDraft() {
+        // #1989, defence in depth: the prefill branch of start() starts with no draftId either.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = twoAccounts().apply { nextDraftId = 7 }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1)
+        vm.onBodyChange("hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(7L, vm.state.value.draftId)
+        vm.start(1, prefill = ComposePrefill(to = "bob@example.net", subject = "Hello"))
+        assertNull(vm.state.value.draftId)
+        assertNull(vm.state.value.inReplyTo)
+        vm.onBodyChange("Text")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals("hi", core.drafts.getValue(7).bodyText)
+    }
+
+    @Test
+    fun anEmptyComposeLeftOpenSavesNothing() {
+        // #1989: nothing typed on account 1, so the switch keeps nothing, and the next Compose is From 2.
+        val core = twoAccounts()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.start(2, session = 2)
+        assertTrue("no save: ${core.saves}", core.saves.isEmpty())
+        assertEquals(2L, vm.state.value.fromAccountId)
+    }
+
+    @Test
+    fun aRotationKeepsTheMessageAndSavesNothing() {
+        // #1989: a rotation starts the same session again; it is the same message.
+        val core = twoAccounts()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "ann@example.org")
+        vm.onBodyChange("hi")
+        vm.start(1, session = 1)
+        val s = vm.state.value
+        assertEquals(1L, s.fromAccountId)
+        assertEquals("ann@example.org", s.to.input)
+        assertEquals("hi", s.body)
+        assertTrue("no save: ${core.saves}", core.saves.isEmpty())
+    }
+
+    @Test
+    fun aSaveRunningAtTheSwitchKeepsOneDraftOfTheLeftMessage() {
+        // #1989, tricky input: the first autosave is inside saveDraft when the next session starts. The left message
+        // ends up in one draft, the one that save makes, and the next message never gets its id.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        val vm = ComposeViewModel(blockingSave(fake, gate), FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertTrue("the save is still blocked", fake.drafts.isEmpty())
+        vm.onBodyChange("Hi there")
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertNull(vm.state.value.draftId)
+        assertEquals(2L, vm.state.value.fromAccountId)
+        val (id, draft) = fake.drafts.entries.single()
+        assertEquals(100L, id)
+        assertEquals("Hi there", draft.bodyText)
+        assertEquals(1L, draft.accountId)
+        assertTrue("nothing deleted: ${fake.deleted}", fake.deleted.isEmpty())
+    }
+
+    @Test
+    fun aReopenedDraftLeftOpenIsSavedInPlace() {
+        // #1989, tricky input: a reopened draft is kept in its own draft, never copied.
+        val core = twoAccounts()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, draft = DraftRequest(messageId = 55), session = 1)
+        assertEquals(7L, vm.state.value.draftId)
+        vm.start(2, session = 2)
+        assertEquals(listOf(7L), core.drafts.keys.toList())
+        assertTrue("saved only into 7: ${core.saves}", core.saves.all { it.first == 7L })
+        assertNull(vm.state.value.draftId)
+    }
+
+    @Test
+    fun aReplyStillLoadingWhenLeftSavesNothingAndNeverLands() {
+        // #1989, tricky input: the reply's load belongs to the message left; it is stopped, and nothing is saved.
+        val core = twoAccounts().apply { loadGate = CompletableDeferred() }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"), session = 1)
+        assertTrue(vm.state.value.loadingContent)
+        vm.start(1, session = 2)
+        core.loadGate?.complete(Unit)
+        val s = vm.state.value
+        assertFalse(s.loadingContent)
+        assertEquals(1L, s.fromAccountId)
+        assertEquals("", s.subject)
+        assertTrue("no save: ${core.saves}", core.saves.isEmpty())
+    }
+
+    @Test
+    fun sharedFilesStillReadWhenLeftAreDroppedAndTheTextIsSaved() {
+        // #1989, tricky input: the files are read for the screen that left; the next message never gets them.
+        val core = twoAccounts()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        val links = listOf("content://example.org/a.pdf")
+        vm.start(1, prefill = ComposePrefill(to = "", body = "Shared text", attachments = links), session = 1)
+        assertEquals(links, vm.state.value.sharedFiles)
+        vm.start(2, session = 2)
+        assertNull(vm.state.value.sharedFiles)
+        vm.sharedFilesRead(links, picked(sharedFile()))
+        assertTrue(
+            "the next message has no files",
+            vm.state.value.attachments
+                .isEmpty(),
+        )
+        val (_, saved) = core.saves.single()
+        assertEquals("Shared text", saved.bodyText)
+        assertEquals(1L, saved.accountId)
+    }
+
+    @Test
+    fun aShareOpenedAfterTheSwitchStartsFromItsOwnAccount() {
+        // #1989, tricky input: the next session is a share or a mail link; it opens after the left message is saved.
+        val core = twoAccounts()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onBodyChange("hi")
+        vm.start(2, prefill = ComposePrefill(to = "bob@example.net", subject = "Hello"), session = 2)
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertEquals("Hello", s.subject)
+        assertEquals(listOf("bob@example.net"), s.to.chips.map { it.email })
+        assertEquals(
+            "hi",
+            core.saves
+                .single()
+                .second.bodyText,
+        )
+        vm.start(2, prefill = ComposePrefill(to = "", accountId = 1), session = 3)
+        assertEquals("an unsubscribe prefill names its account (#1785)", 1L, vm.state.value.fromAccountId)
+    }
+
+    @Test
+    fun aFailedSaveOfTheLeftMessageStillStartsTheNextClean() {
+        // #1989, tricky input: the account left was removed, so its draft can't be saved; no crash, B starts clean.
+        val fake = twoAccounts()
+        val failing =
+            object : ComposeCore by fake {
+                override suspend fun saveDraft(
+                    draftId: Long?,
+                    draft: ComposeDraft,
+                ): Long = throw DraftFailure.NotFound()
+            }
+        val vm = ComposeViewModel(failing, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onBodyChange("hi")
+        vm.start(2, session = 2)
+        val s = vm.state.value
+        assertEquals(2L, s.fromAccountId)
+        assertEquals("", s.body)
+        assertNull(s.error)
     }
 
     @Test

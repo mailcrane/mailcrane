@@ -400,6 +400,11 @@ class ComposeViewModel
             // A screen still fading out after its message closed may start it again as its arguments clear (#1981):
             // that would pick a sender, and a signature, for the next message before it is opened.
             if (session != null && session == closedSession) return
+            // The screen of the message on screen left without closing it (#1989): an account switch, the app lock or
+            // a store re-open dropped it, so reset() never ran. That message is kept as a draft of its own account,
+            // and this one starts clean. A rotation starts the same session again, and keeps it.
+            val left = startedSession
+            if (session != null && left != null && left != closedSession && session != left) finishLeft()
             startedSession = session
             // A prefill may name its own account (#1785): an unsubscribe email starts From the message's account.
             val startFrom = prefill?.accountId?.takeIf { draft == null } ?: accountId
@@ -408,6 +413,11 @@ class ComposeViewModel
                 _state.update {
                     it.withOutsideBody(prefill.body).copy(
                         prefilledWith = prefill,
+                        // A new message (#1989): it never saves into, or answers as, another message's draft.
+                        draftId = null,
+                        openedDraft = null,
+                        inReplyTo = null,
+                        references = emptyList(),
                         to = chipsOf(listOf(prefill.to).filter(String::isNotBlank)),
                         cc = chipsOf(prefill.cc),
                         bcc = chipsOf(prefill.bcc),
@@ -715,6 +725,13 @@ class ComposeViewModel
         private var saveGeneration = 0L
 
         /**
+         * The draftId of each message whose screen left without closing it, by its [saveGeneration], until
+         * [finishLeft] saves it (#1989). A save of that message still running stores the draft it makes here, rather
+         * than delete it, so the message is kept in that one draft, and the next message never gets its id.
+         */
+        private val leftDraftIds = mutableMapOf<Long, Long?>()
+
+        /**
          * Ends the message for any save still running (#1352). Returns the accounts the draft moved off (#1254),
          * for the caller to push once its own delete is queued, so their old copies go soon (#1554 review).
          */
@@ -779,17 +796,11 @@ class ComposeViewModel
             try {
                 // Not cancellable: the blocking call makes the draft anyway, and its id must not be lost (#1352).
                 withContext(NonCancellable) {
-                    val id =
-                        try {
-                            core.saveDraft(draftId, draft)
-                        } catch (e: DraftFailure.NotFound) {
-                            // Gone meanwhile, e.g. moved by a save that ran past a failed Send (#1554 review):
-                            // what's on screen is kept as a new draft.
-                            if (draftId == null) throw e
-                            core.saveDraft(null, draft)
-                        }
+                    val id = writeDraft(draftId, draft)
                     when {
                         generation == saveGeneration -> _state.update { it.copy(draftId = id) }
+                        // Its screen left without closing it (#1989): finishLeft saves the message into this draft.
+                        generation in leftDraftIds -> leftDraftIds[generation] = id
                         // Sent, discarded or reset meanwhile: a draft made just now (new, or moved to another
                         // account, #1254) belongs to no message.
                         id != draftId -> deleteQuietly(id)
@@ -802,6 +813,60 @@ class ComposeViewModel
                 // It stays on screen; the next edit or close tries again.
                 false
             }
+
+        /** Saves [draft] into [draftId], or as a new draft when that one is gone. Returns the draft's id. */
+        private suspend fun writeDraft(
+            draftId: Long?,
+            draft: ComposeDraft,
+        ): Long =
+            try {
+                core.saveDraft(draftId, draft)
+            } catch (e: DraftFailure.NotFound) {
+                // Gone meanwhile, e.g. moved by a save that ran past a failed Send (#1554 review): what's on screen is
+                // kept as a new draft.
+                if (draftId == null) throw e
+                core.saveDraft(null, draft)
+            }
+
+        /**
+         * Ends the message on screen when its screen left without closing it (#1989): what was typed is saved as a
+         * draft of its own account and pushed, then the screen is [reset] for the next message at once, without
+         * waiting for the save. Nothing is saved for a reply or draft still loading (nothing new to keep), or for a
+         * message being sent or already sent, which keeps its own outcome. Shared files still being read are dropped:
+         * the read belongs to the screen that left, and [sharedFilesRead] ignores it once the state is reset; waiting
+         * for it would hold up the next message. A save that fails (the account was removed) is logged by account id.
+         */
+        private fun finishLeft() {
+            val s = _state.value.copy(sharedFiles = null)
+            val draft = s.toDraft()?.takeIf { s.hasContent && !s.loadingContent && !s.sending && s.result == null }
+            val generation = saveGeneration
+            if (draft != null) leftDraftIds[generation] = s.draftId
+            reset()
+            if (draft == null) return
+            viewModelScope.launch {
+                val saved =
+                    saveLock.withLock {
+                        // Read under the lock: a save of that message still running stored its draft here.
+                        val id = leftDraftIds.remove(generation)
+                        try {
+                            withContext(NonCancellable) { writeDraft(id, draft) }
+                            true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            runCatching {
+                                Log.w(
+                                    CoreLog.TAG,
+                                    "compose: left draft not saved for account ${draft.accountId}",
+                                )
+                            }
+                            false
+                        }
+                    }
+                // On the server soon, as a closed draft is (#1471).
+                if (saved) core.uploadDraftsSoon(draft.accountId)
+            }
+        }
 
         private fun ComposeUiState.toDraft(): ComposeDraft? {
             val account = fromAccountId ?: return null
@@ -933,7 +998,18 @@ class ComposeViewModel
 
         /** Fills the screen with the core's reply draft: recipients as chips, subject, quoted body. */
         private fun prefill(reply: ReplyRequest) {
-            _state.update { it.copy(prefilledFor = reply, signatureAdded = true) }
+            // A reply is a message of its own (#1989): it never saves into another message's draft. Its In-Reply-To and
+            // References come with the load.
+            _state.update {
+                it.copy(
+                    prefilledFor = reply,
+                    signatureAdded = true,
+                    draftId = null,
+                    openedDraft = null,
+                    inReplyTo = null,
+                    references = emptyList(),
+                )
+            }
             startLoad(ComposeError.REPLY_UNAVAILABLE) { loadReply(reply) }
         }
 
