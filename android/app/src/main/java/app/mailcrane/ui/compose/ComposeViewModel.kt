@@ -145,9 +145,9 @@ sealed interface ComposeResult {
 }
 
 /**
- * A message's recipients, subject, body and files as last set from outside the fields (#1986): by a reply or forward,
- * a reopened draft, a link, share or unsubscribe prefill, or a signature. Recipients are each field's chips and
- * unfinished input; the Bcc leaves out the identity's own entries (#1680). Screen state only.
+ * A message's recipients, subject, body, formatting and files as last set from outside the fields (#1986): by a reply
+ * or forward, a reopened draft, a link, share or unsubscribe prefill, or a signature. Recipients are each field's chips
+ * and unfinished input; the Bcc leaves out the identity's own entries (#1680). Screen state only.
  */
 data class FilledContent(
     val to: List<String> = emptyList(),
@@ -157,6 +157,28 @@ data class FilledContent(
     val body: String = "",
     val attachments: List<ComposeAttachment> = emptyList(),
     val forwardExcluded: List<UInt> = emptyList(),
+    val bodyStyles: List<CharStyle> = emptyList(),
+    val plainTextOnly: Boolean = false,
+)
+
+/**
+ * [styles] fitted to [body], or none when all are plain (#1986 review): typing a letter in and out leaves a plain style
+ * per character where there was no list, which is no change.
+ */
+private fun formattingOf(
+    body: String,
+    styles: List<CharStyle>,
+): List<CharStyle> = fitStyles(body, styles).takeIf { fitted -> fitted.any { it != PLAIN_STYLE } }.orEmpty()
+
+/**
+ * Who a message is from (#1986 review): its account, identity and the identity's own Bcc entries still in the Bcc
+ * field. A reopened draft compares it with what it was opened with, so a From switch (#1254) or an identity Bcc taken
+ * out is saved; on a new message or reply, a From switch alone is no edit. Screen state only.
+ */
+data class FilledSender(
+    val accountId: Long? = null,
+    val identity: ComposeIdentity? = null,
+    val identityBcc: Set<String> = emptySet(),
 )
 
 /** Everything the compose screen shows. Holds all typed content, so nothing is lost on errors. */
@@ -276,6 +298,10 @@ data class ComposeUiState(
     val filled: FilledContent = FilledContent(),
     /** A save in this opening wrote [draftId] (#1986): closing with the edits undone puts it back as it was. */
     val draftWritten: Boolean = false,
+    /** Who the message was from when [filled] was set (#1986 review): what [senderChanged] compares with. */
+    val filledSender: FilledSender = FilledSender(),
+    /** A send of it failed (#1986 review): it is kept as a draft like an edited one, so nothing is lost. */
+    val sendFailed: Boolean = false,
 ) {
     fun field(which: RecipientField) =
         when (which) {
@@ -325,7 +351,15 @@ data class ComposeUiState(
                 body = body,
                 attachments = attachments,
                 forwardExcluded = forwardExcluded,
+                bodyStyles = formattingOf(body, bodyStyles),
+                plainTextOnly = plainTextOnly,
             )
+
+    /** Who the message is from now, in [FilledSender]'s terms (#1986 review). */
+    val sender: FilledSender get() = FilledSender(fromAccountId, identity, identityBcc)
+
+    /** From, the identity, or the identity's Bcc entries changed since [filledSender] was set (#1986 review). */
+    val senderChanged: Boolean get() = sender != filledSender
 
     /**
      * The user changed something (#1986): content filled in from outside (a reply's quote, a signature, a link's
@@ -335,10 +369,11 @@ data class ComposeUiState(
     val edited: Boolean get() = !sharedFiles.isNullOrEmpty() || content != filled
 
     /**
-     * A save would keep something (#1986): an edit, or a reopened draft that a save in this opening changed, to put
-     * back now that the edits are undone.
+     * A save would keep something (#1986): an edit, a message whose send failed, or a reopened draft whose sender
+     * changed (#1254) or that a save in this opening changed, to put back now that the edits are undone.
      */
-    val worthSaving: Boolean get() = hasContent && (edited || draftWritten && openedDraft != null)
+    val worthSaving: Boolean
+        get() = hasContent && (edited || sendFailed || openedDraft != null && (draftWritten || senderChanged))
 
     private fun entries(
         chips: List<RecipientChip>,
@@ -426,8 +461,12 @@ class ComposeViewModel
             )
         }
 
+        /** [FilledContent] with its body set to [next], the styles following the text like the body's own. */
+        private fun FilledContent.restyled(next: String) =
+            copy(body = next, bodyStyles = formattingOf(next, restyle(body, next, bodyStyles)))
+
         /** Takes the content now as what was filled in from outside (#1986), in the same update that set it. */
-        private fun ComposeUiState.filledFromOutside() = copy(filled = content)
+        private fun ComposeUiState.filledFromOutside() = copy(filled = content, filledSender = sender)
 
         /** The [start] session of the message on screen, and of the last one closed by [reset] (#1981). */
         private var startedSession: Long? = null
@@ -955,7 +994,7 @@ class ComposeViewModel
                             .copy(
                                 signature = signature,
                                 bodyStyles = restyle(it.body, signed, it.bodyStyles),
-                                filled = it.filled.copy(body = filledBody),
+                                filled = it.filled.restyled(filledBody),
                             )
                     }
                     // Only above a reply's quote or a forward: a forwarded mail of the user's can hold the same block.
@@ -984,7 +1023,7 @@ class ComposeViewModel
                                 )
                             it.withOutsideBody(swapped).copy(
                                 bodyStyles = restyle(it.body, swapped, it.bodyStyles),
-                                filled = it.filled.copy(body = filledBody),
+                                filled = it.filled.restyled(filledBody),
                             )
                         } else {
                             it
@@ -1681,7 +1720,7 @@ class ComposeViewModel
         }
 
         private fun ComposeUiState.withFailure(e: Throwable): ComposeUiState {
-            val base = copy(sending = false)
+            val base = copy(sending = false, sendFailed = true)
             if (e !is SendFailure) return base.copy(error = ComposeError.UNEXPECTED)
             return when (e) {
                 is SendFailure.InvalidRecipients -> base.markInvalid(e)

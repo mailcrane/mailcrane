@@ -51,6 +51,7 @@ import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -1226,6 +1227,62 @@ class ComposeViewModelTest {
         vm.start(1, draft = DraftRequest(draftId = 50))
         closesUntouched(vm, core)
         assertEquals(draft, core.drafts.getValue(50))
+    }
+
+    @Test
+    fun aReopenedDraftFormattedIsSaved() {
+        // #1986 review: bold or plain-text-only alone changes no text, but is the user's change all the same.
+        val core = FakeCore()
+        core.drafts[50] = plans()
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        vm.setPlainTextOnly(false)
+        vm.format(0, 4, InlineFormat.BOLD)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertNotNull("saved with its formatting", core.drafts.getValue(50).rich)
+    }
+
+    @Test
+    fun aReopenedDraftMovedToAnotherAccountIsSaved() {
+        // #1254 kept by #1986: on a reopened draft, picking another account in From moves the draft.
+        val core =
+            FakeCore(
+                listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "bea@example.org", "Bea")),
+            )
+        core.drafts[50] = plans()
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        vm.onFromChange(2)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        val id = vm.state.value.draftId ?: error("saved")
+        assertEquals(2L, core.drafts.getValue(id).accountId)
+    }
+
+    @Test
+    fun aReopenedDraftWithItsIdentityBccTakenOutIsSaved() {
+        val core = identityCore()
+        val draft = plans().copy(bcc = listOf("log@example.org"), identity = adminId)
+        core.drafts[50] = draft
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        assertEquals(setOf("log@example.org"), vm.state.value.identityBcc)
+        vm.removeRecipient(RecipientField.BCC, 0)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(emptyList<String>(), core.drafts.getValue(50).bcc)
+    }
+
+    @Test
+    fun anUntouchedReplyWhoseSendFailedIsKeptOnClose() {
+        // #1986 review: the failed send's draft is what the person meant to send; closing keeps it.
+        val core = FakeCore()
+        core.outcome = { throw SendFailure.CannotConnect() }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        vm.send()
+        assertEquals(ComposeError.CANNOT_CONNECT, vm.state.value.error)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(1, core.drafts.size)
     }
 
     @Test
