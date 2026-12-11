@@ -2439,6 +2439,17 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun sendWaitsForTheSharedFilesAndTheyCountAsContent() {
+        // #1341 review: sent while they were read, the message went without them; closed, it was dropped unasked.
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "to@example.net", attachments = shared.attachments))
+        assertFalse(vm.state.value.canSend)
+        assertTrue(vm.state.value.hasContent)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertTrue(vm.state.value.canSend)
+    }
+
+    @Test
     fun aClosedShareIsADraftWithItsCcBccAndFiles() {
         // Path 5: closed, saved to Drafts, reopened.
         val core = identityCore()
@@ -2466,6 +2477,7 @@ class ComposeViewModelTest {
         val core = identityCore()
         val vm = ComposeViewModel(core, FakeAppSettings())
         vm.start(1, prefill = shared)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
         vm.send()
         assertEquals(listOf("to@example.net"), core.sent?.to)
         assertEquals(listOf("cc@example.net"), core.sent?.cc)

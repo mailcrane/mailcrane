@@ -112,7 +112,7 @@ fun ComposeScreen(
         val attached =
             viewModel.state.value.attachments
                 .sumOf { it.bytes.size.toLong() }
-        val picked = readAttachments(context, shared.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached)
+        val picked = readAttachments(context, shared.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached, shared = true)
         viewModel.sharedFilesRead(shared, picked)
     }
     ComposeContent(

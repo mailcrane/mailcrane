@@ -32,10 +32,10 @@ internal const val MAX_SHARED_ADDRESS = 320
  * At most this many shared file links are kept in a share (#1341): [readAttachments] refuses those past
  * [MAX_SHARED_FILES] by name, and this bounds what the saved state holds (the Binder limit).
  */
-internal const val MAX_KEPT_SHARED_URIS = 100
+internal const val MAX_KEPT_SHARED_URIS = MAX_SHARED_FILES + 1
 
 /** A shared file link longer than this is dropped: no real provider makes one, and it would bloat the saved state. */
-internal const val MAX_SHARED_URI_CHARS = 2_048
+internal const val MAX_SHARED_URI_CHARS = 1_024
 
 /** What a `mailto:` link gives (#1341). */
 sealed interface MailtoResult {
@@ -85,10 +85,14 @@ fun parseMailto(raw: String): MailtoResult {
         decoded: Boolean,
     ): Boolean {
         for (part in list.split(',')) {
-            val address = cleanAddress(if (decoded) part else percentDecode(part)) ?: continue
-            count++
-            if (count > MAX_SHARED_RECIPIENTS) return false
-            target += address
+            // Split again once decoded (#1341 review): a "%2C" or "%3B" would otherwise pack many addresses into one
+            // that the limit counts once and Compose splits into many chips.
+            for (piece in (if (decoded) part else percentDecode(part)).split(',', ';')) {
+                val address = cleanAddress(piece) ?: continue
+                count++
+                if (count > MAX_SHARED_RECIPIENTS) return false
+                target += address
+            }
         }
         return true
     }
@@ -234,7 +238,7 @@ private fun addressesExtra(
             ?: readOrNull { intent.getStringExtra(key) }?.let(::listOf)
             ?: return emptyList()
     // Each may be "a@example.org, b@example.org" too.
-    return list.filterNotNull().flatMap { it.split(',') }.mapNotNull(::cleanAddress)
+    return list.filterNotNull().flatMap { it.split(',', ';') }.mapNotNull(::cleanAddress)
 }
 
 /** The shared file links (#1341): one `EXTRA_STREAM` for `SEND`, a list for `SEND_MULTIPLE`; a wrong type gives none. */

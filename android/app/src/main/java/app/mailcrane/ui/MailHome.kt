@@ -225,6 +225,8 @@ fun MailHome(
                         reply = null
                         draft = null
                         composing = true
+                        // A mail link in a message, cut to the limit (#1341 review), says so as a share does.
+                        if (it.textCut) undoNotes.value += resources.getString(R.string.share_text_cut)
                     },
                     composeFabModifier = shared,
                     notice = notice,

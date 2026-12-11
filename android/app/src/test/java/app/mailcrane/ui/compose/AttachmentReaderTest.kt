@@ -1,5 +1,6 @@
 package app.mailcrane.ui.compose
 
+import android.Manifest
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -261,6 +262,7 @@ class AttachmentReaderTest {
         authority: String,
         packageName: String,
         uid: Int = 10_999,
+        readPermission: String? = null,
     ) {
         val info =
             ProviderInfo().apply {
@@ -268,6 +270,7 @@ class AttachmentReaderTest {
                 this.packageName = packageName
                 name = "$packageName.Files"
                 exported = true
+                this.readPermission = readPermission
                 applicationInfo =
                     ApplicationInfo().apply {
                         this.packageName = packageName
@@ -300,6 +303,38 @@ class AttachmentReaderTest {
             declareProvider(SHARED_UID, "org.example.shareduid", uid = Process.myUid())
             val picked = readAttachments(app, listOf(Uri.parse("content://$SHARED_UID/z")))
             assertEquals(listOf(RefusedFile("z", RefusedReason.NOT_ALLOWED)), picked.refused)
+        }
+
+    @Test
+    fun filesPickedInComposeHaveNoFiftyFileLimit() =
+        runTest {
+            // #1341 review: the limit is a share's; the Attach button's picks only have the size limit.
+            serve("small") { CountingStream(1) }
+            val picked = readAttachments(app, List(MAX_SHARED_FILES + 1) { uri("small") })
+            assertEquals(MAX_SHARED_FILES + 1, picked.files.size)
+            assertEquals(emptyList<RefusedFile>(), picked.refused)
+        }
+
+    @Test
+    fun aProviderGuardedByAPermissionThisAppHoldsIsRefusedWithoutBeingOpened() =
+        runTest {
+            // #1341 review: a sender with no access to the contacts must not have Mailcrane attach them, as Mailcrane
+            // holds READ_CONTACTS.
+            Robolectric.buildContentProvider(MustNotOpen::class.java).create(GUARDED)
+            declareProvider(GUARDED, "org.example.contacts", readPermission = Manifest.permission.READ_CONTACTS)
+            shadowOf(app).grantPermissions(Manifest.permission.READ_CONTACTS)
+            val picked = readAttachments(app, listOf(Uri.parse("content://$GUARDED/as_multi_vcard/k")), shared = true)
+            assertEquals(listOf(RefusedFile("k", RefusedReason.NOT_ALLOWED)), picked.refused)
+        }
+
+    @Test
+    fun aProviderGuardedByAPermissionThisAppLacksIsRead() =
+        runTest {
+            // Its reads need the sender's grant, as the Files app's do.
+            declareProvider(AUTHORITY, "org.example.files", readPermission = "org.example.files.READ")
+            serve("small") { CountingStream(23) }
+            val picked = readAttachments(app, listOf(uri("small")), shared = true)
+            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
         }
 
     @Test
@@ -338,7 +373,7 @@ class AttachmentReaderTest {
         runTest {
             serve("small") { CountingStream(1) }
             val uris = List(MAX_SHARED_FILES) { uri("small") } + Uri.parse("content://$OWN_UNUSED/the51st")
-            val picked = readAttachments(app, uris)
+            val picked = readAttachments(app, uris, shared = true)
             assertEquals(MAX_SHARED_FILES, picked.files.size)
             assertEquals(listOf(RefusedFile("the51st", RefusedReason.TOO_MANY)), picked.refused)
         }
@@ -364,6 +399,7 @@ class AttachmentReaderTest {
 
         /** Never registered: a file past the limit is refused before anything resolves it. */
         const val OWN_UNUSED = "org.example.unused"
+        const val GUARDED = "org.example.contacts"
 
         /** Each path's display name and reported size; a path not here fails its query. */
         val META: Map<String, Pair<String?, Long?>> =

@@ -59,8 +59,8 @@
     <string name="compose_attach_refused_too_many">%1$s: not attached. One share can add 50 files at most.</string>
     <!-- Toast: another app shared something, or a mail link was opened, before any account was added (#1341). -->
     <string name="share_needs_account">Add an account first, then share again.</string>
-    <!-- Toast: a mail link (mailto:) over the size or recipient limits; nothing opens (#1341). -->
-    <string name="share_link_refused">This mail link is too long to open.</string>
+    <!-- Toast: a share or mail link (mailto:) over the size or recipient limits; nothing opens (#1341). -->
+    <string name="share_link_refused">Mailcrane can’t open this: it’s too long or has too many recipients.</string>
     <!-- Notice: the text shared from another app was cut to the limit (#1341). -->
     <string name="share_text_cut">The shared text was too long. Only the first 50,000 characters were added.</string>
     <!-- Content description of the close button on the notice about files that weren't attached (#1315). -->

@@ -2,6 +2,7 @@ package app.mailcrane.ui.compose
 
 import android.content.ContentResolver
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Process
 import android.provider.OpenableColumns
@@ -66,6 +67,7 @@ suspend fun readAttachments(
     context: Context,
     uris: List<Uri>,
     budget: Long = MAX_ATTACHMENT_BYTES,
+    shared: Boolean = false,
 ): PickedFiles =
     withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
@@ -77,7 +79,7 @@ suspend fun readAttachments(
             // this app's own files, which its own process could read.
             val reason =
                 when {
-                    index >= MAX_SHARED_FILES -> RefusedReason.TOO_MANY
+                    shared && index >= MAX_SHARED_FILES -> RefusedReason.TOO_MANY
                     !mayRead(context, uri) -> RefusedReason.NOT_ALLOWED
                     else -> null
                 }
@@ -102,6 +104,10 @@ suspend fun readAttachments(
  * any provider of this package (its FileProvider isn't exported, but its own process can read it) are refused. The
  * `userId@` an authority may start with is stripped first, as the system does. A provider the system doesn't show
  * this app (package visibility) isn't this app's, and opening it decides.
+ *
+ * A provider guarded by a permission this app holds (READ_CONTACTS, for the contacts provider) is refused too: this
+ * app could read it without the sender's grant, so a sender with no access could have it attach the user's contacts.
+ * Nothing tells a grant apart from that access, so a contact shared with a grant is refused as well (#1341 review).
  */
 internal fun mayRead(
     context: Context,
@@ -116,7 +122,15 @@ internal fun mayRead(
             // Can't tell whose it is: refused, never read.
             return false
         } ?: return true
-    return provider.packageName != context.packageName && provider.applicationInfo?.uid != Process.myUid()
+    if (provider.packageName == context.packageName || provider.applicationInfo?.uid == Process.myUid()) return false
+    val path = uri.path.orEmpty()
+    val guards =
+        listOfNotNull(provider.readPermission) +
+            provider.pathPermissions
+                .orEmpty()
+                .filter { it.match(path) }
+                .mapNotNull { it.readPermission }
+    return guards.none { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 }
 
 /** A name for a link refused without opening it (#1341): its last path part, cut short, or "attachment". */

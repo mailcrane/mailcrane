@@ -264,8 +264,15 @@ data class ComposeUiState(
     val keptForwarded: List<ForwardedFile>
         get() = forwardedFiles.orEmpty().filter { it.position !in forwardExcluded }
 
+    // Off while shared files are still being read (#1341 review): sent then, the message would go without them.
     val canSend: Boolean
-        get() = !sending && !loadingContent && fromAccountId != null && !fromHasNoServer && hasValidRecipient
+        get() =
+            !sending &&
+                !loadingContent &&
+                sharedFiles == null &&
+                fromAccountId != null &&
+                !fromHasNoServer &&
+                hasValidRecipient
 
     /** The accounts the From picker offers: those with a server to send through (#1493). */
     val sendableAccounts: List<AccountSummary> get() = accounts.filter { it.canSend }
@@ -278,7 +285,7 @@ data class ComposeUiState(
 
     val hasContent: Boolean
         // A draft with only a file is kept too (#1554 review).
-        get() = hasText || attachments.isNotEmpty()
+        get() = hasText || attachments.isNotEmpty() || !sharedFiles.isNullOrEmpty()
 
     // The identity's own Bcc entries aren't typed content (#1680 review): a new message with only them is empty.
     private val hasText: Boolean

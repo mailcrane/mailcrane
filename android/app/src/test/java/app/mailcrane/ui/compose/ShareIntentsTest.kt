@@ -134,6 +134,16 @@ class ShareIntentsTest {
     }
 
     @Test
+    fun encodedCommasAndSemicolonsSplitAddressesBeforeTheyAreCounted() {
+        // #1341 review: "%2C" packed many addresses into one counted value that Compose split into many chips.
+        val packed = (1..101).joinToString("%2C") { "c$it@example.org" }
+        assertEquals(MailtoResult.Refused, parseMailto("mailto:?cc=$packed"))
+        val read = prefill("mailto:a@example.org%2Cb@example.org?cc=c@example.org%3Bd@example.org")
+        assertEquals("a@example.org, b@example.org", read.to)
+        assertEquals(listOf("c@example.org", "d@example.org"), read.cc)
+    }
+
+    @Test
     fun theSubjectAndBodyAreCutAndAnAddressTooLongIsDropped() {
         val read = prefill("mailto:?subject=${"s".repeat(1_500)}&body=${"b".repeat(MAX_SHARED_BODY + 1)}")
         assertEquals("s".repeat(1_000), read.subject)
