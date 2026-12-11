@@ -255,15 +255,18 @@ impl Connection {
     /// the session goes on (#1285 review), and the timeout bounds the time.
     /// A FETCH line of `max_line` bytes or more (as in `frame_resume`), such
     /// as an ENVELOPE with thousands of addresses (#1751), is read past
-    /// too, keeping only its last bytes for a literal that may end it; its
+    /// too, up to [`LONG_LINE_MAX`] bytes, keeping only its last bytes for a literal that may end it; its
     /// bytes, and those of the literals in the rest of its response, count
     /// against the command's budget, and running out of it is
-    /// [`ImapError::ResponseTooLarge`] with the connection poisoned. Any
-    /// other line that long, a malformed literal or a failed
-    /// read poisons the connection. Status and tagged lines end at their LF
+    /// [`ImapError::ResponseTooLarge`] with the connection poisoned. A
+    /// response whose first line is that long and not a FETCH, a malformed
+    /// literal or a failed read poisons the connection; a long line after
+    /// a literal is read past whatever its response (no news response has
+    /// one). `Ok(true)` means an `EXISTS`, `EXPUNGE` or `VANISHED` was read
+    /// past: news the caller must not lose (#1751 review). Status and tagged lines end at their LF
     /// whatever they end with, as the framer reads them: RFC 9051 §7.1's
     /// `resp-text` has no literal.
-    pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<(), ImapError> {
+    pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<bool, ImapError> {
         let result = self.skip_to_tagged_inner(tag).await;
         self.note(&result);
         // What an over-limit literal left allocated is given back.
@@ -271,7 +274,7 @@ impl Connection {
         result
     }
 
-    async fn skip_to_tagged_inner(&mut self, tag: &str) -> Result<(), ImapError> {
+    async fn skip_to_tagged_inner(&mut self, tag: &str) -> Result<bool, ImapError> {
         self.scan = FrameScan::default();
         // Where the unread bytes start in `buf`; the bytes before it are
         // read and dropped together.
@@ -291,6 +294,10 @@ impl Connection {
         // Whether the response being read past has an over-long line: its
         // literals count against the budget too.
         let mut long_response = false;
+        // Bytes of the over-long line read so far.
+        let mut long_read = 0usize;
+        // Whether a news response was read past.
+        let mut news = false;
         loop {
             let rest = self.buf.get(pos..).unwrap_or_default();
             if literal > 0 {
@@ -311,6 +318,12 @@ impl Connection {
                 let found = rest.iter().position(|&b| b == b'\n');
                 let upto = found.unwrap_or(rest.len());
                 keep_tail(tail, rest.get(..upto).unwrap_or_default());
+                long_read = long_read.saturating_add(upto);
+                if long_read > LONG_LINE_MAX {
+                    // No header is this long; each halving step would
+                    // download it again (#1751 self-review).
+                    return Err(ImapError::LineTooLong);
+                }
                 let Some(lf) = found else {
                     let all = rest.len();
                     self.spend(all)?;
@@ -363,6 +376,7 @@ impl Connection {
                 // A data line: read past it from its start, its bytes
                 // counted against the budget as they go (#1751).
                 searched = 0;
+                long_read = 0;
                 long = Some(Vec::new());
                 long_response = true;
                 continue;
@@ -383,7 +397,7 @@ impl Connection {
                     .is_some_and(|rest| rest.first() == Some(&b' '));
                 if ours {
                     self.buf.drain(..next.min(self.buf.len()));
-                    return Ok(());
+                    return Ok(news);
                 }
             } else {
                 // RFC 9051 §4.3 and RFC 7888: `{n}` or `{n+}` ends the line
@@ -395,6 +409,7 @@ impl Connection {
                     }
                     Some(None) => return Err(ImapError::Protocol),
                     None => {
+                        news |= first && is_news_line(line);
                         first = true;
                         long_response = false;
                     }
@@ -457,6 +472,12 @@ impl Connection {
 /// keeps: enough for any `{n+}` literal size that fits a `usize`.
 const LONG_LINE_TAIL: usize = 64;
 
+/// How far one FETCH line over the line cap is read past before the
+/// connection is given up on: an ENVELOPE with 2,500 addresses is about
+/// 76 KiB, and the halving in `uid_fetch_headers` reads the line once per
+/// step, so a header of tens of MiB must not be read past (#1751).
+const LONG_LINE_MAX: usize = 1 << 20;
+
 /// Whether `line` starts `* <number> FETCH ` (RFC 9051 §7.5.2).
 fn is_fetch_line(line: &[u8]) -> bool {
     let Some(rest) = line.strip_prefix(b"* ") else {
@@ -467,6 +488,29 @@ fn is_fetch_line(line: &[u8]) -> bool {
         && rest
             .get(digits..digits.saturating_add(7))
             .is_some_and(|w| w.eq_ignore_ascii_case(b" FETCH "))
+}
+
+/// Whether `line` is `* <number> EXISTS`, `* <number> EXPUNGE` or
+/// `* VANISHED ...` (RFC 9051 §7.4.1, §7.5.1; RFC 7162 §3.2.10): news the
+/// session must not lose.
+fn is_news_line(line: &[u8]) -> bool {
+    fn word(w: &[u8], name: &[u8]) -> bool {
+        w.get(..name.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(name))
+            && matches!(w.get(name.len()), None | Some(b' '))
+    }
+    let Some(rest) = line.strip_prefix(b"* ") else {
+        return false;
+    };
+    if word(rest, b"VANISHED") {
+        return true;
+    }
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && rest.get(digits) == Some(&b' ')
+        && rest
+            .get(digits.saturating_add(1)..)
+            .is_some_and(|w| word(w, b"EXISTS") || word(w, b"EXPUNGE"))
 }
 
 /// Appends `more` to `tail`, keeping only its last [`LONG_LINE_TAIL`] bytes.

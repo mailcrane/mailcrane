@@ -1471,20 +1471,31 @@ async fn exchange_counted(
             // long must not stop its folder syncing. The error stays
             // `LineTooLong`, so a caller can tell it apart (#1752).
             Err(e @ (ImapError::ResponseTooLarge | ImapError::LineTooLong)) => {
-                // What is dropped here is never handled. Before #1751 a
-                // long line always poisoned, so a dropped expunge or count
-                // came again on the next session's SELECT; keep it so.
-                let lost_news = matches!(e, ImapError::LineTooLong)
+                // What is dropped here, or read past below, is never
+                // handled. Before #1751 a long line always poisoned, so a
+                // dropped expunge or count came again on the next session's
+                // SELECT; keep it so. An answer over the budget keeps the
+                // session as before (#1915).
+                let long = matches!(e, ImapError::LineTooLong);
+                let lost_news = long
                     && untagged.iter().any(|u| {
-                        matches!(
-                            u,
-                            Untagged::Exists(_) | Untagged::Expunge(_) | Untagged::Vanished { .. }
-                        )
+                        // A count that doesn't parse is still news, as in
+                        // `idle.rs` (#1496).
+                        match u {
+                            Untagged::Exists(_)
+                            | Untagged::Expunge(_)
+                            | Untagged::Vanished { .. } => true,
+                            Untagged::Other { name } => name == "EXISTS" || name == "EXPUNGE",
+                            _ => false,
+                        }
                     });
                 drop(std::mem::take(&mut untagged));
                 // If that fails too, the connection is poisoned; the error
                 // is still this one, which callers know how to handle.
-                *in_step = conn.skip_to_tagged(&tag).await.is_ok() && !lost_news;
+                *in_step = conn
+                    .skip_to_tagged(&tag)
+                    .await
+                    .is_ok_and(|read_past_news| !(long && read_past_news) && !lost_news);
                 return Err(e);
             }
             Err(e) => return Err(e),

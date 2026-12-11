@@ -422,8 +422,8 @@ const OVER_CAP_ENVELOPE: &str =
 
 #[tokio::test]
 async fn a_header_line_over_the_line_cap_skips_only_its_message() {
-    // #1751: UID 2's ENVELOPE lists 4,000 `To` addresses on one line of
-    // about 70 KiB, over the 64 KiB line cap but valid (RFC 9051 §9). The
+    // #1751: UID 2's ENVELOPE lists 2,500 `To` addresses on one line of
+    // about 76 KiB, over the 64 KiB line cap but valid (RFC 9051 §9). The
     // batch is halved like an answer over the budget, UID 2 is skipped,
     // and UIDs 1 and 3 and the session survive.
     let small = |uid: u32| {
@@ -545,6 +545,53 @@ async fn an_expunge_before_a_long_fetch_line_poisons() {
     // dropped with it; the session can't go on without it.
     let (mut session, _) = Script::new()
         .text("* 5 EXPUNGE\r\n")
+        .text(OVER_CAP_ENVELOPE)
+        .text("A0001 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_headers(&[2]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+}
+
+#[tokio::test]
+async fn news_after_a_long_fetch_line_poisons() {
+    // #1751 review: an EXPUNGE, EXISTS or VANISHED after the long line is
+    // read past unhandled too, so the session can't stay in step.
+    for news in ["* 7 EXPUNGE\r\n", "* 9 EXISTS\r\n", "* VANISHED 7\r\n"] {
+        let (mut session, _) = Script::new()
+            .text(OVER_CAP_ENVELOPE)
+            .text(news)
+            .text("A0001 OK done\r\n")
+            .session();
+        let result = session.uid_fetch_headers(&[2]).await;
+        assert!(
+            matches!(result, Err(ImapError::LineTooLong)),
+            "{news}: {result:?}"
+        );
+        assert!(session.is_poisoned(), "{news}");
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_line_over_a_mebibyte_poisons() {
+    // #1751 self-review: halving would read a line of tens of MiB once per
+    // step; past 1 MiB the connection is given up, well inside the budget.
+    let line = format!("* 2 FETCH (UID 2 X \"{}\")\r\n", "a".repeat(2 << 20));
+    let (mut session, read) = Script::new()
+        .text(&line)
+        .text("A0001 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_headers(&[2]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+    assert!(read.load(Ordering::Relaxed) < 2 << 20, "stopped early");
+}
+
+#[tokio::test]
+async fn an_unparsed_count_before_a_long_fetch_line_poisons() {
+    // #1751 self-review: `* 0 EXPUNGE` is kept as `Other`, still news.
+    let (mut session, _) = Script::new()
+        .text("* 0 EXPUNGE\r\n")
         .text(OVER_CAP_ENVELOPE)
         .text("A0001 OK done\r\n")
         .session();
