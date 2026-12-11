@@ -147,6 +147,12 @@ class TrustedImageSendersViewModel
         /** When a removal happens, for its Undo window; tests set their own. */
         internal var clock: () -> Long = SystemClock::uptimeMillis
 
+        /**
+         * Counts the page's openings (#2036 review): a removal or Undo still saving when the page closed (they run on
+         * under NonCancellable) writes its Undo or failure only into the opening it started in, never into the next.
+         */
+        private var opening = 0
+
         private val _state = MutableStateFlow(TrustedImagesState())
         val state: StateFlow<TrustedImagesState> = _state.asStateFlow()
 
@@ -194,12 +200,6 @@ class TrustedImageSendersViewModel
             opening++
             _state.update { it.copy(query = "", undo = null, removeFailed = null, undoFailed = null) }
         }
-
-        /**
-         * Counts the page's openings (#2036 review): a removal or Undo still saving when the page closed (they run on
-         * under NonCancellable) writes its Undo or failure only into the opening it started in, never into the next.
-         */
-        private var opening = 0
 
         private fun read() {
             val list = accounts ?: return
