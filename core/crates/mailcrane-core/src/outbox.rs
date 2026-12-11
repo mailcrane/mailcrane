@@ -587,7 +587,11 @@ pub fn status(
         remaining: queued + held,
         held,
         next_attempt_at,
-        next_copy_at: store.next_sent_copy_at(account, now)?,
+        // A failed read never fails a pass that sent (#1974 review).
+        next_copy_at: store.next_sent_copy_at(account, now).unwrap_or_else(|_| {
+            tracing::warn!("couldn't read when the next Sent copy is due");
+            None
+        }),
     })
 }
 

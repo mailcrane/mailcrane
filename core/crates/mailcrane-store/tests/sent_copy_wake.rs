@@ -4,7 +4,7 @@
 
 use mailcrane_store::{
     AccountId, DraftFields, NewAccount, NewOutboxMessage, OutboxId, ScheduleMode, Security,
-    SentCopy, Store,
+    SentCopy, Store, COPY_WAKE_ATTEMPTS,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -172,5 +172,26 @@ fn next_sent_copy_wake_is_the_earliest_of_every_account() -> R {
     store.set_sent_copy(id, SentCopy::Saved)?;
     assert_eq!(store.next_sent_copy_wake(NOW)?, Some(AT + 600));
     assert_eq!(store.next_sent_copy_wake(AT + 600)?, None, "due by then");
+    Ok(())
+}
+
+/// #1974 review: a copy that keeps failing stops waking the app after
+/// [`COPY_WAKE_ATTEMPTS`] tries; syncs still retry it.
+#[test]
+fn a_copy_failing_again_and_again_stops_waking() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let id = sent_now(&store, ann, 1)?;
+    store.defer_sent_copy(id, COPY_WAKE_ATTEMPTS - 1, NOW + 600)?;
+    assert_eq!(store.next_sent_copy_at(ann, NOW)?, Some(NOW + 600));
+    assert_eq!(store.next_sent_copy_wake(NOW)?, Some(NOW + 600));
+    store.defer_sent_copy(id, COPY_WAKE_ATTEMPTS, NOW + 600)?;
+    assert_eq!(store.next_sent_copy_at(ann, NOW)?, None);
+    assert_eq!(store.next_sent_copy_wake(NOW)?, None);
+    assert_eq!(
+        store.sent_copy_accounts(NOW + 600)?,
+        [ann],
+        "still due for a sync"
+    );
     Ok(())
 }

@@ -16,6 +16,7 @@ import app.mailcrane.core.nextSentCopyAt
 import app.mailcrane.core.outboxAccounts
 import app.mailcrane.core.outboxNetworkBack
 import app.mailcrane.core.sendOutbox
+import app.mailcrane.core.sentCopyAccounts
 import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -82,14 +83,22 @@ internal fun scheduleCopySave(
 }
 
 /**
- * After a save of Sent copies (#1974 review): a copy whose save failed waits for its retry time, which no status
- * read before the save names, so the next copy due later ([next]) gets an [OutboxWorker] run through [scheduleAt].
- * A read that fails leaves it for the next sync or send.
+ * After a save of Sent copies (#1974 review). A copy still due ([stillDue]: the save failed before it could defer
+ * it, as when the sign-in failed) gets a background run [soon], which retries with back-off. A copy whose save
+ * failed waits for its retry time, which no status read before the save names, so the next copy due later
+ * ([next]) gets an [OutboxWorker] run through [scheduleAt]. A read that fails leaves it for the next sync or send.
  */
 internal fun wakeForNextCopy(
+    stillDue: () -> Boolean,
     next: () -> Long?,
+    soon: () -> Unit,
     scheduleAt: (Long) -> Unit,
 ) {
+    try {
+        if (stillDue()) soon()
+    } catch (_: OutboxFailure) {
+        // Read again by the next sync or send.
+    }
     val at =
         try {
             next()
@@ -254,7 +263,12 @@ class OutboxSender
             try {
                 saveSentCopies(mailbox.get(), accountId)
             } finally {
-                wakeForNextCopy({ nextSentCopyAt(dbPath) }) { OutboxWorker.scheduleAt(context, it) }
+                wakeForNextCopy(
+                    stillDue = { accountId in sentCopyAccounts(dbPath) },
+                    next = { nextSentCopyAt(dbPath) },
+                    soon = { OutboxWorker.schedule(context) },
+                    scheduleAt = { OutboxWorker.scheduleAt(context, it) },
+                )
             }
         }
 

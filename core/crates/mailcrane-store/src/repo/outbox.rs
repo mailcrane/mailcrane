@@ -350,6 +350,10 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     })
 }
 
+/// Failed tries after which a deferred Sent copy no longer wakes the app
+/// at its retry time (#1974 review); syncs still retry it.
+pub const COPY_WAKE_ATTEMPTS: u32 = 5;
+
 impl Store {
     /// Puts a message in the outbox, queued and due at `now` (or at its
     /// `not_before`, if later).
@@ -770,8 +774,11 @@ impl Store {
 
     /// When the account's next Sent copy comes due after `now` (#1974): a
     /// server-held message's copy waits for its time, and a deferred one
-    /// for its retry. `None` when none waits for a later time (one due now
-    /// is the next pass's to save).
+    /// for its retry, up to [`COPY_WAKE_ATTEMPTS`] failed tries (#1974
+    /// review: a copy that can never be saved, as on a server refusing a
+    /// Sent folder, would otherwise wake the phone every few minutes
+    /// forever; after that only syncs retry it, as before). `None` when none
+    /// waits for a later time (one due now is the next pass's to save).
     pub fn next_sent_copy_at(
         &self,
         account: AccountId,
@@ -779,20 +786,23 @@ impl Store {
     ) -> Result<Option<i64>, StoreError> {
         Ok(self.conn.query_row(
             "SELECT MIN(copy_next_attempt_at) FROM outbox WHERE account_id = ?1 \
-             AND state = 'sent' AND sent_copy = 'pending' AND copy_next_attempt_at > ?2",
-            params![account.0, now],
+             AND state = 'sent' AND sent_copy = 'pending' AND copy_next_attempt_at > ?2 \
+             AND copy_attempts < ?3",
+            params![account.0, now, COPY_WAKE_ATTEMPTS],
             |r| r.get(0),
         )?)
     }
 
     /// When any account's next Sent copy comes due after `now` (#1974),
     /// for the background run to wake then: after its own saves (one that
-    /// failed is deferred to its retry) and when it finds none due yet.
+    /// failed is deferred to its retry) and when it finds none due yet. As
+    /// [`Self::next_sent_copy_at`], a copy failed [`COPY_WAKE_ATTEMPTS`]
+    /// times wakes nothing.
     pub fn next_sent_copy_wake(&self, now: i64) -> Result<Option<i64>, StoreError> {
         Ok(self.conn.query_row(
             "SELECT MIN(copy_next_attempt_at) FROM outbox WHERE state = 'sent' \
-             AND sent_copy = 'pending' AND copy_next_attempt_at > ?1",
-            params![now],
+             AND sent_copy = 'pending' AND copy_next_attempt_at > ?1 AND copy_attempts < ?2",
+            params![now, COPY_WAKE_ATTEMPTS],
             |r| r.get(0),
         )?)
     }
