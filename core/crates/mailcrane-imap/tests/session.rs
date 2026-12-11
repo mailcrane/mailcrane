@@ -470,7 +470,7 @@ async fn fetch_on_a_dropped_connection_is_an_error_not_a_hang() {
 }
 
 #[tokio::test]
-async fn uid_search_newest_works_in_windows_that_fit_the_line_limit() {
+async fn uid_search_newest_scan_works_in_windows_that_fit_the_line_limit() {
     // Two full windows and a bit: one `* SEARCH` line for all of them would
     // be longer than the 64 KiB line limit if UIDs were long; here it is
     // the window count that's checked.

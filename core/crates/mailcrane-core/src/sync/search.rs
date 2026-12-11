@@ -130,6 +130,7 @@ impl FolderSyncer<'_> {
         // (#1923). What was found above such a window is still shown. A
         // scan stopped at its round cap was answered: nothing found.
         if scan.unanswered && !scan.capped && scan.uids.is_empty() {
+            tracing::warn!("server search got no answer");
             return Err(SyncError::SearchUnanswered);
         }
         let mut found = scan.uids;
