@@ -419,12 +419,15 @@ async fn decide_scheduled(
     secrets: &dyn SecretStore,
     account: AccountId,
     options: &core::SendOptions,
-) -> Result<(), SyncFailure> {
-    let storage = |_| failed(events::SyncErrorKind::Storage);
-    let store = Store::open(db_path).map_err(storage)?;
-    outbox::decide_scheduled(&store, secrets, account, options, now())
-        .await
-        .map_err(storage)
+) -> Result<(), mailcrane_store::StoreError> {
+    let store = Store::open(db_path)?;
+    // Signed out for sending (#766): no login until the user signs in
+    // again, so the server isn't asked and they stay undecided. One that
+    // comes due meanwhile is kept queued by the due loop, as other mail is.
+    if store.needs_sign_in_for(account, mailcrane_store::SignInScope::Sending)? {
+        return Ok(());
+    }
+    outbox::decide_scheduled(&store, secrets, account, options, now()).await
 }
 
 fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {
@@ -482,9 +485,18 @@ pub(crate) async fn send_outbox_with(
     purge_deleted(db_path);
     // The same order as core's `send_due`: after the OAuth refresh, so the
     // SMTP sign-in sees a fresh token, and before the due loop. A database
-    // error here is reported after the due loop, never instead of it: the
-    // account's other mail still goes (#1938 self-review).
-    let decided = decide_scheduled(db_path, secrets, account, options).await;
+    // error here never stops the account's other mail, nor the status the
+    // app schedules its next pass by (#1938 review): the undecided ones are
+    // asked about again next pass, and one that comes due goes from here.
+    if decide_scheduled(db_path, secrets, account, options)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            account = account.0,
+            "couldn't decide who sends scheduled messages"
+        );
+    }
     for id in due_ids(db_path, account)? {
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
@@ -505,7 +517,6 @@ pub(crate) async fn send_outbox_with(
             break;
         }
     }
-    decided?;
     status(db_path, account)
 }
 
