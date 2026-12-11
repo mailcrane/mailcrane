@@ -45,6 +45,16 @@
         <item quantity="one">%d file wasn’t attached</item>
         <item quantity="other">%d files weren’t attached</item>
     </plurals>
+    <!-- Shown with a progress indicator while files shared from another app or picked with Attach are still read in; Send waits for them (#1959). -->
+    <plurals name="compose_reading_files">
+        <item quantity="one">Adding %d file…</item>
+        <item quantity="other">Adding %d files…</item>
+    </plurals>
+    <!-- The same row after the person closed Compose while the files are read: it closes, the draft saved with them, once they're in (#1959). -->
+    <plurals name="compose_reading_files_closing">
+        <item quantity="one">Adding %d file. Saving the draft once it’s in…</item>
+        <item quantity="other">Adding %d files. Saving the draft once they’re in…</item>
+    </plurals>
     <!-- One refused file: its name, its size, and the most a message's attachments may add up to, both sizes formatted like the attachment chips (#1315). -->
     <string name="compose_attach_refused_size">%1$s (%2$s): attachments can add up to %3$s at most</string>
     <!-- One refused file whose size its app didn't give, or gave wrong: its name and the limit (#1315). -->

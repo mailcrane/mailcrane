@@ -240,6 +240,49 @@ class ComposeContentTest {
     }
 
     @Test
+    fun filesStillReadShowARowThatSaysWhySendWaits() {
+        // #1959: a share of two files and a pick of one, still read: one row with the count, read out by TalkBack,
+        // and Send off.
+        val bob = RecipientChip("bob@example.net", "", "bob@example.net", null)
+        show(
+            ComposeUiState(
+                accounts = one,
+                fromAccountId = 1,
+                to = RecipientFieldState(chips = listOf(bob)),
+                sharedFiles = listOf("content://org.example/1", "content://org.example/2"),
+                pickedFiles = listOf("content://org.example/3"),
+            ),
+        )
+        compose.onNodeWithTag("compose-reading-files").assertIsDisplayed()
+        compose
+            .onNode(
+                hasText("Adding 3 files…") and
+                    SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite),
+            ).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Send").assertIsNotEnabled()
+    }
+
+    @Test
+    fun aCloseThatWaitsForTheFilesSaysTheDraftIsSavedOnceTheyreIn() {
+        // #1959: Back during the read isn't left looking ignored.
+        show(
+            ComposeUiState(
+                accounts = one,
+                fromAccountId = 1,
+                pickedFiles = listOf("content://org.example/3"),
+                closeWhenRead = true,
+            ),
+        )
+        compose.onNodeWithText("Adding 1 file. Saving the draft once it’s in…").assertIsDisplayed()
+    }
+
+    @Test
+    fun noRowOnceTheFilesAreIn() {
+        showForm()
+        assertEquals(0, compose.onAllNodesWithTag("compose-reading-files").fetchSemanticsNodes().size)
+    }
+
+    @Test
     fun refusedFilesAreNamedWithWhyUntilTheNoticeIsClosed() {
         // #1315: nothing attached, and the notice still shows; sizes as the chips format them.
         val context = ApplicationProvider.getApplicationContext<Application>()

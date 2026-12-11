@@ -303,6 +303,9 @@ data class ComposeUiState(
     /** Shared or picked files are still being read (#1960): Send waits, and so does closing. */
     val readsPending: Boolean get() = sharedFiles != null || pickedFiles != null
 
+    /** How many shared and picked files are still being read in, for the row that says so (#1959). */
+    val filesBeingRead: Int get() = sharedFiles.orEmpty().size + pickedFiles.orEmpty().size
+
     // The identity's own Bcc entries aren't typed content (#1680 review): a new message with only them is empty.
     private val hasText: Boolean
         get() =

@@ -7,9 +7,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -34,7 +37,8 @@ import java.text.NumberFormat
 /**
  * Attached files as chips (name, size, remove), then a forward's original files, removed the same way (#1349), with
  * the size warning (M2-04), and the notice naming picked files that weren't attached (#1315), which shows even when
- * nothing is attached. While a forward's files can't be listed yet, a line says they will be included.
+ * nothing is attached. While a forward's files can't be listed yet, a line says they will be included. While shared or
+ * picked files are still read, a row says so (#1959).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -45,6 +49,7 @@ internal fun ComposeAttachments(
     onRemoveForwarded: (UInt) -> Unit = {},
 ) {
     state.attachNotice?.let { AttachNotice(it, onDismissNotice) }
+    if (state.readsPending) ReadingFiles(state.filesBeingRead.coerceAtLeast(1), closing = state.closeWhenRead)
     val forwarded = state.keptForwarded
     val forwardedUnknown = state.forwardAttachmentsOf != null && state.forwardedFiles == null
     if (state.attachments.isEmpty() && forwarded.isEmpty() && !forwardedUnknown) return
@@ -75,6 +80,41 @@ internal fun ComposeAttachments(
                 color = MaterialTheme.colorScheme.error,
             )
         }
+    }
+}
+
+/**
+ * Files still being read in (#1959, P3): why Send is off, shown at once with a progress indicator, and, after a close
+ * that waits for them, that the draft is saved once they're in, so Back isn't left looking ignored. TalkBack reads
+ * each change (P8).
+ */
+@Composable
+private fun ReadingFiles(
+    count: Int,
+    closing: Boolean,
+) {
+    val text =
+        if (closing) {
+            pluralStringResource(R.plurals.compose_reading_files_closing, count, count)
+        } else {
+            pluralStringResource(R.plurals.compose_reading_files, count, count)
+        }
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag("compose-reading-files")
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
