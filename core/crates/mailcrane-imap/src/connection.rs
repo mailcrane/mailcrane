@@ -253,13 +253,13 @@ impl Connection {
     /// poisons the connection, so the buffer is never read again. How much
     /// it reads isn't capped: the bodies a command refused are read past so
     /// the session goes on (#1285 review), and the timeout bounds the time.
-    /// A data line of `max_line` bytes or more (as in `frame_resume`), such
+    /// A FETCH line of `max_line` bytes or more (as in `frame_resume`), such
     /// as an ENVELOPE with thousands of addresses (#1751), is read past
     /// too, keeping only its last bytes for a literal that may end it; its
     /// bytes, and those of the literals in the rest of its response, count
     /// against the command's budget, and running out of it is
-    /// [`ImapError::ResponseTooLarge`] with the connection poisoned. A
-    /// status or tagged line that long, a malformed literal or a failed
+    /// [`ImapError::ResponseTooLarge`] with the connection poisoned. Any
+    /// other line that long, a malformed literal or a failed
     /// read poisons the connection. Status and tagged lines end at their LF
     /// whatever they end with, as the framer reads them: RFC 9051 §7.1's
     /// `resp-text` has no literal.
@@ -321,10 +321,18 @@ impl Connection {
                 };
                 let line = tail.strip_suffix(b"\r").unwrap_or(tail);
                 let suffix = literal_suffix(line);
-                // A `}` whose `{` fell outside the kept bytes: a size of
-                // more digits than any literal can have.
-                let malformed =
-                    matches!(suffix, Some(None)) || (suffix.is_none() && line.ends_with(b"}"));
+                // A size that overflows, or a `{` cut off by the kept
+                // bytes: every kept byte before the `}` is a digit, so the
+                // size has more digits than any literal can. Any other line
+                // ending in `}` (an atom may) ends its response, as the
+                // framer reads it.
+                let cut_off = suffix.is_none()
+                    && tail.len() >= LONG_LINE_TAIL
+                    && line.strip_suffix(b"}").is_some_and(|inner| {
+                        let inner = inner.strip_suffix(b"+").unwrap_or(inner);
+                        !inner.is_empty() && inner.iter().all(u8::is_ascii_digit)
+                    });
+                let malformed = matches!(suffix, Some(None)) || cut_off;
                 long = None;
                 self.spend(lf.saturating_add(1))?;
                 if malformed {
@@ -345,8 +353,11 @@ impl Connection {
             let lf = found.map(|f| searched.saturating_add(f));
             if lf.unwrap_or(rest.len()) >= self.active.max_line {
                 // A status or tagged line has no business being this long,
-                // and might be ours: the connection can't be trusted.
-                if first && ends_at_line(rest) {
+                // and might be ours: the connection can't be trusted. Only
+                // a FETCH is read past: another response that long (a
+                // `* VANISHED` or `* SEARCH`) would be lost unread, so it
+                // poisons as before, and the next session hears it again.
+                if first && (ends_at_line(rest) || !is_fetch_line(rest)) {
                     return Err(ImapError::LineTooLong);
                 }
                 // A data line: read past it from its start, its bytes
@@ -445,6 +456,18 @@ impl Connection {
 /// How many bytes of an over-long line [`Connection::skip_to_tagged`]
 /// keeps: enough for any `{n+}` literal size that fits a `usize`.
 const LONG_LINE_TAIL: usize = 64;
+
+/// Whether `line` starts `* <number> FETCH ` (RFC 9051 §7.5.2).
+fn is_fetch_line(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"* ") else {
+        return false;
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && rest
+            .get(digits..digits.saturating_add(7))
+            .is_some_and(|w| w.eq_ignore_ascii_case(b" FETCH "))
+}
 
 /// Appends `more` to `tail`, keeping only its last [`LONG_LINE_TAIL`] bytes.
 fn keep_tail(tail: &mut Vec<u8>, more: &[u8]) {

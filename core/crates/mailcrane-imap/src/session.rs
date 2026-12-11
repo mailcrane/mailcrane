@@ -1471,10 +1471,20 @@ async fn exchange_counted(
             // long must not stop its folder syncing. The error stays
             // `LineTooLong`, so a caller can tell it apart (#1752).
             Err(e @ (ImapError::ResponseTooLarge | ImapError::LineTooLong)) => {
+                // What is dropped here is never handled. Before #1751 a
+                // long line always poisoned, so a dropped expunge or count
+                // came again on the next session's SELECT; keep it so.
+                let lost_news = matches!(e, ImapError::LineTooLong)
+                    && untagged.iter().any(|u| {
+                        matches!(
+                            u,
+                            Untagged::Exists(_) | Untagged::Expunge(_) | Untagged::Vanished { .. }
+                        )
+                    });
                 drop(std::mem::take(&mut untagged));
                 // If that fails too, the connection is poisoned; the error
                 // is still this one, which callers know how to handle.
-                *in_step = conn.skip_to_tagged(&tag).await.is_ok();
+                *in_step = conn.skip_to_tagged(&tag).await.is_ok() && !lost_news;
                 return Err(e);
             }
             Err(e) => return Err(e),

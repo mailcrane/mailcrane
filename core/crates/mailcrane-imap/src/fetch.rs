@@ -604,8 +604,8 @@ impl Session {
     /// cannot be read is skipped and reported in
     /// [`FetchedHeaders::skipped`].
     ///
-    /// An answer over a limit (the command budget, or one header literal
-    /// over `max_literal`) is read past, and the batch is asked for again in
+    /// An answer over a limit (the command budget, one header literal over
+    /// `max_literal`, or a FETCH line over the line cap, #1751) is read past, and the batch is asked for again in
     /// halves (#1285 review): one message whose answer alone is over the
     /// limit is skipped, so the same batch can't stop the folder syncing.
     /// After [`MAX_OVER_LIMIT`] such answers in one call, what is left is
