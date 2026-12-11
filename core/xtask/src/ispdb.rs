@@ -156,7 +156,8 @@ pub(crate) fn import(ctx: &Ctx, mut args: impl Iterator<Item = String>) -> Resul
          - Files: {}; domains indexed: {}\n\
          - Licence: Mozilla Public License 2.0 (`LICENSE` in this folder)\n\n\
          Don't edit these files by hand. To update, check out a newer commit and run \
-         `cargo xtask ispdb <checkout>`.\n",
+         `cargo xtask ispdb <checkout>`, then set the ISPDB entry's `version` in \
+         `android/app/licences/bundled-data.toml` to the one `cargo xtask ci` names (#1655).\n",
         files.len(),
         index.len()
     );
