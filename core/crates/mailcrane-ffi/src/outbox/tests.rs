@@ -617,6 +617,29 @@ async fn sent_copy_accounts_lists_a_copy_due_now() {
         .is_empty());
 }
 
+/// #1974 review: the next Sent copy due later, of any account, for the
+/// background run to wake then; one due now is not later.
+#[tokio::test]
+async fn next_sent_copy_at_names_a_deferred_copy() {
+    let s = setup(&[]).await;
+    send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "Later"), &options(&s))
+        .await
+        .expect("sent");
+    assert_eq!(next_sent_copy_at(s.db_path.clone()).expect("next"), None);
+    let store = Store::open(&s.db_path).expect("store");
+    let at = now() + 600;
+    for m in store
+        .pending_sent_copies(AccountId(s.account), i64::MAX)
+        .expect("copies")
+    {
+        store.defer_sent_copy(m.id, 1, at).expect("deferred");
+    }
+    assert_eq!(
+        next_sent_copy_at(s.db_path.clone()).expect("next"),
+        Some(at)
+    );
+}
+
 #[tokio::test]
 async fn a_refused_hold_goes_back_to_the_device() {
     let s = setup_with(&[Fault::PermFailure], &[Quirk::FutureRelease]).await;
@@ -888,10 +911,7 @@ async fn the_in_flight_mark_is_cleared_on_every_path() {
     assert!(result.queued);
     assert!(nothing_in_flight(&s), "compose: queued");
     let store = Store::open(&s.db_path).expect("store");
-    for m in store
-        .pending_sent_copies(AccountId(s.account), i64::MAX)
-        .expect("copies")
-    {
+    for m in store.list_outbox(AccountId(s.account)).expect("list") {
         store
             .outbox_retry_at(m.id, 1, 0, "network")
             .expect("due now");

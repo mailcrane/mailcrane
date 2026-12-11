@@ -808,6 +808,16 @@ pub fn sent_copy_accounts(db_path: String) -> Result<Vec<i64>, OutboxFailure> {
         .collect())
 }
 
+/// When the next Sent copy of any account comes due (#1974), for the
+/// background sender to wake then after its saves: a copy whose save
+/// failed waits for its retry. `None` when none waits for a later time.
+#[uniffi::export]
+pub fn next_sent_copy_at(db_path: String) -> Result<Option<i64>, OutboxFailure> {
+    open(&db_path)?
+        .next_sent_copy_wake(now())
+        .map_err(|_| OutboxFailure::Storage)
+}
+
 /// The device's connection came back (#1307): makes every message
 /// waiting out a retry delay because the server couldn't be reached due
 /// now, so the next `send_outbox` sends it. Call before waking the

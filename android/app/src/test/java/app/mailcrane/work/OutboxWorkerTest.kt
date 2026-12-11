@@ -51,6 +51,9 @@ class OutboxWorkerTest {
         var onSend: (Long) -> UInt = { 0u }
         var copies: () -> List<Long> = { emptyList() }
         val saved = mutableListOf<Long>()
+        var next: () -> Long? = { null }
+        var ownAt: Long? = null
+        val woken = mutableListOf<Long>()
 
         suspend fun run() =
             outboxWork(
@@ -60,6 +63,9 @@ class OutboxWorkerTest {
                 },
                 copyAccounts = { copies() },
                 save = { saved += it },
+                nextCopyAt = { next() },
+                wakeAt = { woken += it },
+                ownAt = ownAt,
                 send = { account ->
                     sent += account
                     val before = queued
@@ -163,15 +169,69 @@ class OutboxWorkerTest {
             assertEquals(emptyList<Long>(), fake.sent)
         }
 
-    /** #1974: a run with mail left retries and saves nothing yet; the retry, or the send loop, saves them. */
+    /**
+     * #1974 review: a run with mail left (here one scheduled for later) still saves the copies due now, and still
+     * retries for the mail; the copy never waits for that mail to go.
+     */
     @Test
-    fun aRunWithMailLeftSavesNoCopies() =
+    fun aRunWithMailLeftStillSavesTheCopiesDue() =
         runBlocking {
-            val fake = Fake(listOf(1L)).apply { copies = { listOf(1L) } }
+            val fake = Fake(listOf(1L)).apply { copies = { listOf(1L, 2L) } }
             fake.onSend = { 1u }
             assertEquals(retry, fake.run())
-            assertEquals(emptyList<Long>(), fake.saved)
+            assertEquals(listOf(1L, 2L), fake.saved)
         }
+
+    /**
+     * #1974 review: after its saves the run wakes at the next copy due later (one whose save failed waits for its
+     * retry), also when it found none due yet; with none later it enqueues nothing.
+     */
+    @Test
+    fun aRunWakesAtTheNextCopyDueLater() =
+        runBlocking {
+            val fake = Fake(emptyList()).apply { next = { 500L } }
+            assertEquals(success, fake.run())
+            assertEquals(listOf(500L), fake.woken)
+            fake.next = { null }
+            assertEquals(success, fake.run())
+            assertEquals(listOf(500L), fake.woken)
+            fake.next = { throw OutboxFailure.Storage() }
+            assertEquals(success, fake.run())
+            assertEquals(listOf(500L), fake.woken)
+        }
+
+    /**
+     * #1974 review: a run that came early (the clock moved back) finds its own copy still due later; it can't
+     * enqueue its own time again while it runs, so it retries instead.
+     */
+    @Test
+    fun aRunThatCameEarlyForItsCopyRetries() =
+        runBlocking {
+            val fake = Fake(emptyList()).apply {
+                next = { 500L }
+                ownAt = 500L
+            }
+            assertEquals(retry, fake.run())
+            assertEquals(emptyList<Long>(), fake.woken)
+        }
+
+    /** #1974 review: after a save the next copy due later gets a run; none later, or a failed read, adds none. */
+    @Test
+    fun aSaveWakesForTheNextCopy() {
+        val woken = mutableListOf<Long>()
+        wakeForNextCopy({ 700L }) { woken += it }
+        wakeForNextCopy({ null }) { woken += it }
+        wakeForNextCopy({ throw OutboxFailure.Storage() }) { woken += it }
+        assertEquals(listOf(700L), woken)
+    }
+
+    /** #1974 review: a [OutboxWorker.scheduleAt] run carries its time as a tag, for [outboxWork]'s `ownAt`. */
+    @Test
+    fun aRunAtATimeIsTaggedWithIt() {
+        val at = 4_102_444_900L
+        OutboxWorker.scheduleAt(context, at)
+        assertEquals(true, infos("outbox-at-$at").single().tags.contains("outbox-at:$at"))
+    }
 
     /** #1974: copies that can't be read, or a save that fails, leave them for the next sync; nothing is left to send. */
     @Test

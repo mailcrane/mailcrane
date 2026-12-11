@@ -64,7 +64,7 @@ fn held(
     let id = message(store, account, n, at, true)?;
     store.set_schedule_mode(id, ScheduleMode::Pending)?;
     assert!(store.claim_scheduled(id, at)?);
-    store.outbox_held(id, &[], NOW)?;
+    assert!(store.outbox_held(id, at, &[], NOW)?);
     Ok(id)
 }
 
@@ -147,5 +147,30 @@ fn sent_copy_accounts_lists_those_with_a_copy_due() -> R {
     assert!(store.sent_copy_accounts(NOW)?.is_empty());
     assert_eq!(store.sent_copy_accounts(AT)?, [ann]);
     assert_eq!(store.sent_copy_accounts(AT + 600)?, [ann, bea]);
+    Ok(())
+}
+
+#[test]
+fn next_sent_copy_wake_is_the_earliest_of_every_account() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let bea = account(&store, "bea@example.org")?;
+    assert_eq!(store.next_sent_copy_wake(NOW)?, None);
+    held(&store, ann, 1, AT + 600)?;
+    let id = sent_now(&store, bea, 2)?;
+    assert_eq!(
+        store.next_sent_copy_wake(NOW)?,
+        Some(AT + 600),
+        "due now isn't later"
+    );
+    store.defer_sent_copy(id, 1, NOW + 120)?;
+    assert_eq!(
+        store.next_sent_copy_wake(NOW)?,
+        Some(NOW + 120),
+        "a deferred retry"
+    );
+    store.set_sent_copy(id, SentCopy::Saved)?;
+    assert_eq!(store.next_sent_copy_wake(NOW)?, Some(AT + 600));
+    assert_eq!(store.next_sent_copy_wake(AT + 600)?, None, "due by then");
     Ok(())
 }

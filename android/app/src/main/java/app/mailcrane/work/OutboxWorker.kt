@@ -16,6 +16,7 @@ import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.databasePath
+import app.mailcrane.core.nextSentCopyAt
 import app.mailcrane.core.outboxAccounts
 import app.mailcrane.core.sentCopyAccounts
 import dagger.hilt.EntryPoint
@@ -53,6 +54,9 @@ class OutboxWorker(
                 val mailbox = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java).mailbox()
                 saveSentCopies(mailbox, account)
             },
+            nextCopyAt = { nextSentCopyAt(dbPath) },
+            wakeAt = { scheduleAt(applicationContext, it) },
+            ownAt = tags.firstOrNull { it.startsWith(AT_TAG) }?.removePrefix(AT_TAG)?.toLongOrNull(),
         )
     }
 
@@ -68,9 +72,12 @@ class OutboxWorker(
         internal const val NEW_NAME = "outbox-new"
         private const val READY_TIMEOUT_MS = 60_000L
 
+        /** Tags a [scheduleAt] run with its time, for it to know its own (#1974 review). */
+        private const val AT_TAG = "outbox-at:"
+
         /**
          * Runs the job at [sendAt] (Unix seconds) once there is a network, for a scheduled message, or for a Sent
-         * copy due then (#1974: the run saves the copies due once nothing is left to send). Not an exact alarm
+         * copy due then (#1974: the run saves the copies due, [outboxWork]). Not an exact alarm
          * (that needs a special permission): Android may run it a little late.
          */
         fun scheduleAt(
@@ -83,6 +90,7 @@ class OutboxWorker(
                     .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                    .addTag("$AT_TAG$sendAt")
                     .build()
             WorkManager.getInstance(context).enqueueUniqueWork("$NAME-at-$sendAt", ExistingWorkPolicy.KEEP, request)
         }
@@ -201,21 +209,38 @@ internal fun newRequestPolicy(
 private const val MAX_PASSES = 3
 
 /**
- * One background outbox run (#1829): sends every account with queued mail, then reads the accounts again and
- * sends those queued meanwhile (whose own request KEEP may have dropped), an account already sent this run
- * included, for at most [MAX_PASSES] passes. An account whose send left mail (waiting out its retry delay) or
- * threw isn't sent again in this run. `success()` only when every send left nothing and the outbox reads empty;
- * otherwise `retry()`, as when the accounts can't be read. "Left" is a flag, never a sum that could wrap.
- *
- * Once nothing is left, the Sent copies due now are saved with [save], for each of [copyAccounts] (#1974): a
- * run at a held message's time is there for its copy. A save or read that fails leaves the copies for the next
- * sync or send, as the send loop's do; the run still succeeds, as nothing is left to send.
+ * One background outbox run (#1829): sends every account with queued mail ([sendAll]), then saves the Sent copies
+ * due now with [save], for each of [copyAccounts] (#1974), whatever is still queued: a run at a held message's time
+ * is there for its copy, and mail scheduled for later must not hold it back. Then the next copy due later
+ * ([nextCopyAt]: a held one, or one whose save failed and waits for its retry) gets a run at its time through
+ * [wakeAt], also when this run found none due yet (a clock moved back makes a run come early). When that time is
+ * the run's own ([ownAt]), which can't be enqueued again while it runs, the run retries instead. A save or read
+ * that fails leaves the copies for the next run, sync or send; it never makes the run retry.
  */
 internal suspend fun outboxWork(
     accounts: suspend () -> List<Long>,
     send: suspend (Long) -> UInt,
     copyAccounts: suspend () -> List<Long> = { emptyList() },
     save: suspend (Long) -> Unit = {},
+    nextCopyAt: suspend () -> Long? = { null },
+    wakeAt: (Long) -> Unit = {},
+    ownAt: Long? = null,
+): ListenableWorker.Result {
+    val sent = sendAll(accounts, send)
+    val again = saveDueCopies(copyAccounts, save, nextCopyAt, wakeAt, ownAt)
+    return if (again) ListenableWorker.Result.retry() else sent
+}
+
+/**
+ * [outboxWork]'s sends: every account with queued mail, then reads the accounts again and sends those queued
+ * meanwhile (whose own request KEEP may have dropped), an account already sent this run included, for at most
+ * [MAX_PASSES] passes. An account whose send left mail (waiting out its retry delay) or threw isn't sent again in
+ * this run. `success()` only when every send left nothing and the outbox reads empty; otherwise `retry()`, as when
+ * the accounts can't be read. "Left" is a flag, never a sum that could wrap.
+ */
+private suspend fun sendAll(
+    accounts: suspend () -> List<Long>,
+    send: suspend (Long) -> UInt,
 ): ListenableWorker.Result {
     // Accounts whose send left mail or failed: they wait for the retry.
     val waiting = mutableSetOf<Long>()
@@ -230,7 +255,6 @@ internal suspend fun outboxWork(
         // The read after the last pass only checks: anything new then waits for the retry.
         if (toSend.isEmpty() || pass == MAX_PASSES) {
             val done = waiting.isEmpty() && queued.isEmpty()
-            if (done) saveDueCopies(copyAccounts, save)
             return if (done) ListenableWorker.Result.success() else ListenableWorker.Result.retry()
         }
         for (account in toSend) {
@@ -246,22 +270,37 @@ internal suspend fun outboxWork(
     return ListenableWorker.Result.retry()
 }
 
-/** [outboxWork]'s save of the Sent copies due now (#1974); failures wait for the next sync or send. */
+/**
+ * [outboxWork]'s save of the Sent copies due now and wake-up for the next (#1974). True when the next copy is due
+ * at the run's own time, so the run must retry to come back for it.
+ */
 private suspend fun saveDueCopies(
     copyAccounts: suspend () -> List<Long>,
     save: suspend (Long) -> Unit,
-) {
+    nextCopyAt: suspend () -> Long?,
+    wakeAt: (Long) -> Unit,
+    ownAt: Long?,
+): Boolean {
     val accounts =
         try {
             copyAccounts()
         } catch (_: OutboxFailure) {
-            return
+            emptyList()
         }
     for (account in accounts) {
         try {
             save(account)
         } catch (_: SyncFailure) {
-            // Left pending: the next sync or send saves it.
+            // Left pending: its retry time gets a run below, or the next sync or send saves it.
         }
     }
+    val next =
+        try {
+            nextCopyAt()
+        } catch (_: OutboxFailure) {
+            return false
+        } ?: return false
+    if (next == ownAt) return true
+    wakeAt(next)
+    return false
 }

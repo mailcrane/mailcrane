@@ -785,6 +785,18 @@ impl Store {
         )?)
     }
 
+    /// When any account's next Sent copy comes due after `now` (#1974),
+    /// for the background run to wake then: after its own saves (one that
+    /// failed is deferred to its retry) and when it finds none due yet.
+    pub fn next_sent_copy_wake(&self, now: i64) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(copy_next_attempt_at) FROM outbox WHERE state = 'sent' \
+             AND sent_copy = 'pending' AND copy_next_attempt_at > ?1",
+            params![now],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Accounts with a Sent copy due by `now` (#1974), as
     /// [`Self::pending_sent_copies`] would list, for the background sender
     /// woken to save them.
