@@ -51,11 +51,6 @@ const MAX_DEPTH: usize = 32;
 /// Refused downloads in a row after which a prefetch batch stops (#886 review).
 const PREFETCH_REFUSALS_STOP: usize = 3;
 
-/// Whether a failed request says something lasting about what was asked, not
-/// that the server is busy or out of reach: a 500 or a refused or malformed
-/// call, not a lost connection, 408, 425, 429, 502, 503 or 504, nor the method
-/// errors `serverUnavailable`, `serverFail` and `rateLimit` (RFC 8620 §3.6.2).
-/// An account the server refuses (401, 403) says nothing about a batch either.
 /// The catch-up list ([`CATCH_UP`]): each folder with its mark when listed.
 type CatchUpList = BTreeMap<FolderId, Option<(i64, i64)>>;
 
@@ -85,6 +80,11 @@ fn format_catch_up_list(list: &CatchUpList) -> String {
         .join(" ")
 }
 
+/// Whether a failed request says something lasting about what was asked, not
+/// that the server is busy or out of reach: a 500 or a refused or malformed
+/// call, not a lost connection, 408, 425, 429, 502, 503 or 504, nor the method
+/// errors `serverUnavailable`, `serverFail` and `rateLimit` (RFC 8620 §3.6.2).
+/// An account the server refuses (401, 403) says nothing about a batch either.
 fn is_lasting(error: &JmapError) -> bool {
     match error {
         JmapError::Http(status) => (500..600).contains(status) && !matches!(status, 502..=504),
@@ -986,6 +986,16 @@ impl<'a> JmapSyncer<'a> {
     ) -> Result<usize, SyncError> {
         let limit = u32::try_from(self.sync.initial_count).unwrap_or(u32::MAX);
         let started = super::incremental::unix_now();
+        // Only the rows this catch-up stores: one `Email/changes` stored since
+        // the folder was listed, such as an old email moved in, isn't
+        // acknowledged (#1907 self-review).
+        let mark = match mark {
+            Some((id, date)) => {
+                let now = self.store.folder_mark(folder)?;
+                Some((now.map_or(id, |(max, _)| max.max(id)), date))
+            }
+            None => None,
+        };
         let result = self.catch_up(folder, mailbox, limit, true).await;
         if let Some(mark) = mark {
             // Also after a failure: the rows stored so far stay in the folder.

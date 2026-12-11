@@ -2499,7 +2499,8 @@ async fn mail_a_catch_up_stores_notifies() {
 /// had no Email state holds its newest emails minus the ones the server failed
 /// on. Its catch-up, once another folder keeps the state, stores those old
 /// emails: they filled a gap, so they don't notify. An email newer than what
-/// the folder held when it was listed still does.
+/// the folder held when it was listed still does, and so does an old one
+/// `Email/changes` moves in before the catch-up (#1907 self-review).
 #[tokio::test]
 async fn old_mail_a_gave_up_folder_catches_up_does_not_notify() {
     let s = setup_mailboxes(
@@ -2545,21 +2546,30 @@ async fn old_mail_a_gave_up_folder_catches_up_does_not_notify() {
         .deliver(email("n", "mb-inbox", "2026-11-27T08:00:00Z", false));
     // Other's batch keeps the state, which lists the Inbox with what it holds.
     j.sync_folder(other).await.expect("other first sync");
+    // Older than a2; `Email/changes` reports the move, before the catch-up.
+    s.server.move_email("o1", "mb-other", "mb-inbox");
     j.sync_folder(inbox).await.expect("catch-up");
     let mut held = subjects(&s.store, inbox);
     held.sort();
     assert_eq!(
         held,
-        ["Subject a0", "Subject a1", "Subject a2", "Subject n"]
+        [
+            "Subject a0",
+            "Subject a1",
+            "Subject a2",
+            "Subject n",
+            "Subject o1"
+        ]
     );
-    let new: Vec<String> = s
+    let mut new: Vec<String> = s
         .store
         .take_new_mail(s.account, inbox, own, 0, 1_800_000_100, 50)
         .expect("new mail")
         .into_iter()
         .map(|m| m.subject)
         .collect();
-    assert_eq!(new, ["Subject n"]);
+    new.sort();
+    assert_eq!(new, ["Subject n", "Subject o1"]);
 }
 
 /// #1907 review: a listed folder whose mailbox is destroyed leaves the
