@@ -710,9 +710,15 @@ mod tests {
 
     /// On a slot of its own, the same code `install_key_wrap` and `key_wrap` run on the global
     /// one: no test writes the global slot, so tests that read it never see another test's fake
-    /// (#1927).
+    /// (#1927). Reading the global one is safe for the same reason.
     #[test]
     fn not_installed_is_failed_not_missing() {
+        assert_eq!(
+            key_wrap().err(),
+            Some(WrapError::Failed {
+                reason: "no key wrap installed".to_owned(),
+            })
+        );
         let slot: Slot = RwLock::new(None);
         assert_eq!(
             read_from(&slot).err(),

@@ -319,7 +319,6 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
         None,
         "stop ran over its limit (took {elapsed:?})"
     );
-    assert!(elapsed < engine.stop_limit(), "{elapsed:?}");
     let commands = runtime.block_on(imap.received_commands());
     assert!(
         commands.ends_with(&["DONE".to_string(), "LOGOUT".to_string()]),

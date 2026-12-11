@@ -140,7 +140,9 @@ pub(crate) fn install_for_test(store: Arc<dyn PlatformSecretStore>) -> SecretSto
 /// Shares the test lease with the other tests that call this, and installs
 /// [`SharedPasswords`]: `pw` as every account's password, and nothing it
 /// lets a test change. A test that needs anything else uses
-/// [`install_for_test`].
+/// [`install_for_test`]. Take it once per test, and never with
+/// [`install_for_test`]: the lock isn't re-entrant, so a second take on
+/// the same thread can wait forever behind a test waiting to hold it alone.
 #[cfg(test)]
 pub(crate) fn share_for_test() -> SecretStoreLease {
     static SHARED: std::sync::OnceLock<Arc<SharedPasswords>> = std::sync::OnceLock::new();
