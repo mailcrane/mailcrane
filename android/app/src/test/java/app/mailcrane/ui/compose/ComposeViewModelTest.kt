@@ -1341,6 +1341,18 @@ class ComposeViewModelTest {
         assertEquals(1L, vm.state.value.fromAccountId)
     }
 
+    /** A saved draft to reopen. */
+    private fun aSavedDraft() =
+        ComposeDraft(
+            1,
+            listOf("bob@example.net"),
+            emptyList(),
+            emptyList(),
+            "Plans",
+            "Body",
+            priority = Priority.NORMAL,
+        )
+
     /** Two accounts, 1 and 2, as for an account switch with Compose open (#1989). */
     private fun twoAccounts() =
         FakeCore(
@@ -1622,6 +1634,48 @@ class ComposeViewModelTest {
                 .bodyText,
         )
         assertNull(vm.state.value.error)
+    }
+
+    @Test
+    fun aSendFailingAfterTheSwitchNeverWritesIntoTheDraftTheNextMessageOpened() {
+        // #1998 self-review: the next message reopened the sending message's draft; the failed send wrote over it.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            throw SendFailure.CannotConnect()
+        }
+        val vm = savedOnce(core, scheduler)
+        vm.onBodyChange("Hi, sent")
+        vm.send()
+        vm.start(1, draft = DraftRequest(draftId = 100), session = 2)
+        scheduler.runCurrent()
+        assertEquals(100L, vm.state.value.draftId)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals("Hi", core.drafts.getValue(100).bodyText)
+        assertEquals(
+            listOf("Hi", "Hi, sent"),
+            core.drafts.values
+                .map { it.bodyText }
+                .sorted(),
+        )
+        assertNull(vm.state.value.error)
+    }
+
+    @Test
+    fun backWhileADraftLoadsNeverDeletesIt() {
+        // #1998 self-review: the load held the save lock, so Back waited for it and then deleted the draft it loaded.
+        val core = FakeCore().apply { loadGate = CompletableDeferred() }
+        core.drafts[50] = aSavedDraft()
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        assertTrue(vm.state.value.loadingContent)
+        vm.requestClose()
+        core.loadGate?.complete(Unit)
+        assertTrue("nothing deleted: ${core.deleted}", core.deleted.isEmpty())
+        assertTrue(50L in core.drafts)
     }
 
     @Test

@@ -630,12 +630,12 @@ class ComposeViewModel
         private suspend fun loadDraft(request: DraftRequest) {
             val loaded =
                 try {
-                    // After any save still running (#1998 review): a left message's draft reopened at once shows
-                    // what was left, not the text before it.
-                    saveLock.withLock {
-                        val id = request.draftId ?: request.messageId?.let { core.openDraft(it) } ?: return
-                        id to core.getDraft(id)
-                    }
+                    // After any save already running (#1998 review): a left message's draft reopened at once shows
+                    // what was left, not the text before it. The lock isn't held through the load, which can download:
+                    // Back pressed meanwhile must not wait for it, nor see its draftId as one to delete.
+                    saveLock.withLock {}
+                    val id = request.draftId ?: request.messageId?.let { core.openDraft(it) } ?: return
+                    id to core.getDraft(id)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -932,7 +932,8 @@ class ComposeViewModel
             moved: List<Long>,
         ): Boolean {
             if (opening == messageGeneration) return false
-            if (failed) keepLeft(draft, moved) { draftId }
+            // Not into a draft the next message has open (#1998 self-review): that one is kept as a new draft.
+            if (failed) keepLeft(draft, moved) { draftId?.takeIf { it != _state.value.draftId } }
             return true
         }
 
