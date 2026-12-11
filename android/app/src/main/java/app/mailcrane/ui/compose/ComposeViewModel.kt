@@ -857,17 +857,18 @@ class ComposeViewModel
          * draft of its own account and pushed, then the screen is [reset] for the next message at once, without
          * waiting for the save. A message emptied has its draft deleted, as on Close. Nothing is kept of a reply or
          * draft still loading (nothing new to keep), of a message being discarded, or of one being sent or already
-         * sent, which keeps its own outcome. Shared files still being read are dropped, with a log line: the read
-         * belongs to the screen that left, and [sharedFilesRead] ignores it once the state is reset; waiting for it
-         * would hold up the next message.
+         * sent, which keeps its own outcome. Shared and picked files still being read are dropped, with a log line:
+         * the read belongs to the screen that left, and [sharedFilesRead] and [pickedFilesRead] ignore it once the
+         * state is reset; waiting for it would hold up the next message (#1960 review).
          */
         private fun finishLeft() {
             val s = _state.value
             // Being discarded: nothing to keep, and its delete runs on.
             val open = discardedAt != saveGeneration && !s.loadingContent && !s.sending && s.result == null
-            val dropped = s.sharedFiles != null
-            if (dropped) runCatching { Log.w(CoreLog.TAG, "compose: shared files still being read dropped") }
-            val kept = s.copy(sharedFiles = null)
+            val dropped = s.readsPending
+            if (dropped) runCatching { Log.w(CoreLog.TAG, "compose: files still being read dropped") }
+            // A pick's names alone aren't worth a draft (#1960 review): only what was typed is kept.
+            val kept = s.copy(sharedFiles = null, pickedFiles = null)
             val draft = kept.toDraft()?.takeIf { open && kept.hasContent }
             // Emptied: its draft is deleted, as on Close.
             val emptied = open && !kept.hasContent

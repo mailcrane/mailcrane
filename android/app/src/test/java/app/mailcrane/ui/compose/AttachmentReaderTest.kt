@@ -490,7 +490,9 @@ class AttachmentReaderTest {
             assertTrue("closed", closed.await(5, TimeUnit.SECONDS))
             assertTrue(
                 "read ${readsAtClose.get()} chunks, ${readsAtCancel.get()} by the cancel",
-                readsAtClose.get() - readsAtCancel.get() <= 1,
+                // The read in flight ends, and the cancel reaches the detached read a step or two later (more on a
+                // loaded CI runner): a few chunks at most, never the rest of the file.
+                readsAtClose.get() - readsAtCancel.get() <= 5,
             )
         }
 

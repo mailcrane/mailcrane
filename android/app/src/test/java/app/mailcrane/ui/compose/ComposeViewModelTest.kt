@@ -1890,6 +1890,40 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun pickedFilesStillReadWhenLeftAreDroppedAndOnlyTheTextIsSaved() {
+        // #1960 review: a pick still being read when an account switch left the screen; the next message never gets
+        // the files, and only what was typed is kept.
+        val core = twoAccounts()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        val uris = listOf("content://example.org/a.pdf")
+        vm.filesPicked(uris)
+        assertEquals(uris, vm.state.value.pickedFiles)
+        vm.start(2, session = 2)
+        assertNull(vm.state.value.pickedFiles)
+        assertTrue("nothing typed, nothing saved: ${core.saves}", core.saves.isEmpty())
+        vm.pickedFilesRead(uris, picked(sharedFile()))
+        assertTrue(
+            "the next message has no files",
+            vm.state.value.attachments
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun aTypedMessageWithAPickStillReadWhenLeftKeepsTheText() {
+        val core = twoAccounts()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onBodyChange("hi")
+        vm.filesPicked(listOf("content://example.org/a.pdf"))
+        vm.start(2, session = 2)
+        val (_, saved) = core.saves.single()
+        assertEquals("hi", saved.bodyText)
+        assertTrue("no files in the draft", saved.attachments.isEmpty())
+    }
+
+    @Test
     fun aShareOpenedAfterTheSwitchStartsFromItsOwnAccount() {
         // #1989, tricky input: the next session is a share or a mail link; it opens after the left message is saved.
         val core = twoAccounts()
