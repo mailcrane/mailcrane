@@ -407,12 +407,13 @@ fn purge_deleted(db_path: &str) {
 }
 
 /// Decides who sends the account's scheduled messages whose sender isn't
-/// decided yet (M4-07, #1938): the server holds what it can (RFC 4865
-/// `FUTURERELEASE`), the rest is marked for this device, and a scheduled
-/// message whose time has passed goes to the device and out in this same
-/// pass. Connection trouble leaves them undecided, to ask again next pass.
-/// Its own function so the `Store` is dropped before the due loop opens one
-/// per message.
+/// decided yet (M4-07, #1938), through core's [`outbox::decide_scheduled`]:
+/// the server holds what it can (RFC 4865 `FUTURERELEASE`), the rest is
+/// marked for this device, and a scheduled message whose time has passed
+/// goes to the device and out in this same pass. A server that can't be
+/// reached for its capabilities leaves them undecided, to ask again next
+/// pass. Its own function so the `Store` is dropped before the due loop
+/// opens one per message.
 async fn decide_scheduled(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -480,8 +481,10 @@ pub(crate) async fn send_outbox_with(
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     purge_deleted(db_path);
     // The same order as core's `send_due`: after the OAuth refresh, so the
-    // SMTP sign-in sees a fresh token, and before the due loop.
-    decide_scheduled(db_path, secrets, account, options).await?;
+    // SMTP sign-in sees a fresh token, and before the due loop. A database
+    // error here is reported after the due loop, never instead of it: the
+    // account's other mail still goes (#1938 self-review).
+    let decided = decide_scheduled(db_path, secrets, account, options).await;
     for id in due_ids(db_path, account)? {
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
@@ -502,6 +505,7 @@ pub(crate) async fn send_outbox_with(
             break;
         }
     }
+    decided?;
     status(db_path, account)
 }
 

@@ -677,3 +677,28 @@ async fn a_jmap_account_sends_a_scheduled_message_from_the_device() {
         (ScheduleMode::Device, OutboxState::Queued)
     );
 }
+
+#[tokio::test]
+async fn a_database_error_while_deciding_still_sends_the_other_mail() {
+    // #1938 self-review: the decision fails (the store refuses to mark the
+    // scheduled one for the device), yet the due message goes out, and the
+    // pass then reports the storage error.
+    let s = setup(&[]).await;
+    let scheduled = schedule_in(&s, s.account, "Later", now() + 3_600);
+    let due = enqueue_with_delay(s.db_path.clone(), draft(&s, "Now"), 0, None).expect("queued");
+    rusqlite::Connection::open(&s.db_path)
+        .expect("db")
+        .execute_batch(
+            "CREATE TRIGGER no_device BEFORE UPDATE OF schedule_mode ON outbox \
+             WHEN NEW.schedule_mode = 'device' BEGIN SELECT RAISE(ABORT, 'test'); END;",
+        )
+        .expect("trigger");
+    let result = send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s)).await;
+    assert_eq!(result.err(), Some(failed(events::SyncErrorKind::Storage)));
+    assert_eq!(s.smtp.sent().await.len(), 1);
+    assert_eq!(stored(&s, due).state, OutboxState::Sent);
+    assert_eq!(
+        mode_and_state(&s, scheduled),
+        (ScheduleMode::Pending, OutboxState::Queued)
+    );
+}
