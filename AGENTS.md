@@ -76,6 +76,7 @@ It runs `fmt`, `clippy -D warnings`, the tests, `cargo deny`, the no-panic lint,
 - For UI changes, check light mode, dark mode and large text, and attach screenshots to the PR.
 - If you can't run something (e.g. the Android check without the SDK), say so in the PR. Never claim a check passed if you didn't run it.
 - Running several agents at once? Give each its own `CARGO_TARGET_DIR` and its own branch, and keep them to separate files.
+- Agents read big output narrowly: a saved tool-result file or a CI log with `grep` or an offset and limit, a big diff with `git diff --stat` first and then one file at a time.
 
 ## 8. Pull requests
 

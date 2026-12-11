@@ -124,7 +124,7 @@ fn a_rejected_password_on_sync_marks_the_jmap_account_for_sign_in() {
     let runtime = runtime_for_fakes();
     let server = server_with_new_password(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
     assert!(!signed_out(&path, account));
 
     assert_eq!(
@@ -148,7 +148,7 @@ fn a_rejected_password_on_push_registration_marks_the_jmap_account_for_sign_in()
     let server = server_with_new_password(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
     let listener = Arc::new(Collect::default());
-    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
 
     assert_eq!(
         engine.register_jmap_push(ENDPOINT.into(), None, None),
@@ -165,7 +165,7 @@ fn a_rejected_password_on_push_verification_marks_the_jmap_account_for_sign_in()
     let server = server_with_new_password(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
     let listener = Arc::new(Collect::default());
-    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     stored_subscription(&path, account);
 
     assert!(!engine.answer_jmap_push(
@@ -183,7 +183,7 @@ fn a_rejected_password_on_push_removal_marks_the_jmap_account_for_sign_in() {
     let server = server_with_new_password(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
     let listener = Arc::new(Collect::default());
-    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     stored_subscription(&path, account);
 
     engine.unregister_jmap_push();
@@ -211,7 +211,7 @@ fn a_send_rejection_stops_jmap_syncing_too() {
             .expect("fake jmap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
     // What a JMAP send's 401 records (`compose::send`, the outbox; core
     // `tests/jmap_send_sign_in.rs` covers the send side).
     Store::open(&path)
@@ -238,7 +238,7 @@ fn a_signed_out_jmap_account_makes_no_request() {
             .expect("fake jmap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
     let store = Store::open(&path).expect("store");
     store
         .set_sign_in_needed(account, SignInScope::Receiving, SignInMethod::Password, 1)
@@ -269,7 +269,7 @@ fn a_password_rejected_during_a_sync_marks_the_jmap_account_for_sign_in() {
     let runtime = runtime_for_fakes();
     let server = server_with_mail(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
     let inbox = engine
         .refresh_folders(account.0)
         .expect("folders")
@@ -289,7 +289,7 @@ fn a_password_rejected_when_a_download_connects_marks_the_jmap_account_for_sign_
     let server = server_with_mail(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
     let listener = Arc::new(Collect::default());
-    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     let inbox = synced_inbox(&engine, account);
     server.revoke_password();
 
@@ -309,7 +309,7 @@ fn a_password_rejected_during_a_download_marks_the_jmap_account_for_sign_in() {
     let server = server_with_mail(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
     let listener = Arc::new(Collect::default());
-    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     let inbox = synced_inbox(&engine, account);
     server.unauthorize_downloads();
 
@@ -330,7 +330,7 @@ fn a_rejection_of_a_replaced_password_shows_no_sign_in_prompt() {
     let server = server_with_new_password(&runtime);
     let dir = tempfile::tempdir().expect("tempdir");
     let listener = Arc::new(Collect::default());
-    let (engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
+    let (_lease, engine, path, account) = jmap_engine_with(&dir, &server, listener.clone());
     let store = Store::open(&path).expect("store");
     // The password was read, then the user signed in again.
     let read_before = store.sign_in_epoch(account);

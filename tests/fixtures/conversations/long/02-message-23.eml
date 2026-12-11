@@ -1,0 +1,15 @@
+From: Cleo Example <cleo@example.net>
+To: Test <test@example.org>
+Subject: Re: Long thread for scrolling back
+Date: Tue, 01 Dec 2026 13:45:00 +0000
+Message-ID: <thread-long-23@example.org>
+In-Reply-To: <thread-long-22@example.org>
+References: <thread-long-1@example.org> <thread-long-2@example.org> <thread-long-3@example.org> <thread-long-4@example.org> <thread-long-5@example.org> <thread-long-6@example.org> <thread-long-7@example.org> <thread-long-8@example.org> <thread-long-9@example.org> <thread-long-10@example.org> <thread-long-11@example.org> <thread-long-12@example.org> <thread-long-13@example.org> <thread-long-14@example.org> <thread-long-15@example.org> <thread-long-16@example.org> <thread-long-17@example.org> <thread-long-18@example.org> <thread-long-19@example.org> <thread-long-20@example.org> <thread-long-21@example.org> <thread-long-22@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Message 23 of 24. A remote image, a link and a quote.</p>
+<p><img src="https://example.com/images/banner.png" width="300" height="100" alt="Remote banner"></p>
+<p>The plan is on <a href="https://example.com/plan">the project page</a>.</p>
+<blockquote><p>On the earlier message, Bob Example wrote: Message 22 of 24.</p></blockquote>
+<p>Expected: the remote image is blocked until Show images; the link opens; the quote is folded.</p></body></html>

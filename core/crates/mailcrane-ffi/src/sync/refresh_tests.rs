@@ -20,7 +20,7 @@ fn a_refresh_drops_a_message_moved_away_elsewhere() {
             builder.start().await.expect("fake imap")
         });
         let dir = tempfile::tempdir().expect("tempdir");
-        let (engine, path, inbox) = imap_engine(&dir, &imap);
+        let (_lease, engine, path, inbox) = imap_engine(&dir, &imap);
         assert_eq!(engine.sync_folder(inbox.0), Ok(5), "{quirk:?}");
         // A second refresh stores the folder's HIGHESTMODSEQ where the server
         // has one, so the next refresh runs QRESYNC or CONDSTORE, not the
@@ -73,7 +73,7 @@ fn a_refresh_repairs_an_old_html_snippet() {
             .expect("fake imap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, inbox) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, inbox) = imap_engine(&dir, &imap);
     assert_eq!(engine.sync_folder(inbox.0), Ok(2));
     let store = Store::open(&path).expect("store");
     let id = store.list_messages(inbox, 10, 0).expect("list")[0].id;

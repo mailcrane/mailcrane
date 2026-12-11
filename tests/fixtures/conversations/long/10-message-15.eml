@@ -1,0 +1,42 @@
+From: Ann Example <ann@example.org>
+To: Test <test@example.org>
+Subject: Re: Long thread for scrolling back
+Date: Tue, 01 Dec 2026 11:45:00 +0000
+Message-ID: <thread-long-15@example.org>
+In-Reply-To: <thread-long-14@example.org>
+References: <thread-long-1@example.org> <thread-long-2@example.org> <thread-long-3@example.org> <thread-long-4@example.org> <thread-long-5@example.org> <thread-long-6@example.org> <thread-long-7@example.org> <thread-long-8@example.org> <thread-long-9@example.org> <thread-long-10@example.org> <thread-long-11@example.org> <thread-long-12@example.org> <thread-long-13@example.org> <thread-long-14@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body><h2>Message 15 of 24. A tall HTML message</h2>
+<p>Paragraph 1 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 2 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 3 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 4 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 5 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 6 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 7 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 8 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 9 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 10 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 11 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 12 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 13 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 14 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 15 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 16 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 17 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 18 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 19 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 20 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 21 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 22 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 23 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 24 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 25 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 26 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 27 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 28 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 29 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Paragraph 30 of message 15. This one is tall on purpose, so the conversation has to scroll and scroll back.</p>
+<p>Expected: the whole message shows, with no gap or cut at the bottom.</p></body></html>

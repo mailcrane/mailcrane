@@ -11,7 +11,9 @@ use mailcrane_core::compose::{self as core, PreparedSend};
 use mailcrane_core::events;
 use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
 use mailcrane_core::secrets::SecretStore;
-use mailcrane_store::{AccountId, OutboxId, OutboxState, ScheduleMode, SentCopy, Store};
+use mailcrane_store::{
+    AccountId, OutboxId, OutboxMessage, OutboxState, ScheduleMode, SentCopy, Store,
+};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -36,9 +38,50 @@ fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usi
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A hold the server accepted whose record failed on every try (#1978):
+/// what [`outbox::record_held`] needs to record it later.
+#[derive(Debug, Clone)]
+struct Unrecorded {
+    /// As the hand-over read it, shared so a pass doesn't copy its raw
+    /// MIME (#1999 self-review).
+    message: std::sync::Arc<OutboxMessage>,
+    rejected: Vec<String>,
+    /// The hand-over time, kept from the first attempt.
+    at: i64,
+}
+
+/// The holds this process couldn't record (#1978), by database and id, as
+/// [`IN_FLIGHT`]. Left `sending` and undecided, they look like a hand-over
+/// a stopped app cut off, which recovery gives to the device: it would send
+/// the message on top of the server's copy. So they count as in flight for
+/// recovery, [`decide_scheduled`] tries to record them on every pass, and
+/// [`status`] counts them as held so the sender comes back for that within
+/// [`outbox::HOLD_RECHECK_SECS`]. Lost with the process: a new one's
+/// recovery gives them to the device, at most one extra copy (#1940).
+static UNRECORDED: Mutex<BTreeMap<(String, i64), Unrecorded>> = Mutex::new(BTreeMap::new());
+
+fn unrecorded_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), Unrecorded>> {
+    UNRECORDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn is_unrecorded(scope: &str, id: OutboxId) -> bool {
+    unrecorded_set().contains_key(&(scope.to_owned(), id.0))
+}
+
 /// Whether this process is sending message `id` of the database `scope`
-/// right now.
+/// right now, or holds a record of its hand-over it couldn't write yet
+/// (#1978): either way recovery leaves it alone.
 fn is_in_flight(scope: &str, id: OutboxId) -> bool {
+    // Each set's guard is dropped before the other is taken (#1999 review).
+    let sending = in_flight_set().contains_key(&(scope.to_owned(), id.0));
+    sending || is_unrecorded(scope, id)
+}
+
+/// Whether this process is sending message `id` right now (not counting
+/// unrecorded holds).
+fn is_sending_now(scope: &str, id: OutboxId) -> bool {
     in_flight_set().contains_key(&(scope.to_owned(), id.0))
 }
 
@@ -459,8 +502,11 @@ pub struct OutboxStatus {
     /// of what went out rather than wait for the held ones.
     pub held: u32,
     /// When to look again (Unix seconds), if anything is left: when the
-    /// next queued message is due, or a few minutes from now when one left
-    /// `sending` is to be checked again, whichever comes first.
+    /// next queued message is due, a few minutes from now when one left
+    /// `sending` is to be checked again, or when the server is to be asked
+    /// again to hold scheduled messages a try couldn't decide (#1973: 5
+    /// minutes, doubling to an hour, never past their time), whichever
+    /// comes first.
     pub next_attempt_at: Option<i64>,
 }
 
@@ -479,8 +525,10 @@ fn purge_deleted(db_path: &str) {
 /// scheduled message whose time has passed goes to the device and out in
 /// this same pass. Core leaves them undecided while the account is signed
 /// out for sending (#766) or the server can't be reached. Each hand-over is
-/// marked in flight (#1940), so recovery leaves it alone. Its own function
-/// so the `Store` is dropped before the due loop opens one per message.
+/// marked in flight (#1940), so recovery leaves it alone. A hold the server
+/// accepted but the store couldn't record (#1978) is kept in [`UNRECORDED`]
+/// and recorded first on a later pass. Its own function so the `Store` is
+/// dropped before the due loop opens one per message.
 async fn decide_scheduled(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -489,10 +537,79 @@ async fn decide_scheduled(
 ) -> Result<(), mailcrane_store::StoreError> {
     let store = Store::open(db_path)?;
     let scope = Store::scope_of(db_path);
-    outbox::decide_scheduled_marking(&store, secrets, account, options, now(), &|id| {
-        InFlight::mark(&scope, id)
-    })
+    record_unrecorded(&store, &scope);
+    outbox::decide_scheduled_marking(
+        &store,
+        secrets,
+        account,
+        options,
+        now(),
+        &|id| InFlight::mark(&scope, id),
+        &|message, rejected, at| {
+            unrecorded_set().insert(
+                (scope.clone(), message.id.0),
+                Unrecorded {
+                    message: std::sync::Arc::new(message.clone()),
+                    rejected: rejected.to_vec(),
+                    at,
+                },
+            );
+        },
+    )
     .await
+}
+
+/// Tries again to record the holds this process couldn't record, for every
+/// account in `scope` (#1978). Each is forgotten once recorded, or once its
+/// message has moved on (deleted, or changed meanwhile: nothing is written
+/// then, and that is logged). At the first that fails again, it and the
+/// rest are kept for the next pass. Not capped: forgetting one would let
+/// recovery send it a second time, so it is tried on each pass for the life
+/// of the process, and each failure is logged with its kind (#1999 review).
+fn record_unrecorded(store: &Store, scope: &str) {
+    let waiting: Vec<(i64, Unrecorded)> = unrecorded_set()
+        .iter()
+        // Every account's, not only the one being sent: a removed
+        // account's entries are then forgotten (its message is gone).
+        .filter(|((s, _), _)| s == scope)
+        .map(|((_, id), u)| (*id, u.clone()))
+        .collect();
+    for (id, hold) in waiting {
+        match outbox::record_held(store, &hold.message, &hold.rejected, hold.at) {
+            Ok(recorded) => {
+                if !recorded {
+                    tracing::warn!(
+                        account = hold.message.account_id.0,
+                        "a hold the server accepted found its message moved on"
+                    );
+                }
+                unrecorded_set().remove(&(scope.to_owned(), id));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    account = hold.message.account_id.0,
+                    kind = store_error_kind(&error),
+                    "still couldn't record a hold the server accepted"
+                );
+                // The store is failing: the rest would wait out the same
+                // error (#1999 self-review). Tried on the next pass.
+                break;
+            }
+        }
+    }
+}
+
+/// A fixed name for a store error's kind, for logs: never its text, which
+/// may quote stored values.
+fn store_error_kind(error: &mailcrane_store::StoreError) -> &'static str {
+    use mailcrane_store::StoreError;
+    match error {
+        StoreError::DiskFull => "disk full",
+        StoreError::Sqlite(_) => "sqlite",
+        StoreError::Corrupt { .. } => "corrupt",
+        StoreError::Invalid { .. } => "invalid",
+        _ => "other",
+    }
 }
 
 fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {
@@ -518,7 +635,9 @@ fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure
         store.account_protocol(account),
         Ok(Some(mailcrane_store::Protocol::Imap))
     ) && !store.is_local_account(account).unwrap_or(false);
-    let in_flight = |id| !checked || is_in_flight(scope, id);
+    // A hold this process couldn't record (#1978) counts as held, whatever
+    // the protocol: the next pass records it.
+    let in_flight = |id| !is_unrecorded(scope, id) && (!checked || is_sending_now(scope, id));
     let pending = outbox::status(&store, account, now(), &in_flight)
         .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {

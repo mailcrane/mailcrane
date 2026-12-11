@@ -1,17 +1,31 @@
 package app.mailcrane.ui.conversation
 
+import android.net.Uri
+import android.text.format.DateFormat
+import androidx.activity.compose.LocalActivity
+import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
@@ -20,33 +34,58 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.AttachmentInfo
+import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderSummary
+import app.mailcrane.core.InlinePart
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.MailcraneTopBar
@@ -57,18 +96,35 @@ import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
+import app.mailcrane.ui.message.DeleteThisForGoodDialog
+import app.mailcrane.ui.message.GONE_KINDS
+import app.mailcrane.ui.message.LinkPreviewDialog
+import app.mailcrane.ui.message.MessageBodyContent
+import app.mailcrane.ui.message.MessageEffect
+import app.mailcrane.ui.message.MessageState
+import app.mailcrane.ui.message.MessageViewModel
 import app.mailcrane.ui.message.MoveDialog
+import app.mailcrane.ui.message.actionRefusalText
+import app.mailcrane.ui.message.openAttachment
+import app.mailcrane.ui.message.openLink
+import app.mailcrane.ui.message.quoteHeader
+import app.mailcrane.ui.message.rememberAttachmentHandlers
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.RowDateStyle
+import app.mailcrane.ui.messagelist.SWIPE_REMOVE_TIMEOUT_MS
 import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.SwipeableRow
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.ui.messagelist.currentBar
 import app.mailcrane.ui.messagelist.currentMinute
 import app.mailcrane.ui.messagelist.errorText
+import app.mailcrane.ui.messagelist.formatConversationDate
 import app.mailcrane.ui.messagelist.runSwipeAction
+import app.mailcrane.ui.messagelist.senderLabel
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.swipeA11yLabel
 import app.mailcrane.ui.messagelist.swipeActions
@@ -77,7 +133,10 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -88,6 +147,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.time.ZonedDateTime
+import java.util.Locale
 import app.mailcrane.ui.components.undoTimeLeft as timeLeftOf
 
 /** The messages of one conversation, oldest first, across folders (M4-02). */
@@ -169,6 +230,58 @@ class ConversationViewModel
          */
         val handedOffers: StateFlow<HandedUndo?> = handOff.pending
 
+        private val _expanded = MutableStateFlow<Set<Long>>(emptySet())
+
+        /**
+         * The messages shown with their body (#1383): at the first read, the newest and the unread; then each new
+         * one that is unread or the newest, and whatever the user expands. An id is never dropped by a reload, so
+         * a message archived while expanded comes back expanded after an Undo.
+         */
+        val expanded: StateFlow<Set<Long>> = _expanded.asStateFlow()
+
+        private val _revealedFolds = MutableStateFlow<Set<Long>>(emptySet())
+
+        /** The folds opened into their rows (#1383), by the ids of every message in each. */
+        val revealedFolds: StateFlow<Set<Long>> = _revealedFolds.asStateFlow()
+
+        // Whether a read has set the messages expanded at open (#1383).
+        private var expandedAtOpen = false
+
+        private val _confirmForGood = MutableStateFlow<MessageSummary?>(null)
+
+        /**
+         * A Delete that would delete [MessageSummary] for good (it is in Trash), waiting for the user's yes (#1383,
+         * as in the reader, #1068); null when nothing is asked. Nothing is deleted until [confirmDeleteForGood].
+         */
+        val confirmForGood: StateFlow<MessageSummary?> = _confirmForGood.asStateFlow()
+
+        // The messages a card's Archive or Delete is running for (#1383): a second tap on a message already leaving
+        // does nothing, as in the reader (#1040 review). A Delete for good keeps it through its question and the
+        // confirmed delete (#1383 review), so it is never asked about or deleted twice.
+        private val acting = HashSet<Long>()
+
+        private val _held = MutableStateFlow<Set<Long>>(emptySet())
+
+        /**
+         * The messages whose row stays swiped away (#1383 review): from the start of an Archive or Delete, through a
+         * "Delete for good?" question and the confirmed delete, and for [SWIPE_REMOVE_TIMEOUT_MS] after it applied,
+         * while the next read drops the row. A refusal, a No or a close lets it go at once, so the row comes back.
+         */
+        val held: StateFlow<Set<Long>> = _held.asStateFlow()
+
+        // Main thread only: the copy (id, folder) each expanded card followed its message to after a move (#748), by
+        // the original's id, so a swipe on its header acts on the copy, as the card's buttons do (#1383 review).
+        private val follows = HashMap<Long, Pair<Long, Long>>()
+
+        // Main thread only: the rows each held message keeps away, by its id: its own and, for a copy a card followed
+        // it to, the original's row the swipe was on. Each hold has its own number: a second action on the same message
+        // while the first one's row waits to drop is never let go by the first (#1612 self-review).
+        private val holds = HashMap<Long, Pair<Set<Long>, Long>>()
+        private var holdNumber = 0L
+
+        // Main thread only: the expanded cards composed now. A rotation keeps them, so it never reads them again.
+        private val cardsOn = HashSet<Long>()
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -181,8 +294,20 @@ class ConversationViewModel
         /** What is left of [offer]'s Undo window now, on the monotonic clock; 0 when it has passed (#656). */
         fun undoTimeLeft(offer: UndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
 
-        /** The screen is (again) on show: swipes completing now offer Undo here. */
+        /**
+         * The screen is (again) on show: swipes completing now offer Undo here. After a close, the conversation opens
+         * as on its first time (#1383 review): read again, with the newest and every unread message expanded and no
+         * fold opened. Back from a message opened over it, nothing closed, so what the user expanded stays.
+         */
         fun shown() {
+            if (closed) {
+                expandedAtOpen = false
+                _revealedFolds.value = emptySet()
+                // Nothing shown until that read: the screen opens at its first expanded message.
+                _messages.value = null
+                _loadFailed.value = false
+                reload()
+            }
             closed = false
         }
 
@@ -193,6 +318,8 @@ class ConversationViewModel
          */
         fun close() {
             closed = true
+            // The question goes with the screen: it never pops up at a later open (#1383, as #1088 in the reader).
+            cancelDeleteForGood()
             val left = _undo.value
             left.offer?.let { offer ->
                 if (undoTimeLeft(offer) > 0) handOff.handToList(offer, left.offerAccount)
@@ -237,12 +364,17 @@ class ConversationViewModel
          * Archive leaves a message that is already archived alone and says so (#571).
          */
         fun swipe(
-            message: MessageSummary,
+            swiped: MessageSummary,
             action: SwipeAction,
         ) {
+            // The copy its card followed it to, if any (#1383 review): the original is gone.
+            val message = follows[swiped.id]?.let { (id, folder) -> swiped.copy(id = id, folderId = folder) } ?: swiped
             when (action) {
                 SwipeAction.MOVE -> startMove(message)
-                SwipeAction.ARCHIVE -> archive(message)
+                // Through [acting], as the card's Archive and Delete: one action at a time per message.
+                SwipeAction.ARCHIVE -> archiveInline(message)
+                // Asks first for a message in Trash, as the reader and the list do (#1383, rule 72).
+                SwipeAction.DELETE -> deleteInline(message)
                 else -> {
                     val (coreAction, undoable) = swipeCoreAction(message, action) ?: return
                     run(message.id, message.accountId, coreAction, undoable, action)
@@ -268,14 +400,203 @@ class ConversationViewModel
         }
 
         // Already in Archive (or Gmail's All Mail) is the core's to say (#579): runSwipeAction shows it.
-        private fun archive(message: MessageSummary) =
-            run(
-                message.id,
-                message.accountId,
-                MessageAction.Archive,
-                undoable = true,
-                swipe = SwipeAction.ARCHIVE,
-            )
+        // Its row is held while it runs (#1383 review). The result is the core's call, not the wait after it.
+        private fun archive(message: MessageSummary): Deferred<Boolean> {
+            val held = hold(message.id)
+            val archived =
+                run(
+                    message.id,
+                    message.accountId,
+                    MessageAction.Archive,
+                    undoable = true,
+                    swipe = SwipeAction.ARCHIVE,
+                )
+            viewModelScope.launch { letGo(message.id, archived.await(), held) }
+            return archived
+        }
+
+        /** [id]'s card is composed: true when it wasn't already, so a card back after leaving reads again. */
+        fun cardOn(id: Long): Boolean = cardsOn.add(id)
+
+        /** [id]'s card left the screen for good (scrolled away, collapsed, closed), not for a rotation. */
+        fun cardOff(id: Long) {
+            cardsOn -= id
+        }
+
+        /** Holds [id]'s rows away; returns this hold's number, for [letGo]. */
+        private fun hold(id: Long): Long {
+            val rows = follows.filterValues { (copy, _) -> copy == id }.keys + id
+            val number = ++holdNumber
+            holds[id] = rows to number
+            _held.update { it + rows }
+            return number
+        }
+
+        /** Gives back [id]'s rows, if its hold is still [number] (any hold when null). */
+        private fun release(
+            id: Long,
+            number: Long? = null,
+        ) {
+            val (rows, current) = holds[id] ?: return
+            if (number != null && number != current) return
+            holds.remove(id)
+            _held.update { it - rows }
+        }
+
+        /**
+         * The action on [id] is over: its row comes back now if nothing [applied], else once the next read has had
+         * [SWIPE_REMOVE_TIMEOUT_MS] to drop it, as the list does for a delete for good (#882 review).
+         */
+        private suspend fun letGo(
+            id: Long,
+            applied: Boolean,
+            // The hold this action took: by default the one [id] has now, taken before the wait.
+            held: Long? = holds[id]?.second,
+        ) {
+            if (applied) delay(SWIPE_REMOVE_TIMEOUT_MS)
+            release(id, held ?: return)
+        }
+
+        /**
+         * Expands [id], or collapses it when it's expanded (#1383). A message the user collapsed never folds away
+         * under their finger: it counts as revealed.
+         */
+        fun toggle(id: Long) {
+            if (id in _expanded.value) _revealedFolds.update { it + id }
+            _expanded.update { if (id in it) it - id else it + id }
+        }
+
+        /**
+         * Opens a fold into its rows (#1383). Kept by every message in it, not by the fold's first one, so an expand
+         * or collapse that changes where the runs start never folds rows the user opened.
+         */
+        fun revealFold(ids: Collection<Long>) = _revealedFolds.update { it + ids }
+
+        /**
+         * An expanded message's card followed [from] to the copy [to], in [folder], after a move (#748): the copy stays
+         * expanded when the next read lists it, although it's read and not the newest, and a swipe on the original's
+         * row acts on the copy (#1383 review).
+         */
+        fun followed(
+            from: Long,
+            to: Long,
+            folder: Long,
+        ) {
+            _expanded.update { it + to }
+            seen += to
+            follows[from] = to to folder
+        }
+
+        /** Archive on an expanded message (#1383): the swipe's path, so the Undo is this conversation's. */
+        fun archiveInline(message: MessageSummary) {
+            if (!acting.add(message.id)) return
+            archive(message).invokeOnCompletion { acting -= message.id }
+        }
+
+        /** Move on an expanded message (#1383): the Move swipe's folder picker. */
+        fun moveInline(message: MessageSummary) = startMove(message)
+
+        /**
+         * Delete on an expanded message or by a swipe (#1383). The core is asked first whether it would be for good,
+         * as the reader does (#1068): a conversation spans folders, so one of its messages may be in Trash, where
+         * nothing could undo it. That one waits in [confirmForGood]; any other is deleted with Undo.
+         */
+        fun deleteInline(message: MessageSummary) {
+            // Already leaving: its row is held while that runs (#1383 review), so a second swipe hangs on nothing.
+            if (!acting.add(message.id)) return
+            hold(message.id)
+            _undo.update { it.copy(inFlight = it.inFlight + 1) }
+            var asked = false
+            viewModelScope
+                .launch {
+                    val forGood = deletesForGood(message)
+                    _undo.update { it.copy(inFlight = it.inFlight - 1) }
+                    when {
+                        forGood == null -> {
+                            notApplied(message)
+                            letGo(message.id, applied = false)
+                        }
+                        // Closed while the core was asked: nothing deleted, and no question at a later open (#1088).
+                        forGood && closed -> letGo(message.id, applied = false)
+                        // Still acting and held: the question and then the confirmed delete let go (#1383 review).
+                        forGood -> {
+                            asked = true
+                            // One question at a time: an older one still open counts as a No.
+                            cancelDeleteForGood()
+                            _confirmForGood.value = message
+                        }
+                        // Runs even once closed: its Undo reaches the list (#815).
+                        else -> {
+                            val applied =
+                                run(
+                                    message.id,
+                                    message.accountId,
+                                    MessageAction.Delete,
+                                    undoable = true,
+                                    SwipeAction.DELETE,
+                                ).await()
+                            acting -= message.id
+                            letGo(message.id, applied)
+                        }
+                    }
+                }.invokeOnCompletion { if (!asked) acting -= message.id }
+        }
+
+        /** The core couldn't say: on the screen, or on the list once closed, as for a refused swipe (#815). */
+        private fun notApplied(message: MessageSummary) {
+            if (closed) {
+                handOff.notice(R.string.action_not_applied, message.accountId, clock.now())
+            } else {
+                notices.post(R.string.action_not_applied)
+            }
+        }
+
+        /** Whether deleting [message] now would be for good (it's in Trash), or null if the core couldn't say. */
+        private suspend fun deletesForGood(message: MessageSummary): Boolean? =
+            try {
+                core.countDeletedForGood(BulkSelection(listOf(message.id), message.folderId, emptyList())) > 0
+            } catch (_: ActionFailure) {
+                null
+            }
+
+        /**
+         * The user confirmed "Delete this message for good?" (#1383). Asked again first, as the reader does (#1088
+         * self-review): one a sync moved out of Trash meanwhile is deleted with Undo.
+         */
+        fun confirmDeleteForGood() {
+            val message = _confirmForGood.value ?: return
+            // The question closes; the message stays acting and its row held until the delete is over (#1383 review).
+            _confirmForGood.value = null
+            _undo.update { it.copy(inFlight = it.inFlight + 1) }
+            viewModelScope
+                .launch {
+                    val forGood = deletesForGood(message)
+                    _undo.update { it.copy(inFlight = it.inFlight - 1) }
+                    val applied =
+                        if (forGood == null) {
+                            notApplied(message)
+                            false
+                        } else {
+                            run(
+                                message.id,
+                                message.accountId,
+                                MessageAction.Delete,
+                                undoable = !forGood,
+                                SwipeAction.DELETE,
+                            ).await()
+                        }
+                    acting -= message.id
+                    letGo(message.id, applied)
+                }.invokeOnCompletion { acting -= message.id }
+        }
+
+        /** "Delete this message for good?" was dismissed: the message stays, and its row comes back (#1383). */
+        fun cancelDeleteForGood() {
+            val message = _confirmForGood.value ?: return
+            _confirmForGood.value = null
+            acting -= message.id
+            release(message.id)
+        }
 
         /** The Move swipe, once a folder is picked. */
         fun move(folderId: Long) {
@@ -314,32 +635,60 @@ class ConversationViewModel
             action: MessageAction,
             undoable: Boolean,
             swipe: SwipeAction,
-        ) {
+        ): Deferred<Boolean> {
             _undo.update { it.copy(inFlight = it.inFlight + 1) }
+            // Whether the core applied it. A launch, not an async: a failure no caller awaits still surfaces.
+            val applied = CompletableDeferred<Boolean>()
             viewModelScope.launch {
-                // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
-                val offeredAt = clock.now()
-                val refused = runSwipeAction(core, messageId, action, undoable)
-                if (closed) {
-                    // The screen has gone: the list hears about it, within the Undo window only (#815).
-                    _undo.update { it.copy(inFlight = it.inFlight - 1) }
-                    if (refused != null) {
-                        handOff.notice(refused, accountId, clock.now())
-                    } else if (undoable) {
-                        val offer = UndoOffer(messageId, swipe, offeredAt)
-                        if (undoTimeLeft(offer) > 0) handOff.handToList(offer, accountId)
-                    }
-                    return@launch
+                // Whatever ends it (a throw, a cancel), its caller hears "not applied", so it stops acting and lets
+                // its row go (#1612 self-review); a no-op once completed.
+                try {
+                    applied.complete(runAction(messageId, accountId, action, undoable, swipe))
+                } finally {
+                    applied.complete(false)
                 }
-                _undo.update {
-                    it.copy(
-                        inFlight = it.inFlight - 1,
-                        offer = if (refused == null && undoable) UndoOffer(messageId, swipe, offeredAt) else it.offer,
-                        offerAccount = if (refused == null && undoable) accountId else it.offerAccount,
-                    )
-                }
-                if (refused != null) notices.post(refused)
             }
+            return applied
+        }
+
+        /** Runs [run]'s action: whether the core applied it. */
+        private suspend fun runAction(
+            messageId: Long,
+            accountId: Long,
+            action: MessageAction,
+            undoable: Boolean,
+            swipe: SwipeAction,
+        ): Boolean {
+            // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
+            val offeredAt = clock.now()
+            val refused =
+                try {
+                    runSwipeAction(core, messageId, action, undoable)
+                } catch (e: Throwable) {
+                    // A cancel or an unexpected failure: nothing waits for the core any more (#1612 review).
+                    _undo.update { it.copy(inFlight = it.inFlight - 1) }
+                    throw e
+                }
+            if (closed) {
+                // The screen has gone: the list hears about it, within the Undo window only (#815).
+                _undo.update { it.copy(inFlight = it.inFlight - 1) }
+                if (refused != null) {
+                    handOff.notice(refused, accountId, clock.now())
+                } else if (undoable) {
+                    val offer = UndoOffer(messageId, swipe, offeredAt)
+                    if (undoTimeLeft(offer) > 0) handOff.handToList(offer, accountId)
+                }
+                return refused == null
+            }
+            _undo.update {
+                it.copy(
+                    inFlight = it.inFlight - 1,
+                    offer = if (refused == null && undoable) UndoOffer(messageId, swipe, offeredAt) else it.offer,
+                    offerAccount = if (refused == null && undoable) accountId else it.offerAccount,
+                )
+            }
+            if (refused != null) notices.post(refused)
+            return refused == null
         }
 
         /**
@@ -350,7 +699,18 @@ class ConversationViewModel
         private suspend fun load() {
             try {
                 val read = core.listThreadMessages(threadId)
+                // Before the messages, so the screen never shows them with nothing expanded (#1383).
+                if (!expandedAtOpen) {
+                    expandedAtOpen = true
+                    _expanded.value = initialExpanded(read)
+                } else {
+                    val newest = read.lastOrNull()?.id
+                    val arrived = read.filter { it.id !in seen && (!it.isSeen || it.id == newest) }
+                    if (arrived.isNotEmpty()) _expanded.update { it + arrived.map { m -> m.id } }
+                }
                 read.forEach { seen += it.id }
+                // A follow matters while the original's row is listed; once a read drops it, nothing can swipe it.
+                follows.keys.retainAll(read.mapTo(HashSet()) { it.id })
                 _messages.value = read
                 _loadFailed.value = false
             } catch (e: SyncFailure) {
@@ -388,7 +748,10 @@ fun ConversationScreen(
     threadId: Long,
     title: String,
     onBack: () -> Unit,
+    /** Opens message [Long] in the full reader: "Open message" on an expanded message (#1383). */
     onOpenMessage: (Long) -> Unit,
+    /** Reply, Reply all or Forward on an expanded message (#1383), as the reader builds it. */
+    onReply: (ReplyRequest) -> Unit = {},
     /** The message ids shown, in order, for "After deleting or moving" (M4-15). */
     onShownMessages: (List<Long>) -> Unit = {},
     /**
@@ -405,6 +768,11 @@ fun ConversationScreen(
             key = "thread-$threadId",
             creationCallback = { factory -> factory.create(threadId) },
         ),
+    /**
+     * What an expanded message shows under its header (#1383). Null for its body and actions from its own
+     * [MessageViewModel]; tests, which have no Hilt, put something else there.
+     */
+    expandedBody: (@Composable ExpandedCardScope.(MessageSummary) -> Unit)? = null,
 ) {
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val list = messages
@@ -446,23 +814,58 @@ fun ConversationScreen(
         viewModel.handedOffers.collect { handed -> if (handed != null) viewModel.takeHanded(handed) }
     }
     val isClosing by rememberUpdatedState(closing)
+    val screenActivity = LocalActivity.current
     DisposableEffect(viewModel) {
         viewModel.shown()
-        onDispose { if (isClosing()) viewModel.close() }
+        // A rotation or theme change is no close: the expanded cards, folds and scroll stay (#1383 QA).
+        onDispose { if (isClosing() && screenActivity?.isChangingConfigurations != true) viewModel.close() }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { (_, folders) ->
         MoveDialog(folders = folders, onPick = viewModel::move, onDismiss = viewModel::cancelMove)
     }
+    // A Delete of a message in Trash asks first (#1383, as the reader does, #1068).
+    val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
+    if (confirmForGood != null) {
+        DeleteThisForGoodDialog(onConfirm = viewModel::confirmDeleteForGood, onDismiss = viewModel::cancelDeleteForGood)
+    }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
     val loadFailed by viewModel.loadFailed.collectAsStateWithLifecycle()
+    val expanded by viewModel.expanded.collectAsStateWithLifecycle()
+    val revealedFolds by viewModel.revealedFolds.collectAsStateWithLifecycle()
+    val held by viewModel.held.collectAsStateWithLifecycle()
+    // The cards' view models live as long as this opening of the conversation, not the Activity (#1383 review):
+    // cleared when it leaves (closed, or covered by a message in one pane), kept across a rotation. Keyed by the
+    // conversation, so another one never shares them. Tests have no store and put their own body in.
+    val cards =
+        if (expandedBody == null && LocalViewModelStoreOwner.current != null) {
+            key(threadId) { rememberViewModelStoreOwner() }
+        } else {
+            null
+        }
+    val body: @Composable ExpandedCardScope.(MessageSummary) -> Unit =
+        expandedBody ?: { message ->
+            ExpandedMessageBody(
+                message = message,
+                shown = this.shown,
+                snackbar = snackbar,
+                onReply = onReply,
+                onOpenMessage = onOpenMessage,
+                conversation = viewModel,
+                store = cards ?: checkNotNull(LocalViewModelStoreOwner.current),
+            )
+        }
     ConversationContent(
         title = title,
         messages = list,
         loadFailed = loadFailed,
         onRetry = viewModel::retryLoad,
         onBack = onBack,
-        onOpenMessage = onOpenMessage,
+        expanded = expanded,
+        revealedFolds = revealedFolds,
+        onToggle = viewModel::toggle,
+        onRevealFold = viewModel::revealFold,
+        expandedBody = body,
         // No swipe until the settings are read (#696).
         swipe =
             SwipeHandlers(
@@ -470,6 +873,7 @@ fun ConversationScreen(
                 left = swipes?.second ?: SwipeAction.NONE,
                 onSwipe = viewModel::swipe,
             ),
+        held = held,
         snackbar = snackbar,
         onUndoTapped = { if (it is UndoOffer) viewModel.undoOnce(it) },
         openMessageIds = openMessageIds,
@@ -482,9 +886,23 @@ fun ConversationContent(
     title: String,
     messages: List<MessageSummary>?,
     onBack: () -> Unit,
-    onOpenMessage: (Long) -> Unit,
+    /** The messages shown with their body (#1383); the others are collapsed rows or folds. */
+    expanded: Set<Long> = emptySet(),
+    /** The messages whose fold was opened, or that the user collapsed: never folded (#1383). */
+    revealedFolds: Set<Long> = emptySet(),
+    /** A tap on a collapsed row or an expanded header (#1383). */
+    onToggle: (Long) -> Unit = {},
+    /** A tap on a fold, with the messages in it (#1383). */
+    onRevealFold: (List<Long>) -> Unit = {},
+    /** An expanded message's body and actions, under its header (#1383). */
+    expandedBody: @Composable ExpandedCardScope.(MessageSummary) -> Unit = {},
     /** Swipes on the messages, as in the list (#552). */
     swipe: SwipeHandlers = SwipeHandlers(),
+    /**
+     * The messages whose row stays swiped away: an Archive or Delete still running, a "Delete for good?" question
+     * open, or a confirmed delete not yet dropped by the next read (#1383 review).
+     */
+    held: Set<Long> = emptySet(),
     snackbar: SnackbarHostState = remember { SnackbarHostState() },
     /** An Undo tapped, told at the click so a rotation in the same frame can't lose it (#1135). */
     onUndoTapped: (offer: Any) -> Unit = {},
@@ -496,6 +914,7 @@ fun ConversationContent(
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
+    val holding by rememberUpdatedState(held)
     Scaffold(
         snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
@@ -525,31 +944,68 @@ fun ConversationContent(
             }
             return@Scaffold
         }
+        val rows = remember(messages, expanded, revealedFolds) { conversationItems(messages, expanded, revealedFolds) }
+        // Opens at the first expanded message: the newest, or the first unread (#1383). Saved, so a rotation keeps
+        // where the user scrolled to.
+        val listState =
+            rememberSaveable(saver = LazyListState.Saver) {
+                LazyListState(rows.indexOfFirst { it is ConversationItem.Expanded }.coerceAtLeast(0))
+            }
+        // The items on screen enough to count as seen (#1383 review): never one only prefetched below the screen, or
+        // whose header alone peeks in.
+        val onScreen by remember(listState) {
+            derivedStateOf {
+                val info = listState.layoutInfo
+                info.visibleItemsInfo
+                    .filter { shownEnough(it.offset, it.size, info.viewportStartOffset, info.viewportEndOffset) }
+                    .mapTo(HashSet()) { it.key }
+            }
+        }
+        // TalkBack's swipe actions go on the row's own node (#1459), passed to [content] as a modifier.
+        val swipeRow = @Composable { message: MessageSummary, content: @Composable (Modifier) -> Unit ->
+            SwipeableRow(
+                right = swipe.right,
+                left = swipe.left,
+                a11yLabel = { swipeA11yLabel(it, message) },
+                onSwipe = { swipe.onSwipe(message, it) },
+                removesRow = ::conversationSwipeRemovesRow,
+                keepAway = { message.id in holding },
+            ) { actions -> content(Modifier.swipeActions(actions)) }
+        }
         LazyColumn(
             Modifier.fillMaxSize().padding(padding).testTag("conversation"),
+            state = listState,
             flingBehavior = tapThroughFling(),
         ) {
-            items(messages, key = { it.id }) { message ->
+            items(rows, key = { it.key }, contentType = { it::class }) { item ->
                 // A message that leaves the conversation (moved to Spam or Trash, archived) goes smoothly, and
                 // the rows below close the gap, as in the list (#579, #341).
                 Column(Modifier.animateItem()) {
-                    SwipeableRow(
-                        right = swipe.right,
-                        left = swipe.left,
-                        a11yLabel = { swipeA11yLabel(it, message) },
-                        onSwipe = { swipe.onSwipe(message, it) },
-                        removesRow = ::conversationSwipeRemovesRow,
-                    ) { actions ->
-                        MessageRow(
-                            message = message,
-                            now = now,
-                            locale = locale,
-                            modifier = Modifier.clickable { onOpenMessage(message.id) }.swipeActions(actions),
-                            showAccount = false,
-                            // Inside a conversation each message shows its time too (#399).
-                            dateStyle = RowDateStyle.CONVERSATION,
-                            current = message.id in openMessageIds,
-                        )
+                    when (item) {
+                        is ConversationItem.Collapsed ->
+                            swipeRow(item.message) { actions ->
+                                CollapsedRow(
+                                    item.message,
+                                    now,
+                                    locale,
+                                    actions,
+                                    current = item.message.id in openMessageIds,
+                                ) { onToggle(item.message.id) }
+                            }
+                        is ConversationItem.Expanded -> {
+                            // Only the header swipes: the body's wide HTML scrolls sideways (#1383).
+                            swipeRow(item.message) { actions ->
+                                ExpandedHeader(
+                                    item.message,
+                                    now,
+                                    locale,
+                                    actions,
+                                    current = item.message.id in openMessageIds,
+                                ) { onToggle(item.message.id) }
+                            }
+                            ExpandedCardScope(item.key in onScreen).expandedBody(item.message)
+                        }
+                        is ConversationItem.Fold -> FoldRow(item.count) { onRevealFold(item.ids) }
                     }
                     HorizontalDivider(
                         modifier = Modifier.padding(start = 24.dp),
@@ -560,6 +1016,401 @@ fun ConversationContent(
         }
     }
 }
+
+/** A collapsed message (#1383): its list row, read as "Collapsed", whose tap expands it. */
+@Composable
+private fun CollapsedRow(
+    message: MessageSummary,
+    now: ZonedDateTime,
+    locale: Locale,
+    modifier: Modifier,
+    /** Open in the other pane ("Open message"), marked as the list marks it (#1450). */
+    current: Boolean = false,
+    onExpand: () -> Unit,
+) {
+    val state = stringResource(R.string.conversation_collapsed)
+    MessageRow(
+        message = message,
+        now = now,
+        locale = locale,
+        modifier =
+            modifier
+                .heightIn(min = 48.dp)
+                .clickable(onClickLabel = stringResource(R.string.conversation_expand), onClick = onExpand)
+                .semantics { stateDescription = state }
+                .testTag(COLLAPSED_ROW),
+        showAccount = false,
+        // Inside a conversation each message shows its time too (#399).
+        dateStyle = RowDateStyle.CONVERSATION,
+        current = current,
+    )
+}
+
+/** An expanded message's header (#1383): its sender and time, read as "Expanded", whose tap collapses it. */
+@Composable
+private fun ExpandedHeader(
+    message: MessageSummary,
+    now: ZonedDateTime,
+    locale: Locale,
+    modifier: Modifier,
+    /** Open in the other pane ("Open message"), marked as the list marks its row (#1450). */
+    current: Boolean = false,
+    onCollapse: () -> Unit,
+) {
+    val resources = LocalResources.current
+    val sender = senderLabel(message, resources)
+    val is24Hour = DateFormat.is24HourFormat(LocalContext.current)
+    val time =
+        remember(message.date, now.toLocalDate(), now.zone, locale, is24Hour) {
+            formatConversationDate(message.date, now, locale, is24Hour)
+        }
+    val state = stringResource(R.string.conversation_expanded)
+    Row(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable(onClickLabel = stringResource(R.string.conversation_collapse), onClick = onCollapse)
+                .semantics(mergeDescendants = true) {
+                    stateDescription = state
+                    if (current) selected = true
+                }.then(
+                    if (current) {
+                        Modifier
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .currentBar(MaterialTheme.colorScheme.primary)
+                    } else {
+                        Modifier
+                    },
+                ).padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag(EXPANDED_HEADER),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Wraps at a large font rather than being cut off.
+        Text(
+            text = sender,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+        )
+        if (time.isNotEmpty()) {
+            Text(
+                text = time,
+                modifier = Modifier.padding(start = 8.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** [count] collapsed messages as one row (#1383): "22 earlier messages", whose tap shows them as rows. */
+@Composable
+private fun FoldRow(
+    count: Int,
+    onShow: () -> Unit,
+) {
+    Box(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable(onClickLabel = stringResource(R.string.conversation_show_earlier), onClick = onShow)
+                .padding(horizontal = 24.dp, vertical = 12.dp)
+                .testTag(FOLD_ROW),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(
+            text = pluralStringResource(R.plurals.conversation_earlier_messages, count, count),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+/**
+ * An expanded message's body and actions (#1383), from its own [MessageViewModel], created only once this is
+ * composed, so a body loads only for a message expanded and on screen. Its key is the conversation's, not the
+ * reader's, so the reader opened from here has a view model of its own. It downloads a body not downloaded yet and
+ * follows a moved message (#748), marks read as the setting says, and loads remote images for this message only.
+ * Archive, Delete and Move go through [conversation], so their Undo is the conversation's, and act on the message
+ * shown: the copy, once a move is followed.
+ */
+@Composable
+private fun ExpandedMessageBody(
+    message: MessageSummary,
+    /** Whether enough of the card is on screen to count as seen (#1383 review). */
+    shown: Boolean,
+    snackbar: SnackbarHostState,
+    onReply: (ReplyRequest) -> Unit,
+    onOpenMessage: (Long) -> Unit,
+    conversation: ConversationViewModel,
+    /** The conversation's own view model store, cleared with it (#1383 review). */
+    store: ViewModelStoreOwner,
+) {
+    // Nothing is read, nor marked read "On open", before the card is first on screen enough (#1383 review): a card
+    // the list only prefetched below the screen shows its progress line. Saved, so a rotation shows the body at once.
+    var opened by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(shown) { if (shown) opened = true }
+    // Loading takes the screen's height, so the cards below a loading one are off screen and never count as shown
+    // before it has its real size (#1383 review).
+    val screenHeight = LocalWindowInfo.current.containerSize.height
+    val loadingHeight = with(LocalDensity.current) { screenHeight.toDp() }
+    if (!opened && !shown) {
+        ExpandedMessageCard(state = MessageState.Loading, onRetry = {}, loadingHeight = loadingHeight)
+        return
+    }
+    val viewModel =
+        hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
+            viewModelStoreOwner = store,
+            key = "message-${message.id}",
+            creationCallback = { factory -> factory.create(message.id) },
+        )
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val activity = LocalActivity.current
+    // Back after leaving (scrolled back, expanded again, back from "Open message"), and once on screen enough: read
+    // again as the reader does (#372 QA), which opens the inline images closed below again and marks read a message
+    // marked unread since (#1383 review). Never for a rotation, and the body stays shown meanwhile, so nothing jumps.
+    var back by remember { mutableStateOf(false) }
+    DisposableEffect(viewModel) {
+        back = conversation.cardOn(message.id)
+        onDispose {
+            // Scrolled away, collapsed or closed: a link or file still waiting never opens by itself later, when the
+            // card shows again (#696, #1547). A rotation keeps it.
+            val leaving = activity?.isChangingConfigurations != true
+            viewModel.onHidden(leftForGood = leaving)
+            if (leaving) {
+                viewModel.closeDecryptedAttachments()
+                conversation.cardOff(message.id)
+            }
+        }
+    }
+    LaunchedEffect(back, shown) {
+        if (back && shown) {
+            back = false
+            viewModel.onShown(keepShown = true)
+        }
+    }
+    // "Mark as read: After 2 seconds" (M4-15): counts only while this message is on screen enough and the app is in
+    // front, so collapsing it or scrolling it away sooner keeps it unread. The view model marks it once.
+    val markReadMode by viewModel.markReadMode.collectAsStateWithLifecycle()
+    val ready = state as? MessageState.Ready
+    val readyId = ready?.message?.id
+    val readyFolder = ready?.message?.folderId
+    LaunchedEffect(readyId) {
+        if (readyId != null && readyFolder != null && readyId != message.id) {
+            conversation.followed(message.id, readyId, readyFolder)
+        }
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(readyId, markReadMode, shown) {
+        if (readyId != null && shown && markReadMode == MarkReadMode.AFTER_DELAY) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { viewModel.markReadAfterDelay() }
+        }
+    }
+    CollectPending(viewModel.effects, once = { it.onlyOnce }) { effect ->
+        when (effect) {
+            is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
+            is MessageEffect.ActionRefused ->
+                snackbar.showSnackbar(resources.getString(actionRefusalText(effect.reason)))
+            is MessageEffect.Unsubscribed ->
+                snackbar.showSnackbar(
+                    resources.getString(if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed),
+                )
+            is MessageEffect.OpenAttachment ->
+                if (!openAttachment(context, effect.file, effect.mimeType)) {
+                    snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+                }
+            MessageEffect.AttachmentCantOpen ->
+                snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+            // Unsubscribe, snooze's wake, share, print (#1407), "Always show images" (#555) and the reader's own
+            // actions are the full reader's: nothing here sends them.
+            MessageEffect.Close, is MessageEffect.Left, is MessageEffect.ComposeUnsubscribe,
+            is MessageEffect.OpenUnsubscribePage, is MessageEffect.Share, is MessageEffect.Print,
+            MessageEffect.TrustFailed,
+            -> {}
+        }
+    }
+    val attachments = rememberAttachmentHandlers(viewModel, snackbar)
+    val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
+    linkPreview?.let { preview ->
+        LinkPreviewDialog(
+            preview = preview,
+            onOpen = viewModel::openPreviewedLink,
+            onDismiss = viewModel::dismissLinkPreview,
+        )
+    }
+    // Per message, kept while it scrolls away and across a rotation: the lazy list saves each item's state.
+    var headerExpanded by rememberSaveable { mutableStateOf(false) }
+    var quoteShown by rememberSaveable { mutableStateOf(false) }
+    ExpandedMessageCard(
+        state = state,
+        loadingHeight = loadingHeight,
+        onRetry = viewModel::load,
+        headerExpanded = headerExpanded,
+        onToggleHeader = { headerExpanded = !headerExpanded },
+        quoteShown = quoteShown,
+        onToggleQuote = { quoteShown = !quoteShown },
+        onLoadRemoteImages = viewModel::loadRemoteImages,
+        inlinePart = viewModel::inlinePart,
+        onOpenLink = { viewModel.onLinkTapped(it.toString()) },
+        onUnsnooze = viewModel::unsnooze,
+        onOpenAttachment = attachments.open,
+        onSaveAttachment = attachments.save,
+        actions =
+            CardActions(
+                onReply = { ready, kind ->
+                    onReply(ReplyRequest(ready.message.id, kind, quoteHeader(resources, ready.message, kind)))
+                },
+                // The message shown, which is the copy once a move is followed (#748).
+                onArchive = { ready -> conversation.archiveInline(message.shownAs(ready)) },
+                onDelete = { ready -> conversation.deleteInline(message.shownAs(ready)) },
+                onMove = { ready -> conversation.moveInline(message.shownAs(ready)) },
+                onOpen = { ready -> onOpenMessage(ready.message.id) },
+                // The reader follows it again and offers its folder's Go to (#979).
+                onOpenGone = { onOpenMessage(message.id) },
+            ),
+    )
+}
+
+/** This conversation message as [ready] shows it: the copy where a move was followed to (#748). */
+private fun MessageSummary.shownAs(ready: MessageState.Ready): MessageSummary =
+    copy(id = ready.message.id, folderId = ready.message.folderId)
+
+/** What an expanded message's action row does (#1383), each for the message as shown. */
+internal class CardActions(
+    val onReply: (MessageState.Ready, ReplyKind) -> Unit = { _, _ -> },
+    val onArchive: (MessageState.Ready) -> Unit = {},
+    val onDelete: (MessageState.Ready) -> Unit = {},
+    val onMove: (MessageState.Ready) -> Unit = {},
+    val onOpen: (MessageState.Ready) -> Unit = {},
+    /** "Open message" on a card whose message is gone or moved: the reader says where it went (#979). */
+    val onOpenGone: () -> Unit = {},
+)
+
+/** Where a conversation composes an expanded message's body (#1383). */
+class ExpandedCardScope(
+    /**
+     * Whether enough of the card is on screen to count as seen (#1383 review): half of it, or half the screen for
+     * one taller than that. A card the list only prefetched, or whose header alone peeks in, isn't.
+     */
+    val shown: Boolean,
+)
+
+/**
+ * Whether an item at [offset] of [size] shows enough between [viewportStart] and [viewportEnd] to count as seen
+ * (#1383 review): half of it, or half the viewport for an item taller than the viewport.
+ */
+internal fun shownEnough(
+    offset: Int,
+    size: Int,
+    viewportStart: Int,
+    viewportEnd: Int,
+): Boolean {
+    val visible = minOf(viewportEnd, offset + size) - maxOf(viewportStart, offset)
+    return visible > 0 && visible * 2 >= minOf(size, viewportEnd - viewportStart)
+}
+
+/**
+ * An expanded message under its header (#1383): a progress line while it loads, the error and Try again if it
+ * failed, or the reader's body ([MessageBodyContent], which never scrolls by itself) and the action row.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ExpandedMessageCard(
+    state: MessageState,
+    onRetry: () -> Unit,
+    headerExpanded: Boolean = false,
+    onToggleHeader: () -> Unit = {},
+    quoteShown: Boolean = false,
+    onToggleQuote: () -> Unit = {},
+    onLoadRemoteImages: () -> Unit = {},
+    inlinePart: (String) -> InlinePart? = { null },
+    onOpenLink: (Uri) -> Unit = {},
+    onUnsnooze: () -> Unit = {},
+    onOpenAttachment: (AttachmentInfo) -> Unit = {},
+    onSaveAttachment: (AttachmentInfo) -> Unit = {},
+    actions: CardActions = CardActions(),
+    /** How tall a loading card is: the screen's height in a conversation, so nothing under it counts as shown. */
+    loadingHeight: Dp = 0.dp,
+) {
+    Column(Modifier.fillMaxWidth().testTag(EXPANDED_CARD)) {
+        when (state) {
+            MessageState.Loading ->
+                Box(Modifier.fillMaxWidth().heightIn(min = loadingHeight)) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp))
+                }
+            is MessageState.Failed ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Text(stringResource(errorText(state.kind)))
+                    // Moved or deleted (#748, #979): the reader says where it went and offers Go to. Try again
+                    // stays, as in the reader, since a server hiccup can look the same (#962 review).
+                    if (state.kind in GONE_KINDS) {
+                        TextButton(onClick = actions.onOpenGone) {
+                            Text(stringResource(R.string.conversation_open_message))
+                        }
+                    }
+                    TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+                }
+            is MessageState.Ready -> {
+                MessageBodyContent(
+                    // Unsubscribe is the full reader's (#1383): "Open message" leads there.
+                    state = state.copy(unsubscribe = null),
+                    headerExpanded = headerExpanded,
+                    onToggleHeader = { onToggleHeader() },
+                    quoteShown = quoteShown,
+                    onToggleQuote = { onToggleQuote() },
+                    onLoadRemoteImages = onLoadRemoteImages,
+                    inlinePart = inlinePart,
+                    onOpenLink = onOpenLink,
+                    onUnsubscribe = {},
+                    unsubscribeEmail = null,
+                    unsubscribeSending = false,
+                    onUnsnooze = onUnsnooze,
+                    onOpenAttachment = onOpenAttachment,
+                    onSaveAttachment = onSaveAttachment,
+                )
+                // Wraps onto more lines at a large font, never cut off.
+                FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag(CARD_ACTIONS)) {
+                    CardAction(R.drawable.ic_mc_reply, R.string.message_reply) {
+                        actions.onReply(state, ReplyKind.REPLY)
+                    }
+                    CardAction(R.drawable.ic_mc_reply_all, R.string.message_reply_all) {
+                        actions.onReply(state, ReplyKind.REPLY_ALL)
+                    }
+                    CardAction(R.drawable.ic_mc_forward, R.string.message_forward) {
+                        actions.onReply(state, ReplyKind.FORWARD)
+                    }
+                    CardAction(R.drawable.ic_mc_archive, R.string.message_archive) { actions.onArchive(state) }
+                    CardAction(R.drawable.ic_mc_trash, R.string.message_delete) { actions.onDelete(state) }
+                    CardAction(R.drawable.ic_mc_folder, R.string.message_move) { actions.onMove(state) }
+                    CardAction(R.drawable.ic_mc_mail_open, R.string.conversation_open_message) { actions.onOpen(state) }
+                }
+            }
+        }
+    }
+}
+
+/** One of an expanded message's actions: its icon and label, a 48 dp button. */
+@Composable
+private fun CardAction(
+    @DrawableRes icon: Int,
+    @StringRes label: Int,
+    onClick: () -> Unit,
+) {
+    TextButton(onClick = onClick, modifier = Modifier.heightIn(min = 48.dp)) {
+        Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(18.dp))
+        Text(stringResource(label), modifier = Modifier.padding(start = 8.dp))
+    }
+}
+
+internal const val COLLAPSED_ROW = "conversation-collapsed-row"
+internal const val EXPANDED_HEADER = "conversation-expanded-header"
+internal const val EXPANDED_CARD = "conversation-expanded-card"
+internal const val CARD_ACTIONS = "conversation-card-actions"
+internal const val FOLD_ROW = "conversation-fold-row"
 
 /**
  * Whether swiping [action] takes a message out of the conversation, so its row stays swiped away until the

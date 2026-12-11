@@ -738,10 +738,12 @@ fn left_sending(s: &Setup, subject: &str) -> OutboxId {
     id
 }
 
-/// Whether this process marks nothing of `s`'s database as being sent.
+/// Whether this process marks nothing of `s`'s database as being sent, nor
+/// keeps a hold of it to record (#1978).
 fn nothing_in_flight(s: &Setup) -> bool {
     let scope = Store::scope_of(&s.db_path);
     in_flight_set().keys().all(|(other, _)| *other != scope)
+        && unrecorded_set().keys().all(|(other, _)| *other != scope)
 }
 
 /// #1932: a message held `sending` (the Sent search got no answer, #1924)
@@ -952,4 +954,118 @@ async fn a_jmap_message_left_sending_keeps_no_sender_looping() {
     // An IMAP account's is counted, and checked again.
     left_sending(&s, "IMAP left");
     assert_eq!(status_of(&s).held, 1);
+}
+
+/// #1978: makes the write that records a hold fail `times` times, from a
+/// second connection; each failure uses up one row of `fail_held`.
+fn fail_held_writes(s: &Setup, times: usize) {
+    let db = rusqlite::Connection::open(&s.db_path).expect("db");
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fail_held (n INTEGER);
+         CREATE TRIGGER IF NOT EXISTS fail_held_write BEFORE UPDATE ON outbox
+         WHEN NEW.schedule_mode = 'server' AND EXISTS (SELECT 1 FROM fail_held)
+         BEGIN
+           DELETE FROM fail_held WHERE rowid = (SELECT min(rowid) FROM fail_held);
+           SELECT RAISE(FAIL, 'test');
+         END;",
+    )
+    .expect("trigger");
+    for _ in 0..times {
+        db.execute("INSERT INTO fail_held (n) VALUES (1)", [])
+            .expect("armed");
+    }
+}
+
+/// #1978: a hold the server accepted whose record failed on every try is
+/// kept from recovery (which would give it to the device, and the message
+/// would go out twice), counted as held so the sender comes back soon, and
+/// recorded on the next pass without a second hand-over. Kept per database
+/// and account. Before the fix recovery queued it for the device.
+#[test]
+fn an_unrecorded_hold_is_kept_from_recovery_and_recorded_next_pass() {
+    struct Quiet;
+    impl crate::sync::CoreEventListener for Quiet {
+        fn on_event(&self, _: crate::sync::CoreEvent) {}
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let s = runtime.block_on(setup_with(
+        &[Fault::RejectRecipient("carol@example.com".into())],
+        &[Quirk::FutureRelease],
+    ));
+    let other = runtime.block_on(setup_with(&[], &[Quirk::FutureRelease]));
+    let mut held = draft(&s, "Held");
+    held.cc = vec!["carol@example.com".into()];
+    let id = schedule_message(s.db_path.clone(), held, now() + 3_600).expect("scheduled");
+    let elsewhere = schedule_in(&other, other.account, "Held too", now() + 3_600);
+    fail_held_writes(&s, 3);
+    fail_held_writes(&other, 3);
+    runtime.block_on(pass(&other, other.account));
+    let status = runtime.block_on(pass(&s, s.account));
+    let after = now();
+    assert_eq!(runtime.block_on(s.smtp.sent()).len(), 1, "handed over");
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Pending, OutboxState::Sending)
+    );
+    assert!(status.held >= 1, "counted as held");
+    let at = status.next_attempt_at.expect("a time to look again");
+    assert!(at <= after + outbox::HOLD_RECHECK_SECS, "{at} too late");
+
+    let engine = SyncEngine::new(s.db_path.clone(), std::sync::Arc::new(Quiet));
+    assert_eq!(engine.recover_outbox(s.account), Ok(0));
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Pending, OutboxState::Sending),
+        "not given to the device"
+    );
+
+    // The database works again: the next pass records it, once.
+    let status = runtime.block_on(pass(&s, s.account));
+    let m = stored(&s, id);
+    assert_eq!(
+        (m.schedule_mode, m.state),
+        (ScheduleMode::Server, OutboxState::Sent)
+    );
+    assert_eq!(m.rejected, ["carol@example.com"], "kept from the hand-over");
+    assert_eq!((status.remaining, status.held), (0, 0));
+    assert_eq!(runtime.block_on(s.smtp.sent()).len(), 1, "never twice");
+    assert!(nothing_in_flight(&s), "forgotten once recorded");
+
+    // The other database's hold is its own: still waiting, then recorded
+    // by its own pass.
+    let scope = Store::scope_of(&other.db_path);
+    assert!(is_unrecorded(&scope, OutboxId(elsewhere)));
+    runtime.block_on(pass(&other, other.account));
+    assert_eq!(
+        mode_and_state(&other, elsewhere),
+        (ScheduleMode::Server, OutboxState::Sent)
+    );
+    assert!(!is_unrecorded(&scope, OutboxId(elsewhere)));
+    assert_eq!(runtime.block_on(other.smtp.sent()).len(), 1);
+}
+
+/// #1978: an unrecorded hold whose message was deleted before the retry is
+/// forgotten, and nothing is written.
+#[tokio::test]
+async fn an_unrecorded_hold_whose_message_is_gone_is_forgotten() {
+    let s = setup_with(&[], &[Quirk::FutureRelease]).await;
+    let id = schedule_in(&s, s.account, "Gone", now() + 3_600);
+    fail_held_writes(&s, 3);
+    pass(&s, s.account).await;
+    let scope = Store::scope_of(&s.db_path);
+    assert!(is_unrecorded(&scope, OutboxId(id)));
+    rusqlite::Connection::open(&s.db_path)
+        .expect("db")
+        .execute("DELETE FROM outbox WHERE id = ?1", [id])
+        .expect("deleted");
+    let status = pass(&s, s.account).await;
+    assert!(!is_unrecorded(&scope, OutboxId(id)), "forgotten");
+    assert!(nothing_in_flight(&s));
+    assert_eq!((status.remaining, status.held), (0, 0));
+    assert!(Store::open(&s.db_path)
+        .expect("store")
+        .get_outbox(OutboxId(id))
+        .expect("read")
+        .is_none());
+    assert_eq!(s.smtp.sent().await.len(), 1);
 }

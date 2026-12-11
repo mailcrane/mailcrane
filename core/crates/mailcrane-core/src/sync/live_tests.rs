@@ -677,12 +677,22 @@ async fn a_delivered_message_is_stored_and_announced_by_push() {
         })
         .await;
         events.clear();
+        let idles_before = imap
+            .received_commands()
+            .await
+            .iter()
+            .filter(|c| *c == "IDLE")
+            .count();
         imap.mailbox().deliver("INBOX", raw(4)).await;
         // By push: on the one connection (asserted below), before any poll.
         wait_for(HANG_GUARD, || {
             stored(&store, inbox).len() == 4 && changed(&events, inbox)
         })
         .await;
+        // The row is stored before the sync is over: stop once the loop is
+        // back in IDLE, or the stop comes mid-sync and no DONE is sent
+        // (#1939).
+        wait_for(HANG_GUARD, || idle_count(&imap) > idles_before).await;
     })
     .await;
     let commands = imap.received_commands().await;

@@ -2,6 +2,7 @@ package app.mailcrane.ui.conversation
 
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
@@ -30,6 +31,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -77,6 +79,9 @@ internal class FakeThreadCore : MailboxCore {
         return seen
     }
 
+    /** When set, a swipe's core call throws it: not a refusal the app knows, such as a cancel (#1612). */
+    var swipeThrows: Throwable? = null
+
     /** When set, a swipe's core call waits for it, as a slow one would (#815). */
     var swipeGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
@@ -86,6 +91,7 @@ internal class FakeThreadCore : MailboxCore {
         undoable: Boolean,
     ) {
         swipeGate?.await()
+        swipeThrows?.let { throw it }
         actionFailure?.let { throw it }
         swiped += Triple(messageId, action, undoable)
         if (deleteRemoves && action == MessageAction.Delete) {
@@ -100,6 +106,17 @@ internal class FakeThreadCore : MailboxCore {
     override suspend fun undoAction(messageId: Long): Boolean {
         undoAsked += messageId
         return true
+    }
+
+    /** What [countDeletedForGood] says: 1 for a message in Trash, whose Delete is for good (#1383). */
+    var deletedForGood = 0
+
+    /** When set, the for-good check waits for it, as a slow one would. */
+    var countGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
+    override suspend fun countDeletedForGood(selection: BulkSelection): Int {
+        countGate?.await()
+        return deletedForGood
     }
 
     override suspend fun listFolders(accountId: Long): List<FolderSummary> {
@@ -378,4 +395,379 @@ class ConversationViewModelTest {
         settings.open()
         assertEquals(SwipeAction.DELETE to SwipeAction.ARCHIVE, vm.swipes.value)
     }
+
+    /** #1383: the newest message and every unread one open expanded; the rest are collapsed. */
+    @Test
+    fun theNewestAndTheUnreadOpenExpanded() =
+        runTest {
+            val core =
+                FakeThreadCore().apply {
+                    thread = listOf(threadMessage(1), threadMessage(2).copy(isSeen = false), threadMessage(3))
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals(setOf(2L, 3L), vm.expanded.value)
+        }
+
+    /**
+     * #1383: a later read expands only messages new to it that are unread or the newest. One collapsed by the user
+     * stays collapsed, and none is dropped, so a message an Undo brings back shows as it was.
+     */
+    @Test
+    fun aReloadExpandsOnlyNewUnreadOrNewestMessagesAndDropsNone() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals(setOf(2L), vm.expanded.value)
+            vm.toggle(1)
+            vm.toggle(2)
+            assertEquals(setOf(1L), vm.expanded.value)
+
+            // Message 2 leaves (deleted), then a reply and an unread message arrive, then 2 comes back (Undo).
+            core.thread = listOf(threadMessage(1))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            core.thread =
+                listOf(threadMessage(1), threadMessage(4).copy(isSeen = false), threadMessage(5), threadMessage(6))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals("the unread one and the newest", setOf(1L, 4L, 6L), vm.expanded.value)
+
+            core.thread = listOf(threadMessage(1), threadMessage(2)) + core.thread.drop(1)
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertEquals("2 comes back collapsed, as it was", setOf(1L, 4L, 6L), vm.expanded.value)
+        }
+
+    @Test
+    fun aRevealedFoldAndACollapsedMessageStayRevealed() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.revealFold(listOf(2L, 3L))
+            vm.revealFold(listOf(2L, 3L))
+            assertEquals(setOf(2L, 3L), vm.revealedFolds.value)
+            // Collapsing a message keeps its row: it never folds away under the user's finger.
+            vm.toggle(5)
+            assertEquals(setOf(2L, 3L), vm.revealedFolds.value)
+            vm.toggle(5)
+            assertEquals(setOf(2L, 3L, 5L), vm.revealedFolds.value)
+        }
+
+    /** #1383: a card that followed its message to the copy after a move keeps the copy expanded. */
+    @Test
+    fun aFollowedCopyStaysExpandedWhenTheNextReadListsIt() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.toggle(1)
+            vm.followed(1, 9, INBOX)
+            core.thread = listOf(threadMessage(9), threadMessage(2))
+            core.events.tryEmit(CoreEvent.MessagesChanged(INBOX))
+            assertTrue(9L in vm.expanded.value)
+        }
+
+    /** #1383 self-review: a second tap on Delete while the first is still running deletes once. */
+    @Test
+    fun aDoubleTappedDeleteRunsOnce() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core = FakeThreadCore().apply { swipeGate = gate }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            vm.deleteInline(threadMessage(2))
+            vm.archiveInline(threadMessage(1))
+            vm.archiveInline(threadMessage(1))
+            gate.complete(Unit)
+            assertEquals(
+                listOf(Triple(2L, MessageAction.Delete, true), Triple(1L, MessageAction.Archive, true)),
+                core.swiped,
+            )
+            // Done: a later tap (after an Undo brought it back) acts again.
+            vm.deleteInline(threadMessage(2))
+            assertEquals(3, core.swiped.size)
+        }
+
+    /** #1383 self-review (#1088): closed while the core is asked, the question never shows at a later open. */
+    @Test
+    fun aDeleteForGoodQuestionDoesNotOutliveTheScreen() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core =
+                FakeThreadCore().apply {
+                    deletedForGood = 1
+                    countGate = gate
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            vm.close()
+            gate.complete(Unit)
+            assertNull(vm.confirmForGood.value)
+            assertTrue(core.swiped.isEmpty())
+        }
+
+    /** #1383 self-review (#1088): a message a sync moved out of Trash while asked is deleted with Undo. */
+    @Test
+    fun aConfirmAsksAgainAndOffersUndoWhenNoLongerForGood() =
+        runTest {
+            val core = FakeThreadCore().apply { deletedForGood = 1 }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            core.deletedForGood = 0
+            vm.confirmDeleteForGood()
+            assertEquals(listOf(Triple(2L, MessageAction.Delete, true)), core.swiped)
+            assertEquals(UndoOffer(2, SwipeAction.DELETE, 0), vm.undo.value.offer)
+        }
+
+    /** #1383 (rule 72): a Delete of a message in Trash is for good, so it asks first, swiped or from its card. */
+    @Test
+    fun aDeleteOfAMessageInTrashAsksFirstAndRunsOnlyOnConfirm() =
+        runTest {
+            val core = FakeThreadCore().apply { deletedForGood = 1 }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.swipe(threadMessage(2), SwipeAction.DELETE)
+            assertEquals(2L, vm.confirmForGood.value?.id)
+            assertTrue("nothing deleted before the answer", core.swiped.isEmpty())
+            vm.cancelDeleteForGood()
+            assertNull(vm.confirmForGood.value)
+            assertTrue("a No deletes nothing", core.swiped.isEmpty())
+
+            vm.deleteInline(threadMessage(2))
+            vm.confirmDeleteForGood()
+            assertEquals(listOf(Triple(2L, MessageAction.Delete, false)), core.swiped)
+            assertNull("no Undo for a delete for good", vm.undo.value.offer)
+            assertEquals(0, vm.undo.value.inFlight)
+        }
+
+    @Test
+    fun inlineArchiveAndDeleteOfferTheConversationsUndo() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.archiveInline(threadMessage(1))
+            assertEquals(UndoOffer(1, SwipeAction.ARCHIVE, 0), vm.undo.value.offer)
+            vm.deleteInline(threadMessage(2))
+            assertEquals(UndoOffer(2, SwipeAction.DELETE, 0), vm.undo.value.offer)
+            assertEquals(
+                listOf(Triple(1L, MessageAction.Archive, true), Triple(2L, MessageAction.Delete, true)),
+                core.swiped,
+            )
+            vm.moveInline(threadMessage(2))
+            assertEquals(
+                listOf(ARCHIVE, PROJECTS),
+                vm.moveTargets.value!!
+                    .second
+                    .map { it.id },
+            )
+        }
+
+    /**
+     * #1383 review (2): a conversation opened again opens as on the first time, with the newest and every unread
+     * message expanded, although its view model is kept: one collapsed last time, or marked unread since, expands.
+     */
+    @Test
+    fun aReopenedConversationExpandsTheNewestAndTheUnreadAgain() =
+        runTest {
+            val core =
+                FakeThreadCore().apply {
+                    thread = listOf(threadMessage(1), threadMessage(2).copy(isSeen = false), threadMessage(3))
+                }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.shown()
+            vm.toggle(2)
+            vm.toggle(3)
+            vm.revealFold(listOf(1L))
+            vm.close()
+
+            // Message 1 was marked unread from the list meanwhile.
+            core.thread = listOf(threadMessage(1).copy(isSeen = false), threadMessage(2), threadMessage(3))
+            vm.shown()
+            assertEquals(setOf(1L, 3L), vm.expanded.value)
+            assertTrue("no fold the last visit opened", vm.revealedFolds.value.isEmpty())
+        }
+
+    /**
+     * #1383 review (2): back from a message opened over it (not closed), a conversation keeps what the user
+     * expanded and collapsed.
+     */
+    @Test
+    fun aConversationShownAgainWithoutClosingKeepsItsExpandedMessages() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            vm.shown()
+            vm.toggle(1)
+            vm.toggle(2)
+            vm.shown()
+            assertEquals(setOf(1L), vm.expanded.value)
+        }
+
+    /**
+     * #1383 review (7): while a confirmed Delete for good runs, another Delete of the same message neither asks
+     * again nor deletes it a second time.
+     */
+    @Test
+    fun aDeleteDuringAConfirmedDeleteForGoodIsNotAskedAgain() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core = FakeThreadCore().apply { deletedForGood = 1 }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            core.swipeGate = gate
+            vm.confirmDeleteForGood()
+            vm.deleteInline(threadMessage(2))
+            assertNull("not asked again", vm.confirmForGood.value)
+            gate.complete(Unit)
+            assertEquals(listOf(Triple(2L, MessageAction.Delete, false)), core.swiped)
+        }
+
+    /**
+     * #1383 review (3): a message in Trash swiped to Delete keeps its row away from the start of the check, through
+     * the question and the confirmed delete, and for the usual wait after it while the next read drops it.
+     */
+    @Test
+    fun aDeleteForGoodHoldsItsRowUntilTheDeleteHasLanded() =
+        runTest {
+            val countGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val swipeGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core = FakeThreadCore().apply { deletedForGood = 1 }
+            core.countGate = countGate
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.swipe(threadMessage(2), SwipeAction.DELETE)
+            assertEquals("held while the core is asked", setOf(2L), vm.held.value)
+            countGate.complete(Unit)
+            assertEquals(setOf(2L), vm.held.value)
+            core.swipeGate = swipeGate
+            vm.confirmDeleteForGood()
+            assertEquals("held while the confirmed delete runs", setOf(2L), vm.held.value)
+            swipeGate.complete(Unit)
+            assertEquals("held while the next read drops it", setOf(2L), vm.held.value)
+            testScheduler.advanceTimeBy(app.mailcrane.ui.messagelist.SWIPE_REMOVE_TIMEOUT_MS + 1)
+            assertTrue(vm.held.value.isEmpty())
+        }
+
+    /** #1383 review (3): a No, or a refused delete, lets the row come back at once. */
+    @Test
+    fun aNoOrARefusalLetsTheRowBackAtOnce() =
+        runTest {
+            val core = FakeThreadCore().apply { deletedForGood = 1 }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.swipe(threadMessage(2), SwipeAction.DELETE)
+            vm.cancelDeleteForGood()
+            assertTrue(vm.held.value.isEmpty())
+
+            core.deletedForGood = 0
+            core.actionFailure = ActionFailure.NoArchiveFolder()
+            vm.swipe(threadMessage(1), SwipeAction.ARCHIVE)
+            assertTrue("refused: back at once", vm.held.value.isEmpty())
+        }
+
+    /**
+     * #1383 review (8): a Delete swipe while that message's Delete is already running starts nothing, and its row
+     * is held by the running one, rather than hanging on nothing until the timeout.
+     */
+    @Test
+    fun aSwipeOnAMessageAlreadyLeavingIsHeldByTheRunningAction() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core = FakeThreadCore().apply { swipeGate = gate }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            vm.swipe(threadMessage(2), SwipeAction.DELETE)
+            assertEquals(setOf(2L), vm.held.value)
+            gate.complete(Unit)
+            assertEquals("deleted once", listOf(Triple(2L, MessageAction.Delete, true)), core.swiped)
+        }
+
+    /** #1383 review (4): once a card followed its message to the copy, a swipe on its row acts on the copy. */
+    @Test
+    fun aSwipeAfterAFollowActsOnTheCopy() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.followed(2, 9, PROJECTS)
+            vm.swipe(threadMessage(2), SwipeAction.ARCHIVE)
+            assertEquals(listOf(Triple(9L, MessageAction.Archive, true)), core.swiped)
+            assertTrue("the swiped row stays away", 2L in vm.held.value)
+            vm.swipe(threadMessage(2), SwipeAction.MOVE)
+            assertEquals(
+                "the copy's own folder is the one left out",
+                listOf(INBOX, ARCHIVE),
+                vm.moveTargets.value!!
+                    .second
+                    .map { it.id },
+            )
+            assertEquals(9L, vm.moveTargets.value!!.first)
+        }
+
+    /** #1383 self-review: a second "Delete for good?" replaces the first, which counts as a No and lets its row go. */
+    @Test
+    fun aSecondDeleteForGoodQuestionLetsTheFirstGo() =
+        runTest {
+            val core = FakeThreadCore().apply { deletedForGood = 1 }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(1))
+            vm.deleteInline(threadMessage(2))
+            assertEquals(2L, vm.confirmForGood.value?.id)
+            assertEquals(setOf(2L), vm.held.value)
+            vm.cancelDeleteForGood()
+            vm.deleteInline(threadMessage(1))
+            assertEquals("the first can be deleted again", 1L, vm.confirmForGood.value?.id)
+        }
+
+    /**
+     * #1612 review: a message archived and then deleted while its row waits to drop keeps its row away while the
+     * delete runs: the archive's wait ending lets go of its own hold only.
+     */
+    @Test
+    fun anArchivesWaitNeverLetsGoOfALaterActionsHold() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.archiveInline(threadMessage(2))
+            assertEquals("archived, its row waits to drop", setOf(2L), vm.held.value)
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            core.swipeGate = gate
+            vm.deleteInline(threadMessage(2))
+            testScheduler.advanceTimeBy(app.mailcrane.ui.messagelist.SWIPE_REMOVE_TIMEOUT_MS + 1)
+            assertEquals("held by the delete still running", setOf(2L), vm.held.value)
+            gate.complete(Unit)
+            testScheduler.advanceTimeBy(app.mailcrane.ui.messagelist.SWIPE_REMOVE_TIMEOUT_MS + 1)
+            assertTrue(vm.held.value.isEmpty())
+        }
+
+    /**
+     * #1612 review: an action whose core call is cancelled (or throws what the app doesn't know) still ends: its row
+     * comes back, nothing counts as waiting for the core, and the message can be acted on again.
+     */
+    @Test
+    fun aCancelledActionLetsItsRowBackAndCanRunAgain() =
+        runTest {
+            val core = FakeThreadCore().apply { swipeThrows = kotlinx.coroutines.CancellationException("gone") }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            assertTrue("its row is back", vm.held.value.isEmpty())
+            assertEquals("nothing waits for the core", 0, vm.undo.value.inFlight)
+            core.swipeThrows = null
+            vm.deleteInline(threadMessage(2))
+            assertEquals("deleted on the next try", listOf(Triple(2L, MessageAction.Delete, true)), core.swiped)
+        }
+
+    /** #1383 self-review: an Archive swipe while the card's Delete runs starts nothing. */
+    @Test
+    fun anArchiveSwipeWhileADeleteRunsStartsNothing() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core = FakeThreadCore().apply { swipeGate = gate }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.deleteInline(threadMessage(2))
+            vm.swipe(threadMessage(2), SwipeAction.ARCHIVE)
+            gate.complete(Unit)
+            assertEquals(listOf(Triple(2L, MessageAction.Delete, true)), core.swiped)
+        }
+
+    /** #1383 review (1): a card reads again when it comes back after leaving, never after a rotation. */
+    @Test
+    fun aCardReadsAgainOnlyWhenBackAfterLeaving() =
+        runTest {
+            val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock())
+            assertTrue("first shown", vm.cardOn(2))
+            assertFalse("a rotation: still on", vm.cardOn(2))
+            vm.cardOff(2)
+            assertTrue("back after leaving", vm.cardOn(2))
+        }
 }
