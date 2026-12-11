@@ -69,8 +69,12 @@ internal class FakeSnoozes : MailboxCore {
         return leftFor(accountId)
     }
 
+    /** When set, [nextSnoozeWake] throws it. */
+    var nextFailure: SnoozeFailure? = null
+
     override suspend fun nextSnoozeWake(): Long? {
         calls += "next"
+        nextFailure?.let { throw it }
         return next
     }
 
@@ -142,6 +146,175 @@ class SnoozeWakerTest {
         posted += ids
         return ids
     }
+
+    /** #1426: the background wake follows the next wake time, and is cancelled once nothing is snoozed. */
+    @Test
+    fun rescheduleSetsTheNextWakeTimeWithoutWakingAnything() =
+        runTest {
+            core.next = 1_800_000_000
+            waker.reschedule()
+            core.next = null
+            waker.reschedule()
+            assertEquals(listOf<Long?>(1_800_000_000, null), scheduled)
+            assertEquals(listOf("next", "next"), core.calls)
+            assertEquals(emptyList<List<Long>>(), posted)
+        }
+
+    /**
+     * #1426 review, #1874 review: while a background wake runs, a snooze's reschedule is left to it (the foreground
+     * wake's schedule goes through the same gate), so nothing cancels it part-way, and its own schedule as it ends has the new time.
+     */
+    @Test
+    fun aRescheduleWhileTheBackgroundWakeRunsIsLeftToItAndItSchedulesTheNewTime() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val waking = CompletableDeferred<Unit>()
+            val slowWake =
+                object : MailboxCore by core {
+                    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> {
+                        waking.await()
+                        return core.wakeDueSnoozesWithoutReplay()
+                    }
+                }
+            val byWorker = mutableListOf<Long?>()
+            val worker = launch { snoozeWork(slowWake, ::post, { byWorker += it }, gate, now = { 0 }) {} }
+            runCurrent()
+            core.next = 900
+            val app = SnoozeWaker(core, ::post, { scheduled += it }, gate)
+            app.reschedule()
+            assertEquals(emptyList<Long?>(), scheduled)
+
+            waking.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            assertEquals(listOf<Long?>(900), byWorker)
+            // The wake has ended: the next reschedule schedules again.
+            app.reschedule()
+            assertEquals(listOf<Long?>(900), scheduled)
+        }
+
+    /**
+     * #1874 review: a snooze made after the background wake read the next wake time, but before its schedule
+     * landed, is scheduled after it, never overtaken by the older time.
+     */
+    @Test
+    fun aSnoozeAfterTheWorkersLastReadIsScheduledAfterTheWorkersOwnSchedule() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val reading = CompletableDeferred<Unit>()
+            var held = true
+            val slowRead =
+                object : MailboxCore by core {
+                    override suspend fun nextSnoozeWake(): Long? {
+                        val read = core.nextSnoozeWake()
+                        if (held) reading.await()
+                        return read
+                    }
+                }
+            val order = mutableListOf<String>()
+            val worker = launch { snoozeWork(slowRead, ::post, { order += "worker $it" }, gate, now = { 0 }) {} }
+            runCurrent()
+            // The worker has read 2000 and not scheduled yet. The user snoozes until 900.
+            held = false
+            core.next = 900
+            val app = SnoozeWaker(core, ::post, { order += "app $it" }, gate)
+            val reschedule = launch { app.reschedule() }
+            runCurrent()
+            reading.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            reschedule.join()
+            assertEquals(listOf("worker 2000", "app 900"), order)
+        }
+
+    /** #1874 review: a background wake cancelled (replaced) before it starts waking wakes nothing. */
+    @Test
+    fun aWorkerCancelledBeforeItStartsWakesNothingAndLeavesTheGateOpen() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val reading = CompletableDeferred<Unit>()
+            val slowRead =
+                object : MailboxCore by core {
+                    override suspend fun nextSnoozeWake(): Long? {
+                        reading.await()
+                        return core.nextSnoozeWake()
+                    }
+                }
+            // A reschedule holds the gate while it reads; the worker waits for it, and is cancelled meanwhile.
+            val reschedule = launch { SnoozeWaker(slowRead, ::post, { scheduled += it }, gate).reschedule() }
+            runCurrent()
+            val worker = launch { snoozeWork(core, ::post, { scheduled += it }, gate, now = { 0 }) {} }
+            runCurrent()
+            worker.cancel()
+            reading.complete(Unit)
+            advanceUntilIdle()
+            reschedule.join()
+            assertEquals(false, "wake without replay" in core.calls)
+            assertEquals(emptyList<List<Long>>(), posted)
+            SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
+            assertEquals(listOf<Long?>(2_000, 2_000), scheduled)
+        }
+
+    /**
+     * #1874 review: a background wake whose job WorkManager stopped before it got the gate (a schedule from outside
+     * replaced it, and was applied, while it waited) wakes nothing.
+     */
+    @Test
+    fun aWorkerStoppedBeforeItStartsWakesNothing() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val result = snoozeWork(core, ::post, { scheduled += it }, gate, stopped = { true }, now = { 0 }) {}
+            assertEquals(ListenableWorker.Result.success(), result)
+            assertEquals(emptyList<String>(), core.calls)
+            SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
+            assertEquals(listOf<Long?>(2_000), scheduled)
+        }
+
+    /** #1874 review: a reschedule left to a background wake that then fails runs as the wake ends. */
+    @Test
+    fun aRescheduleLeftToAWakeThatFailsRunsAsItEnds() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val waking = CompletableDeferred<Unit>()
+            val failing =
+                object : MailboxCore by core {
+                    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> {
+                        waking.await()
+                        throw SnoozeFailure.Storage()
+                    }
+                }
+            val byWorker = mutableListOf<Long?>()
+            val worker = launch { snoozeWork(failing, ::post, { byWorker += it }, gate, now = { 0 }) {} }
+            runCurrent()
+            core.next = 900
+            SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
+            assertEquals(emptyList<Long?>(), scheduled)
+            waking.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            assertEquals(listOf<Long?>(900), byWorker)
+        }
+
+    /** #1874 review: an ended wake's late abandon leaves the next wake's window alone. */
+    @Test
+    fun anEndedWakesAbandonLeavesTheNextWakeAlone() =
+        runTest {
+            val gate = WakeScheduleGate()
+            val first = gate.startWaking { false }!!
+            gate.endWaking(first) {}
+            gate.startWaking { false }!!
+            gate.abandonWaking(first) { scheduled += 1L }
+            SnoozeWaker(core, ::post, { scheduled += it }, gate).reschedule()
+            assertEquals(emptyList<Long?>(), scheduled)
+        }
+
+    @Test
+    fun aRescheduleWhoseReadFailsLeavesTheScheduleAlone() =
+        runTest {
+            core.nextFailure = SnoozeFailure.NotFound()
+            waker.reschedule()
+            assertEquals(emptyList<Long?>(), scheduled)
+        }
 
     @Test
     fun aWakeCancelledMidCallIsNotAcknowledgedAndTheNextWakePostsIt() =
@@ -249,16 +422,43 @@ class SnoozeWakerTest {
         runTest {
             // #1387: the app's core, so the events reach the lists it shows. Its wake doesn't start the
             // app's own replay loop: the worker replays each account once and WorkManager retries.
-            val result = snoozeWork(core, ::post, { scheduled += it }) { core.calls += "replay later" }
+            val result = snoozeWork(core, ::post, { scheduled += it }, now = { 0 }) { core.calls += "replay later" }
             // Nothing left: no replay job.
             assertEquals(listOf("wake without replay", "ack [5]", "replay 1", "next"), core.calls)
             assertEquals(listOf<Long?>(2_000), scheduled)
             assertEquals(ListenableWorker.Result.success(), result)
         }
 
+    /**
+     * #1874 QA: an overdue snooze the core reported as due but didn't wake (snoozed offline, never confirmed) made
+     * the job schedule itself with delay 0, about 25 times a second. A next wake time already due when the wake
+     * started is checked again later, never at once, even when the wake returns an earlier unacknowledged notice.
+     */
+    @Test
+    fun aWakeNeverReschedulesItselfAtOnceForATimeItCouldNotTake() =
+        runTest {
+            for (pending in listOf(emptyList(), listOf(woken(6)))) {
+                core.pending = pending
+                core.next = 4_000
+                val result = snoozeWork(core, { emptyList() }, { scheduled += it }, now = { 5_000 }) {}
+                assertEquals(ListenableWorker.Result.success(), result)
+            }
+            assertEquals(listOf<Long?>(5_000 + SNOOZE_STUCK_RECHECK_SECS, 5_000 + SNOOZE_STUCK_RECHECK_SECS), scheduled)
+        }
+
+    /** #1874 QA: a next wake time still ahead is scheduled as it is. */
+    @Test
+    fun aWakeTimeAheadIsScheduledAsItIs() =
+        runTest {
+            core.pending = emptyList()
+            core.next = 5_001
+            snoozeWork(core, ::post, { scheduled += it }, now = { 5_000 }) {}
+            assertEquals(listOf<Long?>(5_001), scheduled)
+        }
+
     /** [snoozeWork] on [core], with the schedule and the replay job recorded in `core.calls`. */
     private suspend fun recordedSnoozeWork() =
-        snoozeWork(core, ::post, { core.calls += "schedule $it" }) { core.calls += "replay later" }
+        snoozeWork(core, ::post, { core.calls += "schedule $it" }, now = { 0 }) { core.calls += "replay later" }
 
     @Test
     fun actionsLeftAndNoNextWakeStartTheReplayJobBeforeTheCancel() =
@@ -297,6 +497,9 @@ class SnoozeWakerTest {
             val result = snoozeWork(failing, ::post, { core.calls += "schedule $it" }) { core.calls += "replay later" }
             assertEquals(ListenableWorker.Result.retry(), result)
             assertEquals(emptyList<String>(), core.calls)
+            // The failed wake has ended: a reschedule isn't left to it.
+            waker.reschedule()
+            assertEquals(listOf<Long?>(2_000), scheduled)
         }
 
     @Test
@@ -382,6 +585,24 @@ class SnoozeWakerTest {
         }
 
     @Test
+    fun anAccountWhoseReplaySignsItOutIsRetriedOnceThenLeft() =
+        runTest {
+            // #1920: the job's side of an OAuth account whose refresh token is gone, with the core modelled.
+            // Its replay fails ("sign in again", which counts as 1 left) and records the sign-out, so the
+            // account drops out of the list. That the core records it is sync/token_gone_tests.rs's guard.
+            core.serverWork = listOf(7L)
+            core.leftFor = {
+                core.serverWork = emptyList()
+                1u
+            }
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
+            assertEquals(listOf("accounts with server work", "replay 7", "accounts with server work"), core.calls)
+            core.calls.clear()
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 1))
+            assertEquals(listOf("accounts with server work"), core.calls)
+        }
+
+    @Test
     fun theReplayJobStopsRetryingAfterItsLastAttempt() =
         runTest {
             core.serverWork = listOf(1L)
@@ -391,6 +612,74 @@ class SnoozeWakerTest {
             core.serverWorkFailure = SnoozeFailure.Storage()
             assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core, SNOOZE_REPLAY_ATTEMPTS - 2))
             assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, SNOOZE_REPLAY_ATTEMPTS - 1))
+        }
+
+    @Test
+    fun anOlderRequestEndsWithoutReplayingWhenANewerOneIsQueued() =
+        runTest {
+            // #1830: the newer request behind it replays everything once this one ends.
+            core.serverWork = listOf(1L)
+            core.left = 1u
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 0, mine = 2) { 3 })
+            assertEquals(emptyList<String>(), core.calls)
+        }
+
+    @Test
+    fun anOlderRequestRetryingStopsOnceANewerOneIsAppended() =
+        runTest {
+            core.serverWork = listOf(1L)
+            core.left = 1u
+            // Its own retries, while it is the newest.
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core, 2, mine = 1) { 1 })
+            core.calls.clear()
+            // A wake appended a newer request: run 3 ends at once, with no account read or replay.
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 3, mine = 1) { 2 })
+            assertEquals(emptyList<String>(), core.calls)
+        }
+
+    @Test
+    fun aRequestThatANewerOneIsAppendedBehindDuringItsRunEndsInsteadOfRetrying() =
+        runTest {
+            core.serverWork = listOf(1L)
+            var latest = 1L
+            // A wake appends a newer request while this run replays: the start check saw 1, the end sees 2.
+            core.leftFor = {
+                latest = 2
+                1u
+            }
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 2, mine = 1) { latest })
+            assertEquals(
+                listOf("accounts with server work", "replay 1", "accounts with server work"),
+                core.calls,
+            )
+        }
+
+    @Test
+    fun aGenerationSavedLateNeverMovesTheNewestBack() {
+        // Generation 1's store completing after 2 was saved leaves 2 the newest (#1921 review).
+        assertEquals(false, SnoozeReplayWorker.supersedes(1, saved = 2))
+        assertEquals(true, SnoozeReplayWorker.supersedes(1, saved = 0))
+        assertEquals(true, SnoozeReplayWorker.supersedes(6, saved = 5))
+        assertEquals(false, SnoozeReplayWorker.supersedes(Long.MAX_VALUE, saved = Long.MAX_VALUE))
+    }
+
+    @Test
+    fun generationsSaturateRatherThanWrap() {
+        assertEquals(1L, SnoozeReplayWorker.nextGeneration(0))
+        assertEquals(Long.MAX_VALUE, SnoozeReplayWorker.nextGeneration(Long.MAX_VALUE - 1))
+        assertEquals(Long.MAX_VALUE, SnoozeReplayWorker.nextGeneration(Long.MAX_VALUE))
+    }
+
+    @Test
+    fun theNewestRequestRunsAsBefore() =
+        runTest {
+            core.serverWork = listOf(1L, 3L)
+            core.leftFor = { if (it == 3L) 1u else 0u }
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core, 0, mine = 4) { 4 })
+            assertEquals(
+                listOf("accounts with server work", "replay 1", "replay 3", "accounts with server work"),
+                core.calls,
+            )
         }
 
     @Test

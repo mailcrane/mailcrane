@@ -29,6 +29,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.text.isolate
+import java.text.NumberFormat
 
 /**
  * Attached files as chips (name, size, remove), then a forward's original files, removed the same way (#1349), with
@@ -159,6 +160,13 @@ private fun refusedLine(
     when (file.reason) {
         RefusedReason.UNREADABLE -> stringResource(R.string.compose_attach_refused_unreadable, isolate(file.name))
         RefusedReason.ALREADY_ATTACHED -> stringResource(R.string.compose_attach_refused_duplicate, isolate(file.name))
+        RefusedReason.NOT_ALLOWED -> stringResource(R.string.compose_attach_refused_not_allowed, isolate(file.name))
+        RefusedReason.TOO_MANY ->
+            stringResource(
+                R.string.compose_attach_refused_too_many,
+                isolate(file.name),
+                NumberFormat.getIntegerInstance().format(MAX_SHARED_FILES),
+            )
         RefusedReason.TOO_LARGE ->
             file.size?.let {
                 stringResource(

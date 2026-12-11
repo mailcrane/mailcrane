@@ -1,6 +1,8 @@
 package app.mailcrane.oauth
 
+import android.app.Activity
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,7 +10,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -106,5 +110,17 @@ class OAuthSignInTest {
         now += OAuthSignIn.PENDING_TTL_MS + 1
         assertNull(OAuthSignIn.take(attempt, null))
         assertNull(OAuthSignIn.pending.value)
+    }
+
+    @Test
+    fun theSignInTabOpensInATaskOfItsOwn() {
+        // #1953 review: MainActivity is singleTask, so a launcher tap closes whatever sits above it in its task.
+        // A tab opened there would close while the user fetched a 2FA code; in its own task it stays.
+        // An Activity, as the sign-in screens pass: an Application context would need the flag anyway.
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        assertTrue(OAuthSignIn.open(activity, Uri.parse("https://accounts.example/auth?state=s")))
+        val started = shadowOf(activity).nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, started.action)
+        assertTrue(started.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
     }
 }

@@ -34,7 +34,10 @@
     "Bash(zola check *)",
     "Bash(lychee --offline *)",
     "Bash(adb devices)",
-    "Bash(adb shell dumpsys window)"
+    "Bash(adb shell dumpsys window)",
+    "Bash(scripts/fleet/emu.ps1 *)",
+    "Bash(powershell -NoProfile -File scripts/fleet/emu.ps1 *)",
+    "Bash(pwsh -NoProfile -File scripts/fleet/emu.ps1 *)"
   ],
   "ask": [
     "Bash(git push --force-with-lease*)",

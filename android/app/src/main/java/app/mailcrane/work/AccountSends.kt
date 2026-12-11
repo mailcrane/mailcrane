@@ -73,6 +73,16 @@ internal class AccountSends(
             }
         }
 
+    /**
+     * A send left a message "sending" that this process isn't sending (#1947 review): held while its Sent check got
+     * no answer, or one whose outcome couldn't be recorded. [accountId]'s interrupted sends are checked again before
+     * its next send, as a check that succeeded earlier won't have seen it. Call it from inside [send].
+     */
+    fun checkAgain(accountId: Long) {
+        recovered -= accountId
+        owed += accountId
+    }
+
     private fun needsRecovery(accountId: Long): Boolean = accountId !in recovered && (!startUpRead || accountId in owed)
 
     /** Marked done only once [recover] returns; a failure leaves it to the next send. */

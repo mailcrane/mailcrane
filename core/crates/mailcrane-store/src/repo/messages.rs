@@ -1,4 +1,4 @@
-use super::{narrow, unread_moving_into, HAS_QUEUED_OP};
+use super::{narrow, unread_moving_into, woken_rows, HAS_QUEUED_OP};
 use crate::{
     BodyFiles, BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewMessageHeader,
     RemoteApplied, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
@@ -18,6 +18,34 @@ pub(super) fn prefixed_cols() -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// `COLS` for a woken row (`messages m` joined to [`woken_rows`] as `w`,
+/// #1840): `seen` as the destination shows it, every other column the row's.
+pub(super) fn woken_cols() -> String {
+    COLS.split(", ")
+        .map(|c| match c.trim() {
+            "seen" => "w.seen".to_owned(),
+            c => format!("m.{c}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// SQL for the rows folder `folder` (a parameter such as `?1`) lists, as
+/// `COLS`: its own visible rows (not hidden, not flagged `\Deleted`, #519),
+/// and the woken rows waiting for their move back into it ([`woken_rows`],
+/// #1840). For use as a subquery in `FROM`.
+pub(super) fn listed_in(folder: &str) -> String {
+    format!(
+        "SELECT {COLS} FROM messages WHERE folder_id = {folder} AND hidden = 0 AND deleted = 0 \
+         UNION ALL SELECT {woken} FROM messages m JOIN ({rows}) w ON w.id = m.id",
+        woken = woken_cols(),
+        rows = woken_rows(&format!("w.dest = {folder}"), true),
+    )
+}
+
+/// The destinations of the Unified Inbox: every account's inbox-role folder.
+const UNIFIED_DEST: &str = "w.dest IN (SELECT id FROM folders WHERE role = 'inbox')";
 
 /// Wraps `inner`, a `SELECT m.*, ... FROM messages m JOIN folders f ...
 /// WHERE ...` written with `{RANK}` in its column list, so only one copy of
@@ -463,8 +491,8 @@ impl Store {
     /// folder, by `date DESC, id DESC` (ties across accounts break on the
     /// row id, so pages with the same `limit` and consecutive `offset`s have
     /// no duplicates or gaps). Hidden messages and ones flagged `\Deleted`
-    /// (#519) are left out. Each comes with
-    /// its account.
+    /// (#519) are left out, except a woken message waiting for its move back
+    /// to an inbox ([`woken_rows`], #1840). Each comes with its account.
     pub fn list_unified_inbox(
         &self,
         limit: u32,
@@ -475,8 +503,23 @@ impl Store {
             .map(|c| format!("m.{}", c.trim()))
             .collect::<Vec<_>>()
             .join(", ");
+        // The woken rows waiting to come back to an inbox are listed too
+        // (#1840), under the same order, so pages stay without duplicates or
+        // gaps.
         let sql = format!(
-            "SELECT {cols}, f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id              WHERE f.role = 'inbox' AND m.hidden = 0 AND m.deleted = 0              ORDER BY m.date DESC, m.id DESC LIMIT ?1 OFFSET ?2"
+            "SELECT {cols}, f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE f.role = 'inbox' AND m.hidden = 0 AND m.deleted = 0 \
+             UNION ALL SELECT {woken}, f.account_id FROM messages m \
+             JOIN folders f ON f.id = m.folder_id JOIN ({rows}) w ON w.id = m.id \
+             ORDER BY {date} DESC, 1 DESC LIMIT ?1 OFFSET ?2",
+            // A compound's ORDER BY names result columns by position: `id`
+            // is the first, `date` found by name so a new column can't shift it.
+            date = COLS
+                .split(", ")
+                .position(|c| c.trim() == "date")
+                .map_or(1, |i| i.saturating_add(1)),
+            woken = woken_cols(),
+            rows = woken_rows(UNIFIED_DEST, true),
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![limit, offset])?;
@@ -491,7 +534,8 @@ impl Store {
 
     /// Which of `ids` are still listed (#580): in `folder`, or with `None`
     /// in any account's inbox (the Unified Inbox), and not hidden by a
-    /// queued move or flagged `\Deleted` (#519). For "After deleting or
+    /// queued move or flagged `\Deleted` (#519), or a woken message listed
+    /// there until its move back ([`woken_rows`], #1840). For "After deleting or
     /// moving": whether a neighbour is still there is asked of it directly,
     /// however much mail arrived since. Returns them in the order given.
     pub fn still_listed(
@@ -499,9 +543,16 @@ impl Store {
         ids: &[MessageId],
         folder: Option<FolderId>,
     ) -> Result<Vec<MessageId>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id              WHERE m.id = ?1 AND m.hidden = 0 AND m.deleted = 0                AND (f.id = ?2 OR (?2 IS NULL AND f.role = 'inbox'))",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE m.id = ?1 AND m.hidden = 0 AND m.deleted = 0 \
+               AND (f.id = ?2 OR (?2 IS NULL AND f.role = 'inbox')) \
+             UNION ALL SELECT 1 FROM ({rows}) x WHERE x.id = ?1",
+            rows = woken_rows(
+                &format!("w.dest = ?2 OR (?2 IS NULL AND {UNIFIED_DEST})"),
+                true
+            ),
+        ))?;
         let mut out = Vec::new();
         for id in ids {
             if stmt.exists(params![id.0, folder.map(|f| f.0)])? {
@@ -550,15 +601,18 @@ impl Store {
 
     /// Unread messages across every account's inbox (not hidden or flagged
     /// `\Deleted`, #519), plus the unread messages a queued move is taking
-    /// into an inbox (#1448), as [`Store::count_unread`] counts them.
+    /// into an inbox (#1448) and the woken ones listed there until their move
+    /// back (#1840), as [`Store::count_unread`] counts them.
     pub fn count_unified_unread(&self) -> Result<u64, StoreError> {
         let n: i64 = self.conn.query_row(
             &format!(
                 "SELECT (SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id \
-                 WHERE f.role = 'inbox' AND m.hidden = 0 AND m.deleted = 0 AND m.seen = 0) + ({})",
+                 WHERE f.role = 'inbox' AND m.hidden = 0 AND m.deleted = 0 AND m.seen = 0) + ({}) \
+                 + (SELECT count(*) FROM ({}) x WHERE x.seen = 0)",
                 unread_moving_into(
                     "o.dest_folder_id IN (SELECT id FROM folders WHERE role = 'inbox')"
-                )
+                ),
+                woken_rows(UNIFIED_DEST, false)
             ),
             [],
             |r| r.get(0),
@@ -569,8 +623,10 @@ impl Store {
     /// Lists a folder's messages by `date DESC, id DESC`, leaving out ones
     /// hidden by a queued move or delete, and ones flagged `\Deleted` on
     /// the server, as other clients do (#519): a move on a server without
-    /// MOVE or UIDPLUS leaves its original so. Pages made with the
-    /// same `limit` and consecutive `offset`s have no duplicates or gaps.
+    /// MOVE or UIDPLUS leaves its original so. A woken message waiting for its
+    /// move back to this folder is listed by its row in Snoozed ([`listed_in`],
+    /// #1840). Pages made with the same `limit` and consecutive `offset`s have
+    /// no duplicates or gaps.
     pub fn list_messages(
         &self,
         folder: FolderId,
@@ -578,8 +634,8 @@ impl Store {
         offset: u32,
     ) -> Result<Vec<MessageHeader>, StoreError> {
         let sql = format!(
-            "SELECT {COLS} FROM messages WHERE folder_id = ?1 AND hidden = 0 AND deleted = 0 \
-             ORDER BY date DESC, id DESC LIMIT ?2 OFFSET ?3"
+            "SELECT {COLS} FROM ({listed}) ORDER BY date DESC, id DESC LIMIT ?2 OFFSET ?3",
+            listed = listed_in("?1"),
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![folder.0, limit, offset])?;

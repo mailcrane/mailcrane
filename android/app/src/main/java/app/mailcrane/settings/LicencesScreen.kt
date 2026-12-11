@@ -3,10 +3,13 @@ package app.mailcrane.settings
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -27,6 +30,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
@@ -36,16 +41,21 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 
-/** One library the app ships, from assets/licences.json (#366). */
+/** One library or dataset the app ships, from assets/licences.json (#366). */
 data class OssLibrary(
     val name: String,
     val version: String,
-    /** "rust" for a crate in the core, "android" for a Java or Kotlin library. */
+    /**
+     * "rust" for a crate in the core, "android" for a Java or Kotlin library, "data" for
+     * third-party data compiled into the core, such as the Public Suffix List (#1655).
+     */
     val kind: String,
     /** SPDX licence id, e.g. Apache-2.0. */
     val licence: String,
     /** Key of its licence text in [OssLicences.texts]. */
     val textKey: String,
+    /** Where its source can be obtained (MPL-2.0 §3.2(a)); blank when unknown. */
+    val url: String = "",
 )
 
 /** The bundled notices: every library and the licence texts they use. */
@@ -75,6 +85,7 @@ data class OssLicences(
                             kind = o.optString("kind"),
                             licence = o.optString("licence"),
                             textKey = o.optString("text"),
+                            url = o.optString("url"),
                         )
                     }
                 OssLicences(libraries, texts)
@@ -132,7 +143,11 @@ internal fun LicencesContent(
                     supportingContent = {
                         Text(
                             stringResource(
-                                if (lib.kind == "rust") R.string.about_licence_rust else R.string.about_licence_android,
+                                when (lib.kind) {
+                                    "rust" -> R.string.about_licence_rust
+                                    "data" -> R.string.about_licence_data
+                                    else -> R.string.about_licence_android
+                                },
                                 lib.version,
                                 lib.licence,
                             ),
@@ -153,11 +168,29 @@ private fun LicenceText(
 ) {
     LicencesScaffold(library.name, onBack) { modifier ->
         SelectionContainer(modifier.verticalScroll(rememberScrollState())) {
-            Text(
-                text,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(16.dp),
-            )
+            Column(Modifier.padding(16.dp)) {
+                if (library.url.isNotBlank()) {
+                    // The address is its own LTR text, with no bidi isolates, so a copied
+                    // address pastes as it is (#1655); the label stays out of the selection.
+                    // One item for TalkBack: "Source: <address>".
+                    Row(Modifier.padding(bottom = 16.dp).semantics(mergeDescendants = true) {}) {
+                        DisableSelection {
+                            Text(
+                                stringResource(R.string.about_licence_source),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(end = 4.dp),
+                            )
+                        }
+                        Text(
+                            library.url,
+                            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
+                            // Beside the label in RTL too, wrapping only when long.
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+                Text(text, style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }

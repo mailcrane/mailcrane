@@ -27,6 +27,20 @@
     </plurals>
     <string name="rules_run_confirm">Run</string>
     <string name="rules_run_none">No messages in Inbox match this rule.</string>
+    <!-- #1391: Run now runs the saved rule, so it waits while the editor has unsaved changes. Save closes the editor, so the rule is opened again to run it. Also read by TalkBack on the button. -->
+    <string name="rules_run_now_save_first">Save your changes, then open the rule again to run it.</string>
+    <!-- #1391: the saved rule changed (a sync, another device) while its editor was open. -->
+    <string name="rules_run_now_reopen">This rule changed since you opened it. Open it again to run it.</string>
+    <!-- #1391: the rule was deleted while its editor was open. -->
+    <string name="rules_run_now_deleted">This rule was deleted.</string>
+    <!-- #1391 review: the rule as shown can't be saved yet (a blank field, a Move with no folder), so Run now waits for it to be finished and saved. -->
+    <string name="rules_run_now_incomplete">Finish the rule and save it, then open it again to run it.</string>
+    <!-- #1391 review: the rule was edited while Run now counted its matches; the edits aren't saved, so the run was refused. -->
+    <string name="rules_edited_nothing_ran">You changed the rule, so nothing ran. Save it, then open it again to run it.</string>
+    <!-- #1391: the rule changed between the count and the confirm (a sync, another device): nothing ran. -->
+    <string name="rules_changed_count_again">The rule changed, so nothing ran. Open it again to run it.</string>
+    <!-- #1391: the rule was deleted between the count and the confirm. -->
+    <string name="rules_run_gone">This rule was deleted, so nothing ran.</string>
     <!-- #1281: a multiple-choice setting is one row that opens a list of its choices. TalkBack reads "Double-tap to open the list". -->
     <string name="settings_choice_open">open the list</string>
     <string name="settings_choice_cancel">Cancel</string>
@@ -117,4 +131,8 @@
     <string name="settings_trusted_images_remove">Remove %1$s</string>
     <string name="settings_trusted_images_unreadable">Couldn’t read the trusted senders.</string>
     <string name="settings_trusted_images_remove_failed">Couldn’t remove %1$s.</string>
+    <!-- Under a bundled dataset's name, such as Public Suffix List (#1655). %1$s: its version, a date or a commit; %2$s: its licence, such as MPL-2.0 -->
+    <string name="about_licence_data">Data %1$s · %2$s</string>
+    <!-- Above a licence text, before the web address where the library or data can be obtained (shown after it, left to right) -->
+    <string name="about_licence_source">Source:</string>
 </resources>

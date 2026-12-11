@@ -322,6 +322,132 @@ fn structure_attachment_names_are_capped() {
     assert_eq!(names[0].filename[0].1.len(), MAX_ATTACHMENT_NAME_BYTES);
 }
 
+/// #1884: a part's name keeps at most `MAX_ATTACHMENT_NAME_PARAMS`
+/// parameters. Empty values add no bytes, so thousands of `filename ""` used
+/// to pass the byte cap; a part with more is left out, not cut, like a name
+/// over the byte cap (a cut RFC 2231 list can't be decoded).
+#[test]
+fn structure_names_cap_their_parameters() {
+    let part = |params: &str| {
+        format!("(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)", params.trim_end())
+    };
+    let pieces = |n: usize, value: &str| -> String {
+        (0..n)
+            .map(|i| format!("\"FILENAME*{i}\" \"{value}\" "))
+            .collect()
+    };
+    let empties = "\"FILENAME\" \"\" ".repeat(4000);
+    let s = format!(
+        "({}{}{} \"MIXED\")",
+        part(&empties),
+        part(&pieces(MAX_ATTACHMENT_NAME_PARAMS, "a")),
+        part(&pieces(MAX_ATTACHMENT_NAME_PARAMS + 1, "b")),
+    );
+    let names = names_of(&s);
+    assert_eq!(names.len(), 1, "only the part at the cap is kept");
+    assert_eq!(names[0].filename.len(), MAX_ATTACHMENT_NAME_PARAMS);
+    assert!(names[0].filename.iter().all(|(_, v)| v == b"a"));
+}
+
+/// #1884: a message keeps at most `MAX_ATTACHMENT_PARAMS` name parameters in
+/// all, so many parts each just under the per-name cap stay bounded too.
+#[test]
+fn structure_names_cap_their_parameters_per_message() {
+    let part = (0..MAX_ATTACHMENT_NAME_PARAMS)
+        .map(|i| format!("\"FILENAME*{i}\" \"\" "))
+        .collect::<String>();
+    let part = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)",
+        part.trim_end()
+    );
+    let names = names_of(&format!("({} \"MIXED\")", part.repeat(40)));
+    let kept: usize = names.iter().map(|n| n.filename.len() + n.name.len()).sum();
+    assert!(kept <= MAX_ATTACHMENT_PARAMS, "{kept} kept");
+    assert_eq!(
+        names.len(),
+        MAX_ATTACHMENT_PARAMS / MAX_ATTACHMENT_NAME_PARAMS
+    );
+}
+
+/// #1884 review: when the message's budget can't take a part's `name`
+/// fallback as well, its `filename`, the name the full parse uses, is still
+/// kept.
+#[test]
+fn structure_names_over_the_budget_keep_the_filename() {
+    let params = |key: &str| {
+        (0..MAX_ATTACHMENT_NAME_PARAMS)
+            .map(|i| format!("\"{key}*{i}\" \"\""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let full = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)",
+        params("FILENAME")
+    );
+    let parts = MAX_ATTACHMENT_PARAMS / MAX_ATTACHMENT_NAME_PARAMS - 1;
+    let last = format!(
+        "(\"APPLICATION\" \"PDF\" ({}) NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"r.pdf\")) NIL)",
+        params("NAME")
+    );
+    let names = names_of(&format!("({}{last} \"MIXED\")", full.repeat(parts)));
+    assert_eq!(names.len(), parts + 1);
+    let kept = names.last().expect("the last part");
+    assert_eq!(
+        kept.filename,
+        vec![("filename".to_owned(), b"r.pdf".to_vec())]
+    );
+    assert!(kept.name.is_empty(), "the fallback is dropped");
+}
+
+/// #1884: keys are bounded too, so one long `filename*…` key with an empty
+/// value is left out like an over-long name, and one at the cap is kept.
+#[test]
+fn structure_names_count_key_bytes() {
+    let key = format!("FILENAME*{}", "1".repeat(2_000));
+    let s = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"{key}\" \"\")) NIL)"
+    );
+    assert!(names_of(&s).is_empty());
+
+    let key = format!("FILENAME*{}", "1".repeat(MAX_ATTACHMENT_KEY_BYTES - 9));
+    let s = format!(
+        "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" (\"{key}\" \"a\")) NIL)"
+    );
+    assert_eq!(names_of(&s).len(), 1);
+}
+
+/// #1884: a real RFC 2231 §3 name split into 10 continuations is kept whole.
+#[test]
+fn structure_names_keep_ten_continuations() {
+    let mut params = vec!["\"FILENAME*0*\" \"utf-8''na%C3%AFve%20\"".to_owned()];
+    params.extend((1..10).map(|i| format!("\"FILENAME*{i}\" \"part{i} \"")));
+    let s = format!(
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 1 NIL (\"ATTACHMENT\" ({})) NIL)",
+        params.join(" ")
+    );
+    let names = names_of(&s);
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].filename.len(), 10);
+    assert_eq!(
+        names[0].filename[9],
+        ("filename*9".to_owned(), b"part9 ".to_vec())
+    );
+}
+
+/// #1884: a multipart's thousands of empty `protocol` parameters parse, and
+/// a real `protocol` after them is still found, so the signature stays out.
+#[test]
+fn structure_protocol_after_empty_ones_is_found() {
+    let decoys = "\"PROTOCOL\" \"\" ".repeat(4_000);
+    let s = format!(
+        "(((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)\
+         (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signed.pdf\")) NIL) \"MIXED\")\
+         (\"APPLICATION\" \"PGP-SIGNATURE\" (\"NAME\" \"signature.asc\") NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"signature.asc\")) NIL) \
+         \"SIGNED\" ({decoys}\"PROTOCOL\" \"application/pgp-signature\"))"
+    );
+    assert_eq!(plain_names(&s), ["signed.pdf"]);
+}
+
 /// #1654 review: PGP/MIME protocol parts aren't indexed, as the full parse
 /// drops them (#1427): the signature of a `multipart/signed`, the control
 /// and encrypted parts of a `multipart/encrypted`. Without the protocol
@@ -410,6 +536,82 @@ fn search_lists_uids() {
         Untagged::Search(vec![1, 20, 300])
     );
     assert_eq!(fetch("* SEARCH\r\n"), Untagged::Search(Vec::new()));
+}
+
+#[test]
+fn esearch_answer_is_read_with_its_tag() {
+    // RFC 9051 §7.3.4, the example in #1753.
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A0005\") UID ALL 1:20,25\r\n"),
+        Untagged::Esearch {
+            tag: Some("A0005".into()),
+            uid: true,
+            all: vec![(1, 20), (25, 25)],
+        }
+    );
+    // Nothing matched: no ALL (RFC 9051 §6.4.4).
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A7\") UID\r\n"),
+        Untagged::Esearch {
+            tag: Some("A7".into()),
+            uid: true,
+            all: Vec::new(),
+        }
+    );
+    // MIN, MAX and COUNT are read past, in any order.
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A8\") UID MIN 3 ALL 3,9:10 COUNT 3 MAX 10\r\n"),
+        Untagged::Esearch {
+            tag: Some("A8".into()),
+            uid: true,
+            all: vec![(3, 3), (9, 10)],
+        }
+    );
+    // Not readable: `*` has no place in a set of UIDs that exist; matches
+    // counted but not listed (MODSEQ is sent only when something
+    // matched); extension data before any `ALL`; `ALL` twice.
+    for line in [
+        "* ESEARCH (TAG \"A9\") UID ALL 1:*\r\n",
+        "* ESEARCH (TAG \"A9\") UID COUNT 4200\r\n",
+        "* ESEARCH (TAG \"A9\") UID MIN 1 MAX 9\r\n",
+        "* ESEARCH (TAG \"A9\") UID XEXT (1 2) ALL 3\r\n",
+        "* ESEARCH (TAG \"A9\") UID COUNT\r\n",
+        "* ESEARCH (TAG \"A9\") UID MODSEQ 917\r\n",
+        "* ESEARCH (TAG \"A9\") UID ALL 1:3 ALL 5\r\n",
+    ] {
+        assert_eq!(
+            fetch(line),
+            Untagged::Other {
+                name: "ESEARCH".into()
+            },
+            "{line:?}"
+        );
+    }
+}
+
+/// #1753: answers from an IMAP4rev2 server, one per line, each with what
+/// its UID set holds (empty: nothing matched).
+#[test]
+fn esearch_fixture_is_read() {
+    let raw = include_str!("../../../../../tests/fixtures/imap/esearch-imap4rev2.imap");
+    let want: [&[(u32, u32)]; 5] = [
+        &[(1, 20), (25, 25)],
+        &[],
+        &[(3, 3), (9, 10)],
+        &[(7, 7)],
+        &[(4, 4)],
+    ];
+    let lines: Vec<&str> = raw
+        .split_inclusive("\r\n")
+        .filter(|l| l.starts_with("* "))
+        .collect();
+    assert_eq!(lines.len(), want.len());
+    for (line, want) in lines.into_iter().zip(want) {
+        let Untagged::Esearch { uid: true, all, .. } = fetch(line) else {
+            panic!("expected a UID ESEARCH: {line}");
+        };
+        assert_eq!(all, want, "{line}");
+    }
 }
 
 #[test]
@@ -659,6 +861,28 @@ fn encode(r: &Response) -> Vec<u8> {
                         out.extend_from_slice(format!(" {uid}").as_bytes());
                     }
                 }
+                Untagged::Esearch { tag, uid, all } => {
+                    out.extend_from_slice(b"ESEARCH");
+                    if let Some(tag) = tag {
+                        out.extend_from_slice(format!(" (TAG \"{tag}\")").as_bytes());
+                    }
+                    if *uid {
+                        out.extend_from_slice(b" UID");
+                    }
+                    if !all.is_empty() {
+                        let set: Vec<String> = all
+                            .iter()
+                            .map(|(a, b)| {
+                                if a == b {
+                                    a.to_string()
+                                } else {
+                                    format!("{a}:{b}")
+                                }
+                            })
+                            .collect();
+                        out.extend_from_slice(format!(" ALL {}", set.join(",")).as_bytes());
+                    }
+                }
                 Untagged::Vanished { earlier, uids } => {
                     out.extend_from_slice(b"VANISHED ");
                     if *earlier {
@@ -753,6 +977,19 @@ fn response() -> impl Strategy<Value = Response> {
                 .collect::<Vec<_>>())
         )
             .prop_map(|(earlier, uids)| Response::Untagged(Untagged::Vanished { earlier, uids })),
+        (
+            prop::option::of("[A-Za-z0-9]{1,8}"),
+            any::<bool>(),
+            prop::collection::vec((1u32.., 1u32..), 0..6).prop_map(|ranges| ranges
+                .into_iter()
+                .map(|(a, b)| (a.min(b), a.max(b)))
+                .collect::<Vec<_>>())
+        )
+            .prop_map(|(tag, uid, all)| Response::Untagged(Untagged::Esearch {
+                tag,
+                uid,
+                all
+            })),
     ]
 }
 

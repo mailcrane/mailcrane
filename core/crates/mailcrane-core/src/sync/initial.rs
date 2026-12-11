@@ -80,6 +80,12 @@ pub enum SyncError {
         /// The folder the session has selected, if any.
         selected: Option<String>,
     },
+    /// The server didn't answer a `UID SEARCH` it had to answer (RFC 9051
+    /// §6.4.4), so what it would have found is unknown (#1923, #1924). The
+    /// connection is fine: the FFI pool keeps the session, and the work is
+    /// tried again later.
+    #[error("the server didn't answer a search")]
+    SearchUnanswered,
 }
 
 impl SyncError {
@@ -98,6 +104,7 @@ impl SyncError {
             SyncError::UnknownPushSubscription => "UnknownPushSubscription",
             SyncError::Random => "Random",
             SyncError::WrongFolder { .. } => "WrongFolder",
+            SyncError::SearchUnanswered => "SearchUnanswered",
         }
     }
 
@@ -159,6 +166,11 @@ impl SyncError {
             SyncError::Random => SyncErrorKind::Protocol,
             // This app lost track of its own selection: a retry selects again.
             SyncError::WrongFolder { .. } => SyncErrorKind::Protocol,
+            // A retry-later kind (#1933 review): the server finished the
+            // command without the answer, and a later try asks again. Not
+            // a broken connection, so the pool keeps the session. The
+            // closest existing kind; a kind of its own needs app text.
+            SyncError::SearchUnanswered => SyncErrorKind::Timeout,
         }
     }
 }
@@ -605,10 +617,20 @@ impl<'a> FolderSyncer<'a> {
         if info.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self
+        let scan = self
             .session
-            .uid_search_newest(info.exists, 1, high, &[], want)
-            .await?)
+            .uid_search_newest_scan(info.exists, 1, high, &[], want)
+            .await?;
+        // A window with no answer stops the scan (#1923): what it found is
+        // all above the gap, and `load_older` pages below the oldest stored
+        // UID, so the gap is read later and nothing is skipped. With nothing
+        // found there is no progress: an error, so the sync is tried again.
+        // A scan stopped at its round cap was answered: nothing is there.
+        if scan.unanswered && !scan.capped && scan.uids.is_empty() {
+            tracing::warn!("newest-mail search got no answer");
+            return Err(SyncError::SearchUnanswered);
+        }
+        Ok(scan.uids)
     }
 
     /// Fetches and stores `uids` one batch at a time, in the order given.

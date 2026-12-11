@@ -180,15 +180,15 @@ impl SyncEngine {
     }
 
     /// The earliest wake time of any snooze still waiting, for scheduling
-    /// the next check (unix seconds UTC), or `None`.
+    /// the next check (unix seconds UTC), or `None`. A time already past is
+    /// only returned for a snooze [`Self::wake_due_snoozes`] would wake now
+    /// (#1874 QA, `Store::next_snooze_wake`), so a wake never finds the next
+    /// one due again at once.
     pub fn next_snooze_wake(&self) -> Result<Option<i64>, SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
-        let all = snooze::list_snoozed(&store, None).map_err(|_| SnoozeFailure::Storage)?;
-        Ok(all
-            .iter()
-            .filter(|s| s.state != SnoozeState::ToWake)
-            .map(|s| s.wake_at)
-            .min())
+        store
+            .next_snooze_wake(now())
+            .map_err(|_| SnoozeFailure::Storage)
     }
 
     /// The accounts with work left for the server, in id order: those
@@ -301,6 +301,27 @@ mod tests {
         assert_eq!(engine.unsnooze_messages(vec![id]).map(|a| a.len()), Ok(1));
         assert_eq!(engine.snooze_info(id), Ok(None));
         assert_eq!(engine.unsnooze_messages(vec![id]), Ok(Vec::new()));
+    }
+
+    /// #1874 QA: snoozed offline and still unconfirmed at its wake time (the
+    /// Fixtures account never connects). On the PR's head the wake took
+    /// nothing and `next_snooze_wake` kept returning the past time, so the
+    /// background job rescheduled itself at once, for ever. Now it comes back
+    /// on this device, and nothing is due after the wake.
+    #[test]
+    fn an_overdue_unconfirmed_snooze_wakes_and_is_never_due_again() {
+        let (_dir, engine, id) = setup(Some("lunch@example.net"));
+        let wake = now() - 60;
+        assert_eq!(
+            engine.snooze_messages(vec![id], wake).map(|a| a.len()),
+            Ok(1)
+        );
+        assert_eq!(engine.next_snooze_wake(), Ok(Some(wake)), "due");
+        let woken = engine.wake_due_snoozes().expect("wake");
+        assert_eq!(woken.len(), 1, "it comes back");
+        assert_eq!(woken[0].message_id, Some(id));
+        assert_eq!(engine.snooze_info(id), Ok(None));
+        assert_eq!(engine.next_snooze_wake(), Ok(None), "nothing due again");
     }
 
     #[test]
@@ -466,6 +487,220 @@ mod tests {
             engine.accounts_with_server_work(),
             Ok(vec![woken.0, queued.0, to_snooze.0, moved.0])
         );
+    }
+
+    /// #1828: an account is listed only for work its replay can carry out
+    /// now. A JMAP replay does actions and synced moves only, a local-only
+    /// account's replay completes its actions on the device, and a signed-out
+    /// account's login isn't tried. Every expected list is written out here
+    /// from those rules, never read back from the query.
+    #[test]
+    fn accounts_with_server_work_are_those_their_replay_can_serve() {
+        use mailcrane_store::{SignInMethod, SignInScope};
+        let (dir, engine, _id) = setup(Some("lunch@example.net"));
+        let path = dir.path().join("m.db");
+        let store = Store::open(&path).expect("store");
+        let db = rusqlite::Connection::open(&path).expect("db");
+        // The setup's account has no work: it stays out of every list.
+        let new_account = |name: &str, kind: &str| {
+            let id = store
+                .insert_account(&NewAccount {
+                    display_name: name.into(),
+                    email: format!("{name}@example.org"),
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 587,
+                    smtp_security: Security::Starttls,
+                    username: format!("{name}@example.org"),
+                })
+                .expect("account");
+            match kind {
+                // A session URL nothing answers on, and no password stored:
+                // any session attempt fails.
+                "jmap" => db
+                    .execute(
+                        "UPDATE accounts SET protocol = 'jmap', \
+                         jmap_session_url = 'https://127.0.0.1:9/jmap/session' WHERE id = ?1",
+                        [id.0],
+                    )
+                    .expect("jmap"),
+                "local" => db
+                    .execute("UPDATE accounts SET local_only = 1 WHERE id = ?1", [id.0])
+                    .expect("local"),
+                _ => 0,
+            };
+            id
+        };
+        let op = |account: mailcrane_store::AccountId| {
+            db.execute(
+                "INSERT INTO folders (account_id, remote_name, display_name) \
+                 VALUES (?1, 'Q' || ?1, 'Q')",
+                [account.0],
+            )
+            .expect("folder");
+            db.execute(
+                "INSERT INTO pending_ops (account_id, kind, folder_id, next_attempt_at, created_at) \
+                 VALUES (?1, 'flag', last_insert_rowid(), 0, 0)",
+                [account.0],
+            )
+            .expect("op");
+        };
+        let draft = |account: mailcrane_store::AccountId| {
+            db.execute(
+                "INSERT INTO drafts (account_id, message_id_header, dirty, updated_at) \
+                 VALUES (?1, 'draft' || ?1 || '@example.net', 1, 0)",
+                [account.0],
+            )
+            .expect("draft");
+        };
+        let moved = |account: mailcrane_store::AccountId| {
+            db.execute(
+                "INSERT INTO folders (account_id, remote_name, display_name) \
+                 VALUES (?1, 'Moved', 'Moved')",
+                [account.0],
+            )
+            .expect("folder");
+            db.execute(
+                "INSERT INTO moved_into_unsynced (folder_id) VALUES (last_insert_rowid())",
+                [],
+            )
+            .expect("moved into");
+        };
+        let to_wake = |account: mailcrane_store::AccountId| {
+            store
+                .snooze_message(&mailcrane_store::NewSnooze {
+                    account_id: account,
+                    message_id_header: "lunch@example.net".into(),
+                    original_folder_id: None,
+                    hide_message: None,
+                    snapshot_from: None,
+                    wake_at: 1_000,
+                })
+                .expect("snooze")
+                .expect("not waking");
+            db.execute(
+                "UPDATE snoozes SET state = 'to_wake' WHERE account_id = ?1",
+                [account.0],
+            )
+            .expect("to wake");
+        };
+        let copy = |account: mailcrane_store::AccountId| {
+            db.execute(
+                "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, \
+                 message_id_header, state, sent_copy, next_attempt_at, created_at) \
+                 VALUES (?1, x'00', 'a', 'b', 'copy' || ?1 || '@example.net', 'sent', \
+                 'pending', 0, 0)",
+                [account.0],
+            )
+            .expect("outbox");
+        };
+        let sign_out = |account: mailcrane_store::AccountId, scope: SignInScope| {
+            assert!(store
+                .set_sign_in_needed(account, scope, SignInMethod::Password, 1_000)
+                .expect("signed out"));
+        };
+
+        let jmap_draft = new_account("jmapdraft", "jmap");
+        draft(jmap_draft);
+        let jmap_op = new_account("jmapop", "jmap");
+        op(jmap_op);
+        let jmap_moved = new_account("jmapmoved", "jmap");
+        moved(jmap_moved);
+        let jmap_wake = new_account("jmapwake", "jmap");
+        to_wake(jmap_wake);
+        let jmap_copy = new_account("jmapcopy", "jmap");
+        copy(jmap_copy);
+        let jmap_sending = new_account("jmapsending", "jmap");
+        op(jmap_sending);
+        moved(jmap_sending);
+        sign_out(jmap_sending, SignInScope::Sending);
+        // Signed out of receiving with every kind of work.
+        let imap_out = new_account("imapout", "imap");
+        op(imap_out);
+        draft(imap_out);
+        moved(imap_out);
+        to_wake(imap_out);
+        copy(imap_out);
+        sign_out(imap_out, SignInScope::Receiving);
+        // Its replay still logs in to IMAP, which saves Sent copies too.
+        let imap_sending = new_account("imapsending", "imap");
+        copy(imap_sending);
+        sign_out(imap_sending, SignInScope::Sending);
+        let local_op = new_account("localop", "local");
+        op(local_op);
+        let local_draft = new_account("localdraft", "local");
+        draft(local_draft);
+        let local_wake = new_account("localwake", "local");
+        to_wake(local_wake);
+        // A local account never signs in: a stray row changes nothing.
+        let local_out = new_account("localout", "local");
+        op(local_out);
+        sign_out(local_out, SignInScope::Receiving);
+
+        let check = |expected: Vec<i64>| {
+            assert_eq!(engine.accounts_with_server_work(), Ok(expected.clone()));
+            for account in store.list_accounts().expect("accounts") {
+                assert_eq!(
+                    store.has_server_work(account.id).expect("has work"),
+                    expected.contains(&account.id.0),
+                    "has_server_work({}) agrees with the list",
+                    account.id.0
+                );
+            }
+        };
+        check(vec![
+            jmap_op.0,
+            jmap_moved.0,
+            imap_sending.0,
+            local_op.0,
+            local_out.0,
+        ]);
+        // No session is opened for work the JMAP replay has no step for: the
+        // session URL answers nothing and no password is stored, so any
+        // attempt would fail.
+        assert_eq!(engine.replay_actions(jmap_draft.0), Ok(0));
+        assert_eq!(engine.replay_actions(jmap_wake.0), Ok(0));
+        assert_eq!(engine.replay_actions(jmap_copy.0), Ok(0));
+        // Nor a login an account is signed out of: its work waits for the
+        // sign-in, reported as the login's own failure would be.
+        let sign_in_again = Err(crate::sync::failed(
+            mailcrane_core::events::SyncErrorKind::SignInAgain,
+        ));
+        assert_eq!(engine.replay_actions(jmap_sending.0), sign_in_again);
+        assert_eq!(engine.replay_actions(imap_out.0), sign_in_again);
+        // A signed-out account with nothing its replay could do has nothing left.
+        sign_out(
+            store.list_accounts().expect("accounts")[0].id,
+            SignInScope::Receiving,
+        );
+        let jmap_out = new_account("jmapout", "jmap");
+        draft(jmap_out);
+        sign_out(jmap_out, SignInScope::Receiving);
+        let first = store.list_accounts().expect("accounts")[0].id;
+        assert_eq!(engine.replay_actions(first.0), Ok(0));
+        assert_eq!(engine.replay_actions(jmap_out.0), Ok(0));
+        // Signed in again: listed again.
+        store.clear_sign_in_needed(imap_out).expect("signed in");
+        check(vec![
+            jmap_op.0,
+            jmap_moved.0,
+            imap_out.0,
+            imap_sending.0,
+            local_op.0,
+            local_out.0,
+        ]);
+        store.clear_sign_in_needed(jmap_sending).expect("signed in");
+        check(vec![
+            jmap_op.0,
+            jmap_moved.0,
+            jmap_sending.0,
+            imap_out.0,
+            imap_sending.0,
+            local_op.0,
+            local_out.0,
+        ]);
     }
 
     #[test]

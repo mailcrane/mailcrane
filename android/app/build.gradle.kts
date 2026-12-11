@@ -517,11 +517,14 @@ androidComponents {
 }
 
 // Open-source licences (#366): Settings → About → Open-source licences reads
-// assets/licences.json, built here from two sources, with no network at run time:
+// assets/licences.json, built here from three sources, with no network at run time:
 //   - the Rust core: licences/rust-licences.txt, written by `cargo xtask licences`
 //     (cargo-about over mailcrane-ffi) and checked for freshness by `cargo xtask ci`;
 //   - the Android libraries: each module of the release runtime classpath (the one
-//     checkFreeDependencies reads) with the licence in its Maven POM.
+//     checkFreeDependencies reads) with the licence in its Maven POM;
+//   - third-party data compiled into the core outside any crate (the ISPDB, the
+//     Public Suffix List): licences/bundled-data.toml, which `cargo xtask ci` checks
+//     against the data/ folders the core includes (#1655).
 // The build fails when a library's licence is missing, unknown or not on the
 // allowed list in core/deny.toml, so nothing reaches a release unlisted.
 
@@ -662,12 +665,20 @@ abstract class GenerateLicences : DefaultTask() {
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val rustNotices: RegularFileProperty
 
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val bundledData: RegularFileProperty
+
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val texts: DirectoryProperty
 
     @get:Input
     abstract val androidLibraries: ListProperty<String>
+
+    /** core/deny.toml's `allow` list. */
+    @get:Input
+    abstract val allowed: ListProperty<String>
 
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
@@ -681,6 +692,7 @@ abstract class GenerateLicences : DefaultTask() {
             throw GradleException("licences/rust-licences.txt lists no crates; run `cargo xtask licences`")
         }
         val problems = mutableListOf<String>()
+        readData(textMap, libraries, problems)
         for (entry in androidLibraries.get()) {
             val (coordinates, licence) = entry.split('\t', limit = 2)
             if (licence.startsWith("!")) {
@@ -707,7 +719,7 @@ abstract class GenerateLicences : DefaultTask() {
         }
         if (problems.isNotEmpty()) {
             throw GradleException(
-                "Open-source licences (#366): these release libraries can't be listed:\n" +
+                "Open-source licences (#366): these release libraries or bundled datasets can't be listed:\n" +
                     problems.joinToString("\n") { "  $it" },
             )
         }
@@ -718,6 +730,69 @@ abstract class GenerateLicences : DefaultTask() {
         out.mkdirs()
         out.resolve("licences.json").writeText(json + "\n")
         logger.lifecycle("Open-source licences: ${libraries.size} libraries, ${textMap.size} licence texts.")
+    }
+
+    // Each [[data]] entry of licences/bundled-data.toml, a small TOML subset (see its
+    // header): `key = "text"` lines and `paths = [` lists, which only xtask reads.
+    private fun readData(
+        textMap: MutableMap<String, Map<String, String>>,
+        libraries: MutableList<Map<String, String>>,
+        problems: MutableList<String>,
+    ) {
+        val entries = mutableListOf<MutableMap<String, String>>()
+        var inList = false
+        bundledData.get().asFile.readLines().forEachIndexed { i, raw ->
+            val line = raw.trim()
+            when {
+                line.isEmpty() || line.startsWith("#") -> {}
+                inList ->
+                    when {
+                        line == "]" -> inList = false
+                        Regex("^\"[^\"\\\\]*\",?$").matches(line) -> {}
+                        // An unclosed list would quietly swallow the next entry.
+                        else -> throw GradleException("licences/bundled-data.toml:${i + 1}: can't read `$line`")
+                    }
+                line == "[[data]]" -> entries += mutableMapOf<String, String>()
+                Regex("^[a-z_]+\\s*=\\s*\\[$").matches(line) -> inList = true
+                else -> {
+                    val match = Regex("^([a-z_]+)\\s*=\\s*\"([^\"\\\\]*)\"$").find(line)
+                    val entry = entries.lastOrNull()
+                    if (match == null || entry == null) {
+                        throw GradleException("licences/bundled-data.toml:${i + 1}: can't read `$line`")
+                    }
+                    entry[match.groupValues[1]] = match.groupValues[2]
+                }
+            }
+        }
+        for (entry in entries) {
+            val name = entry["name"].orEmpty()
+            val licence = entry["licence"].orEmpty()
+            val missing = listOf("name", "licence", "version", "source").filter { entry[it].isNullOrBlank() }
+            if (missing.isNotEmpty()) {
+                problems += "bundled data ${name.ifEmpty { "entry" }}: no ${missing.joinToString()}"
+                continue
+            }
+            if (licence !in allowed.get()) {
+                problems += "bundled data $name: $licence isn't in core/deny.toml's allow list (AGENTS.md §5)"
+                continue
+            }
+            val textFile = texts.get().file("$licence.txt").asFile
+            if (!textFile.isFile) {
+                problems += "bundled data $name: $licence has no text; add android/app/licences/texts/$licence.txt"
+                continue
+            }
+            val key = "spdx-$licence"
+            textMap.getOrPut(key) { mapOf("id" to licence, "text" to textFile.readText().trimEnd()) }
+            libraries +=
+                mapOf(
+                    "name" to name,
+                    "version" to entry.getValue("version"),
+                    "kind" to "data",
+                    "licence" to licence,
+                    "text" to key,
+                    "url" to entry.getValue("source"),
+                )
+        }
     }
 
     // Blocks of "@@licence <id>", "@@crate <name> <version> [<repository>]"…, "@@text",
@@ -763,8 +838,10 @@ abstract class GenerateLicences : DefaultTask() {
 
 val generateLicences by tasks.registering(GenerateLicences::class) {
     rustNotices.set(layout.projectDirectory.file("licences/rust-licences.txt"))
+    bundledData.set(layout.projectDirectory.file("licences/bundled-data.toml"))
     texts.set(layout.projectDirectory.dir("licences/texts"))
     androidLibraries.set(androidLibraryLicences)
+    allowed.set(allowedLicences)
 }
 
 androidComponents {

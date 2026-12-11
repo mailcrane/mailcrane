@@ -146,7 +146,7 @@ try {
 
     # 3. The switch on a Gradle command: no change (the server is only started, as before), no line.
     $r = Invoke-Case @{ MAILCRANE_HEAVY_NO_SCCACHE = '1'; RUSTC_WRAPPER = 'sccache' } @($fakeGradle, 'assembleDebug')
-    Check ($r.Code -eq 0 -and $r.Cargo.Count -ge 1 -and $r.Cargo[0] -eq 'gradle assembleDebug') 'the switch on Gradle: the command runs' (Format-Case $r)
+    Check ($r.Code -eq 0 -and $r.Cargo.Count -ge 1 -and $r.Cargo[0] -eq 'gradle assembleDebug --max-workers=2') 'the switch on Gradle: the command runs' (Format-Case $r)
     Check ($r.Out -notmatch 'without sccache' -and (Get-Calls $r) -join ' / ' -eq '--start-server') 'the switch on Gradle: no line, and sccache as before (only --start-server)' (Format-Case $r)
 
     # 4. A healthy server: one start, one probe, no restart; cargo keeps the wrapper.

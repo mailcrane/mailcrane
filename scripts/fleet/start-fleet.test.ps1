@@ -502,6 +502,13 @@ $routine = @(
     'adb devices', 'adb shell dumpsys window'
 )
 foreach ($c in $routine) { Check ((Get-Verdict $c) -eq 'allow') "allowed: $c (got $(Get-Verdict $c))" }
+# #1950: emu.ps1 is the seats' allowlisted way onto the emulator; raw adb install stays denied.
+$emuRules = @('Bash(scripts/fleet/emu.ps1 *)', 'Bash(powershell -NoProfile -File scripts/fleet/emu.ps1 *)', 'Bash(pwsh -NoProfile -File scripts/fleet/emu.ps1 *)')
+Check (@($emuRules | Where-Object { @($lists.allow) -cnotcontains $_ }).Count -eq 0) "the emu.ps1 patterns are in the shared allow list"
+Check (@($lists.deny) -ccontains 'Bash(adb install*)') "Bash(adb install*) is still in the shared deny list"
+foreach ($c in 'powershell -NoProfile -File scripts/fleet/emu.ps1 install -Apk a.apk', 'scripts/fleet/emu.ps1 dev-mail start') {
+    Check ((Get-Verdict $c) -eq 'allow' -and (Get-Verdict $c 'PowerShell') -eq 'allow') "allowed: $c"
+}
 # The role's own rebase push and golden recording are never refused, but always asked, though 'git push *' allows.
 $asked = @(
     'git push --force-with-lease origin 420-x', 'git push origin 420-x --force-with-lease',

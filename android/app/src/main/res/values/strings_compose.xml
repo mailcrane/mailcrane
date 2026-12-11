@@ -31,6 +31,10 @@
     <string name="compose_error_no_key_for_alias">This From address has no key of its own, so the message can’t be signed as it. Send it from your main address.</string>
     <!-- Outbox row: not sent because it was to be signed as an alias address that has no OpenPGP key of its own (#1661, #1677). -->
     <string name="outbox_failed_no_key_for_alias">Not sent: this From address has no key of its own to sign with. Edit it to send from your main address.</string>
+    <!-- Outbox row: given up after a day because the phone's secure storage stayed locked (not unlocked since it restarted), so the password couldn't be read; nothing reached the server (#1601). -->
+    <string name="outbox_failed_secrets_unavailable">Not sent: the password couldn’t be read because the phone stayed locked. Unlock it, then retry.</string>
+    <!-- Outbox row: not sent because the app's own storage or secure storage failed; nothing reached the server (#1601). -->
+    <string name="outbox_failed_storage">Not sent: something saved on this device couldn’t be read. Retry, and if it fails again, update the account’s password.</string>
     <!-- The compose screen's title for a reply, a forward and an opened draft; "New message" stays for the rest (#1392). -->
     <string name="compose_title_reply">Reply</string>
     <string name="compose_title_reply_all">Reply all</string>
@@ -49,6 +53,16 @@
     <string name="compose_attach_refused_unreadable">%1$s: couldn’t be read. Try saving it to your phone first, then attach it from there</string>
     <!-- One refused file: the same file is already attached, so it isn't attached twice (#1442). -->
     <string name="compose_attach_refused_duplicate">%1$s: already attached</string>
+    <!-- One refused file Mailcrane won't read: not a content:// link, one to Mailcrane's own files, one to data such as contacts, or one shared without access to it (#1341). -->
+    <string name="compose_attach_refused_not_allowed">%1$s: not attached. Mailcrane can’t attach files from this source. Try saving it to your phone first, then attach it from there.</string>
+    <!-- One refused file past the most one share can add: %1$s is its name, %2$s the limit, a number formatted for the locale (#1341). -->
+    <string name="compose_attach_refused_too_many">%1$s: not attached. One share can add %2$s files at most.</string>
+    <!-- Toast: another app shared something, or a mail link was opened, before any account was added (#1341). -->
+    <string name="share_needs_account">Add an account first, then share again.</string>
+    <!-- Toast: a share or mail link (mailto:) over the size or recipient limits; nothing opens (#1341). -->
+    <string name="share_link_refused">Mailcrane can’t open this: it’s too long or has too many recipients.</string>
+    <!-- Notice: the text shared from another app was cut to the limit: %1$s is the limit, a number formatted for the locale (#1341). -->
+    <string name="share_text_cut">The shared text was too long. Only the first %1$s characters were added.</string>
     <!-- Content description of the close button on the notice about files that weren't attached (#1315). -->
     <string name="compose_attach_refused_dismiss">Dismiss notice</string>
     <!-- What an Outbox row's buttons act on, in their spoken names: %1$s is the subject shown in the row (or "(no subject)"), %2$s its recipients as typed (#1440). -->

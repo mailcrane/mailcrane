@@ -77,8 +77,15 @@ private class FakeSearch : MailboxCore {
         limit: Int,
     ): List<MessageSummary> {
         localFailure?.let { throw SyncFailure.Failed(it) }
+        if (serverDone) afterServerGate?.await()
         return (if (serverDone) afterServer[query] else null) ?: local[query].orEmpty()
     }
+
+    /** When set, this device's search waits for it once the server has answered (#1390 review). */
+    var afterServerGate: CompletableDeferred<Unit>? = null
+
+    /** When set, the check whether a folder has a server to ask waits for it (#1390 review). */
+    var checkGate: CompletableDeferred<Unit>? = null
 
     /** The server's matches per query (#1339); without one, the ones it stored ([afterServer]). */
     var server = mapOf<String, List<MessageSummary>>()
@@ -95,6 +102,7 @@ private class FakeSearch : MailboxCore {
         query: String,
     ): ServerSearchResult {
         serverAsked++
+        foldersAsked += folderId
         serverGate?.await()
         serverFailure?.let { throw SyncFailure.Failed(it) }
         serverDone = true
@@ -109,7 +117,16 @@ private class FakeSearch : MailboxCore {
     /** An IMAP account's folder; false for a JMAP or local account (#1339 review). */
     var imap = true
 
-    override suspend fun canSearchServer(folderId: Long) = imap
+    /** When set, only these folders have a server to ask (#1390); otherwise [imap] for every folder. */
+    var imapFolders: Set<Long>? = null
+
+    /** The folders the server search asked, in order (#1390). */
+    val foldersAsked = mutableListOf<Long>()
+
+    override suspend fun canSearchServer(folderId: Long): Boolean {
+        checkGate?.await()
+        return imapFolders?.contains(folderId) ?: imap
+    }
 
     var matchesReadAgain = 0
 
@@ -590,6 +607,183 @@ class SearchViewModelTest {
         vm.submit()
         scheduler.runCurrent()
         assertEquals(1, notices(vm).size)
+    }
+
+    @Test
+    fun anotherFolderOfTheAccountIsTheOneTheServerIsAskedAbout() {
+        // #1390: the model is kept per account; search opened from another folder asks the server about that one.
+        val core = FakeSearch().apply { afterServer = mapOf("lunch" to listOf(summary(2))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.showFolder(8)
+        scheduler.runCurrent()
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(8L), core.foldersAsked)
+    }
+
+    @Test
+    fun anotherFolderDropsTheLastFoldersServerMatchesAndChecksAgain() {
+        // #1390: a JMAP-like folder (no server to ask) after an IMAP one; the server matches were the old folder's.
+        val core =
+            FakeSearch().apply {
+                imapFolders = setOf(7)
+                local = mapOf("lunch" to listOf(summary(1)))
+                server = mapOf("lunch" to listOf(summary(2)))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.canSearchServer)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.serverSearched)
+        assertEquals(listOf(1L, 2L), ids(vm)?.sorted())
+        vm.showFolder(9)
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.canSearchServer)
+        assertFalse(vm.state.value.serverSearched)
+        assertEquals(listOf(1L), ids(vm))
+        // The query and its local results stay: they are for the whole account.
+        assertEquals("lunch", vm.state.value.query)
+    }
+
+    @Test
+    fun aLocalMatchTheServerAlsoFoundStaysAfterAFolderSwitch() {
+        // #1390 self-review: message 1 matches here and on the last folder's server; it is a local match still.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                server = mapOf("lunch" to listOf(summary(1), summary(2)))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(1L, 2L), ids(vm)?.sorted())
+        vm.showFolder(8)
+        scheduler.runCurrent()
+        assertEquals(listOf(1L), ids(vm))
+    }
+
+    @Test
+    fun aSubmitJustBeforeAFolderSwitchStillSearchesHere() {
+        // #1390 self-review: the switch drops only the server's answer for the last folder, not the local search
+        // or the recent search.
+        val settings = FakeAppSettings()
+        val core = FakeSearch().apply { local = mapOf("invoice" to listOf(summary(3))) }
+        val vm = SearchViewModel(core, settings, 1, 7)
+        vm.onQueryChange("invoice")
+        vm.submit()
+        vm.showFolder(8)
+        scheduler.runCurrent()
+        assertEquals(listOf(3L), ids(vm))
+        assertEquals(listOf("invoice"), settings.recentSearches.value)
+    }
+
+    @Test
+    fun aServerSearchOfTheLastFolderIsDropped() {
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                server = mapOf("lunch" to listOf(summary(2)))
+                serverGate = gate
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.searchingServer)
+        vm.showFolder(8)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.searchingServer)
+        assertFalse(vm.state.value.serverSearched)
+        assertEquals(listOf(1L), ids(vm))
+    }
+
+    @Test
+    fun aFolderShownWhileTheServerAnswerIsMergedDoesntGetIt() {
+        // #1390 review: the last folder's server answer came, and its merge was waiting on this device's search
+        // when the folder changed.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                server = mapOf("lunch" to listOf(summary(2)))
+                afterServerGate = gate
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(7L), core.foldersAsked)
+        vm.showFolder(8)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(1L), ids(vm))
+        assertFalse(vm.state.value.serverSearched)
+        assertEquals(emptyList<Long>(), vm.state.value.serverIds)
+    }
+
+    @Test
+    fun aSearchWaitingOnTheCheckWaitsForTheLatestFolders() {
+        // #1390 review: the folder changed twice while Search the server waited for the check; the first check,
+        // cancelled, must not end the wait with "no server to ask".
+        val gate = CompletableDeferred<Unit>()
+        val core = FakeSearch().apply { local = mapOf("lunch" to emptyList()) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        core.checkGate = gate
+        vm.showFolder(8)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        vm.showFolder(9)
+        scheduler.runCurrent()
+        assertTrue("nothing asked before the check answers", core.foldersAsked.isEmpty())
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(9L), core.foldersAsked)
+    }
+
+    @Test
+    fun theLastFoldersServerOnlyMatchesLeaveAtOnce() {
+        // #1390 review: even when this device's search again fails, folder 7's server matches don't stay listed
+        // in folder 8 as if they were local.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lunch" to listOf(summary(1)))
+                server = mapOf("lunch" to listOf(summary(2)))
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(listOf(1L, 2L), ids(vm)?.sorted())
+        core.localFailure = SyncErrorKind.NETWORK
+        vm.showFolder(8)
+        assertEquals(listOf(1L), ids(vm))
+        scheduler.runCurrent()
+        assertEquals(listOf(1L), ids(vm))
+    }
+
+    @Test
+    fun theUnifiedInboxAndAnAccountNeverShareAModel() {
+        // #1390: they have models of their own (searchViewModelKey); a cross-over is ignored, not half applied.
+        val core = FakeSearch()
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.showFolder(UNIFIED_FOLDER_ID)
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.everyAccount)
+        assertTrue(vm.state.value.canSearchServer)
+        val all = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        all.showFolder(7)
+        scheduler.runCurrent()
+        assertTrue(all.state.value.everyAccount)
+        assertFalse(all.state.value.canSearchServer)
     }
 
     @Test

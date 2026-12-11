@@ -12,6 +12,61 @@ use mailcrane_core::events;
 use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
 use mailcrane_core::secrets::SecretStore;
 use mailcrane_store::{AccountId, OutboxId, OutboxState, ScheduleMode, SentCopy, Store};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// The outbox messages this process is sending right now (#1932), by
+/// database ([`Store::scope_of`]: ids start at 1 in every database) and id.
+/// A message is marked before its claim makes it `sending`, so recovery
+/// ([`SyncEngine::recover_outbox`]) never takes it for one a stopped app
+/// left, and never queues it again while it goes out. Process-wide, not per
+/// [`SyncEngine`]: the apps make an engine per call. Counted, as compose
+/// and the background sender can both mark one message (only one of them
+/// claims it): the mark holds until the last of them is done.
+///
+/// Scheduled messages handed to the server (`decide_scheduled`) are marked
+/// too (#1940), though on Android the background sender runs that and
+/// recovery one at a time per account (`AccountSends`).
+static IN_FLIGHT: Mutex<BTreeMap<(String, i64), usize>> = Mutex::new(BTreeMap::new());
+
+fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usize>> {
+    // A panic while it was held leaves the set itself whole.
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether this process is sending message `id` of the database `scope`
+/// right now.
+fn is_in_flight(scope: &str, id: OutboxId) -> bool {
+    in_flight_set().contains_key(&(scope.to_owned(), id.0))
+}
+
+/// Marks a message as being sent by this process until it is dropped, on
+/// every return path (#1932).
+struct InFlight {
+    key: (String, i64),
+}
+
+impl InFlight {
+    fn mark(scope: &str, id: OutboxId) -> Self {
+        let key = (scope.to_owned(), id.0);
+        *in_flight_set().entry(key.clone()).or_insert(0) += 1;
+        Self { key }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut set = in_flight_set();
+        match set.get_mut(&self.key) {
+            Some(count) if *count > 1 => *count -= 1,
+            _ => {
+                set.remove(&self.key);
+            }
+        }
+    }
+}
 
 /// Where a message in the outbox is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -207,6 +262,8 @@ pub(crate) async fn send_via_outbox_with(
 ) -> Result<SendResult, SendFailure> {
     let account = AccountId(draft.account_id);
     let id = enqueue_draft(db_path, draft)?;
+    // Before the claim, until every return below (#1932).
+    let _in_flight = InFlight::mark(&Store::scope_of(db_path), id);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     // No server or credentials yet is recorded like a failed send (#1493):
     // offline before an OAuth token could be had keeps it queued, no
@@ -392,9 +449,18 @@ pub fn reschedule_outbox(
 /// What the background sender should do next.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct OutboxStatus {
-    /// Messages still queued.
+    /// Messages still to send: queued, or left `sending` and waiting for
+    /// `recover_outbox` (held while the Sent search gets no answer, #1924),
+    /// not counting those this process is sending right now (#1932).
     pub remaining: u32,
-    /// When the next one is due (Unix seconds), if any.
+    /// Of `remaining`, those left `sending` (#1947 review). While it isn't
+    /// zero the app runs `recover_outbox` again before its next pass, and
+    /// when it equals `remaining` (nothing queued) it saves the Sent copies
+    /// of what went out rather than wait for the held ones.
+    pub held: u32,
+    /// When to look again (Unix seconds), if anything is left: when the
+    /// next queued message is due, or a few minutes from now when one left
+    /// `sending` is to be checked again, whichever comes first.
     pub next_attempt_at: Option<i64>,
 }
 
@@ -404,6 +470,29 @@ fn purge_deleted(db_path: &str) {
     if let Ok(store) = Store::open(db_path) {
         let _ = outbox::purge_deleted(&store, now());
     }
+}
+
+/// Decides who sends the account's scheduled messages whose sender isn't
+/// decided yet (M4-07, #1938), through core's
+/// [`outbox::decide_scheduled_marking`]: the server holds what it can (RFC
+/// 4865 `FUTURERELEASE`), the rest is marked for this device, and a
+/// scheduled message whose time has passed goes to the device and out in
+/// this same pass. Core leaves them undecided while the account is signed
+/// out for sending (#766) or the server can't be reached. Each hand-over is
+/// marked in flight (#1940), so recovery leaves it alone. Its own function
+/// so the `Store` is dropped before the due loop opens one per message.
+async fn decide_scheduled(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    options: &core::SendOptions,
+) -> Result<(), mailcrane_store::StoreError> {
+    let store = Store::open(db_path)?;
+    let scope = Store::scope_of(db_path);
+    outbox::decide_scheduled_marking(&store, secrets, account, options, now(), &|id| {
+        InFlight::mark(&scope, id)
+    })
+    .await
 }
 
 fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {
@@ -416,18 +505,26 @@ fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailu
         .collect())
 }
 
+/// Core's [`outbox::status`], leaving out what this process is sending
+/// right now (#1932).
 fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure> {
-    let storage = |_| failed(events::SyncErrorKind::Storage);
-    let store = Store::open(db_path).map_err(storage)?;
-    let remaining = store
-        .list_outbox(account)
-        .map_err(storage)?
-        .iter()
-        .filter(|m| m.state == OutboxState::Queued)
-        .count();
+    let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
+    let scope = store.cache_scope();
+    // Recovery checks a message left `sending` in the Sent folder over IMAP.
+    // A JMAP or local account's is never checked by it, so it isn't counted
+    // (#1947 self-review): it would keep the sender waking every few minutes
+    // for nothing, as it stays `sending` either way.
+    let checked = matches!(
+        store.account_protocol(account),
+        Ok(Some(mailcrane_store::Protocol::Imap))
+    ) && !store.is_local_account(account).unwrap_or(false);
+    let in_flight = |id| !checked || is_in_flight(scope, id);
+    let pending = outbox::status(&store, account, now(), &in_flight)
+        .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {
-        remaining: u32::try_from(remaining).unwrap_or(u32::MAX),
-        next_attempt_at: store.next_outbox_attempt(account).map_err(storage)?,
+        remaining: u32::try_from(pending.remaining).unwrap_or(u32::MAX),
+        held: u32::try_from(pending.held).unwrap_or(u32::MAX),
+        next_attempt_at: pending.next_attempt_at,
     })
 }
 
@@ -459,7 +556,24 @@ pub(crate) async fn send_outbox_with(
     let storage = |_| failed(events::SyncErrorKind::Storage);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     purge_deleted(db_path);
+    // The same order as core's `send_due`: after the OAuth refresh, so the
+    // SMTP sign-in sees a fresh token, and before the due loop. A database
+    // error here never stops the account's other mail, nor the status the
+    // app schedules its next pass by (#1938 review): the undecided ones are
+    // asked about again next pass, and one that comes due goes from here.
+    if decide_scheduled(db_path, secrets, account, options)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            account = account.0,
+            "couldn't decide who sends scheduled messages"
+        );
+    }
+    let scope = Store::scope_of(db_path);
     for id in due_ids(db_path, account)? {
+        // Before the claim, until this message is done with (#1932).
+        let _in_flight = InFlight::mark(&scope, id);
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
             // Kept queued: signed out for sending (#766), or offline before
@@ -623,27 +737,40 @@ pub fn edit_outbox(db_path: String, outbox_id: i64) -> Result<i64, OutboxFailure
 impl SyncEngine {
     /// For messages left `sending` when the app stopped: marks them sent if
     /// their Message-ID is in the Sent folder, otherwise queues them again.
-    /// Call on start-up, before `send_outbox`. Returns how many were found
-    /// sent. Blocking.
+    /// Call on start-up, before `send_outbox`, and again while
+    /// `send_outbox` reports messages left. Returns how many were found
+    /// sent. Messages this process is sending right now are left alone
+    /// (#1932). Blocking.
     pub fn recover_outbox(&self, account_id: i64) -> Result<u32, SyncFailure> {
         let account = AccountId(account_id);
-        let interrupted = {
+        let (scope, interrupted) = {
             let store = self.open_store()?;
+            let scope = store.cache_scope().to_owned();
             // Messages deleted before the app stopped: their delete stands
             // once the Undo hold has ended (#1364).
             let _ = outbox::purge_deleted(&store, now());
-            store
+            // A hand-over cut off by the app stopping needs no server: done
+            // here, so it reaches the device even when IMAP can't (#1940).
+            outbox::recover_interrupted_holds(&store, account, now(), &|id| {
+                is_in_flight(&scope, id)
+            })
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+            let interrupted = store
                 .interrupted_outbox(account)
                 .map_err(|_| failed(events::SyncErrorKind::Storage))?
-                .len()
+                .iter()
+                .filter(|m| !is_in_flight(&scope, m.id))
+                .count();
+            (scope, interrupted)
         };
         if interrupted == 0 {
             return Ok(0);
         }
         let found = self.with_session(account, |store, session, _listener| {
-            Box::pin(
-                async move { outbox::recover_interrupted(store, session, account, now()).await },
-            )
+            Box::pin(async move {
+                let in_flight = |id| is_in_flight(&scope, id);
+                outbox::recover_interrupted_except(store, session, account, now(), &in_flight).await
+            })
         })?;
         Ok(u32::try_from(found).unwrap_or(u32::MAX))
     }

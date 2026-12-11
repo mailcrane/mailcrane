@@ -422,8 +422,8 @@
     <string name="about_licence_summary">Mozilla Public License 2.0</string>
     <string name="about_licences">Open-source licences</string>
     <string name="about_licences_summary">The free software Mailcrane is built with</string>
-    <!-- %1$d: how many libraries are listed -->
-    <string name="about_licences_intro">Mailcrane is built with %1$d open-source libraries. Tap one to read its licence.</string>
+    <!-- %1$d: how many libraries and datasets are listed -->
+    <string name="about_licences_intro">Mailcrane is built with %1$d open-source libraries and datasets. Tap one to read its licence.</string>
     <!-- Under a library's name. %1$s: its version; %2$s: its licence, such as Apache-2.0 -->
     <string name="about_licence_rust">Rust library %1$s · %2$s</string>
     <!-- Under a library's name. %1$s: its version; %2$s: its licence, such as Apache-2.0 -->

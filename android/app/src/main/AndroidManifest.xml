@@ -33,10 +33,38 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- singleTask (#1341 QA): a share or mail link reaches the running app through onNewIntent, which waits
+                 while a message is being written, instead of starting a second copy over it (or in the sharing
+                 app's task). -->
+            <!-- Shares and mail links from other apps (#1341). Any app, web page or email can send these, with
+                 anything in them: they only fill Compose in, after the app lock, and nothing is sent without the
+                 user. ShareIntents.kt reads them. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SENDTO" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="mailto" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="mailto" />
             </intent-filter>
         </activity>
         <!-- The inbox widget (M4-11). -->
@@ -74,6 +102,17 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <!-- An app update stops the running service; this starts it again. -->
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- The background snooze wake is set again when the clock or time zone changes (#1426). Both
+             broadcasts are exempt from the limits on implicit broadcasts. -->
+        <receiver
+            android:name=".work.SnoozeTimeReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
 

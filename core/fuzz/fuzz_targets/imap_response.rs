@@ -19,15 +19,23 @@ fuzz_target!(|data: &[u8]| {
             if let Some(date) = fetch.internal_date.as_deref() {
                 let _ = mailcrane_imap::parse_internal_date(date);
             }
-            // The BODYSTRUCTURE walk's names stay within their caps (#1441).
+            // The BODYSTRUCTURE walk's names stay within their caps (#1441,
+            // #1884).
             for names in &fetch.attachment_names {
                 assert!(names.len() <= mailcrane_imap::MAX_ATTACHMENT_NAMES);
+                let mut total = 0usize;
                 for name in names {
                     for params in [&name.filename, &name.name] {
                         let bytes: usize = params.iter().map(|(_, v)| v.len()).sum();
                         assert!(bytes <= mailcrane_imap::MAX_ATTACHMENT_NAME_BYTES);
+                        assert!(params.len() <= mailcrane_imap::MAX_ATTACHMENT_NAME_PARAMS);
+                        assert!(params
+                            .iter()
+                            .all(|(k, _)| k.len() <= mailcrane_imap::MAX_ATTACHMENT_KEY_BYTES));
+                        total += params.len();
                     }
                 }
+                assert!(total <= mailcrane_imap::MAX_ATTACHMENT_PARAMS);
             }
         }
         // A response that uses no bytes would loop forever; that is a bug

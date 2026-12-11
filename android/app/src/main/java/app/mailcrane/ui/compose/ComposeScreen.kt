@@ -1,6 +1,7 @@
 package app.mailcrane.ui.compose
 
 import android.Manifest
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -71,11 +72,15 @@ import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.launch
 
-/** Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. */
+/**
+ * Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. [session] is new for
+ * each opening of the screen (#1981); required, so no caller can leave out the guard against a closing screen.
+ */
 @Composable
 fun ComposeScreen(
     accountId: Long,
     onDone: (ComposeResult) -> Unit,
+    session: Long,
     modifier: Modifier = Modifier,
     reply: ReplyRequest? = null,
     draft: DraftRequest? = null,
@@ -83,7 +88,9 @@ fun ComposeScreen(
     viewModel: ComposeViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    LaunchedEffect(viewModel, accountId, reply, draft, prefill) { viewModel.start(accountId, reply, draft, prefill) }
+    LaunchedEffect(viewModel, session, accountId, reply, draft, prefill) {
+        viewModel.start(accountId, reply, draft, prefill, session)
+    }
     LaunchedEffect(state.result) {
         state.result?.let {
             viewModel.reset()
@@ -103,6 +110,19 @@ fun ComposeScreen(
                     .sumOf { it.bytes.size.toLong() }
             scope.launch { viewModel.addAttachments(readAttachments(context, uris, MAX_ATTACHMENT_BYTES - attached)) }
         }
+    // Files another app shared (#1341), read in like a pick, with what is left of the limit. A rotation during the
+    // read starts it again; nothing was added yet, so nothing is attached twice. Closing waits for it (the view
+    // model's closeWhenRead), so the screen, and this read, stays until it ends or times out.
+    val shared = state.sharedFiles
+    val granted = state.sharedFilesGranted
+    LaunchedEffect(viewModel, shared) {
+        if (shared.isNullOrEmpty()) return@LaunchedEffect
+        val attached =
+            viewModel.state.value.attachments
+                .sumOf { it.bytes.size.toLong() }
+        val picked = readSharedFiles(context, shared.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached, granted)
+        viewModel.sharedFilesRead(shared, picked)
+    }
     ComposeContent(
         state = state,
         actions =

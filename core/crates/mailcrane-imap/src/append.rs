@@ -2,8 +2,8 @@
 //! and sent copies.
 
 use crate::command::Arg;
-use crate::parser::{Code, StatusKind, Untagged};
-use crate::session::Session;
+use crate::parser::{Code, StatusKind};
+use crate::session::{SearchAnswer, Session};
 use crate::store_cmds::ChangeError;
 
 /// Flags for an appended message.
@@ -103,9 +103,10 @@ impl Session {
     }
 
     /// `UID SEARCH HEADER Message-ID <id>` in the selected folder (RFC 9051
-    /// §6.4.4): the UIDs of messages with that Message-ID, ascending. `id`
-    /// is without angle brackets.
-    pub async fn uid_search_message_id(&mut self, id: &str) -> Result<Vec<u32>, ChangeError> {
+    /// §6.4.4): the UIDs of messages with that Message-ID, ascending, or
+    /// [`SearchAnswer::Unknown`] when the server sent no answer it had to
+    /// send (#1924). `id` is without angle brackets.
+    pub async fn uid_search_message_id(&mut self, id: &str) -> Result<SearchAnswer, ChangeError> {
         self.uid_search_message_id_in(id, false).await
     }
 
@@ -116,7 +117,7 @@ impl Session {
         &mut self,
         id: &str,
         deleted: bool,
-    ) -> Result<Vec<u32>, ChangeError> {
+    ) -> Result<SearchAnswer, ChangeError> {
         let value = format!("<{id}>");
         let mut args = vec![
             Arg::Raw("SEARCH"),
@@ -131,18 +132,18 @@ impl Session {
         if done.status != StatusKind::Ok {
             return Err(ChangeError::Refused { transient: false });
         }
-        let mut uids: Vec<u32> = done
-            .untagged
-            .iter()
-            .filter_map(|u| match u {
-                Untagged::Search(list) => Some(list.iter().copied()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        uids.sort_unstable();
-        uids.dedup();
-        Ok(uids)
+        // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753). The
+        // shared rule tells nothing found from no answer (#1924): a rev1
+        // server that leaves out an empty `* SEARCH` still reads as nothing
+        // found, so replay and the Sent copy don't stall on it.
+        Ok(match done.search_answer(self.capabilities(), false) {
+            SearchAnswer::Hits(mut uids) => {
+                uids.sort_unstable();
+                uids.dedup();
+                SearchAnswer::Hits(uids)
+            }
+            SearchAnswer::Unknown => SearchAnswer::Unknown,
+        })
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use mailcrane_core::secrets::{Secret, SecretKey};
 use mailcrane_store::{NewAccount, Security};
-use mailcrane_testkit::{FakeSmtp, Fault, MemorySecretStore};
+use mailcrane_testkit::{FakeSmtp, Fault, MemorySecretStore, Quirk};
 
 /// Only a hang guard: a busy machine (a Gradle build, disk or memory
 /// pressure) can stall the fake servers for seconds, and a short limit
@@ -17,9 +17,16 @@ struct Setup {
 }
 
 async fn setup(faults: &[Fault]) -> Setup {
+    setup_with(faults, &[]).await
+}
+
+async fn setup_with(faults: &[Fault], quirks: &[Quirk]) -> Setup {
     let mut builder = FakeSmtp::builder();
     for f in faults {
         builder = builder.fault(f.clone());
+    }
+    for q in quirks {
+        builder = builder.quirk(*q);
     }
     let smtp = builder.start().await.expect("fake smtp");
     let dir = tempfile::tempdir().expect("dir");
@@ -452,17 +459,497 @@ async fn a_local_only_account_has_no_server_on_every_path() {
 
 #[tokio::test]
 async fn a_jmap_secret_store_that_cannot_be_read_records_storage() {
-    // #1493: a read error isn't "no password stored".
+    // #1493: a read error isn't "no password stored". One that fails for
+    // good: a store only locked for now keeps it queued (#1601).
     let s = setup(&[]).await;
     let account = account_at(&s, Kind::Jmap, down_port(false));
     let mut d = draft(&s, "Locked");
     d.account_id = account;
     let id = enqueue_with_delay(s.db_path.clone(), d, 0, None).expect("queued");
     s.secrets
-        .fail_with(Some(mailcrane_core::secrets::SecretError::Unavailable));
+        .fail_with(Some(mailcrane_core::secrets::SecretError::Invalidated));
     send_outbox_with(&s.db_path, &s.secrets, AccountId(account), &options(&s))
         .await
         .expect("status");
     s.secrets.fail_with(None);
     assert_eq!(stored(&s, id).last_error.as_deref(), Some("storage"));
+}
+
+// Scheduled send through the app's sender (#1938): `send_outbox_with` decides
+// who sends each scheduled message, as core's `send_due` does.
+
+fn schedule_in(s: &Setup, account: i64, subject: &str, send_at: i64) -> i64 {
+    let mut d = draft(s, subject);
+    d.account_id = account;
+    schedule_message(s.db_path.clone(), d, send_at).expect("scheduled")
+}
+
+async fn pass(s: &Setup, account: i64) -> OutboxStatus {
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(account), &options(s))
+        .await
+        .expect("status")
+}
+
+fn mode_and_state(s: &Setup, id: i64) -> (ScheduleMode, OutboxState) {
+    let m = stored(s, id);
+    (m.schedule_mode, m.state)
+}
+
+/// `secs` (Unix seconds, UTC) as RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`, the form
+/// `HOLDUNTIL` takes (RFC 4865 §4). Days to civil date: Howard Hinnant's
+/// `civil_from_days`.
+fn rfc3339(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+#[test]
+fn the_test_clock_formats_as_rfc_3339() {
+    assert_eq!(rfc3339(1_800_003_600), "2027-01-15T09:00:00Z");
+    assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+}
+
+#[tokio::test]
+async fn a_scheduled_message_is_decided_on_the_send_pass() {
+    // No FUTURERELEASE: this device sends it at the time, and the Outbox
+    // says so instead of "Checking…".
+    let s = setup(&[]).await;
+    let id = schedule_in(&s, s.account, "Later", now() + 3_600);
+    let status = pass(&s, s.account).await;
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Device, OutboxState::Queued)
+    );
+    assert!(
+        s.smtp.sent().await.is_empty(),
+        "nothing sent before its time"
+    );
+    assert_eq!(status.remaining, 1);
+    assert_eq!(status.held, 0, "queued, not held");
+    let listed = list_outbox(s.db_path.clone(), s.account).expect("list");
+    assert_eq!(listed[0].scheduled_by, Some(ScheduledBy::Device));
+    assert_eq!(listed[0].state, OutboxEntryState::Queued);
+
+    // Moved: the question is asked again on the next pass.
+    reschedule_outbox(s.db_path.clone(), id, now() + 7_200).expect("moved");
+    assert_eq!(stored(&s, id).schedule_mode, ScheduleMode::Pending);
+    pass(&s, s.account).await;
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Device, OutboxState::Queued)
+    );
+    assert!(s.smtp.sent().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_server_with_futurerelease_holds_a_scheduled_message() {
+    // The fake holds up to 604800 s (a week).
+    let s = setup_with(&[], &[Quirk::FutureRelease]).await;
+    let send_at = now() + 3_600;
+    let id = schedule_in(&s, s.account, "Held", send_at);
+    let status = pass(&s, s.account).await;
+    let sent = s.smtp.sent().await;
+    assert_eq!(sent.len(), 1, "handed over at once");
+    assert_eq!(
+        sent[0].mail_params,
+        [format!("HOLDUNTIL={}", rfc3339(send_at))]
+    );
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Server, OutboxState::Sent)
+    );
+    assert_eq!(status.remaining, 0);
+    let listed = list_outbox(s.db_path.clone(), s.account).expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, OutboxEntryState::HeldByServer);
+    assert_eq!(listed[0].scheduled_by, Some(ScheduledBy::Server));
+    assert_eq!(listed[0].send_at, Some(send_at));
+
+    pass(&s, s.account).await;
+    assert_eq!(s.smtp.sent().await.len(), 1, "never handed over twice");
+}
+
+#[tokio::test]
+async fn a_refused_hold_goes_back_to_the_device() {
+    let s = setup_with(&[Fault::PermFailure], &[Quirk::FutureRelease]).await;
+    let send_at = now() + 3_600;
+    let id = schedule_in(&s, s.account, "Refused", send_at);
+    pass(&s, s.account).await;
+    assert!(s.smtp.sent().await.is_empty());
+    let m = stored(&s, id);
+    assert_eq!(
+        (m.schedule_mode, m.state, m.next_attempt_at, m.not_before),
+        (ScheduleMode::Device, OutboxState::Queued, send_at, send_at)
+    );
+    let store = Store::open(&s.db_path).expect("store");
+    assert!(store
+        .interrupted_outbox(AccountId(s.account))
+        .expect("read")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn an_unreachable_server_leaves_a_scheduled_message_undecided() {
+    let s = setup_with(&[], &[Quirk::FutureRelease]).await;
+    s.smtp.set_down(true);
+    let id = schedule_in(&s, s.account, "Ask later", now() + 3_600);
+    let status = pass(&s, s.account).await;
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Pending, OutboxState::Queued)
+    );
+    assert_eq!(status.remaining, 1);
+    assert_eq!(
+        list_outbox(s.db_path.clone(), s.account).expect("list")[0].scheduled_by,
+        Some(ScheduledBy::Undecided)
+    );
+}
+
+#[tokio::test]
+async fn a_scheduled_message_is_sent_by_the_device_at_its_time() {
+    let s = setup(&[]).await;
+    // Decided for the device, then its time comes.
+    let id = schedule_in(&s, s.account, "Device", now() + 3_600);
+    pass(&s, s.account).await;
+    assert_eq!(stored(&s, id).schedule_mode, ScheduleMode::Device);
+    let store = Store::open(&s.db_path).expect("store");
+    assert!(store
+        .reschedule_outbox(OutboxId(id), now() - 60)
+        .expect("moved"));
+    store
+        .set_schedule_mode(OutboxId(id), ScheduleMode::Device)
+        .expect("device");
+    drop(store);
+    pass(&s, s.account).await;
+    assert_eq!(s.smtp.sent().await.len(), 1, "sent at its time");
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Device, OutboxState::Sent)
+    );
+    pass(&s, s.account).await;
+    assert_eq!(s.smtp.sent().await.len(), 1, "exactly once");
+
+    // Undecided because the server was down at schedule time, back when
+    // its time comes: marked for the device and sent in that pass, even by
+    // a server that could have held it (its time has passed).
+    let h = setup_with(&[], &[Quirk::FutureRelease]).await;
+    h.smtp.set_down(true);
+    let late = schedule_in(&h, h.account, "Late", now() + 3_600);
+    pass(&h, h.account).await;
+    assert_eq!(stored(&h, late).schedule_mode, ScheduleMode::Pending);
+    reschedule_outbox(h.db_path.clone(), late, now() - 60).expect("its time");
+    h.smtp.set_down(false);
+    pass(&h, h.account).await;
+    let sent = h.smtp.sent().await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].mail_params.is_empty(), "sent, not held");
+    assert_eq!(
+        mode_and_state(&h, late),
+        (ScheduleMode::Device, OutboxState::Sent)
+    );
+    pass(&h, h.account).await;
+    assert_eq!(h.smtp.sent().await.len(), 1, "exactly once");
+}
+
+#[tokio::test]
+async fn a_jmap_account_sends_a_scheduled_message_from_the_device() {
+    // No SMTP connection: an attempt at this refused port would leave it
+    // undecided.
+    let s = setup(&[]).await;
+    let account = account_at(&s, Kind::Jmap, refused_port());
+    let id = schedule_in(&s, account, "JMAP", now() + 3_600);
+    pass(&s, account).await;
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Device, OutboxState::Queued)
+    );
+
+    // Signed out for sending: deciding needs no login, so it is still
+    // decided (#1938 self-review).
+    let out = account_at(&s, Kind::Jmap, refused_port());
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_sign_in_needed(
+            AccountId(out),
+            mailcrane_store::SignInScope::Sending,
+            mailcrane_store::SignInMethod::Password,
+            1,
+        )
+        .expect("signed out");
+    let id = schedule_in(&s, out, "JMAP out", now() + 3_600);
+    pass(&s, out).await;
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Device, OutboxState::Queued)
+    );
+}
+
+#[tokio::test]
+async fn a_database_error_while_deciding_still_sends_the_other_mail() {
+    // #1938 self-review and review: the decision fails (the store refuses
+    // to mark the scheduled one for the device), yet the due message goes
+    // out, and the pass still returns the status the app schedules by.
+    let s = setup(&[]).await;
+    let scheduled = schedule_in(&s, s.account, "Later", now() + 3_600);
+    let due = enqueue_with_delay(s.db_path.clone(), draft(&s, "Now"), 0, None).expect("queued");
+    rusqlite::Connection::open(&s.db_path)
+        .expect("db")
+        .execute_batch(
+            "CREATE TRIGGER no_device BEFORE UPDATE OF schedule_mode ON outbox \
+             WHEN NEW.schedule_mode = 'device' BEGIN SELECT RAISE(ABORT, 'test'); END;",
+        )
+        .expect("trigger");
+    let status = pass(&s, s.account).await;
+    assert_eq!(status.remaining, 1);
+    assert_eq!(
+        status.next_attempt_at,
+        Some(stored(&s, scheduled).not_before)
+    );
+    assert_eq!(s.smtp.sent().await.len(), 1);
+    assert_eq!(stored(&s, due).state, OutboxState::Sent);
+    assert_eq!(
+        mode_and_state(&s, scheduled),
+        (ScheduleMode::Pending, OutboxState::Queued)
+    );
+}
+
+/// Queues a message and leaves it `sending`, as a send this process isn't
+/// running left it (a stopped app, or one held by recovery, #1924).
+fn left_sending(s: &Setup, subject: &str) -> OutboxId {
+    let id = enqueue_draft(&s.db_path, draft(s, subject)).expect("queued");
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_outbox_state(id, OutboxState::Sending)
+        .expect("state");
+    id
+}
+
+/// Whether this process marks nothing of `s`'s database as being sent.
+fn nothing_in_flight(s: &Setup) -> bool {
+    let scope = Store::scope_of(&s.db_path);
+    in_flight_set().keys().all(|(other, _)| *other != scope)
+}
+
+/// #1932: a message held `sending` (the Sent search got no answer, #1924)
+/// keeps the background sender looping: it is counted as left, and the
+/// sender looks again in [`outbox::HOLD_RECHECK_SECS`], so recovery checks
+/// it again in minutes. Before the fix only queued mail counted, the status
+/// said nothing was left, and the sender stopped.
+#[tokio::test]
+async fn a_held_send_keeps_the_sender_looping() {
+    let s = setup(&[]).await;
+    let held = left_sending(&s, "Held");
+    let before = now();
+    let status = send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    let after = now();
+    assert_eq!(status.remaining, 1);
+    // #1947 review: said apart from queued mail, so the app checks it again
+    // (recovery) and saves Sent copies while only held mail is left.
+    assert_eq!(status.held, 1);
+    let at = status.next_attempt_at.expect("a time to look again");
+    assert!(
+        (before + outbox::HOLD_RECHECK_SECS..=after + outbox::HOLD_RECHECK_SECS).contains(&at),
+        "{at} not {} from now",
+        outbox::HOLD_RECHECK_SECS
+    );
+    assert_eq!(stored(&s, held.0).state, OutboxState::Sending);
+    assert!(
+        s.smtp.sent().await.is_empty(),
+        "the held message isn't sent"
+    );
+
+    // Queued mail due sooner: its time comes first.
+    let queued = enqueue_draft(&s.db_path, draft(&s, "Soon")).expect("queued");
+    let soon = now() + 60;
+    Store::open(&s.db_path)
+        .expect("store")
+        .outbox_retry_at(queued, 1, soon, "network")
+        .expect("retry");
+    let status = send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert_eq!(status.remaining, 2);
+    assert_eq!(status.held, 1);
+    assert_eq!(status.next_attempt_at, Some(soon));
+}
+
+/// #1932: a message this process is sending right now is neither counted
+/// as left nor touched by recovery, though it is `sending` and not in Sent:
+/// recovery queueing it again would send it twice. Here recovery has nothing
+/// else to check, so it doesn't even connect. Before the fix it connected
+/// (and, with a server, queued the message again).
+#[test]
+fn recovery_skips_a_message_being_sent() {
+    struct Quiet;
+    impl crate::sync::CoreEventListener for Quiet {
+        fn on_event(&self, _: crate::sync::CoreEvent) {}
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let s = runtime.block_on(setup(&[]));
+    let id = left_sending(&s, "Going out");
+    let mark = InFlight::mark(&Store::scope_of(&s.db_path), id);
+
+    let pending = status_of(&s);
+    assert_eq!(pending.remaining, 0);
+    assert_eq!(pending.next_attempt_at, None);
+    let engine = SyncEngine::new(s.db_path.clone(), std::sync::Arc::new(Quiet));
+    assert_eq!(engine.recover_outbox(s.account), Ok(0));
+    assert_eq!(stored(&s, id.0).state, OutboxState::Sending);
+
+    // Once its send is over, it is a message left `sending` like any other.
+    drop(mark);
+    assert_eq!(
+        status_of(&s).remaining,
+        1,
+        "counted again once nothing sends it"
+    );
+}
+
+fn status_of(s: &Setup) -> OutboxStatus {
+    status(&s.db_path, AccountId(s.account)).expect("status")
+}
+
+/// #1932: the in-flight mark goes on every way out of both send paths:
+/// sent, queued for later, refused for good, and failed before the send
+/// (no password). A mark left behind would hide the message from recovery
+/// for the life of the process.
+#[tokio::test]
+async fn the_in_flight_mark_is_cleared_on_every_path() {
+    // Sent, from compose and from the background sender.
+    let s = setup(&[]).await;
+    send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "Sent"), &options(&s))
+        .await
+        .expect("sent");
+    assert!(nothing_in_flight(&s), "compose: sent");
+    enqueue_draft(&s.db_path, draft(&s, "Sent later")).expect("queued");
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "sender: sent");
+    assert_eq!(s.smtp.sent().await.len(), 2);
+
+    // Queued for later: the server is down.
+    s.smtp.set_down(true);
+    let result = send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "Down"), &options(&s))
+        .await
+        .expect("queued");
+    assert!(result.queued);
+    assert!(nothing_in_flight(&s), "compose: queued");
+    let store = Store::open(&s.db_path).expect("store");
+    for m in store.list_outbox(AccountId(s.account)).expect("list") {
+        store
+            .outbox_retry_at(m.id, 1, 0, "network")
+            .expect("due now");
+    }
+    drop(store);
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "sender: queued");
+
+    // Refused for good.
+    let s = setup(&[Fault::PermFailure]).await;
+    assert!(
+        send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "No"), &options(&s))
+            .await
+            .is_err()
+    );
+    assert!(nothing_in_flight(&s), "compose: refused");
+    enqueue_draft(&s.db_path, draft(&s, "No later")).expect("queued");
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "sender: refused");
+
+    // Failed before the send: no password (`NotPrepared::Recorded`).
+    let s = setup(&[]).await;
+    let no_password = MemorySecretStore::new();
+    assert!(
+        send_via_outbox_with(&s.db_path, &no_password, draft(&s, "No pw"), &options(&s))
+            .await
+            .is_err()
+    );
+    assert!(nothing_in_flight(&s), "compose: not prepared");
+    enqueue_draft(&s.db_path, draft(&s, "No pw later")).expect("queued");
+    send_outbox_with(&s.db_path, &no_password, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "sender: not prepared");
+    assert!(s.smtp.sent().await.is_empty());
+}
+
+/// #1932 self-review: compose and the background sender can both mark one
+/// message (only one claims it). The one done first must not clear the
+/// mark while the other still sends it.
+#[test]
+fn a_message_marked_twice_stays_in_flight_until_both_are_done() {
+    let dir = tempfile::tempdir().expect("dir");
+    let scope = Store::scope_of(dir.path().join("twice.db"));
+    let id = OutboxId(7);
+    let compose = InFlight::mark(&scope, id);
+    let sender = InFlight::mark(&scope, id);
+    drop(sender);
+    assert!(is_in_flight(&scope, id), "compose still sends it");
+    drop(compose);
+    assert!(!is_in_flight(&scope, id));
+}
+
+#[tokio::test]
+async fn an_account_signed_out_for_sending_is_not_asked_to_hold() {
+    // #766, #1938 review: no login with the refused password, so no hold;
+    // the message waits undecided until the user signs in again.
+    let s = setup_with(&[], &[Quirk::FutureRelease]).await;
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_sign_in_needed(
+            AccountId(s.account),
+            mailcrane_store::SignInScope::Sending,
+            mailcrane_store::SignInMethod::Password,
+            1,
+        )
+        .expect("signed out");
+    let id = schedule_in(&s, s.account, "Held", now() + 3_600);
+    pass(&s, s.account).await;
+    assert!(s.smtp.sent().await.is_empty(), "no login, no hold");
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Pending, OutboxState::Queued)
+    );
+}
+
+/// #1947 self-review: recovery checks a held message over IMAP, so a JMAP
+/// account's message left `sending` is never checked by it. Counted as
+/// held, it would keep the app's sender waking every few minutes for the
+/// life of the process, settling nothing; it isn't counted.
+#[tokio::test]
+async fn a_jmap_message_left_sending_keeps_no_sender_looping() {
+    let s = setup(&[]).await;
+    let account = account_at(&s, Kind::Jmap, refused_port());
+    let id = schedule_in(&s, account, "JMAP left", now() + 3_600);
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_outbox_state(OutboxId(id), OutboxState::Sending)
+        .expect("state");
+    let status = status(&s.db_path, AccountId(account)).expect("status");
+    assert_eq!((status.remaining, status.held), (0, 0));
+    assert_eq!(status.next_attempt_at, None);
+    // An IMAP account's is counted, and checked again.
+    left_sending(&s, "IMAP left");
+    assert_eq!(status_of(&s).held, 1);
 }

@@ -1,13 +1,19 @@
 package app.mailcrane.ui.compose
 
+import android.Manifest
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.pm.ApplicationInfo
+import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -20,6 +26,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
 import java.util.function.Supplier
 
 /**
@@ -214,6 +221,237 @@ class AttachmentReaderTest {
             assertEquals(PickedFiles(emptyList(), emptyList()), readAttachments(app, emptyList()))
         }
 
+    /** A provider that fails the test if anything is asked of it (#1341): a refused link is never opened. */
+    class MustNotOpen : ContentProvider() {
+        override fun onCreate() = true
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor = throw AssertionError("queried $uri")
+
+        override fun openFile(
+            uri: Uri,
+            mode: String,
+        ): ParcelFileDescriptor = throw AssertionError("opened $uri")
+
+        override fun getType(uri: Uri) = "application/octet-stream"
+
+        override fun insert(
+            uri: Uri,
+            values: ContentValues?,
+        ): Uri? = null
+
+        override fun delete(
+            uri: Uri,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ) = 0
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ) = 0
+    }
+
+    /** Declares [authority] as a provider of [packageName], as an installed app's manifest would. */
+    private fun declareProvider(
+        authority: String,
+        packageName: String,
+        uid: Int = 10_999,
+        readPermission: String? = null,
+    ) {
+        val info =
+            ProviderInfo().apply {
+                this.authority = authority
+                this.packageName = packageName
+                name = "$packageName.Files"
+                exported = true
+                this.readPermission = readPermission
+                applicationInfo =
+                    ApplicationInfo().apply {
+                        this.packageName = packageName
+                        this.uid = uid
+                    }
+            }
+        shadowOf(app.packageManager).addOrUpdateProvider(info)
+    }
+
+    @Test
+    fun aLinkToThisAppsOwnFilesIsRefusedWithoutBeingOpened() =
+        runTest {
+            Robolectric.buildContentProvider(MustNotOpen::class.java).create(OWN)
+            declareProvider(OWN, app.packageName)
+            val own = Uri.parse("content://$OWN/attachments/x")
+            // The same with a user prefix, which the system strips.
+            val prefixed = Uri.parse("content://0@$OWN/attachments/y")
+            val picked = readAttachments(app, listOf(own, prefixed))
+            assertEquals(emptyList<Any>(), picked.files)
+            assertEquals(
+                listOf(RefusedFile("x", RefusedReason.NOT_ALLOWED), RefusedFile("y", RefusedReason.NOT_ALLOWED)),
+                picked.refused,
+            )
+        }
+
+    @Test
+    fun aProviderOfAnotherPackageInThisAppsUidIsRefusedToo() =
+        runTest {
+            Robolectric.buildContentProvider(MustNotOpen::class.java).create(SHARED_UID)
+            declareProvider(SHARED_UID, "org.example.shareduid", uid = Process.myUid())
+            val picked = readAttachments(app, listOf(Uri.parse("content://$SHARED_UID/z")))
+            assertEquals(listOf(RefusedFile("z", RefusedReason.NOT_ALLOWED)), picked.refused)
+        }
+
+    @Test
+    fun filesPickedInComposeHaveNoFiftyFileLimit() =
+        runTest {
+            // #1341 review: the limit is a share's; the Attach button's picks only have the size limit.
+            serve("small") { CountingStream(1) }
+            val picked = readAttachments(app, List(MAX_SHARED_FILES + 1) { uri("small") })
+            assertEquals(MAX_SHARED_FILES + 1, picked.files.size)
+            assertEquals(emptyList<RefusedFile>(), picked.refused)
+        }
+
+    @Test
+    fun aProviderGuardedByAPermissionThisAppHoldsIsRefusedWithoutBeingOpened() =
+        runTest {
+            // #1341 review: a sender with no access to the contacts must not have Mailcrane attach them, as Mailcrane
+            // holds READ_CONTACTS.
+            Robolectric.buildContentProvider(MustNotOpen::class.java).create(GUARDED)
+            declareProvider(GUARDED, "org.example.contacts", readPermission = Manifest.permission.READ_CONTACTS)
+            shadowOf(app).grantPermissions(Manifest.permission.READ_CONTACTS)
+            val picked = readAttachments(app, listOf(Uri.parse("content://$GUARDED/as_multi_vcard/k")), shared = true)
+            assertEquals(listOf(RefusedFile("k", RefusedReason.NOT_ALLOWED)), picked.refused)
+        }
+
+    @Test
+    fun aProviderGuardedByAPermissionThisAppLacksIsRead() =
+        runTest {
+            // Its reads need the sender's grant, as the Files app's do.
+            declareProvider(AUTHORITY, "org.example.files", readPermission = "org.example.files.READ")
+            serve("small") { CountingStream(23) }
+            val picked = readAttachments(app, listOf(uri("small")), shared = true)
+            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+        }
+
+    @Test
+    fun aShareWithoutAGrantReadsNothing() =
+        runTest {
+            // #1341 review: a provider also lets in a URI grant Mailcrane already holds (from an earlier Attach pick),
+            // even one with no read permission in its manifest (MediaProvider checks in code), so a share that didn't
+            // grant its links itself attaches none of them.
+            declareProvider(AUTHORITY, "org.example.files")
+            val opened = CountingStream(23)
+            serve("small") { opened }
+            Robolectric.buildContentProvider(MustNotOpen::class.java).create(DOCS)
+            declareProvider(DOCS, "org.example.docs", readPermission = "org.example.docs.READ")
+            val picked =
+                readAttachments(
+                    app,
+                    listOf(
+                        uri("small"),
+                        Uri.parse("content://$DOCS/picked"),
+                        Uri.parse("content://$OWN_UNUSED/hidden"),
+                    ),
+                    shared = true,
+                    granted = false,
+                )
+            assertEquals(emptyList<Any>(), picked.files)
+            assertEquals(
+                listOf("small", "picked", "hidden").map { RefusedFile(it, RefusedReason.NOT_ALLOWED) },
+                picked.refused,
+            )
+            assertEquals("never opened", 0L, opened.read)
+        }
+
+    @Test
+    fun aSharedReadThatNeverEndsIsGivenUpAfterTheTimeout() =
+        runBlocking {
+            // #1341 review: a provider that never answers kept Send off until Compose closed. What was read by then
+            // is kept; the file still being read, and every one after it, is refused.
+            val release = CountDownLatch(1)
+            serve("small") { CountingStream(23) }
+            serve("liar") {
+                object : InputStream() {
+                    override fun read(): Int {
+                        release.await()
+                        return -1
+                    }
+                }
+            }
+            try {
+                val picked =
+                    readSharedFiles(
+                        app,
+                        listOf(uri("small"), uri("liar"), uri("exact")),
+                        MAX_ATTACHMENT_BYTES,
+                        granted = true,
+                        timeoutMillis = 500,
+                    )
+                assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+                assertEquals(
+                    listOf("liar", "exact").map { RefusedFile(it, RefusedReason.UNREADABLE) },
+                    picked.refused,
+                )
+            } finally {
+                release.countDown()
+            }
+        }
+
+    @Test
+    fun aSharedReadInTimeIsKept() =
+        runBlocking {
+            serve("small") { CountingStream(23) }
+            val picked = readSharedFiles(app, listOf(uri("small")), MAX_ATTACHMENT_BYTES, granted = true)
+            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+        }
+
+    @Test
+    fun anotherAppsProviderIsRead() =
+        runTest {
+            declareProvider(AUTHORITY, "org.example.files")
+            serve("small") { CountingStream(23) }
+            val picked = readAttachments(app, listOf(uri("small")))
+            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+        }
+
+    @Test
+    fun fileLinksAndOtherSchemesAreRefusedWithoutBeingOpened() =
+        runTest {
+            val picked =
+                readAttachments(
+                    app,
+                    listOf(
+                        Uri.parse("file:///data/data/${app.packageName}/databases/mail.db"),
+                        Uri.parse("file:///sdcard/x.pdf"),
+                        Uri.parse("android.resource://${app.packageName}/raw/r"),
+                        Uri.parse("http://example.org/a.pdf"),
+                        Uri.parse("noscheme"),
+                    ),
+                )
+            assertEquals(emptyList<Any>(), picked.files)
+            assertEquals(
+                listOf("mail.db", "x.pdf", "r", "a.pdf", "noscheme"),
+                picked.refused.map { it.name },
+            )
+            assertTrue(picked.refused.all { it.reason == RefusedReason.NOT_ALLOWED })
+        }
+
+    @Test
+    fun aFilePastTheFiftiethIsRefusedWithoutBeingOpened() =
+        runTest {
+            serve("small") { CountingStream(1) }
+            val uris = List(MAX_SHARED_FILES) { uri("small") } + Uri.parse("content://$OWN_UNUSED/the51st")
+            val picked = readAttachments(app, uris, shared = true)
+            assertEquals(MAX_SHARED_FILES, picked.files.size)
+            assertEquals(listOf(RefusedFile("the51st", RefusedReason.TOO_MANY)), picked.refused)
+        }
+
     @Test
     fun readAtMostReadsNoMoreThanOneBytePastTheLimit() {
         val atLimit = CountingStream(10)
@@ -226,6 +464,17 @@ class AttachmentReaderTest {
 
     private companion object {
         const val AUTHORITY = "app.mailcrane.test.files"
+
+        /** A provider of this app's own package (#1341). */
+        const val OWN = "app.mailcrane.test.own"
+
+        /** A provider of another package sharing this app's uid (#1341). */
+        const val SHARED_UID = "org.example.shareduid.files"
+
+        /** Never registered: a file past the limit is refused before anything resolves it. */
+        const val OWN_UNUSED = "org.example.unused"
+        const val GUARDED = "org.example.contacts"
+        const val DOCS = "org.example.docs"
 
         /** Each path's display name and reported size; a path not here fails its query. */
         val META: Map<String, Pair<String?, Long?>> =

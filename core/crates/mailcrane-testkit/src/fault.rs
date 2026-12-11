@@ -55,6 +55,15 @@ pub enum Fault {
     /// text, ignoring case, is answered with bytes that aren't IMAP instead
     /// of its reply, and not carried out. Only once per server.
     MalformedReplyOnce(String),
+    /// IMAP: the first `UID SEARCH` (on any connection) whose line contains
+    /// this text, ignoring case, gets only its tagged `OK`: no `* SEARCH`
+    /// and no `* ESEARCH` (#1923). Only once per server, so a retry works.
+    SearchWithoutAnswerOnce(String),
+    /// IMAP: the first `UID SEARCH` (on any connection) whose line contains
+    /// this text, ignoring case, gets an `* ESEARCH` for its tag that can't
+    /// be read (`UID ALL 3:`), then its tagged `OK` (#1923). Only once per
+    /// server, so a retry works.
+    EsearchUnreadableOnce(String),
     /// IMAP: the first SELECT or EXAMINE (on any connection) that succeeds
     /// reports `* <text> EXISTS` in place of the real count; `None` leaves
     /// the EXISTS line out. The mailbox itself is unchanged. Only once per
@@ -120,6 +129,10 @@ pub enum Fault {
     DropMidResponse,
     /// SMTP only: close the connection right after `354`, before the message ends.
     DropMidData,
+    /// SMTP only: read the whole message, record it as received, then close
+    /// the connection without the reply, as if the `250` after the end of
+    /// DATA were lost (#1940).
+    DropAfterData,
     /// SMTP only: answer `RCPT TO` for exactly this address with `550`.
     RejectRecipient(String),
     Delay(Duration),
@@ -166,4 +179,20 @@ pub enum Quirk {
     /// realm="jmap", Bearer realm="jmap"` (RFC 9110 §11.6.1): passwords and
     /// API tokens both sign in (#1194 self-review).
     BearerBesideBasic,
+    /// IMAP: answer `UID SEARCH` as an IMAP4rev2 server does, with
+    /// `* ESEARCH (TAG "<tag>") UID [ALL <uids>]` in place of `* SEARCH`
+    /// (RFC 9051 §6.4.4, §7.3.4; #1753).
+    Esearch,
+    /// IMAP: answer `UID SEARCH` with an `* ESEARCH` for another command's
+    /// tag only, so the command itself gets no answer (#1922 review).
+    EsearchOtherTag,
+    /// IMAP: `UID SEARCH` gets only its tagged `OK`, as a server that leaves
+    /// out an empty `* SEARCH` does, matches or not (#1923, #1924).
+    SearchWithoutAnswer,
+    /// IMAP: `UID SEARCH` gets an `* ESEARCH` for its tag that can't be read
+    /// (`UID ALL 3:`), then its tagged `OK` (#1923, #1924).
+    EsearchUnreadable,
+    /// IMAP: `CAPABILITY` lists `IMAP4rev2` without `IMAP4rev1`, so the
+    /// server has to answer every `SEARCH` (RFC 9051 §6.4.4; #1924).
+    Imap4Rev2Only,
 }

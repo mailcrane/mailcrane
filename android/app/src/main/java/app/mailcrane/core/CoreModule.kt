@@ -9,6 +9,8 @@ import app.mailcrane.work.OutboxChangeFlow
 import app.mailcrane.work.OutboxChanges
 import app.mailcrane.work.OutboxSender
 import app.mailcrane.work.SendingAccounts
+import app.mailcrane.work.SnoozeWakeSchedule
+import app.mailcrane.work.SnoozeWaker
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -41,6 +43,10 @@ object CoreModule {
 
     @Provides
     fun provideMailboxCore(core: UniffiMailboxCore): MailboxCore = core
+
+    // The message screen reschedules the background snooze wake after a snooze or unsnooze (#1426).
+    @Provides
+    fun provideSnoozeWakeSchedule(waker: SnoozeWaker): SnoozeWakeSchedule = waker
 
     @Provides
     fun provideMessageCore(core: UniffiMailboxCore): MessageCore = core

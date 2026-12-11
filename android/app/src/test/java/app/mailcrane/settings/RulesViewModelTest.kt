@@ -48,13 +48,22 @@ private fun info(id: Long) =
         ),
     )
 
+/** Rule [id] as the editor opens it, unchanged. */
+private fun opened(id: Long) = RuleDraft.of(info(id))
+
 private class FakeRules : RulesCore {
     var rules = listOf(info(1), info(2))
     var locations = emptyList<RuleLocation>()
     var notices = emptyList<ServerRulesNotice>()
     val switched = mutableListOf<Long>()
 
-    override suspend fun listRules() = rules
+    /** Thrown by [listRules] (#1391 self-review: a failed first load). */
+    var listFailure: RulesFailure? = null
+
+    override suspend fun listRules(): List<RuleInfo> {
+        listFailure?.let { throw it }
+        return rules
+    }
 
     /** Thrown by [saveRule], as the core refuses a move into a folder that can't take messages (#465). */
     var saveFailure: RulesFailure? = null
@@ -182,20 +191,146 @@ class RulesViewModelTest {
             // #1369: "Run on the inbox now" counts first and runs only once the user confirms.
             val mailbox = FakeMailbox()
             val vm = RulesViewModel(FakeRules(), mailbox, 7)
-            vm.previewRunOnInbox(1)
-            assertEquals(RunConfirm(ruleId = 1, folderId = 10, ruleName = "Rule 1", count = 50), vm.runConfirm.value)
+            vm.previewRunOnInbox(opened(1))
+            assertEquals(
+                RunConfirm(ruleId = 1, folderId = 10, ruleName = "Rule 1", count = 50, counted = info(1).rule),
+                vm.runConfirm.value,
+            )
             assertEquals(listOf(1L to 10L), mailbox.counted)
             assertTrue("nothing runs before the confirm", mailbox.ran.isEmpty())
             // A second tap while the dialog shows neither counts again nor stacks a dialog.
-            vm.previewRunOnInbox(1)
+            vm.previewRunOnInbox(opened(1))
             assertEquals(1, mailbox.counted.size)
-            vm.confirmRun()
+            vm.confirmRun(opened(1))
             assertEquals(listOf(1L to 10L), mailbox.ran)
             assertNull(vm.runConfirm.value)
             assertEquals(R.plurals.rules_ran to 50, vm.results.first())
             // A confirm with nothing waiting (a double tap on Run) runs nothing more.
-            vm.confirmRun()
+            vm.confirmRun(opened(1))
             assertEquals(1, mailbox.ran.size)
+        }
+
+    @Test
+    fun anEditedRuleIsNeitherCountedNorRun() =
+        runTest {
+            // #1391: Run now with unsaved edits would count and run the saved rule, not the one on screen.
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            val edited = opened(1).copy(conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "y")))
+            vm.previewRunOnInbox(edited)
+            assertTrue(mailbox.counted.isEmpty())
+            assertNull(vm.runConfirm.value)
+            vm.confirmRun(opened(1))
+            assertTrue(mailbox.ran.isEmpty())
+        }
+
+    @Test
+    fun editsMadeWhileCountingAreNotRun() =
+        runTest {
+            // #1391 review: the editor stays editable while the count runs; the confirm checks the draft as it is
+            // then, since the core would run the saved rule, not the one on screen.
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            assertNotNull(vm.runConfirm.value)
+            val edited = opened(1).copy(conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "y")))
+            vm.confirmRun(edited)
+            assertTrue(mailbox.ran.isEmpty())
+            assertNull(vm.runConfirm.value)
+            assertEquals(R.string.rules_edited_nothing_ran to -1, vm.results.first())
+        }
+
+    @Test
+    fun aConfirmAfterTheEditorClosedRunsTheSavedRule() =
+        runTest {
+            // Closing the editor drops its edits: what runs is what was counted.
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            vm.confirmRun(null)
+            assertEquals(listOf(1L to 10L), mailbox.ran)
+        }
+
+    @Test
+    fun aFailedFirstLoadIsNotALoadedEmptyList() =
+        runTest {
+            // #1391 self-review: an empty list after a failure says nothing about whether a rule was deleted.
+            val core = FakeRules().apply { listFailure = RulesFailure.RuleGone() }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            assertFalse(vm.state.value.loading)
+            assertFalse(vm.state.value.rulesLoaded)
+            core.listFailure = null
+            vm.refresh()
+            assertTrue(vm.state.value.rulesLoaded)
+        }
+
+    @Test
+    fun anotherRulesEditorDoesntBlockTheRun() =
+        runTest {
+            // #1391 self-review: Back during the count, then rule 2 or Add opened; the question is about rule 1.
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            vm.confirmRun(opened(2))
+            assertEquals(listOf(1L to 10L), mailbox.ran)
+            vm.previewRunOnInbox(opened(1))
+            vm.confirmRun(RuleDraft())
+            assertEquals(2, mailbox.ran.size)
+        }
+
+    @Test
+    fun aRuleLeftIncompleteWhileCountingSaysToFinishIt() =
+        runTest {
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            vm.confirmRun(opened(1).copy(name = ""))
+            assertTrue(mailbox.ran.isEmpty())
+            assertEquals(R.string.rules_run_now_incomplete to -1, vm.results.first())
+        }
+
+    @Test
+    fun aRuleChangedUnderTheQuestionDoesntRun() =
+        runTest {
+            // #1391: a server-rules sync rewrites the rule between the count and the confirm.
+            val core = FakeRules()
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(core, mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            assertNotNull(vm.runConfirm.value)
+            core.rules = listOf(RuleInfo(1, info(1).rule.copy(conditions = listOf(RuleConditionInfo.Subject("z")))))
+            vm.confirmRun(opened(1))
+            assertTrue(mailbox.ran.isEmpty())
+            assertNull(vm.runConfirm.value)
+            assertEquals(R.string.rules_changed_count_again to -1, vm.results.first())
+        }
+
+    @Test
+    fun aRuleDeletedUnderTheQuestionSaysSo() =
+        runTest {
+            val core = FakeRules()
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(core, mailbox, 7)
+            vm.previewRunOnInbox(opened(1))
+            core.rules = listOf(info(2))
+            vm.confirmRun(opened(1))
+            assertTrue(mailbox.ran.isEmpty())
+            assertEquals(R.string.rules_run_gone to -1, vm.results.first())
+        }
+
+    @Test
+    fun aRuleTheScreenHasntSeenChangeIsntCounted() =
+        runTest {
+            // #1391 self-review: a sync changed the rule before the screen's list caught up; the count would be
+            // for a rule the user never saw.
+            val core = FakeRules()
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(core, mailbox, 7)
+            core.rules = listOf(RuleInfo(1, info(1).rule.copy(conditions = listOf(RuleConditionInfo.Subject("z")))))
+            vm.previewRunOnInbox(opened(1))
+            assertTrue(mailbox.counted.isEmpty())
+            assertNull(vm.runConfirm.value)
+            assertEquals(R.string.rules_changed_count_again to -1, vm.results.first())
         }
 
     @Test
@@ -203,11 +338,11 @@ class RulesViewModelTest {
         runTest {
             val mailbox = FakeMailbox()
             val vm = RulesViewModel(FakeRules(), mailbox, 7)
-            vm.previewRunOnInbox(2)
+            vm.previewRunOnInbox(opened(2))
             assertNotNull(vm.runConfirm.value)
             vm.cancelRun()
             assertNull(vm.runConfirm.value)
-            vm.confirmRun()
+            vm.confirmRun(opened(2))
             assertTrue(mailbox.ran.isEmpty())
         }
 
@@ -218,12 +353,12 @@ class RulesViewModelTest {
             val mailbox = FakeMailbox()
             val vm = RulesViewModel(FakeRules(), mailbox, 7)
             vm.screenAttached(true)
-            vm.previewRunOnInbox(2)
+            vm.previewRunOnInbox(opened(2))
             assertNotNull(vm.runConfirm.value)
             vm.screenAttached(false)
             vm.screenAttached(true)
             assertNull(vm.runConfirm.value)
-            vm.confirmRun()
+            vm.confirmRun(opened(2))
             assertTrue(mailbox.ran.isEmpty())
         }
 
@@ -232,7 +367,7 @@ class RulesViewModelTest {
         runTest {
             val mailbox = FakeMailbox().apply { matches = 0 }
             val vm = RulesViewModel(FakeRules(), mailbox, 7)
-            vm.previewRunOnInbox(1)
+            vm.previewRunOnInbox(opened(1))
             assertNull(vm.runConfirm.value)
             assertEquals(R.string.rules_run_none to -1, vm.results.first())
             assertTrue(mailbox.ran.isEmpty())

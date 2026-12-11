@@ -489,30 +489,22 @@ impl SyncEngine {
             }
             return Ok(held);
         }
-        let (ops, drafts) = {
+        // Nothing this replay can carry out now (#1828): no session opens.
+        // Work waiting for the user to sign in again fails as the login
+        // would have, so a caller retries it after the sign-in; no work, or
+        // only work its account kind has no replay for (a JMAP draft or
+        // snooze), is nothing left.
+        {
             let store = self.open_store()?;
-            let snoozes = store
-                .list_snoozes(Some(account))
-                .map_err(storage)?
-                .iter()
-                .filter(|s| s.state != mailcrane_store::SnoozeState::Snoozed)
-                .count();
-            let ops = store.count_pending_ops(account).map_err(storage)?
-                + store.count_pending_sent_copies(account).map_err(storage)?
-                + u64::try_from(snoozes).unwrap_or(u64::MAX)
-                // A folder a move went to still owes its sync (#1448 review).
-                + u64::try_from(store.moved_into_unsynced(account).map_err(storage)?.len())
-                    .unwrap_or(u64::MAX);
-            let drafts = store
-                .list_drafts(account)
-                .map_err(storage)?
-                .iter()
-                .filter(|d| d.dirty)
-                .count();
-            (ops, drafts)
-        };
-        if ops == 0 && drafts == 0 {
-            return Ok(0);
+            if !store.has_server_work(account).map_err(storage)? {
+                if store
+                    .server_work_waits_for_sign_in(account)
+                    .map_err(storage)?
+                {
+                    return Err(crate::sync::failed(events::SyncErrorKind::SignInAgain));
+                }
+                return Ok(0);
+            }
         }
         // On the engine's clock (#1389), read as each step starts.
         let clock = self.clock();

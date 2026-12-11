@@ -21,7 +21,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -42,6 +41,7 @@ import app.mailcrane.security.LockUi
 import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.settings.ThemeMode
 import app.mailcrane.settings.WelcomeTestMailButton
+import app.mailcrane.ui.AccountHome
 import app.mailcrane.ui.MailHome
 import app.mailcrane.ui.StoreGate
 import app.mailcrane.ui.account.AccountsViewModel
@@ -49,6 +49,13 @@ import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
 import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
+import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.compose.ShareRequest
+import app.mailcrane.ui.compose.logLine
+import app.mailcrane.ui.compose.saveShare
+import app.mailcrane.ui.compose.shareOnCreate
+import app.mailcrane.ui.compose.shareRequestOf
+import app.mailcrane.ui.rememberAccountHomeStates
 import app.mailcrane.ui.theme.Appearance
 import app.mailcrane.ui.theme.FollowSystemBars
 import app.mailcrane.ui.theme.LaunchThemeMirror
@@ -66,9 +73,11 @@ import app.mailcrane.widget.EXTRA_MESSAGE_ID
 import app.mailcrane.widget.EXTRA_OPEN_INBOX
 import app.mailcrane.work.SnoozeWaker
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 // A FragmentActivity because the system unlock prompt (androidx.biometric) needs one.
@@ -86,6 +95,21 @@ class MainActivity : FragmentActivity() {
     /** A message to open, from a widget tap (M4-11): (account, message). */
     private var openRequest by mutableStateOf<Pair<Long, Long>?>(null)
 
+    /** A share or mail link from another app (#1341), not shown yet: Compose opens with it after the lock. */
+    private var shareRequest by mutableStateOf<ComposePrefill?>(null)
+
+    /**
+     * Takes [request], a share read from an intent or the saved state (#1341). A refused mail link opens nothing and
+     * says so.
+     */
+    private fun takeShare(request: ShareRequest) {
+        NavLog.event(request.logLine())
+        when (request) {
+            is ShareRequest.Open -> shareRequest = request.prefill
+            ShareRequest.Refused -> Toast.makeText(this, R.string.share_link_refused, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun readOpenRequest(intent: Intent?) {
         val message = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
         val account = intent?.getLongExtra(EXTRA_ACCOUNT_ID, 0L) ?: 0L
@@ -102,7 +126,9 @@ class MainActivity : FragmentActivity() {
         // waiting (#934 review), so it can't fire later by itself.
         setIntent(intent)
         val before = openRequest
-        readOpenRequest(intent)
+        // A share wins over an open request in the same intent (#1341): its extras aren't read as one.
+        val share = shareRequestOf(intent)
+        if (share != null) takeShare(share) else readOpenRequest(intent)
         if (openRequest === before) openRequest = null
     }
 
@@ -123,6 +149,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        // A share not shown yet survives too (#1341).
+        saveShare(shareRequest, outState)
         // A request not shown yet survives the Activity being recreated (#926).
         val request = openRequest ?: return
         outState.putLongArray(STATE_OPEN_REQUEST, longArrayOf(request.first, request.second))
@@ -137,10 +165,15 @@ class MainActivity : FragmentActivity() {
         applySystemBarStyle(systemDark)
         super.onCreate(savedInstanceState)
         StartLog.activityRecreated = savedInstanceState != null
+        // A share or mail link (#1341), new or kept across a recreation, never one reopened from Recents.
+        val share = shareOnCreate(intent, savedInstanceState)
+        share?.let(::takeShare)
         if (savedInstanceState == null) {
             // Reopened from Recents, the task's first intent comes back, extras and all: not a new request
-            // (#934 review).
-            if (intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) readOpenRequest(intent)
+            // (#934 review). A share wins over an open request in the same intent (#1341).
+            if (share == null && intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+                readOpenRequest(intent)
+            }
         } else {
             // Checked as a new one is; and not brought back when reopened from Recents (#934 review).
             val fromHistory = intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
@@ -166,9 +199,14 @@ class MainActivity : FragmentActivity() {
         // Snoozed messages come back when the app opens and on the minute while it's shown (M4-06).
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                while (true) {
-                    snoozeWaker.wake()
-                    delay(SNOOZE_CHECK_MS)
+                try {
+                    while (true) {
+                        snoozeWaker.wake()
+                        delay(SNOOZE_CHECK_MS)
+                    }
+                } finally {
+                    // Leaving the screen: the background wake is set for the next wake time (#1426).
+                    withContext(NonCancellable) { snoozeWaker.reschedule() }
                 }
             }
         }
@@ -261,7 +299,17 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+        // A share with no account to send from opens nothing past the Welcome screen and says so, once (#1341); one
+        // that comes while the accounts are being read waits for them.
+        LaunchedEffect(shareRequest, accounts.accounts, accounts.currentId) {
+            if (shareRequest == null || accounts.accounts == null || accounts.currentId != null) return@LaunchedEffect
+            shareRequest = null
+            NavLog.event("share dropped: no account")
+            Toast.makeText(this@MainActivity, R.string.share_needs_account, Toast.LENGTH_LONG).show()
+        }
         val id = accounts.currentId
+        // Kept while Add account replaces the home, so Back lands on the Settings page it was opened from (#1878).
+        val homeStates = rememberAccountHomeStates(id, known = accounts.accounts != null)
         NotificationPermissionPrompt(hasAccount = id != null)
         when {
             addingAccount -> {
@@ -269,6 +317,8 @@ class MainActivity : FragmentActivity() {
                 // Debug builds only: never a real account (#559).
                 DebugAccountWarning()
                 ManualSetupScreen(onAccountAdded = {
+                    // The new account opens once it's read: until then, the mailbox, not the page Add was opened from.
+                    homeStates.forgetKept()
                     addingAccount = false
                     accountsModel.added(it)
                 })
@@ -281,7 +331,7 @@ class MainActivity : FragmentActivity() {
             accounts.accounts == null -> Surface(color = MaterialTheme.colorScheme.surface) {}
             id != null ->
                 // A new key per account, so its screens start fresh.
-                key(id) {
+                AccountHome(homeStates, id) {
                     MailHome(
                         accountId = id,
                         accounts = accounts.accounts.orEmpty(),
@@ -295,6 +345,8 @@ class MainActivity : FragmentActivity() {
                         startFolderId = accounts.startFolderId,
                         onStartShown = accountsModel::startShown,
                         onFolderShown = accountsModel::folderShown,
+                        shareRequest = shareRequest,
+                        onShareOpened = { shareRequest = null },
                     )
                 }
             else ->

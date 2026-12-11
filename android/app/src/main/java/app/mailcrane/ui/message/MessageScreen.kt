@@ -134,7 +134,9 @@ import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.compose.MailtoResult
 import app.mailcrane.ui.compose.ReplyRequest
+import app.mailcrane.ui.compose.parseMailto
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
@@ -288,7 +290,15 @@ fun MessageScreen(
                 snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
             MessageEffect.TrustFailed ->
                 snackbar.showSnackbar(resources.getString(R.string.message_images_trust_failed))
-            is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
+            // A mail link opens Mailcrane's own Compose, from the message's account (#1341): sent out, it would come
+            // back as a second Mailcrane on top of this one.
+            is MessageEffect.OpenLink ->
+                when (val mail = mailtoIn(effect.url)) {
+                    null -> openLink(context, Uri.parse(effect.url))
+                    is MailtoResult.Prefill ->
+                        composeTo(mail.prefill.copy(accountId = open?.message?.accountId?.takeIf { it > 0 }))
+                    MailtoResult.Refused -> snackbar.showSnackbar(resources.getString(R.string.share_link_refused))
+                }
             is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
             is MessageEffect.Unsubscribed ->
                 snackbar.showSnackbar(
@@ -1296,14 +1306,17 @@ internal fun darkensMessageBody(
     supported: Boolean,
 ): Boolean = darkTheme && darkBodies && nightConfiguration && supported
 
-/** Opens a tapped link in the browser or mail app; never inside Mailcrane. */
+/** [url]'s fields when it is a `mailto:` link (#1341), read with the share's parser and limits; null otherwise. */
+internal fun mailtoIn(url: String): MailtoResult? =
+    if (url.startsWith("mailto:", ignoreCase = true)) parseMailto(url) else null
+
+/** Opens a tapped web link in the browser; never inside Mailcrane. A mail link is [mailtoIn]'s. */
 internal fun openLink(
     context: Context,
     uri: Uri,
 ) {
     val intent =
         when (uri.scheme?.lowercase()) {
-            "mailto" -> Intent(Intent.ACTION_SENDTO, uri)
             "https", "http" -> Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
             else -> return
         }

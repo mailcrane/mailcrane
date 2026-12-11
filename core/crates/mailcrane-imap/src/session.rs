@@ -395,9 +395,110 @@ impl std::fmt::Debug for Session {
 
 /// The untagged responses and the tagged result of one command.
 pub(crate) struct Done {
+    /// The command's tag, which an `ESEARCH` answer names (RFC 9051
+    /// §7.3.4).
+    pub(crate) tag: String,
     pub(crate) untagged: Vec<Untagged>,
     pub(crate) status: StatusKind,
     pub(crate) text: RespText,
+}
+
+/// What a `SEARCH` answered (RFC 9051 §6.4.4): the numbers it found, or
+/// that no answer could be read where the server had to send one (#1923,
+/// #1924). Callers decide what an unknown answer means for them; none may
+/// read it as "nothing matched".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchAnswer {
+    /// What matched, unsorted, with any repeats: empty when the server said
+    /// nothing matched, or sent no answer where leaving out an empty one is
+    /// what an IMAP4rev1 server does.
+    Hits(Vec<u32>),
+    /// No answer we could read, from a server that must send one.
+    Unknown,
+}
+
+impl SearchAnswer {
+    /// The hits, or `None` when the answer is unknown.
+    pub fn hits(self) -> Option<Vec<u32>> {
+        match self {
+            Self::Hits(hits) => Some(hits),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl Done {
+    /// What a `UID SEARCH` found: the numbers of every `* SEARCH` (RFC
+    /// 9051 §7.3.2) and of every `* ESEARCH (TAG "<this tag>") UID ALL ..`
+    /// (§7.3.4), which an IMAP4rev2 server sends instead (#1753). One with
+    /// no `(TAG ..)` counts too: the correlator is optional in the grammar
+    /// (§9, `esearch-response`), and the session runs one command at a
+    /// time. An ESEARCH for another command, or without `UID` (sequence
+    /// numbers), is not an answer to this one. `None` if the answer held
+    /// neither; [`Done::search_answer`] decides what that means. Unsorted,
+    /// with any repeats; the ranges were counted against
+    /// [`MAX_COMMAND_ITEMS`] as they arrived, so expanding them is bounded.
+    fn search_hits(&self) -> Option<Vec<u32>> {
+        let mut hits: Option<Vec<u32>> = None;
+        for untagged in &self.untagged {
+            match untagged {
+                Untagged::Search(list) => hits.get_or_insert_with(Vec::new).extend_from_slice(list),
+                Untagged::Esearch { tag, uid, all } if answers(tag.as_deref(), *uid, &self.tag) => {
+                    let out = hits.get_or_insert_with(Vec::new);
+                    for &(low, high) in all {
+                        out.extend(low..=high);
+                    }
+                }
+                _ => {}
+            }
+        }
+        hits
+    }
+
+    /// What a `UID SEARCH` answered, the one rule for every caller (#1923,
+    /// #1924). The hits of [`Done::search_hits`] when there are any (a
+    /// `* SEARCH` beside an ESEARCH that can't be read still answers). With
+    /// neither a `* SEARCH` nor this command's UID `* ESEARCH`, the answer
+    /// is [`SearchAnswer::Unknown`] when any of these holds:
+    ///
+    /// 1. some other ESEARCH came: one for another tag, one without `UID`,
+    ///    or one that can't be read. The server answers in ESEARCH, and this
+    ///    answer went wrong.
+    /// 2. the server is IMAP4rev2 only: `caps` lists `IMAP4rev2` and not
+    ///    `IMAP4rev1`. It must answer every `SEARCH`, even with nothing
+    ///    found (RFC 9051 §6.4.4, §7.3.4). The client never sends
+    ///    `ENABLE IMAP4rev2`, so a server that lists both stays in rev1 mode
+    ///    (§2.3) and answers with `* SEARCH`.
+    /// 3. `must_hold`: the caller knows the searched set holds mail, such as
+    ///    a window of sequence numbers below `EXISTS` with no search keys
+    ///    (§2.3.1.2), so an answer can't be empty.
+    ///
+    /// Otherwise nothing matched: RFC 3501 §6.4.4 asks for `* SEARCH` even
+    /// when empty, but some IMAP4rev1 servers leave it out, and reading that
+    /// as unknown would stall every sparse folder, replay and Sent copy on
+    /// them.
+    pub(crate) fn search_answer(&self, caps: &[String], must_hold: bool) -> SearchAnswer {
+        if let Some(hits) = self.search_hits() {
+            return SearchAnswer::Hits(hits);
+        }
+        let other_esearch = self.untagged.iter().any(|u| match u {
+            Untagged::Esearch { .. } => true,
+            Untagged::Other { name } => name == "ESEARCH",
+            _ => false,
+        });
+        let rev2_only = has_cap(caps, "IMAP4rev2") && !has_cap(caps, "IMAP4rev1");
+        if other_esearch || rev2_only || must_hold {
+            SearchAnswer::Unknown
+        } else {
+            SearchAnswer::Hits(Vec::new())
+        }
+    }
+}
+
+/// Whether an `* ESEARCH` with `tag` and `uid` answers the UID search tagged
+/// `ours` (RFC 9051 §7.3.4): it is in UIDs, and for that tag or none.
+fn answers(tag: Option<&str>, uid: bool, ours: &str) -> bool {
+    uid && tag.is_none_or(|t| t == ours)
 }
 
 fn valid_credential(value: &str) -> bool {
@@ -644,8 +745,10 @@ impl Session {
         label: &str,
         result: &Result<Result<Done, ImapError>, ImapError>,
     ) {
-        if matches!(result, Ok(Err(ImapError::ResponseTooLarge)))
-            && !READ_ONLY_COMMANDS.contains(&label)
+        if matches!(
+            result,
+            Ok(Err(ImapError::ResponseTooLarge | ImapError::LineTooLong))
+        ) && !READ_ONLY_COMMANDS.contains(&label)
         {
             self.conn.poison();
         }
@@ -1349,9 +1452,15 @@ async fn exchange(
     let result = exchange_counted(conn, tag, segments, wipe, &mut in_step).await;
     conn.end_command();
     // An error that leaves the connection in an unknown state poisons it
-    // (#614), except an answer over a limit whose rest was read past: the
-    // connection is in step again (#1285 review).
-    if !(in_step && matches!(result, Err(ImapError::ResponseTooLarge))) {
+    // (#614), except an answer over a limit, or with a data line over the
+    // line cap (#1751), whose rest was read past: the connection is in step
+    // again (#1285 review).
+    if !(in_step
+        && matches!(
+            result,
+            Err(ImapError::ResponseTooLarge | ImapError::LineTooLong)
+        ))
+    {
         conn.note(&result);
     }
     result
@@ -1395,7 +1504,7 @@ async fn exchange_counted(
         loop {
             let kept = match conn.read_response_unnoted().await {
                 Ok(Response::Continuation { .. }) => break,
-                Ok(Response::Untagged(u)) => push_untagged(&mut untagged, &mut items_kept, u),
+                Ok(Response::Untagged(u)) => push_untagged(&mut untagged, &mut items_kept, u, &tag),
                 // The server refused before we sent the rest.
                 Ok(Response::Tagged {
                     tag: t,
@@ -1403,6 +1512,7 @@ async fn exchange_counted(
                     text,
                 }) if t == tag => {
                     return Ok(Done {
+                        tag: t,
                         untagged,
                         status,
                         text,
@@ -1435,13 +1545,14 @@ async fn exchange_counted(
     }
     loop {
         let kept = match conn.read_response_unnoted().await {
-            Ok(Response::Untagged(u)) => push_untagged(&mut untagged, &mut items_kept, u),
+            Ok(Response::Untagged(u)) => push_untagged(&mut untagged, &mut items_kept, u, &tag),
             Ok(Response::Tagged {
                 tag: t,
                 status,
                 text,
             }) if t == tag => {
                 return Ok(Done {
+                    tag: t,
                     untagged,
                     status,
                     text,
@@ -1458,12 +1569,37 @@ async fn exchange_counted(
             // with the framing intact: what was kept is dropped and the rest
             // read past, so the caller can retry a smaller command on the
             // same session (#1285 review).
-            Err(ImapError::ResponseTooLarge) => {
+            // A data line over the line cap is read past the same way
+            // (#1751): one message whose ENVELOPE or BODYSTRUCTURE is that
+            // long must not stop its folder syncing. The error stays
+            // `LineTooLong`, so a caller can tell it apart (#1752).
+            Err(e @ (ImapError::ResponseTooLarge | ImapError::LineTooLong)) => {
+                // What is dropped here, or read past below, is never
+                // handled. Before #1751 a long line always poisoned, so a
+                // dropped expunge or count came again on the next session's
+                // SELECT; keep it so. An answer over the budget keeps the
+                // session as before (#1915).
+                let long = matches!(e, ImapError::LineTooLong);
+                let lost_news = long
+                    && untagged.iter().any(|u| {
+                        // A count that doesn't parse is still news, as in
+                        // `idle.rs` (#1496).
+                        match u {
+                            Untagged::Exists(_)
+                            | Untagged::Expunge(_)
+                            | Untagged::Vanished { .. } => true,
+                            Untagged::Other { name } => name == "EXISTS" || name == "EXPUNGE",
+                            _ => false,
+                        }
+                    });
                 drop(std::mem::take(&mut untagged));
                 // If that fails too, the connection is poisoned; the error
                 // is still this one, which callers know how to handle.
-                *in_step = conn.skip_to_tagged(&tag).await.is_ok();
-                return Err(ImapError::ResponseTooLarge);
+                *in_step = conn
+                    .skip_to_tagged(&tag)
+                    .await
+                    .is_ok_and(|read_past_news| !(long && read_past_news) && !lost_news);
+                return Err(e);
             }
             Err(e) => return Err(e),
         }
@@ -1477,8 +1613,9 @@ pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 
 /// Most list items kept across one command's untagged responses (#1497):
 /// each response counts 1, plus its capability atoms, LIST attributes,
-/// FETCH flags, SEARCH numbers and VANISHED ranges, and 4 for each ENVELOPE
-/// address (it holds three byte strings). The byte budget counts what was
+/// FETCH flags, SEARCH numbers and VANISHED ranges, 4 for each ENVELOPE
+/// address (it holds three byte strings), and for each BODYSTRUCTURE file
+/// name 1 plus 2 a parameter (a key and a value, #1884). The byte budget counts what was
 /// read, not what parsing it kept, which can be about 20 times as much.
 /// At about 50 bytes an item this is about 125 MiB at worst, where the
 /// byte budget alone allowed a few GiB. It is sized for the largest real
@@ -1490,8 +1627,9 @@ pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 #[doc(hidden)]
 pub const MAX_COMMAND_ITEMS: usize = 2_500_000;
 
-/// How many items `u` counts for in [`MAX_COMMAND_ITEMS`].
-fn items(u: &Untagged) -> usize {
+/// How many items `u` counts for in [`MAX_COMMAND_ITEMS`], in the answer to
+/// the command tagged `tag`.
+fn items(u: &Untagged, tag: &str) -> usize {
     let inner = match u {
         Untagged::Capability(list) | Untagged::Enabled(list) => list.len(),
         Untagged::Condition { text, .. } => match &text.code {
@@ -1505,9 +1643,33 @@ fn items(u: &Untagged) -> usize {
                 .envelope
                 .as_ref()
                 .map_or(0, |e| e.from.len() + e.to.len() + e.cc.len());
-            flags.saturating_add(addresses.saturating_mul(4))
+            // A name, and each parameter's key and value (#1884).
+            let names = data.attachment_names.as_ref().map_or(0, |names| {
+                names.iter().fold(0usize, |n, name| {
+                    let params = name.filename.len().saturating_add(name.name.len());
+                    n.saturating_add(1).saturating_add(params.saturating_mul(2))
+                })
+            });
+            flags
+                .saturating_add(addresses.saturating_mul(4))
+                .saturating_add(names)
         }
         Untagged::Search(list) => list.len(),
+        // Each UID a range stands for, as `* SEARCH` would list it: the
+        // collectors expand them (#1753).
+        Untagged::Esearch {
+            tag: their,
+            uid,
+            all,
+        } if answers(their.as_deref(), *uid, tag) => all.iter().fold(0usize, |n, (a, b)| {
+            let len = usize::try_from(b.saturating_sub(*a)).unwrap_or(usize::MAX);
+            n.saturating_add(len.saturating_add(1))
+        }),
+        // One no collector reads (another command's, or in sequence
+        // numbers) is never expanded, so each range counts once, not each
+        // UID: a hostile `1:4000000000` for another tag can't fail the
+        // command (#1923), and the ranges kept are still bounded.
+        Untagged::Esearch { all, .. } => all.len(),
         Untagged::Vanished { uids, .. } => uids.len(),
         Untagged::FetchMalformed { .. }
         | Untagged::Exists(_)
@@ -1522,6 +1684,7 @@ fn push_untagged(
     untagged: &mut Vec<Untagged>,
     items_kept: &mut usize,
     u: Untagged,
+    tag: &str,
 ) -> Result<(), ImapError> {
     if let Untagged::Condition {
         condition: Condition::Bye,
@@ -1536,12 +1699,217 @@ fn push_untagged(
     if untagged.len() >= MAX_COMMAND_RESPONSES {
         return Err(ImapError::ResponseTooLarge);
     }
-    *items_kept = items_kept.saturating_add(items(&u));
+    *items_kept = items_kept.saturating_add(items(&u, tag));
     if *items_kept > MAX_COMMAND_ITEMS {
         return Err(ImapError::ResponseTooLarge);
     }
     untagged.push(u);
     Ok(())
+}
+
+#[cfg(test)]
+mod items_tests {
+    use super::items;
+    use crate::parser::{FetchData, RawAttachmentName, Untagged};
+
+    /// #1884: the attachment names a FETCH keeps count toward
+    /// `MAX_COMMAND_ITEMS`: 1 a name and 2 a parameter (a key and a value).
+    #[test]
+    fn attachment_name_parameters_count_as_items() {
+        let empty = || (String::from("filename"), Vec::new());
+        let data = FetchData {
+            attachment_names: Some(vec![
+                RawAttachmentName {
+                    filename: vec![empty(); 3],
+                    name: vec![empty()],
+                },
+                RawAttachmentName {
+                    filename: Vec::new(),
+                    name: vec![empty(); 2],
+                },
+            ]),
+            ..FetchData::default()
+        };
+        // The response, 2 names, 6 parameters.
+        assert_eq!(
+            items(&Untagged::Fetch(Box::new(data)), "A0001"),
+            1 + 2 + 6 * 2
+        );
+    }
+
+    /// #1923: an ESEARCH no collector reads (another tag, or sequence
+    /// numbers) is never expanded, so it counts the response and each range
+    /// once; this command's UID ESEARCH, with or without a tag, counts each
+    /// UID.
+    #[test]
+    fn only_an_esearch_this_command_reads_counts_its_ranges() {
+        let esearch = |tag: Option<&str>, uid| Untagged::Esearch {
+            tag: tag.map(str::to_owned),
+            uid,
+            all: vec![(1, 4_000_000_000)],
+        };
+        assert_eq!(items(&esearch(Some("other"), true), "A0001"), 2);
+        assert_eq!(items(&esearch(Some("A0001"), false), "A0001"), 2);
+        assert_eq!(items(&esearch(Some("A0001"), true), "A0001"), 4_000_000_001);
+        assert_eq!(items(&esearch(None, true), "A0001"), 4_000_000_001);
+        // Many ranges for another tag still count, one each, toward the cap.
+        let many = Untagged::Esearch {
+            tag: Some("other".to_owned()),
+            uid: true,
+            all: vec![(1, 1), (3, 3), (5, 5)],
+        };
+        assert_eq!(items(&many, "A0001"), 4);
+    }
+}
+
+#[cfg(test)]
+mod search_answer_tests {
+    use super::{Done, SearchAnswer};
+    use crate::parser::{RespText, StatusKind, Untagged};
+
+    fn done(untagged: Vec<Untagged>) -> Done {
+        Done {
+            tag: "A0001".to_owned(),
+            untagged,
+            status: StatusKind::Ok,
+            text: RespText {
+                code: None,
+                text: String::new(),
+            },
+        }
+    }
+
+    fn esearch(tag: Option<&str>, uid: bool, all: &[(u32, u32)]) -> Untagged {
+        Untagged::Esearch {
+            tag: tag.map(str::to_owned),
+            uid,
+            all: all.to_vec(),
+        }
+    }
+
+    fn unreadable() -> Untagged {
+        Untagged::Other {
+            name: "ESEARCH".to_owned(),
+        }
+    }
+
+    fn caps(list: &[&str]) -> Vec<String> {
+        list.iter().map(|c| (*c).to_owned()).collect()
+    }
+
+    /// A case: its name, the untagged responses, the capabilities, whether
+    /// the window must hold messages, and the answer.
+    type Case<'a> = (&'a str, Vec<Untagged>, &'a Vec<String>, bool, SearchAnswer);
+
+    /// #1924: the one rule every caller reads, case by case.
+    #[test]
+    fn the_rule_tells_nothing_matched_from_no_answer() {
+        let rev1 = caps(&["IMAP4rev1"]);
+        let both = caps(&["IMAP4rev2", "IMAP4rev1"]);
+        let rev2 = caps(&["IMAP4rev2"]);
+        let none: Vec<String> = Vec::new();
+        let hits = |list: &[u32]| SearchAnswer::Hits(list.to_vec());
+        let cases: Vec<Case> = vec![
+            // An answer is an answer, whatever the server is.
+            (
+                "search",
+                vec![Untagged::Search(vec![7, 9])],
+                &rev2,
+                true,
+                hits(&[7, 9]),
+            ),
+            (
+                "empty search",
+                vec![Untagged::Search(Vec::new())],
+                &rev2,
+                true,
+                hits(&[]),
+            ),
+            (
+                "our esearch",
+                vec![esearch(Some("A0001"), true, &[(3, 4)])],
+                &rev2,
+                false,
+                hits(&[3, 4]),
+            ),
+            (
+                "untagged esearch",
+                vec![esearch(None, true, &[(5, 5)])],
+                &rev1,
+                false,
+                hits(&[5]),
+            ),
+            (
+                "our empty esearch",
+                vec![esearch(Some("A0001"), true, &[])],
+                &rev2,
+                true,
+                hits(&[]),
+            ),
+            // A `* SEARCH` beside an ESEARCH that can't be read still answers.
+            (
+                "search and garbage",
+                vec![Untagged::Search(vec![2]), unreadable()],
+                &rev1,
+                false,
+                hits(&[2]),
+            ),
+            // No answer, and some other ESEARCH came.
+            (
+                "other tag",
+                vec![esearch(Some("A0009"), true, &[(1, 5)])],
+                &rev1,
+                false,
+                SearchAnswer::Unknown,
+            ),
+            (
+                "not uid",
+                vec![esearch(Some("A0001"), false, &[(1, 5)])],
+                &rev1,
+                false,
+                SearchAnswer::Unknown,
+            ),
+            (
+                "unreadable",
+                vec![unreadable()],
+                &rev1,
+                false,
+                SearchAnswer::Unknown,
+            ),
+            // No answer at all: unknown from an IMAP4rev2-only server, or
+            // where the set must hold mail; nothing matched otherwise.
+            (
+                "rev2 only, nothing",
+                Vec::new(),
+                &rev2,
+                false,
+                SearchAnswer::Unknown,
+            ),
+            ("rev1, nothing", Vec::new(), &rev1, false, hits(&[])),
+            (
+                "rev1 and rev2, nothing",
+                Vec::new(),
+                &both,
+                false,
+                hits(&[]),
+            ),
+            ("no caps, nothing", Vec::new(), &none, false, hits(&[])),
+            (
+                "rev1, must hold",
+                Vec::new(),
+                &rev1,
+                true,
+                SearchAnswer::Unknown,
+            ),
+        ];
+        for (name, untagged, caps, must_hold, want) in cases {
+            assert_eq!(
+                done(untagged).search_answer(caps, must_hold),
+                want,
+                "{name}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

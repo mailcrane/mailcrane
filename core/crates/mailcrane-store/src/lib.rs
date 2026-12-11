@@ -43,6 +43,17 @@ macro_rules! wake_destination_sql {
     };
 }
 
+/// SQL that is true when account `$a` (an alias of `accounts`) has a snooze replay: an IMAP
+/// account with a server, whose `sync_snoozes` moves snoozed messages to Snoozed and back
+/// (#1918). A JMAP or local-only account has none: its snoozes are carried out on the device,
+/// through the ordinary action queue (`Store::take_due_snoozes`). One fragment, shared with the
+/// replay's own test for snooze work (`server_work!`, #1828), so the two never drift.
+macro_rules! snooze_replay_sql {
+    ($a:literal) => {
+        concat!("(", $a, ".local_only = 0 AND ", $a, ".protocol = 'imap')")
+    };
+}
+
 mod colour;
 mod error;
 mod migrate;
@@ -67,7 +78,7 @@ pub use repo::{
 };
 pub use repo::{
     DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
-    SnoozeState, Snoozing,
+    SnoozeState, Snoozing, SNOOZE_RECHECK_SECS,
 };
 pub use repo::{IdentityAddress, IdentityChange, StoredIdentity};
 pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};

@@ -55,13 +55,14 @@ pub use fetch::{
 pub use idle::IdleOutcome;
 pub use parser::{
     parse_response, Envelope, EnvelopeAddress, FetchData, Limits, RawAttachmentName,
-    MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES,
+    MAX_ATTACHMENT_KEY_BYTES, MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES,
+    MAX_ATTACHMENT_NAME_PARAMS, MAX_ATTACHMENT_PARAMS,
 };
 pub use quirks::{detect as detect_quirks, FolderCommandError, ServerQuirk};
 pub use session::{
     earlier_run_ended, save_folder_list, save_folders, session_ended, FolderList, ImapConfig,
-    ImapFolder, ImapSecurity, SavedFolders, Session, MAX_COMMAND_ITEMS, MAX_COMMAND_RESPONSES,
-    SERVER_AUTOLOGOUT,
+    ImapFolder, ImapSecurity, SavedFolders, SearchAnswer, Session, MAX_COMMAND_ITEMS,
+    MAX_COMMAND_RESPONSES, SERVER_AUTOLOGOUT,
 };
 pub use store_cmds::{ChangeError, SystemFlag};
 

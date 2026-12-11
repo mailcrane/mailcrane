@@ -10,6 +10,7 @@ import app.mailcrane.core.OutboxEntryState
 import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.core.ScheduledBy
 import app.mailcrane.core.SendResult
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UndoSendOutcome
@@ -401,6 +402,17 @@ class OutboxViewModelTest {
             app.mailcrane.R.string.outbox_failed_no_key_for_alias,
             outboxStatus(entry(1, OutboxEntryState.FAILED, "no_key_for_alias")),
         )
+        // #1601: secure storage locked for a whole day, and a storage failure, each say so; neither is "the server
+        // refused it", since nothing reached a server.
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_secrets_unavailable,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "secrets_unavailable")),
+        )
+        assertEquals(
+            app.mailcrane.R.string.outbox_failed_storage,
+            outboxStatus(entry(1, OutboxEntryState.FAILED, "storage")),
+        )
+        assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "secrets_unavailable")))
         // Retry is offered except where it can only fail again.
         assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "auth")))
         assertTrue(canRetry(entry(1, OutboxEntryState.FAILED, "missing_credentials")))
@@ -417,5 +429,14 @@ class OutboxViewModelTest {
             outboxStatus(entry(1, OutboxEntryState.QUEUED, "timeout", 1u)),
         )
         assertEquals(app.mailcrane.R.string.outbox_not_saved, outboxStatus(entry(1, OutboxEntryState.NOT_SAVED)))
+        // #1940: a hand-over to the server that failed for now keeps its error code but stays undecided, to be
+        // asked again: it reads as "checking", not as an error or a retry.
+        assertEquals(
+            app.mailcrane.R.string.outbox_scheduled_undecided,
+            outboxStatus(
+                entry(1, OutboxEntryState.QUEUED, "refused_temporary", sendAt = 1_800_003_600)
+                    .copy(scheduledBy = ScheduledBy.UNDECIDED),
+            ),
+        )
     }
 }

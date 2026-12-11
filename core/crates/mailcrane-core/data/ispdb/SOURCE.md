@@ -7,4 +7,4 @@ Mozilla Thunderbird's database of mail server settings, bundled for automatic ac
 - Files: 163; domains indexed: 965
 - Licence: Mozilla Public License 2.0 (`LICENSE` in this folder)
 
-Don't edit these files by hand. To update, check out a newer commit and run `cargo xtask ispdb <checkout>`.
+Don't edit these files by hand. To update, check out a newer commit and run `cargo xtask ispdb <checkout>`, then set the ISPDB entry's `version` in `android/app/licences/bundled-data.toml` to the one `cargo xtask ci` names (#1655).

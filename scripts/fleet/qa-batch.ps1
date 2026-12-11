@@ -98,32 +98,10 @@ $root = if ($env:QA_BATCH_ROOT) { $env:QA_BATCH_ROOT } else {
 if (-not $ApkDir) { $ApkDir = Join-Path $root 'apk' }
 $mapPath = if ($env:QA_BATCH_MAP) { $env:QA_BATCH_MAP } else { Join-Path $repoRoot 'android/maestro/screens.json' }
 
-# Native tools (adb, gh, maestro): Windows PowerShell 5.1 turns any stderr line from a native call into a
-# terminating error under 'Stop' (adb's "daemon not running", "device not found"), so they run under
-# 'Continue' and are judged by exit code and stdout (#1170 review). -KeepErr merges stderr into the text.
-function Invoke-Native([string] $Exe, [string[]] $NativeArgs, [switch] $KeepErr) {
-    $old = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        if ($KeepErr) { $out = & $Exe @NativeArgs 2>&1 } else { $out = & $Exe @NativeArgs 2>$null }
-        $code = $LASTEXITCODE
-    }
-    finally { $ErrorActionPreference = $old }
-    $text = ((@($out) | ForEach-Object { "$_" }) -join "`n").Trim()
-    return [pscustomobject]@{ Code = $code; Out = $text }
-}
-# No helper may be named after a tool (adb, gh, maestro, emulator): PowerShell runs a function before an
-# application, so `& 'adb'` in Invoke-Native would call the helper again until CallDepthOverflow (#1288).
-function Invoke-Adb([string] $Serial, [string[]] $AdbArgs, [switch] $KeepErr) {
-    return (Invoke-Native $adbExe (@('-s', $Serial) + $AdbArgs) -KeepErr:$KeepErr)
-}
-# Whether `adb get-state` says the device is up: any line of its output that is exactly `device` (#1634).
-# A stray line (a daemon or profile note) doesn't hide it; "offline", "unauthorized", "device offline"
-# and no answer stay false.
-function Test-DeviceState([string] $Serial) {
-    $r = Invoke-Adb $Serial @('get-state')
-    return (@($r.Out -split "`n" | Where-Object { $_.Trim() -eq 'device' }).Count -gt 0)
-}
+# Invoke-Native, Invoke-Adb, Test-DeviceState, Get-Serial, Test-IsEmulator and the config reader: shared with
+# emu.ps1 (#1950), which guards the same way.
+. (Join-Path $PSScriptRoot 'emu-guard.ps1')
+
 # gh's stdout as lines, or $null when it failed.
 function Invoke-GhLines([string[]] $GhArgs) {
     $r = Invoke-Native $ghExe $GhArgs
@@ -147,26 +125,13 @@ function ConvertTo-GlobRegex([string] $Glob) {
 # ---- config and map
 # `-File ... -Emulator vm1,vm2` arrives as one string too.
 $Emulator = @($Emulator | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ })
-if (-not (Test-Path -LiteralPath $Config)) { Exit-Refused "no emulator config at $Config." }
-$cfg = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
-$emus = @($cfg.emulators | Where-Object { $_.enabled -ne $false })
+$emus = @(Read-EmulatorConfig $Config)
 # With no -Emulator, a "fallback": true emulator joins only when it is already up (checked below); -Emulator
 # names exactly the ones to use, fallback or not.
 if ($Emulator) { $emus = @($emus | Where-Object { $Emulator -contains $_.name }) }
 $fallbackNames = if ($Emulator) { @() } else { @($emus | Where-Object { $_.fallback -eq $true } | ForEach-Object { $_.name }) }
 if ($emus.Count -eq 0) { Exit-Refused 'no enabled emulator in the config (or none of the names given matches).' }
-foreach ($e in $emus) {
-    if (-not ($e.port -is [int] -or $e.port -is [long]) -or $e.port -lt 1024 -or $e.port -gt 65535) {
-        Exit-Refused "emulator '$($e.name)' needs a port from 1024 to 65535."
-    }
-    if ($e.local -eq $true -and $e.port % 2 -ne 0) { Exit-Refused "local emulator '$($e.name)' needs an even console port." }
-    if ($e.host -and $e.host -notmatch '^[A-Za-z0-9.-]+$') { Exit-Refused "emulator '$($e.name)' has an odd host." }
-}
-function Get-Serial($e) {
-    if ($e.local -eq $true) { return "emulator-$($e.port)" }
-    $h = if ($e.host) { $e.host } else { '127.0.0.1' }
-    return "${h}:$($e.port)"
-}
+Assert-EmulatorEntry $emus
 # vm1 first; vm2 (a fallback) only when it is already reachable. Never started or connected by a dry run.
 if ($fallbackNames.Count -gt 0) {
     $emus = @($emus | Where-Object {
@@ -251,11 +216,6 @@ if ($DryRun) {
 }
 
 # ---- emulators: check, boot, and always stop
-function Test-IsEmulator([string] $Serial) {
-    $a = (Invoke-Adb $Serial @('shell', 'getprop', 'ro.kernel.qemu')).Out
-    $b = (Invoke-Adb $Serial @('shell', 'getprop', 'ro.boot.qemu')).Out
-    return ($a -eq '1' -or $b -eq '1')
-}
 function Test-Booted([string] $Serial) { return ((Invoke-Adb $Serial @('shell', 'getprop', 'sys.boot_completed')).Out -eq '1') }
 $bootWait = if ($env:QA_BATCH_BOOT_WAIT) { [int]$env:QA_BATCH_BOOT_WAIT } else { 240 }
 $started = @()      # local emulators this run booted: the only ones it kills

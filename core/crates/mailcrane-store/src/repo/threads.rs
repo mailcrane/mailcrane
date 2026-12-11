@@ -2,8 +2,8 @@
 //! linking rules live in `mailcrane-core`'s `threading`; these are the
 //! building blocks it runs inside [`Store::in_transaction`].
 
-use super::messages::{from_row, one_copy_each};
-use super::narrow;
+use super::messages::{from_row, listed_in, one_copy_each};
+use super::{narrow, woken_rows};
 use crate::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError, ThreadId};
 use rusqlite::params;
 
@@ -243,19 +243,23 @@ impl Store {
 
     /// The conversations with messages in `folder`, newest first. Hidden
     /// messages (queued moves or deletes) and ones flagged `\Deleted` (#519)
-    /// are left out.
+    /// are left out; woken ones the folder lists until their move back are
+    /// in (#1840).
     pub fn list_threads(
         &self,
         folder: FolderId,
         offset: u32,
         limit: u32,
     ) -> Result<Vec<ThreadSummary>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        // The rows the folder lists, woken ones waiting for their move back
+        // included (#1840), as the flat list has them.
+        let listed = listed_in("?1");
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT thread_id, count(*), sum(seen = 0), max(date), max(has_attachments), \
-             max(flagged) FROM messages WHERE folder_id = ?1 AND hidden = 0 AND deleted = 0 \
-             AND thread_id IS NOT NULL GROUP BY thread_id \
+             max(flagged) FROM ({listed}) \
+             WHERE thread_id IS NOT NULL GROUP BY thread_id \
              ORDER BY max(date) DESC, thread_id DESC LIMIT ?2 OFFSET ?3",
-        )?;
+        ))?;
         let rows = stmt
             .query_map(params![folder.0, limit, offset], |r| {
                 Ok((
@@ -268,10 +272,10 @@ impl Store {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut people = self.conn.prepare_cached(
-            "SELECT id, subject, from_name, from_addr, keywords_json, local_keywords_json FROM messages \
-             WHERE folder_id = ?1 AND thread_id = ?2 AND hidden = 0 AND deleted = 0 ORDER BY date DESC, id DESC",
-        )?;
+        let mut people = self.conn.prepare_cached(&format!(
+            "SELECT id, subject, from_name, from_addr, keywords_json, local_keywords_json \
+             FROM ({listed}) WHERE thread_id = ?2 ORDER BY date DESC, id DESC",
+        ))?;
         let mut out = Vec::with_capacity(rows.len());
         for (thread, count, unread, last, attach, flagged) in rows {
             let mut participants: Vec<(Option<String>, Option<String>)> = Vec::new();
@@ -331,16 +335,17 @@ impl Store {
     }
 
     /// The visible messages of `thread` in `folder` only, newest first: what
-    /// a conversation row in that folder's list stands for (M4-14).
+    /// a conversation row in that folder's list stands for (M4-14), woken
+    /// ones the folder lists until their move back included (#1840).
     pub fn thread_message_ids_in_folder(
         &self,
         folder: FolderId,
         thread: ThreadId,
     ) -> Result<Vec<MessageId>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id FROM messages WHERE folder_id = ?1 AND thread_id = ?2 AND hidden = 0 AND deleted = 0 \
-             ORDER BY date DESC, id DESC",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id FROM ({listed}) WHERE thread_id = ?2 ORDER BY date DESC, id DESC",
+            listed = listed_in("?1"),
+        ))?;
         let ids = stmt
             .query_map(params![folder.0, thread.0], |r| r.get::<_, i64>(0))?
             .map(|r| r.map(MessageId))
@@ -350,14 +355,23 @@ impl Store {
 
     /// Every message of a thread across its account's folders, oldest
     /// first, leaving out hidden ones, ones flagged `\Deleted` (#519) and
-    /// those in Trash or Spam. A message
-    /// stored in several folders comes once (see `one_copy_each` in
-    /// `repo/messages.rs`).
+    /// those in Trash or Spam. A woken message waiting for its move back is
+    /// included by its hidden row in Snoozed, as its destination lists it
+    /// (#1840). A message stored in several folders comes once (see
+    /// `one_copy_each` in `repo/messages.rs`).
     pub fn thread_messages(&self, thread: ThreadId) -> Result<Vec<MessageHeader>, StoreError> {
         let sql = one_copy_each(
-            "SELECT m.*, {RANK} FROM messages m JOIN folders f ON f.id = m.folder_id \
-             WHERE m.thread_id = ?1 AND m.hidden = 0 AND m.deleted = 0 \
-             AND COALESCE(f.role, '') NOT IN ('trash', 'spam')",
+            &format!(
+                "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
+                 WHERE m.thread_id = ?1 AND m.deleted = 0 \
+                 AND (m.hidden = 0 OR m.id IN (SELECT id FROM ({woken}))) \
+                 AND COALESCE(f.role, '') NOT IN ('trash', 'spam')",
+                woken = woken_rows(
+                    "w.dest IN (SELECT t.id FROM folders t \
+                     WHERE COALESCE(t.role, '') NOT IN ('trash', 'spam', 'junk'))",
+                    true
+                ),
+            ),
             "ORDER BY m.date, m.id",
         );
         let mut stmt = self.conn.prepare(&sql)?;
