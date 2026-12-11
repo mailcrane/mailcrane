@@ -486,7 +486,9 @@ fn per_account_deleted_missing_and_snoozed_again() -> R {
     assert!(matches!(again, Snoozing::Done(_)), "{again:?}");
     assert!(f.store.list_messages(f.inbox, 10, 0)?.is_empty());
     assert_eq!(f.store.count_unified_unread()?, 0);
-    // Shown in Snoozed again, where it stays (#1840 review).
-    assert_eq!(ids(&f.store.list_messages(f.snoozed, 10, 0)?), [a_row]);
+    // Snoozed again: the wake stops, and the row stays hidden, listed by
+    // the snoozed view as before (the fault table's step0/re-snooze cell).
+    let s = f.store.get_snooze(f.account, HEADER)?.ok_or("snooze")?;
+    assert_eq!((s.state, s.wake_at), (SnoozeState::ToSnooze, WAKE + 86_400));
     Ok(())
 }

@@ -178,13 +178,14 @@ fn wake_destination(
 }
 
 /// Keeps `message`, a row in `account`'s Snoozed folder being snoozed again,
-/// there and shown, in `tx` (#1840): a hidden one is a woken message its
+/// in Snoozed, in `tx` (#1840): a hidden one is a woken message its
 /// destination lists until the move back. The move back a device wake
-/// queued is undone (#1918); a row a server wake hid is just shown again,
-/// the snooze then stopping that wake. `false`, to refuse the snooze as
-/// waking, when the move can't be undone any more (the replay has tried
-/// it) or isn't the row's newest action. A visible row, or one outside
-/// Snoozed, is left alone.
+/// queued is undone (#1918), which shows the row in Snoozed as a snooze
+/// made there is. A row a server wake hid stays hidden: the snooze stops
+/// that wake, and the snoozed view lists it, as before. `false`, to refuse
+/// the snooze as waking, when the move can't be undone any more (the replay
+/// has tried it) or isn't the row's newest action. A visible row, or one
+/// outside Snoozed, is left alone.
 fn keep_woken_in_snoozed(
     tx: &rusqlite::Transaction<'_>,
     account: AccountId,
@@ -208,16 +209,9 @@ fn keep_woken_in_snoozed(
             .optional()?)
     };
     match hidden(tx)? {
-        None => Ok(true),
+        None | Some(false) => Ok(true),
         Some(true) => {
             Ok(super::pending_ops::cancel_in_tx(tx, message)?.is_some() && hidden(tx)?.is_none())
-        }
-        Some(false) => {
-            tx.execute(
-                "UPDATE messages SET hidden = 0 WHERE id = ?1",
-                params![message.0],
-            )?;
-            Ok(true)
         }
     }
 }
