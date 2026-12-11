@@ -1707,4 +1707,6 @@ mod stack_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod token_gone_tests;
+#[cfg(test)]
 mod undo_hold_tests;

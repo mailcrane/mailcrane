@@ -585,6 +585,24 @@ class SnoozeWakerTest {
         }
 
     @Test
+    fun anAccountWhoseReplaySignsItOutIsRetriedOnceThenLeft() =
+        runTest {
+            // #1920: the job's side of an OAuth account whose refresh token is gone, with the core modelled.
+            // Its replay fails ("sign in again", which counts as 1 left) and records the sign-out, so the
+            // account drops out of the list. That the core records it is sync/token_gone_tests.rs's guard.
+            core.serverWork = listOf(7L)
+            core.leftFor = {
+                core.serverWork = emptyList()
+                1u
+            }
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core))
+            assertEquals(listOf("accounts with server work", "replay 7", "accounts with server work"), core.calls)
+            core.calls.clear()
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 1))
+            assertEquals(listOf("accounts with server work"), core.calls)
+        }
+
+    @Test
     fun theReplayJobStopsRetryingAfterItsLastAttempt() =
         runTest {
             core.serverWork = listOf(1L)
