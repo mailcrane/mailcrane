@@ -77,7 +77,9 @@ function Get-Server {
     return (Get-Process -Id $id -ErrorAction SilentlyContinue)
 }
 if ($args[0] -eq '-Status') {
-    if (Get-Server) { "heavy: server outside the slot: test (pid 1) running cargo xtask dev-mail since 00:00:00" }
+    "heavy: server outside the slot: other (pid 1) running cargo xtask dev-mail since 00:00:00"
+    $s = Get-Server
+    if ($s) { "heavy: server outside the slot: test (pid $($s.Id)) running cargo xtask dev-mail since 00:00:00" }
     exit 0
 }
 if ($args[0] -eq '-Cancel') {
@@ -299,6 +301,18 @@ Start-Sleep -Milliseconds 500
 Check (@(Get-Keepers).Count -eq 0 -and -not (Read-StateFile)) 'after stop: no keeper, no record'
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match "isn't running") 'a second stop does nothing'
+
+# Two starts at once: the second waits for the first and finds its keeper.
+[IO.File]::WriteAllText($heavyLog, '')
+$env:FAKE_LOG = Join-Path $dir 'log-race.txt'
+$racers = foreach ($n in 1, 2) {
+    Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir "race-$n.txt")
+}
+foreach ($p in $racers) { $null = $p.Handle; $p.WaitForExit() }
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
+Check ($hl.Count -eq 1 -and @(Get-Keepers).Count -eq 1 -and @($racers | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0) "two starts at once: both exit 0, one keeper (heavy runs: $($hl.Count), keepers: $(@(Get-Keepers).Count), exits: $(($racers | ForEach-Object { $_.ExitCode }) -join ','))"
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'and one stop stops it'
 
 # The keeper killed by hand: status says so; the next start starts a new one.
 [IO.File]::WriteAllText($heavyLog, '')

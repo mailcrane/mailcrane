@@ -33,11 +33,13 @@ dev-mail:
   .worktrees/emu-dev-mail.log. heavy builds in the slot, then runs the server outside it, and stops the
   server when the keeper goes away. The keeper's pid and start time are in .worktrees/emu-dev-mail.json
   (the main checkout's). start waits up to 10 minutes (a cold build) for port 1993, then prints the ports.
-  A recorded keeper still alive: "already running", nothing new. Port 1993 taken by something else: exit 1.
+  A recorded keeper still alive: "already running" once the port listens, nothing new. Port 1993 taken by
+  something else: exit 1. Two starts at once: the second waits for the first (a mutex), then finds its keeper.
 - stop: stops the recorded keeper only if its pid, start time and command line (emu.ps1) still match, so
-  a reused pid is never killed; waits up to 30 s for port 1993 to close (heavy.ps1 -Cancel is the
-  fallback, which stops only this seat's own servers), then clears the record.
-- status: the keeper is alive, heavy.ps1 -Status lists a dev-mail server, port 1993 listens. Exit 0 when
+  a reused pid is never killed; waits up to 30 s for port 1993 to close (the fallback stops the keeper's own
+  recorded heavy.ps1 run, never `heavy.ps1 -Cancel`, which would cancel the seat's build), then clears the
+  record. When WMI can't tell whether the keeper runs, it keeps the record and exits 1.
+- status: the keeper is alive, heavy.ps1 -Status lists the keeper's dev-mail server, port 1993 listens. Exit 0 when
   all three hold, 1 otherwise.
 - keep-dev-mail runs only with the one-time token start wrote to the record and passed in its
   environment, so no seat can use it to skip the device check.
@@ -138,7 +140,7 @@ function Resolve-Emulator {
     if ($emus.Count -eq 0) { Exit-Refused "no enabled emulator in $configPath." }
     Assert-EmulatorEntry $emus
     if (-not $Emulator) { return $emus[0] }
-    $hit = @($emus | Where-Object { $_.name -ceq $Emulator })
+    $hit = @($emus | Where-Object { $_.name -eq $Emulator })
     if ($hit.Count -eq 0) {
         $names = ($emus | ForEach-Object { $_.name }) -join ', '
         Exit-Refused "no enabled emulator named '$Emulator' in $configPath. Enabled: $names."
@@ -245,16 +247,48 @@ function Clear-State { Remove-Item -Force -LiteralPath $statePath -ErrorAction S
 function Get-StartTicks([int] $Id) {
     try { return (Get-Process -Id $Id -ErrorAction Stop).StartTime.ToUniversalTime().Ticks } catch { return $null }
 }
-# The recorded keeper, if that very process is still running: same pid, same start time, and a command line
-# that runs emu.ps1. A pid Windows has given to another process never matches.
+# Whether a recorded process is that very process still running: same pid, same start time, and a command
+# line matching $Like. A pid Windows has given to another process never matches. 'yes', 'no', or 'unknown'
+# when WMI didn't answer three times (it fails now and then, as heavy.ps1 knows): never read as dead.
+function Test-Recorded($Id, $Start, [string] $Like) {
+    if (-not $Id -or -not $Start) { return 'no' }
+    $ticks = Get-StartTicks ([int]$Id)
+    if ($null -eq $ticks -or $ticks -ne [long]$Start) { return 'no' }
+    for ($try = 1; $try -le 3; $try++) {
+        try {
+            $p = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$Id)" -ErrorAction Stop
+            if (-not $p) { return 'no' }
+            if ($p.CommandLine -and $p.CommandLine -like $Like) { return 'yes' } else { return 'no' }
+        } catch { Start-Sleep -Milliseconds 300 }
+    }
+    return 'unknown'
+}
 function Test-Keeper($State) {
-    if (-not $State -or -not $State.pid -or -not $State.start) { return $false }
-    $id = [int]$State.pid
-    $ticks = Get-StartTicks $id
-    if ($null -eq $ticks -or $ticks -ne [long]$State.start) { return $false }
-    $cmd = $null
-    try { $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction Stop).CommandLine } catch { $cmd = $null }
-    return [bool]($cmd -and $cmd -like '*emu.ps1*')
+    if (-not $State) { return 'no' }
+    return (Test-Recorded $State.pid $State.start '*emu.ps1*')
+}
+
+# One start at a time, per record: held from reading the record until the server listens or start gives
+# up, so a second start waits and then finds the first one's keeper, never launching another.
+function Enter-StartLock {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $hash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($statePath.ToLowerInvariant())) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
+    $script:startLock = New-Object Threading.Mutex($false, "Local\mailcrane-emu-dev-mail-$hash")
+    $got = $false
+    try { $got = $script:startLock.WaitOne([TimeSpan]::FromSeconds($startWait + 60)) }
+    catch [Threading.AbandonedMutexException] { $got = $true }
+    if (-not $got) { Exit-Refused 'another dev-mail start is still running; try again later.' }
+}
+
+# Waits for the port; $Keeper, when given, is the process whose exit ends the wait early.
+function Wait-Port([int] $Seconds, $Keeper) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Test-PortOpen) { return 'open' }
+        if ($Keeper -and $Keeper.HasExited) { return 'exited' }
+        Start-Sleep -Milliseconds 500
+    }
+    return 'timeout'
 }
 
 function Write-LogTail {
@@ -267,8 +301,15 @@ function Write-LogTail {
 function Start-DevMail {
     $entry = Resolve-Emulator
     $serial = Assert-Emulator $entry
+    Enter-StartLock
     $st = Read-State
-    if (Test-Keeper $st) {
+    $alive = Test-Keeper $st
+    if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer). Nothing was started." }
+    if ($alive -eq 'yes') {
+        # Its build may still be running (an earlier start that gave up): the ports only once they listen.
+        if ((Wait-Port $startWait $null) -ne 'open') {
+            Exit-Refused "dev-mail's keeper is running (pid $($st.pid), started by $($st.seat)), but port $port doesn't listen yet. Log: $logPath"
+        }
         Write-Output "emu: dev-mail is already running (pid $($st.pid), started by $($st.seat)). Ports: $Ports."
         exit 0
     }
@@ -285,36 +326,34 @@ function Start-DevMail {
     # Read the handle now, so ExitCode is still there once it has exited.
     $null = $keeper.Handle
     Write-Output "emu: dev-mail starting (keeper pid $($keeper.Id)); a cold build can take minutes. Log: $logPath"
-    $deadline = [DateTime]::UtcNow.AddSeconds($startWait)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if (Test-PortOpen) {
-            Write-Output "emu: dev-mail is up for $serial. Ports: $Ports."
-            exit 0
-        }
-        if ($keeper.HasExited) {
-            $st = Read-State
-            if ($st -and $st.token -eq $token) { Clear-State }
-            [Console]::Error.WriteLine("emu: dev-mail's keeper exited (code $($keeper.ExitCode)) before port $port listened.")
-            Write-LogTail
-            exit 1
-        }
-        Start-Sleep -Milliseconds 500
+    $waited = Wait-Port $startWait $keeper
+    if ($waited -eq 'open') {
+        Write-Output "emu: dev-mail is up for $serial. Ports: $Ports."
+        exit 0
+    }
+    if ($waited -eq 'exited') {
+        $st = Read-State
+        if ($st -and $st.token -eq $token) { Clear-State }
+        [Console]::Error.WriteLine("emu: dev-mail's keeper exited (code $($keeper.ExitCode)) before port $port listened.")
+        Write-LogTail
+        exit 1
     }
     [Console]::Error.WriteLine("emu: port $port didn't listen within $startWait s. The keeper (pid $($keeper.Id)) is still running: emu.ps1 dev-mail status, or dev-mail stop.")
     Write-LogTail
     exit 1
 }
 
-# heavy.ps1 -Status or -Cancel, from the repo root the keeper ran it in, so -Cancel finds this worktree's server.
-function Invoke-Heavy([string] $Switch) {
+function Invoke-HeavyStatus {
     Push-Location -LiteralPath $repoRoot
-    try { return (Invoke-Native $psExeForHeavy @('-NoProfile', '-File', $heavyScript, $Switch) -KeepErr) }
+    try { return (Invoke-Native $psExeForHeavy @('-NoProfile', '-File', $heavyScript, '-Status') -KeepErr) }
     finally { Pop-Location }
 }
 
 function Stop-DevMail {
     $st = Read-State
-    if (-not (Test-Keeper $st)) {
+    $alive = Test-Keeper $st
+    if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer); the record is kept. Try again." }
+    if ($alive -eq 'no') {
         Clear-State
         Write-Output "emu: dev-mail isn't running (no live keeper recorded)."
         exit 0
@@ -328,10 +367,11 @@ function Stop-DevMail {
         if (-not (Test-PortOpen)) { $closed = $true; break }
         Start-Sleep -Milliseconds 500
     }
-    if (-not $closed) {
-        Write-Output "emu: port $port is still open; asking heavy.ps1 -Cancel to stop this seat's own server."
-        $r = Invoke-Heavy '-Cancel'
-        if ($r.Out) { Write-Output $r.Out }
+    # heavy stops its server when the keeper goes. If it hasn't, stop the keeper's own heavy run (recorded
+    # pid and start time), never `heavy.ps1 -Cancel`, which would cancel this seat's build or test instead.
+    if (-not $closed -and (Test-Recorded $st.heavyPid $st.heavyStart '*heavy*') -eq 'yes') {
+        Write-Output "emu: port $port is still open; stopping the keeper's heavy.ps1 run (pid $($st.heavyPid))."
+        Stop-Process -Id ([int]$st.heavyPid) -Force -ErrorAction SilentlyContinue
         $deadline = [DateTime]::UtcNow.AddSeconds(10)
         while ([DateTime]::UtcNow -lt $deadline) {
             if (-not (Test-PortOpen)) { $closed = $true; break }
@@ -340,19 +380,23 @@ function Stop-DevMail {
     }
     Clear-State
     if ($closed) { Write-Output 'emu: dev-mail stopped.' }
-    else { Write-Output "emu: the keeper is stopped, but port $port still listens (another seat's server?). heavy.ps1 -Status says whose." }
+    else { Write-Output "emu: the keeper is stopped, but port $port still listens. heavy.ps1 -Status says whose server it is." }
     exit 0
 }
 
 function Get-DevMailStatus {
     $st = Read-State
-    $alive = Test-Keeper $st
-    $r = Invoke-Heavy '-Status'
-    $server = @($r.Out -split "`n" | Where-Object { $_ -match 'server outside the slot:.*dev-mail' })
+    $alive = (Test-Keeper $st) -eq 'yes'
+    $r = Invoke-HeavyStatus
+    # The keeper's own server: heavy's record names the heavy.ps1 run the keeper started.
+    $server = @()
+    if ($st -and $st.heavyPid) {
+        $server = @($r.Out -split "`n" | Where-Object { $_ -match 'server outside the slot:.*dev-mail' -and $_ -match "\(pid $([int]$st.heavyPid)\)" })
+    }
     $open = Test-PortOpen
     $keeperLine = if ($alive) { "running (pid $($st.pid), started by $($st.seat))" } else { 'not running' }
     Write-Output "emu: keeper: $keeperLine"
-    Write-Output "emu: heavy.ps1 -Status: $(if ($server.Count -gt 0) { $server[0].Trim() } else { 'no dev-mail server listed' })"
+    Write-Output "emu: heavy.ps1 -Status: $(if ($server.Count -gt 0) { $server[0].Trim() } else { "no dev-mail server of this keeper's listed" })"
     Write-Output "emu: port ${port}: $(if ($open) { 'listening' } else { 'closed' })"
     if ($alive -and $server.Count -gt 0 -and $open) { exit 0 }
     exit 1
@@ -388,6 +432,9 @@ function Invoke-Keeper {
     try {
         $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid $PID runs heavy.ps1 $($heavyArgs -join ' ')")
         $p = [Diagnostics.Process]::Start($psi)
+        # Its pid and start time, so stop can find this run and status its server line.
+        Write-State ([pscustomobject]@{ pid = $PID; start = $mine; seat = $st.seat; serial = $st.serial; since = [DateTime]::UtcNow.Ticks
+                heavyPid = $p.Id; heavyStart = (Get-StartTicks $p.Id) })
         $errTask = $p.StandardError.ReadToEndAsync()
         while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $w.WriteLine($line) }
         $p.WaitForExit()
