@@ -110,6 +110,7 @@ Installs that debug APK on vm1, after checking it is app.mailcrane.debug and vm1
 .NOTES
 For the tests only: EMU_ADB, EMU_AAPT2, EMU_HEAVY, EMU_CONFIG, EMU_STATE_DIR, EMU_PORT and
 EMU_WAIT_SECONDS swap the tools, the config, the record's folder, the port and the start wait;
+EMU_POLL_MS shortens the port polls and EMU_STOP_WAIT_SECONDS caps stop's waits for the port to close;
 EMU_KEEPER_DELAY_MS makes the keeper wait before it reads start's record (the stop-during-start test);
 EMU_SSH, EMU_SSH_CONFIG and EMU_FREE_MB swap ssh, its config and the memory reading (EMU_WAIT_SECONDS also
 caps restore's waits and polls fast). They are
@@ -141,7 +142,7 @@ function Exit-Refused([string] $Why) {
 # The test overrides count only with EMU_TEST=1, and say so (#1950): otherwise a seat could point the
 # script at another adb, config or device.
 $testMode = $env:EMU_TEST -eq '1'
-$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN')
+$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_POLL_MS', 'EMU_STOP_WAIT_SECONDS')
 if ($testMode) {
     $set = @($overrideNames | Where-Object { [Environment]::GetEnvironmentVariable($_) })
     if ($set.Count -gt 0) { Write-Output "emu: WARNING: EMU_TEST=1, test overrides in use: $($set -join ', ')." }
@@ -162,6 +163,11 @@ $port = 1993
 $portOverride = Get-Override 'EMU_PORT'
 if ($portOverride) { $port = [int]$portOverride }
 $startWait = 600
+# Test-only pacing: the port polls, the settle check of the built binaries, and stop's waits for the port to close.
+$portPollMs = 500
+if (Get-Override 'EMU_POLL_MS') { $portPollMs = [Math]::Max(10, [int](Get-Override 'EMU_POLL_MS')) }
+$stopWait = $null
+if (Get-Override 'EMU_STOP_WAIT_SECONDS') { $stopWait = [int](Get-Override 'EMU_STOP_WAIT_SECONDS') }
 $waitOverride = Get-Override 'EMU_WAIT_SECONDS'
 if ($waitOverride) { $startWait = [int]$waitOverride }
 # restore and shutdown (#2011): the maintainer's ssh config names the key, so no command here names it.
@@ -450,7 +456,7 @@ function Wait-Port([int] $Seconds, $Keeper) {
     while ([DateTime]::UtcNow -lt $deadline) {
         if (Test-PortOpen) { return 'open' }
         if ($Keeper -and $Keeper.HasExited) { return 'exited' }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds $portPollMs
     }
     return 'timeout'
 }
@@ -522,10 +528,11 @@ function Invoke-HeavyStatus {
 }
 
 function Wait-PortClosed([int] $Seconds) {
+    if ($null -ne $stopWait) { $Seconds = [Math]::Min($Seconds, $stopWait) }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     while ([DateTime]::UtcNow -lt $deadline) {
         if (-not (Test-PortOpen)) { return $true }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds $portPollMs
     }
     return (-not (Test-PortOpen))
 }
@@ -892,7 +899,7 @@ function Get-FreshXtask([ref] $Why) {
     }
     if (-not (Test-BuiltHere $xtask)) { $Why.Value = "$xtask wasn't built from $coreDir (another checkout shares this target folder)"; return $null }
     $before = foreach ($f in $xtask, $devmail) { $i = New-Object IO.FileInfo $f; "$($i.Length)/$($i.LastWriteTimeUtc.Ticks)" }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds $portPollMs
     foreach ($f in $xtask, $devmail) {
         try { $fs = [IO.File]::Open($f, 'Open', 'Read', 'Read'); $fs.Dispose() }
         catch { $Why.Value = "$f is open for writing (a build is replacing it)"; return $null }
