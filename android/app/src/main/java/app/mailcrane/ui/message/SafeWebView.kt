@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
@@ -34,10 +35,20 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.requireLayoutCoordinates
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.relocation.BringIntoViewModifierNode
+import androidx.compose.ui.relocation.bringIntoView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
@@ -126,7 +137,7 @@ fun SafeWebView(
         }
         val onPageShown by rememberUpdatedState { placeholder.intValue = 0 }
         AndroidView(
-            modifier = modifier.atLeast { placeholder.intValue },
+            modifier = modifier.scrolledOnlyByHand().atLeast { placeholder.intValue },
             factory = { context ->
                 MessageWebView(context) { onHeight(it) }.apply {
                     fitToWidth(this)
@@ -218,6 +229,38 @@ private fun RenderGoneNotice(
             ) {
                 Text(stringResource(R.string.message_list_retry))
             }
+        }
+    }
+}
+
+/**
+ * Keeps the list around a message from scrolling when its page asks for part of itself to be shown (#1612 QA): a
+ * web view (Chromium, or its accessibility tree once a service such as uiautomator reads it) asks for a rectangle on
+ * screen, and Compose scrolls the conversation or the reader to it, so one slow drag on a tall card skipped the rest
+ * of it. In touch mode the list moves by the user's hand only. With touch exploration on (TalkBack), or a keyboard
+ * moving focus (not in touch mode), the request still scrolls, so the link focus moves to comes on screen.
+ */
+private fun Modifier.scrolledOnlyByHand(): Modifier = this then ScrolledOnlyByHandElement
+
+private data object ScrolledOnlyByHandElement : ModifierNodeElement<ScrolledOnlyByHandNode>() {
+    override fun create() = ScrolledOnlyByHandNode()
+
+    override fun update(node: ScrolledOnlyByHandNode) = Unit
+}
+
+private class ScrolledOnlyByHandNode :
+    Modifier.Node(),
+    BringIntoViewModifierNode,
+    CompositionLocalConsumerModifierNode {
+    override suspend fun bringIntoView(
+        childCoordinates: LayoutCoordinates,
+        boundsProvider: () -> Rect?,
+    ) {
+        val accessibility = currentValueOf(LocalContext).getSystemService(AccessibilityManager::class.java)
+        if (currentValueOf(LocalView).isInTouchMode && accessibility?.isTouchExplorationEnabled != true) return
+        val mine = requireLayoutCoordinates()
+        bringIntoView {
+            boundsProvider()?.let { Rect(mine.localPositionOf(childCoordinates, it.topLeft), it.size) }
         }
     }
 }
