@@ -582,20 +582,27 @@ impl Store {
     /// recipients the server refused.
     ///
     /// Only from `sending` and undecided, as the hand-over's claim left it
-    /// (#1978): a write tried again later never overwrites a message that
-    /// moved on meanwhile (deleted, or queued again by hand). False if it
-    /// wasn't, and nothing is written.
+    /// (#1978), or from exactly what a recovery that ran during the
+    /// hand-over left ([`Self::requeue_for_device`]: queued for this device
+    /// at `not_before`, the hand-over's time, not tried yet), so the server's
+    /// copy isn't followed by the device's (#1999 review). A write never
+    /// overwrites a message that moved on otherwise (deleted, rescheduled,
+    /// being sent by the device, or recorded already). False if it wasn't,
+    /// and nothing is written.
     pub fn outbox_held(
         &self,
         id: OutboxId,
+        not_before: i64,
         rejected: &[String],
         now: i64,
     ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE outbox SET state = 'sent', rejected = ?2, sent_at = ?3, last_error = NULL, \
              schedule_mode = 'server', sent_copy = 'pending', copy_next_attempt_at = not_before \
-             WHERE id = ?1 AND state = 'sending' AND schedule_mode = 'pending'",
-            params![id.0, lines(rejected), now],
+             WHERE id = ?1 AND not_before = ?4 AND ((state = 'sending' AND schedule_mode = 'pending') \
+             OR (state = 'queued' AND schedule_mode = 'device' AND attempts = 0 \
+             AND next_attempt_at = not_before))",
+            params![id.0, lines(rejected), now, not_before],
         )?;
         Ok(n > 0)
     }

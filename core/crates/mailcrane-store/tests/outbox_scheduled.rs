@@ -133,7 +133,7 @@ fn a_held_message_is_one_write_and_its_copy_waits_for_its_time() -> R {
     assert!(store.claim_scheduled(id, AT)?);
     assert!(store.requeue_hold(id, AT, "network")?);
     assert!(store.claim_scheduled(id, AT)?);
-    assert!(store.outbox_held(id, &["carol@example.com".to_owned()], NOW)?);
+    assert!(store.outbox_held(id, AT, &["carol@example.com".to_owned()], NOW)?);
     let m = row(&store, id)?;
     assert_eq!(
         (m.state, m.schedule_mode, m.sent_copy, m.sent_at),
@@ -174,19 +174,22 @@ fn outbox_held_writes_only_a_claimed_undecided_message() -> R {
     let ann = account(&store, "ann@example.org")?;
     let id = scheduled(&store, ann, 1)?;
     let before = row(&store, id)?;
-    assert!(!store.outbox_held(id, &[], NOW)?, "queued, not claimed");
+    assert!(!store.outbox_held(id, AT, &[], NOW)?, "queued, not claimed");
     assert_eq!(row(&store, id)?, before, "nothing written");
     // A device send in progress isn't a hand-over.
     assert!(store.decide_schedule_mode(id, AT, ScheduleMode::Device)?);
     store.set_outbox_state(id, OutboxState::Sending)?;
     let device = row(&store, id)?;
-    assert!(!store.outbox_held(id, &[], NOW)?, "sending, but decided");
+    assert!(
+        !store.outbox_held(id, AT, &[], NOW)?,
+        "sending, but decided"
+    );
     assert_eq!(row(&store, id)?, device, "nothing written");
     // Recorded once: a second write doesn't apply.
     let other = scheduled(&store, ann, 2)?;
     assert!(store.claim_scheduled(other, AT)?);
-    assert!(store.outbox_held(other, &[], NOW)?);
-    assert!(!store.outbox_held(other, &[], NOW + 60)?);
+    assert!(store.outbox_held(other, AT, &[], NOW)?);
+    assert!(!store.outbox_held(other, AT, &[], NOW + 60)?);
     assert_eq!(
         row(&store, other)?.sent_at,
         Some(NOW),
@@ -197,8 +200,48 @@ fn outbox_held_writes_only_a_claimed_undecided_message() -> R {
     assert!(store.claim_scheduled(gone, AT)?);
     store.set_outbox_state(gone, OutboxState::Queued)?;
     assert!(store.take_outbox(gone)?.is_some());
-    assert!(!store.outbox_held(gone, &[], NOW)?);
+    assert!(!store.outbox_held(gone, AT, &[], NOW)?);
     assert!(store.get_outbox(gone)?.is_none());
+    Ok(())
+}
+
+/// #1999 review: a recovery that queued the hand-over for the device
+/// meanwhile is taken back, while the device hasn't tried it and its time
+/// is still the hand-over's; anything else that moved on is left alone.
+#[test]
+fn outbox_held_takes_back_only_what_a_recovery_left() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let requeued = |n| -> Result<OutboxId, Box<dyn std::error::Error>> {
+        let id = scheduled(&store, ann, n)?;
+        assert!(store.claim_scheduled(id, AT)?);
+        assert!(store.requeue_for_device(id, AT)?);
+        Ok(id)
+    };
+    let taken = requeued(1)?;
+    assert!(store.outbox_held(taken, AT, &[], NOW)?);
+    let m = row(&store, taken)?;
+    assert_eq!(
+        (m.state, m.schedule_mode, m.sent_at),
+        (OutboxState::Sent, ScheduleMode::Server, Some(NOW))
+    );
+    // A hold of another time isn't this one.
+    let other_time = requeued(2)?;
+    let before = row(&store, other_time)?;
+    assert!(!store.outbox_held(other_time, AT + 60, &[], NOW)?);
+    assert_eq!(row(&store, other_time)?, before, "nothing written");
+    // The device is sending it.
+    let sending = requeued(3)?;
+    store.set_outbox_state(sending, OutboxState::Sending)?;
+    let before = row(&store, sending)?;
+    assert!(!store.outbox_held(sending, AT, &[], NOW)?);
+    assert_eq!(row(&store, sending)?, before, "nothing written");
+    // The device tried it and failed.
+    let tried = requeued(4)?;
+    store.outbox_retry_at(tried, 1, AT + 60, "network")?;
+    let before = row(&store, tried)?;
+    assert!(!store.outbox_held(tried, AT, &[], NOW)?);
+    assert_eq!(row(&store, tried)?, before, "nothing written");
     Ok(())
 }
 

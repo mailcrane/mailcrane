@@ -89,6 +89,11 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 ///   never a lost one. This function itself passes no `unrecorded`, so a
 ///   caller of it (or of [`super::send_due`]) that runs recovery later can
 ///   still send such a message twice: only the FFI tracks them.
+/// - A recovery run beside the pass that `mark` didn't keep out (core's own
+///   callers pass none) may give a message to the device mid-hand-over:
+///   the record takes it back while the device hasn't tried it yet, so only
+///   a device send already started goes out beside the server's copy
+///   (#1999 review).
 pub async fn decide_scheduled(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -134,7 +139,7 @@ pub async fn decide_scheduled_marking<G>(
     options: &SendOptions,
     now: i64,
     mark: &dyn Fn(OutboxId) -> G,
-    unrecorded: &dyn Fn(OutboxId, &[String], i64),
+    unrecorded: &dyn Fn(&OutboxMessage, &[String], i64),
 ) -> Result<(), StoreError> {
     let mut undecided = Vec::new();
     for message in store.undecided_scheduled(account)? {
@@ -233,11 +238,11 @@ pub async fn decide_scheduled_marking<G>(
                 // hand-over, and its Sent copy waits for its time (#1940).
                 // Tried again if it fails (#1978): left unrecorded, recovery
                 // would give it to the device, and it would go out twice.
-                match record_held_retrying(store, message.id, &report.rejected, now).await {
+                match record_held_retrying(store, message, &report.rejected, now).await {
                     Ok(true) => {}
-                    // Moved on during the hand-over (deleted, or taken by a
-                    // recovery `mark` didn't keep out): the server holds it
-                    // anyway, so say so.
+                    // Moved on during the hand-over (deleted, or already
+                    // claimed by the device after a recovery `mark` didn't
+                    // keep out): the server holds it anyway, so say so.
                     Ok(false) => tracing::warn!(
                         account = account.0,
                         "a hold the server accepted found its message moved on"
@@ -247,7 +252,7 @@ pub async fn decide_scheduled_marking<G>(
                             account = account.0,
                             "couldn't record a hold the server accepted"
                         );
-                        unrecorded(message.id, &report.rejected, now);
+                        unrecorded(message, &report.rejected, now);
                         // The rest wait for the next pass: the store is
                         // failing, so their holds couldn't be recorded either.
                         return Err(error);
@@ -305,30 +310,31 @@ pub async fn decide_scheduled_marking<G>(
     Ok(())
 }
 
-/// Records that the server holds message `id` (#1978): sent at `at`, the
-/// hand-over, with the recipients it `rejected`, and its Sent copy due at
-/// the message's time ([`Store::outbox_held`]), then counts its recipients
-/// for suggestions. Only a message still `sending` and undecided, as the
-/// hand-over's claim left it: false, with nothing written, for one that
-/// moved on meanwhile (deleted, queued again by hand) or was recorded
+/// Records that the server holds `message`, as the hand-over read it
+/// (#1978): sent at `at`, the hand-over, with the recipients it `rejected`,
+/// and its Sent copy due at the message's time ([`Store::outbox_held`]),
+/// then counts its recipients for suggestions. Only a message still
+/// `sending` and undecided, as the hand-over's claim left it, or queued for
+/// the device by a recovery that ran meanwhile and not tried yet (#1999
+/// review): false, with nothing written, for one that moved on otherwise
+/// (deleted, rescheduled, being sent by the device) or was recorded
 /// already. One try; [`decide_scheduled`] tries again itself.
 pub fn record_held(
     store: &Store,
-    id: OutboxId,
+    message: &OutboxMessage,
     rejected: &[String],
     at: i64,
 ) -> Result<bool, StoreError> {
-    if !store.outbox_held(id, rejected, at)? {
+    if !store.outbox_held(message.id, message.not_before, rejected, at)? {
         return Ok(false);
     }
     // Suggestions only: never what keeps it listed (#1940), and the hold is
     // recorded either way.
-    let counted = match store.get_outbox(id) {
-        Ok(Some(message)) => crate::contacts::record_sent(store, &message, at).is_ok(),
-        Ok(None) | Err(_) => false,
-    };
-    if !counted {
-        tracing::warn!("couldn't count the recipients of a held message");
+    if crate::contacts::record_sent(store, message, at).is_err() {
+        tracing::warn!(
+            account = message.account_id.0,
+            "couldn't count the recipients of a held message"
+        );
     }
     Ok(true)
 }
@@ -337,13 +343,13 @@ pub fn record_held(
 /// fails. False if the message moved on meanwhile.
 async fn record_held_retrying(
     store: &Store,
-    id: OutboxId,
+    message: &OutboxMessage,
     rejected: &[String],
     at: i64,
 ) -> Result<bool, StoreError> {
     let mut pauses = RECORD_PAUSES.iter();
     loop {
-        match record_held(store, id, rejected, at) {
+        match record_held(store, message, rejected, at) {
             Err(error) => match pauses.next() {
                 Some(pause) => {
                     tracing::info!("recording a held message failed: trying again");

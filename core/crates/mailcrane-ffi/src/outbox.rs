@@ -11,7 +11,9 @@ use mailcrane_core::compose::{self as core, PreparedSend};
 use mailcrane_core::events;
 use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
 use mailcrane_core::secrets::SecretStore;
-use mailcrane_store::{AccountId, OutboxId, OutboxState, ScheduleMode, SentCopy, Store};
+use mailcrane_store::{
+    AccountId, OutboxId, OutboxMessage, OutboxState, ScheduleMode, SentCopy, Store,
+};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -40,7 +42,8 @@ fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usi
 /// what [`outbox::record_held`] needs to record it later.
 #[derive(Debug, Clone)]
 struct Unrecorded {
-    account: AccountId,
+    /// As the hand-over read it.
+    message: OutboxMessage,
     rejected: Vec<String>,
     /// The hand-over time, kept from the first attempt.
     at: i64,
@@ -70,7 +73,9 @@ fn is_unrecorded(scope: &str, id: OutboxId) -> bool {
 /// right now, or holds a record of its hand-over it couldn't write yet
 /// (#1978): either way recovery leaves it alone.
 fn is_in_flight(scope: &str, id: OutboxId) -> bool {
-    in_flight_set().contains_key(&(scope.to_owned(), id.0)) || is_unrecorded(scope, id)
+    // Each set's guard is dropped before the other is taken (#1999 review).
+    let sending = in_flight_set().contains_key(&(scope.to_owned(), id.0));
+    sending || is_unrecorded(scope, id)
 }
 
 /// Whether this process is sending message `id` right now (not counting
@@ -536,11 +541,11 @@ async fn decide_scheduled(
         options,
         now(),
         &|id| InFlight::mark(&scope, id),
-        &|id, rejected, at| {
+        &|message, rejected, at| {
             unrecorded_set().insert(
-                (scope.clone(), id.0),
+                (scope.clone(), message.id.0),
                 Unrecorded {
-                    account,
+                    message: message.clone(),
                     rejected: rejected.to_vec(),
                     at,
                 },
@@ -553,7 +558,10 @@ async fn decide_scheduled(
 /// Tries again to record the holds this process couldn't record, for every
 /// account in `scope` (#1978). Each is forgotten once recorded, or once its message is no
 /// longer `sending` and undecided (deleted, or changed meanwhile: nothing is
-/// written then); one that fails again is kept for the next pass.
+/// written then); one that fails again is kept for the next pass. Not
+/// capped: forgetting one would let recovery send it a second time, so it
+/// is tried on each pass for the life of the process, and each failure is
+/// logged with its kind (#1999 review).
 fn record_unrecorded(store: &Store, scope: &str) {
     let waiting: Vec<(i64, Unrecorded)> = unrecorded_set()
         .iter()
@@ -563,15 +571,29 @@ fn record_unrecorded(store: &Store, scope: &str) {
         .map(|((_, id), u)| (*id, u.clone()))
         .collect();
     for (id, hold) in waiting {
-        match outbox::record_held(store, OutboxId(id), &hold.rejected, hold.at) {
+        match outbox::record_held(store, &hold.message, &hold.rejected, hold.at) {
             Ok(_) => {
                 unrecorded_set().remove(&(scope.to_owned(), id));
             }
-            Err(_) => tracing::warn!(
-                account = hold.account.0,
+            Err(error) => tracing::warn!(
+                account = hold.message.account_id.0,
+                kind = store_error_kind(&error),
                 "still couldn't record a hold the server accepted"
             ),
         }
+    }
+}
+
+/// A fixed name for a store error's kind, for logs: never its text, which
+/// may quote stored values.
+fn store_error_kind(error: &mailcrane_store::StoreError) -> &'static str {
+    use mailcrane_store::StoreError;
+    match error {
+        StoreError::DiskFull => "disk full",
+        StoreError::Sqlite(_) => "sqlite",
+        StoreError::Corrupt { .. } => "corrupt",
+        StoreError::Invalid { .. } => "invalid",
+        _ => "other",
     }
 }
 
