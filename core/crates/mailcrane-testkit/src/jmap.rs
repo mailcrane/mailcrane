@@ -154,8 +154,8 @@ struct State {
     api_bodies: Vec<String>,
     /// When not 0, API requests with an `Email/query` call answer this HTTP status (#1912).
     fail_email_query_status: u16,
-    /// When set, `Email/query` answers this method error (#1912 self-review).
-    fail_email_query_method: Option<String>,
+    /// When set, this method answers this method error (#1912 self-review).
+    fail_method: Option<(String, String)>,
     /// The body of every API request failed by `fail_email_get` or
     /// `fail_email_query_with`, oldest first (#1912).
     failed_api_bodies: Vec<String>,
@@ -789,10 +789,11 @@ impl FakeJmap {
         lock(&self.state).fail_email_query_status = status;
     }
 
-    /// From now on, `Email/query` answers the method error `kind` (RFC 8620 §3.6.2), such as
-    /// `forbidden` (#1912 self-review). Ended by [`Self::accept_api`].
-    pub fn fail_email_query_method(&self, kind: &str) {
-        lock(&self.state).fail_email_query_method = Some(kind.to_owned());
+    /// From now on, `method` (such as `Email/query` or `Email/get`) answers the method error
+    /// `kind` (RFC 8620 §3.6.2), such as `forbidden` (#1912 self-review). Ended by
+    /// [`Self::accept_api`].
+    pub fn fail_method_with(&self, method: &str, kind: &str) {
+        lock(&self.state).fail_method = Some((method.to_owned(), kind.to_owned()));
     }
 
     /// The body of every API request [`Self::fail_email_get`] or
@@ -807,7 +808,7 @@ impl FakeJmap {
         let mut state = lock(&self.state);
         state.refuse_api = false;
         state.fail_email_query_status = 0;
-        state.fail_email_query_method = None;
+        state.fail_method = None;
         state.fail_email_get = false;
         state.fail_email_get_status = 0;
         state.fail_email_get_only = None;
@@ -1465,8 +1466,9 @@ fn method_responses(
                 .collect();
             json!(["Mailbox/get", {"accountId": "A1", "state": state.mailbox_state(), "list": list, "notFound": []}, id])
         }
-        "Email/query" if state.fail_email_query_method.is_some() => {
-            json!(["error", {"type": state.fail_email_query_method.clone()}, id])
+        _ if state.fail_method.as_ref().is_some_and(|(m, _)| m == name) => {
+            let kind = state.fail_method.as_ref().map(|(_, k)| k.clone());
+            json!(["error", {"type": kind}, id])
         }
         "Identity/get" | "Identity/changes" if state.no_submission => {
             json!(["error", {"type": "accountNotSupportedByMethod"}, id])

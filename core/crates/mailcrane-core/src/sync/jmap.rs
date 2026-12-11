@@ -114,7 +114,6 @@ fn about_the_account(error: &JmapError) -> bool {
                 | "accountReadOnly"
                 | "forbidden"
                 | "unknownMethod"
-                | "unknownCapability"
         )
     )
 }
@@ -1169,9 +1168,13 @@ impl<'a> JmapSyncer<'a> {
                         error = %e,
                         "first sync run again keeps failing; it goes on quietly"
                     ),
-                    (None, _) => tracing::warn!(
+                    (None, true) => tracing::warn!(
                         folder = folder.0,
                         "catch-up gave up; an email the server fails on is left out"
+                    ),
+                    (None, false) => tracing::warn!(
+                        folder = folder.0,
+                        "first sync run again keeps leaving out an email the server fails on; it goes on quietly"
                     ),
                 }
             }
@@ -1482,7 +1485,9 @@ impl<'a> JmapSyncer<'a> {
 
     /// `Email/get` of one batch; if it fails with a lasting error, of each
     /// email on its own, leaving out the ones that still fail that way. Also
-    /// returns how many it left out (#1912).
+    /// returns how many it left out (#1912). An account or method error
+    /// ([`about_the_account`]) says nothing about one email: it is returned,
+    /// so the sync reports it (#1929 review).
     async fn get_isolating(
         &self,
         batch: &[String],
@@ -1490,7 +1495,7 @@ impl<'a> JmapSyncer<'a> {
         let first =
             mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, batch).await;
         let err = match first {
-            Err(e) if is_lasting(&e) => e,
+            Err(e) if is_lasting(&e) && !about_the_account(&e) => e,
             other => return other.map(|(state, emails)| (state, emails, 0)),
         };
         if batch.len() == 1 {
@@ -1513,7 +1518,7 @@ impl<'a> JmapSyncer<'a> {
                     state = s;
                     emails.append(&mut found);
                 }
-                Err(e) if is_lasting(&e) => {
+                Err(e) if is_lasting(&e) && !about_the_account(&e) => {
                     tracing::warn!(error = %e, "an email the server fails on is left out");
                     left_out = left_out.saturating_add(1);
                 }

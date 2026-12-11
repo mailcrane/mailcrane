@@ -2641,10 +2641,27 @@ async fn an_account_error_on_a_catch_up_is_reported_and_not_counted() {
     let s = setup().await;
     let events = Events::default();
     let (mut j, _, trash) = listed_trash(&s, &events, &["t1"]).await;
-    s.server.fail_email_query_method("forbidden");
+    s.server.fail_method_with("Email/query", "forbidden");
     assert!(j.sync_folder(trash).await.is_err());
     assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
     assert!(listed(&s, trash));
+}
+
+/// #1929 review: the same error on the catch-up's `Email/get` is reported too,
+/// not taken for emails the server fails on and given up after three syncs.
+#[tokio::test]
+async fn an_account_error_on_a_catch_up_fetch_is_reported_and_not_counted() {
+    let s = setup().await;
+    let (mut j, _, trash) = listed_trash(&s, &NoListener, &["t1", "t2"]).await;
+    s.server.fail_method_with("Email/get", "forbidden");
+    for _ in 0..4 {
+        assert!(j.sync_folder(trash).await.is_err());
+    }
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+    assert!(listed(&s, trash));
+    s.server.accept_api();
+    j.sync_folder(trash).await.expect("healed");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1", "Subject t2"]);
 }
 
 /// #1912 self-review: runs again with no Email state count in the same column,
