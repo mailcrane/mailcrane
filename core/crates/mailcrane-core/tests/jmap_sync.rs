@@ -2495,6 +2495,104 @@ async fn mail_a_catch_up_stores_notifies() {
     assert_eq!(new, ["Subject x", "Subject y"]);
 }
 
+/// #1907 review: a folder that gave up its first sync (#1347) while the account
+/// had no Email state holds its newest emails minus the ones the server failed
+/// on. Its catch-up, once another folder keeps the state, stores those old
+/// emails: they filled a gap, so they don't notify. An email newer than what
+/// the folder held when it was listed still does.
+#[tokio::test]
+async fn old_mail_a_gave_up_folder_catches_up_does_not_notify() {
+    let s = setup_mailboxes(
+        &[("mb-other", "Other", None)],
+        vec![
+            email("a0", "mb-inbox", "2026-11-18T08:00:00Z", false),
+            email("a1", "mb-inbox", "2026-11-19T08:00:00Z", false),
+            email("a2", "mb-inbox", "2026-11-21T08:00:00Z", false),
+            email("o1", "mb-other", "2026-11-20T08:00:00Z", false),
+        ],
+    )
+    .await;
+    s.server.refuse_empty_get();
+    s.server.set_max_objects_in_get(1);
+    s.server.fail_email_get_for("a1");
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let other = folder_of(&s, "mb-other");
+    assert!(j.sync_folder(inbox).await.is_err(), "a1's batch fails");
+    assert_eq!(subjects(&s.store, inbox), ["Subject a2"]);
+    // The account has no state, as with a server whose `Email/get` gives none.
+    s.store
+        .clear_jmap_state(s.account, "Email")
+        .expect("no state");
+    for _ in 0..3 {
+        assert!(j.sync_folder(inbox).await.is_err());
+    }
+    assert!(is_synced(&s, inbox), "gave up");
+    assert_eq!(s.store.jmap_state(s.account, "Email").expect("state"), None);
+    let own = "alice@example.org";
+    let first = s
+        .store
+        .take_new_mail(s.account, inbox, own, 0, 1_800_000_000, 50)
+        .expect("first look");
+    assert!(first.is_empty());
+
+    s.server.accept_api();
+    s.server
+        .deliver(email("n", "mb-inbox", "2026-11-27T08:00:00Z", false));
+    // Other's batch keeps the state, which lists the Inbox with what it holds.
+    j.sync_folder(other).await.expect("other first sync");
+    j.sync_folder(inbox).await.expect("catch-up");
+    let mut held = subjects(&s.store, inbox);
+    held.sort();
+    assert_eq!(
+        held,
+        ["Subject a0", "Subject a1", "Subject a2", "Subject n"]
+    );
+    let new: Vec<String> = s
+        .store
+        .take_new_mail(s.account, inbox, own, 0, 1_800_000_100, 50)
+        .expect("new mail")
+        .into_iter()
+        .map(|m| m.subject)
+        .collect();
+    assert_eq!(new, ["Subject n"]);
+}
+
+/// #1907 review: a listed folder whose mailbox is destroyed leaves the
+/// catch-up list, so the list shrinks and a reused folder id doesn't start out
+/// listed.
+#[tokio::test]
+async fn a_destroyed_folder_leaves_the_catch_up_list() {
+    let s = setup_mailboxes(
+        &[("mb-trash", "Trash", None), ("mb-other", "Other", None)],
+        vec![email("o1", "mb-other", "2026-11-20T08:00:00Z", false)],
+    )
+    .await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = folder_of(&s, "mb-trash");
+    let other = folder_of(&s, "mb-other");
+    j.sync_folder(trash).await.expect("trash first sync");
+    // Other's batch keeps the state, which lists the Trash.
+    j.sync_folder(other).await.expect("other first sync");
+    let list = s.store.jmap_state(s.account, "mailcrane:catch-up");
+    assert_eq!(list.expect("list"), Some(trash.0.to_string()));
+    assert!(s.server.remove_mailbox("mb-trash"));
+    j.refresh_mailboxes().await.expect("mailboxes");
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    let list = s.store.jmap_state(s.account, "mailcrane:catch-up");
+    assert_eq!(list.expect("list"), None);
+}
+
 #[tokio::test]
 async fn a_deleted_message_is_not_submitted_over_jmap_while_held() {
     // #1364: the JMAP send pass skips a message held after Delete; after
