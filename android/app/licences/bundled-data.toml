@@ -7,9 +7,10 @@
 # source (MPL-2.0 section 3.2(a)).
 #
 # `cargo xtask ci` (the deny step, and `cargo test -p xtask`) fails when:
-#   - non-test code under core/crates/*/src includes a file from a `data/`
-#     folder that no entry's `paths` covers and that isn't in `own`;
-#   - a path listed here doesn't exist;
+#   - non-test code under core/crates/*/src includes a file (other than Rust
+#     source and fixtures in a tests/ folder) that no entry's `paths` and
+#     no `own` path covers, or includes one through a macro the check can't read;
+#   - a path listed here doesn't exist (one ending in `/` must be a folder);
 #   - an entry's `version` no longer matches the line starting with
 #     `version_prefix` in `version_file` (backticks dropped, a 40-digit commit
 #     hash shortened to 12), so updating the data means updating this file;
@@ -19,9 +20,10 @@
 # headers, `key = "text"` and `key = [` lists with one quoted string per line.
 # No escapes, no inline tables.
 
-# Our own data, under the app's licence: not listed in the app.
+# Our own files, under the app's licence: not listed in the app.
 own = [
     "core/crates/mailcrane-mime/data/trackers.toml",
+    "core/crates/mailcrane-store/migrations/",
 ]
 
 [[data]]

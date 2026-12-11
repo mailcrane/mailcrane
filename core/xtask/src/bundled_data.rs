@@ -5,7 +5,8 @@
 //! ISPDB, the Public Suffix List) never reaches the in-app licences list on its
 //! own. `android/app/licences/bundled-data.toml` names each one, and Gradle
 //! adds it to `assets/licences.json`. This check keeps that file honest: every
-//! data file non-test code includes is covered, every listed path exists, each
+//! file non-test code includes (bar Rust source and the `tests/` fixtures) is
+//! covered by an entry or listed as our own, every listed path exists, each
 //! version matches the vendored file and each licence is allowed.
 
 use std::fs;
@@ -146,12 +147,15 @@ fn join(dir: &str, rel: &str) -> String {
 }
 
 /// The files that `file` (a repository path) includes with `include_str!` or
-/// `include_bytes!` outside `#[cfg(test)]` items, as repository paths.
+/// `include_bytes!` outside `#[cfg(test)]` modules: `Ok` with the repository
+/// path, or `Err` with the line number when the argument isn't a plain string
+/// literal (a `concat!`, an `env!`), so the check can't tell what it includes.
 ///
-/// A line scan of rustfmt'd code: after `#[cfg(test)]` (and any further
-/// attributes), an item whose line ends in `{` is skipped to the `}` at its
-/// own indentation, any other item to the line ending in `;`.
-pub fn includes(file: &str, text: &str) -> Vec<String> {
+/// A line scan of rustfmt'd code: a `mod name {` after `#[cfg(test)]` (and any
+/// further attributes or doc comments) is skipped to the `}` at its own
+/// indentation. Other `#[cfg(test)]` items are scanned like shipped code, so
+/// the scan never misses an include, at worst it asks for one too many.
+pub fn includes(file: &str, text: &str) -> Vec<Result<String, usize>> {
     let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let text = normalise(text);
     let lines: Vec<&str> = text.lines().collect();
@@ -159,50 +163,36 @@ pub fn includes(file: &str, text: &str) -> Vec<String> {
     let mut i = 0;
     while let Some(line) = lines.get(i) {
         if line.trim() == "#[cfg(test)]" {
-            i += 1;
-            while lines.get(i).is_some_and(|l| l.trim().starts_with("#[")) {
-                i += 1;
+            let mut j = i + 1;
+            while lines
+                .get(j)
+                .is_some_and(|l| l.trim().starts_with("#[") || l.trim().starts_with("//"))
+            {
+                j += 1;
             }
-            let Some(item) = lines.get(i) else { break };
-            let indent = item
-                .get(..item.len() - item.trim_start().len())
-                .unwrap_or("");
-            if item.trim_end().ends_with('{') {
+            if let Some(item) = lines.get(j).filter(|l| is_mod_block(l)) {
+                let indent = item
+                    .get(..item.len() - item.trim_start().len())
+                    .unwrap_or("");
                 let close = format!("{indent}}}");
-                while lines
-                    .get(i)
-                    .is_some_and(|l| l.trim_end() != close && l.trim_end() != format!("{close};"))
-                {
-                    i += 1;
+                while lines.get(j).is_some_and(|l| l.trim_end() != close) {
+                    j += 1;
                 }
-            } else {
-                while lines.get(i).is_some_and(|l| !l.trim_end().ends_with(';')) {
-                    i += 1;
-                }
+                i = j + 1;
+                continue;
             }
-            i += 1;
-            continue;
         }
         for mac in ["include_str!(", "include_bytes!("] {
-            let Some(at) = line.find(mac) else { continue };
-            let mut rest = line
-                .get(at + mac.len()..)
-                .unwrap_or("")
-                .trim_start()
-                .to_string();
-            // `include_str!(` with its path on the next line.
-            if rest.is_empty() {
-                rest = lines
-                    .get(i + 1)
-                    .map(|l| l.trim().to_string())
-                    .unwrap_or_default();
-            }
-            let path = rest
-                .strip_prefix('"')
-                .and_then(|r| r.split_once('"'))
-                .map(|(p, _)| p);
-            if let Some(path) = path {
-                out.push(join(dir, path));
+            for (at, _) in line.match_indices(mac) {
+                let mut rest = line.get(at + mac.len()..).unwrap_or("").trim_start();
+                // `include_str!(` with its path on the next line.
+                if rest.is_empty() {
+                    rest = lines.get(i + 1).map(|l| l.trim()).unwrap_or("");
+                }
+                match literal(rest) {
+                    Some(path) => out.push(Ok(join(dir, path))),
+                    None => out.push(Err(i + 1)),
+                }
             }
         }
         i += 1;
@@ -210,9 +200,34 @@ pub fn includes(file: &str, text: &str) -> Vec<String> {
     out
 }
 
-/// Whether a repository path lies in some crate's `data/` folder.
-fn is_data(path: &str) -> bool {
-    path.split('/').any(|p| p == "data")
+/// Whether a line opens a module block: `mod x {`, `pub(crate) mod x {`.
+fn is_mod_block(line: &str) -> bool {
+    let l = line.trim();
+    let l = l
+        .strip_prefix("pub ")
+        .or_else(|| {
+            l.split_once(") ")
+                .filter(|(v, _)| v.starts_with("pub("))
+                .map(|(_, r)| r)
+        })
+        .unwrap_or(l);
+    l.starts_with("mod ") && l.ends_with('{')
+}
+
+/// The string literal at the start of a macro argument: `"…"` or `r"…"` /
+/// `r#"…"#`.
+fn literal(arg: &str) -> Option<&str> {
+    let raw = arg.strip_prefix('r').map(|r| r.trim_start_matches('#'));
+    raw.unwrap_or(arg)
+        .strip_prefix('"')
+        .and_then(|r| r.split_once('"'))
+        .map(|(p, _)| p)
+}
+
+/// Whether an included file needs no entry: test fixtures (anything in a
+/// `tests/` folder, the repository's or a crate's) and Rust source.
+fn exempt(path: &str) -> bool {
+    path.split('/').any(|p| p == "tests") || path.ends_with(".rs")
 }
 
 fn covers(listed: &str, path: &str) -> bool {
@@ -223,12 +238,13 @@ fn covers(listed: &str, path: &str) -> bool {
     }
 }
 
-/// Every problem with the list against the repository, given the included
-/// data files (`(source file, included path)`), a file reader, and
-/// `deny.toml`'s allowed licences. Empty when all is well.
+/// Every problem with the list against the repository, given what the
+/// source files include (`(source file, include)`, see [`includes`]), whether
+/// a listed path exists (a folder when it ends in `/`, else a file), a file
+/// reader, and `deny.toml`'s allowed licences. Empty when all is well.
 pub fn problems(
     list: &BundledData,
-    included: &[(String, String)],
+    included: &[(String, Result<String, usize>)],
     exists: &dyn Fn(&str) -> bool,
     read: &dyn Fn(&str) -> Option<String>,
     allowed: &[String],
@@ -237,9 +253,18 @@ pub fn problems(
     // Uncovered files, one line per source file and folder: the first file and
     // how many more (an index can include hundreds).
     let mut uncovered: Vec<(&str, &str, &str, usize)> = Vec::new();
-    for (file, path) in included {
-        if !is_data(path)
-            || list.own.iter().any(|o| o == path)
+    for (file, found) in included {
+        let path = match found {
+            Ok(path) => path,
+            Err(line) => {
+                out.push(format!(
+                    "{file}:{line}: can't tell which file this include_str!/include_bytes! reads; give it a plain string literal path so {FILE} can be checked"
+                ));
+                continue;
+            }
+        };
+        if exempt(path)
+            || list.own.iter().any(|o| covers(o, path))
             || list
                 .data
                 .iter()
@@ -293,7 +318,7 @@ pub fn problems(
             out.push(format!("{FILE}: {name} has no `paths`"));
         }
         for p in &d.paths {
-            if !exists(p.trim_end_matches('/')) {
+            if !exists(p) {
                 out.push(format!("{FILE}: {name} lists {p}, which doesn't exist"));
             }
         }
@@ -374,15 +399,21 @@ pub fn check(root: &Path) -> Result<Vec<String>, Error> {
     for file in &files {
         let rel = repo_path(root, file);
         let text = fs::read_to_string(file).map_err(|e| format!("can't read {rel}: {e}"))?;
-        for path in includes(&rel, &text) {
-            included.push((rel.clone(), path));
+        for found in includes(&rel, &text) {
+            included.push((rel.clone(), found));
         }
     }
 
     let found = problems(
         &list,
         &included,
-        &|rel| root.join(rel).exists(),
+        &|rel| {
+            if rel.ends_with('/') {
+                root.join(rel).is_dir()
+            } else {
+                root.join(rel).is_file()
+            }
+        },
         &read_repo,
         &allowed,
     );
@@ -452,11 +483,13 @@ const LIST: &str = include_str!(\"../data/list.dat\");
 static FILES: &[&[u8]] = &[
     include_bytes!(\"../../data/set/a.xml\"),
 ];
+static TWO: [&[u8]; 2] = [include_bytes!(\"../data/one.dat\"), include_bytes!(r\"../data/two.dat\")];
 fn f() {
     let raw = include_str!(
         \"../data/next-line.dat\"
     );
 }
+static GENERATED: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/x.dat\"));
 
 #[cfg(test)]
 mod tests {
@@ -468,23 +501,38 @@ mod tests {
 }
 
 #[cfg(test)]
-const Y: &str =
-    include_str!(\"../data/one-item.txt\");
-
-#[cfg(test)]
+/// A doc comment.
 #[allow(dead_code)]
-mod more {
+pub(crate) mod more {
     const Z: &str = include_str!(\"../data/attr.txt\");
 }
-const AFTER: &str = include_str!(\"../data/after.dat\");
+
+struct Pool {
+    #[cfg(test)]
+    opened: usize,
+}
+const AFTER_FIELD: &str = include_str!(\"../data/after-field.dat\");
+
+#[cfg(test)]
+fn wrapped(
+    x: usize,
+) -> usize {
+    include_str!(\"../data/in-test-fn.txt\").len() + x
+}
 ";
+        let ok = |p: &str| Ok(p.to_string());
         assert_eq!(
             includes("core/crates/m/src/x/lib.rs", src),
             vec![
-                "core/crates/m/src/data/list.dat",
-                "core/crates/m/data/set/a.xml",
-                "core/crates/m/src/data/next-line.dat",
-                "core/crates/m/src/data/after.dat",
+                ok("core/crates/m/src/data/list.dat"),
+                ok("core/crates/m/data/set/a.xml"),
+                ok("core/crates/m/src/data/one.dat"),
+                ok("core/crates/m/src/data/two.dat"),
+                ok("core/crates/m/src/data/next-line.dat"),
+                Err(11),
+                ok("core/crates/m/src/data/after-field.dat"),
+                // Not a module: scanned, so at worst it asks for an entry.
+                ok("core/crates/m/src/data/in-test-fn.txt"),
             ]
         );
         assert_eq!(
@@ -492,23 +540,23 @@ const AFTER: &str = include_str!(\"../data/after.dat\");
                 "core/crates/m/src/psl.rs",
                 "const L: &str = include_str!(\"../data/list.dat\");"
             ),
-            vec!["core/crates/m/data/list.dat"]
+            vec![ok("core/crates/m/data/list.dat")]
         );
     }
 
     fn files() -> Vec<(&'static str, &'static str)> {
         vec![
             ("core/crates/m/data/ours.toml", ""),
-            ("core/crates/m/data/set", ""),
+            ("core/crates/m/data/set/", ""),
             ("core/crates/m/data/set/SOURCE.md", "- Version: `v1`\n"),
             ("core/crates/m/data/list.dat", "// VERSION: 2026-12-05\n"),
         ]
     }
 
     fn run(list: &BundledData, included: &[(&str, &str)], files: &[(&str, &str)]) -> Vec<String> {
-        let included: Vec<(String, String)> = included
+        let included: Vec<(String, Result<String, usize>)> = included
             .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .map(|(a, b)| (a.to_string(), Ok(b.to_string())))
             .collect();
         let exists = |p: &str| files.iter().any(|(f, _)| *f == p);
         let read = |p: &str| {
@@ -529,6 +577,7 @@ const AFTER: &str = include_str!(\"../data/after.dat\");
             (SRC, "core/crates/m/data/list.dat"),
             (SRC, "core/crates/m/data/ours.toml"),
             (SRC, "tests/fixtures/x.eml"),
+            (SRC, "core/crates/m/src/server.rs"),
         ];
         let list = sample();
         assert_eq!(run(&list, &included, &files()), Vec::<String>::new());
@@ -556,6 +605,20 @@ const AFTER: &str = include_str!(\"../data/after.dat\");
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
             found[0].contains("db/a.xml (and 2 more in core/crates/n/data/db/)"),
+            "{found:?}"
+        );
+        // Any folder, not only `data/`.
+        let found = run(
+            &list,
+            &[(SRC, "core/crates/m/resources/list.txt")],
+            &files(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        // An include the scan can't resolve is a problem, not a pass.
+        let unreadable = [(SRC.to_string(), Err(12))];
+        let found = problems(&list, &unreadable, &|_| true, &|_| None, &[]);
+        assert!(
+            found[0].starts_with("core/crates/m/src/lib.rs:12:"),
             "{found:?}"
         );
     }
@@ -587,6 +650,14 @@ const AFTER: &str = include_str!(\"../data/after.dat\");
         assert!(found.iter().any(|p| p.contains("gone.dat")));
         assert!(found.iter().any(|p| p.contains("gone.toml")));
         assert!(found.iter().any(|p| p.contains("CC-BY-4.0")));
+        // A file listed as a folder covers nothing, so it's reported.
+        let mut list = sample();
+        list.data[1].paths = vec!["core/crates/m/data/list.dat/".into()];
+        let found = run(&list, &[], &files());
+        assert!(
+            found[0].contains("list.dat/, which doesn't exist"),
+            "{found:?}"
+        );
         let mut empty = BundledData::default();
         empty.data.push(Dataset::default());
         assert_eq!(run(&empty, &[], &files()).len(), 7);
@@ -598,7 +669,13 @@ const AFTER: &str = include_str!(\"../data/after.dat\");
     fn the_real_bundled_data_is_listed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let own = check(&root).unwrap();
-        assert_eq!(own, vec!["core/crates/mailcrane-mime/data/trackers.toml"]);
+        assert_eq!(
+            own,
+            vec![
+                "core/crates/mailcrane-mime/data/trackers.toml",
+                "core/crates/mailcrane-store/migrations/",
+            ]
+        );
         let list = parse(&fs::read_to_string(root.join(FILE)).unwrap()).unwrap();
         let names: Vec<&str> = list.data.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(

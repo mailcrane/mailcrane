@@ -747,9 +747,9 @@ abstract class GenerateLicences : DefaultTask() {
                 line.isEmpty() || line.startsWith("#") -> {}
                 inList -> inList = line != "]"
                 line == "[[data]]" -> entries += mutableMapOf<String, String>()
-                line.endsWith("= [") -> inList = true
+                Regex("^[a-z_]+\\s*=\\s*\\[$").matches(line) -> inList = true
                 else -> {
-                    val match = Regex("^([a-z_]+) = \"([^\"\\\\]*)\"$").find(line)
+                    val match = Regex("^([a-z_]+)\\s*=\\s*\"([^\"\\\\]*)\"$").find(line)
                     val entry = entries.lastOrNull()
                     if (match == null || entry == null) {
                         throw GradleException("licences/bundled-data.toml:${i + 1}: can't read `$line`")

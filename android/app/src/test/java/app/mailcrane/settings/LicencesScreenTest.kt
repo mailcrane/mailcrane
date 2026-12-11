@@ -96,15 +96,20 @@ class LicencesScreenTest {
     @Test
     fun theBundledFileListsTheVendoredData() {
         val data = OssLicences.load(ApplicationProvider.getApplicationContext()).libraries.filter { it.kind == "data" }
-        assertEquals(listOf("Mozilla ISPDB (Thunderbird autoconfig)", "Public Suffix List"), data.map { it.name }.sorted())
+        val names = data.map { it.name }.sorted()
+        assertEquals(listOf("Mozilla ISPDB (Thunderbird autoconfig)", "Public Suffix List"), names)
         assertTrue(data.all { it.licence == "MPL-2.0" && it.url.startsWith("https://") })
 
         var root = File(System.getProperty("user.dir")!!).absoluteFile
         while (!File(root, "core/crates").isDirectory) root = root.parentFile ?: error("no core/crates above")
+
         fun header(
             path: String,
             prefix: String,
-        ) = File(root, path).readLines().first { it.startsWith(prefix) }.removePrefix(prefix).replace("`", "").trim()
+        ): String {
+            val line = File(root, path).readLines().first { it.startsWith(prefix) }
+            return line.removePrefix(prefix).replace("`", "").trim()
+        }
 
         val psl = header("core/crates/mailcrane-mime/data/public_suffix_list.dat", "// VERSION:")
         assertEquals(psl, data.single { it.name == "Public Suffix List" }.version)
