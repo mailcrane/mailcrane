@@ -324,6 +324,17 @@ fn read_from(slot: &Slot) -> Result<Arc<dyn KeyWrap>, WrapError> {
 /// used. Calling it again replaces the first.
 #[uniffi::export]
 pub fn install_key_wrap(key_wrap: Arc<dyn PlatformKeyWrap>) {
+    // Tests read the global slot as empty (the FFI's sends, drafts and reads run without a key
+    // wrap), so a test that filled it would change them all under each other (#1927). Tests use
+    // `install_into` on a slot of their own; this makes the rule fail loudly (#1995 review).
+    #[cfg(test)]
+    {
+        drop(key_wrap);
+        panic!(
+            "tests install a key wrap with install_into on their own slot, never the global one"
+        );
+    }
+    #[cfg(not(test))]
     install_into(&KEY_WRAP, key_wrap);
 }
 
@@ -708,30 +719,43 @@ mod tests {
         }
     }
 
-    /// The only test that touches the global slot, so the tests can run in parallel.
+    /// On a slot of its own, the same code `install_key_wrap` and `key_wrap` run on the global
+    /// one: no test writes the global slot, so tests that read it never see another test's fake
+    /// (#1927). Reading the global one is safe for the same reason.
     #[test]
     fn not_installed_is_failed_not_missing() {
-        let no_key_wrap = WrapError::Failed {
-            reason: "no key wrap installed".to_owned(),
-        };
         assert_eq!(
-            read_from(&RwLock::new(None)).err(),
-            Some(no_key_wrap.clone())
+            key_wrap().err(),
+            Some(WrapError::Failed {
+                reason: "no key wrap installed".to_owned(),
+            })
         );
-        assert_eq!(key_wrap().err(), Some(no_key_wrap));
+        let slot: Slot = RwLock::new(None);
+        assert_eq!(
+            read_from(&slot).err(),
+            Some(WrapError::Failed {
+                reason: "no key wrap installed".to_owned(),
+            })
+        );
 
         // Installed, it's used; a second install replaces the first.
         let first = FakePlatformKeyWrap::new();
-        install_key_wrap(first.clone());
-        key_wrap().unwrap().create_key(WrapPolicy::Plain).unwrap();
+        install_into(&slot, first.clone());
+        read_from(&slot)
+            .unwrap()
+            .create_key(WrapPolicy::Plain)
+            .unwrap();
         assert_eq!(first.memory.creates(), 1);
         let second = FakePlatformKeyWrap::new();
-        install_key_wrap(second.clone());
+        install_into(&slot, second.clone());
         assert_eq!(
-            key_wrap().unwrap().key_state(WrapPolicy::Plain),
+            read_from(&slot).unwrap().key_state(WrapPolicy::Plain),
             Ok(KeyState::Missing)
         );
-        key_wrap().unwrap().create_key(WrapPolicy::Plain).unwrap();
+        read_from(&slot)
+            .unwrap()
+            .create_key(WrapPolicy::Plain)
+            .unwrap();
         assert_eq!((first.memory.creates(), second.memory.creates()), (1, 1));
 
         // A transient answer from the platform clears no secret key.

@@ -90,6 +90,152 @@ pub fn install_secret_store(store: Arc<dyn PlatformSecretStore>) {
     }
 }
 
+/// Held by every test that uses the process-wide slot, for its whole body
+/// (#1927). Under `cargo test` the tests share one process, so without it
+/// one test's store can replace another's between its install and its
+/// engine call. A test with a store of its own holds it alone
+/// ([`install_for_test`]); tests that only need the shared password store
+/// hold it together ([`share_for_test`]), so the slow sync tests still run
+/// side by side.
+#[cfg(test)]
+static TEST_LEASE: RwLock<()> = RwLock::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread holds the test lease. The lock isn't re-entrant: a second take on the
+    /// same thread would wait forever behind a test waiting to hold it alone, so it panics
+    /// instead (#1995 review).
+    static HOLDS_LEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as holding the lease, or panics if it already does.
+#[cfg(test)]
+fn mark_lease_taken() {
+    HOLDS_LEASE.with(|held| {
+        assert!(
+            !held.get(),
+            "this test already holds the secret-store lease: take it once per test \
+             (share_for_test or install_for_test, not both, and not twice)"
+        );
+        held.set(true);
+    });
+}
+
+/// What [`install_for_test`] and [`share_for_test`] return: the slot holds
+/// this test's store until it is dropped. Bind it before the engine
+/// (`let _lease = ...`, never `let _ = ...`), so it is dropped after the
+/// engine. A thread the engine leaves running after it is dropped (its
+/// drop doesn't join them) can outlive the lease; no test reads the store
+/// from one.
+#[cfg(test)]
+#[must_use = "the store is only this test's while the lease is held"]
+pub(crate) struct SecretStoreLease {
+    // Held across `.await` in async tests on purpose: that is what keeps
+    // the store in the slot for the test's whole body.
+    _guard: TestLeaseGuard,
+}
+
+#[cfg(test)]
+impl Drop for SecretStoreLease {
+    fn drop(&mut self) {
+        HOLDS_LEASE.with(|held| held.set(false));
+    }
+}
+
+#[cfg(test)]
+#[expect(dead_code, reason = "held, never read: dropping it ends the lease")]
+enum TestLeaseGuard {
+    Alone(std::sync::RwLockWriteGuard<'static, ()>),
+    Shared(std::sync::RwLockReadGuard<'static, ()>),
+}
+
+/// Takes the test lease alone, waiting for every other secret-store test
+/// to end, then installs `store`. For a test whose store holds anything
+/// but the shared passwords, or that changes or checks what is stored. A
+/// test that panicked while holding the lease poisons it; that is
+/// recovered, so one failure doesn't fail every later test.
+#[cfg(test)]
+pub(crate) fn install_for_test(store: Arc<dyn PlatformSecretStore>) -> SecretStoreLease {
+    mark_lease_taken();
+    let guard = TEST_LEASE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    install_secret_store(store);
+    SecretStoreLease {
+        _guard: TestLeaseGuard::Alone(guard),
+    }
+}
+
+/// Shares the test lease with the other tests that call this, and installs
+/// [`SharedPasswords`]: `pw` as every account's password, and nothing it
+/// lets a test change. A test that needs anything else uses
+/// [`install_for_test`]. Take it once per test, and never with
+/// [`install_for_test`]: the lock isn't re-entrant, so a second take on
+/// the same thread panics rather than waiting forever.
+#[cfg(test)]
+pub(crate) fn share_for_test() -> SecretStoreLease {
+    static SHARED: std::sync::OnceLock<Arc<SharedPasswords>> = std::sync::OnceLock::new();
+    mark_lease_taken();
+    let guard = TEST_LEASE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Every holder installs the same store, so a second install changes
+    // nothing for the first; it only replaces what a test alone left.
+    install_secret_store(SHARED.get_or_init(Arc::default).clone());
+    SecretStoreLease {
+        _guard: TestLeaseGuard::Shared(guard),
+    }
+}
+
+/// The store the tests sharing the lease use: `pw` for
+/// `account/<id>/password` (every id, as each test's database numbers its
+/// accounts from 1), nothing else. Read-only, as the tests sharing it run
+/// at the same time: a change fails, so a test that makes one shows it
+/// needs [`install_for_test`].
+#[cfg(test)]
+#[derive(Default)]
+struct SharedPasswords;
+
+#[cfg(test)]
+impl SharedPasswords {
+    const PASSWORD: &'static [u8] = b"pw";
+
+    fn is_password(key: &str) -> bool {
+        key.strip_prefix("account/")
+            .and_then(|rest| rest.strip_suffix("/password"))
+            .is_some_and(|id| id.parse::<i64>().is_ok())
+    }
+
+    fn read_only() -> SecretStoreError {
+        SecretStoreError::Other {
+            reason: "the shared test store is read-only; use install_for_test".to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PlatformSecretStore for SharedPasswords {
+    fn put(&self, key: String, value: Vec<u8>) -> Result<(), SecretStoreError> {
+        if Self::is_password(&key) && value == Self::PASSWORD {
+            Ok(())
+        } else {
+            Err(Self::read_only())
+        }
+    }
+
+    fn get(&self, key: String) -> Result<Option<Vec<u8>>, SecretStoreError> {
+        Ok(Self::is_password(&key).then(|| Self::PASSWORD.to_vec()))
+    }
+
+    fn delete(&self, key: String) -> Result<(), SecretStoreError> {
+        if Self::is_password(&key) {
+            Err(Self::read_only())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// The store installed by the app, for the rest of the core to use.
 /// `Unavailable` if the app hasn't installed one yet.
 pub(crate) fn secret_store() -> Result<Arc<dyn SecretStore>, SecretError> {
@@ -222,11 +368,32 @@ mod tests {
 
     #[test]
     fn installed_store_is_used() -> Result<(), SecretError> {
-        install_secret_store(Arc::new(FakePlatform::default()));
+        let _lease = install_for_test(Arc::new(FakePlatform::default()));
         let store = secret_store()?;
         let key = SecretKey::oauth_refresh_token(4);
         store.put(&key, &Secret::new(b"t".to_vec()))?;
         assert!(store.get(&key)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn the_shared_store_gives_every_password_and_changes_nothing() -> Result<(), SecretError> {
+        let _lease = share_for_test();
+        let store = secret_store()?;
+        let password = SecretKey::account_password(7);
+        let token = SecretKey::oauth_refresh_token(7);
+        assert_eq!(
+            store.get(&password)?.map(|s| s.expose().to_vec()),
+            Some(b"pw".to_vec())
+        );
+        assert!(store.get(&token)?.is_none());
+        assert!(store.delete(&token).is_ok(), "nothing there to delete");
+        assert!(store.delete(&password).is_err());
+        assert!(store.put(&token, &Secret::new(b"t".to_vec())).is_err());
+        assert!(store
+            .put(&password, &Secret::new(b"other".to_vec()))
+            .is_err());
+        assert!(store.get(&token)?.is_none());
         Ok(())
     }
 }

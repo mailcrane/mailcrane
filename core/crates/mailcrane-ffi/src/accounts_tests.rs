@@ -4,7 +4,7 @@
 use crate::account::RemoveAccountFailure;
 use crate::compose::list_accounts;
 use crate::messages::{account_color, list_unified_inbox, unified_unread_count};
-use crate::secrets::{install_secret_store, PlatformSecretStore, SecretStoreError};
+use crate::secrets::{install_for_test, PlatformSecretStore, SecretStoreError};
 use crate::settings::{get_account_color, set_account_color, SettingsFailure};
 use crate::widget::widget_snapshot;
 use mailcrane_store::{
@@ -154,7 +154,7 @@ fn the_unified_inbox_merges_every_inbox_and_pages_stably() {
 #[test]
 fn removing_an_account_deletes_its_secrets_and_data() {
     let platform = Arc::new(Platform::default());
-    install_secret_store(platform.clone());
+    let _lease = install_for_test(platform.clone());
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("m.db").to_string_lossy().into_owned();
     let store = Store::open(&path).expect("store");

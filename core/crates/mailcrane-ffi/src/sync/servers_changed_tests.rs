@@ -6,7 +6,7 @@ use super::prefetch_tests::runtime_for_fakes;
 use super::remove_tests::{add_account, commands, engine, fake, wait_for};
 use super::tests::{Collect, Platform};
 use super::*;
-use crate::secrets::install_secret_store;
+use crate::secrets::install_for_test;
 use mailcrane_core::account::setup::ServerConfig;
 use mailcrane_core::account::stored::plan_server_move;
 
@@ -22,22 +22,14 @@ fn servers_changed_moves_only_that_account_to_its_new_server() {
     let platform = Arc::new(Platform::default());
     let (a, inbox_a) = add_account(&store, &old_a, "alice@example.org", &platform);
     let (b, inbox_b) = add_account(&store, &imap_b, "bob@example.org", &platform);
+    let _lease = install_for_test(platform);
     let collect = Arc::new(Collect::default());
     let engine = engine(&path, &old_a, collect);
-    install_secret_store(platform.clone());
-    // Tests alongside install stores of their own: put this one back.
-    let reinstall = || install_secret_store(platform.clone());
 
     assert_eq!(engine.start_live_updates(a.0), Ok(()));
     assert_eq!(engine.start_live_updates(b.0), Ok(()));
     let uids = |f: FolderId| store.list_uids(f).map(|u| u.len()).unwrap_or(0);
     wait_for("both idle", || {
-        for id in [a.0, b.0] {
-            if engine.live_finished(id) == Some(true) {
-                reinstall();
-                let _ = engine.start_live_updates(id);
-            }
-        }
         uids(inbox_a) == 2
             && uids(inbox_b) == 2
             && commands(&runtime, &old_a, "IDLE") >= 1
@@ -45,25 +37,13 @@ fn servers_changed_moves_only_that_account_to_its_new_server() {
     });
     let nth = |f: FolderId, i: usize| store.list_messages(f, 10, 0).expect("list")[i].id.0;
     let first = |f: FolderId| nth(f, 0);
-    let fetch = |id: i64| {
-        let mut result = engine.fetch_body(id);
-        for _ in 0..50 {
-            if result != Err(failed(events::SyncErrorKind::Auth)) {
-                break;
-            }
-            reinstall();
-            result = engine.fetch_body(id);
-        }
-        result
-    };
-    assert_eq!(fetch(first(inbox_a)), Ok(()));
-    assert_eq!(fetch(first(inbox_b)), Ok(()));
+    assert_eq!(engine.fetch_body(first(inbox_a)), Ok(()));
+    assert_eq!(engine.fetch_body(first(inbox_b)), Ok(()));
     assert!(engine.pool.is_open(a) && engine.pool.is_open(b));
     let (b_opened, b_connections) = (engine.pool.opened(b), imap_b.connections_accepted());
 
     // The same host on a new port, as checked by `update_account_servers`
     // (the check itself is covered in `account.rs`).
-    reinstall();
     let secrets = crate::secrets::secret_store().expect("secrets");
     let server = |port, security| ServerConfig {
         host: "localhost".into(),
@@ -100,10 +80,6 @@ fn servers_changed_moves_only_that_account_to_its_new_server() {
         new_a.addr().port()
     );
     wait_for("a idles on its new server", || {
-        if engine.live_finished(a.0) == Some(true) {
-            reinstall();
-            let _ = engine.start_live_updates(a.0);
-        }
         commands(&runtime, &new_a, "IDLE") >= 1
     });
     // b is untouched: same reused connection, no new one on its server.
@@ -119,7 +95,7 @@ fn servers_changed_moves_only_that_account_to_its_new_server() {
     );
     let new_fetches = commands(&runtime, &new_a, "UID FETCH");
     // A body not downloaded yet: the first one is cached.
-    assert_eq!(fetch(nth(inbox_a, 1)), Ok(()));
+    assert_eq!(engine.fetch_body(nth(inbox_a, 1)), Ok(()));
     assert_eq!(
         (
             old_a.connections_accepted(),

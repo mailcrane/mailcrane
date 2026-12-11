@@ -6,7 +6,7 @@ use super::prefetch_tests::{imap_engine, on_wifi, raws, runtime_for_fakes};
 use super::tests::{Collect, Platform};
 use super::*;
 use crate::account::RemoveAccountFailure;
-use crate::secrets::{install_secret_store, PlatformSecretStore};
+use crate::secrets::{install_for_test, PlatformSecretStore};
 use mailcrane_core::secrets::{Secret, SecretStore};
 use mailcrane_store::{NewAccount, NewFolder};
 use mailcrane_testkit::{FakeImap, Fault, MemorySecretStore};
@@ -132,24 +132,14 @@ fn removing_an_account_stops_its_live_updates_and_closes_its_connection_but_not_
     let platform = Arc::new(Platform::default());
     let (a, inbox_a) = add_account(&store, &imap_a, "alice@example.org", &platform);
     let (b, inbox_b) = add_account(&store, &imap_b, "bob@example.org", &platform);
+    let _lease = install_for_test(platform);
     let collect = Arc::new(Collect::default());
     let engine = engine(&path, &imap_a, collect.clone());
-    install_secret_store(platform.clone());
-    // Tests running alongside install stores of their own, which only know
-    // `account/1/password`: b's login puts this test's store back and tries
-    // again.
-    let reinstall = || install_secret_store(platform.clone());
 
     assert_eq!(engine.start_live_updates(a.0), Ok(()));
     assert_eq!(engine.start_live_updates(b.0), Ok(()));
     let uids = |f: FolderId| store.list_uids(f).map(|u| u.len()).unwrap_or(0);
     wait_for("both idle", || {
-        for id in [a.0, b.0] {
-            if engine.live_finished(id) == Some(true) {
-                reinstall();
-                let _ = engine.start_live_updates(id);
-            }
-        }
         uids(inbox_a) == 2
             && uids(inbox_b) == 2
             && commands(&runtime, &imap_a, "IDLE") >= 1
@@ -157,19 +147,8 @@ fn removing_an_account_stops_its_live_updates_and_closes_its_connection_but_not_
     });
     // A reused connection for each account: open one message of each.
     let first = |f: FolderId| store.list_messages(f, 10, 0).expect("list")[0].id.0;
-    let fetch = |id: i64| {
-        let mut result = engine.fetch_body(id);
-        for _ in 0..50 {
-            if result != Err(failed(events::SyncErrorKind::Auth)) {
-                break;
-            }
-            reinstall();
-            result = engine.fetch_body(id);
-        }
-        result
-    };
-    assert_eq!(fetch(first(inbox_a)), Ok(()));
-    assert_eq!(fetch(first(inbox_b)), Ok(()));
+    assert_eq!(engine.fetch_body(first(inbox_a)), Ok(()));
+    assert_eq!(engine.fetch_body(first(inbox_b)), Ok(()));
     assert!(engine.pool.is_open(a) && engine.pool.is_open(b));
     let b_connections = imap_b.connections_accepted();
     let (a_connections, a_logouts) = (
@@ -177,8 +156,7 @@ fn removing_an_account_stops_its_live_updates_and_closes_its_connection_but_not_
         commands(&runtime, &imap_a, "LOGOUT"),
     );
 
-    // Removed with a store of its own: the process-wide one is shared with
-    // tests running alongside, whose `account/1/password` must stay.
+    // Removed with a store of its own, so the test sees the password go.
     let secrets = MemorySecretStore::new();
     let key = SecretKey::account_password(a.0);
     secrets
@@ -238,8 +216,8 @@ fn a_live_thread_that_outlives_its_account_ends_at_its_next_connect() {
     let platform = Arc::new(Platform::default());
     let (a, inbox) = add_account(&store, &imap, "alice@example.org", &platform);
     let collect = Arc::new(Collect::default());
+    let _lease = install_for_test(platform);
     let engine = engine(&path, &imap, collect.clone());
-    install_secret_store(platform);
 
     assert_eq!(engine.start_live_updates(a.0), Ok(()));
     wait_for("idle", || {
@@ -272,8 +250,8 @@ fn a_failed_removal_keeps_the_account_and_its_connection() {
     let store = Store::open(&path).expect("store");
     let platform = Arc::new(Platform::default());
     let (a, inbox) = add_account(&store, &imap, "alice@example.org", &platform);
+    let _lease = install_for_test(platform);
     let engine = engine(&path, &imap, Arc::new(Collect::default()));
-    install_secret_store(platform);
     assert_eq!(engine.sync_folder(inbox.0), Ok(2));
     let message = store.list_messages(inbox, 10, 0).expect("list")[0].id.0;
     assert_eq!(engine.fetch_body(message), Ok(()));
@@ -336,7 +314,7 @@ fn removing_an_account_stops_its_background_download() {
             .expect("fake imap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     let store = Store::open(&path).expect("store");
     let account = store
         .get_folder(folder)

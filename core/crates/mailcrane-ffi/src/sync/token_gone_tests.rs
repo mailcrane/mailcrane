@@ -13,7 +13,7 @@
 use super::prefetch_tests::runtime_for_fakes;
 use super::tests::{Collect, Platform};
 use super::*;
-use crate::secrets::{install_secret_store, PlatformSecretStore};
+use crate::secrets::{install_for_test, PlatformSecretStore};
 use mailcrane_store::{NewAccount, NewSnooze, SignInMethod, SignInScope};
 use mailcrane_testkit::FakeImap;
 
@@ -90,7 +90,7 @@ fn a_token_gone_oauth_account_is_replayed_once_then_left_until_it_signs_in() {
             )
             .expect("password");
     }
-    install_secret_store(Arc::new(platform));
+    let _lease = install_for_test(Arc::new(platform));
     assert_eq!(store.sign_in_needed(account).expect("read"), Vec::new());
     let engine = SyncEngine::new(path.clone(), Arc::new(Collect::default()));
     *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
