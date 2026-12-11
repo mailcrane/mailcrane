@@ -295,6 +295,13 @@ pub fn prepare(
             }
         }
     }
+    // A scheduled row comes here only once it is due, and the pass's
+    // `decide_scheduled` first marks every due undecided row `device`
+    // (#1940). So a row left `sending` with `schedule_mode = 'pending'` was
+    // claimed by a hand-over to the server, which is how recovery tells the
+    // two apart. The one exception, a row that falls due in the seconds
+    // between the two steps of a pass, is at worst sent again by the device
+    // after a crash: the at-least-once trade-off recovery makes anyway.
     if !store.claim_outbox(id).map_err(storage)? {
         return Ok(None);
     }
