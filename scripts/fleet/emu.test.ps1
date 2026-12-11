@@ -355,7 +355,9 @@ Set-Content -LiteralPath $srcFile -Value 'fn a() {}'
 Set-Content -LiteralPath $lockFile -Value 'lock'
 $xtaskBin = Join-Path $tgtFake 'debug\xtask.exe'
 $devBin = Join-Path $tgtFake 'debug\dev-mail.exe'
-Set-Content -LiteralPath $xtaskBin -Value 'x'
+# xtask bakes its manifest folder (core\xtask) into the binary; the direct run checks for it.
+function Set-XtaskContent([string] $Root) { Set-Content -LiteralPath $xtaskBin -Value "x $(Join-Path $Root 'xtask') x" }
+Set-XtaskContent $coreFake
 Set-Content -LiteralPath $devBin -Value 'd'
 # The fake launcher (named xtask so the record finds it): logs, listens, runs until the keeper is gone.
 Set-Content -LiteralPath (Join-Path $dir 'xtask.ps1') -Encoding utf8 -Value @'
@@ -363,6 +365,7 @@ Set-Content -LiteralPath (Join-Path $dir 'xtask.ps1') -Encoding utf8 -Value @'
 `
 "))
 if ($env:FAKE_XTASK_FAIL -eq '1') { 'error: cannot run'; exit 101 }
+if ($env:FAKE_XTASK_COMPILE -eq '1') { [Console]::Error.WriteLine('   Compiling mailcrane-testkit v0.1.0'); Start-Sleep -Seconds 60; exit 0 }
 $keeper = (Get-CimInstance Win32_Process -Filter "ProcessId = $((Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId)").ParentProcessId
 $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU_PORT)
 $l.Start()
@@ -379,7 +382,7 @@ function Set-Direct {
     $env:EMU_CORE_DIR = $coreFake
     $env:EMU_TARGET_DIR = $tgtFake
     $env:EMU_XTASK_RUN = Join-Path $dir 'xtask.cmd'
-    Remove-Item Env:\FAKE_XTASK_FAIL -ErrorAction SilentlyContinue
+    Remove-Item Env:\FAKE_XTASK_FAIL, Env:\FAKE_XTASK_COMPILE -ErrorAction SilentlyContinue
 }
 function Set-Fresh {
     $old = (Get-Date).AddMinutes(-10)
@@ -409,7 +412,8 @@ foreach ($case in @(
         @{ Name = 'a source newer than the binary'; Setup = { Set-Fresh; (Get-Item $srcFile).LastWriteTimeUtc = [DateTime]::UtcNow } },
         @{ Name = 'Cargo.lock newer than the binary'; Setup = { Set-Fresh; (Get-Item $lockFile).LastWriteTimeUtc = [DateTime]::UtcNow } },
         @{ Name = 'dev-mail.exe older than a source'; Setup = { Set-Fresh; (Get-Item $devBin).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-20) } },
-        @{ Name = 'xtask.exe missing'; Setup = { Set-Fresh; Rename-Item $xtaskBin 'xtask.gone' } })) {
+        @{ Name = 'xtask.exe missing'; Setup = { Set-Fresh; Rename-Item $xtaskBin 'xtask.gone' } },
+        @{ Name = 'xtask.exe built from another checkout'; Setup = { Set-XtaskContent (Join-Path $dir 'other-checkout'); Set-Fresh } })) {
     Set-Direct
     & $case.Setup
     [IO.File]::WriteAllText($heavyLog, '')
@@ -418,9 +422,33 @@ foreach ($case in @(
     CheckRun $r ($r.Code -eq 0 -and $hc.Count -eq 1 -and $hc[0] -like 'heavy -Priority cargo xtask dev-mail*' -and @(Get-Content -LiteralPath $heavyLog | Where-Object { $_ -like 'xtask *' }).Count -eq 0) "$($case.Name): the build goes through heavy.ps1 -Priority, no direct run"
     $r = Run @('dev-mail', 'stop')
     CheckRun $r ($r.Code -eq 0) "$($case.Name): stop works for the heavy run"
-    if (Test-Path "$xtaskBin.gone") { }
     if (Test-Path (Join-Path $tgtFake 'debug\xtask.gone')) { Rename-Item (Join-Path $tgtFake 'debug\xtask.gone') 'xtask.exe' }
+    Set-XtaskContent $coreFake
 }
+
+# A direct run that starts compiling (cargo saw a change the time check can't): stopped at once, built in the slot.
+Set-Direct; Set-Fresh
+$env:FAKE_XTASK_COMPILE = '1'
+[IO.File]::WriteAllText($heavyLog, '')
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and (Get-HeavyCalls).Count -eq 1 -and $sw.Elapsed.TotalSeconds -lt 50) 'a direct run that starts compiling is stopped and built through heavy.ps1'
+Check ((Get-Content -LiteralPath (Join-Path $state 'emu-dev-mail.log') -Raw -ErrorAction SilentlyContinue) -match 'cargo started compiling') 'and the keeper log says why'
+$r = Run @('dev-mail', 'stop')
+Remove-Item Env:\FAKE_XTASK_COMPILE -ErrorAction SilentlyContinue
+
+# A keeper killed from outside takes its direct run with it (job object), so the server never outlives it.
+Set-Direct; Set-Fresh
+[IO.File]::WriteAllText($heavyLog, '')
+$r = Run @('dev-mail', 'start')
+$st = Read-StateFile
+Check ($r.Code -eq 0 -and $st.mode -eq 'direct' -and (Test-TestPort)) 'direct run is up before the keeper is killed'
+$kp = [int]$st.pid
+Stop-Process -Id $kp -Force -ErrorAction SilentlyContinue
+$until = (Get-Date).AddSeconds(15)
+while ((Test-TestPort) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
+Check (-not (Test-TestPort) -and -not (Get-Process -Id ([int]$st.runPid) -ErrorAction SilentlyContinue)) 'a killed keeper takes the direct run and its server with it'
+$r = Run @('dev-mail', 'stop')
 
 # A binary being rewritten at that moment (open for writing): not run, built through heavy.
 Set-Direct; Set-Fresh

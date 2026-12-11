@@ -1144,9 +1144,13 @@ try {
                 $have2 = Wait-Mutex $mutex2 $mutexPoll
                 if ($have2) { Write-Records; break }
                 if ([DateTime]::UtcNow -ge $deadline) { Release-Slots; Exit-Busy (Format-Holders) }
+                # A priority request that arrived while this run waits for slot 2 goes first (#2020): slot 1 is
+                # let go, so it isn't stuck behind this run (Gradle) the moment slot 2 frees. Back to slot 1.
+                if (-not $isSweep -and (Test-YieldToPriority)) { Release-Slots; break }
                 $line = Get-WaitLine
                 if ($line -ne $reported) { Write-Host $line; $reported = $line }
             }
+            if (-not $have1) { continue }
         } else {
             # A cargo job: slot 1 when slot 2 is free (it runs alone, 2 GB floor); when the other slot is held,
             # whichever slot it takes is the second job's, and needs room for it (6 GB), checked at that moment.

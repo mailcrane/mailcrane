@@ -167,13 +167,47 @@ try {
     Wait-Exit $c 90
     Wait-Exit $a 30
     Check ($c.ExitCode -eq 0 -and (Get-Index '^C ran') -ge 0) 'a priority request that died while waiting no longer holds the queue' (Format-Run $c)
+
+    # 5. An exclusive run that holds slot 1 and waits for slot 2 yields to a priority request that comes meanwhile:
+    # it lets go of slot 1, the priority build takes it, and X runs after (held, X would have run first).
+    Remove-Item -Force $log -ErrorAction SilentlyContinue
+    '8000' | Set-Content $memFile
+    $slowDir = Join-Path $lockDir 'slow'
+    New-Item -ItemType Directory -Force $slowDir | Out-Null
+    $slowCargo = Join-Path $slowDir 'cargo.bat'
+    @(
+        '@echo off',
+        '>> "%MAILCRANE_ORDER_LOG%" echo cargo %MAILCRANE_TAG% start',
+        'powershell -NoProfile -Command "Start-Sleep -Seconds %MAILCRANE_SLEEP%"',
+        '>> "%MAILCRANE_ORDER_LOG%" echo cargo %MAILCRANE_TAG% end',
+        'exit 0'
+    ) | Set-Content -Encoding ascii $slowCargo
+    $env:MAILCRANE_SLEEP = '6'
+    $j1 = Start-Plain 'J1' @($slowCargo, 'build')
+    Start-Sleep -Seconds 2
+    $env:MAILCRANE_SLEEP = '16'
+    $j2 = Start-Plain 'J2' @($slowCargo, 'build')
+    Start-Sleep -Seconds 2
+    $x = Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Add-Content '$log' 'X ran'")
+    # X takes slot 1 once J1 is done (about 6 s in) and waits there for slot 2, held by J2.
+    $null = Wait-Log '^cargo J1 end' 30
+    Start-Sleep -Seconds 3
+    $env:MAILCRANE_SLEEP = '1'
+    $pp = Start-Priority 'PP' (@($fakeCargo, 'xtask', 'dev-mail'))
+    Wait-Exit $pp 90
+    Wait-Exit $x 90
+    Wait-Exit $j2 60
+    Remove-Item Env:\MAILCRANE_SLEEP -ErrorAction SilentlyContinue
+    '3000' | Set-Content $memFile
+    $iPP = Get-Index '^cargo PP '; $iX = Get-Index '^X ran'
+    Check ($pp.ExitCode -eq 0 -and $x.ExitCode -eq 0 -and $iPP -ge 0 -and $iX -gt $iPP) "an exclusive run waiting for slot 2 lets a priority request go first (PP at $iPP, X at $iX)" ((Read-Log) -join "`n")
 }
 finally {
     Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match [regex]::Escape($lockDir) } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force $lockDir -ErrorAction SilentlyContinue
-    Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_ORDER_LOG, Env:\FAKE_HEAVY -ErrorAction SilentlyContinue
+    Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_ORDER_LOG, Env:\FAKE_HEAVY, Env:\MAILCRANE_SLEEP -ErrorAction SilentlyContinue
     if ($null -eq $savedNoSccache) { Remove-Item Env:\MAILCRANE_HEAVY_NO_SCCACHE -ErrorAction SilentlyContinue } else { $env:MAILCRANE_HEAVY_NO_SCCACHE = $savedNoSccache }
 }
 

@@ -400,12 +400,18 @@ function Get-HeavyRunIds($State) {
     return $ids
 }
 # A direct run (#2020), started by the keeper without heavy.ps1: the recorded xtask process (if it is still
-# that one) and everything under it, each started after its parent. Empty when it is gone or WMI didn't answer.
+# that one) and everything under it, each started after its parent. Empty when it is gone, or when WMI didn't
+# answer: then $script:directUnknown is set, and callers refuse (keeping the record) instead of a partial kill
+# that would leave dev-mail.exe on its port (#2029 review).
+$script:directUnknown = $false
 function Get-DirectRunIds($State) {
+    $script:directUnknown = $false
     if (-not $State -or -not $State.runPid) { return @() }
-    if ((Test-Recorded $State.runPid $State.runStart '*xtask*') -ne 'yes') { return @() }
+    $rec = Test-Recorded $State.runPid $State.runStart '*xtask*'
+    if ($rec -eq 'unknown') { $script:directUnknown = $true; return @() }
+    if ($rec -ne 'yes') { return @() }
     $all = @()
-    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { return @([int]$State.runPid) }
+    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { $script:directUnknown = $true; return @() }
     $ids = @([int]$State.runPid)
     $from = @{ ([int]$State.runPid) = [long]$State.runStart }
     $queue = [Collections.Generic.Queue[int]]::new()
@@ -474,7 +480,9 @@ function Start-DevMail {
     }
     # A keeper killed from outside leaves its direct run listening (no heavy.ps1 watchdog to stop it): stop it first.
     if ($st -and $st.mode -eq 'direct') {
-        foreach ($id in @(Get-DirectRunIds $st)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+        $left = @(Get-DirectRunIds $st)
+        if ($script:directUnknown) { Exit-Refused "can't list the processes of the earlier direct dev-mail run (WMI didn't answer); the record is kept. Nothing was started. Try again." }
+        foreach ($id in $left) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
         $null = Wait-PortClosed 10
     }
     if (Test-PortOpen) { Exit-Refused "port $port is in use (another seat's dev-mail?). Nothing was started." }
@@ -528,6 +536,8 @@ function Stop-DevMail {
     $alive = Test-Keeper $st
     if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer); the record is kept. Try again." }
     $run = @(Get-HeavyRunIds $st)
+    # A keeper that is still alive is stopped first, and takes its direct run with it (its job object).
+    if ($script:directUnknown -and $alive -ne 'yes') { Exit-Refused "can't list the processes of the direct dev-mail run (WMI didn't answer); the record is kept. Try again." }
     if ($alive -eq 'no' -and $run.Count -eq 0) {
         # Nothing of ours is left to stop, so the record goes; a port still open is someone else's server.
         Clear-State
@@ -618,9 +628,14 @@ function Invoke-Keeper {
         if ($xtaskExe) {
             $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: the dev-mail binaries are current ($why); running $xtaskExe $($devArgs -join ' ') outside the heavy slot")
             $started = [DateTime]::UtcNow
+            $script:directFallback = $null
             $code = Invoke-KeeperRun $w $mine $st $true $xtaskExe $devArgs
-            # It stopped within a minute with an error: a binary half-written or not runnable. The build, in the slot.
-            if ($code -ne 0 -and ([DateTime]::UtcNow - $started).TotalSeconds -lt 60 -and -not (Test-PortOpen)) {
+            if ($script:directFallback) {
+                # Cargo started compiling (a change the freshness check can't see), or there was no job object: the
+                # build belongs in the slot, with its memory gate.
+                $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) the direct run was stopped ($($script:directFallback)); building through heavy.ps1")
+            } elseif ($code -ne 0 -and ([DateTime]::UtcNow - $started).TotalSeconds -lt 60 -and -not (Test-PortOpen)) {
+                # It stopped within a minute with an error: a binary half-written or not runnable. The build, in the slot.
                 $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) the direct run exited $code within a minute; building through heavy.ps1")
             } else { $ran = $true }
         } else {
@@ -643,6 +658,13 @@ function Invoke-Keeper {
 # and returns its exit code. A direct run is stopped with the keeper (Stop-DevMail does it) or, here, when
 # the keeper ends in any way it can still run code.
 function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [string[]] $RunArgs) {
+    $job = [IntPtr]::Zero
+    if ($Direct) {
+        # The run lives in a job object that closes with this keeper, so a keeper killed from outside takes
+        # xtask, cargo and the server with it, as heavy's watchdog does on the heavy path (#2029 review).
+        $job = New-KillOnCloseJob
+        if ($job -eq [IntPtr]::Zero) { $script:directFallback = 'no job object'; return 1 }
+    }
     $psi = New-Object Diagnostics.ProcessStartInfo
     if ($Direct) {
         $psi.FileName = $File
@@ -661,26 +683,97 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
     try {
         if (-not $Direct) { $W.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid $PID runs heavy.ps1 $($RunArgs -join ' ')") }
         $p = [Diagnostics.Process]::Start($psi)
+        if ($Direct -and -not [EmuDirectJob]::Assign($job, $p.Handle)) {
+            try { $p.Kill() } catch { }
+            $script:directFallback = 'could not put it in a job object'
+            return 1
+        }
         # Its pid and start time, so stop can find this run and status its server line.
         $rec = [ordered]@{ pid = $PID; start = $Mine; seat = $St.seat; serial = $St.serial; since = [DateTime]::UtcNow.Ticks }
         if ($Direct) { $rec.mode = 'direct'; $rec.runPid = $p.Id; $rec.runStart = (Get-StartTicks $p.Id) }
         else { $rec.heavyPid = $p.Id; $rec.heavyStart = (Get-StartTicks $p.Id) }
         Write-State ([pscustomobject]$rec)
-        $errTask = $p.StandardError.ReadToEndAsync()
-        while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $W.WriteLine($line) }
-        $p.WaitForExit()
-        $W.Write($errTask.Result)
-        $code = $p.ExitCode
+        # Both streams, line by line: cargo prints Compiling on stderr. The direct run is for built binaries only;
+        # a rebuild it started (a deleted source, other features, a toolchain update) is stopped, and the
+        # build goes through heavy.ps1 (#2029 review).
+        $outT = $p.StandardOutput.ReadLineAsync()
+        $errT = $p.StandardError.ReadLineAsync()
+        $compiling = $false
+        while ($outT -or $errT) {
+            $pending = [Threading.Tasks.Task[]]@(@($outT, $errT) | Where-Object { $_ })
+            $i = [Threading.Tasks.Task]::WaitAny($pending)
+            $done = $pending[$i]
+            $isOut = [object]::ReferenceEquals($done, $outT)
+            $line = $done.Result
+            if ($null -eq $line) { if ($isOut) { $outT = $null } else { $errT = $null }; continue }
+            $W.WriteLine($line)
+            if ($Direct -and $line -match '^\s*Compiling\s') { $compiling = $true; break }
+            if ($isOut) { $outT = $p.StandardOutput.ReadLineAsync() } else { $errT = $p.StandardError.ReadLineAsync() }
+        }
+        if ($compiling) {
+            [void][EmuDirectJob]::Terminate($job)
+            $null = $p.WaitForExit(10000)
+            $script:directFallback = 'cargo started compiling'
+            $code = 1
+        } else {
+            $p.WaitForExit()
+            $code = $p.ExitCode
+        }
         $W.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) $(if ($Direct) { 'the direct run' } else { 'heavy.ps1' }) exited $code")
     } finally {
-        if ($Direct -and $p -and -not $p.HasExited) {
-            foreach ($id in @(Get-DirectRunIds (Read-State))) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
-        }
+        if ($Direct -and $p -and -not $p.HasExited) { [void][EmuDirectJob]::Terminate($job) }
     }
     return $code
 }
 
 # ---- the direct run (#2020)
+
+# A job object that kills what is in it when its last handle closes (the keeper's exit, however it ends).
+# The handle, or [IntPtr]::Zero when there can't be one.
+function New-KillOnCloseJob {
+    if (-not ('EmuDirectJob' -as [type])) {
+        try {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class EmuDirectJob {
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint code);
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION with only JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000) set.
+    public static IntPtr Create() {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return IntPtr.Zero;
+        int size = IntPtr.Size == 8 ? 144 : 112;
+        IntPtr info = Marshal.AllocHGlobal(size);
+        try {
+            for (int i = 0; i < size; i++) Marshal.WriteByte(info, i, 0);
+            Marshal.WriteInt32(info, 16, 0x2000);
+            if (!SetInformationJobObject(job, 9, info, size)) return IntPtr.Zero;
+        } finally { Marshal.FreeHGlobal(info); }
+        return job;
+    }
+    public static bool Assign(IntPtr job, IntPtr process) { return AssignProcessToJobObject(job, process); }
+    public static bool Terminate(IntPtr job) { return TerminateJobObject(job, 1); }
+}
+'@
+        } catch { return [IntPtr]::Zero }
+    }
+    try { return [EmuDirectJob]::Create() } catch { return [IntPtr]::Zero }
+}
+
+# Whether the xtask binary was built from this checkout: xtask bakes its manifest folder in at compile time
+# (CARGO_MANIFEST_DIR, core/xtask), and a seat's target folder is shared by all its worktrees, so a binary
+# built from a PR's worktree is newer than main's sources and would pass the time check (#2029 review).
+function Test-BuiltHere([string] $XtaskExe) {
+    try {
+        $latin1 = [Text.Encoding]::GetEncoding(28591)
+        $needle = $latin1.GetString([Text.Encoding]::UTF8.GetBytes((Join-Path $coreDir 'xtask')))
+        $text = $latin1.GetString([IO.File]::ReadAllBytes($XtaskExe))
+        return ($text.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+    } catch { return $false }
+}
 
 # The newest write time under core/, except target folders and .git: every file cargo may rebuild xtask or
 # dev-mail from (sources, Cargo.toml and Cargo.lock of each crate, build scripts and what they include). More
@@ -705,9 +798,11 @@ function Get-NewestInput {
             }
         }
     } catch { return $null }
-    # What cargo also reads from outside core/: the alias, the toolchain pin.
+    # What cargo also reads from outside core/: the alias, the toolchain pin. Beside core/, so a fake core
+    # folder (the tests) has its own, and a fresh checkout's file times never fail them.
+    $base = Split-Path -Parent $coreDir
     foreach ($extra in '.cargo\config.toml', 'rust-toolchain.toml', 'rust-toolchain', 'core\rust-toolchain.toml') {
-        $f = Join-Path $repoRoot $extra
+        $f = Join-Path $base $extra
         if ([IO.File]::Exists($f)) { $t = [IO.File]::GetLastWriteTimeUtc($f); if ($t -gt $newest) { $newest = $t } }
     }
     return $newest
@@ -727,6 +822,7 @@ function Get-FreshXtask([ref] $Why) {
     foreach ($f in $xtask, $devmail) {
         if ([IO.File]::GetLastWriteTimeUtc($f) -lt $newest) { $Why.Value = "$f is older than the newest input ($($newest.ToString('u')))"; return $null }
     }
+    if (-not (Test-BuiltHere $xtask)) { $Why.Value = "$xtask wasn't built from $coreDir (another checkout shares this target folder)"; return $null }
     $before = foreach ($f in $xtask, $devmail) { $i = New-Object IO.FileInfo $f; "$($i.Length)/$($i.LastWriteTimeUtc.Ticks)" }
     Start-Sleep -Milliseconds 500
     foreach ($f in $xtask, $devmail) {
