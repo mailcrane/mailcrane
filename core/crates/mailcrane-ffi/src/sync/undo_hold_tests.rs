@@ -22,6 +22,8 @@ struct Hold {
     path: String,
     inbox: FolderId,
     account: AccountId,
+    /// Last, so the store stays this test's until the engine is gone (#1927).
+    _lease: crate::secrets::SecretStoreLease,
 }
 
 impl Hold {
@@ -37,7 +39,7 @@ impl Hold {
                 .expect("fake imap")
         });
         let dir = tempfile::tempdir().expect("tempdir");
-        let (engine, path, inbox) = imap_engine(&dir, &imap);
+        let (lease, engine, path, inbox) = imap_engine(&dir, &imap);
         engine.set_clock_ms(Some(T0));
         assert_eq!(engine.sync_folder(inbox.0), Ok(3));
         let account = Store::open(&path)
@@ -56,6 +58,7 @@ impl Hold {
             path,
             inbox,
             account,
+            _lease: lease,
         }
     }
 

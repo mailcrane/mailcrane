@@ -43,7 +43,7 @@ fn a_jmap_wake_from_snoozed_moves_it_back_to_the_inbox_on_the_server() {
             .expect("fake jmap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
     let inbox = engine
         .refresh_folders(account.0)
         .expect("folders")

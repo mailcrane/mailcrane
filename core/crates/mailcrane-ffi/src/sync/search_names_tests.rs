@@ -30,7 +30,7 @@ fn search_finds_a_message_by_its_file_name_before_the_body_is_downloaded() {
             .expect("fake imap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, inbox) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, inbox) = imap_engine(&dir, &imap);
     assert_eq!(engine.sync_folder(inbox.0), Ok(2));
     let store = Store::open(&path).expect("store");
     let account = store

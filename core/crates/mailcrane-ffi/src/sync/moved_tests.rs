@@ -40,6 +40,8 @@ struct Moved {
     inbox: FolderId,
     /// `QA46box`: never opened unless a test syncs it.
     dest: FolderId,
+    /// Last, so the store stays this test's until the engine is gone (#1927).
+    _lease: crate::secrets::SecretStoreLease,
 }
 
 impl Moved {
@@ -61,7 +63,7 @@ impl Moved {
         });
         let dir = tempfile::tempdir().expect("tempdir");
         let events = Arc::new(Collect::default());
-        let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+        let (lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
         engine.set_clock_ms(Some(T0));
         assert_eq!(engine.sync_folder(inbox.0), Ok(3));
         let store = Store::open(&path).expect("store");
@@ -83,6 +85,7 @@ impl Moved {
             account,
             inbox,
             dest: FolderId(0),
+            _lease: lease,
         };
         moved.dest = moved.folder("QA46box");
         moved

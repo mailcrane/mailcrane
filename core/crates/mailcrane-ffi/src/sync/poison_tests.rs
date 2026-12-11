@@ -25,7 +25,7 @@ fn swallow_then_reuse(fault: Fault) -> (Option<ImapError>, Result<(), PoolError>
     let runtime = runtime_for_fakes();
     let imap = fake_with(&runtime, fault);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     let store = Store::open(&path).expect("store");
     let account = store
         .get_folder(folder)

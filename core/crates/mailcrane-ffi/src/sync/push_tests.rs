@@ -4,16 +4,19 @@
 use super::prefetch_tests::runtime_for_fakes;
 use super::tests::{Collect, Platform};
 use super::*;
-use crate::secrets::{install_secret_store, PlatformSecretStore};
+use crate::secrets::{install_for_test, PlatformSecretStore, SecretStoreLease};
 use mailcrane_store::NewAccount;
 use mailcrane_testkit::{FakeJmap, FakePush};
 
 const ENDPOINT: &str = "https://push.example.org/up/abc";
 
+/// An engine with one JMAP account on `server`, and the lease on the
+/// secret store that holds its password (#1927): bind it first, so it
+/// drops after the engine.
 pub(super) fn jmap_engine(
     dir: &tempfile::TempDir,
     server: &FakeJmap,
-) -> (Arc<SyncEngine>, String, AccountId) {
+) -> (SecretStoreLease, Arc<SyncEngine>, String, AccountId) {
     jmap_engine_with(dir, server, Arc::new(Collect::default()))
 }
 
@@ -22,7 +25,7 @@ pub(super) fn jmap_engine_with(
     dir: &tempfile::TempDir,
     server: &FakeJmap,
     listener: Arc<Collect>,
-) -> (Arc<SyncEngine>, String, AccountId) {
+) -> (SecretStoreLease, Arc<SyncEngine>, String, AccountId) {
     let path = dir.path().join("p.db").to_string_lossy().into_owned();
     let store = Store::open(&path).expect("store");
     let account = store
@@ -49,10 +52,10 @@ pub(super) fn jmap_engine_with(
             b"pw".to_vec(),
         )
         .expect("password");
-    install_secret_store(platform);
+    let lease = install_for_test(platform);
     let engine = SyncEngine::new(path.clone(), listener);
     *engine.extra_root_cert.lock().expect("lock") = Some(server.root_cert_der().to_vec());
-    (engine, path, account)
+    (lease, engine, path, account)
 }
 
 fn only(pushes: Vec<FakePush>) -> Vec<u8> {
@@ -71,7 +74,7 @@ fn register_answer_and_unregister_through_the_engine() {
             .expect("fake jmap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
 
     // Keys come both or not at all.
     assert!(engine
@@ -131,7 +134,7 @@ fn unregistering_forgets_subscriptions_even_when_the_server_is_gone() {
             .expect("fake jmap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, _account) = jmap_engine(&dir, &server);
+    let (_lease, engine, path, _account) = jmap_engine(&dir, &server);
     assert_eq!(
         engine.register_jmap_push(ENDPOINT.into(), None, None),
         Ok(1)
@@ -162,7 +165,7 @@ fn removing_the_account_destroys_its_subscription_on_the_server() {
             .expect("fake jmap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, account) = jmap_engine(&dir, &server);
+    let (_lease, engine, path, account) = jmap_engine(&dir, &server);
     assert_eq!(
         engine.register_jmap_push(ENDPOINT.into(), None, None),
         Ok(1)

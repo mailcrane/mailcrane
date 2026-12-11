@@ -71,7 +71,7 @@ fn with_work(
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let events = Arc::new(Collect::default());
-    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let (_lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
     let account = engine.folder_account(inbox).expect("account");
     engine.refresh_folders(account.0).expect("folders");
     let work = folder_id(&path, account, "Work");
@@ -164,7 +164,7 @@ fn refused_select_of_a_listed_folder_keeps_it() {
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let events = Arc::new(Collect::default());
-    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let (_lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
     let account = engine.folder_account(inbox).expect("account");
     let parent = stored_folder(&path, account, "Parent");
 
@@ -200,7 +200,7 @@ fn refused_select_of_the_inbox_keeps_it() {
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let events = Arc::new(Collect::default());
-    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let (_lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
     let account = engine.folder_account(inbox).expect("account");
 
     assert_eq!(
@@ -230,7 +230,7 @@ fn a_failed_folder_list_keeps_the_folder() {
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let events = Arc::new(Collect::default());
-    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let (_lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
     let account = engine.folder_account(inbox).expect("account");
     let work = stored_folder(&path, account, "Work");
 
@@ -284,7 +284,7 @@ fn opening_a_message_in_a_standard_folder_renamed_on_the_server_keeps_a_retry() 
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let events = Arc::new(Collect::default());
-    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let (_lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
     let account = engine.folder_account(inbox).expect("account");
     engine.refresh_folders(account.0).expect("folders");
     let sent = folder_id(&path, account, "Sent");
@@ -352,7 +352,7 @@ fn opening_a_message_in_a_folder_refused_for_now_keeps_a_retry() {
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let events = Arc::new(Collect::default());
-    let (engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let (_lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
     let account = engine.folder_account(inbox).expect("account");
     engine.refresh_folders(account.0).expect("folders");
     let work = folder_id(&path, account, "Work");

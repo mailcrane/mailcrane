@@ -51,7 +51,7 @@ fn opening_two_messages_connects_and_logs_in_once() {
     let runtime = runtime_for_fakes();
     let imap = fake(&runtime, 5);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     assert_eq!(engine.sync_folder(folder.0), Ok(5));
     let (connections, logged_in) = (imap.connections_accepted(), logins(&runtime, &imap));
     let selects = runtime.block_on(imap.selected_folders()).len();
@@ -75,7 +75,7 @@ fn opening_a_message_does_not_wait_for_a_running_sync() {
     let runtime = runtime_for_fakes();
     let imap = fake(&runtime, 3);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     assert_eq!(engine.sync_folder(folder.0), Ok(3));
     let account = account_of(&path, folder);
     let message = messages(&path, folder)[0].id.0;
@@ -101,7 +101,7 @@ fn idle_network_change_and_a_dropped_connection_all_reconnect_cleanly() {
     let imap = fake(&runtime, 6);
     let dir = tempfile::tempdir().expect("tempdir");
     let collect = Arc::new(Collect::default());
-    let (engine, path, folder) = imap_engine_with(&dir, &imap, collect.clone());
+    let (_lease, engine, path, folder) = imap_engine_with(&dir, &imap, collect.clone());
     assert_eq!(engine.sync_folder(folder.0), Ok(6));
     let account = account_of(&path, folder);
     let list = messages(&path, folder);
@@ -181,7 +181,7 @@ fn only_idempotent_jobs_are_retried_after_a_connection_failure() {
     let runtime = runtime_for_fakes();
     let imap = fake(&runtime, 1);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     let account = account_of(&path, folder);
     let store = Store::open(&path).expect("store");
     let cert = engine.extra_root_cert();
@@ -244,7 +244,7 @@ fn a_search_with_no_answer_keeps_the_connection() {
             .expect("fake imap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     let account = account_of(&path, folder);
     assert_eq!(engine.sync_folder(folder.0), Ok(3));
 
@@ -270,7 +270,7 @@ fn opens_searches_and_syncs_together_leak_no_connections() {
     let runtime = runtime_for_fakes();
     let imap = fake(&runtime, 40);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     assert_eq!(engine.sync_folder(folder.0), Ok(40));
     let account = account_of(&path, folder);
     let before = imap.connections_accepted();
@@ -315,7 +315,7 @@ fn taking_the_write_lock_while_holding_the_pooled_connection_is_caught() {
     let runtime = runtime_for_fakes();
     let imap = fake(&runtime, 1);
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     let account = account_of(&path, folder);
     let store = Store::open(&path).expect("store");
     let cert = engine.extra_root_cert();
@@ -367,7 +367,7 @@ fn an_open_saves_its_body_while_a_sync_holds_the_lock_and_writes() {
     let imap = fake(&runtime, 20);
     let dir = tempfile::tempdir().expect("tempdir");
     let collect = Arc::new(Collect::default());
-    let (engine, path, folder) = imap_engine_with(&dir, &imap, collect.clone());
+    let (_lease, engine, path, folder) = imap_engine_with(&dir, &imap, collect.clone());
     assert_eq!(engine.sync_folder(folder.0), Ok(20));
     let account = account_of(&path, folder);
     let ids: Vec<MessageId> = messages(&path, folder).iter().map(|m| m.id).collect();

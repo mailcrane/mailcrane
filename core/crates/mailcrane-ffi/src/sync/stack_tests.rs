@@ -8,7 +8,7 @@
 use super::tests::Platform;
 use super::*;
 use crate::actions::MessageAction;
-use crate::secrets::{install_secret_store, PlatformSecretStore};
+use crate::secrets::{install_for_test, PlatformSecretStore};
 use mailcrane_testkit::FakeImap;
 
 /// Well below what a pooled snooze needs today in a debug build.
@@ -79,7 +79,7 @@ fn pooled_and_sync_calls_run_from_a_small_stack_thread() {
             b"pw".to_vec(),
         )
         .expect("password");
-    install_secret_store(platform);
+    let _lease = install_for_test(platform);
     let engine = SyncEngine::new(
         path.to_string_lossy().into_owned(),
         Arc::new(super::tests::Collect::default()),

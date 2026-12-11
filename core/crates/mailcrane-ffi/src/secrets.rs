@@ -90,6 +90,37 @@ pub fn install_secret_store(store: Arc<dyn PlatformSecretStore>) {
     }
 }
 
+/// Held by every test that puts a store in the process-wide slot, for its
+/// whole body (#1927). Under `cargo test` the tests share one process, so
+/// without it one test's store can replace another's between its install
+/// and its engine call.
+#[cfg(test)]
+static TEST_LEASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What [`install_for_test`] returns: the slot is this test's until it is
+/// dropped. Bind it before the engine (`let _lease = ...`, never
+/// `let _ = ...`), so it is dropped after the engine.
+#[cfg(test)]
+#[must_use = "the store is only this test's while the lease is held"]
+pub(crate) struct SecretStoreLease {
+    // Held across `.await` in async tests on purpose: that is what makes
+    // the secret-store tests run one at a time.
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Takes the test lease, waiting for any other secret-store test to end,
+/// then installs `store`. A test that panicked while holding the lease
+/// poisons it; that is recovered, so one failure doesn't fail every later
+/// test.
+#[cfg(test)]
+pub(crate) fn install_for_test(store: Arc<dyn PlatformSecretStore>) -> SecretStoreLease {
+    let guard = TEST_LEASE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    install_secret_store(store);
+    SecretStoreLease { _guard: guard }
+}
+
 /// The store installed by the app, for the rest of the core to use.
 /// `Unavailable` if the app hasn't installed one yet.
 pub(crate) fn secret_store() -> Result<Arc<dyn SecretStore>, SecretError> {
@@ -222,7 +253,7 @@ mod tests {
 
     #[test]
     fn installed_store_is_used() -> Result<(), SecretError> {
-        install_secret_store(Arc::new(FakePlatform::default()));
+        let _lease = install_for_test(Arc::new(FakePlatform::default()));
         let store = secret_store()?;
         let key = SecretKey::oauth_refresh_token(4);
         store.put(&key, &Secret::new(b"t".to_vec()))?;

@@ -3,7 +3,7 @@
 
 use super::tests::{Collect, Platform};
 use super::*;
-use crate::secrets::{install_secret_store, PlatformSecretStore};
+use crate::secrets::{install_for_test, PlatformSecretStore, SecretStoreLease};
 use mailcrane_core::sync::prefetch::{PrefetchLimits, MIN_FREE_BYTES};
 use mailcrane_store::{BodyState, NewAccount, NewFolder};
 use mailcrane_testkit::{FakeImap, Fault};
@@ -32,11 +32,13 @@ pub(super) fn raws(count: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// An engine with one IMAP account whose INBOX is on `imap`.
+/// An engine with one IMAP account whose INBOX is on `imap`, and the lease
+/// on the secret store that holds its password (#1927): bind it first, so
+/// it drops after the engine.
 pub(super) fn imap_engine(
     dir: &tempfile::TempDir,
     imap: &FakeImap,
-) -> (Arc<SyncEngine>, String, FolderId) {
+) -> (SecretStoreLease, Arc<SyncEngine>, String, FolderId) {
     imap_engine_with(dir, imap, Arc::new(Collect::default()))
 }
 
@@ -45,7 +47,7 @@ pub(super) fn imap_engine_with(
     dir: &tempfile::TempDir,
     imap: &FakeImap,
     listener: Arc<Collect>,
-) -> (Arc<SyncEngine>, String, FolderId) {
+) -> (SecretStoreLease, Arc<SyncEngine>, String, FolderId) {
     let path = dir.path().join("p.db").to_string_lossy().into_owned();
     let store = Store::open(&path).expect("store");
     let account = store
@@ -84,10 +86,10 @@ pub(super) fn imap_engine_with(
             b"pw".to_vec(),
         )
         .expect("password");
-    install_secret_store(platform);
+    let lease = install_for_test(platform);
     let engine = SyncEngine::new(path.clone(), listener);
     *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
-    (engine, path, folder)
+    (lease, engine, path, folder)
 }
 
 fn cached(path: &str, folder: FolderId) -> usize {
@@ -159,7 +161,7 @@ fn a_sync_on_wifi_downloads_recent_bodies_so_opening_needs_no_network() {
             .expect("fake imap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
 
     // Until the app reports the conditions, nothing is downloaded.
     assert_eq!(engine.sync_folder(folder.0), Ok(30));
@@ -220,7 +222,7 @@ fn opening_a_message_during_a_slow_download_waits_for_at_most_one_batch() {
             .expect("fake imap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     assert_eq!(engine.sync_folder(folder.0), Ok(200));
     // The message the download would reach last, and the account's gate:
     // looked up now, so no store read after the download starts lets more
@@ -321,7 +323,7 @@ fn battery_saver_and_low_storage_stop_downloads() {
             .expect("fake imap")
     });
     let dir = tempfile::tempdir().expect("tempdir");
-    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
     assert_eq!(engine.sync_folder(folder.0), Ok(5));
     for conditions in [
         DeviceConditions {
@@ -398,7 +400,7 @@ fn a_jmap_inbox_is_downloaded_too_without_setting_seen() {
             b"pw".to_vec(),
         )
         .expect("password");
-    install_secret_store(platform);
+    let _lease = install_for_test(platform);
     let engine = SyncEngine::new(path.clone(), Arc::new(Collect::default()));
     *engine.extra_root_cert.lock().expect("lock") = Some(server.root_cert_der().to_vec());
     // The fake's dates are fixed; don't let the age limit depend on today.
@@ -436,7 +438,7 @@ fn live_updates_and_a_download_share_one_writer_and_never_hit_busy() {
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let collect = Arc::new(Collect::default());
-    let (engine, path, folder) = imap_engine_with(&dir, &imap, collect.clone());
+    let (_lease, engine, path, folder) = imap_engine_with(&dir, &imap, collect.clone());
     let account = Store::open(&path)
         .expect("store")
         .get_folder(folder)
