@@ -822,10 +822,11 @@ impl FolderSyncer<'_> {
         // No count: scan upward from the first unread UID, so a scan cut at
         // the window cap leaves the unscanned part above what is stored.
         // One stopped at a window with no answer resumes at that window's
-        // bottom the same way; with nothing read below it, that is no
-        // progress, so the sync fails and is tried again (#1923).
+        // bottom the same way (windows below it answered empty are
+        // progress too); stopped at the first window, no progress was made,
+        // so the sync fails and is tried again (#1923).
         let scan = self.session.uid_scan_up(start, top).await?;
-        if scan.unanswered && scan.uids.is_empty() {
+        if scan.unanswered && scan.next.is_none_or(|next| next <= start) {
             tracing::warn!(folder = folder.0, "new-mail search got no answer");
             return Err(SyncError::Imap(ImapError::Protocol));
         }

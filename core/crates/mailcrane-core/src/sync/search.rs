@@ -127,8 +127,9 @@ impl FolderSyncer<'_> {
             .await?;
         // A window with no answer and nothing found: the server may have
         // matches, so this is an error, never "asked, nothing found"
-        // (#1923). What was found above such a window is still shown.
-        if scan.unanswered && scan.uids.is_empty() {
+        // (#1923). What was found above such a window is still shown. A
+        // scan stopped at its round cap was answered: nothing found.
+        if scan.unanswered && !scan.capped && scan.uids.is_empty() {
             return Err(SyncError::Imap(mailcrane_imap::ImapError::Protocol));
         }
         let mut found = scan.uids;

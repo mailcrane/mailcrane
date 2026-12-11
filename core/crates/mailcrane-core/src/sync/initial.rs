@@ -613,7 +613,8 @@ impl<'a> FolderSyncer<'a> {
         // all above the gap, and `load_older` pages below the oldest stored
         // UID, so the gap is read later and nothing is skipped. With nothing
         // found there is no progress: an error, so the sync is tried again.
-        if scan.unanswered && scan.uids.is_empty() {
+        // A scan stopped at its round cap was answered: nothing is there.
+        if scan.unanswered && !scan.capped && scan.uids.is_empty() {
             tracing::warn!("newest-mail search got no answer");
             return Err(SyncError::Imap(ImapError::Protocol));
         }

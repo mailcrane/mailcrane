@@ -1666,10 +1666,10 @@ fn items(u: &Untagged, tag: &str) -> usize {
             n.saturating_add(len.saturating_add(1))
         }),
         // One no collector reads (another command's, or in sequence
-        // numbers) is never expanded, so only the response itself counts,
-        // not each UID: a hostile `1:4000000000` for another tag can't
-        // fail the command (#1923).
-        Untagged::Esearch { .. } => 0,
+        // numbers) is never expanded, so each range counts once, not each
+        // UID: a hostile `1:4000000000` for another tag can't fail the
+        // command (#1923), and the ranges kept are still bounded.
+        Untagged::Esearch { all, .. } => all.len(),
         Untagged::Vanished { uids, .. } => uids.len(),
         Untagged::FetchMalformed { .. }
         | Untagged::Exists(_)
@@ -1738,8 +1738,9 @@ mod items_tests {
     }
 
     /// #1923: an ESEARCH no collector reads (another tag, or sequence
-    /// numbers) is never expanded, so it counts once, as a response; this
-    /// command's UID ESEARCH, with or without a tag, counts each UID too.
+    /// numbers) is never expanded, so it counts the response and each range
+    /// once; this command's UID ESEARCH, with or without a tag, counts each
+    /// UID.
     #[test]
     fn only_an_esearch_this_command_reads_counts_its_ranges() {
         let esearch = |tag: Option<&str>, uid| Untagged::Esearch {
@@ -1747,10 +1748,17 @@ mod items_tests {
             uid,
             all: vec![(1, 4_000_000_000)],
         };
-        assert_eq!(items(&esearch(Some("other"), true), "A0001"), 1);
-        assert_eq!(items(&esearch(Some("A0001"), false), "A0001"), 1);
+        assert_eq!(items(&esearch(Some("other"), true), "A0001"), 2);
+        assert_eq!(items(&esearch(Some("A0001"), false), "A0001"), 2);
         assert_eq!(items(&esearch(Some("A0001"), true), "A0001"), 4_000_000_001);
         assert_eq!(items(&esearch(None, true), "A0001"), 4_000_000_001);
+        // Many ranges for another tag still count, one each, toward the cap.
+        let many = Untagged::Esearch {
+            tag: Some("other".to_owned()),
+            uid: true,
+            all: vec![(1, 1), (3, 3), (5, 5)],
+        };
+        assert_eq!(items(&many, "A0001"), 4);
     }
 }
 

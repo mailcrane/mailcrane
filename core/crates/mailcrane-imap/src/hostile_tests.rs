@@ -2293,8 +2293,36 @@ async fn the_upward_uid_scan_stops_at_an_unknown_window() {
     assert_eq!((scan.next, scan.unanswered), (None, false));
 }
 
+/// #1923 review: a UID scan that stops at its round cap with every window
+/// answered empty is `capped`, so a caller reads it as "nothing found"; one
+/// stopped at an unknown window is not.
+#[tokio::test]
+async fn a_scan_stopped_at_the_round_cap_is_capped_not_unknown() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS).expect("fits");
+    let answers = vec!["* SEARCH\r\n"; windows * 4];
+    let (mut session, _) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan(0, 1, 50_000_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!(
+        (scan.uids, scan.unanswered, scan.capped),
+        (Vec::new(), true, true)
+    );
+
+    let (mut session, _) = scan_script_as(&["IMAP4rev2"], &[""]);
+    let scan = session
+        .uid_search_newest_scan(0, 1, 50_000_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!(
+        (scan.uids, scan.unanswered, scan.capped),
+        (Vec::new(), true, false)
+    );
+}
+
 /// #1923: an ESEARCH for another command is never expanded, so a range of
-/// billions in it counts as one item and can't fail the command with
+/// billions in it counts as one range and can't fail the command with
 /// `ResponseTooLarge`; the window is unknown, not an error.
 #[tokio::test]
 async fn an_esearch_for_another_tag_with_billions_of_uids_is_one_item() {

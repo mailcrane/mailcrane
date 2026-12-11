@@ -42,6 +42,11 @@ pub struct UidScan {
     /// what lies past it is unknown, so a caller must not read a UID
     /// missing from `uids` as gone, nor move past the gap (#1753).
     pub unanswered: bool,
+    /// Whether `unanswered` is set only because a UID scan stopped at its
+    /// round cap: every window it asked was answered, so finding nothing
+    /// there is a real "nothing found", not a server that didn't answer
+    /// (#1923 review).
+    pub capped: bool,
 }
 
 /// What `SELECT` told us about a folder (RFC 9051 §6.3.2).
@@ -393,6 +398,7 @@ impl Session {
             return Ok(UidScan { next: None, ..scan });
         }
         let mut unanswered = scan.unanswered;
+        let mut capped = false;
         // A UID scan cut at the window cap goes on below where it stopped, a
         // few more rounds, while it has found fewer than wanted, so a gap of
         // millions of UIDs doesn't hide what's below it for good (#1506
@@ -409,6 +415,7 @@ impl Session {
                 tracing::warn!(rounds, "stopped the UID scan at the round cap");
                 // The UIDs below `top` weren't scanned (#1922 review).
                 unanswered = true;
+                capped = true;
                 break;
             }
             let more = self
@@ -423,6 +430,7 @@ impl Session {
             uids: found,
             next: None,
             unanswered,
+            capped,
         })
     }
 
@@ -480,6 +488,7 @@ impl Session {
                     uids: found,
                     next: None,
                     unanswered: true,
+                    capped: false,
                 });
             };
             for untagged in &done.untagged {
@@ -513,6 +522,7 @@ impl Session {
                             uids: found,
                             next: None,
                             unanswered: false,
+                            capped: false,
                         });
                     }
                 }
@@ -533,6 +543,7 @@ impl Session {
             uids: found,
             next: None,
             unanswered: false,
+            capped: false,
         })
     }
 
@@ -568,6 +579,7 @@ impl Session {
                     uids: found,
                     next: None,
                     unanswered: true,
+                    capped: false,
                 });
             };
             window.sort_unstable_by(|a, b| b.cmp(a));
@@ -580,6 +592,7 @@ impl Session {
                             uids: found,
                             next: None,
                             unanswered: false,
+                            capped: false,
                         });
                     }
                 }
@@ -590,6 +603,7 @@ impl Session {
                     uids: found,
                     next: None,
                     unanswered: false,
+                    capped: false,
                 });
             }
             top = bottom.saturating_sub(1);
@@ -599,6 +613,7 @@ impl Session {
             uids: found,
             next: Some(top),
             unanswered: false,
+            capped: false,
         })
     }
 
@@ -629,6 +644,7 @@ impl Session {
                     uids: found,
                     next: Some(bottom),
                     unanswered: true,
+                    capped: false,
                 });
             };
             let mut window: Vec<u32> = hits
@@ -644,6 +660,7 @@ impl Session {
                     uids: found,
                     next: None,
                     unanswered: false,
+                    capped: false,
                 });
             }
             bottom = top.saturating_add(1);
@@ -656,6 +673,7 @@ impl Session {
             uids: found,
             next: Some(bottom),
             unanswered: false,
+            capped: false,
         })
     }
 

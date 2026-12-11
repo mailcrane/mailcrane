@@ -2761,6 +2761,43 @@ async fn the_uid_scan_stored_up_to_an_unanswered_window_resumes_there() {
     );
 }
 
+/// #1923 review: windows answered empty below the unknown one are progress
+/// too: the sync succeeds and resumes at the unknown window, rather than
+/// failing and asking the empty windows again.
+#[tokio::test]
+async fn empty_windows_below_an_unanswered_one_are_not_asked_again() {
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    // Windows from UID 11: 11:4106 (empty), 4107:8202 and 8203:9000.
+    deliver_at(&imap, 5000, 12..=12).await;
+    deliver_at(&imap, 9000, 13..=13).await;
+
+    let liar = sharing(
+        &imap,
+        &[Quirk::NoQresync],
+        &[
+            Fault::SelectExistsOnce(None),
+            Fault::EsearchUnreadableOnce("UID 4107:".into()),
+        ],
+    )
+    .await;
+    let mut session = connect(&liar).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 0);
+    assert_eq!(stored_uidnext(&store, folder), Some(4107));
+
+    let mut session = connect(&liar).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 2);
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        server_uids(&imap).await
+    );
+}
+
 /// #1923: an IMAP4rev1 server that leaves out an empty `* SEARCH` (RFC 3501
 /// asks for it, some servers don't send it) doesn't stall a folder whose
 /// UID windows hold no new mail: no answer there is nothing found.
