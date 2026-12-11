@@ -105,14 +105,16 @@ fun ComposeScreen(
             scope.launch { viewModel.addAttachments(readAttachments(context, uris, MAX_ATTACHMENT_BYTES - attached)) }
         }
     // Files another app shared (#1341), read in like a pick, with what is left of the limit. A rotation during the
-    // read starts it again; nothing was added yet, so nothing is attached twice.
+    // read starts it again; nothing was added yet, so nothing is attached twice. Closing waits for it (the view
+    // model's closeWhenRead), so the screen, and this read, stays until it ends or times out.
     val shared = state.sharedFiles
+    val granted = state.sharedFilesGranted
     LaunchedEffect(viewModel, shared) {
         if (shared.isNullOrEmpty()) return@LaunchedEffect
         val attached =
             viewModel.state.value.attachments
                 .sumOf { it.bytes.size.toLong() }
-        val picked = readAttachments(context, shared.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached, shared = true)
+        val picked = readSharedFiles(context, shared.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached, granted)
         viewModel.sharedFilesRead(shared, picked)
     }
     ComposeContent(

@@ -218,6 +218,33 @@ class ShareIntentsTest {
     }
 
     @Test
+    fun aShareRemembersWhetherItGrantedItsFiles() {
+        // #1341 review: without the grant flag, only links anyone may read are attached.
+        val one = Uri.parse("content://org.example.files/one.pdf")
+        val plain = shareRequestOf(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, one)) as ShareRequest.Open
+        assertFalse(plain.prefill.filesGranted)
+        val granted =
+            shareRequestOf(
+                Intent(Intent.ACTION_SEND)
+                    .putExtra(Intent.EXTRA_STREAM, one)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+            ) as ShareRequest.Open
+        assertTrue(granted.prefill.filesGranted)
+    }
+
+    @Test
+    fun aQuotedDisplayNameInTheExtrasKeepsItsComma() {
+        // #1341 review: "Doe, John" was split into two broken chips.
+        val intent =
+            Intent(Intent.ACTION_SEND)
+                .putExtra(Intent.EXTRA_EMAIL, arrayOf("\"Doe, John\" <j@example.org>; b@example.org"))
+                .putExtra(Intent.EXTRA_CC, "\"Roe; \\\"Ann\\\"\" <a@example.org>, c@example.org")
+        val read = (shareRequestOf(intent) as ShareRequest.Open).prefill
+        assertEquals("\"Doe, John\" <j@example.org>, b@example.org", read.to)
+        assertEquals(listOf("\"Roe; \\\"Ann\\\"\" <a@example.org>", "c@example.org"), read.cc)
+    }
+
+    @Test
     fun onlySharesAndMailLinksAreRead() {
         assertNull(shareRequestOf(null))
         assertNull(shareRequestOf(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)))

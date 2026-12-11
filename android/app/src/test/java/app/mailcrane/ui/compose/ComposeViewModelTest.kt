@@ -2450,6 +2450,26 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun closingWhileTheSharedFilesAreReadSavesTheDraftWithThem() {
+        // #1341 review: closed before the read ended, it said "Draft saved" and the draft had no files.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        assertNull("waits for the read", vm.state.value.result)
+        assertTrue(core.drafts.isEmpty())
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf"),
+            core.drafts.values
+                .single()
+                .attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
     fun aClosedShareIsADraftWithItsCcBccAndFiles() {
         // Path 5: closed, saved to Drafts, reopened.
         val core = identityCore()

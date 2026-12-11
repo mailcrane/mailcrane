@@ -231,6 +231,13 @@ data class ComposeUiState(
      * prefill, so a rotation never reads them again. Screen state only.
      */
     val sharedFiles: List<String>? = null,
+    /** The share that gave [sharedFiles] granted access to them (#1341 review): see [ComposePrefill.filesGranted]. */
+    val sharedFilesGranted: Boolean = false,
+    /**
+     * Closing waits for [sharedFiles] (#1341 review): the person closed while they were read, so the draft is saved
+     * with them once they are, rather than without them.
+     */
+    val closeWhenRead: Boolean = false,
     /** Bold, italic and links of [body], one per character (M2-09). */
     val bodyStyles: List<CharStyle> = emptyList(),
     /** Send plain text only, even with formatting. Replies start this way. */
@@ -395,6 +402,7 @@ class ComposeViewModel
                         // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
                         signatureAdded = !prefill.signature,
                         sharedFiles = prefill.attachments.ifEmpty { null },
+                        sharedFilesGranted = prefill.filesGranted,
                     )
                 }
             }
@@ -1115,6 +1123,11 @@ class ComposeViewModel
             if (_state.value.sharedFiles != files) return
             _state.update { it.copy(sharedFiles = null) }
             addAttachments(picked)
+            // Closed while they were read (#1341 review): it closes now, the draft saved with them.
+            if (_state.value.closeWhenRead) {
+                _state.update { it.copy(closeWhenRead = false) }
+                requestClose()
+            }
         }
 
         /** The person closed the notice about files that weren't attached. */
@@ -1440,6 +1453,12 @@ class ComposeViewModel
         fun requestClose() {
             val s = _state.value
             if (s.sending || s.result != null) return
+            // Shared files still being read (#1341 review): saved now, the draft would have none of them. The read
+            // ends within readSharedFiles' timeout and closes then.
+            if (s.sharedFiles != null) {
+                _state.update { it.copy(closeWhenRead = true) }
+                return
+            }
             saveJob?.cancel()
             // A save still running can hold this one up past the message's end (#1352).
             val generation = saveGeneration

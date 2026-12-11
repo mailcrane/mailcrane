@@ -13,6 +13,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -25,6 +26,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
 import java.util.function.Supplier
 
 /**
@@ -338,6 +340,73 @@ class AttachmentReaderTest {
         }
 
     @Test
+    fun aShareWithoutAGrantReadsOnlyWhatAnyoneMayRead() =
+        runTest {
+            // #1341 review: a provider also lets in a URI grant Mailcrane already holds (from an earlier Attach pick),
+            // so a share that didn't grant access itself may only attach a link any app could read.
+            declareProvider(AUTHORITY, "org.example.files")
+            serve("small") { CountingStream(23) }
+            Robolectric.buildContentProvider(MustNotOpen::class.java).create(DOCS)
+            declareProvider(DOCS, "org.example.docs", readPermission = "org.example.docs.READ")
+            val picked =
+                readAttachments(
+                    app,
+                    listOf(
+                        uri("small"),
+                        Uri.parse("content://$DOCS/picked"),
+                        Uri.parse("content://$OWN_UNUSED/hidden"),
+                    ),
+                    shared = true,
+                    granted = false,
+                )
+            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+            assertEquals(
+                listOf(
+                    RefusedFile("picked", RefusedReason.NOT_ALLOWED),
+                    RefusedFile("hidden", RefusedReason.NOT_ALLOWED),
+                ),
+                picked.refused,
+            )
+        }
+
+    @Test
+    fun aSharedReadThatNeverEndsIsGivenUpAfterTheTimeout() =
+        runBlocking {
+            // #1341 review: a provider that never answers kept Send off until Compose closed.
+            val release = CountDownLatch(1)
+            serve("small") {
+                object : InputStream() {
+                    override fun read(): Int {
+                        release.await()
+                        return -1
+                    }
+                }
+            }
+            try {
+                val picked =
+                    readSharedFiles(
+                        app,
+                        listOf(uri("small")),
+                        MAX_ATTACHMENT_BYTES,
+                        granted = true,
+                        timeoutMillis = 300,
+                    )
+                assertEquals(emptyList<Any>(), picked.files)
+                assertEquals(listOf(RefusedFile("small", RefusedReason.UNREADABLE)), picked.refused)
+            } finally {
+                release.countDown()
+            }
+        }
+
+    @Test
+    fun aSharedReadInTimeIsKept() =
+        runBlocking {
+            serve("small") { CountingStream(23) }
+            val picked = readSharedFiles(app, listOf(uri("small")), MAX_ATTACHMENT_BYTES, granted = true)
+            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+        }
+
+    @Test
     fun anotherAppsProviderIsRead() =
         runTest {
             declareProvider(AUTHORITY, "org.example.files")
@@ -400,6 +469,7 @@ class AttachmentReaderTest {
         /** Never registered: a file past the limit is refused before anything resolves it. */
         const val OWN_UNUSED = "org.example.unused"
         const val GUARDED = "org.example.contacts"
+        const val DOCS = "org.example.docs"
 
         /** Each path's display name and reported size; a path not here fails its query. */
         val META: Map<String, Pair<String?, Long?>> =

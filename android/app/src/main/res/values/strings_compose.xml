@@ -53,16 +53,16 @@
     <string name="compose_attach_refused_unreadable">%1$s: couldn’t be read. Try saving it to your phone first, then attach it from there</string>
     <!-- One refused file: the same file is already attached, so it isn't attached twice (#1442). -->
     <string name="compose_attach_refused_duplicate">%1$s: already attached</string>
-    <!-- One refused file another app shared that Mailcrane won't read: not a content:// link, or one to Mailcrane's own files (#1341). -->
-    <string name="compose_attach_refused_not_allowed">%1$s: Mailcrane can’t attach files shared this way. Attach it from Compose instead.</string>
-    <!-- One refused file past the 50 one share can add (#1341). -->
-    <string name="compose_attach_refused_too_many">%1$s: not attached. One share can add 50 files at most.</string>
+    <!-- One refused file Mailcrane won't read: not a content:// link, one to Mailcrane's own files, one to data such as contacts, or one shared without access to it (#1341). -->
+    <string name="compose_attach_refused_not_allowed">%1$s: not attached. Mailcrane can’t attach files from this source. Try saving it to your phone first, then attach it from there.</string>
+    <!-- One refused file past the most one share can add: %1$s is its name, %2$s the limit, a number formatted for the locale (#1341). -->
+    <string name="compose_attach_refused_too_many">%1$s: not attached. One share can add %2$s files at most.</string>
     <!-- Toast: another app shared something, or a mail link was opened, before any account was added (#1341). -->
     <string name="share_needs_account">Add an account first, then share again.</string>
     <!-- Toast: a share or mail link (mailto:) over the size or recipient limits; nothing opens (#1341). -->
     <string name="share_link_refused">Mailcrane can’t open this: it’s too long or has too many recipients.</string>
-    <!-- Notice: the text shared from another app was cut to the limit (#1341). -->
-    <string name="share_text_cut">The shared text was too long. Only the first 50,000 characters were added.</string>
+    <!-- Notice: the text shared from another app was cut to the limit: %1$s is the limit, a number formatted for the locale (#1341). -->
+    <string name="share_text_cut">The shared text was too long. Only the first %1$s characters were added.</string>
     <!-- Content description of the close button on the notice about files that weren't attached (#1315). -->
     <string name="compose_attach_refused_dismiss">Dismiss notice</string>
     <!-- What an Outbox row's buttons act on, in their spoken names: %1$s is the subject shown in the row (or "(no subject)"), %2$s its recipients as typed (#1440). -->

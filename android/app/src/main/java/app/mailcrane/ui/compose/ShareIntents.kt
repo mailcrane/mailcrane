@@ -1,11 +1,14 @@
 package app.mailcrane.ui.compose
 
 import android.content.Intent
+import android.content.res.Resources
 import android.net.Uri
 import android.os.Bundle
 import androidx.core.content.IntentCompat
 import androidx.core.os.BundleCompat
+import app.mailcrane.R
 import java.io.ByteArrayOutputStream
+import java.text.NumberFormat
 
 /*
  * Shares and mail links from other apps (#1341). Any app on the phone, any web page and any email sender can make
@@ -180,6 +183,7 @@ fun shareRequestOf(intent: Intent?): ShareRequest? {
             textCut = body?.second ?: base.textCut,
             attachments = files,
             signature = true,
+            filesGranted = files.isNotEmpty() && (intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0,
         ),
     )
 }
@@ -237,8 +241,49 @@ private fun addressesExtra(
         readOrNull { intent.getStringArrayExtra(key) }?.toList()
             ?: readOrNull { intent.getStringExtra(key) }?.let(::listOf)
             ?: return emptyList()
-    // Each may be "a@example.org, b@example.org" too.
-    return list.filterNotNull().flatMap { it.split(',', ';') }.mapNotNull(::cleanAddress)
+    // Each may be "a@example.org, b@example.org" too; a quoted display name keeps its comma (#1341 review).
+    return list.filterNotNull().flatMap(::splitAddresses).mapNotNull(::cleanAddress)
+}
+
+/**
+ * [list] split at each `,` or `;` that isn't inside a quoted display name or `<…>` (RFC 5322 §3.4), so
+ * `"Doe, John" <j@example.org>` stays one address. Linear; a quote left open runs to the end.
+ */
+internal fun splitAddresses(list: String): List<String> {
+    val parts = mutableListOf<String>()
+    val part = StringBuilder()
+    var quoted = false
+    var angle = false
+    var i = 0
+    while (i < list.length) {
+        val c = list[i]
+        when {
+            quoted && c == '\\' && i + 1 < list.length -> {
+                part.append(c).append(list[i + 1])
+                i++
+            }
+            c == '"' && !angle -> {
+                quoted = !quoted
+                part.append(c)
+            }
+            !quoted && c == '<' -> {
+                angle = true
+                part.append(c)
+            }
+            !quoted && c == '>' -> {
+                angle = false
+                part.append(c)
+            }
+            !quoted && !angle && (c == ',' || c == ';') -> {
+                parts += part.toString()
+                part.clear()
+            }
+            else -> part.append(c)
+        }
+        i++
+    }
+    parts += part.toString()
+    return parts
 }
 
 /** The shared file links (#1341): one `EXTRA_STREAM` for `SEND`, a list for `SEND_MULTIPLE`; a wrong type gives none. */
@@ -329,3 +374,7 @@ internal fun percentDecode(s: String): String {
 
 /** The saved-state key of a share not shown yet (#1341). */
 private const val STATE_SHARE_REQUEST = "app.mailcrane.state.SHARE_REQUEST"
+
+/** The notice for a share's text cut to [MAX_SHARED_BODY] characters (#1341), the limit formatted for the locale. */
+internal fun shareTextCutNote(resources: Resources): String =
+    resources.getString(R.string.share_text_cut, NumberFormat.getIntegerInstance().format(MAX_SHARED_BODY))
