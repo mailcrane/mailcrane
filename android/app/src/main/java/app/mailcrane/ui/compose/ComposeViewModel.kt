@@ -302,6 +302,8 @@ data class ComposeUiState(
     val filledSender: FilledSender = FilledSender(),
     /** A send of it failed (#1986 review): it is kept as a draft like an edited one, so nothing is lost. */
     val sendFailed: Boolean = false,
+    /** The user took one of the identity's own Bcc chips out since [filled] was set (#2002 review). */
+    val identityBccRemoved: Boolean = false,
 ) {
     fun field(which: RecipientField) =
         when (which) {
@@ -363,10 +365,10 @@ data class ComposeUiState(
 
     /**
      * The user changed something (#1986): content filled in from outside (a reply's quote, a signature, a link's
-     * fields) isn't typed. Any change counts, a removed chip or a typed space too. Shared files always count: the user
-     * brought them, and the sending app may not keep them (#1554).
+     * fields) isn't typed. Any change counts, a removed chip (the identity's own Bcc too, #2002 review) or a typed space.
+     * Shared files always count: the user brought them, and the sending app may not keep them (#1554).
      */
-    val edited: Boolean get() = !sharedFiles.isNullOrEmpty() || content != filled
+    val edited: Boolean get() = !sharedFiles.isNullOrEmpty() || identityBccRemoved || content != filled
 
     /**
      * A save would keep something (#1986): an edit, a message whose send failed, or a reopened draft whose sender
@@ -466,7 +468,8 @@ class ComposeViewModel
             copy(body = next, bodyStyles = formattingOf(next, restyle(body, next, bodyStyles)))
 
         /** Takes the content now as what was filled in from outside (#1986), in the same update that set it. */
-        private fun ComposeUiState.filledFromOutside() = copy(filled = content, filledSender = sender)
+        private fun ComposeUiState.filledFromOutside() =
+            copy(filled = content, filledSender = sender, identityBccRemoved = false)
 
         /** The [start] session of the message on screen, and of the last one closed by [reset] (#1981). */
         private var startedSession: Long? = null
@@ -856,17 +859,20 @@ class ComposeViewModel
          * lets go of the lock, the state is another message's, and nothing is saved (#1352).
          */
         private suspend fun saveNow(generation: Long = saveGeneration): Boolean =
-            saveLock.withLock {
-                if (generation != saveGeneration) return@withLock false
-                // Read under the lock: a save before this one may have just stored the draftId (#1352).
-                val s = _state.value
-                // Nothing new to keep while a draft or reply loads; saving now would make a second draft (#435).
-                if (s.loadingContent) return@withLock true
-                // Nothing the user changed (#1986): an untouched reply, signature or link keeps no draft.
-                if (!s.worthSaving || s.sending || s.result != null) return@withLock false
-                val draft = s.toDraft() ?: return@withLock false
-                saveDraftNow(generation, s.draftId, draft)
-            }
+            saveLock.withLock { saveLocked(generation) }
+
+        /** [saveNow]'s work, with [saveLock] held. */
+        private suspend fun saveLocked(generation: Long): Boolean {
+            if (generation != saveGeneration) return false
+            // Read under the lock: a save before this one may have just stored the draftId (#1352).
+            val s = _state.value
+            // Nothing new to keep while a draft or reply loads; saving now would make a second draft (#435).
+            if (s.loadingContent) return true
+            // Nothing the user changed (#1986): an untouched reply, signature or link keeps no draft.
+            if (!s.worthSaving || s.sending || s.result != null) return false
+            val draft = s.toDraft() ?: return false
+            return saveDraftNow(generation, s.draftId, draft)
+        }
 
         /** [saveNow]'s call, under [saveLock]. */
         private suspend fun saveDraftNow(
@@ -1606,42 +1612,47 @@ class ComposeViewModel
             // A save still running can hold this one up past the message's end (#1352).
             val generation = saveGeneration
             viewModelScope.launch {
-                if (s.worthSaving) {
-                    // If it can't be saved, ask before anything typed is lost.
-                    val saved = saveNow(generation)
-                    // Ended meanwhile: the state is the next message's.
-                    if (generation != saveGeneration) return@launch
-                    _state.update {
-                        when {
-                            // Sent or discarded while a save still running held this one up (#1352).
-                            it.sending || it.result != null -> it
-                            saved -> it.copy(result = ComposeResult.SavedDraft)
-                            else -> it.copy(confirmingDiscard = true)
-                        }
-                    }
-                    // On the server soon, not at some later sync (#1471); autosaves wait for this, so each
-                    // pause in typing doesn't upload a version.
-                    // The accounts it moved off too, so their copies go as soon (#1254).
-                    val closed = _state.value
-                    if (closed.result == ComposeResult.SavedDraft) pushMovedOff(closed.fromAccountId)
-                } else {
-                    // The draftId a save still running stores, read after it (#1352).
+                // Decided under the lock, from the state a save still running leaves (#2002 review): its draftId and
+                // draftWritten (#1352), so a reopened draft whose edit was undone meanwhile is put back.
+                val saved: Boolean? =
                     saveLock.withLock {
-                        if (generation == saveGeneration) {
-                            val now = _state.value
-                            // Emptied, or a draft this opening made of edits since undone (#1986). An untouched
-                            // reopened draft stays as it was.
-                            val drop = !now.hasContent || now.draftWritten && now.openedDraft == null
+                        if (generation != saveGeneration) return@launch
+                        val now = _state.value
+                        if (now.worthSaving) {
+                            // If it can't be saved, ask before anything typed is lost.
+                            saveLocked(generation)
+                        } else {
+                            // Emptied in this opening, or a draft this opening made of edits since undone (#1986).
+                            // An untouched reopened draft stays as it was, even one with nothing in it (#2002 review).
+                            val drop =
+                                if (now.openedDraft != null) {
+                                    !now.hasContent && (now.edited || now.senderChanged)
+                                } else {
+                                    !now.hasContent || now.draftWritten
+                                }
                             now.draftId?.takeIf { drop }?.let {
                                 deleteQuietly(it)
                                 // Its server copy's delete goes soon too (#1554 review).
                                 pushMovedOff(now.fromAccountId)
                             }
+                            null
                         }
                     }
-                    if (generation != saveGeneration) return@launch
-                    _state.update { it.copy(result = ComposeResult.Closed) }
+                // Ended meanwhile: the state is the next message's.
+                if (generation != saveGeneration) return@launch
+                _state.update {
+                    when {
+                        // Sent or discarded while a save still running held this one up (#1352).
+                        it.sending || it.result != null -> it
+                        saved == null -> it.copy(result = ComposeResult.Closed)
+                        saved -> it.copy(result = ComposeResult.SavedDraft)
+                        else -> it.copy(confirmingDiscard = true)
+                    }
                 }
+                // On the server soon, not at some later sync (#1471); autosaves wait for this, so each pause in
+                // typing doesn't upload a version. The accounts it moved off too, so their copies go as soon (#1254).
+                val closed = _state.value
+                if (closed.result == ComposeResult.SavedDraft) pushMovedOff(closed.fromAccountId)
             }
         }
 
@@ -1650,8 +1661,9 @@ class ComposeViewModel
             _state.update { s ->
                 when {
                     s.sending -> s
-                    // Nothing typed and no draft (#1986): an untouched reply closes without asking.
-                    s.edited || s.draftId != null -> s.copy(confirmingDiscard = true)
+                    // Nothing worth keeping and no draft (#1986): an untouched or emptied reply closes without asking;
+                    // one whose send failed asks (#2002 review).
+                    s.worthSaving || s.draftId != null -> s.copy(confirmingDiscard = true)
                     else -> s.copy(result = ComposeResult.Closed)
                 }
             }
@@ -1780,7 +1792,12 @@ class ComposeViewModel
                             // A chip the user removed or took back to edit is no longer the identity's: typed in again,
                             // it is the user's own and stays on a switch (#1680 review).
                             val present = bcc.chips.map(::bccKey).toSet()
-                            s.copy(bcc = bcc, identityBcc = s.identityBcc intersect present)
+                            val owned = s.identityBcc intersect present
+                            s.copy(
+                                bcc = bcc,
+                                identityBcc = owned,
+                                identityBccRemoved = s.identityBccRemoved || owned != s.identityBcc,
+                            )
                         }
                     }
                 // The "some addresses aren't valid" banner goes once every address is valid (#1461), rather than at

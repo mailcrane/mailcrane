@@ -1328,6 +1328,114 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aReopenedDraftClosedWhileItsAutosaveWritesIsPutBack() {
+        // #2002 review: the close decided from a state read before the autosave of the undone edit had stored
+        // draftWritten, so it closed and left the edit in the draft.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        fake.drafts[50] = plans()
+        var gate: CompletableDeferred<Unit>? = null
+        val core =
+            object : ComposeCore by fake {
+                override suspend fun saveDraft(
+                    draftId: Long?,
+                    draft: ComposeDraft,
+                ): Long =
+                    withContext(NonCancellable) {
+                        gate?.await()
+                        fake.saveDraft(draftId, draft)
+                    }
+            }
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        scheduler.runCurrent()
+        val blocked = CompletableDeferred<Unit>()
+        gate = blocked
+        vm.onBodyChange("Body, more")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        vm.onBodyChange("Body")
+        vm.requestClose()
+        blocked.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals("put back", "Body", fake.drafts.getValue(50).bodyText)
+    }
+
+    @Test
+    fun discardAfterAFailedSendOfAnUntouchedReplyAsks() {
+        // #2002 review: the message the send failed on is kept like an edit, so Discard asks before it goes.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        core.outcome = { throw SendFailure.CannotConnect() }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        scheduler.runCurrent()
+        vm.send()
+        scheduler.runCurrent()
+        assertNull("no autosave yet", vm.state.value.draftId)
+        vm.requestDiscard()
+        assertTrue(vm.state.value.confirmingDiscard)
+    }
+
+    @Test
+    fun discardOnAClearedReplyClosesWithoutAsking() {
+        // #2002 review: nothing left is nothing to lose.
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        while (vm.state.value.to.chips
+                .isNotEmpty()
+        ) {
+            vm.removeRecipient(RecipientField.TO, 0)
+        }
+        while (vm.state.value.cc.chips
+                .isNotEmpty()
+        ) {
+            vm.removeRecipient(RecipientField.CC, 0)
+        }
+        vm.onSubjectChange("")
+        vm.onBodyChange("")
+        assertFalse(vm.state.value.hasContent)
+        vm.requestDiscard()
+        assertFalse(vm.state.value.confirmingDiscard)
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+    }
+
+    @Test
+    fun theIdentityBccTakenOutOfANewMessageIsAnEdit() {
+        // #2002 review: a removed chip counts, the identity's own too.
+        val core = identityCore()
+        val vm = started(core)
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        assertEquals(setOf("log@example.org"), vm.state.value.identityBcc)
+        assertFalse("a From switch alone is no edit", vm.state.value.edited)
+        vm.removeRecipient(RecipientField.BCC, 0)
+        assertTrue(vm.state.value.edited)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(
+            emptyList<String>(),
+            core.drafts.values
+                .single()
+                .bcc,
+        )
+    }
+
+    @Test
+    fun anUntouchedReopenedDraftOfOnlySpacesIsKept() {
+        // #2002 review: an untouched reopened draft stays as it was, even one that holds nothing but spaces.
+        val core = FakeCore()
+        val draft = plans().copy(to = emptyList(), subject = "", bodyText = "  ")
+        core.drafts[50] = draft
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        assertFalse(vm.state.value.hasContent)
+        closesUntouched(vm, core)
+        assertEquals(draft, core.drafts.getValue(50))
+    }
+
+    @Test
     fun anUntouchedReplyClosedWhileItLoadsLeavesNoDraft() {
         val core = FakeCore().apply { loadGate = CompletableDeferred() }
         val vm = ComposeViewModel(core, FakeAppSettings())
