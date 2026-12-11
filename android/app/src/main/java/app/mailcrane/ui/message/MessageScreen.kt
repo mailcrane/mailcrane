@@ -129,6 +129,7 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.TrustKind
 import app.mailcrane.core.sanitizeFilename
+import app.mailcrane.security.CryptoUi
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagSheet
@@ -620,6 +621,8 @@ internal fun MessageBodyContent(
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
     DisplayNameBanner(message.senderCheck?.displayNameWarning)
+    // Drawn here, in native UI outside the content, so a message can't imitate it (#529); behind the crypto flag.
+    if (CryptoUi.enabled) CryptoBanner(cryptoBannerOf(message.crypto, message.from.email.trim()))
     state.unsubscribe?.let {
         UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
     }

@@ -1,0 +1,187 @@
+package app.mailcrane.ui.message
+
+import android.app.Application
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import app.mailcrane.BuildConfig
+import app.mailcrane.core.CannotDecryptReason
+import app.mailcrane.core.CryptoCoverage
+import app.mailcrane.core.CryptoEncryption
+import app.mailcrane.core.CryptoSignature
+import app.mailcrane.core.CryptoStatus
+import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+// A plain Application: the real one loads the native core, which these tests don't need.
+@Config(sdk = [35], application = Application::class)
+class CryptoBannerTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private class Row(
+        val name: String,
+        val status: CryptoStatus,
+        val tone: CryptoTone,
+        val spoken: String,
+    )
+
+    private val fpr = "0123456789ABCDEF0123456789ABCDEF01234567"
+    private val sender = "ana@example.org"
+
+    private fun status(
+        signature: CryptoSignature,
+        encryption: CryptoEncryption = CryptoEncryption.Decrypted,
+        coverage: CryptoCoverage = CryptoCoverage.WHOLE,
+    ) = CryptoStatus(encryption, signature, coverage)
+
+    /** #529's truth table, with ADR 0010's amendment: one row per state. */
+    private val rows: List<Row> =
+        listOf(
+            Row(
+                "decrypted, valid, on file, whole",
+                status(CryptoSignature.Valid(fpr, true)),
+                CryptoTone.POSITIVE,
+                "Encrypted · Signed by \u2066ana@example.org\u2069",
+            ),
+            Row(
+                "valid but not the key on file",
+                status(CryptoSignature.Valid(fpr, false)),
+                CryptoTone.WARNING,
+                "Signed by a key that isn't the one on file for \u2066ana@example.org\u2069",
+            ),
+            Row(
+                "signed only, valid, on file",
+                status(CryptoSignature.Valid(fpr, true), encryption = CryptoEncryption.None),
+                CryptoTone.NEUTRAL,
+                "Signed by \u2066ana@example.org\u2069",
+            ),
+            Row(
+                "unknown key with an id",
+                status(CryptoSignature.UnknownKey("89ABCDEF01234567")),
+                CryptoTone.NEUTRAL,
+                "Signed by an unknown key \u206689AB CDEF 0123 4567\u2069",
+            ),
+            Row(
+                "unknown key, no id",
+                status(CryptoSignature.UnknownKey(null)),
+                CryptoTone.NEUTRAL,
+                "Signed by an unknown key",
+            ),
+            Row(
+                "bad signature",
+                status(CryptoSignature.Bad(fpr)),
+                CryptoTone.ERROR,
+                "The signature doesn't match: the message may have been changed",
+            ),
+            Row("key expired", status(CryptoSignature.KeyExpired(fpr)), CryptoTone.WARNING, "had expired"),
+            Row("key revoked", status(CryptoSignature.KeyRevoked(fpr)), CryptoTone.WARNING, "was revoked"),
+            Row("signature expired", status(CryptoSignature.Expired(fpr)), CryptoTone.WARNING, "has expired"),
+            Row("weak hash", status(CryptoSignature.WeakHash(fpr)), CryptoTone.WARNING, "no longer safe"),
+            Row("unreadable", status(CryptoSignature.Unreadable), CryptoTone.WARNING, "couldn't be read"),
+            Row(
+                "partial coverage, even with a valid signature on file",
+                status(CryptoSignature.Valid(fpr, true), coverage = CryptoCoverage.PARTIAL),
+                CryptoTone.WARNING,
+                "Only part of this message is protected",
+            ),
+            Row(
+                "decrypted, not signed",
+                status(CryptoSignature.None),
+                CryptoTone.NEUTRAL,
+                "Encrypted, not signed",
+            ),
+        ) +
+            CannotDecryptReason.entries.map {
+                Row(
+                    "cannot decrypt: $it",
+                    status(CryptoSignature.None, encryption = CryptoEncryption.CannotDecrypt(it)),
+                    CryptoTone.ERROR,
+                    "This encrypted message can't be opened",
+                )
+            }
+
+    @Test
+    fun everyRowOfTheTruthTableHasItsToneAndTextAndOnlyTheFirstIsPositive() {
+        compose.setContent {
+            MailcraneTheme {
+                Column {
+                    rows.forEachIndexed { i, row ->
+                        Box(Modifier.testTag("row-$i")) { CryptoBanner(cryptoBannerOf(row.status, sender)) }
+                    }
+                }
+            }
+        }
+        rows.forEachIndexed { i, row ->
+            val node =
+                compose
+                    .onAllNodes(hasTestTag(cryptoBannerTag(row.tone)) and hasAnyAncestor(hasTestTag("row-$i")))
+                    .fetchSemanticsNodes()
+                    .singleOrNull()
+            requireNotNull(node) { "${row.name}: no ${row.tone} banner" }
+            val spoken = node.config[SemanticsProperties.ContentDescription].single()
+            assertTrue("${row.name}: \"$spoken\"", spoken.contains(row.spoken))
+        }
+        compose.onAllNodesWithTag(cryptoBannerTag(CryptoTone.POSITIVE)).fetchSemanticsNodes().let {
+            assertEquals("the positive style is used once, for the first row", 1, it.size)
+        }
+    }
+
+    @Test
+    fun eachCannotDecryptReasonHasItsOwnExplanation() {
+        val details =
+            CannotDecryptReason.entries.map {
+                cryptoBannerOf(status(CryptoSignature.None, CryptoEncryption.CannotDecrypt(it)), sender)?.detail
+            }
+        assertTrue(details.all { it != null })
+        assertEquals(details.size, details.toSet().size)
+    }
+
+    @Test
+    fun aPlainMessageHasNoBanner() {
+        assertNull(cryptoBannerOf(null, sender))
+        assertNull(cryptoBannerOf(status(CryptoSignature.None, encryption = CryptoEncryption.None), sender))
+    }
+
+    @Test
+    fun fingerprintsAreGroupedByFourAndReadOneGroupAtATime() {
+        assertEquals("0123 4567 89AB CDEF", groupedFingerprint("0123456789abcdef"))
+        assertEquals("89AB CDEF 0123 4567", shortFingerprint(fpr))
+        assertEquals("89AB, CDEF, 0123, 4567", spokenFingerprint("89ABCDEF01234567"))
+        compose.setContent {
+            MailcraneTheme {
+                CryptoBanner(
+                    cryptoBannerOf(status(CryptoSignature.Valid(fpr, true)), sender),
+                )
+            }
+        }
+        val spoken =
+            compose
+                .onAllNodesWithTag(cryptoBannerTag(CryptoTone.POSITIVE))
+                .fetchSemanticsNodes()
+                .single()
+                .config[SemanticsProperties.ContentDescription]
+                .single()
+        assertTrue(spoken, spoken.endsWith("Key 89AB, CDEF, 0123, 4567"))
+    }
+
+    @Test
+    fun theFlagIsOffInEveryBuild() {
+        assertFalse(BuildConfig.CRYPTO_UI)
+    }
+}
