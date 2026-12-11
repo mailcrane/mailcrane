@@ -226,6 +226,11 @@ data class ComposeUiState(
      * pick. Screen state only: never saved with a draft, Undo send or the outbox.
      */
     val attachNotice: List<RefusedFile>? = null,
+    /**
+     * Files another app shared (#1341), as links, still to be read in by the screen; null once read. Set once per
+     * prefill, so a rotation never reads them again. Screen state only.
+     */
+    val sharedFiles: List<String>? = null,
     /** Bold, italic and links of [body], one per character (M2-09). */
     val bodyStyles: List<CharStyle> = emptyList(),
     /** Send plain text only, even with formatting. Replies start this way. */
@@ -373,16 +378,24 @@ class ComposeViewModel
                 _state.update {
                     it.withOutsideBody(prefill.body).copy(
                         prefilledWith = prefill,
-                        to = chipsOf(listOf(prefill.to)),
+                        to = chipsOf(listOf(prefill.to).filter(String::isNotBlank)),
+                        cc = chipsOf(prefill.cc),
+                        bcc = chipsOf(prefill.bcc),
+                        // A Cc or Bcc from a share or a link is always shown (#1341): nothing goes out unseen.
+                        showCcBcc = it.showCcBcc || prefill.cc.isNotEmpty() || prefill.bcc.isNotEmpty(),
                         subject = prefill.subject,
                         subjectRevision = it.subjectRevision + 1,
-                        // No signature in a message to a machine.
-                        signatureAdded = true,
+                        // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
+                        signatureAdded = !prefill.signature,
+                        sharedFiles = prefill.attachments.ifEmpty { null },
                     )
                 }
             }
             if (draft != null) {
                 if (_state.value.openedDraft != draft) openDraft(draft)
+            } else if (prefill?.signature == true) {
+                // A share or a mail link (#1341): a new message to a person, with the default identity's signature.
+                if (!_state.value.signatureAdded) addSignature(startFrom, pickDefault = true)
             } else if (prefill != null) {
                 // Starts as the default identity too, like any new message, but with no signature (#1680 review).
                 if (_state.value.identity == null) pickDefaultIdentity(startFrom)
@@ -433,7 +446,7 @@ class ComposeViewModel
                 if (fellBack != null && fellBack != before && now.signatureAdded && !now.loadingContent) {
                     // A prefill (a message to a machine) still gets no signature, only the default identity; as
                     // above, a prefill is any message with one that isn't a draft.
-                    if (prefill != null && draft == null) {
+                    if (prefill != null && draft == null && !prefill.signature) {
                         pickDefaultIdentity(fellBack)
                     } else {
                         lookUpSignature(fellBack, pickDefault = true)
@@ -1082,6 +1095,19 @@ class ComposeViewModel
                 scheduleSave()
                 refreshForwarded()
             }
+        }
+
+        /**
+         * The files another app shared were read (#1341): [picked] is added as a pick is, once. A result for files
+         * that are no longer waiting (a second read finishing after the first) changes nothing.
+         */
+        fun sharedFilesRead(
+            files: List<String>,
+            picked: PickedFiles,
+        ) {
+            if (_state.value.sharedFiles != files) return
+            _state.update { it.copy(sharedFiles = null) }
+            addAttachments(picked)
         }
 
         /** The person closed the notice about files that weren't attached. */

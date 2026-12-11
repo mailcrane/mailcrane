@@ -159,6 +159,8 @@ private fun refusedLine(
     when (file.reason) {
         RefusedReason.UNREADABLE -> stringResource(R.string.compose_attach_refused_unreadable, isolate(file.name))
         RefusedReason.ALREADY_ATTACHED -> stringResource(R.string.compose_attach_refused_duplicate, isolate(file.name))
+        RefusedReason.NOT_ALLOWED -> stringResource(R.string.compose_attach_refused_not_allowed, isolate(file.name))
+        RefusedReason.TOO_MANY -> stringResource(R.string.compose_attach_refused_too_many, isolate(file.name))
         RefusedReason.TOO_LARGE ->
             file.size?.let {
                 stringResource(

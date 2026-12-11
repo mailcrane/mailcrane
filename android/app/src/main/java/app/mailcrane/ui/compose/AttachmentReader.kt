@@ -3,6 +3,7 @@ package app.mailcrane.ui.compose
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.Process
 import android.provider.OpenableColumns
 import app.mailcrane.core.ComposeAttachment
 import kotlinx.coroutines.CancellationException
@@ -30,7 +31,16 @@ enum class RefusedReason {
 
     /** The same contents as a file already attached (#1442). */
     ALREADY_ATTACHED,
+
+    /** Not a `content://` link, or one to this app's own files (#1341): never opened. */
+    NOT_ALLOWED,
+
+    /** Past the [MAX_SHARED_FILES] one pick or share can add (#1341): never opened. */
+    TOO_MANY,
 }
+
+/** The most files one pick or share reads (#1341); each one past it is refused as [RefusedReason.TOO_MANY]. */
+internal const val MAX_SHARED_FILES = 50
 
 /** A picked file that wasn't attached: its [name] as the providing app gave it, and its [size] when known. */
 data class RefusedFile(
@@ -62,7 +72,19 @@ suspend fun readAttachments(
         val files = mutableListOf<ComposeAttachment>()
         val refused = mutableListOf<RefusedFile>()
         var left = budget.coerceIn(0, MAX_ATTACHMENT_BYTES)
-        for (uri in uris) {
+        for ((index, uri) in uris.withIndex()) {
+            // Refused before anything is asked of the provider (#1341): a link another app shared may point at
+            // this app's own files, which its own process could read.
+            val reason =
+                when {
+                    index >= MAX_SHARED_FILES -> RefusedReason.TOO_MANY
+                    !mayRead(context, uri) -> RefusedReason.NOT_ALLOWED
+                    else -> null
+                }
+            if (reason != null) {
+                refused += RefusedFile(unopenedName(uri), reason)
+                continue
+            }
             when (val read = readOne(resolver, uri, left)) {
                 is ReadOutcome.Read -> {
                     files += read.file
@@ -73,6 +95,37 @@ suspend fun readAttachments(
         }
         PickedFiles(files, refused)
     }
+
+/**
+ * Whether [uri] may be read for an attachment (#1341): only a `content://` link, and only one whose provider isn't
+ * this app's. A file path (`file://`, which could name the app's private files), any other scheme, and a link to
+ * any provider of this package (its FileProvider isn't exported, but its own process can read it) are refused. The
+ * `userId@` an authority may start with is stripped first, as the system does. A provider the system doesn't show
+ * this app (package visibility) isn't this app's, and opening it decides.
+ */
+internal fun mayRead(
+    context: Context,
+    uri: Uri,
+): Boolean {
+    if (!uri.scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)) return false
+    val authority = uri.authority?.substringAfterLast('@')?.takeIf(String::isNotEmpty) ?: return false
+    val provider =
+        try {
+            context.packageManager.resolveContentProvider(authority, 0)
+        } catch (_: Exception) {
+            // Can't tell whose it is: refused, never read.
+            return false
+        } ?: return true
+    return provider.packageName != context.packageName && provider.applicationInfo?.uid != Process.myUid()
+}
+
+/** A name for a link refused without opening it (#1341): its last path part, cut short, or "attachment". */
+private fun unopenedName(uri: Uri): String =
+    runCatching { uri.lastPathSegment }
+        .getOrNull()
+        ?.takeIf(String::isNotBlank)
+        ?.take(MAX_UNOPENED_NAME)
+        ?: FALLBACK_NAME
 
 private sealed interface ReadOutcome {
     data class Read(
@@ -169,3 +222,6 @@ internal fun countAtMost(
 private const val FALLBACK_NAME = "attachment"
 
 private const val READ_CHUNK = 64 * 1024
+
+/** The most of a link's path shown as the name of a file refused without opening it. */
+private const val MAX_UNOPENED_NAME = 100

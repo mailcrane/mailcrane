@@ -3,9 +3,13 @@ package app.mailcrane.ui.compose
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.pm.ApplicationInfo
+import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.test.runTest
@@ -214,6 +218,131 @@ class AttachmentReaderTest {
             assertEquals(PickedFiles(emptyList(), emptyList()), readAttachments(app, emptyList()))
         }
 
+    /** A provider that fails the test if anything is asked of it (#1341): a refused link is never opened. */
+    class MustNotOpen : ContentProvider() {
+        override fun onCreate() = true
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor = throw AssertionError("queried $uri")
+
+        override fun openFile(
+            uri: Uri,
+            mode: String,
+        ): ParcelFileDescriptor = throw AssertionError("opened $uri")
+
+        override fun getType(uri: Uri) = "application/octet-stream"
+
+        override fun insert(
+            uri: Uri,
+            values: ContentValues?,
+        ): Uri? = null
+
+        override fun delete(
+            uri: Uri,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ) = 0
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ) = 0
+    }
+
+    /** Declares [authority] as a provider of [packageName], as an installed app's manifest would. */
+    private fun declareProvider(
+        authority: String,
+        packageName: String,
+        uid: Int = 10_999,
+    ) {
+        val info =
+            ProviderInfo().apply {
+                this.authority = authority
+                this.packageName = packageName
+                name = "$packageName.Files"
+                exported = true
+                applicationInfo =
+                    ApplicationInfo().apply {
+                        this.packageName = packageName
+                        this.uid = uid
+                    }
+            }
+        shadowOf(app.packageManager).addOrUpdateProvider(info)
+    }
+
+    @Test
+    fun aLinkToThisAppsOwnFilesIsRefusedWithoutBeingOpened() =
+        runTest {
+            Robolectric.buildContentProvider(MustNotOpen::class.java).create(OWN)
+            declareProvider(OWN, app.packageName)
+            val own = Uri.parse("content://$OWN/attachments/x")
+            // The same with a user prefix, which the system strips.
+            val prefixed = Uri.parse("content://0@$OWN/attachments/y")
+            val picked = readAttachments(app, listOf(own, prefixed))
+            assertEquals(emptyList<Any>(), picked.files)
+            assertEquals(
+                listOf(RefusedFile("x", RefusedReason.NOT_ALLOWED), RefusedFile("y", RefusedReason.NOT_ALLOWED)),
+                picked.refused,
+            )
+        }
+
+    @Test
+    fun aProviderOfAnotherPackageInThisAppsUidIsRefusedToo() =
+        runTest {
+            Robolectric.buildContentProvider(MustNotOpen::class.java).create(SHARED_UID)
+            declareProvider(SHARED_UID, "org.example.shareduid", uid = Process.myUid())
+            val picked = readAttachments(app, listOf(Uri.parse("content://$SHARED_UID/z")))
+            assertEquals(listOf(RefusedFile("z", RefusedReason.NOT_ALLOWED)), picked.refused)
+        }
+
+    @Test
+    fun anotherAppsProviderIsRead() =
+        runTest {
+            declareProvider(AUTHORITY, "org.example.files")
+            serve("small") { CountingStream(23) }
+            val picked = readAttachments(app, listOf(uri("small")))
+            assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+        }
+
+    @Test
+    fun fileLinksAndOtherSchemesAreRefusedWithoutBeingOpened() =
+        runTest {
+            val picked =
+                readAttachments(
+                    app,
+                    listOf(
+                        Uri.parse("file:///data/data/${app.packageName}/databases/mail.db"),
+                        Uri.parse("file:///sdcard/x.pdf"),
+                        Uri.parse("android.resource://${app.packageName}/raw/r"),
+                        Uri.parse("http://example.org/a.pdf"),
+                        Uri.parse("noscheme"),
+                    ),
+                )
+            assertEquals(emptyList<Any>(), picked.files)
+            assertEquals(
+                listOf("mail.db", "x.pdf", "r", "a.pdf", "noscheme"),
+                picked.refused.map { it.name },
+            )
+            assertTrue(picked.refused.all { it.reason == RefusedReason.NOT_ALLOWED })
+        }
+
+    @Test
+    fun aFilePastTheFiftiethIsRefusedWithoutBeingOpened() =
+        runTest {
+            serve("small") { CountingStream(1) }
+            val uris = List(MAX_SHARED_FILES) { uri("small") } + Uri.parse("content://$OWN_UNUSED/the51st")
+            val picked = readAttachments(app, uris)
+            assertEquals(MAX_SHARED_FILES, picked.files.size)
+            assertEquals(listOf(RefusedFile("the51st", RefusedReason.TOO_MANY)), picked.refused)
+        }
+
     @Test
     fun readAtMostReadsNoMoreThanOneBytePastTheLimit() {
         val atLimit = CountingStream(10)
@@ -226,6 +355,15 @@ class AttachmentReaderTest {
 
     private companion object {
         const val AUTHORITY = "app.mailcrane.test.files"
+
+        /** A provider of this app's own package (#1341). */
+        const val OWN = "app.mailcrane.test.own"
+
+        /** A provider of another package sharing this app's uid (#1341). */
+        const val SHARED_UID = "org.example.shareduid.files"
+
+        /** Never registered: a file past the limit is refused before anything resolves it. */
+        const val OWN_UNUSED = "org.example.unused"
 
         /** Each path's display name and reported size; a path not here fails its query. */
         val META: Map<String, Pair<String?, Long?>> =

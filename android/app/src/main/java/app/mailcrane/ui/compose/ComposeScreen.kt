@@ -1,6 +1,7 @@
 package app.mailcrane.ui.compose
 
 import android.Manifest
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -103,6 +104,17 @@ fun ComposeScreen(
                     .sumOf { it.bytes.size.toLong() }
             scope.launch { viewModel.addAttachments(readAttachments(context, uris, MAX_ATTACHMENT_BYTES - attached)) }
         }
+    // Files another app shared (#1341), read in like a pick, with what is left of the limit. A rotation during the
+    // read starts it again; nothing was added yet, so nothing is attached twice.
+    val shared = state.sharedFiles
+    LaunchedEffect(viewModel, shared) {
+        if (shared.isNullOrEmpty()) return@LaunchedEffect
+        val attached =
+            viewModel.state.value.attachments
+                .sumOf { it.bytes.size.toLong() }
+        val picked = readAttachments(context, shared.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached)
+        viewModel.sharedFilesRead(shared, picked)
+    }
     ComposeContent(
         state = state,
         actions =
