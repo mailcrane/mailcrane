@@ -74,17 +74,17 @@ import kotlinx.coroutines.launch
 
 /**
  * Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. [session] is new for
- * each opening of the screen (#1981).
+ * each opening of the screen (#1981); required, so no caller can leave out the guard against a closing screen.
  */
 @Composable
 fun ComposeScreen(
     accountId: Long,
     onDone: (ComposeResult) -> Unit,
+    session: Long,
     modifier: Modifier = Modifier,
     reply: ReplyRequest? = null,
     draft: DraftRequest? = null,
     prefill: ComposePrefill? = null,
-    session: Long? = null,
     viewModel: ComposeViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()

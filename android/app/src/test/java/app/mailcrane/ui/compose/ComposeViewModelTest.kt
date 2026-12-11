@@ -70,8 +70,10 @@ class ComposeViewModelTest {
         var accountsGate: CompletableDeferred<Unit>? = null
 
         override suspend fun listAccounts(): List<AccountSummary> {
+            // The list as it was when asked, as a real read that takes a while would give it.
+            val asked = accounts
             accountsGate?.await()
-            return accounts
+            return asked
         }
 
         var contacts: List<ContactSuggestion> = emptyList()
@@ -1312,6 +1314,24 @@ class ComposeViewModelTest {
         core.accountsGate = null
         vm.start(3, session = 2)
         assertEquals(3L, vm.state.value.fromAccountId)
+    }
+
+    @Test
+    fun anOlderAccountListArrivingLastIsDropped() {
+        // #1983 review: two starts in one message (a rotation), the first one's read slower; a removed account came
+        // back into the picker from it.
+        val ann = AccountSummary(1, "ann@example.org", "Ann")
+        val core = FakeCore(accounts = listOf(ann, AccountSummary(3, "bea@example.org", "Bea")))
+        val gate = CompletableDeferred<Unit>()
+        core.accountsGate = gate
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        core.accountsGate = null
+        core.accounts = listOf(ann)
+        vm.start(1, session = 1)
+        gate.complete(Unit)
+        assertEquals("the newest list stays", listOf(ann), vm.state.value.accounts)
+        assertEquals(1L, vm.state.value.fromAccountId)
     }
 
     @Test

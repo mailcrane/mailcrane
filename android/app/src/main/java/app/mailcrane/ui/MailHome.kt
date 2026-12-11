@@ -91,9 +91,21 @@ fun MailHome(
     // can't start the next message, and a Compose opened during that fade starts afresh.
     // Counted on from a random start: never the last id again, nor, likely, one a longer-lived Compose closed.
     var composeSession by rememberSaveable { mutableLongStateOf(Random.nextLong()) }
-    val openCompose = {
+    // Sets what Compose opens with, under a new session. False, changing nothing, while Compose is already open
+    // (#1983 review): a tap on the mailbox as Compose fades in would otherwise swap the message under the first one,
+    // keeping its From and signature.
+    fun openCompose(
+        newReply: ReplyRequest? = null,
+        newDraft: DraftRequest? = null,
+        newPrefill: ComposePrefill? = null,
+    ): Boolean {
+        if (composing) return false
+        reply = newReply
+        draft = newDraft
+        prefill = newPrefill
         composeSession++
         composing = true
+        return true
     }
     var notice by rememberSaveable { mutableStateOf<String?>(null) }
     val resources = LocalResources.current
@@ -123,9 +135,7 @@ fun MailHome(
                 // the draft would drop what the user is typing, so this one stays in Drafts.
                 undoNotes.value += resources.getString(R.string.undo_send_kept_in_drafts)
             } else {
-                draft = DraftRequest(draftId = it)
-                reply = null
-                openCompose()
+                openCompose(newDraft = DraftRequest(draftId = it))
             }
         },
         onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
@@ -136,10 +146,7 @@ fun MailHome(
     val opened by rememberUpdatedState(onShareOpened)
     LaunchedEffect(shareRequest, composing) {
         val share = shareToOpen(shareRequest, composing) ?: return@LaunchedEffect
-        prefill = share
-        reply = null
-        draft = null
-        openCompose()
+        openCompose(newPrefill = share)
         // Said on the snackbar that shows over Compose, like Undo's notes.
         if (share.textCut) undoNotes.value += shareTextCutNote(resources)
         opened()
@@ -215,30 +222,17 @@ fun MailHome(
                     onStartShown = onStartShown,
                     onFolderShown = onFolderShown,
                     onCompose = {
-                        reply = null
-                        draft = null
-                        prefill = null
                         openCompose()
                     },
                     onReply = {
-                        reply = it
-                        draft = null
-                        prefill = null
-                        openCompose()
+                        openCompose(newReply = it)
                     },
                     onOpenDraft = {
-                        draft = it
-                        reply = null
-                        prefill = null
-                        openCompose()
+                        openCompose(newDraft = it)
                     },
                     onComposeTo = {
-                        prefill = it
-                        reply = null
-                        draft = null
-                        openCompose()
                         // A mail link in a message, cut to the limit (#1341 review), says so as a share does.
-                        if (it.textCut) undoNotes.value += shareTextCutNote(resources)
+                        if (openCompose(newPrefill = it) && it.textCut) undoNotes.value += shareTextCutNote(resources)
                     },
                     composeFabModifier = shared,
                     notice = notice,
