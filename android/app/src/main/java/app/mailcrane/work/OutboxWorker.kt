@@ -214,9 +214,9 @@ private const val MAX_PASSES = 3
  * is there for its copy, and mail scheduled for later must not hold it back. Then the next copy due later
  * ([nextCopyAt]: a held one, or one whose save failed and waits for its retry) gets a run at its time through
  * [wakeAt], also when this run found none due yet (a clock moved back makes a run come early). When that time is
- * the run's own ([ownAt]), which can't be enqueued again while it runs, the run retries instead. It also retries
- * when a copy is still due after its save, which then failed before it could defer the copy (#1974 review). A read
- * that fails leaves the copies for the next run, sync or send.
+ * the run's own ([ownAt]), which can't be enqueued again while it runs, the run retries instead. A save or read
+ * that fails leaves the copies for the next run, sync or send; it never makes the run retry, so a copy whose save
+ * couldn't run at all (an account waiting for sign-in) never keeps the outbox jobs backing off (#1974 review).
  */
 internal suspend fun outboxWork(
     accounts: suspend () -> List<Long>,
@@ -272,9 +272,8 @@ private suspend fun sendAll(
 }
 
 /**
- * [outboxWork]'s save of the Sent copies due now and wake-up for the next (#1974). True when the run must retry:
- * a copy is still due after its save (one whose save failed for now is deferred to its retry, and no longer due),
- * or the next copy is due at the run's own time.
+ * [outboxWork]'s save of the Sent copies due now and wake-up for the next (#1974). True when the next copy is due
+ * at the run's own time, so the run must retry to come back for it.
  */
 private suspend fun saveDueCopies(
     copyAccounts: suspend () -> List<Long>,
@@ -293,24 +292,16 @@ private suspend fun saveDueCopies(
         try {
             save(account)
         } catch (_: SyncFailure) {
-            // Read again below.
+            // Left pending: its retry time gets a run below, or the next sync or send saves it.
         }
     }
-    // Still due: the save failed before it could defer the copy (the sign-in failed, say), so the run retries.
-    val stillDue =
-        accounts.isNotEmpty() &&
-            try {
-                copyAccounts().isNotEmpty()
-            } catch (_: OutboxFailure) {
-                false
-            }
     val next =
         try {
             nextCopyAt()
         } catch (_: OutboxFailure) {
             return false
-        } ?: return stillDue
+        } ?: return false
     if (next == ownAt) return true
     wakeAt(next)
-    return stillDue
+    return false
 }

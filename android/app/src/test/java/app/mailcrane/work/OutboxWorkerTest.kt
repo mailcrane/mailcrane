@@ -49,9 +49,7 @@ class OutboxWorkerTest {
         val sent = mutableListOf<Long>()
         var reads = 0
         var onSend: (Long) -> UInt = { 0u }
-        /** The accounts with a copy due; a save takes the account off, as the core saves or defers its copies. */
-        var due = listOf<Long>()
-        var copies: () -> List<Long> = { due }
+        var copies: () -> List<Long> = { emptyList() }
         val saved = mutableListOf<Long>()
         var next: () -> Long? = { null }
         var ownAt: Long? = null
@@ -64,10 +62,7 @@ class OutboxWorkerTest {
                     queued
                 },
                 copyAccounts = { copies() },
-                save = {
-                    saved += it
-                    due = due - it
-                },
+                save = { saved += it },
                 nextCopyAt = { next() },
                 wakeAt = { woken += it },
                 ownAt = ownAt,
@@ -168,7 +163,7 @@ class OutboxWorkerTest {
     @Test
     fun aRunWithNothingQueuedSavesTheCopiesDueOnce() =
         runBlocking {
-            val fake = Fake(emptyList()).apply { due = listOf(3L, 4L) }
+            val fake = Fake(emptyList()).apply { copies = { listOf(3L, 4L) } }
             assertEquals(success, fake.run())
             assertEquals(listOf(3L, 4L), fake.saved)
             assertEquals(emptyList<Long>(), fake.sent)
@@ -181,7 +176,7 @@ class OutboxWorkerTest {
     @Test
     fun aRunWithMailLeftStillSavesTheCopiesDue() =
         runBlocking {
-            val fake = Fake(listOf(1L)).apply { due = listOf(1L, 2L) }
+            val fake = Fake(listOf(1L)).apply { copies = { listOf(1L, 2L) } }
             fake.onSend = { 1u }
             assertEquals(retry, fake.run())
             assertEquals(listOf(1L, 2L), fake.saved)
@@ -220,23 +215,14 @@ class OutboxWorkerTest {
             assertEquals(emptyList<Long>(), fake.woken)
         }
 
-    /**
-     * #1974 review: after a save the next copy due later gets a run, and a copy still due (its save failed before
-     * deferring it) a run soon; none later, none still due, or a failed read, adds none.
-     */
+    /** #1974 review: after a save the next copy due later gets a run; none later, or a failed read, adds none. */
     @Test
     fun aSaveWakesForTheNextCopy() {
         val woken = mutableListOf<Long>()
-        var soon = 0
-        wakeForNextCopy({ false }, { 700L }, { soon++ }) { woken += it }
-        wakeForNextCopy({ false }, { null }, { soon++ }) { woken += it }
-        wakeForNextCopy({ throw OutboxFailure.Storage() }, { throw OutboxFailure.Storage() }, { soon++ }) {
-            woken += it
-        }
+        wakeForNextCopy({ 700L }) { woken += it }
+        wakeForNextCopy({ null }) { woken += it }
+        wakeForNextCopy({ throw OutboxFailure.Storage() }) { woken += it }
         assertEquals(listOf(700L), woken)
-        assertEquals(0, soon)
-        wakeForNextCopy({ true }, { null }, { soon++ }) { woken += it }
-        assertEquals(1, soon)
     }
 
     /** #1974 review: a [OutboxWorker.scheduleAt] run carries its time as a tag, for [outboxWork]'s `ownAt`. */
@@ -247,38 +233,20 @@ class OutboxWorkerTest {
         assertEquals(true, infos("outbox-at-$at").single().tags.contains("outbox-at:$at"))
     }
 
-    /** #1974: copies that can't be read leave them for the next sync; nothing is left to send. */
+    /** #1974: copies that can't be read, or a save that fails, leave them for the next sync; nothing is left to send. */
     @Test
-    fun copiesThatCantBeReadStillSucceed() =
+    fun aFailedCopySaveStillSucceeds() =
         runBlocking {
             val unread = outboxWork({ emptyList() }, { 0u }, { throw OutboxFailure.Storage() }, {})
             assertEquals(success, unread)
-        }
-
-    /**
-     * #1974 review: a save that fails before it can defer the copy (the sign-in failed, say) leaves it due, and the
-     * run retries for it; the other accounts' copies are still saved. A save that defers its copy (no longer due)
-     * lets the run succeed.
-     */
-    @Test
-    fun aCopyStillDueAfterItsSaveMakesTheRunRetry() =
-        runBlocking {
-            val fake = Fake(emptyList()).apply { due = listOf(1L, 2L) }
             val tried = mutableListOf<Long>()
-            val stuck =
-                outboxWork({ emptyList() }, { 0u }, { fake.due }) {
+            val failed =
+                outboxWork({ emptyList() }, { 0u }, { listOf(1L, 2L) }) {
                     tried += it
-                    if (it != 1L) fake.due = fake.due - it
+                    if (it == 1L) throw SyncFailure.Failed(SyncErrorKind.NETWORK)
                 }
-            assertEquals(retry, stuck)
+            assertEquals(success, failed)
             assertEquals(listOf(1L, 2L), tried)
-            val thrown =
-                outboxWork({ emptyList() }, { 0u }, { fake.due }) {
-                    throw SyncFailure.Failed(SyncErrorKind.NETWORK)
-                }
-            assertEquals(retry, thrown)
-            assertEquals(success, fake.run())
-            assertEquals(emptyList<Long>(), fake.due)
         }
 
     /**
