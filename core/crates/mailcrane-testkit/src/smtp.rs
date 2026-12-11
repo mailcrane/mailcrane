@@ -33,6 +33,10 @@ pub struct FakeSmtp {
     shutdown: Arc<RwLock<Option<JoinHandle<()>>>>,
     /// While set, connections are closed as soon as they arrive.
     down: Arc<std::sync::atomic::AtomicBool>,
+    /// The faults a new connection gets (#1940: [`FakeSmtp::set_faults`]).
+    faults: Arc<std::sync::Mutex<Vec<Fault>>>,
+    /// How many connections arrived, down or not.
+    connections: Arc<AtomicUsize>,
 }
 
 impl FakeSmtpBuilder {
@@ -73,10 +77,13 @@ impl FakeSmtpBuilder {
         let starttls_addr = plain_listener.addr();
         let sent = Arc::new(RwLock::new(Vec::new()));
         let sent_for_server = sent.clone();
-        let faults = Arc::new(self.faults);
+        let faults = Arc::new(std::sync::Mutex::new(self.faults));
+        let faults_for_server = faults.clone();
         let quirks = Arc::new(self.quirks);
         let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let down_for_server = down.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let connections_for_server = connections.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -86,12 +93,19 @@ impl FakeSmtpBuilder {
                 let Ok((stream, implicit_tls)) = accepted else {
                     break;
                 };
+                connections_for_server.fetch_add(1, Ordering::SeqCst);
                 if down_for_server.load(std::sync::atomic::Ordering::SeqCst) {
                     drop(stream);
                     continue;
                 }
                 let sent = sent_for_server.clone();
-                let faults = faults.clone();
+                // Each connection keeps the faults it started with.
+                let faults = Arc::new(
+                    faults_for_server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                );
                 let quirks = quirks.clone();
                 let tls_config = tls.config.clone();
                 tokio::spawn(async move {
@@ -107,6 +121,8 @@ impl FakeSmtpBuilder {
             sent,
             shutdown: Arc::new(RwLock::new(Some(handle))),
             down,
+            faults,
+            connections,
         })
     }
 }
@@ -135,6 +151,21 @@ impl FakeSmtp {
     /// back, on the same addresses.
     pub fn set_down(&self, down: bool) {
         self.down.store(down, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Replaces the faults for connections that arrive from now on; those
+    /// already open keep theirs.
+    pub fn set_faults(&self, faults: Vec<Fault>) {
+        *self
+            .faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = faults;
+    }
+
+    /// How many connections have arrived so far, including those closed at
+    /// once while the server was down.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     pub async fn sent(&self) -> Vec<SentMessage> {
@@ -355,6 +386,9 @@ async fn smtp_connection(
                     mail_params: Vec::new(),
                 });
                 recipients.clear();
+                if faults.contains(&Fault::DropAfterData) {
+                    return Ok(());
+                }
                 stream
                     .write_all(smtp_reply(
                         &faults,
@@ -525,6 +559,9 @@ async fn smtp_plain_stream(
                     mail_params: std::mem::take(mail_params),
                 });
                 recipients.clear();
+                if faults.contains(&Fault::DropAfterData) {
+                    return Ok(());
+                }
                 stream
                     .write_all(smtp_reply(
                         &faults,

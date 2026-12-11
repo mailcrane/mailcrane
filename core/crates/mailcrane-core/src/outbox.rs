@@ -20,12 +20,14 @@ mod save_sent;
 mod schedule;
 
 pub use save_sent::{save_sent_copies, SaveReport, SENT_FOLDER_NAME};
-pub use schedule::{decide_scheduled, reschedule, schedule, schedule_protected};
+pub use schedule::{
+    decide_scheduled, decide_scheduled_marking, reschedule, schedule, schedule_protected,
+};
 
 use mailcrane_imap::{SearchAnswer, Session};
 use mailcrane_store::{
     AccountId, DraftFields, DraftId, FolderRole, NewOutboxMessage, OutboxId, OutboxMessage,
-    OutboxState, Store, StoreError,
+    OutboxState, ScheduleMode, SignInScope, Store, StoreError,
 };
 
 use crate::compose::{
@@ -293,7 +295,12 @@ pub fn prepare(
             }
         }
     }
-    if !store.claim_outbox(id).map_err(storage)? {
+    // Only while due (#1970 review): a message moved to a later time since
+    // the pass read it isn't sent early. One still undecided (the pass's `decide_scheduled` failed, or
+    // it fell due just after) becomes the device's in the same write, so a
+    // row left `sending` and undecided is only ever a hand-over to the
+    // server, which recovery doesn't look for in Sent (#1940).
+    if !store.claim_due_outbox(id, now).map_err(storage)? {
         return Ok(None);
     }
     match send_settings(store, secrets, message.account_id, options) {
@@ -396,7 +403,14 @@ pub fn record(
                 };
                 store.set_sent_copy(id, copy)?;
             }
-            crate::contacts::record_sent(store, &message, now)?;
+            // Suggestions only: a failed count must not report the pass as
+            // failed and stop the account's other mail (#1940).
+            if crate::contacts::record_sent(store, &message, now).is_err() {
+                tracing::warn!(
+                    account = message.account_id.0,
+                    "couldn't count the recipients of a sent message"
+                );
+            }
             SendOutcome::Sent {
                 rejected: report.rejected,
             }
@@ -508,6 +522,11 @@ pub struct OutboxPending {
 /// (a send whose outcome couldn't be recorded, `NotPrepared::Unrecorded`)
 /// counts too, in [`OutboxPending::held`]: the sender runs recovery again
 /// whenever that isn't zero (#1947 review), so it is checked too.
+///
+/// A scheduled message whose hand-over to the server failed for now
+/// (undecided, with an error) also brings the next look to at most
+/// [`HOLD_RECHECK_SECS`] away, so it is asked again before its time
+/// (#1940 review).
 pub fn status(
     store: &Store,
     account: AccountId,
@@ -516,15 +535,33 @@ pub fn status(
 ) -> Result<OutboxPending, StoreError> {
     let mut queued = 0;
     let mut held = 0;
+    let mut hold_retry = false;
+    // Nothing is asked while signed out for sending (#766), so no quick
+    // look then (#1970 review).
+    let can_ask = !store.needs_sign_in_for(account, SignInScope::Sending)?;
     for message in store.list_outbox(account)? {
         match message.state {
-            OutboxState::Queued => queued += 1,
+            OutboxState::Queued => {
+                queued += 1;
+                // A hand-over that failed for now (#1940 review): asked
+                // again in a few minutes, not only at its time, when the
+                // device would take it.
+                hold_retry |= can_ask
+                    && message.schedule_mode == ScheduleMode::Pending
+                    && message.last_error.is_some()
+                    && message.not_before > now;
+            }
             OutboxState::Sending if !in_flight(message.id) => held += 1,
             _ => {}
         }
     }
     let next_queued = store.next_outbox_attempt(account)?;
     let next_attempt_at = match (next_queued, held > 0) {
+        (Some(at), true) => Some(at.min(now.saturating_add(HOLD_RECHECK_SECS))),
+        (None, true) => Some(now.saturating_add(HOLD_RECHECK_SECS)),
+        (at, false) => at,
+    };
+    let next_attempt_at = match (next_attempt_at, hold_retry) {
         (Some(at), true) => Some(at.min(now.saturating_add(HOLD_RECHECK_SECS))),
         (None, true) => Some(now.saturating_add(HOLD_RECHECK_SECS)),
         (at, false) => at,
@@ -599,6 +636,44 @@ pub async fn recover_interrupted(
     recover_interrupted_except(store, session, account, now, &|_| false).await
 }
 
+/// A message left `sending` that was being handed to the server: claimed
+/// undecided (only `decide_scheduled` does that) for a time still ahead (a
+/// hold is only ever tried for one). One past its time was a device send,
+/// such as one the previous version claimed undecided after a failed
+/// probe, and is looked for in Sent as any other (#1970 review). A hold
+/// cut off and found only after its time is looked for too: not there, it
+/// is sent again, the same outcome.
+fn is_hand_over(message: &OutboxMessage, now: i64) -> bool {
+    message.schedule_mode == ScheduleMode::Pending && message.not_before > now
+}
+
+/// The local part of recovery (#1940): a hand-over to the server cut off
+/// by the app stopping. Only `decide_scheduled` claims an undecided
+/// message, so one left `sending` and undecided was being handed to the
+/// server. Sent can't tell (a held message isn't there before its time),
+/// and holding it again could leave the server two copies, so the device
+/// sends it at its time: at most one extra copy, never a lost one. Needs no
+/// server, so the FFI runs it even when IMAP can't be reached (#1940
+/// review); [`recover_interrupted_except`] runs it too. Returns how many it
+/// gave to the device.
+pub fn recover_interrupted_holds(
+    store: &Store,
+    account: AccountId,
+    now: i64,
+    in_flight: &dyn Fn(OutboxId) -> bool,
+) -> Result<usize, StoreError> {
+    let mut moved = 0;
+    for message in store.interrupted_outbox(account)? {
+        if !is_hand_over(&message, now) || in_flight(message.id) {
+            continue;
+        }
+        if store.requeue_for_device(message.id, message.not_before)? {
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
 /// [`recover_interrupted`], leaving alone the messages `in_flight` says are
 /// being sent right now by this process (#1932): they are `sending`
 /// because a send claimed them, not because one stopped, and queueing one
@@ -614,7 +689,12 @@ pub async fn recover_interrupted_except(
 ) -> Result<usize, crate::sync::SyncError> {
     use mailcrane_imap::ChangeError;
 
-    let interrupted = store.interrupted_outbox(account)?;
+    recover_interrupted_holds(store, account, now, in_flight)?;
+    let interrupted: Vec<_> = store
+        .interrupted_outbox(account)?
+        .into_iter()
+        .filter(|m| !is_hand_over(m, now))
+        .collect();
     if !interrupted.iter().any(|m| !in_flight(m.id)) {
         return Ok(0);
     }
@@ -674,7 +754,13 @@ pub async fn recover_interrupted_except(
             // list was read, refused recipients and Sent copy included.
             SearchAnswer::Hits(uids) if !uids.is_empty() => {
                 if store.recovered_sent(message.id, now)? {
-                    crate::contacts::record_sent(store, &message, now)?;
+                    // Suggestions only, as in `record` (#1940).
+                    if crate::contacts::record_sent(store, &message, now).is_err() {
+                        tracing::warn!(
+                            account = account.0,
+                            "couldn't count the recipients of a recovered message"
+                        );
+                    }
                     found += 1;
                 }
             }

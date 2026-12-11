@@ -10,6 +10,7 @@ import app.mailcrane.core.OutboxEntryState
 import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.core.ScheduledBy
 import app.mailcrane.core.SendResult
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UndoSendOutcome
@@ -428,5 +429,14 @@ class OutboxViewModelTest {
             outboxStatus(entry(1, OutboxEntryState.QUEUED, "timeout", 1u)),
         )
         assertEquals(app.mailcrane.R.string.outbox_not_saved, outboxStatus(entry(1, OutboxEntryState.NOT_SAVED)))
+        // #1940: a hand-over to the server that failed for now keeps its error code but stays undecided, to be
+        // asked again: it reads as "checking", not as an error or a retry.
+        assertEquals(
+            app.mailcrane.R.string.outbox_scheduled_undecided,
+            outboxStatus(
+                entry(1, OutboxEntryState.QUEUED, "refused_temporary", sendAt = 1_800_003_600)
+                    .copy(scheduledBy = ScheduledBy.UNDECIDED),
+            ),
+        )
     }
 }

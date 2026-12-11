@@ -129,6 +129,10 @@ pub enum Fault {
     DropMidResponse,
     /// SMTP only: close the connection right after `354`, before the message ends.
     DropMidData,
+    /// SMTP only: read the whole message, record it as received, then close
+    /// the connection without the reply, as if the `250` after the end of
+    /// DATA were lost (#1940).
+    DropAfterData,
     /// SMTP only: answer `RCPT TO` for exactly this address with `550`.
     RejectRecipient(String),
     Delay(Duration),

@@ -9,7 +9,8 @@ use mailcrane_core::outbox::*;
 use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity};
 use mailcrane_store::{
-    AccountId, NewAccount, OutboxId, OutboxMessage, OutboxState, Security, SentCopy, Store,
+    AccountId, NewAccount, OutboxId, OutboxMessage, OutboxState, ScheduleMode, Security, SentCopy,
+    Store,
 };
 use mailcrane_testkit::{FakeImap, FakeSmtp, Fault, MemorySecretStore, Quirk};
 use std::time::Duration;
@@ -1516,4 +1517,534 @@ async fn a_sent_message_whose_copy_failed_comes_back_sent_and_is_not_sent_again(
     assert_eq!(state(&s, id), before);
     send_due_at(&s, NOW + 3_600).await;
     assert_eq!(s.smtp.sent().await.len(), 1, "sent once, before the delete");
+}
+
+// ---- Scheduled send: decide_scheduled's edge cases (#1940)
+
+/// A [`setup_full`] with a fake that offers `FUTURERELEASE` (up to a week).
+async fn holding(faults: &[Fault]) -> Setup {
+    setup_full(
+        faults,
+        &[Quirk::FutureRelease],
+        Store::open_in_memory().expect("store"),
+    )
+    .await
+}
+
+async fn decide_at(s: &Setup, now: i64) {
+    decide_scheduled(&s.store, &s.secrets, s.account, &options(s), now)
+        .await
+        .expect("decide");
+}
+
+fn mode_of(s: &Setup, id: OutboxId) -> (OutboxState, ScheduleMode, i64) {
+    let m = state(s, id);
+    (m.state, m.schedule_mode, m.not_before)
+}
+
+#[tokio::test]
+async fn a_temporary_hold_failure_leaves_it_undecided_and_the_device_sends_it_at_its_time() {
+    let s = holding(&[Fault::TempFailure]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    let report = send_due_at(&s, NOW).await;
+    assert!(s.smtp.sent().await.is_empty());
+    // The next pass, that asks again, comes within minutes, not at its
+    // time, when the device would take it (#1940 review). `send_due` adds
+    // the seconds the pass took, so a range (#1970 review).
+    let next = report.next_attempt_at.expect("a next pass");
+    assert!(
+        (NOW + HOLD_RECHECK_SECS..=NOW + HOLD_RECHECK_SECS + 30).contains(&next),
+        "{next}"
+    );
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode, m.next_attempt_at, m.attempts),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 3_600, 0),
+        "a 4xx may pass: asked again next pass"
+    );
+    assert_eq!(m.last_error.as_deref(), Some("refused_temporary"));
+    // At its time the device sends it, once, with no HOLDUNTIL.
+    s.smtp.set_faults(Vec::new());
+    assert_eq!(send_due_at(&s, NOW + 3_600).await.sent, 1);
+    let sent = s.smtp.sent().await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].mail_params.is_empty());
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Device);
+}
+
+#[tokio::test]
+async fn a_second_temporary_hold_failure_gives_it_to_the_device() {
+    let s = holding(&[Fault::TempFailure]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Pending);
+    decide_at(&s, NOW + 60).await;
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode, m.next_attempt_at),
+        (OutboxState::Queued, ScheduleMode::Device, NOW + 3_600)
+    );
+    decide_at(&s, NOW + 120).await;
+    assert!(s.smtp.sent().await.is_empty(), "not handed over again");
+}
+
+#[tokio::test]
+async fn locked_secure_storage_leaves_it_undecided_but_no_password_gives_it_to_the_device() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    s.secrets
+        .fail_with(Some(mailcrane_core::secrets::SecretError::Unavailable));
+    decide_at(&s, NOW).await;
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 3_600)
+    );
+    s.secrets.fail_with(None);
+    s.secrets
+        .delete(&SecretKey::account_password(s.account.0))
+        .expect("deleted");
+    decide_at(&s, NOW).await;
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Device, NOW + 3_600)
+    );
+    assert_eq!(s.smtp.connections(), 0);
+}
+
+#[tokio::test]
+async fn a_move_during_the_probe_is_held_at_its_new_time_never_the_old_one() {
+    // Every connection waits a little before its greeting, so the probe is
+    // still open when the message is moved.
+    let s = holding(&[Fault::Delay(Duration::from_millis(500))]).await;
+    let id = schedule(&s.store, &draft(&s, "Move me"), NOW + 3_600, NOW).expect("scheduled");
+    let mover = async {
+        while s.smtp.connections() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        reschedule(&s.store, id, NOW + 7_200).expect("moved");
+    };
+    let opts = options(&s);
+    let (decided, ()) = tokio::join!(
+        decide_scheduled(&s.store, &s.secrets, s.account, &opts, NOW),
+        mover
+    );
+    decided.expect("decide");
+    assert!(s.smtp.sent().await.is_empty(), "not held for the old time");
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 7_200)
+    );
+    decide_at(&s, NOW).await;
+    let sent = s.smtp.sent().await;
+    assert_eq!(sent.len(), 1);
+    // 1_800_007_200 is 2027-01-15T10:00:00Z (RFC 4865 §3: RFC 3339, UTC).
+    assert_eq!(sent[0].mail_params, ["HOLDUNTIL=2027-01-15T10:00:00Z"]);
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Server);
+}
+
+/// A store in a file, and a way to break its contacts table.
+fn file_store(dir: &tempfile::TempDir) -> Store {
+    Store::open(dir.path().join("m.db")).expect("store")
+}
+
+fn break_contacts(dir: &tempfile::TempDir) {
+    let db = rusqlite::Connection::open(dir.path().join("m.db")).expect("db");
+    db.execute_batch("DROP TABLE correspondents")
+        .expect("dropped");
+}
+
+#[tokio::test]
+async fn a_held_message_stays_listed_when_its_recipients_cant_be_counted() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = setup_full(&[], &[Quirk::FutureRelease], file_store(&dir)).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    break_contacts(&dir);
+    decide_at(&s, NOW).await;
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode),
+        (OutboxState::Sent, ScheduleMode::Server)
+    );
+    assert!(
+        s.store
+            .list_outbox(s.account)
+            .expect("list")
+            .iter()
+            .any(|m| m.id == id),
+        "still listed as held by the server"
+    );
+}
+
+#[tokio::test]
+async fn a_sent_message_counts_as_sent_when_its_recipients_cant_be_counted() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = setup_with(&[], file_store(&dir)).await;
+    let id = enqueue(&s.store, &draft(&s, "Now"), 0, NOW).expect("queued");
+    break_contacts(&dir);
+    let report = send_due(&s.store, &s.secrets, s.account, &options(&s), NOW)
+        .await
+        .expect("the pass goes on");
+    assert_eq!(report.sent, 1);
+    assert_eq!(state(&s, id).state, OutboxState::Sent);
+}
+
+#[tokio::test]
+async fn an_interrupted_send_found_in_sent_counts_as_sent_when_its_recipients_cant_be_counted() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = setup_with(&[], file_store(&dir)).await;
+    let id = enqueue(&s.store, &draft(&s, "Crash"), 0, NOW).expect("queued");
+    s.store
+        .set_outbox_state(id, OutboxState::Sending)
+        .expect("state");
+    let imap = imap_with_sent(Some(&state(&s, id).message_id_header)).await;
+    break_contacts(&dir);
+    assert_eq!(recover(&s, &imap).await, 1);
+    assert_eq!(state(&s, id).state, OutboxState::Sent);
+}
+
+#[tokio::test]
+async fn a_held_message_s_sent_copy_waits_for_its_time() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Server);
+    let due = |at| {
+        s.store
+            .pending_sent_copies(s.account, at)
+            .expect("read")
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        due(NOW).is_empty(),
+        "not in Sent before the server sends it"
+    );
+    assert!(due(NOW + 3_599).is_empty());
+    assert_eq!(due(NOW + 3_600), [id]);
+    // Still a copy to save, for whatever counts work left.
+    assert_eq!(
+        s.store.count_pending_sent_copies(s.account).expect("count"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_lost_reply_after_a_hold_hands_it_over_once_more() {
+    // The server got the message but the 250 never arrived: the device
+    // can't tell, so it is handed over again, accepting at most one extra
+    // copy (#1940 spec, "an uncertain hold is sent again, at most once
+    // more"; RFC 1047).
+    let s = holding(&[Fault::DropAfterData]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(s.smtp.sent().await.len(), 1, "the server has it");
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 3_600)
+    );
+    s.smtp.set_faults(Vec::new());
+    decide_at(&s, NOW + 60).await;
+    let sent = s.smtp.sent().await;
+    assert_eq!(sent.len(), 2);
+    let header = state(&s, id).message_id_header.to_ascii_lowercase();
+    for m in &sent {
+        assert_eq!(m.mail_params, ["HOLDUNTIL=2027-01-15T09:00:00Z"]);
+        assert!(String::from_utf8_lossy(&m.data)
+            .to_ascii_lowercase()
+            .contains(&header));
+    }
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Sent, ScheduleMode::Server, NOW + 3_600)
+    );
+    send_due_at(&s, NOW + 3_600).await;
+    assert_eq!(s.smtp.sent().await.len(), 2, "never sent by the device too");
+}
+
+#[tokio::test]
+async fn replies_lost_every_time_end_with_the_device_sending_it() {
+    let s = holding(&[Fault::DropAfterData]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    decide_at(&s, NOW + 60).await;
+    decide_at(&s, NOW + 120).await;
+    assert_eq!(s.smtp.sent().await.len(), 2, "two hand-overs, never more");
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Device);
+    s.smtp.set_faults(Vec::new());
+    assert_eq!(send_due_at(&s, NOW + 3_600).await.sent, 1);
+    let sent = s.smtp.sent().await;
+    assert_eq!(sent.len(), 3, "at most three copies in all");
+    assert!(sent[2].mail_params.is_empty());
+}
+
+#[tokio::test]
+async fn a_hold_cut_off_by_the_app_stopping_goes_to_the_device_without_a_sent_search() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    // The app stopped mid-hold: claimed for the hand-over, still undecided.
+    assert!(s.store.claim_scheduled(id, NOW + 3_600).expect("claim"));
+    let imap = imap_with_sent(None).await;
+    assert_eq!(recover(&s, &imap).await, 0);
+    assert!(
+        !imap
+            .received_commands()
+            .await
+            .iter()
+            .any(|c| c.to_ascii_uppercase().contains("SEARCH")),
+        "a held message is never in Sent before its time: not searched for"
+    );
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode, m.next_attempt_at),
+        (OutboxState::Queued, ScheduleMode::Device, NOW + 3_600)
+    );
+    assert_eq!(send_due_at(&s, NOW).await.sent, 0);
+    assert!(s.smtp.sent().await.is_empty(), "never held a second time");
+    assert_eq!(send_due_at(&s, NOW + 3_600).await.sent, 1);
+    let sent = s.smtp.sent().await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].mail_params.is_empty());
+}
+
+#[tokio::test]
+async fn no_probe_when_every_undecided_message_is_already_due() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Late"), NOW + 60, NOW).expect("scheduled");
+    decide_at(&s, NOW + 60).await;
+    assert_eq!(s.smtp.connections(), 0, "the server isn't asked");
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Device, NOW + 60)
+    );
+}
+
+#[tokio::test]
+async fn signed_out_for_sending_the_server_is_never_asked() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    s.store
+        .set_sign_in_needed(
+            s.account,
+            mailcrane_store::SignInScope::Sending,
+            mailcrane_store::SignInMethod::Password,
+            NOW,
+        )
+        .expect("signed out");
+    decide_at(&s, NOW).await;
+    assert_eq!(s.smtp.connections(), 0, "no login with a refused password");
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 3_600)
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_login_on_a_hold_signs_out_and_stops_the_pass() {
+    let s = holding(&[Fault::RejectLogin]).await;
+    let first = schedule(&s.store, &draft(&s, "One"), NOW + 3_600, NOW).expect("scheduled");
+    let second = schedule(&s.store, &draft(&s, "Two"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    // The probe, then one hand-over: no login for the second message.
+    assert_eq!(s.smtp.connections(), 2);
+    assert!(s
+        .store
+        .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+        .expect("read"));
+    for id in [first, second] {
+        assert_eq!(
+            mode_of(&s, id),
+            (OutboxState::Queued, ScheduleMode::Pending, NOW + 3_600)
+        );
+    }
+    decide_at(&s, NOW + 60).await;
+    assert_eq!(s.smtp.connections(), 2, "signed out: not asked again");
+}
+
+/// What the `mark` guard saw of the message, when taken and when dropped.
+struct Seen<'a> {
+    store: &'a Store,
+    id: OutboxId,
+    log: &'a std::sync::Mutex<Vec<(OutboxState, ScheduleMode)>>,
+}
+
+impl Seen<'_> {
+    fn note(&self) {
+        let m = self
+            .store
+            .get_outbox(self.id)
+            .expect("read")
+            .expect("there");
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((m.state, m.schedule_mode));
+    }
+}
+
+impl Drop for Seen<'_> {
+    fn drop(&mut self) {
+        self.note();
+    }
+}
+
+#[tokio::test]
+async fn a_hand_over_is_marked_from_before_its_claim_until_it_is_recorded() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    let log = std::sync::Mutex::new(Vec::new());
+    decide_scheduled_marking(
+        &s.store,
+        &s.secrets,
+        s.account,
+        &options(&s),
+        NOW,
+        &|marked| {
+            assert_eq!(marked, id);
+            let seen = Seen {
+                store: &s.store,
+                id: marked,
+                log: &log,
+            };
+            seen.note();
+            seen
+        },
+    )
+    .await
+    .expect("decide");
+    assert_eq!(
+        log.into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        [
+            (OutboxState::Queued, ScheduleMode::Pending),
+            (OutboxState::Sent, ScheduleMode::Server)
+        ],
+        "recovery never sees it `sending` unmarked"
+    );
+}
+
+/// #1940 review: an OAuth account whose refresh token is gone is signed out,
+/// like a 535 on a hand-over: recorded, and its scheduled messages wait,
+/// undecided, for the user to sign in again, never given to the device.
+#[tokio::test]
+async fn an_oauth_account_signed_out_keeps_its_scheduled_messages_undecided() {
+    let s = holding(&[]).await;
+    s.store
+        .set_oauth_provider(s.account, Some("google"))
+        .expect("provider");
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 3_600)
+    );
+    assert!(s
+        .store
+        .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+        .expect("read"));
+    assert_eq!(s.smtp.connections(), 0, "never asked");
+}
+
+/// #1940 review: a due message still undecided when the device claims it
+/// (the pass's decide step failed, or it fell due just after) is the
+/// device's from the claim, so recovery would look for it in Sent rather
+/// than take it for a hand-over.
+#[tokio::test]
+async fn a_due_undecided_message_is_the_device_s_once_claimed() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Due"), NOW + 60, NOW).expect("scheduled");
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Pending);
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW + 60);
+    assert!(matches!(prepared, Ok(Some(_))));
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode),
+        (OutboxState::Sending, ScheduleMode::Device)
+    );
+}
+
+/// #1970 self-review: a message moved to a later time after the due pass
+/// read it isn't claimed or sent early, though `prepare` reads it again.
+#[tokio::test]
+async fn a_message_not_yet_due_is_not_claimed() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW + 60);
+    assert!(matches!(prepared, Ok(None)));
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode),
+        (OutboxState::Queued, ScheduleMode::Pending)
+    );
+}
+
+/// #1940 review: a hand-over cut off by the app stopping goes to the
+/// device without any server, so it isn't stuck when IMAP can't be reached.
+#[tokio::test]
+async fn a_cut_off_hold_goes_to_the_device_without_imap() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    let busy = schedule(&s.store, &draft(&s, "Busy"), NOW + 3_600, NOW).expect("scheduled");
+    assert!(s.store.claim_scheduled(id, NOW + 3_600).expect("claim"));
+    assert!(s.store.claim_scheduled(busy, NOW + 3_600).expect("claim"));
+    let moved =
+        recover_interrupted_holds(&s.store, s.account, NOW + 100, &|m| m == busy).expect("recover");
+    assert_eq!(moved, 1);
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode, m.next_attempt_at),
+        (OutboxState::Queued, ScheduleMode::Device, NOW + 3_600)
+    );
+    assert_eq!(
+        mode_of(&s, busy),
+        (OutboxState::Sending, ScheduleMode::Pending, NOW + 3_600),
+        "one being handed over is left alone"
+    );
+}
+
+/// #1970 review: a device send the previous version cut off. It claimed a
+/// due message still undecided (its probe had failed), so the row is left
+/// `sending` and undecided, past its time. That is no hand-over (a hold is
+/// only ever tried for a time still ahead): it is looked for in Sent, and
+/// found there it isn't sent again.
+#[tokio::test]
+async fn an_undecided_send_cut_off_after_its_time_is_looked_for_in_sent() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Old build"), NOW + 60, NOW).expect("scheduled");
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Pending);
+    // As main's `prepare` left it: claimed by the due loop, still undecided.
+    s.store
+        .set_outbox_state(id, OutboxState::Sending)
+        .expect("state");
+    let message_id = state(&s, id).message_id_header;
+    let imap = imap_with_sent(Some(&message_id)).await;
+    assert_eq!(
+        recover_interrupted_holds(&s.store, s.account, NOW + 100, &|_| false).expect("holds"),
+        0,
+        "not a hand-over"
+    );
+    assert_eq!(recover(&s, &imap).await, 1, "found in Sent");
+    assert_eq!(state(&s, id).state, OutboxState::Sent);
+    send_due_at(&s, NOW + 200).await;
+    assert!(s.smtp.sent().await.is_empty(), "not sent again");
+}
+
+/// #1970 review: a message whose hand-over failed once doesn't keep the
+/// sender waking every few minutes while the account is signed out for
+/// sending: nothing can be asked until the user signs in again.
+#[tokio::test]
+async fn no_quick_recheck_while_signed_out_for_sending() {
+    let s = holding(&[Fault::TempFailure]).await;
+    schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    s.store
+        .set_sign_in_needed(
+            s.account,
+            mailcrane_store::SignInScope::Sending,
+            mailcrane_store::SignInMethod::Password,
+            NOW,
+        )
+        .expect("sign out");
+    let pending = status(&s.store, s.account, NOW, &|_| false).expect("status");
+    assert_eq!(pending.next_attempt_at, Some(NOW + 3_600));
 }
