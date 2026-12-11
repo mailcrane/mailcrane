@@ -482,7 +482,13 @@ $verb = $args[-1]
 if ($args[-2] -ne 'qa-host') { 'unknown host'; exit 255 }
 $now = if (Test-Path -LiteralPath $vm) { (Get-Content -Raw -LiteralPath $vm).Trim() } else { 'stopped' }
 switch ($verb) {
-    'status' { "status: $now" }
+    'status' {
+        # FAKE_STATUS_FAILS=n: the first n status calls fail, as an ssh timeout does.
+        $cnt = Join-Path $env:FAKE_DIR 'status-count.txt'
+        $done = if (Test-Path -LiteralPath $cnt) { [int](Get-Content -Raw -LiteralPath $cnt) } else { 0 }
+        if ($done -lt [int]$env:FAKE_STATUS_FAILS) { Set-Content -LiteralPath $cnt -Value ($done + 1); exit 255 }
+        "status: $now"
+    }
     'start' { if ($env:FAKE_VM_NOSTART -ne '1') { Set-Content -LiteralPath $vm -Value 'running' } }
     'stop' { Set-Content -LiteralPath $vm -Value 'stopped' }
     default { exit 1 }
@@ -512,7 +518,9 @@ function Set-RestoreEnv {
     $env:EMU_CONFIG = $cfgVm
     $env:EMU_FREE_MB = '4096'
     $env:EMU_WAIT_SECONDS = '20'
-    foreach ($n in 'FAKE_VM_NOSTART', 'FAKE_TUNNEL_FAIL') { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue }
+    $env:DEV_SYNC_SEAT = 'mailbot.qa'
+    Remove-Item -Force -LiteralPath (Join-Path $dir 'status-count.txt') -ErrorAction SilentlyContinue
+    foreach ($n in 'FAKE_VM_NOSTART', 'FAKE_TUNNEL_FAIL', 'FAKE_STATUS_FAILS') { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue }
 }
 function Get-TunnelRecord { if (Test-Path -LiteralPath $tunnelFile) { return (Get-Content -Raw -LiteralPath $tunnelFile | ConvertFrom-Json) } }
 function Stop-TestTunnel {
@@ -613,6 +621,7 @@ try {
 $env:FAKE_KERNEL = '0'
 $r = Run @('restore')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'is not an emulator' -and -not (Test-TestPort)) 'restore to a device that is not an emulator: exit 1, no dev-mail'
+Check (-not (Test-PortAt $tunnelPort) -and -not (Test-Path -LiteralPath $tunnelFile)) 'a restore that fails after opening the tunnel closes it again'
 Set-RestoreEnv
 
 # A local entry, or no ssh config: refused before any ssh.
@@ -651,8 +660,55 @@ try {
     CheckRun $r ($r.Code -eq 1 -and $r.Out -match "port $tunnelPort still listens" -and -not ($r.Out -match 'shut down:') -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'shutdown with a hand-opened tunnel: VM stopped, exit 1, port reported'
     Check (Test-PortAt $tunnelPort) 'the hand-opened listener is left alone'
 } finally { $l.Stop() }
+
+# Only the QA seat: a dev seat's restore and shutdown, and either with -Emulator, do nothing.
+Set-RestoreEnv
+foreach ($seat in 'mailbot.dev1', 'dev3', '') {
+    if ($seat) { $env:DEV_SYNC_SEAT = $seat } else { Remove-Item Env:\DEV_SYNC_SEAT -ErrorAction SilentlyContinue }
+    foreach ($v in 'restore', 'shutdown') {
+        $r = Run @($v)
+        CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'QA seat only' -and -not $r.Log -and -not (Test-PortAt $tunnelPort)) "$v as seat '$seat': refused, nothing run"
+    }
+}
+Set-RestoreEnv
+foreach ($v in 'restore', 'shutdown') {
+    $r = Run @($v, '-Emulator', 'vm1')
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no -Emulator' -and -not $r.Log) "$v with -Emulator: refused, nothing run"
+}
+
+# One failed `status` (an ssh timeout) is not a stopped VM: retried, and a running VM and its tunnel are left alone.
+Set-RestoreEnv
+Set-Content -LiteralPath $vmFile -Value 'running'
+$r = Run @('restore', '-NoDevMail')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'tunnel: open on') 'status test: a first restore brings the tunnel up'
+$first = Get-TunnelRecord
+$starts = (Get-TunnelStarts).Count
+$env:FAKE_STATUS_FAILS = '1'
+Remove-Item -Force -LiteralPath (Join-Path $dir 'status-count.txt') -ErrorAction SilentlyContinue
+$r = Run @('restore', '-NoDevMail')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'vm: already running' -and -not ((Get-SshCalls $r) -contains 'start')) 'a failed first status is retried: no start sent'
+Check ((Get-TunnelRecord).pid -eq $first.pid -and (Get-TunnelStarts).Count -eq $starts -and (Test-PortAt $tunnelPort)) 'a failed first status leaves the working tunnel alone'
+# Every status fails: nothing is touched, exit 1.
+$env:FAKE_STATUS_FAILS = '99'
+Remove-Item -Force -LiteralPath (Join-Path $dir 'status-count.txt') -ErrorAction SilentlyContinue
+$r = Run @('restore', '-NoDevMail')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't read the VM's state" -and -not ((Get-SshCalls $r) -contains 'start') -and (Get-TunnelRecord).pid -eq $first.pid -and (Test-PortAt $tunnelPort)) 'a status that never answers: exit 1, no start, tunnel untouched'
+Set-RestoreEnv
+
+# shutdown leaves a dev seat's dev-mail running; the tunnel and VM still go.
+$r = Run @('restore', '-NoDevMail')
+$env:DEV_SYNC_SEAT = 'mailbot.dev1'
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and (Test-TestPort)) 'dev seat test: a dev seat starts dev-mail'
+$env:DEV_SYNC_SEAT = 'mailbot.qa'
+$r = Run @('shutdown')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'started by mailbot\.dev1, not QA: left running' -and (Get-SshCalls $r) -contains 'stop') "shutdown leaves another seat's dev-mail running"
+Check ((Test-TestPort) -and @(Get-Keepers).Count -ge 1 -and -not (Test-PortAt $tunnelPort) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') "the dev seat's dev-mail is still up; tunnel closed, VM stopped"
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0) 'the dev seat stops its own dev-mail'
+for ($i = 0; $i -lt 20 -and (Test-TestPort); $i++) { Start-Sleep -Milliseconds 250 }
 Set-TestEnv
-foreach ($n in 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB') { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue }
+foreach ($n in 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'DEV_SYNC_SEAT', 'FAKE_STATUS_FAILS') { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue }
 
 # Clean up anything left running.
 Stop-TestTunnel

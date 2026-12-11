@@ -60,6 +60,10 @@ without a prompt. Safe to run twice: each part that is already up is left alone.
 - Under 2 GB of available memory (the floor of #1971) it restarts nothing and exits 3: wait, post the
   reason in qa, and run it again.
 - A second restore or shutdown while one runs exits 2 at once, doing nothing.
+- QA's seat only (DEV_SYNC_SEAT qa or mailbot.qa), and no -Emulator: any other seat exits 1, doing nothing.
+- A VM state that can't be read (3 tries of `status`) exits 1 and touches nothing. A restore that fails
+  after opening the tunnel closes it again. shutdown stops only a dev-mail that QA's seat started, and
+  stops the VM even when the tunnel won't close (then exits 1).
 - The VM: `ssh -F <config> qa-host status`, and `start` unless it says running, then status until it does
   (up to 5 minutes). The config is %LOCALAPPDATA%\mailcrane\qa-ssh.conf, the maintainer's: it names the key,
   and the host's key runs only start, stop and status.
@@ -121,7 +125,14 @@ $DebugAppId = 'app.mailcrane.debug'
 $Ports = 'IMAP 1993/1143, SMTP 1465/1587, JMAP 1443'
 
 # Not Write-Error: under 'Stop' it throws instead of exiting 1.
-function Exit-Refused([string] $Why) { [Console]::Error.WriteLine("emu: $Why"); exit 1 }
+# $script:onRefuse: a cleanup restore sets once it has opened something, run once before the exit.
+function Exit-Refused([string] $Why) {
+    [Console]::Error.WriteLine("emu: $Why")
+    $hook = $script:onRefuse
+    $script:onRefuse = $null
+    if ($hook) { & $hook }
+    exit 1
+}
 
 # The test overrides count only with EMU_TEST=1, and say so (#1950): otherwise a seat could point the
 # script at another adb, config or device.
@@ -615,6 +626,15 @@ function Get-VmState {
     if ($stopped -and -not $running) { return 'stopped' }
     return 'unknown'
 }
+# Get-VmState, read again while it says 'unknown' (one ssh timeout under memory pressure is not a stopped VM).
+function Get-VmStateRetry {
+    for ($i = 0; $i -lt 3; $i++) {
+        $v = Get-VmState
+        if ($v -ne 'unknown') { return $v }
+        if ($i -lt 2) { Start-Sleep -Milliseconds $pollMs }
+    }
+    return 'unknown'
+}
 function Wait-VmState([string] $Want, [int] $Seconds) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
@@ -630,12 +650,16 @@ function Read-TunnelState {
 }
 # Stops the recorded tunnel, only if its pid, start time and command line (ssh) still match, and its
 # children (a test's ssh is a .cmd). A pid Windows gave to another process is never touched.
-function Stop-Tunnel {
+function Stop-Tunnel([switch] $Soft) {
     $t = Read-TunnelState
-    if (-not $t) { return }
+    if (-not $t) { return $true }
     $ours = Test-Recorded $t.pid $t.start '*ssh*'
     # WMI didn't answer: the record is kept, so a retry can still stop that process (the dev-mail rule).
-    if ($ours -eq 'unknown') { Exit-Refused "can't tell whether the recorded tunnel (pid $($t.pid)) still runs (WMI didn't answer); the record is kept. Try again." }
+    if ($ours -eq 'unknown') {
+        $why = "can't tell whether the recorded tunnel (pid $($t.pid)) still runs (WMI didn't answer); the record is kept. Try again."
+        if ($Soft) { [Console]::Error.WriteLine("emu: $why"); return $false }
+        Exit-Refused $why
+    }
     if ($ours -eq 'yes') {
         $old = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -646,10 +670,15 @@ function Stop-Tunnel {
             if ((Test-Recorded $t.pid $t.start '*ssh*') -eq 'no') { $gone = $true; break }
             Start-Sleep -Milliseconds 250
         }
-        if (-not $gone) { Exit-Refused "the tunnel (pid $($t.pid)) didn't stop; the record is kept. Try again." }
-        Write-Output "emu: tunnel: stopped (pid $($t.pid))."
+        if (-not $gone) {
+            $why = "the tunnel (pid $($t.pid)) didn't stop; the record is kept. Try again."
+            if ($Soft) { [Console]::Error.WriteLine("emu: $why"); return $false }
+            Exit-Refused $why
+        }
+        Write-Host "emu: tunnel: stopped (pid $($t.pid))."
     }
     Remove-Item -Force -LiteralPath $tunnelPath -ErrorAction SilentlyContinue
+    return $true
 }
 # Opens the tunnel and waits for its local port, retrying while the VM's sshd comes up: its pid once the port
 # listens, or $null. Prints nothing (the caller does), so the pid is its only output.
@@ -668,6 +697,11 @@ function Start-Tunnel([int] $Port, [int] $Seconds) {
             Start-Sleep -Milliseconds 500
         }
         if ($up) { return $p.Id }
+        # ssh exited at once (ExitOnForwardFailure) because something took the port after the check: say so now.
+        if ($p.HasExited -and (Test-PortOpen $Port)) {
+            Stop-Tunnel | Out-Null
+            Exit-Refused "port $Port is in use: something else took it while the tunnel was starting. Close that process and run restore again."
+        }
         Stop-Tunnel | Out-Null
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -708,6 +742,13 @@ function Enter-RestoreLock {
 
 # The remote VM entry and the ssh config, or exit 1 before anything runs.
 function Resolve-VmEntry {
+    # QA's seat only (#2011): a dev seat's restore would start the VM outside rule 12, and its shutdown would
+    # stop the VM and tunnel under a QA session. The seat is the one start-fleet sets in DEV_SYNC_SEAT.
+    if ($env:DEV_SYNC_SEAT -notmatch '^(mailbot\.)?qa$') {
+        Exit-Refused "restore and shutdown are for the QA seat only (DEV_SYNC_SEAT is '$($env:DEV_SYNC_SEAT)'). Nothing was done."
+    }
+    # The ssh aliases and the tunnel record are one VM's, not per entry.
+    if ($Emulator) { Exit-Refused 'restore and shutdown take no -Emulator: they act on the one remote VM.' }
     $entry = Resolve-Emulator
     if ($entry.local -eq $true) { Exit-Refused "'$($entry.name)' is a local emulator: restore and shutdown are for the remote VM (start a local one inside heavy.ps1)." }
     if ($entry.host -and $entry.host -notin @('127.0.0.1', 'localhost')) { Exit-Refused "'$($entry.name)' isn't reached through the tunnel (host $($entry.host)): restore and shutdown are for the tunnelled VM." }
@@ -727,8 +768,9 @@ function Invoke-Restore {
         exit 3
     }
     # 1. The VM.
-    $vm = Get-VmState
+    $vm = Get-VmStateRetry
     $vmStarted = $false
+    if ($vm -eq 'unknown') { Exit-Refused "can't read the VM's state (qa-host status failed or was unclear, 3 tries); nothing was touched. Run restore again." }
     if ($vm -eq 'running') { Write-Output 'emu: vm: already running.' }
     else {
         $r = Invoke-Ssh @($VmHostAlias, 'start')
@@ -747,22 +789,25 @@ function Invoke-Restore {
     $fresh = $false
     if ($ours -and -not $vmStarted -and (Test-PortOpen $tport)) { Write-Output "emu: tunnel: already open on 127.0.0.1:$tport (pid $($t.pid))." }
     else {
-        if ($ours) { Stop-Tunnel }
+        if ($ours) { $null = Stop-Tunnel }
         if (Test-PortOpen $tport) { Exit-Refused "port $tport listens, but not through a tunnel this script opened. Close that process (or the tunnel you opened by hand) and run restore again." }
         Open-Tunnel $tport
         $fresh = $true
+        $script:onRefuse = { $null = Stop-Tunnel -Soft; Write-Output "emu: restore failed after opening the tunnel: it was closed again; the VM $(if ($vmStarted) { 'was started by this run and is left running' } else { 'was already running' })." }
     }
     # 3. The device: adb answers through the tunnel. A tunnel left from before the VM restarted can hold
     # the port with nothing behind it, so an old one is replaced once.
     if (-not (Wait-Device $serial $deviceWait)) {
         if ($fresh) { Exit-Refused "$serial didn't come up as an adb device within $deviceWait s." }
         Write-Output "emu: $serial doesn't answer through the old tunnel; opening a new one."
-        Stop-Tunnel
+        $null = Stop-Tunnel
         Open-Tunnel $tport
+        $script:onRefuse = { $null = Stop-Tunnel -Soft; Write-Output "emu: restore failed after opening the tunnel: it was closed again; the VM $(if ($vmStarted) { 'was started by this run and is left running' } else { 'was already running' })." }
         if (-not (Wait-Device $serial $deviceWait)) { Exit-Refused "$serial didn't come up as an adb device within $deviceWait s." }
     }
     $null = Assert-Emulator $entry
     Write-Output "emu: device: $serial is up and is an emulator."
+    $script:onRefuse = $null
     # 4. dev-mail, through its own verb (one keeper, the device check, its own lock).
     if (-not $NoDevMail) {
         $dmArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, 'dev-mail', 'start', '-Emulator', $entry.name)
@@ -782,22 +827,34 @@ function Invoke-Shutdown {
     $entry = Resolve-VmEntry
     $serial = Get-Serial $entry
     Enter-RestoreLock
-    # dev-mail first, through its own verb (restore started it): its keeper and server would otherwise
-    # outlive the session and hold the memory the floor protects.
-    & $psExeForHeavy -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath dev-mail stop -Emulator $entry.name
-    $dmFailed = $LASTEXITCODE -ne 0
+    # dev-mail first, through its own verb, but only one QA (or restore) started: a dev seat's keeper is
+    # still serving that seat's test. Its keeper and server would otherwise outlive the session and hold the
+    # memory the floor protects.
+    $st = Read-State
+    $dmSkipped = $null
+    $dmFailed = $false
+    if ($st -and $st.seat -and "$($st.seat)" -notmatch '^(mailbot\.)?qa$' -and (Test-Keeper $st) -ne 'no') {
+        $dmSkipped = "$($st.seat)"
+        Write-Output "emu: dev-mail was started by $dmSkipped, not QA: left running."
+    } else {
+        & $psExeForHeavy -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath dev-mail stop -Emulator $entry.name
+        $dmFailed = $LASTEXITCODE -ne 0
+    }
     Invoke-Native $adbExe @('disconnect', $serial) | Out-Null
-    Stop-Tunnel
+    # A tunnel that won't stop doesn't keep the VM up overnight: note it, stop the VM, exit 1 at the end.
+    $tunnelOk = Stop-Tunnel -Soft
     $tport = [int]$entry.port
     $portOpen = Test-PortOpen $tport
-    $vm = Get-VmState
+    $vm = Get-VmStateRetry
     if ($vm -ne 'stopped') {
         $r = Invoke-Ssh @($VmHostAlias, 'stop')
         if (-not (Wait-VmState 'stopped' $vmWait)) { Exit-Refused "the VM didn't report stopped within $vmWait s (stop exit $($r.Code): $($r.Out)). Check it again." }
     }
+    if (-not $tunnelOk) { Exit-Refused 'the VM is stopped, but the tunnel was not closed (above). Try shutdown again.' }
     if ($portOpen) { Exit-Refused "the VM is stopped, but port $tport still listens: not a tunnel this script opened (one opened by hand?). Close it yourself." }
     if ($dmFailed) { Exit-Refused 'the VM is stopped and the tunnel closed, but dev-mail did not stop (above).' }
-    Write-Output 'emu: shut down: dev-mail stopped, adb disconnected, tunnel closed, VM stopped.'
+    $dmNote = if ($dmSkipped) { "dev-mail left running (started by $dmSkipped)" } else { 'dev-mail stopped' }
+    Write-Output "emu: shut down: $dmNote, adb disconnected, tunnel closed, VM stopped."
     exit 0
 }
 
