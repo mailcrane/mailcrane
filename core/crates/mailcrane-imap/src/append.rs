@@ -2,7 +2,7 @@
 //! and sent copies.
 
 use crate::command::Arg;
-use crate::parser::{Code, StatusKind, Untagged};
+use crate::parser::{Code, StatusKind};
 use crate::session::Session;
 use crate::store_cmds::ChangeError;
 
@@ -104,7 +104,8 @@ impl Session {
 
     /// `UID SEARCH HEADER Message-ID <id>` in the selected folder (RFC 9051
     /// §6.4.4): the UIDs of messages with that Message-ID, ascending. `id`
-    /// is without angle brackets.
+    /// is without angle brackets. An answer with neither `* SEARCH` nor
+    /// `* ESEARCH` is a transient [`ChangeError::Refused`] (#1753).
     pub async fn uid_search_message_id(&mut self, id: &str) -> Result<Vec<u32>, ChangeError> {
         self.uid_search_message_id_in(id, false).await
     }
@@ -131,15 +132,12 @@ impl Session {
         if done.status != StatusKind::Ok {
             return Err(ChangeError::Refused { transient: false });
         }
-        let mut uids: Vec<u32> = done
-            .untagged
-            .iter()
-            .filter_map(|u| match u {
-                Untagged::Search(list) => Some(list.iter().copied()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753). With
+        // neither, what the folder holds is unknown, not empty: a caller
+        // that appends what it didn't find would make a copy.
+        let Some(mut uids) = done.search_hits() else {
+            return Err(ChangeError::Refused { transient: true });
+        };
         uids.sort_unstable();
         uids.dedup();
         Ok(uids)

@@ -157,6 +157,19 @@ pub enum Untagged {
     Expunge(u32),
     /// `* SEARCH ...` (RFC 9051 §7.3.2): UIDs or sequence numbers.
     Search(Vec<u32>),
+    /// `* ESEARCH [(TAG "<tag>")] [UID] [ALL <set>] ..` (RFC 9051 §7.3.4,
+    /// RFC 4731 §3.1): how an IMAP4rev2 server answers `SEARCH` (#1753).
+    /// `all` holds the `ALL` set as inclusive ranges `(low, high)` with
+    /// `low <= high`, empty when the server sent none (nothing matched).
+    /// `MIN`, `MAX`, `COUNT` and extension data are read past. One that
+    /// can't be read is [`Untagged::Other`].
+    Esearch {
+        /// The tag of the command this answers, from `(TAG ..)`.
+        tag: Option<String>,
+        /// Whether the numbers are UIDs (`UID`), not sequence numbers.
+        uid: bool,
+        all: Vec<(u32, u32)>,
+    },
     /// `* VANISHED [(EARLIER)] <uids>` (RFC 7162 §3.2.10): UIDs that were
     /// expunged, as inclusive ranges `(low, high)` with `low <= high`. Kept
     /// as ranges so a hostile `1:4294967295` costs nothing.
@@ -554,6 +567,8 @@ impl Cursor<'_> {
             }
             // RFC 9051 §7.3.2
             "SEARCH" => self.search_response(),
+            // RFC 9051 §7.3.4
+            "ESEARCH" => Ok(self.esearch_response()),
             // RFC 7162 §3.2.10
             "VANISHED" => self.vanished_response(),
             // RFC 2342 §5

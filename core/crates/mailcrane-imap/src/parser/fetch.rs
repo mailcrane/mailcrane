@@ -661,6 +661,81 @@ impl Cursor<'_> {
         self.crlf()?;
         Ok(Untagged::Search(uids))
     }
+
+    /// `* ESEARCH ..` after the keyword (RFC 9051 §7.3.4 and §9,
+    /// `esearch-response`; RFC 4731 §3.1). Never an error (#1753): an answer
+    /// that can't be read is [`Untagged::Other`], so the command's other
+    /// responses still count, and the caller sees no answer rather than an
+    /// empty one.
+    pub(super) fn esearch_response(&mut self) -> Untagged {
+        self.esearch_items().unwrap_or_else(|| {
+            self.skip_to_end();
+            Untagged::Other {
+                name: "ESEARCH".into(),
+            }
+        })
+    }
+
+    /// Spaces, at least one. Some servers send more than one.
+    fn spaces(&mut self) -> bool {
+        !self.take_while(|b| b == b' ').is_empty()
+    }
+
+    fn esearch_items(&mut self) -> Option<Untagged> {
+        let mut tag = None;
+        let mut spaced = self.spaces();
+        // `search-correlator = SP "(" "TAG" SP tag-string ")"`.
+        if spaced && self.eat(b'(') {
+            if !self.atom().ok()?.eq_ignore_ascii_case("TAG") || !self.spaces() {
+                return None;
+            }
+            let value = self.astring().ok()?;
+            tag = Some(String::from_utf8(value).ok()?);
+            self.expect(b')').ok()?;
+            spaced = self.spaces();
+        }
+        let mut uid = false;
+        let mut all = Vec::new();
+        let mut first = true;
+        while !self.at_eol() {
+            if !spaced {
+                return None;
+            }
+            let name = self.atom().ok()?.to_ascii_uppercase();
+            if first && name == "UID" {
+                uid = true;
+                first = false;
+                spaced = self.spaces();
+                continue;
+            }
+            first = false;
+            if !self.spaces() {
+                return None;
+            }
+            match name.as_str() {
+                // A set of UIDs that exist: `*` (the highest in use) has no
+                // place in it, and `parse_uid_ranges` refuses it.
+                "ALL" => {
+                    let set =
+                        self.take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b',' | b'*'));
+                    all = parse_uid_ranges(set)?;
+                }
+                // Read past, whatever they hold.
+                "MIN" | "MAX" | "COUNT" => {
+                    self.take_while(|b| b.is_ascii_digit());
+                }
+                // RFC 4466 `search-ret-data-ext`: a value of any shape, so
+                // nothing after it can be told apart. What came before stands.
+                _ => {
+                    self.skip_to_end();
+                    return Some(Untagged::Esearch { tag, uid, all });
+                }
+            }
+            spaced = self.spaces();
+        }
+        self.crlf().ok()?;
+        Some(Untagged::Esearch { tag, uid, all })
+    }
 }
 
 impl Cursor<'_> {

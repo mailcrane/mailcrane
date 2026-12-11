@@ -539,6 +539,44 @@ fn search_lists_uids() {
 }
 
 #[test]
+fn esearch_answer_is_read_with_its_tag() {
+    // RFC 9051 §7.3.4, the example in #1753.
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A0005\") UID ALL 1:20,25\r\n"),
+        Untagged::Esearch {
+            tag: Some("A0005".into()),
+            uid: true,
+            all: vec![(1, 20), (25, 25)],
+        }
+    );
+    // Nothing matched: no ALL (RFC 9051 §6.4.4).
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A7\") UID\r\n"),
+        Untagged::Esearch {
+            tag: Some("A7".into()),
+            uid: true,
+            all: Vec::new(),
+        }
+    );
+    // MIN, MAX and COUNT are read past, in any order.
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A8\") UID MIN 3 ALL 3,9:10 COUNT 3 MAX 10\r\n"),
+        Untagged::Esearch {
+            tag: Some("A8".into()),
+            uid: true,
+            all: vec![(3, 3), (9, 10)],
+        }
+    );
+    // `*` has no place in a set of UIDs that exist.
+    assert_eq!(
+        fetch("* ESEARCH (TAG \"A9\") UID ALL 1:*\r\n"),
+        Untagged::Other {
+            name: "ESEARCH".into()
+        }
+    );
+}
+
+#[test]
 fn modseq_is_read_from_fetch() {
     // RFC 7162 §3.1.4.1
     let Untagged::Fetch(d) = fetch("* 4 FETCH (UID 12 FLAGS (\\Seen) MODSEQ (624140003))\r\n")
@@ -783,6 +821,28 @@ fn encode(r: &Response) -> Vec<u8> {
                     out.extend_from_slice(b"SEARCH");
                     for uid in uids {
                         out.extend_from_slice(format!(" {uid}").as_bytes());
+                    }
+                }
+                Untagged::Esearch { tag, uid, all } => {
+                    out.extend_from_slice(b"ESEARCH");
+                    if let Some(tag) = tag {
+                        out.extend_from_slice(format!(" (TAG \"{tag}\")").as_bytes());
+                    }
+                    if *uid {
+                        out.extend_from_slice(b" UID");
+                    }
+                    if !all.is_empty() {
+                        let set: Vec<String> = all
+                            .iter()
+                            .map(|(a, b)| {
+                                if a == b {
+                                    a.to_string()
+                                } else {
+                                    format!("{a}:{b}")
+                                }
+                            })
+                            .collect();
+                        out.extend_from_slice(format!(" ALL {}", set.join(",")).as_bytes());
                     }
                 }
                 Untagged::Vanished { earlier, uids } => {

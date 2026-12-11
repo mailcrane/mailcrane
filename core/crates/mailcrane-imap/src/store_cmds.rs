@@ -291,6 +291,7 @@ mod tests {
     fn done(status: StatusKind, code: Option<&str>) -> Done {
         Done {
             untagged: Vec::new(),
+            tag: String::new(),
             status,
             text: RespText {
                 code: code.map(|name| Code::Other {
