@@ -270,9 +270,36 @@ function Format-OwnerReport([string] $Edition, [datetime] $Since, [datetime] $At
 # $Max characters (Discord's limit is 2,000). It breaks between blocks (blank-line groups: a heading stays with its
 # lines); a block longer than $Max breaks between lines, never leaving a lone **heading** at the end of a message,
 # and a single line longer than $Max is cut. Returns the messages, and the data comment on its own for #1069.
+# Discord shows HTML as literal text, so the Discord text has none: the lead's `<!-- LEAD: ... -->` placeholders become
+# `[LEAD: ... (at most N characters)]` fill-ins, and the GitHub-only `<details>` list of merged changes leaves the
+# messages and comes back as Merged (for the lead, who needs it to write the users' part; not posted). The split
+# measures each fill-in at its budget N, not at the placeholder's own length, so a message whose fill-ins are all
+# filled up to their budgets is still at most $Max characters. A fill-in longer than its budget can overflow.
+$OwnerLeadBudgets = [ordered]@{ headline = 400; what = 120; open = 300; users = 600; problems = 500; next = 400 }
 function Split-OwnerReport($Lines, [int] $Max = 2000) {
     $data = @($Lines | Where-Object { "$_" -match '^<!-- report-data: ' })
-    $body = @($Lines | Where-Object { "$_" -notmatch '^<!-- report-data: ' })
+    $merged = [System.Collections.Generic.List[string]]::new()
+    $body = [System.Collections.Generic.List[string]]::new()
+    $inDetails = $false
+    foreach ($l in @($Lines | Where-Object { "$_" -notmatch '^<!-- report-data: ' })) {
+        if ("$l" -match '^<details>') { $inDetails = $true; continue }
+        if ("$l" -match '^</details>') { $inDetails = $false; continue }
+        if ($inDetails) { if ("$l".Trim() -ne '') { $merged.Add("$l") }; continue }
+        $body.Add("$l")
+    }
+    # Fill-ins: measured as a run of one private-use character per budget character, put back after the split.
+    $fills = @{}
+    $body = @($body | ForEach-Object {
+        [regex]::Replace("$_", '<!-- LEAD: (.*?) -->', {
+            param($m)
+            $text = $m.Groups[1].Value
+            $kind = ($text -split '[ :(]')[0]
+            $budget = if ($OwnerLeadBudgets.Contains($kind)) { [int]$OwnerLeadBudgets[$kind] } else { 300 }
+            $mark = [string][char](0xE000 + $fills.Count)
+            $fills[$mark] = "[LEAD: $text, at most $budget characters]"
+            $mark * $budget
+        })
+    })
     $blocks = [System.Collections.Generic.List[string[]]]::new()
     $cur = [System.Collections.Generic.List[string]]::new()
     foreach ($l in $body) {
@@ -317,5 +344,6 @@ function Split-OwnerReport($Lines, [int] $Max = 2000) {
         else { $parts.Add($msg); $msg = $pc }
     }
     if ($msg -ne '') { $parts.Add($msg) }
-    return [pscustomobject]@{ Parts = $parts.ToArray(); Data = ($data -join "`n") }
+    $final = @($parts | ForEach-Object { $t = $_; foreach ($k in $fills.Keys) { $t = [regex]::Replace($t, "$([regex]::Escape($k))+", { param($m) $fills[$k] }) }; $t })
+    return [pscustomobject]@{ Parts = $final; Data = ($data -join "`n"); Merged = ($merged -join "`n") }
 }

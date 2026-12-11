@@ -184,6 +184,20 @@ Check (@($one.Parts).Count -eq 1 -and $one.Data -eq '') "#1271: a short report i
 $cut = Split-OwnerReport @('z' * 4500) 2000
 Check (@($cut.Parts).Count -eq 3 -and @($cut.Parts | Where-Object { $_.Length -gt 2000 }).Count -eq 0) "#1271: one line longer than the limit is cut"
 
+# #1271: no HTML reaches Discord; placeholders become fill-ins measured at their budgets; the merged list is set apart.
+$htmlIn = @('**Title**', '', '<!-- LEAD: headline (at most 3 lines) -->', '', '**Needs you**', '1. **A** (#1). <!-- LEAD: what it takes -->', '<!-- LEAD: open decision cards from Synapse -->', '',
+    '**What changed for users**', '<!-- LEAD: users (x) -->', '<details><summary>Merged in this window, for the lead</summary>', '', '- #5 Thing', '</details>', '', '**Next up**', '<!-- LEAD: next up (x) -->', '', $dataLine)
+$h = Split-OwnerReport $htmlIn 2000
+$hText = $h.Parts -join "`n"
+Check ($hText -notmatch '<details|</details|<summary|<!--') "#1271: the Discord text has no HTML tag or comment"
+Check ($hText -match '\[LEAD: headline \(at most 3 lines\), at most 400 characters\]' -and $hText -match '1\. \*\*A\*\* \(#1\)\. \[LEAD: what it takes, at most 120 characters\]') "#1271: a placeholder becomes a [LEAD: ...] fill-in with its budget"
+Check ($h.Merged -eq '- #5 Thing' -and $hText -notmatch '#5 Thing') "#1271: the merged list is set apart, not in the messages"
+# Fill-ins sized at their budgets: a message packed to the brim around them still fits once they are filled.
+$packed = @('**Title**', '') + @(1..30 | ForEach-Object { "p$_ " + ('q' * 40) }) + @('', '<!-- LEAD: problems (x) -->', '', '<!-- LEAD: next up (x) -->', '', '<!-- LEAD: users (x) -->')
+$pk = Split-OwnerReport $packed 2000
+$filled = @($pk.Parts | ForEach-Object { [regex]::Replace($_, '\[LEAD: [^\]]*?at most (\d+) characters\]', { param($m) 'x' * [int]$m.Groups[1].Value }) })
+Check (@($filled | Where-Object { $_.Length -gt 2000 }).Count -eq 0 -and @($pk.Parts).Count -ge 2) "#1271: fill-ins filled to their budgets keep every message at most 2,000 characters ($(@($filled | ForEach-Object { $_.Length }) -join ', '))"
+
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0
