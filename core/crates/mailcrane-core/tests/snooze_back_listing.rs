@@ -71,9 +71,10 @@ async fn sync_all(imap: &FakeImap, store: &Store, account: AccountId) {
     let mut session = connect(imap).await;
     let listed = session.list_folders().await.expect("list");
     let ids = save_folders(store, account, &listed).expect("save");
+    let quiet = Changed::default();
     for id in ids {
         let mut syncer =
-            FolderSyncer::new(store, &mut session, &Changed::default(), account, SyncConfig::default());
+            FolderSyncer::new(store, &mut session, &quiet, account, SyncConfig::default());
         syncer.sync_folder(id).await.expect("sync");
     }
     session.logout().await;

@@ -218,6 +218,19 @@ fn a_jmap_wake_queues_the_move_back_and_drops_the_snooze() -> R {
     // Taken once.
     assert!(f.store.take_due_snoozes(WAKE + 60)?.is_empty());
     assert_eq!(f.store.pending_ops(f.account)?.len(), 2);
+    // A second move or a delete of it from the Inbox would cross the queued
+    // move back: refused, nothing queued.
+    let message = [OpMessage { message_id: m, uid: 7 }];
+    for (kind, dest) in [(OpKind::Move, Some(inbox)), (OpKind::Expunge, None)] {
+        assert!(
+            matches!(
+                f.store.queue_op(f.account, kind, f.snoozed, dest, &message, WAKE + 61),
+                Err(StoreError::Waking)
+            ),
+            "{kind:?} is refused"
+        );
+    }
+    assert_eq!(f.store.pending_ops(f.account)?.len(), 2);
     Ok(())
 }
 
@@ -313,6 +326,42 @@ fn a_jmap_unsnooze_queues_the_move_back_without_marking_unread() -> R {
     let listed = f.store.list_messages(inbox, 10, 0)?;
     assert_eq!(ids(&listed), [m]);
     assert!(listed[0].details.flags.seen, "an unsnooze doesn't mark it unread");
+    Ok(())
+}
+
+/// #1918, same root cause: on JMAP a snooze made from Snoozed stays
+/// `to_snooze` until its wake (no replay moves it). "Bring back now" queues
+/// the move back the same way. One made from the Inbox (its row hidden
+/// there) is just shown again, with nothing queued.
+#[test]
+fn a_jmap_unsnooze_before_the_wake_brings_it_back_from_snoozed() -> R {
+    let f = fixture(Kind::Jmap, true)?;
+    let inbox = f.inbox.ok_or("inbox")?;
+    let m = row(&f.store, f.snoozed, 7, true)?;
+    snooze_in_snoozed(&f, m, None)?;
+    assert!(f.store.request_unsnooze(f.account, HEADER, WAKE - 3000)?);
+    assert_eq!(snoozes(&f)?, 0);
+    assert_eq!(ops(&f)?, [(OpKind::Move, f.snoozed, Some(inbox))]);
+    assert_eq!(ids(&f.store.list_messages(inbox, 10, 0)?), [m]);
+
+    let g = fixture(Kind::Jmap, true)?;
+    let g_inbox = g.inbox.ok_or("inbox")?;
+    let local = row(&g.store, g_inbox, 8, true)?;
+    g.store
+        .snooze_message(&NewSnooze {
+            account_id: g.account,
+            message_id_header: HEADER.into(),
+            original_folder_id: Some(g_inbox),
+            hide_message: Some(local),
+            snapshot_from: Some(local),
+            wake_at: WAKE,
+        })?
+        .ok_or("snooze refused")?;
+    assert!(hidden(&g, local)?);
+    assert!(g.store.request_unsnooze(g.account, HEADER, WAKE - 3000)?);
+    assert_eq!(snoozes(&g)?, 0);
+    assert!(ops(&g)?.is_empty());
+    assert!(!hidden(&g, local)?);
     Ok(())
 }
 

@@ -1115,10 +1115,13 @@ impl Store {
         let Some((id, state, local, step)) = existing else {
             return Ok(false);
         };
-        if state != "to_snooze" && !has_replay(&tx, account)? {
+        if (state != "to_snooze" || local.is_none()) && !has_replay(&tx, account)? {
             // No sync will move it back (JMAP, local-only, #1918): the move
             // is queued now, with no "mark unread", and the snooze dropped
-            // first (a queued move of a waking message is refused).
+            // first (a queued move of a waking message is refused). That
+            // includes a `to_snooze` row snoozed from Snoozed (no hidden
+            // local row), which on such an account stays `to_snooze` until
+            // its wake.
             let dest = wake_destination(&tx, SnoozeId(id))?;
             tx.execute("DELETE FROM snoozes WHERE id = ?1", params![id])?;
             move_back_on_device(&tx, account, message_id_header, dest, false, now)?;

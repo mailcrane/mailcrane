@@ -305,43 +305,60 @@ fn pages_mixing_woken_and_normal_rows_have_no_duplicates_or_gaps() -> R {
     Ok(())
 }
 
-/// #1840 criterion 6: a move or delete of the woken row from the list it
-/// shows in is refused while the wake is pending (the wake moves it), and
-/// nothing changes. A flag change is still taken, and read since, it shows
-/// read and stops counting.
+/// #1840 criterion 6, folded into the wake: a flag change on the woken row
+/// is taken (read since, it shows read and stops counting). A move or
+/// delete of it from the list it shows in is queued as for any message; the
+/// destination stops listing it, and the wake stays at step 0, where
+/// `sync_snoozes` waits for the queued action and then finds Snoozed empty
+/// (#459). Nothing is refused, so nothing stays locked (G6).
 #[test]
-fn a_move_of_the_woken_row_is_refused_and_a_flag_change_is_taken() -> R {
+fn a_user_action_on_the_woken_row_replaces_the_wake() -> R {
     let f = fixture()?;
-    let woken = snoozed_on_server(&f, f.account, f.inbox, f.snoozed, HEADER, 7, WAKE - 60, None)?;
-    f.store.take_due_snoozes(WAKE)?;
-    let message = [OpMessage {
-        message_id: woken,
-        uid: 7,
-    }];
-    for (kind, dest) in [
-        (OpKind::Move, Some(f.work)),
-        (OpKind::Expunge, None),
-    ] {
-        assert!(
-            matches!(
-                f.store
-                    .queue_op(f.account, kind, f.snoozed, dest, &message, WAKE + 1),
-                Err(StoreError::Waking)
-            ),
-            "{kind:?} is refused"
-        );
-    }
-    assert_eq!(f.store.count_pending_ops(f.account)?, 0);
-    assert_eq!(ids(&f.store.list_messages(f.inbox, 10, 0)?), [woken]);
+    let moved = snoozed_on_server(&f, f.account, f.inbox, f.snoozed, HEADER, 7, WAKE - 60, None)?;
+    let deleted = snoozed_on_server(
+        &f,
+        f.account,
+        f.inbox,
+        f.snoozed,
+        "<tea@example.org>",
+        8,
+        WAKE - 120,
+        None,
+    )?;
+    assert_eq!(f.store.take_due_snoozes(WAKE)?.len(), 2);
+    let one = |id: MessageId, uid: u32| [OpMessage { message_id: id, uid }];
 
     f.store
-        .queue_op(f.account, OpKind::MarkRead, f.snoozed, None, &message, WAKE + 1)?
+        .queue_op(f.account, OpKind::MarkRead, f.snoozed, None, &one(moved, 7), WAKE + 1)?
         .ok_or("mark read queued")?;
     let inbox = f.store.list_messages(f.inbox, 10, 0)?;
-    assert_eq!(ids(&inbox), [woken]);
+    assert_eq!(ids(&inbox), [moved, deleted]);
     assert!(inbox[0].details.flags.seen, "read since the wake");
+    assert!(!inbox[1].details.flags.seen);
+    assert_eq!(f.store.count_unread(f.inbox)?, 1);
+    assert_eq!(f.store.count_unified_unread()?, 1);
+
+    f.store
+        .queue_op(f.account, OpKind::Move, f.snoozed, Some(f.work), &one(moved, 7), WAKE + 2)?
+        .ok_or("move queued")?;
+    f.store
+        .queue_op(f.account, OpKind::Expunge, f.snoozed, None, &one(deleted, 8), WAKE + 2)?
+        .ok_or("delete queued")?;
+    assert!(f.store.list_messages(f.inbox, 10, 0)?.is_empty());
+    assert!(f.store.list_unified_inbox(10, 0)?.is_empty());
     assert_eq!(f.store.count_unread(f.inbox)?, 0);
     assert_eq!(f.store.count_unified_unread()?, 0);
+    let left: Vec<(SnoozeState, u8)> = f
+        .store
+        .list_snoozes(Some(f.account))?
+        .into_iter()
+        .map(|s| (s.state, s.step))
+        .collect();
+    assert_eq!(
+        left,
+        [(SnoozeState::ToWake, 0), (SnoozeState::ToWake, 0)],
+        "the wakes wait for the queued actions"
+    );
     Ok(())
 }
 

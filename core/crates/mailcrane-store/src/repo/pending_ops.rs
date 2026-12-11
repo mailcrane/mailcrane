@@ -211,12 +211,13 @@ pub struct QueuedOps {
 /// can still be moved. The apps ask the same question to disable those
 /// actions (#504). Snoozed is matched by `snoozed_folder_sql!`, mailcrane-core's rule (#653).
 ///
-/// Before the move back starts (step 0), the copy in Snoozed is locked too
-/// (#1840): it is the row the wake's destination lists until the move lands
-/// (`woken_rows`), and a move of it queued from that list would compete with
-/// the wake's own. So is a copy in Snoozed that a queued move is taking out
-/// of it, which the destination also lists (a wake on an account with no
-/// snooze replay, #1918): a second move of it would cross the first.
+/// Before the move back starts (step 0) the copy in Snoozed, which the
+/// wake's destination lists until then (`woken_rows`, #1840), is not
+/// locked: a move or delete of it is queued, the wake waits for it and then
+/// finds Snoozed empty (#459), so the user's action replaces the wake.
+/// On an account with no snooze replay (#1918), a copy in Snoozed that a
+/// queued move is taking out of it is locked: the destination lists it, and
+/// a second move of it would cross the first.
 fn waking_copy(
     conn: &rusqlite::Connection,
     message: MessageId,
@@ -228,15 +229,18 @@ fn waking_copy(
              ON msg.message_id_header = s.message_id_header \
              JOIN folders f ON f.id = msg.folder_id \
              WHERE msg.id = ?1 AND s.account_id = ?2 AND f.account_id = ?2 \
-             AND s.state = 'to_wake' AND ((s.step > 0 AND f.id = ",
+             AND s.state = 'to_wake' AND s.step > 0 AND (f.id = ",
             wake_destination_sql!(),
-            ") OR ",
+            " OR ",
             snoozed_folder_sql!(),
             ")) OR EXISTS (SELECT 1 FROM messages msg \
              JOIN folders f ON f.id = msg.folder_id \
+             JOIN accounts a ON a.id = f.account_id \
              JOIN pending_op_messages pm ON pm.message_id = msg.id AND pm.uid = msg.uid \
              JOIN pending_ops o ON o.id = pm.op_id AND o.folder_id = msg.folder_id \
-             WHERE msg.id = ?1 AND f.account_id = ?2 AND o.kind = 'move' AND ",
+             WHERE msg.id = ?1 AND f.account_id = ?2 AND o.kind = 'move' AND NOT ",
+            snooze_replay_sql!("a"),
+            " AND ",
             snoozed_folder_sql!(),
             ")"
         ),
