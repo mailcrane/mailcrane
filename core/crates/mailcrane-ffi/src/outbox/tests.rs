@@ -702,3 +702,163 @@ async fn a_database_error_while_deciding_still_sends_the_other_mail() {
         (ScheduleMode::Pending, OutboxState::Queued)
     );
 }
+
+/// Queues a message and leaves it `sending`, as a send this process isn't
+/// running left it (a stopped app, or one held by recovery, #1924).
+fn left_sending(s: &Setup, subject: &str) -> OutboxId {
+    let id = enqueue_draft(&s.db_path, draft(s, subject)).expect("queued");
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_outbox_state(id, OutboxState::Sending)
+        .expect("state");
+    id
+}
+
+/// Whether this process marks nothing of `s`'s database as being sent.
+fn nothing_in_flight(s: &Setup) -> bool {
+    let scope = Store::scope_of(&s.db_path);
+    in_flight_set().iter().all(|(other, _)| *other != scope)
+}
+
+/// #1932: a message held `sending` (the Sent search got no answer, #1924)
+/// keeps the background sender looping: it is counted as left, and the
+/// sender looks again in [`outbox::HOLD_RECHECK_SECS`], so recovery checks
+/// it again in minutes. Before the fix only queued mail counted, the status
+/// said nothing was left, and the sender stopped.
+#[tokio::test]
+async fn a_held_send_keeps_the_sender_looping() {
+    let s = setup(&[]).await;
+    let held = left_sending(&s, "Held");
+    let before = now();
+    let status = send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    let after = now();
+    assert_eq!(status.remaining, 1);
+    let at = status.next_attempt_at.expect("a time to look again");
+    assert!(
+        (before + outbox::HOLD_RECHECK_SECS..=after + outbox::HOLD_RECHECK_SECS).contains(&at),
+        "{at} not {} from now",
+        outbox::HOLD_RECHECK_SECS
+    );
+    assert_eq!(stored(&s, held.0).state, OutboxState::Sending);
+    assert!(s.smtp.sent().await.is_empty(), "the held message isn't sent");
+
+    // Queued mail due sooner: its time comes first.
+    let queued = enqueue_draft(&s.db_path, draft(&s, "Soon")).expect("queued");
+    let soon = now() + 60;
+    Store::open(&s.db_path)
+        .expect("store")
+        .outbox_retry_at(queued, 1, soon, "network")
+        .expect("retry");
+    let status = send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert_eq!(status.remaining, 2);
+    assert_eq!(status.next_attempt_at, Some(soon));
+}
+
+/// #1932: a message this process is sending right now is neither counted
+/// as left nor touched by recovery, though it is `sending` and not in Sent:
+/// recovery queueing it again would send it twice. Here recovery has nothing
+/// else to check, so it doesn't even connect. Before the fix it connected
+/// (and, with a server, queued the message again).
+#[test]
+fn recovery_skips_a_message_being_sent() {
+    struct Quiet;
+    impl crate::sync::CoreEventListener for Quiet {
+        fn on_event(&self, _: crate::sync::CoreEvent) {}
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let s = runtime.block_on(setup(&[]));
+    let id = left_sending(&s, "Going out");
+    let mark = InFlight::mark(&Store::scope_of(&s.db_path), id);
+
+    let pending = status_of(&s);
+    assert_eq!(pending.remaining, 0);
+    assert_eq!(pending.next_attempt_at, None);
+    let engine = SyncEngine::new(s.db_path.clone(), std::sync::Arc::new(Quiet));
+    assert_eq!(engine.recover_outbox(s.account), Ok(0));
+    assert_eq!(stored(&s, id.0).state, OutboxState::Sending);
+
+    // Once its send is over, it is a message left `sending` like any other.
+    drop(mark);
+    assert_eq!(
+        status_of(&s).remaining,
+        1,
+        "counted again once nothing sends it"
+    );
+}
+
+fn status_of(s: &Setup) -> OutboxStatus {
+    status(&s.db_path, AccountId(s.account)).expect("status")
+}
+
+/// #1932: the in-flight mark goes on every way out of both send paths:
+/// sent, queued for later, refused for good, and failed before the send
+/// (no password). A mark left behind would hide the message from recovery
+/// for the life of the process.
+#[tokio::test]
+async fn the_in_flight_mark_is_cleared_on_every_path() {
+    // Sent, from compose and from the background sender.
+    let s = setup(&[]).await;
+    send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "Sent"), &options(&s))
+        .await
+        .expect("sent");
+    assert!(nothing_in_flight(&s), "compose: sent");
+    enqueue_draft(&s.db_path, draft(&s, "Sent later")).expect("queued");
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "sender: sent");
+    assert_eq!(s.smtp.sent().await.len(), 2);
+
+    // Queued for later: the server is down.
+    s.smtp.set_down(true);
+    let result = send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "Down"), &options(&s))
+        .await
+        .expect("queued");
+    assert!(result.queued);
+    assert!(nothing_in_flight(&s), "compose: queued");
+    let store = Store::open(&s.db_path).expect("store");
+    for m in store.list_outbox(AccountId(s.account)).expect("list") {
+        store
+            .outbox_retry_at(m.id, 1, 0, "network")
+            .expect("due now");
+    }
+    drop(store);
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "sender: queued");
+
+    // Refused for good.
+    let s = setup(&[Fault::PermFailure]).await;
+    assert!(
+        send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "No"), &options(&s))
+            .await
+            .is_err()
+    );
+    assert!(nothing_in_flight(&s), "compose: refused");
+    enqueue_draft(&s.db_path, draft(&s, "No later")).expect("queued");
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "sender: refused");
+
+    // Failed before the send: no password (`NotPrepared::Recorded`).
+    let s = setup(&[]).await;
+    let no_password = MemorySecretStore::new();
+    assert!(
+        send_via_outbox_with(&s.db_path, &no_password, draft(&s, "No pw"), &options(&s))
+            .await
+            .is_err()
+    );
+    assert!(nothing_in_flight(&s), "compose: not prepared");
+    enqueue_draft(&s.db_path, draft(&s, "No pw later")).expect("queued");
+    send_outbox_with(&s.db_path, &no_password, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "sender: not prepared");
+    assert!(s.smtp.sent().await.is_empty());
+}

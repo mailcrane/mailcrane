@@ -466,10 +466,71 @@ pub async fn send_one(
 pub struct OutboxReport {
     pub sent: usize,
     pub failed: usize,
-    /// Messages still queued.
+    /// Messages still to send: queued, or left `sending` and waiting for
+    /// [`recover_interrupted`] (see [`status`]).
     pub remaining: usize,
-    /// When the next queued message is due, if any.
+    /// When the sender should look again, if anything is left.
     pub next_attempt_at: Option<i64>,
+}
+
+/// How often a message left `sending` is looked at again (#1932): one held
+/// because the Sent search got no answer (#1924), or one a failed recovery
+/// left. Recovery runs again before the next pass.
+pub const HOLD_RECHECK_SECS: i64 = 5 * 60;
+
+/// What is left of the account's outbox, for the sender's next pass
+/// (#1932): how many messages are still to send, and when to look again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxPending {
+    /// Queued messages, plus those left `sending` that `in_flight` doesn't
+    /// claim.
+    pub remaining: usize,
+    /// When the next queued message is due, or [`HOLD_RECHECK_SECS`] from
+    /// `now` when a message left `sending` is to be checked again,
+    /// whichever comes first.
+    pub next_attempt_at: Option<i64>,
+}
+
+/// The one place that counts what is left to send (#1932). A message left
+/// `sending` that isn't being sent right now (`in_flight` says which are)
+/// counts, and brings the next look to at most [`HOLD_RECHECK_SECS`] away:
+/// a message held by [`recover_interrupted`] is checked again every few
+/// minutes until it is found in Sent, the search says it isn't there, or
+/// its day ends, rather than when the background retry next comes round.
+///
+/// A message left `sending` after this process's recovery already ran
+/// (a send whose outcome couldn't be recorded, `NotPrepared::Unrecorded`)
+/// counts too, though nothing in this process checks it again until the
+/// next recovery: the sender still waits [`HOLD_RECHECK_SECS`] between
+/// passes, never spinning on it. It was stuck before #1932 as well.
+pub fn status(
+    store: &Store,
+    account: AccountId,
+    now: i64,
+    in_flight: &dyn Fn(OutboxId) -> bool,
+) -> Result<OutboxPending, StoreError> {
+    let mut remaining = 0;
+    let mut recheck = false;
+    for message in store.list_outbox(account)? {
+        match message.state {
+            OutboxState::Queued => remaining += 1,
+            OutboxState::Sending if !in_flight(message.id) => {
+                remaining += 1;
+                recheck = true;
+            }
+            _ => {}
+        }
+    }
+    let queued = store.next_outbox_attempt(account)?;
+    let next_attempt_at = match (queued, recheck) {
+        (Some(at), true) => Some(at.min(now.saturating_add(HOLD_RECHECK_SECS))),
+        (None, true) => Some(now.saturating_add(HOLD_RECHECK_SECS)),
+        (at, false) => at,
+    };
+    Ok(OutboxPending {
+        remaining,
+        next_attempt_at,
+    })
 }
 
 /// Sends the account's queued messages that are due by `now`, oldest first.
@@ -495,12 +556,11 @@ pub async fn send_due(
             None => {}
         }
     }
-    report.remaining = store
-        .list_outbox(account)?
-        .iter()
-        .filter(|m| m.state == OutboxState::Queued)
-        .count();
-    report.next_attempt_at = store.next_outbox_attempt(account)?;
+    // Every send of this pass has finished: whatever is still `sending`
+    // waits for recovery.
+    let pending = status(store, account, now, &|_| false)?;
+    report.remaining = pending.remaining;
+    report.next_attempt_at = pending.next_attempt_at;
     Ok(report)
 }
 
@@ -515,33 +575,85 @@ pub async fn send_due(
 /// [`GIVE_UP_AFTER_SECS`] of when it was due; after that it is queued again.
 /// The other messages are still handled, then an error says the check is
 /// to be run again (the account's next send attempt does).
+///
+/// A search or SELECT that fails for any reason but a refusal (`NO` or
+/// `BAD`: a dropped connection, a timeout, a reply that isn't IMAP) stops
+/// the check (#1932): that message and the rest are held the same way, as
+/// they may be in Sent, and the error is returned. A refused search reads
+/// as "not in Sent", and a refused SELECT of Sent as "can't check", as
+/// before: the message is sent again.
 pub async fn recover_interrupted(
     store: &Store,
     session: &mut Session,
     account: AccountId,
     now: i64,
 ) -> Result<usize, crate::sync::SyncError> {
+    recover_interrupted_except(store, session, account, now, &|_| false).await
+}
+
+/// [`recover_interrupted`], leaving alone the messages `in_flight` says are
+/// being sent right now by this process (#1932): they are `sending`
+/// because a send claimed them, not because one stopped, and queueing one
+/// again while its send goes on would deliver it twice. `in_flight` is
+/// asked for each message just before it is checked, so a send that
+/// claimed it after the list was read is seen too.
+pub async fn recover_interrupted_except(
+    store: &Store,
+    session: &mut Session,
+    account: AccountId,
+    now: i64,
+    in_flight: &(dyn Fn(OutboxId) -> bool + Sync),
+) -> Result<usize, crate::sync::SyncError> {
+    use mailcrane_imap::{ChangeError, ImapError};
+
     let interrupted = store.interrupted_outbox(account)?;
-    if interrupted.is_empty() {
+    if !interrupted.iter().any(|m| !in_flight(m.id)) {
         return Ok(0);
     }
     let sent_folder = store
         .list_folders(account)?
         .into_iter()
         .find(|f| f.details.role == Some(FolderRole::Sent));
+    // Refused (`NO`, `BAD`): it can't be checked, so it is sent again
+    // rather than lost. Any other error stops the check (#1932).
+    let mut stopped = None;
     let selected = match &sent_folder {
-        Some(folder) => session.select(&folder.details.remote_name).await.is_ok(),
+        Some(folder) => match session.select(&folder.details.remote_name).await {
+            Ok(_) => true,
+            Err(ImapError::CommandFailed) => false,
+            Err(e) => {
+                stopped = Some(e);
+                false
+            }
+        },
         None => false,
     };
     let mut found = 0;
     let mut held = false;
     for message in interrupted {
-        let answer = if selected {
-            session
+        if in_flight(message.id) {
+            continue;
+        }
+        let answer = if stopped.is_some() {
+            // The connection can't answer: as if no answer came.
+            SearchAnswer::Unknown
+        } else if selected {
+            match session
                 .uid_search_message_id(&message.message_id_header)
                 .await
-                // Can't tell: send again rather than lose it.
-                .unwrap_or(SearchAnswer::Hits(Vec::new()))
+            {
+                Ok(answer) => answer,
+                // A refused search: "not in Sent", sent again rather than lost.
+                Err(ChangeError::Refused { .. } | ChangeError::Imap(ImapError::CommandFailed)) => {
+                    SearchAnswer::Hits(Vec::new())
+                }
+                // A dropped connection or the like: this one and the rest
+                // may be in Sent, so none is sent again now (#1932).
+                Err(ChangeError::Imap(e)) => {
+                    stopped = Some(e);
+                    SearchAnswer::Unknown
+                }
+            }
         } else {
             SearchAnswer::Hits(Vec::new())
         };
@@ -551,9 +663,9 @@ pub async fn recover_interrupted(
                 crate::contacts::record_sent(store, &message, now)?;
                 found += 1;
             }
-            // No answer the server had to send: it may be in Sent, so
-            // sending it again could deliver it twice. Hold it while it is
-            // young enough to wait (#1924).
+            // No answer the server had to send, or none could come: it may
+            // be in Sent, so sending it again could deliver it twice. Hold
+            // it while it is young enough to wait (#1924).
             SearchAnswer::Unknown
                 if now
                     < message
@@ -571,6 +683,9 @@ pub async fn recover_interrupted(
                 store.requeue_interrupted(message.id, now)?;
             }
         }
+    }
+    if let Some(e) = stopped {
+        return Err(crate::sync::SyncError::Imap(e));
     }
     if held {
         return Err(crate::sync::SyncError::SearchUnanswered);

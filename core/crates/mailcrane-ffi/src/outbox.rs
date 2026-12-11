@@ -12,6 +12,47 @@ use mailcrane_core::events;
 use mailcrane_core::outbox::{self, NotPrepared, OutboxError, SendOutcome};
 use mailcrane_core::secrets::SecretStore;
 use mailcrane_store::{AccountId, OutboxId, OutboxState, ScheduleMode, SentCopy, Store};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+/// The outbox messages this process is sending right now (#1932), by
+/// database ([`Store::scope_of`]: ids start at 1 in every database) and id.
+/// A message is marked before its claim makes it `sending`, so recovery
+/// ([`SyncEngine::recover_outbox`]) never takes it for one a stopped app
+/// left, and never queues it again while it goes out. Process-wide, not per
+/// [`SyncEngine`]: the apps make an engine per call.
+static IN_FLIGHT: Mutex<BTreeSet<(String, i64)>> = Mutex::new(BTreeSet::new());
+
+fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeSet<(String, i64)>> {
+    // A panic while it was held leaves the set itself whole.
+    IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether this process is sending message `id` of the database `scope`
+/// right now.
+fn is_in_flight(scope: &str, id: OutboxId) -> bool {
+    in_flight_set().contains(&(scope.to_owned(), id.0))
+}
+
+/// Marks a message as being sent by this process until it is dropped, on
+/// every return path (#1932).
+struct InFlight {
+    key: (String, i64),
+}
+
+impl InFlight {
+    fn mark(scope: &str, id: OutboxId) -> Self {
+        let key = (scope.to_owned(), id.0);
+        in_flight_set().insert(key.clone());
+        Self { key }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        in_flight_set().remove(&self.key);
+    }
+}
 
 /// Where a message in the outbox is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -207,6 +248,8 @@ pub(crate) async fn send_via_outbox_with(
 ) -> Result<SendResult, SendFailure> {
     let account = AccountId(draft.account_id);
     let id = enqueue_draft(db_path, draft)?;
+    // Before the claim, until every return below (#1932).
+    let _in_flight = InFlight::mark(&Store::scope_of(db_path), id);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     // No server or credentials yet is recorded like a failed send (#1493):
     // offline before an OAuth token could be had keeps it queued, no
@@ -392,9 +435,13 @@ pub fn reschedule_outbox(
 /// What the background sender should do next.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct OutboxStatus {
-    /// Messages still queued.
+    /// Messages still to send: queued, or left `sending` and waiting for
+    /// `recover_outbox` (held while the Sent search gets no answer, #1924),
+    /// not counting those this process is sending right now (#1932).
     pub remaining: u32,
-    /// When the next one is due (Unix seconds), if any.
+    /// When to look again (Unix seconds), if anything is left: when the
+    /// next queued message is due, or a few minutes from now when one left
+    /// `sending` is to be checked again, whichever comes first.
     pub next_attempt_at: Option<i64>,
 }
 
@@ -437,18 +484,16 @@ fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailu
         .collect())
 }
 
+/// Core's [`outbox::status`], leaving out what this process is sending
+/// right now (#1932).
 fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure> {
-    let storage = |_| failed(events::SyncErrorKind::Storage);
-    let store = Store::open(db_path).map_err(storage)?;
-    let remaining = store
-        .list_outbox(account)
-        .map_err(storage)?
-        .iter()
-        .filter(|m| m.state == OutboxState::Queued)
-        .count();
+    let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
+    let scope = store.cache_scope();
+    let pending = outbox::status(&store, account, now(), &|id| is_in_flight(&scope, id))
+        .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {
-        remaining: u32::try_from(remaining).unwrap_or(u32::MAX),
-        next_attempt_at: store.next_outbox_attempt(account).map_err(storage)?,
+        remaining: u32::try_from(pending.remaining).unwrap_or(u32::MAX),
+        next_attempt_at: pending.next_attempt_at,
     })
 }
 
@@ -485,7 +530,10 @@ pub(crate) async fn send_outbox_with(
     // error here is reported after the due loop, never instead of it: the
     // account's other mail still goes (#1938 self-review).
     let decided = decide_scheduled(db_path, secrets, account, options).await;
+    let scope = Store::scope_of(db_path);
     for id in due_ids(db_path, account)? {
+        // Before the claim, until this message is done with (#1932).
+        let _in_flight = InFlight::mark(&scope, id);
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
             // Kept queued: signed out for sending (#766), or offline before
@@ -650,27 +698,35 @@ pub fn edit_outbox(db_path: String, outbox_id: i64) -> Result<i64, OutboxFailure
 impl SyncEngine {
     /// For messages left `sending` when the app stopped: marks them sent if
     /// their Message-ID is in the Sent folder, otherwise queues them again.
-    /// Call on start-up, before `send_outbox`. Returns how many were found
-    /// sent. Blocking.
+    /// Call on start-up, before `send_outbox`, and again while
+    /// `send_outbox` reports messages left. Returns how many were found
+    /// sent. Messages this process is sending right now are left alone
+    /// (#1932). Blocking.
     pub fn recover_outbox(&self, account_id: i64) -> Result<u32, SyncFailure> {
         let account = AccountId(account_id);
-        let interrupted = {
+        let (scope, interrupted) = {
             let store = self.open_store()?;
+            let scope = store.cache_scope().to_owned();
             // Messages deleted before the app stopped: their delete stands
             // once the Undo hold has ended (#1364).
             let _ = outbox::purge_deleted(&store, now());
-            store
+            let interrupted = store
                 .interrupted_outbox(account)
                 .map_err(|_| failed(events::SyncErrorKind::Storage))?
-                .len()
+                .iter()
+                .filter(|m| !is_in_flight(&scope, m.id))
+                .count();
+            (scope, interrupted)
         };
         if interrupted == 0 {
             return Ok(0);
         }
         let found = self.with_session(account, |store, session, _listener| {
-            Box::pin(
-                async move { outbox::recover_interrupted(store, session, account, now()).await },
-            )
+            Box::pin(async move {
+                let in_flight = |id| is_in_flight(&scope, id);
+                outbox::recover_interrupted_except(store, session, account, now(), &in_flight)
+                    .await
+            })
         })?;
         Ok(u32::try_from(found).unwrap_or(u32::MAX))
     }

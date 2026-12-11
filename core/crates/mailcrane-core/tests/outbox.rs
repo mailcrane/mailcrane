@@ -694,6 +694,185 @@ async fn an_unanswered_search_holds_only_its_own_message() {
     assert!(s.smtp.sent().await.is_empty());
 }
 
+/// [`try_recover`], leaving alone the messages `in_flight` names (#1932).
+async fn try_recover_except(
+    s: &Setup,
+    imap: &FakeImap,
+    now: i64,
+    in_flight: &(dyn Fn(OutboxId) -> bool + Sync),
+) -> Result<usize, mailcrane_core::sync::SyncError> {
+    let mut config = ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
+        .with_extra_root_cert(imap.root_cert_der().to_vec());
+    config.command_timeout = HANG_GUARD;
+    let mut session =
+        mailcrane_imap::Session::connect(&config, USER, &mailcrane_imap::Secret::new(PASSWORD))
+            .await
+            .expect("connects");
+    let listed = session.list_folders().await.expect("list");
+    save_folders(&s.store, s.account, &listed).expect("save");
+    let result = recover_interrupted_except(&s.store, &mut session, s.account, now, in_flight).await;
+    session.logout().await;
+    result
+}
+
+/// How many times each Message-ID reached the SMTP server.
+async fn deliveries(s: &Setup, id: OutboxId) -> usize {
+    let message_id = state(s, id).message_id_header;
+    s.smtp
+        .sent()
+        .await
+        .iter()
+        .filter(|m| String::from_utf8_lossy(&m.data).contains(&format!("<{message_id}>")))
+        .count()
+}
+
+/// #1932: a held message counts as left, and the sender looks again in
+/// [`HOLD_RECHECK_SECS`] (or sooner, when queued mail is due first). Before
+/// the fix only queued mail counted: nothing left, and the sender stopped.
+#[tokio::test]
+async fn a_held_send_is_counted_and_checked_again() {
+    let s = setup(&[]).await;
+    let (held, due) = interrupted(&s, "Held");
+    let imap = imap_with_sent_as(&[], &[Quirk::EsearchUnreadable], &[]).await;
+    let now = due + 100;
+    assert!(held_error(&try_recover(&s, &imap, now).await));
+    let report = send_due_at(&s, now).await;
+    assert_eq!(report.remaining, 1);
+    assert_eq!(report.next_attempt_at, Some(now + HOLD_RECHECK_SECS));
+    assert_eq!(state(&s, held).state, OutboxState::Sending);
+
+    // Queued mail due sooner comes first; due later, the recheck does.
+    let soon = enqueue(&s.store, &draft(&s, "Soon"), now + 60, now).expect("queued");
+    let report = send_due_at(&s, now).await;
+    assert_eq!(report.remaining, 2);
+    assert_eq!(report.next_attempt_at, Some(now + 60));
+    s.store
+        .outbox_retry_at(soon, 1, now + HOLD_RECHECK_SECS + 60, "network")
+        .expect("later");
+    let report = send_due_at(&s, now).await;
+    assert_eq!(report.next_attempt_at, Some(now + HOLD_RECHECK_SECS));
+    assert!(s.smtp.sent().await.is_empty());
+
+    // The one place that counts: a message being sent right now isn't left.
+    let pending = status(&s.store, s.account, now, &|id| id == held).expect("status");
+    assert_eq!(pending.remaining, 1);
+    assert_eq!(pending.next_attempt_at, Some(now + HOLD_RECHECK_SECS + 60));
+}
+
+/// #1932: a message being sent right now is `sending` because of that
+/// send, not a stopped one: recovery leaves it alone though it isn't in
+/// Sent, and still handles the others.
+#[tokio::test]
+async fn recovery_leaves_a_message_being_sent_alone() {
+    let s = setup(&[]).await;
+    let (going, _) = interrupted(&s, "Going out");
+    let (stopped, _) = interrupted(&s, "Stopped");
+    let imap = imap_with_sent_as(&[], &[], &[]).await;
+    let found = try_recover_except(&s, &imap, NOW + 100, &|id| id == going)
+        .await
+        .expect("recover");
+    assert_eq!(found, 0);
+    assert_eq!(state(&s, going).state, OutboxState::Sending);
+    assert_eq!(state(&s, stopped).state, OutboxState::Queued);
+}
+
+/// #1932: the connection drops on the Sent search for message 2 of 3.
+/// Message 1 is handled by its answer (in Sent: marked sent); 2 and 3 may
+/// be in Sent too, so they stay `sending` and the check fails. The next
+/// check, on a working connection, settles them, and nothing goes twice.
+/// Before the fix the failed search read as "not in Sent", and 2 and 3
+/// were queued again, though either may have gone out.
+#[tokio::test]
+async fn a_search_error_mid_recovery_leaves_the_rest_sending() {
+    let s = setup(&[]).await;
+    let (first, due) = interrupted(&s, "First");
+    let (second, _) = interrupted(&s, "Second");
+    let (third, _) = interrupted(&s, "Third");
+    let first_id = state(&s, first).message_id_header;
+    let second_id = state(&s, second).message_id_header;
+    let third_id = state(&s, third).message_id_header;
+    // 1 and 3 went out before the app stopped; 2 didn't.
+    let imap = imap_with_sent_as(
+        &[&first_id, &third_id],
+        &[],
+        &[Fault::DropAfterCommandOnce(second_id)],
+    )
+    .await;
+    let now = due + 100;
+    let result = try_recover(&s, &imap, now).await;
+    assert!(
+        matches!(result, Err(mailcrane_core::sync::SyncError::Imap(_))),
+        "{result:?}"
+    );
+    assert_eq!(state(&s, first).state, OutboxState::Sent);
+    assert_eq!(state(&s, second).state, OutboxState::Sending);
+    assert_eq!(state(&s, third).state, OutboxState::Sending);
+    assert_eq!(send_due_at(&s, now).await.sent, 0);
+
+    assert_eq!(try_recover(&s, &imap, now + 300).await.expect("recover"), 1);
+    assert_eq!(state(&s, second).state, OutboxState::Queued);
+    assert_eq!(state(&s, third).state, OutboxState::Sent);
+    assert_eq!(send_due_at(&s, now + 400).await.sent, 1);
+    assert_eq!(deliveries(&s, first).await, 0);
+    assert_eq!(deliveries(&s, second).await, 1);
+    assert_eq!(deliveries(&s, third).await, 0);
+}
+
+/// #1932: a message past its day when the connection drops is sent again,
+/// as a held one past its day is (#1924): a lost message is worse.
+#[tokio::test]
+async fn a_search_error_after_the_day_sends_it_again() {
+    let s = setup(&[]).await;
+    let (id, due) = interrupted(&s, "Old");
+    let message_id = state(&s, id).message_id_header;
+    let imap = imap_with_sent_as(&[], &[], &[Fault::DropAfterCommandOnce(message_id)]).await;
+    let now = due + GIVE_UP_AFTER_SECS;
+    assert!(try_recover(&s, &imap, now).await.is_err());
+    assert_eq!(state(&s, id).state, OutboxState::Queued);
+    assert_eq!(send_due_at(&s, now + 100).await.sent, 1);
+    assert_eq!(deliveries(&s, id).await, 1);
+}
+
+/// #1932: refusals keep their old reading. A search refused with `NO` is
+/// "not in Sent", and a SELECT of Sent refused with `NO` is "can't check":
+/// either way the message is sent again. A SELECT that fails any other way
+/// (the connection drops) stops the check and holds the message.
+#[tokio::test]
+async fn a_refused_search_or_select_sends_it_again_but_a_dropped_select_holds_it() {
+    for (fault, requeued) in [
+        (
+            Fault::RefuseCommand {
+                folder: None,
+                text: "UID SEARCH".into(),
+            },
+            true,
+        ),
+        (
+            Fault::RefuseCommand {
+                folder: None,
+                text: "SELECT".into(),
+            },
+            true,
+        ),
+        (Fault::DropAfterCommandOnce("SELECT".into()), false),
+    ] {
+        let s = setup(&[]).await;
+        let (id, due) = interrupted(&s, "Crash");
+        let imap = imap_with_sent_as(&[], &[], &[fault.clone()]).await;
+        let result = try_recover(&s, &imap, due + 100).await;
+        if requeued {
+            assert_eq!(result.expect("recover"), 0, "{fault:?}");
+            assert_eq!(state(&s, id).state, OutboxState::Queued, "{fault:?}");
+        } else {
+            assert!(
+                matches!(result, Err(mailcrane_core::sync::SyncError::Imap(_))),
+                "{fault:?}: {result:?}"
+            );
+            assert_eq!(state(&s, id).state, OutboxState::Sending, "{fault:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_failed_message_can_be_edited_as_a_draft_or_deleted() {
     let s = setup(&[Fault::PermFailure]).await;
