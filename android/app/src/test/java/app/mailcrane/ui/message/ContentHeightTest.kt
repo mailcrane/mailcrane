@@ -1,6 +1,7 @@
 package app.mailcrane.ui.message
 
 import android.app.Application
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -29,7 +30,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.time.Duration
 
 /**
  * #1383 and #1612 QA (row 16): an HTML body takes its page's height, growing and shrinking with it, and the lazy list
@@ -81,7 +84,7 @@ class ContentHeightTest {
         // #1612 QA, the log on vm1: the web view was measured and laid out at its page's 6061 px by the view system,
         // but Compose kept the row at the 0 px it first had, so a drag past that height dropped the card off the list.
         compose.runOnUiThread { webView().layOutByItselfForTest(DRAWN_PX) }
-        compose.waitForIdle()
+        settle()
 
         assertEquals(DRAWN_PX, heightPx())
         assertTrue(compose.onNodeWithTagBounds(NEXT).top >= compose.onNodeWithTagBounds(WEB).bottom)
@@ -171,6 +174,58 @@ class ContentHeightTest {
         assertTrue(compose.onNodeWithTagBounds(NEXT).top >= compose.onNodeWithTagBounds(WEB).bottom)
     }
 
+    @Test
+    fun aCardAttachedAgainKeepsItsHeightThroughItsZoomedOutLayouts() {
+        val list = LazyListState()
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    Column {
+                        Text("Sam, 09:12")
+                        body()
+                    }
+                }
+                item { Text("Next message", Modifier.testTag(NEXT)) }
+            }
+        }
+        compose.waitForIdle()
+        page(200)
+
+        // #1612 QA, the jump on row 17: a view the list attached again, its page already loaded, laid it out at the
+        // zoomed-out overview scale first (33815 px, then 135261, for a 6061 px page). The row took those heights,
+        // and shrinking back as the list's anchor threw the list 11 rows on.
+        compose.runOnUiThread { webView().attachedAgainForTest() }
+        lay(33815)
+        assertEquals("held through the overview layout", 200, heightPx())
+        lay(135261)
+        assertEquals("held through the mixed one", 200, heightPx())
+        lay(240)
+        assertEquals("held until it settles", 200, heightPx())
+        settle()
+
+        assertEquals("then its own height", 240, heightPx())
+        assertTrue(compose.onNodeWithTagBounds(NEXT).top >= compose.onNodeWithTagBounds(WEB).bottom)
+    }
+
+    @Test
+    fun aPageThatKeepsChangingHeightSettlesAnyway() {
+        show()
+        page(200)
+
+        // #1612 self-review: pictures loading one after another, each sooner than the settle time, held the card at
+        // its old height for as long as they kept coming.
+        compose.runOnUiThread { webView().attachedAgainForTest() }
+        var px = 200
+        repeat((MessageWebView.SETTLE_MAX_MS / 100).toInt() + 2) {
+            px += 10
+            lay(px)
+            compose.runOnUiThread { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100)) }
+            compose.waitForIdle()
+        }
+
+        assertEquals("its own height once the longest settle has passed", px, heightPx())
+    }
+
     @Composable
     private fun body(pageLoad: Int = 0) =
         // The tag on a box around it: the height the card takes, placeholder included.
@@ -189,9 +244,21 @@ class ContentHeightTest {
         compose.waitForIdle()
     }
 
-    /** The page now lays out [px] tall, as the renderer would report it. */
+    /** The page now lays out [px] tall, as the renderer would report it, and the view settles. */
     private fun page(px: Int) {
+        lay(px)
+        settle()
+    }
+
+    /** The page lays out [px] tall, the view not yet settled. */
+    private fun lay(px: Int) {
         compose.runOnUiThread { webView().contentHeightForTest = px }
+        compose.waitForIdle()
+    }
+
+    /** The time a view takes to settle passes with no new layout. */
+    private fun settle() {
+        compose.runOnUiThread { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MessageWebView.SETTLE_MS)) }
         compose.waitForIdle()
     }
 

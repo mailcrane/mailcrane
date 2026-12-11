@@ -35,6 +35,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
@@ -125,13 +126,22 @@ fun SafeWebView(
         // instead of growing under the rows below it, until its page is drawn (#1612 QA). A new document, or a new
         // width or text size (a rotation), has none.
         val width = LocalConfiguration.current.screenWidthDp
-        val lastHeight = rememberSaveable(html, width, fontScale) { mutableIntStateOf(0) }
+        // The key, not only the inputs: a saved value comes back after the activity is recreated whatever its inputs
+        // (#1612 self-review), so a rotation would bring the portrait height back as the landscape card's.
+        val lastHeight =
+            rememberSaveable(html, width, fontScale, key = "webHeight:$width:$fontScale:${html.hashCode()}") {
+                mutableIntStateOf(0)
+            }
         val placeholder = remember(html, width, fontScale) { mutableIntStateOf(0) }
         // The height the view last laid itself out at. Compose reads it when it measures the row, so a page that grows
         // or shrinks resizes the row even when the view system lays the web view out on its own and its requestLayout
         // never reaches Compose (#1612 QA: on vm1 a card stayed 801 px while its page was 6061, and a drag past those
         // 801 px dropped it off the list).
         val laidOut = remember(html, width, fontScale) { mutableIntStateOf(0) }
+        // True while the view settles after it's attached (#1612 QA, the jump on row 17): a view the list attaches
+        // again first lays its page out at the zoomed-out overview scale (33815 px, then 135261, for a 6061 px page),
+        // and a row that took those heights, as the list's anchor, shrank by ~128k px and threw the list 11 rows on.
+        var settling by remember(html, width, fontScale) { mutableStateOf(false) }
         val onHeight by rememberUpdatedState { px: Int ->
             laidOut.intValue = px
             // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
@@ -142,10 +152,17 @@ fun SafeWebView(
             }
         }
         val onPageShown by rememberUpdatedState { placeholder.intValue = 0 }
+        val onSettling by rememberUpdatedState { now: Boolean -> settling = now }
         AndroidView(
-            modifier = modifier.scrolledOnlyByHand().atLeast { maxOf(placeholder.intValue, laidOut.intValue) },
+            modifier =
+                modifier.scrolledOnlyByHand().heldOrAtLeast(
+                    // While it settles after being attached: exactly the height it had, its first layouts cut off.
+                    held = { if (settling) placeholder.intValue.takeIf { it > 0 } ?: lastHeight.intValue else 0 },
+                    // Otherwise at least that height while its page loads again, and at least its last layout's.
+                    minHeight = { maxOf(placeholder.intValue, laidOut.intValue) },
+                ),
             factory = { context ->
-                MessageWebView(context) { onHeight(it) }.apply {
+                MessageWebView(context, onSettling = { onSettling(it) }) { onHeight(it) }.apply {
                     fitToWidth(this)
                     layoutParams =
                         ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -271,24 +288,84 @@ private class ScrolledOnlyByHandNode :
     }
 }
 
-/** At least [minHeight] px tall (while above 0), within the incoming constraints; otherwise as it measures. */
-private fun Modifier.atLeast(minHeight: () -> Int): Modifier =
-    layout { measurable, constraints ->
+/**
+ * Exactly [held] px tall while that is above 0, the view clipped to it whatever height it lays itself out at (#1612
+ * QA); otherwise at least [minHeight] px (while above 0), and as it measures. Always within the incoming constraints.
+ */
+private fun Modifier.heldOrAtLeast(
+    held: () -> Int,
+    minHeight: () -> Int,
+): Modifier =
+    clipToBounds().layout { measurable, constraints ->
         val placeable = measurable.measure(constraints)
-        val height = maxOf(placeable.height, minHeight().coerceIn(constraints.minHeight, constraints.maxHeight))
+        val hold = held()
+        val height =
+            if (hold > 0) {
+                hold.coerceIn(constraints.minHeight, constraints.maxHeight)
+            } else {
+                maxOf(placeable.height, minHeight().coerceIn(constraints.minHeight, constraints.maxHeight))
+            }
         layout(placeable.width, height) { placeable.place(0, 0) }
     }
 
 /**
  * A message web view that tells [onHeight] its height whenever a layout gives it a new one (#1612 QA): measured
- * WRAP_CONTENT, that is its page's content height.
+ * WRAP_CONTENT, that is its page's content height. Once attached it settles first: until its layouts have stopped
+ * changing its height for [SETTLE_MS], it tells none of them, and [onSettling] says so. A view attached again lays
+ * its page out at the zoomed-out overview scale before its own (#1612 QA: 33815 px, then 135261, for a 6061 px page),
+ * all within ~80 ms.
  */
 internal class MessageWebView(
     context: Context,
+    private val onSettling: (Boolean) -> Unit = {},
     private val onHeight: (Int) -> Unit,
 ) : WebView(context) {
     /** The height last told to onHeight, in px. */
     private var reported = 0
+
+    /** The height of the last layout, told or not, in px. */
+    private var latest = 0
+
+    private var settling = false
+
+    private val settled: Runnable =
+        Runnable {
+            removeCallbacks(settleDeadline)
+            settling = false
+            onSettling(false)
+            if (latest > 0 && latest != reported) {
+                reported = latest
+                onHeight(latest)
+            }
+        }
+
+    /** A page that never stops changing height (pictures one after another) settles anyway (#1612 self-review). */
+    private val settleDeadline: Runnable = Runnable { if (settling) settled.run() }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        settling = true
+        onSettling(true)
+        removeCallbacks(settled)
+        removeCallbacks(settleDeadline)
+        postDelayed(settled, SETTLE_MS)
+        postDelayed(settleDeadline, SETTLE_MAX_MS)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(settled)
+        removeCallbacks(settleDeadline)
+        // Not held while detached (#1612 self-review): attached again, it settles again.
+        if (settling) {
+            settling = false
+            onSettling(false)
+        }
+        super.onDetachedFromWindow()
+    }
+
+    /** Settles again as a view the list attaches again does, its page already loaded (#1612 QA, the jump). */
+    @VisibleForTesting
+    internal fun attachedAgainForTest() = onAttachedToWindow()
 
     /**
      * Stands in for the renderer's content height in a test (Robolectric has none); -1 measures as a web view does.
@@ -342,10 +419,27 @@ internal class MessageWebView(
     ) {
         super.onLayout(changed, l, t, r, b)
         val height = b - t
-        if (height > 0 && height != reported) {
+        if (height <= 0) return
+        val moved = height != latest
+        latest = height
+        if (settling) {
+            // Still changing: settles that long after this layout instead.
+            if (moved) {
+                removeCallbacks(settled)
+                postDelayed(settled, SETTLE_MS)
+            }
+        } else if (height != reported) {
             reported = height
             onHeight(height)
         }
+    }
+
+    companion object {
+        /** How long a view's layouts must leave its height alone before it counts as settled, in ms. */
+        const val SETTLE_MS = 250L
+
+        /** The longest a view settles after it's attached, however often its height changes, in ms. */
+        const val SETTLE_MAX_MS = 1_000L
     }
 }
 
