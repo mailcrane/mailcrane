@@ -493,8 +493,11 @@ class MessageViewModelTest {
 
     @After
     fun tearDown() {
-        madeViewModels.clear()
-        Dispatchers.resetMain()
+        try {
+            madeViewModels.clear()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 
     private fun ready(vm: MessageViewModel) = vm.state.value as MessageState.Ready
