@@ -1,5 +1,6 @@
 package app.mailcrane.ui.compose
 
+import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.contacts.DeviceContacts
 import app.mailcrane.contacts.RecipientSuggestion
@@ -39,6 +40,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,6 +53,7 @@ import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -1597,8 +1600,9 @@ class ComposeViewModelTest {
     }
 
     @Test
-    fun aDraftDeletedFromDraftsAfterTheScreenLeftIsNotBroughtBack() {
-        // #1989 self-review: the left message's draft, deleted from Drafts before the next Compose, came back.
+    fun aLeftDraftGoneMeanwhileIsSavedAsANewDraft() {
+        // #1998 review: the draftId can be stale (moved by a save that ran past a failed send), and NotFound can't
+        // tell that from a delete in Drafts. Losing the typed text is worse, so the left message is kept as new.
         val scheduler = TestCoroutineScheduler()
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = twoAccounts()
@@ -1606,9 +1610,133 @@ class ComposeViewModelTest {
         core.drafts.remove(100L)
         vm.start(2, session = 2)
         scheduler.runCurrent()
-        assertTrue("not saved as a new draft: ${core.drafts}", core.drafts.isEmpty())
-        assertEquals("tried in place, not again as new: ${core.saves}", listOf(null, 100L), core.saves.map { it.first })
+        assertEquals(
+            "tried in place, then as new: ${core.saves}",
+            listOf(null, 100L, null),
+            core.saves.map { it.first },
+        )
+        assertEquals(
+            "Hi",
+            core.drafts.values
+                .single()
+                .bodyText,
+        )
         assertNull(vm.state.value.error)
+    }
+
+    @Test
+    fun aRotationDuringASendKeepsItsOutcome() {
+        // #1998 review: a rotation starts the same session again; it took the send's outcome as the next message's,
+        // so the screen stayed on "sending".
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList())
+        }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(1, session = 1)
+        gate.complete(Unit)
+        assertFalse(vm.state.value.sending)
+        assertEquals(ComposeResult.Sent(emptyList()), vm.state.value.result)
+    }
+
+    @Test
+    fun aRotationDuringAFailingSendShowsTheErrorAndMakesNoSecondDraft() {
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            throw SendFailure.CannotConnect()
+        }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Noon?")
+        vm.send()
+        vm.start(1, session = 1)
+        gate.complete(Unit)
+        val s = vm.state.value
+        assertFalse(s.sending)
+        assertNotNull("the failure is shown on the message", s.error)
+        assertEquals("Noon?", s.body)
+        assertTrue("not copied into a draft while on screen: ${core.saves}", core.saves.isEmpty())
+    }
+
+    @Test
+    fun aRotationDuringADiscardStillCloses() {
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            object : ComposeCore by fake {
+                override suspend fun deleteDraft(draftId: Long) {
+                    gate.await()
+                    fake.deleteDraft(draftId)
+                }
+            }
+        val vm = savedOnce(core, scheduler)
+        vm.requestDiscard()
+        vm.confirmDiscard()
+        vm.start(1, session = 1)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertTrue(fake.drafts.isEmpty())
+    }
+
+    @Test
+    fun theLeftDraftReopenedAtOnceShowsWhatWasLeft() {
+        // #1998 review: reopened before the left message's save landed, it loaded the older text, and its autosave
+        // then wrote over what was left.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = twoAccounts()
+        var gate: CompletableDeferred<Unit>? = null
+        val core =
+            object : ComposeCore by fake {
+                override suspend fun saveDraft(
+                    draftId: Long?,
+                    draft: ComposeDraft,
+                ): Long {
+                    gate?.let { withContext(NonCancellable) { it.await() } }
+                    return fake.saveDraft(draftId, draft)
+                }
+            }
+        val vm = savedOnce(core, scheduler)
+        val held = CompletableDeferred<Unit>().also { gate = it }
+        vm.onBodyChange("Hi there")
+        vm.start(1, draft = DraftRequest(draftId = 100), session = 2)
+        scheduler.runCurrent()
+        held.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals("Hi there", vm.state.value.body)
+        assertEquals("Hi there", fake.drafts.getValue(100).bodyText)
+    }
+
+    @Test
+    fun theLeftMessageIsSavedEvenIfTheViewModelIsClearedWhileItWaits() {
+        // #1998 review: waiting for the lock was cancellable, so a cleared view model never saved the left message.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        val vm = ComposeViewModel(blockingSave(fake, gate), FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        vm.onBodyChange("Hi there")
+        vm.start(2, session = 2)
+        vm.viewModelScope.cancel()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals("Hi there", fake.drafts.getValue(100).bodyText)
     }
 
     @Test

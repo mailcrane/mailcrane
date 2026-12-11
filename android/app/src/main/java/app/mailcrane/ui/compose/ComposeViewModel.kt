@@ -386,6 +386,12 @@ class ComposeViewModel
         private var startGeneration = 0L
 
         /**
+         * Moved on only when the message on screen ends ([reset], which [finishLeft] calls too), never by a rotation's
+         * [start] (#1998 review): a send or discard still running checks it to know its message is gone.
+         */
+        private var messageGeneration = 0L
+
+        /**
          * Opens the screen for [accountId]. Keeps what is already typed (e.g. after rotation) and only
          * picks the sender if none is picked yet. [session] names one opening of the screen: a start for the
          * session [reset] closed does nothing (null: not tracked).
@@ -624,8 +630,12 @@ class ComposeViewModel
         private suspend fun loadDraft(request: DraftRequest) {
             val loaded =
                 try {
-                    val id = request.draftId ?: request.messageId?.let { core.openDraft(it) } ?: return
-                    id to core.getDraft(id)
+                    // After any save still running (#1998 review): a left message's draft reopened at once shows
+                    // what was left, not the text before it.
+                    saveLock.withLock {
+                        val id = request.draftId ?: request.messageId?.let { core.openDraft(it) } ?: return
+                        id to core.getDraft(id)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -819,21 +829,17 @@ class ComposeViewModel
                 false
             }
 
-        /**
-         * Saves [draft] into [draftId], or, with [retryGone], as a new draft when that one is gone. Returns the
-         * draft's id.
-         */
+        /** Saves [draft] into [draftId], or as a new draft when that one is gone. Returns the draft's id. */
         private suspend fun writeDraft(
             draftId: Long?,
             draft: ComposeDraft,
-            retryGone: Boolean = true,
         ): Long =
             try {
                 core.saveDraft(draftId, draft)
             } catch (e: DraftFailure.NotFound) {
                 // Gone meanwhile, e.g. moved by a save that ran past a failed Send (#1554 review): what's on screen is
                 // kept as a new draft.
-                if (draftId == null || !retryGone) throw e
+                if (draftId == null) throw e
                 core.saveDraft(null, draft)
             }
 
@@ -863,14 +869,18 @@ class ComposeViewModel
             reset()
             // Read under the lock: a save of that message still running stored its draft here.
             when {
-                // Not saved again if gone: the user deleted it from Drafts since.
-                draft != null -> keepLeft(draft, moved, retryGone = false) { leftDraftIds.remove(generation) }
+                // Kept as new if its draft is gone (#1998 review): a stale id after a move can't be told from a
+                // delete in Drafts, and losing what was typed is worse.
+                draft != null -> keepLeft(draft, moved) { leftDraftIds.remove(generation) }
                 emptied ->
                     viewModelScope.launch {
-                        saveLock.withLock {
-                            val id = leftDraftIds.remove(generation)
-                            id?.let { deleteQuietly(it) }
-                            pushAll(moved, s.fromAccountId.takeIf { id != null })
+                        // Waiting for the lock too (#1998 review): a cleared view model still deletes it.
+                        withContext(NonCancellable) {
+                            saveLock.withLock {
+                                val id = leftDraftIds.remove(generation)
+                                id?.let { deleteQuietly(it) }
+                                pushAll(moved, s.fromAccountId.takeIf { id != null })
+                            }
                         }
                     }
                 else -> pushAll(moved, null)
@@ -885,25 +895,28 @@ class ComposeViewModel
         private fun keepLeft(
             draft: ComposeDraft,
             moved: List<Long>,
-            retryGone: Boolean,
             draftId: () -> Long?,
         ) {
             viewModelScope.launch {
-                val saved =
-                    saveLock.withLock {
-                        val id = draftId()
-                        try {
-                            withContext(NonCancellable) { writeDraft(id, draft, retryGone) }
-                            true
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            runCatching { Log.w(CoreLog.TAG, "compose: left draft not saved: ${e::class.simpleName}") }
-                            false
+                // Waiting for the lock too (#1998 review): a view model cleared meanwhile still saves the message.
+                withContext(NonCancellable) {
+                    val saved =
+                        saveLock.withLock {
+                            try {
+                                writeDraft(draftId(), draft)
+                                true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                runCatching {
+                                    Log.w(CoreLog.TAG, "compose: left draft not saved: ${e::class.simpleName}")
+                                }
+                                false
+                            }
                         }
-                    }
-                // On the server soon, as a closed draft is (#1471).
-                pushAll(moved, draft.accountId.takeIf { saved })
+                    // On the server soon, as a closed draft is (#1471).
+                    pushAll(moved, draft.accountId.takeIf { saved })
+                }
             }
         }
 
@@ -918,8 +931,8 @@ class ComposeViewModel
             draftId: Long?,
             moved: List<Long>,
         ): Boolean {
-            if (opening == startGeneration) return false
-            if (failed) keepLeft(draft, moved, retryGone = true) { draftId }
+            if (opening == messageGeneration) return false
+            if (failed) keepLeft(draft, moved) { draftId }
             return true
         }
 
@@ -1489,7 +1502,7 @@ class ComposeViewModel
                     rich = committed.richDoc(),
                     identity = committed.identity,
                 )
-            val opening = startGeneration
+            val opening = messageGeneration
             viewModelScope.launch {
                 val delay = settings.undoSendSeconds.first()
                 if (delay > 0) {
@@ -1564,7 +1577,7 @@ class ComposeViewModel
                     rich = committed.richDoc(),
                     identity = committed.identity,
                 )
-            val opening = startGeneration
+            val opening = messageGeneration
             viewModelScope.launch {
                 try {
                     core.scheduleMessage(draft, sendAt)
@@ -1680,7 +1693,7 @@ class ComposeViewModel
             val moved = endSaves()
             // Its screen leaving before the delete ends keeps nothing (#1989 self-review).
             discardedAt = saveGeneration
-            val opening = startGeneration
+            val opening = messageGeneration
             val id = _state.value.draftId
             _state.update { it.copy(confirmingDiscard = false) }
             val account = _state.value.fromAccountId
@@ -1689,7 +1702,7 @@ class ComposeViewModel
                 id?.let { deleteAfterSaves(it) }
                 pushAll(moved, account.takeIf { id != null })
                 // Left meanwhile: the state is the next message's.
-                if (opening == startGeneration) _state.update { it.copy(result = ComposeResult.Closed) }
+                if (opening == messageGeneration) _state.update { it.copy(result = ComposeResult.Closed) }
             }
         }
 
@@ -1709,6 +1722,7 @@ class ComposeViewModel
         fun reset() {
             closedSession = startedSession
             startGeneration++
+            messageGeneration++
             // A load still running belongs to the old message (#435): stop it, and its end mustn't unlock anything.
             loadJob?.cancel()
             loadGeneration++
