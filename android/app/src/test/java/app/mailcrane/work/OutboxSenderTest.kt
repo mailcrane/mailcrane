@@ -65,6 +65,7 @@ class OutboxSenderTest {
             val sends = AccountSends()
             val log = mutableListOf<String>()
             val recover: suspend (Long) -> Unit = { log += "recover" }
+
             suspend fun pass(result: () -> OutboxStatus) =
                 try {
                     sendAndCheck(sends, 1, recover) {
