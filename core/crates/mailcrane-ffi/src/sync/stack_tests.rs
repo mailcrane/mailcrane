@@ -5,10 +5,9 @@
 //! stack far smaller than that work needs, so it passes only if the engine
 //! runs its work on a thread of its own.
 
-use super::tests::Platform;
 use super::*;
 use crate::actions::MessageAction;
-use crate::secrets::{install_for_test, PlatformSecretStore};
+use crate::secrets::share_for_test;
 use mailcrane_testkit::FakeImap;
 
 /// Well below what a pooled snooze needs today in a debug build.
@@ -72,14 +71,7 @@ fn pooled_and_sync_calls_run_from_a_small_stack_thread() {
         })
         .expect("account");
     drop(store);
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
     let engine = SyncEngine::new(
         path.to_string_lossy().into_owned(),
         Arc::new(super::tests::Collect::default()),

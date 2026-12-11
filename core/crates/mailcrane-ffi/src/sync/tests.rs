@@ -1,7 +1,7 @@
 //! The FFI sync calls end to end against the fake IMAP server.
 
 use super::*;
-use crate::secrets::{install_for_test, PlatformSecretStore, SecretStoreError};
+use crate::secrets::{share_for_test, PlatformSecretStore, SecretStoreError};
 use mailcrane_store::{FolderId, NewAccount, NewFolder};
 use mailcrane_testkit::FakeImap;
 use std::collections::HashMap;
@@ -99,14 +99,7 @@ fn sync_load_older_and_fetch_body_through_the_ffi() {
         .expect("folder");
     drop(store);
 
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
 
     let collect = Arc::new(Collect::default());
     let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
@@ -254,14 +247,7 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
         })
         .expect("folder");
 
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
 
     let collect = Arc::new(Collect::default());
     let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
@@ -318,8 +304,9 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
     drop(guard);
     wait_for(HANG_GUARD, || uids() == 4);
     // The row is stored before the sync's rules, threading and listener
-    // are done; a stop then can't be seen until they are (#1939). Stop
-    // once the loop is back in IDLE.
+    // are done. A stop in that window can run over its limit, or cut the
+    // sync short at its next await, and no DONE is sent (#1939, #1992).
+    // Stop once the loop is back in IDLE.
     wait_for(HANG_GUARD, || idles() > idles_before_stop);
 
     // Stop ends IDLE and logs out (the commands below), not by waiting:
@@ -460,14 +447,7 @@ fn new_mail_is_notified_until_acknowledged_through_background_sync() {
         })
         .expect("account");
     drop(store);
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
     let engine = SyncEngine::new(
         path.to_string_lossy().into_owned(),
         Arc::new(Collect::default()),
@@ -561,14 +541,7 @@ fn a_jmap_account_syncs_through_the_same_calls() {
         )
         .expect("account");
     drop(store);
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
     let engine = SyncEngine::new(
         path.to_string_lossy().into_owned(),
         Arc::new(Collect::default()),
@@ -696,14 +669,7 @@ fn a_local_only_account_never_connects() {
         .expect("message");
     drop(store);
 
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
 
     let collect = Arc::new(Collect::default());
     let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
@@ -804,14 +770,7 @@ fn an_unreadable_local_marker_fails_loudly_and_never_connects() {
         .expect("rename");
     drop(conn);
 
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
     let collect = Arc::new(Collect::default());
     let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
     *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
@@ -908,14 +867,7 @@ fn the_servers_namespace_is_used_for_top_level_folders() {
         })
         .expect("account");
     drop(store);
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
     let engine = SyncEngine::new(
         path.to_string_lossy().into_owned(),
         Arc::new(Collect::default()),
@@ -1006,14 +958,7 @@ fn a_jmap_account_manages_folders_through_mailbox_set() {
         )
         .expect("account");
     drop(store);
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
     let db = path.to_string_lossy().into_owned();
     let engine = SyncEngine::new(db.clone(), Arc::new(Collect::default()));
     *engine.extra_root_cert.lock().expect("lock") = Some(server.root_cert_der().to_vec());
@@ -1160,14 +1105,7 @@ fn opening_on_one_account_while_another_account_syncs_works() {
         .insert_jmap_account(&new_account("ana@example.org"), &server.base_url())
         .expect("account a");
     drop(store);
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(a.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
     let engine = SyncEngine::new(
         path.to_string_lossy().into_owned(),
         Arc::new(Collect::default()),
@@ -1273,14 +1211,7 @@ fn new_mail_never_takes_the_id_of_a_message_moved_away_in_the_same_refresh() {
         })
         .expect("account");
     drop(store);
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let _lease = install_for_test(platform);
+    let _lease = share_for_test();
     let collect = Arc::new(Collect::default());
     let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
     *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
@@ -1444,14 +1375,7 @@ mod following {
                 .upsert_folder(&folder("Trash", Some(FolderRole::Trash)))
                 .expect("trash");
             drop(store);
-            let platform = Arc::new(Platform::default());
-            platform
-                .put(
-                    SecretKey::account_password(account.0).as_str().to_owned(),
-                    b"pw".to_vec(),
-                )
-                .expect("password");
-            let lease = install_for_test(platform);
+            let lease = share_for_test();
             let collect = Arc::new(Collect::default());
             let mut engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
             if let Some(n) = initial_count {

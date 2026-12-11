@@ -2,9 +2,9 @@
 //! app's whole path from registering the endpoint to turning push off.
 
 use super::prefetch_tests::runtime_for_fakes;
-use super::tests::{Collect, Platform};
+use super::tests::Collect;
 use super::*;
-use crate::secrets::{install_for_test, PlatformSecretStore, SecretStoreLease};
+use crate::secrets::{share_for_test, SecretStoreLease};
 use mailcrane_store::NewAccount;
 use mailcrane_testkit::{FakeJmap, FakePush};
 
@@ -45,14 +45,7 @@ pub(super) fn jmap_engine_with(
         )
         .expect("account");
     drop(store);
-    let platform = Arc::new(Platform::default());
-    platform
-        .put(
-            SecretKey::account_password(account.0).as_str().to_owned(),
-            b"pw".to_vec(),
-        )
-        .expect("password");
-    let lease = install_for_test(platform);
+    let lease = share_for_test();
     let engine = SyncEngine::new(path.clone(), listener);
     *engine.extra_root_cert.lock().expect("lock") = Some(server.root_cert_der().to_vec());
     (lease, engine, path, account)
