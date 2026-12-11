@@ -313,14 +313,15 @@ Set-TestEnv
 function Get-Keepers { return @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like "*keep-dev-mail*" -and $_.CommandLine -like "*$PSScriptRoot*" }) }
 function Read-StateFile { $p = Join-Path $state 'emu-dev-mail.json'; if (Test-Path -LiteralPath $p) { Get-Content -Raw -LiteralPath $p | ConvertFrom-Json } }
 
-# 13. the keeper without start's token
+# 13. the keeper without start's token. The record holds only the token's SHA-256.
+$abcHash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('abc')) | ForEach-Object { $_.ToString('x2') })
 $r = Run @('keep-dev-mail')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'runs only when') 'keep-dev-mail without a token is refused'
-Set-Content -LiteralPath (Join-Path $state 'emu-dev-mail.json') -Value ('{"token":"abc","created":' + [DateTime]::UtcNow.Ticks + '}')
+Set-Content -LiteralPath (Join-Path $state 'emu-dev-mail.json') -Value ('{"tokenHash":"' + $abcHash + '","created":' + [DateTime]::UtcNow.Ticks + '}')
 $env:EMU_DEV_MAIL_TOKEN = 'abd'
 $r = Run @('keep-dev-mail')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'runs only when') 'keep-dev-mail with the wrong token is refused'
-Set-Content -LiteralPath (Join-Path $state 'emu-dev-mail.json') -Value ('{"token":"abc","created":' + [DateTime]::UtcNow.AddMinutes(-5).Ticks + '}')
+Set-Content -LiteralPath (Join-Path $state 'emu-dev-mail.json') -Value ('{"tokenHash":"' + $abcHash + '","created":' + [DateTime]::UtcNow.AddMinutes(-5).Ticks + '}')
 $env:EMU_DEV_MAIL_TOKEN = 'abc'
 $r = Run @('keep-dev-mail')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'runs only when') 'keep-dev-mail with a stale token is refused'
@@ -343,7 +344,7 @@ Set-TestEnv
 $r = Run @('dev-mail', 'start', '-NewMailEvery', '30')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'IMAP 1993/1143, SMTP 1465/1587, JMAP 1443') 'dev-mail start waits for the port and prints the ports'
 $st = Read-StateFile
-Check ($st -and $st.pid -and $st.start -and -not $st.token) "the keeper recorded its pid and start time and cleared the token (got $($st | ConvertTo-Json -Compress))"
+Check ($st -and $st.pid -and $st.start -and -not $st.token -and -not $st.tokenHash) "the keeper recorded its pid and start time and cleared the token (got $($st | ConvertTo-Json -Compress))"
 $hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
 Check ($hl.Count -eq 1 -and $hl[0] -like 'heavy cargo xtask dev-mail --new-mail-every 30 in *') "the keeper runs heavy.ps1 cargo xtask dev-mail --new-mail-every 30 (got $($hl -join ' | '))"
 $r = Run @('dev-mail', 'start')
@@ -381,13 +382,14 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'and one stop 
 $env:EMU_KEEPER_DELAY_MS = '3000'
 $starter = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir 'start-during-stop.txt')
 $null = $starter.Handle
-for ($i = 0; $i -lt 200 -and -not (Read-StateFile).token; $i++) { Start-Sleep -Milliseconds 50 }
-$tokenSeen = [bool](Read-StateFile).token
+for ($i = 0; $i -lt 200 -and -not (Read-StateFile).tokenHash; $i++) { Start-Sleep -Milliseconds 50 }
+$tokenSeen = [bool](Read-StateFile).tokenHash
+$tokenPlain = [bool](Read-StateFile).token
 $r = Run @('dev-mail', 'stop')
 $starter.WaitForExit()
 Remove-Item Env:\EMU_KEEPER_DELAY_MS
 Start-Sleep -Milliseconds 500
-Check $tokenSeen 'the stop below ran while start had only written its token'
+Check ($tokenSeen -and -not $tokenPlain) 'the stop below ran while start had only written its token record (its hash, never the token)'
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped' -and -not ($r.Out -match "isn't running")) 'a stop during a start waits for it and stops it'
 Check (@(Get-Keepers).Count -eq 0 -and -not (Read-StateFile) -and -not (Test-TestPort)) "after that stop: no keeper, no record, port closed (keepers: $(@(Get-Keepers).Count))"
 
@@ -398,11 +400,13 @@ $r = Run @('dev-mail', 'start')
 $orphanFile = Join-Path $dir 'orphan.pid'
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still listens' -and (Read-StateFile).heavyPid) 'a stop that leaves the port open exits 1 and keeps the record'
-if (Test-Path -LiteralPath $orphanFile) { Stop-Process -Id ([int](Get-Content $orphanFile)) -Force -ErrorAction SilentlyContinue; Remove-Item -Force $orphanFile }
 Remove-Item Env:\FAKE_HEAVY_ORPHAN
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still listens' -and $r.Out -match 'not a process this script started' -and -not (Read-StateFile)) 'a retry with nothing of ours left: exit 1 (port still open), record cleared'
+if (Test-Path -LiteralPath $orphanFile) { Stop-Process -Id ([int](Get-Content $orphanFile)) -Force -ErrorAction SilentlyContinue; Remove-Item -Force $orphanFile }
 Start-Sleep -Milliseconds 300
 $r = Run @('dev-mail', 'stop')
-CheckRun $r ($r.Code -eq 0 -and -not (Read-StateFile)) 'once the port is closed, the next stop clears the record'
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "isn't running") 'once the port is closed, stop says not running'
 
 # The keeper killed by hand: status says so; the next start starts a new one.
 [IO.File]::WriteAllText($heavyLog, '')

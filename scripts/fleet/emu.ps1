@@ -7,6 +7,7 @@ emulator named in qa-emulators.json that says it is one, and only the app id app
     scripts/fleet/emu.ps1 install -Apk <path> [-Emulator <name>]
     scripts/fleet/emu.ps1 dev-mail start [-NewMailEvery <s>] [-Emulator <name>]
     scripts/fleet/emu.ps1 dev-mail stop | status
+From Git Bash, which can't run a .ps1 itself: powershell -NoProfile -File scripts/fleet/emu.ps1 ...
 
 The maintainer approved debug installs and dev-mail on the emulator for good (11 Dec). Raw `adb install`
 stays denied in every seat; this script is allowlisted instead, so the script is the permission boundary:
@@ -46,8 +47,9 @@ dev-mail:
 - status: the keeper is alive, heavy.ps1 -Status lists the keeper's dev-mail server (heavy relaunches
   itself, so that is the server record of the recorded heavy run or its child), port 1993 listens. Exit 0
   when all three hold, 1 otherwise.
-- keep-dev-mail runs only with the one-time token start wrote to the record and passed in its
-  environment, so no seat can use it to skip the device check.
+- keep-dev-mail runs only with the one-time token start passed in its environment (the record holds only
+  its SHA-256, so reading the shared record doesn't give it away), and only within 2 minutes of the start
+  that wrote it, so no seat can use it to skip the device check.
 
 .PARAMETER Verb
 install, dev-mail, or keep-dev-mail (internal, started only by `dev-mail start`).
@@ -255,15 +257,36 @@ function Test-PortOpen {
     finally { $c.Close() }
 }
 
+# Read and replaced with retries: the keeper, start, stop and status (which takes no lock) all touch it.
+# Read with every share mode, so a reader never blocks the replace; replaced with File.Replace, so a reader
+# never finds it missing in between.
 function Read-State {
-    if (-not (Test-Path -LiteralPath $statePath)) { return $null }
-    try { return (Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json) } catch { return $null }
+    for ($try = 1; $try -le 20; $try++) {
+        if (-not (Test-Path -LiteralPath $statePath)) { return $null }
+        try {
+            $fs = [IO.File]::Open($statePath, 'Open', 'Read', 'ReadWrite, Delete')
+            try { $text = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+            return ($text | ConvertFrom-Json)
+        } catch [IO.FileNotFoundException] { return $null }
+        catch [IO.IOException] { Start-Sleep -Milliseconds 50 }
+        catch { return $null }
+    }
+    return $null
 }
 function Write-State($State) {
     New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
     $tmp = "$statePath.$PID.tmp"
-    $State | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $tmp
-    Move-Item -Force -LiteralPath $tmp -Destination $statePath
+    [IO.File]::WriteAllText($tmp, ($State | ConvertTo-Json -Compress))
+    for ($try = 1; $try -le 20; $try++) {
+        try {
+            if ([IO.File]::Exists($statePath)) { [IO.File]::Replace($tmp, $statePath, [NullString]::Value) } else { [IO.File]::Move($tmp, $statePath) }
+            return
+        } catch { if ($try -eq 20) { Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue; throw }; Start-Sleep -Milliseconds 50 }
+    }
+}
+function Get-TokenHash([string] $Token) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    return (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Token)) | ForEach-Object { $_.ToString('x2') }))
 }
 function Clear-State { Remove-Item -Force -LiteralPath $statePath -ErrorAction SilentlyContinue }
 
@@ -302,8 +325,9 @@ function Get-HeavyRunIds($State) {
     $kids = @()
     try { $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$State.heavyPid)" -ErrorAction Stop) } catch { }
     foreach ($k in $kids) {
-        # A child older than the run has a parent id Windows gave out before: not this run's.
-        if ($k.CreationDate -and $k.CreationDate.ToUniversalTime().Ticks -ge [long]$State.heavyStart - 10000000) { $ids += [int]$k.ProcessId }
+        # A child older than the run has a parent id Windows gave out before: not this run's (heavy.ps1's
+        # 1 ms tolerance).
+        if ($k.CreationDate -and $k.CreationDate.ToUniversalTime().Ticks -ge [long]$State.heavyStart - 10000) { $ids += [int]$k.ProcessId }
     }
     return $ids
 }
@@ -349,7 +373,8 @@ function Start-DevMail {
     if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer). Nothing was started." }
     if ($alive -eq 'yes') {
         # Its build may still be running (an earlier start that gave up): the ports only once they listen.
-        if ((Wait-Port $startWait $null) -ne 'open') {
+        $kp = Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue
+        if ((Wait-Port $startWait $kp) -ne 'open') {
             Exit-Refused "dev-mail's keeper is running (pid $($st.pid), started by $($st.seat)), but port $port doesn't listen yet. Log: $logPath"
         }
         Write-Output "emu: dev-mail is already running (pid $($st.pid), started by $($st.seat)). Ports: $Ports."
@@ -358,7 +383,7 @@ function Start-DevMail {
     if (Test-PortOpen) { Exit-Refused "port $port is in use (another seat's dev-mail?). Nothing was started." }
     $token = [guid]::NewGuid().ToString('N')
     $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { Split-Path -Leaf (Get-Location) }
-    Write-State ([pscustomobject]@{ token = $token; seat = $seat; serial = $serial; created = [DateTime]::UtcNow.Ticks })
+    Write-State ([pscustomobject]@{ tokenHash = (Get-TokenHash $token); seat = $seat; serial = $serial; created = [DateTime]::UtcNow.Ticks })
     $keeperArgs = @('-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`"", 'keep-dev-mail')
     if ($NewMailEvery) { $keeperArgs += @('-NewMailEvery', "$NewMailEvery") }
     $psExe = (Get-Process -Id $PID).Path
@@ -375,7 +400,7 @@ function Start-DevMail {
     }
     if ($waited -eq 'exited') {
         $st = Read-State
-        if ($st -and $st.token -eq $token) { Clear-State }
+        if ($st -and $st.tokenHash -eq (Get-TokenHash $token)) { Clear-State }
         [Console]::Error.WriteLine("emu: dev-mail's keeper exited (code $($keeper.ExitCode)) before port $port listened.")
         Write-LogTail
         exit 1
@@ -407,7 +432,9 @@ function Stop-DevMail {
     if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer); the record is kept. Try again." }
     $run = @(Get-HeavyRunIds $st)
     if ($alive -eq 'no' -and $run.Count -eq 0) {
+        # Nothing of ours is left to stop, so the record goes; a port still open is someone else's server.
         Clear-State
+        if (Test-PortOpen) { Exit-Refused "dev-mail's keeper and heavy run are gone, but port $port still listens: not a process this script started. heavy.ps1 -Status says whose server it is." }
         Write-Output "emu: dev-mail isn't running (no live keeper recorded)."
         exit 0
     }
@@ -430,7 +457,7 @@ function Stop-DevMail {
         $closed = Wait-PortClosed 10
     }
     if (-not $closed) {
-        # Kept, so a retry can still find the run; once the port is closed, the next stop clears it.
+        # Kept, so a retry can still reach the run while it lives.
         Exit-Refused "the keeper is stopped, but port $port still listens; the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
     }
     Clear-State
@@ -440,7 +467,8 @@ function Stop-DevMail {
 
 function Get-DevMailStatus {
     $st = Read-State
-    $alive = (Test-Keeper $st) -eq 'yes'
+    $keeper = Test-Keeper $st
+    $alive = $keeper -eq 'yes'
     $r = Invoke-HeavyStatus
     # The keeper's own server: heavy's record names the heavy.ps1 run the keeper started, or its child.
     $server = @()
@@ -448,7 +476,7 @@ function Get-DevMailStatus {
         $server += @($r.Out -split "`n" | Where-Object { $_ -match 'server outside the slot:.*dev-mail' -and $_ -match "\(pid $id\)" })
     }
     $open = Test-PortOpen
-    $keeperLine = if ($alive) { "running (pid $($st.pid), started by $($st.seat))" } else { 'not running' }
+    $keeperLine = if ($alive) { "running (pid $($st.pid), started by $($st.seat))" } elseif ($keeper -eq 'unknown') { "unknown: WMI didn't answer (pid $($st.pid)); try again" } else { 'not running' }
     Write-Output "emu: keeper: $keeperLine"
     Write-Output "emu: heavy.ps1 -Status: $(if ($server.Count -gt 0) { $server[0].Trim() } else { "no dev-mail server of this keeper's listed" })"
     Write-Output "emu: port ${port}: $(if ($open) { 'listening' } else { 'closed' })"
@@ -466,7 +494,7 @@ function Invoke-Keeper {
     $st = Read-State
     # One-time and short-lived: start claims it within seconds, so an older token is never honoured.
     $fresh = $st -and $st.created -and ([DateTime]::UtcNow.Ticks - [long]$st.created) -lt [TimeSpan]::FromMinutes(2).Ticks
-    if (-not $token -or -not $fresh -or -not $st.token -or $st.token -cne $token -or $st.pid) {
+    if (-not $token -or -not $fresh -or -not $st.tokenHash -or $st.tokenHash -cne (Get-TokenHash $token) -or $st.pid) {
         Exit-Refused 'keep-dev-mail runs only when `emu.ps1 dev-mail start` starts it. Use that.'
     }
     $mine = Get-StartTicks $PID
