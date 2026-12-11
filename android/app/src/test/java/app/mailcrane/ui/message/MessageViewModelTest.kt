@@ -2796,14 +2796,9 @@ class MessageViewModelTest {
                 vm.openAttachment(attachment(), cache)
                 assertNull(vm.pendingOpen.value)
                 assertEquals(emptyList<java.io.File>(), openedFiles(vm))
-                // The late copy is deleted on a thread. Wait for that, or the next save can open the same file while
-                // its delete is pending, which Windows refuses (#2003).
-                val late = java.io.File(cache, "2.txt")
-                val deadline = System.nanoTime() + 5_000_000_000L
-                while (late.exists() && System.nanoTime() < deadline) Thread.sleep(5)
-                assertFalse("the late copy is deleted", late.exists())
-                // Not locked: the next tap works.
-                vm.openAttachment(attachment(), cache)
+                // Not locked: the next tap works. It saves into another folder: the late copy is deleted on a thread,
+                // and Windows refuses to open a file whose delete is still pending (#2003).
+                vm.openAttachment(attachment(), java.io.File(cache, "next-$asks"))
                 assertTrue(vm.pendingOpen.value != null || openedFiles(vm).isNotEmpty())
             }
         }

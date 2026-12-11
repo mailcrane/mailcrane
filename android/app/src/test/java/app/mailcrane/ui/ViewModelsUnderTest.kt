@@ -19,10 +19,12 @@ import kotlin.reflect.KClass
  *
  * The wait relies on Main being an `UnconfinedTestDispatcher`, as the tests set it: a cancelled coroutine then
  * finishes as soon as it is cancelled, with no scheduler left to advance once `runTest` has returned. Threads a
- * view model starts itself (as `onCleared` may) are not waited for: they never touch Main.
+ * view model starts itself (as `MessageViewModel.onCleared` does, to delete files and close the message) are not
+ * waited for and can still be running in the next test: they never touch Main, and only reach the finished test's
+ * fakes and files.
  */
 class ViewModelsUnderTest {
-    private val store = ViewModelStore()
+    private var store = ViewModelStore()
     private val jobs = mutableListOf<Pair<String, Job>>()
     private var made = 0
 
@@ -39,20 +41,30 @@ class ViewModelsUnderTest {
     }
 
     /**
-     * Clears every view model made since the last call, then waits until none of their coroutines is left. Throws,
-     * naming the view models whose work is still running, if that takes longer than [CLEAR_TIMEOUT_MS] (work under
-     * `NonCancellable` waiting on a fake, say). The wait runs even if an `onCleared` throws.
+     * Clears every view model made since the last call, then waits until none of their coroutines is left. An
+     * `onCleared` that throws is rethrown once the wait is over; the view models it kept the store from clearing are
+     * cancelled instead. Throws, naming the view models whose work is still running, if the wait takes longer than
+     * [CLEAR_TIMEOUT_MS] (work under `NonCancellable` waiting on a fake, say). Each call starts a new store, so one
+     * test's failed teardown never reaches the next test.
      */
     fun clear() {
         val running = jobs.toList()
         jobs.clear()
-        try {
-            store.clear()
-        } finally {
-            runBlocking { withTimeoutOrNull(CLEAR_TIMEOUT_MS) { running.map { it.second }.joinAll() } }
-            val left = running.filterNot { it.second.isCompleted }.map { it.first }
-            check(left.isEmpty()) { "still running ${CLEAR_TIMEOUT_MS / 1000} s after they were cleared: $left" }
+        val cleared = store
+        store = ViewModelStore()
+        val failure = runCatching { cleared.clear() }.exceptionOrNull()
+        if (failure != null) running.forEach { it.second.cancel() }
+        runBlocking { withTimeoutOrNull(CLEAR_TIMEOUT_MS) { running.map { it.second }.joinAll() } }
+        val left = running.filterNot { it.second.isCompleted }.map { it.first }
+        val stuck =
+            left.takeIf { it.isNotEmpty() }?.let {
+                IllegalStateException("still running ${CLEAR_TIMEOUT_MS / 1000} s after they were cleared: $it")
+            }
+        if (failure != null) {
+            stuck?.let(failure::addSuppressed)
+            throw failure
         }
+        if (stuck != null) throw stuck
     }
 
     private companion object {
