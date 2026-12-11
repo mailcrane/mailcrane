@@ -1424,6 +1424,37 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aBlankReopenedDraftEditedAutosavedAndTypedBackKeepsNoEdit() {
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        core.drafts[50] = plans().copy(to = emptyList(), subject = "", bodyText = "  ")
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        scheduler.runCurrent()
+        vm.onBodyChange("  x")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals("  x", core.drafts.getValue(50).bodyText)
+        vm.onBodyChange("  ")
+        vm.requestClose()
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertNull("the undone edit isn't left behind", core.drafts[50]?.bodyText?.takeIf { it.contains("x") })
+    }
+
+    @Test
+    fun theIdentityBccBackWithItsIdentityIsNoEdit() {
+        val vm = started(identityCore())
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        vm.removeRecipient(RecipientField.BCC, 0)
+        assertTrue(vm.state.value.edited)
+        vm.onFromChoice(vm.state.value.fromChoices[0])
+        vm.onFromChoice(vm.state.value.fromChoices[1])
+        assertEquals(setOf("log@example.org"), vm.state.value.identityBcc)
+        assertFalse("its chip is back: nothing differs from what was filled in", vm.state.value.edited)
+    }
+
+    @Test
     fun anUntouchedReopenedDraftOfOnlySpacesIsKept() {
         // #2002 review: an untouched reopened draft stays as it was, even one that holds nothing but spaces.
         val core = FakeCore()

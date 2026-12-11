@@ -641,6 +641,8 @@ class ComposeViewModel
                 identity = next,
                 bcc = bcc.copy(chips = chips),
                 identityBcc = owned,
+                // Back to the identity it was filled in with, its chips are all back: no longer a removal.
+                identityBccRemoved = identityBccRemoved && owned != filledSender.identityBcc,
                 showCcBcc = showCcBcc || chips.isNotEmpty(),
             )
         }
@@ -1623,10 +1625,11 @@ class ComposeViewModel
                             saveLocked(generation)
                         } else {
                             // Emptied in this opening, or a draft this opening made of edits since undone (#1986).
-                            // An untouched reopened draft stays as it was, even one with nothing in it (#2002 review).
+                            // An untouched reopened draft stays as it was, even one with nothing in it (#2002 review);
+                            // a blank one a save changed goes, as before, rather than keep the undone edit.
                             val drop =
                                 if (now.openedDraft != null) {
-                                    !now.hasContent && (now.edited || now.senderChanged)
+                                    !now.hasContent && (now.edited || now.draftWritten)
                                 } else {
                                     !now.hasContent || now.draftWritten
                                 }
