@@ -2,7 +2,8 @@
 # Runs heavy commands (Gradle, or cargo build/test/clippy/xtask ci): two cargo jobs, or one other job, at a time
 # on this machine (#602, #1539). The Git Bash twin of scripts/fleet/heavy.ps1: on
 # Windows it hands over to heavy.ps1, so both share the same machine-wide
-# mutexes; elsewhere it takes one flock (no second slot). See heavy.ps1 for details.
+# mutexes; elsewhere it takes one flock (no second slot, no memory floor) and sets the same thread limits:
+# CARGO_BUILD_JOBS=4 and --max-workers=2 after a gradlew command, unless set (#1971). See heavy.ps1 for details.
 #
 # Usage: scripts/fleet/heavy.sh ./gradlew ktlintCheck
 set -eu
@@ -25,6 +26,16 @@ if ! flock -n 9; then
     echo "heavy: waiting for another run"
     flock 9
 fi
+
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+case "$1" in
+    *gradlew|*gradlew.bat)
+        case " $* ${GRADLE_OPTS:-} ${JAVA_OPTS:-} " in
+            *--max-workers*|*org.gradle.workers.max*) ;;
+            *) set -- "$@" --max-workers=2 ;;
+        esac
+        ;;
+esac
 
 code=0
 "$@" || code=$?

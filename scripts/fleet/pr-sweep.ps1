@@ -1386,11 +1386,14 @@ if (-not $NoMemory -and ($MemoryFreeMB -ge 0 -or (-not $Json -and $Out -eq 'tabl
             if ([int]$perf.AvailableMBytes -gt 0) { $availMB = [int]$perf.AvailableMBytes }
         } catch {}
     }
-    if ($null -ne $availMB -and $availMB -lt 2048) {
+    # heavy.ps1's floor, which MAILCRANE_HEAVY_MIN_FREE_MB_OTHER changes there too (#1977 review).
+    $lowUnder = 2048
+    if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { $lowUnder = [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER }
+    if ($null -ne $availMB -and $availMB -lt $lowUnder) {
         $memoryLow = $true
         $top = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 |
             ForEach-Object { '{0} {1} {2} MB' -f $_.ProcessName, $_.Id, [int]($_.WorkingSet64 / 1MB) })
-        Write-Output "MEMORY LOW: $availMB MB available (under 2048); using the most: $($top -join '; '). Claude Code stops background processes when memory runs out: hold heavy jobs (#1971)."
+        Write-Output "MEMORY LOW: $availMB MB available (under $lowUnder); using the most: $($top -join '; '). Claude Code stops background processes when memory runs out: hold heavy jobs (#1971)."
     }
 }
 # The heavy slot (#1210): its holder and age; HEAVY-STUCK, with the pid and seat, over 15 minutes.

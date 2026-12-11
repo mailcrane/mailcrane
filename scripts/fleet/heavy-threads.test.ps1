@@ -54,7 +54,7 @@ function Read-Log { if (Test-Path $log) { @(Get-Content $log | ForEach-Object { 
 # One heavy.ps1 run: the given free memory (a number, or text that isn't one) and environment.
 function Invoke-Case([string] $FreeMB, [hashtable] $EnvVars, [string[]] $Command) {
     Remove-Item -Force $log -ErrorAction SilentlyContinue
-    Remove-Item Env:\CARGO_BUILD_JOBS, Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS -ErrorAction SilentlyContinue
+    Remove-Item Env:\CARGO_BUILD_JOBS, Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS, Env:\GRADLE_OPTS, Env:\JAVA_OPTS -ErrorAction SilentlyContinue
     $FreeMB | Set-Content $freeFile
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:\$k" $EnvVars[$k] }
     $started = Get-Date
@@ -90,6 +90,9 @@ try {
     Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle lintDebug --max-workers=6') 'a --max-workers=N the caller set is kept, and not doubled' (Format-Case $r)
     $r = Invoke-Case '65536' @{} @($fakeGradle, 'lintDebug', '--max-workers', '3')
     Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle lintDebug --max-workers 3') 'a "--max-workers N" the caller set is kept' (Format-Case $r)
+    # Set through GRADLE_OPTS (#1977 review): the flag would override it, so none is added.
+    $r = Invoke-Case '65536' @{ GRADLE_OPTS = '-Dorg.gradle.workers.max=4' } @($fakeGradle, 'lintDebug')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle lintDebug') 'org.gradle.workers.max in GRADLE_OPTS is kept, with no --max-workers added' (Format-Case $r)
     # gradlew as one whole argument: the flag goes right after it, so it never lands on a later command.
     $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', $fakeGradle, 'assembleDebug')
     Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle --max-workers=2 assembleDebug') 'gradlew as one whole argument (cmd /c gradlew.bat) gets --max-workers=2 right after it' (Format-Case $r)
@@ -112,7 +115,7 @@ try {
     Remove-Item -Force $log -ErrorAction SilentlyContinue
     '1800' | Set-Content $freeFile
     $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '60'
-    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy, $fakeCargo, 'check')
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$heavy`"", "`"$fakeCargo`"", 'check')
     $null = $p.Handle
     Start-Sleep -Seconds 3
     $early = @(Read-Log).Count
