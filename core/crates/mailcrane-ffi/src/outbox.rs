@@ -406,6 +406,36 @@ fn purge_deleted(db_path: &str) {
     }
 }
 
+/// Decides who sends the account's scheduled messages whose sender isn't
+/// decided yet (M4-07, #1938), through core's [`outbox::decide_scheduled`]:
+/// the server holds what it can (RFC 4865 `FUTURERELEASE`), the rest is
+/// marked for this device, and a scheduled message whose time has passed
+/// goes to the device and out in this same pass. A server that can't be
+/// reached for its capabilities leaves them undecided, to ask again next
+/// pass. Its own function so the `Store` is dropped before the due loop
+/// opens one per message.
+async fn decide_scheduled(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    options: &core::SendOptions,
+) -> Result<(), mailcrane_store::StoreError> {
+    let store = Store::open(db_path)?;
+    // Signed out for sending (#766): no SMTP login until the user signs in
+    // again, so the server isn't asked and they stay undecided. One that
+    // comes due meanwhile is kept queued by the due loop, as other mail is.
+    // A JMAP account is decided without a login (the device sends), so it
+    // goes on to core either way.
+    let jmap = matches!(
+        store.account_protocol(account)?,
+        Some(mailcrane_store::Protocol::Jmap { .. })
+    );
+    if !jmap && store.needs_sign_in_for(account, mailcrane_store::SignInScope::Sending)? {
+        return Ok(());
+    }
+    outbox::decide_scheduled(&store, secrets, account, options, now()).await
+}
+
 fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {
     let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(store
@@ -459,6 +489,20 @@ pub(crate) async fn send_outbox_with(
     let storage = |_| failed(events::SyncErrorKind::Storage);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     purge_deleted(db_path);
+    // The same order as core's `send_due`: after the OAuth refresh, so the
+    // SMTP sign-in sees a fresh token, and before the due loop. A database
+    // error here never stops the account's other mail, nor the status the
+    // app schedules its next pass by (#1938 review): the undecided ones are
+    // asked about again next pass, and one that comes due goes from here.
+    if decide_scheduled(db_path, secrets, account, options)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            account = account.0,
+            "couldn't decide who sends scheduled messages"
+        );
+    }
     for id in due_ids(db_path, account)? {
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
