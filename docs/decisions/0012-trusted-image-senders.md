@@ -19,7 +19,10 @@ value alone lets a forger who knows (or guesses) the list get the same treatment
   `<address>`" or "Always for `<domain>`". A domain entry covers every address at exactly that domain, not
   its subdomains (`example.com` doesn't cover `mail.example.com` or `example.com.evil.example`). Entries
   are per account (`trusted_image_senders`, unique on account, kind and value), and Settings lists and
-  removes them. A removal takes effect on the next message opened.
+  removes them. A removal takes effect on the next message opened. Since #2024 the list has its own page,
+  "Pictures from senders you trust", opened from the account's page (that account only) or from Privacy &
+  security (a section per account, a view over the same per-account lists, never one shared list). A removal
+  there offers Undo, which adds the same account, kind and value back; the page can't add a new entry.
 - **An entry counts only for an authenticated From.** Images load without asking only when the message has
   exactly one From address, the address or its domain is on the account's list, **and** the user's own
   provider's Authentication-Results say DKIM or DMARC passed for exactly that From domain. These are the
