@@ -161,8 +161,7 @@ internal fun AccountSettingsPage(
                 return@PageViewModels
             }
             AccountSubPage.TRUSTED_IMAGES -> {
-                BackHandler { subPage = null }
-                // The row's own view model, so the page and the count it showed agree (#2024).
+                // The page handles Back itself. The row's own view model, so the page and the count it showed agree (#2024).
                 TrustedImageSendersPage(
                     listOf(account),
                     onBack = { subPage = null },

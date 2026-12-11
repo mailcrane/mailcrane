@@ -125,7 +125,7 @@
     <!-- #555: the senders whose pictures load without asking; their own page since #2024. -->
     <string name="settings_trusted_images_header">Trusted image senders</string>
     <string name="settings_trusted_images_explain">Pictures from these senders load without asking, as long as their mail passes authentication.</string>
-    <string name="settings_trusted_images_empty">When a message’s pictures are blocked, choose Always on the banner to add its sender here.</string>
+    <string name="settings_trusted_images_empty">When a message’s pictures are blocked, choose “Always show images” in the banner’s menu to add its sender here.</string>
     <string name="settings_trusted_images_address">Only this address</string>
     <string name="settings_trusted_images_remove">Remove %1$s</string>
     <string name="settings_trusted_images_unreadable">Couldn’t read the trusted senders.</string>
@@ -150,6 +150,8 @@
     <!-- #2024: the snackbar after a removal, with Undo. %1$s: the address or domain -->
     <string name="settings_trusted_images_removed">Removed %1$s</string>
     <string name="settings_trusted_images_undo">Undo</string>
+    <!-- #2024: when Undo couldn't add the sender back. %1$s: the address or domain -->
+    <string name="settings_trusted_images_undo_failed">Couldn’t add %1$s back.</string>
     <!-- Under a bundled dataset's name, such as Public Suffix List (#1655). %1$s: its version, a date or a commit; %2$s: its licence, such as MPL-2.0 -->
     <string name="about_licence_data">Data %1$s · %2$s</string>
     <!-- Above a licence text, before the web address where the library or data can be obtained (shown after it, left to right) -->

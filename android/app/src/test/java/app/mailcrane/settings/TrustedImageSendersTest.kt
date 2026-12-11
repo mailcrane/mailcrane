@@ -1,6 +1,7 @@
 package app.mailcrane.settings
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -108,7 +109,10 @@ class TrustedImageSendersTest {
         core: FakeTrustedSenders,
         trust: SenderTrustChanges = SenderTrustChanges(),
         accounts: List<TrustedImagesAccount> = listOf(WORK),
-    ) = TrustedImageSendersViewModel(core, trust).apply { setAccounts(accounts) }
+    ) = TrustedImageSendersViewModel(core, trust).apply {
+        clock = { 0L }
+        setAccounts(accounts)
+    }
 
     private fun TrustedImageSendersViewModel.senders(accountId: Long = WORK.id) =
         state.value.sections
@@ -254,6 +258,42 @@ class TrustedImageSendersTest {
         assertNull(vm.state.value.undo)
     }
 
+    /** #2024 self-review: Undo that fails for an account still there says so, as the sender stays removed. */
+    @Test
+    fun aFailedUndoSaysSo() {
+        val core = FakeTrustedSenders(WORK.id to listOf(ANA))
+        val vm = viewModel(core)
+        vm.remove(WORK.id, ANA)
+        val offer = vm.offer()
+        // The store refuses the write, the account still listed.
+        core.lists.remove(WORK.id)
+        vm.undo(offer)
+        assertEquals("ana@example.org", vm.state.value.undoFailed)
+    }
+
+    /** #2024 self-review: the account page's row keeps the view model, but not the page's search or Undo. */
+    @Test
+    fun closingThePageClearsItsSearchAndUndo() {
+        val core = FakeTrustedSenders(WORK.id to listOf(ANA, SHOP))
+        val vm = viewModel(core)
+        vm.setQuery("shop")
+        vm.remove(WORK.id, ANA)
+        vm.closed()
+        assertEquals("", vm.state.value.query)
+        assertNull(vm.state.value.undo)
+        assertEquals(listOf(SHOP), vm.senders())
+    }
+
+    @Test
+    fun aSearchStillSaysAListCouldNotBeRead() {
+        val core = FakeTrustedSenders(WORK.id to listOf(ANA), HOME.id to listOf(BEN)).apply { unreadable += HOME.id }
+        showPage(viewModel(core, accounts = listOf(WORK, HOME)).apply { setQuery("zzz") })
+        compose.onNodeWithText("Couldn’t read the trusted senders.").assertExists()
+        compose.onAllNodesWithText("No senders match", substring = true).assertCountEquals(0)
+        // The count would leave the unreadable list out.
+        compose.onAllNodesWithText("1 sender").assertCountEquals(0)
+    }
+
     @Test
     fun aFailedRemovalKeepsTheSenderAndSaysSo() {
         val core = FakeTrustedSenders(WORK.id to listOf(ANA)).apply { removeFails = true }
@@ -311,7 +351,8 @@ class TrustedImageSendersTest {
     @Test
     fun thePageRemovesAnEntryAndUndoBringsItBack() {
         val core = FakeTrustedSenders(WORK.id to listOf(ANA, SHOP))
-        showPage(viewModel(core))
+        // The page's clock: the Undo window runs from the removal.
+        showPage(viewModel(core).apply { clock = SystemClock::uptimeMillis })
         compose.onNodeWithText("Pictures from senders you trust").assertExists()
         compose.onNodeWithText("2 senders").assertExists()
         compose.onNodeWithText("Only this address").assertExists()
@@ -345,7 +386,7 @@ class TrustedImageSendersTest {
         showPage(viewModel(core, accounts = listOf(WORK, HOME)))
         compose
             .onAllNodesWithText(
-                "When a message’s pictures are blocked, choose Always on the banner to add its sender here.",
+                "When a message’s pictures are blocked, choose “Always show images” in the banner’s menu to add its sender here.",
             ).assertCountEquals(1)
     }
 

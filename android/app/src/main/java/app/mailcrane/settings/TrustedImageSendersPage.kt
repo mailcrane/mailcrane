@@ -1,5 +1,7 @@
 package app.mailcrane.settings
 
+import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -52,6 +54,7 @@ import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.showUndo
+import app.mailcrane.ui.components.undoTimeLeft
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -83,10 +86,14 @@ data class TrustedImagesSection(
     val unreadable: Boolean = false,
 )
 
-/** A removed entry that Undo can still put back: the account it was removed from, and the entry itself. */
+/**
+ * A removed entry that Undo can still put back: the account it was removed from, the entry itself, and when it was
+ * removed (`SystemClock.uptimeMillis`), as its Undo window runs from then (#656), not from each showing.
+ */
 data class RemovedSender(
     val accountId: Long,
     val sender: TrustedImageSender,
+    val at: Long = 0,
 )
 
 data class TrustedImagesState(
@@ -98,11 +105,16 @@ data class TrustedImagesState(
     val query: String = "",
     /** The address or domain whose removal last failed, to say so. */
     val removeFailed: String? = null,
+    /** The address or domain an Undo couldn't put back, to say so. */
+    val undoFailed: String? = null,
     /** The last removal, while its snackbar can still undo it. */
     val undo: RemovedSender? = null,
 ) {
     /** How many entries the page holds, every account's together; null until the lists are read (#921). */
     val count: Int? get() = if (loaded) sections.sumOf { it.senders.size } else null
+
+    /** Every list was read: the count is the whole count, not just the readable lists'. */
+    val complete: Boolean get() = loaded && sections.none { it.unreadable }
 
     /** The search field shows past [SEARCH_FROM] entries, and stays while it holds text, whatever the count. */
     val showsSearch: Boolean get() = (count ?: 0) > SEARCH_FROM || query.isNotEmpty()
@@ -132,11 +144,14 @@ class TrustedImageSendersViewModel
         private val core: AccountSettingsCore,
         private val senderTrust: SenderTrustChanges,
     ) : ViewModel() {
+        /** When a removal happens, for its Undo window; tests set their own. */
+        internal var clock: () -> Long = SystemClock::uptimeMillis
+
         private val _state = MutableStateFlow(TrustedImagesState())
         val state: StateFlow<TrustedImagesState> = _state.asStateFlow()
 
-        /** Removals in flight: a second tap on the same entry does nothing (#555 self-review). */
-        private val removing = mutableSetOf<RemovedSender>()
+        /** Removals in flight, by account and entry: a second tap on the same entry does nothing (#555 self-review). */
+        private val removing = mutableSetOf<Pair<Long, TrustedImageSender>>()
 
         /** The accounts listed, null until the page gives them. */
         private var accounts: List<TrustedImagesAccount>? = null
@@ -171,6 +186,12 @@ class TrustedImageSendersViewModel
 
         fun setQuery(query: String) = _state.update { it.copy(query = query) }
 
+        /**
+         * The page closed (#2024 self-review). An account's page shares this view model with its row, which outlives
+         * the page: the next opening starts with no search typed, and a removal's Undo can't come back with it.
+         */
+        fun closed() = _state.update { it.copy(query = "", undo = null, removeFailed = null, undoFailed = null) }
+
         private fun read() {
             val list = accounts ?: return
             reading?.cancel()
@@ -196,9 +217,9 @@ class TrustedImageSendersViewModel
             accountId: Long,
             sender: TrustedImageSender,
         ) {
-            val entry = RemovedSender(accountId, sender)
-            if (!removing.add(entry)) return
-            _state.update { it.copy(removeFailed = null) }
+            val key = accountId to sender
+            if (!removing.add(key)) return
+            _state.update { it.copy(removeFailed = null, undoFailed = null) }
             viewModelScope.launch {
                 try {
                     // The removal and the trust refresh are one step, as for the server name (#492 review): an open
@@ -217,25 +238,25 @@ class TrustedImageSendersViewModel
                                         section
                                     }
                                 },
-                            undo = entry,
+                            undo = RemovedSender(accountId, sender, clock()),
                         )
                     }
                 } catch (_: TrustedImagesFailure) {
                     _state.update { it.copy(removeFailed = sender.value) }
                 } finally {
-                    removing.remove(entry)
+                    removing.remove(key)
                 }
             }
         }
 
         /**
          * Puts [entry] back (#2024): the same account, kind and value, with the core's `trust`. Only for the Undo on
-         * offer, and once: a second Undo does nothing. If it can't be put back (its account was removed meanwhile),
-         * nothing changes and nothing is said.
+         * offer, and once: a second Undo does nothing. If its account was removed meanwhile, nothing comes back and
+         * nothing is said; any other failure says so, as the sender stays removed.
          */
         fun undo(entry: RemovedSender) {
             if (_state.value.undo != entry) return
-            _state.update { it.copy(undo = null) }
+            _state.update { it.copy(undo = null, undoFailed = null) }
             viewModelScope.launch {
                 try {
                     // As for a removal: open messages of this sender load its pictures again straight away. The
@@ -245,7 +266,10 @@ class TrustedImageSendersViewModel
                         senderTrust.changed()
                     }
                 } catch (_: TrustedImagesFailure) {
-                    // The account is gone, and its entries with it: nothing to put back.
+                    // An account that's gone took its entries with it: nothing to put back, nothing to say.
+                    if (accounts.orEmpty().any { it.id == entry.accountId }) {
+                        _state.update { it.copy(undoFailed = entry.sender.value) }
+                    }
                 }
             }
         }
@@ -319,9 +343,15 @@ internal fun TrustedImageSendersPage(
     viewModel: TrustedImageSendersViewModel = trustedImagesViewModel(key, accounts),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val leave = {
+        viewModel.closed()
+        onBack()
+    }
+    // Before the screen's own Back, which doesn't know to clear the page's search and Undo.
+    BackHandler(onBack = leave)
     TrustedImageSendersContent(
         state = state,
-        onBack = onBack,
+        onBack = leave,
         onQuery = viewModel::setQuery,
         onRemove = viewModel::remove,
         onUndo = viewModel::undo,
@@ -353,10 +383,15 @@ internal fun TrustedImageSendersContent(
     LaunchedEffect(state.undo) {
         val offer = state.undo ?: return@LaunchedEffect
         // A newer removal, or the Undo itself, changes the offer: this snackbar then goes.
-        if (snackbar.showUndo(removedText.orEmpty(), undoLabel, undoMillis, offer)) onUndo(offer)
+        // What's left of its window since the removal: a rotation doesn't start it again (#656).
+        val left = undoTimeLeft(offer.at, SystemClock.uptimeMillis(), undoMillis)
+        if (snackbar.showUndo(removedText.orEmpty(), undoLabel, left, offer)) onUndo(offer)
         onUndoOver(offer)
     }
     val count = state.count
+    val failed =
+        state.removeFailed?.let { stringResource(R.string.settings_trusted_images_remove_failed, it) }
+            ?: state.undoFailed?.let { stringResource(R.string.settings_trusted_images_undo_failed, it) }
     Scaffold(
         snackbarHost = {
             // The tap counts at the click, even if a rotation cancels the snackbar's coroutine in the same frame.
@@ -366,8 +401,9 @@ internal fun TrustedImageSendersContent(
             MailcraneTopBar(
                 title = stringResource(R.string.settings_trusted_images_title),
                 // The count, read with the title as the screen's heading (TalkBack).
+                // None while a list couldn't be read: the count would leave its senders out.
                 subtitle =
-                    count?.let {
+                    count?.takeIf { state.complete }?.let {
                         {
                             Text(
                                 if (it == 0) {
@@ -419,10 +455,10 @@ internal fun TrustedImageSendersContent(
                 }
             }
             if (state.loaded) senders(state, onRemove)
-            state.removeFailed?.let {
-                item(key = "remove-failed") {
+            failed?.let {
+                item(key = "failed") {
                     Text(
-                        text = stringResource(R.string.settings_trusted_images_remove_failed, it),
+                        text = it,
                         color = MaterialTheme.colorScheme.error,
                         modifier =
                             Modifier
@@ -452,8 +488,8 @@ private fun LazyListScope.senders(
     for (section in state.sections) {
         val shown = state.shown(section)
         matches += shown.size
-        // While searching, only the accounts with a match.
-        if (searching && shown.isEmpty()) continue
+        // While searching, only the accounts with a match, and those whose list couldn't be read (#2024 self-review).
+        if (searching && shown.isEmpty() && !section.unreadable) continue
         val id = section.account.id
         if (headers) item(key = "header-$id") { SectionHeader(section.account) }
         when {
@@ -468,7 +504,7 @@ private fun LazyListScope.senders(
                 }
         }
     }
-    if (searching && matches == 0) {
+    if (searching && matches == 0 && state.sections.none { it.unreadable }) {
         item(key = "no-match") { Note(stringResource(R.string.settings_trusted_images_no_match, state.query.trim())) }
     }
 }
