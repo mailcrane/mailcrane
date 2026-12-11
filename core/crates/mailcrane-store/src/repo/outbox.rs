@@ -682,6 +682,20 @@ impl Store {
         Ok(())
     }
 
+    /// Start-up recovery found message `id` in the Sent folder: marks it
+    /// sent as [`Self::outbox_sent`] does, with no refused recipients, but
+    /// only while it is still `sending` (#1947 review): a send that
+    /// finished meanwhile has recorded what really happened. Returns
+    /// whether it was changed.
+    pub fn recovered_sent(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = 'sent', rejected = ?3, sent_at = ?2, last_error = NULL, \
+             sent_copy = 'pending', copy_next_attempt_at = ?2 WHERE id = ?1 AND state = 'sending'",
+            params![id.0, now, lines(&[])],
+        )?;
+        Ok(n > 0)
+    }
+
     /// It failed for now: queued again for `next_attempt_at`.
     pub fn outbox_retry_at(
         &self,

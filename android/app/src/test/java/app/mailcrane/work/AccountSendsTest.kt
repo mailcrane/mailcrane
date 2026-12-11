@@ -161,4 +161,31 @@ class AccountSendsTest {
             sends.send(4, ::recover) { seen += sends.active.value }
             assertEquals(listOf(emptySet(), setOf(4L)), seen)
         }
+
+    @Test
+    fun aSendThatLeavesAMessageSendingHasTheAccountCheckedAgain() =
+        runTest {
+            // #1947 review: a message left "sending" once the check had succeeded (its claim recorded nothing)
+            // was never checked again in this process, so the loop woke every few minutes for nothing.
+            val sends = AccountSends()
+            var leftSending = true
+            val leaving: suspend (Long) -> Int = { send(it).also { _ -> if (leftSending) sends.checkAgain(it) } }
+            sends.send(1, ::recover, leaving)
+            leftSending = false
+            sends.send(1, ::recover, leaving)
+            sends.send(1, ::recover, leaving)
+            assertEquals(listOf("recover 1", "send 1", "recover 1", "send 1", "send 1"), log)
+        }
+
+    @Test
+    fun anAccountCheckedAtStartUpIsCheckedAgainWhenASendLeavesAMessageSending() =
+        runTest {
+            val sends = AccountSends()
+            sends.startUp(listOf(1), ::recover)
+            log.clear()
+            sends.send(1, ::recover) { send(it).also { _ -> sends.checkAgain(it) } }
+            sends.send(1, ::recover, ::send)
+            sends.send(1, ::recover, ::send)
+            assertEquals(listOf("send 1", "recover 1", "send 1", "send 1"), log)
+        }
 }
