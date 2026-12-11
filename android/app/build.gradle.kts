@@ -719,7 +719,7 @@ abstract class GenerateLicences : DefaultTask() {
         }
         if (problems.isNotEmpty()) {
             throw GradleException(
-                "Open-source licences (#366): these release libraries can't be listed:\n" +
+                "Open-source licences (#366): these release libraries or bundled datasets can't be listed:\n" +
                     problems.joinToString("\n") { "  $it" },
             )
         }
@@ -745,7 +745,13 @@ abstract class GenerateLicences : DefaultTask() {
             val line = raw.trim()
             when {
                 line.isEmpty() || line.startsWith("#") -> {}
-                inList -> inList = line != "]"
+                inList ->
+                    when {
+                        line == "]" -> inList = false
+                        Regex("^\"[^\"\\\\]*\",?$").matches(line) -> {}
+                        // An unclosed list would quietly swallow the next entry.
+                        else -> throw GradleException("licences/bundled-data.toml:${i + 1}: can't read `$line`")
+                    }
                 line == "[[data]]" -> entries += mutableMapOf<String, String>()
                 Regex("^[a-z_]+\\s*=\\s*\\[$").matches(line) -> inList = true
                 else -> {

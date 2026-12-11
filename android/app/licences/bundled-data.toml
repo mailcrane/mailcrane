@@ -1,20 +1,29 @@
 # Third-party data compiled into the app outside any package (#1655).
 #
 # cargo-about and the Android POMs only see packages, so a dataset a crate
-# includes with `include_str!` or `include_bytes!` is listed here. The Gradle
+# includes with `include_str!`, `include_bytes!` or `include!` is listed here. The Gradle
 # task `generateLicences` adds each `[[data]]` entry to assets/licences.json,
 # shown in Settings > About > Open-source licences with its version, licence and
 # source (MPL-2.0 section 3.2(a)).
 #
 # `cargo xtask ci` (the deny step, and `cargo test -p xtask`) fails when:
-#   - non-test code under core/crates/*/src includes a file (other than Rust
-#     source and fixtures in a tests/ folder) that no entry's `paths` and
-#     no `own` path covers, or includes one through a macro the check can't read;
+#   - non-test code under core/crates/*/src (or a crate's build.rs) includes a
+#     file (other than Rust source and fixtures in the repository's tests/ or a
+#     crate's own tests/) that no entry's `paths` and no `own` path covers, or
+#     names it with something other than a string literal (a build script's
+#     `concat!(env!("OUT_DIR"), ...)` output aside);
+#   - a crate has a build script (build.rs, or Cargo.toml's `build`) that isn't
+#     listed here: it can read any file, so list it under `own` if it reads only
+#     our files, or in the entry for its data;
 #   - a path listed here doesn't exist (one ending in `/` must be a folder);
 #   - an entry's `version` no longer matches the line starting with
 #     `version_prefix` in `version_file` (backticks dropped, a 40-digit commit
 #     hash shortened to 12), so updating the data means updating this file;
 #   - an entry's `licence` isn't in core/deny.toml's `allow` list.
+#
+# Only those three macros and build scripts are seen: a crate that embeds files
+# another way (include_dir!, rust-embed, sqlx::migrate!) needs the check
+# extended first.
 #
 # The format is a small subset of TOML, read by xtask and by Gradle: `[[data]]`
 # headers, `key = "text"` and `key = [` lists with one quoted string per line.
@@ -24,6 +33,8 @@
 own = [
     "core/crates/mailcrane-mime/data/trackers.toml",
     "core/crates/mailcrane-store/migrations/",
+    # Reads only the app's own strings files (#1408).
+    "core/crates/mailcrane-ffi/build.rs",
 ]
 
 [[data]]

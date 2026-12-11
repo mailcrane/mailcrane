@@ -939,7 +939,7 @@ fn deny(ctx: &Ctx) -> Result<Outcome, Error> {
         Ok(own) => {
             for file in own {
                 say(format_args!(
-                    "bundled data: {file} is listed as our own work, not in the licences screen"
+                    "bundled data: {file} is listed as our own (our data, or a build script that reads only our files), not in the licences screen"
                 ));
             }
         }

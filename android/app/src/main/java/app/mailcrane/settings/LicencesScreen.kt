@@ -4,10 +4,12 @@ import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -28,12 +30,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
-import app.mailcrane.ui.text.ltrIsolate
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -167,11 +170,24 @@ private fun LicenceText(
         SelectionContainer(modifier.verticalScroll(rememberScrollState())) {
             Column(Modifier.padding(16.dp)) {
                 if (library.url.isNotBlank()) {
-                    Text(
-                        stringResource(R.string.about_licence_source, ltrIsolate(library.url)),
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(bottom = 16.dp),
-                    )
+                    // The address is its own LTR text, with no bidi isolates, so a copied
+                    // address pastes as it is (#1655); the label stays out of the selection.
+                    // One item for TalkBack: "Source: <address>".
+                    Row(Modifier.padding(bottom = 16.dp).semantics(mergeDescendants = true) {}) {
+                        DisableSelection {
+                            Text(
+                                stringResource(R.string.about_licence_source),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(end = 4.dp),
+                            )
+                        }
+                        Text(
+                            library.url,
+                            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
+                            // Beside the label in RTL too, wrapping only when long.
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
                 }
                 Text(text, style = MaterialTheme.typography.bodySmall)
             }

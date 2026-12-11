@@ -68,7 +68,9 @@ class LicencesScreenTest {
         compose.onNodeWithText("Mailcrane is built with 3 open-source", substring = true).assertIsDisplayed()
         compose.onNodeWithText("Data 2026-12-05_07-17-00_UTC · MPL-2.0").assertIsDisplayed()
         compose.onNodeWithText("Public Suffix List").performClick()
-        compose.onNodeWithText("Source: \u2066https://publicsuffix.org/list/\u2069").assertIsDisplayed()
+        compose.onNodeWithText("Source:").assertIsDisplayed()
+        // The address alone, with no bidi controls to paste along when copied.
+        compose.onNodeWithText("https://publicsuffix.org/list/").assertIsDisplayed()
         compose.onNodeWithText("Mozilla Public License Version 2.0").assertIsDisplayed()
     }
 

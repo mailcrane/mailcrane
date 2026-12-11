@@ -6,8 +6,9 @@
 //! own. `android/app/licences/bundled-data.toml` names each one, and Gradle
 //! adds it to `assets/licences.json`. This check keeps that file honest: every
 //! file non-test code includes (bar Rust source and the `tests/` fixtures) is
-//! covered by an entry or listed as our own, every listed path exists, each
-//! version matches the vendored file and each licence is allowed.
+//! covered by an entry or listed as our own, and so is every build script (it
+//! can read any file, so a person says what it reads); every listed path
+//! exists, each version matches the vendored file and each licence is allowed.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -146,15 +147,22 @@ fn join(dir: &str, rel: &str) -> String {
     parts.join("/")
 }
 
-/// The files that `file` (a repository path) includes with `include_str!` or
-/// `include_bytes!` outside `#[cfg(test)]` modules: `Ok` with the repository
-/// path, or `Err` with the line number when the argument isn't a plain string
-/// literal (a `concat!`, an `env!`), so the check can't tell what it includes.
+/// The macros that compile a file in.
+const MACROS: [&str; 3] = ["include_str!(", "include_bytes!(", "include!("];
+
+/// The files that `file` (a repository path) includes with `include_str!`,
+/// `include_bytes!` or `include!` outside `#[cfg(test)]` modules: `Ok` with
+/// the repository path, or `Err` with the line number when the argument isn't
+/// a plain string literal (a `concat!`), so the check can't tell what it
+/// includes. A build script's output (`concat!(env!("OUT_DIR"), …)`) isn't
+/// returned: [`problems`] asks for the build script itself to be listed.
 ///
 /// A line scan of rustfmt'd code: a `mod name {` after `#[cfg(test)]` (and any
 /// further attributes or doc comments) is skipped to the `}` at its own
-/// indentation. Other `#[cfg(test)]` items are scanned like shipped code, so
-/// the scan never misses an include, at worst it asks for one too many.
+/// indentation, a trailing comment allowed; with no such `}` nothing is
+/// skipped. `//` comment lines are skipped too. Other `#[cfg(test)]` items
+/// aren't: the scan never misses an include, at worst it asks for one too
+/// many.
 pub fn includes(file: &str, text: &str) -> Vec<Result<String, usize>> {
     let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let text = normalise(text);
@@ -175,21 +183,43 @@ pub fn includes(file: &str, text: &str) -> Vec<Result<String, usize>> {
                     .get(..item.len() - item.trim_start().len())
                     .unwrap_or("");
                 let close = format!("{indent}}}");
-                while lines.get(j).is_some_and(|l| l.trim_end() != close) {
-                    j += 1;
+                let end = lines
+                    .iter()
+                    .enumerate()
+                    .skip(j + 1)
+                    .find(|(_, l)| closes(l, &close))
+                    .map(|(k, _)| k);
+                if let Some(end) = end {
+                    i = end + 1;
+                    continue;
                 }
-                i = j + 1;
-                continue;
             }
         }
-        for mac in ["include_str!(", "include_bytes!("] {
+        if line.trim_start().starts_with("//") {
+            i += 1;
+            continue;
+        }
+        for mac in MACROS {
             for (at, _) in line.match_indices(mac) {
-                let mut rest = line.get(at + mac.len()..).unwrap_or("").trim_start();
-                // `include_str!(` with its path on the next line.
-                if rest.is_empty() {
-                    rest = lines.get(i + 1).map(|l| l.trim()).unwrap_or("");
+                // `my_include_str!(` is another macro.
+                let before = line.get(..at).and_then(|b| b.chars().next_back());
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
                 }
-                match literal(rest) {
+                // The argument, with the next lines joined on: rustfmt may
+                // wrap it (`include_str!(` or `concat!(` ending a line).
+                let mut rest = line
+                    .get(at + mac.len()..)
+                    .unwrap_or("")
+                    .trim_start()
+                    .to_string();
+                for next in lines.iter().skip(i + 1).take(3) {
+                    rest.push_str(next.trim());
+                }
+                if build_output(&rest) {
+                    continue;
+                }
+                match literal(&rest) {
                     Some(path) => out.push(Ok(join(dir, path))),
                     None => out.push(Err(i + 1)),
                 }
@@ -198,6 +228,19 @@ pub fn includes(file: &str, text: &str) -> Vec<Result<String, usize>> {
         i += 1;
     }
     out
+}
+
+/// Whether `line` is `close` (a `}` at an indentation), with or without a
+/// trailing `//` comment.
+fn closes(line: &str, close: &str) -> bool {
+    line.strip_prefix(close)
+        .is_some_and(|rest| rest.trim().is_empty() || rest.trim_start().starts_with("//"))
+}
+
+/// Whether a macro argument names a build script's output.
+fn build_output(arg: &str) -> bool {
+    let arg: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+    arg.starts_with("concat!(env!(\"OUT_DIR\")")
 }
 
 /// Whether a line opens a module block: `mod x {`, `pub(crate) mod x {`.
@@ -224,10 +267,48 @@ fn literal(arg: &str) -> Option<&str> {
         .map(|(p, _)| p)
 }
 
-/// Whether an included file needs no entry: test fixtures (anything in a
-/// `tests/` folder, the repository's or a crate's) and Rust source.
+/// Whether an included file needs no entry: Rust source under a crate's
+/// `src/` (scanned itself), and test fixtures in the repository's `tests/` or
+/// a crate's own `core/crates/<crate>/tests/`. A `.rs` file elsewhere, such as
+/// a generated table, isn't scanned, so it needs an entry like any data.
 fn exempt(path: &str) -> bool {
-    path.split('/').any(|p| p == "tests") || path.ends_with(".rs")
+    let in_crate = |dir: &str| {
+        path.strip_prefix("core/crates/")
+            .and_then(|p| p.split_once('/'))
+            .is_some_and(|(_, rest)| rest.starts_with(dir))
+    };
+    path.starts_with("tests/") || in_crate("tests/") || (in_crate("src/") && path.ends_with(".rs"))
+}
+
+/// A crate's build script, from its `Cargo.toml` (`build = "…"`, or none with
+/// `build = false`), else `build.rs` when the crate has one.
+fn build_script(manifest: &str, has_build_rs: bool) -> Option<String> {
+    let mut in_package = false;
+    for line in normalise(manifest).lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some(value) = line
+            .strip_prefix("build")
+            .map(str::trim_start)
+            .and_then(|v| v.strip_prefix('='))
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if value == "false" {
+            return None;
+        }
+        if let Some(path) = literal(value) {
+            return Some(path.to_string());
+        }
+    }
+    has_build_rs.then(|| "build.rs".to_string())
 }
 
 fn covers(listed: &str, path: &str) -> bool {
@@ -239,17 +320,26 @@ fn covers(listed: &str, path: &str) -> bool {
 }
 
 /// Every problem with the list against the repository, given what the
-/// source files include (`(source file, include)`, see [`includes`]), whether
+/// source files include (`(source file, include)`, see [`includes`]), the
+/// crates' build scripts, whether
 /// a listed path exists (a folder when it ends in `/`, else a file), a file
 /// reader, and `deny.toml`'s allowed licences. Empty when all is well.
 pub fn problems(
     list: &BundledData,
     included: &[(String, Result<String, usize>)],
+    build_scripts: &[String],
     exists: &dyn Fn(&str) -> bool,
     read: &dyn Fn(&str) -> Option<String>,
     allowed: &[String],
 ) -> Vec<String> {
     let mut out = Vec::new();
+    let listed = |path: &str| {
+        list.own.iter().any(|o| covers(o, path))
+            || list
+                .data
+                .iter()
+                .any(|d| d.paths.iter().any(|p| covers(p, path)))
+    };
     // Uncovered files, one line per source file and folder: the first file and
     // how many more (an index can include hundreds).
     let mut uncovered: Vec<(&str, &str, &str, usize)> = Vec::new();
@@ -258,18 +348,12 @@ pub fn problems(
             Ok(path) => path,
             Err(line) => {
                 out.push(format!(
-                    "{file}:{line}: can't tell which file this include_str!/include_bytes! reads; give it a plain string literal path so {FILE} can be checked"
+                    "{file}:{line}: can't tell which file this include reads; give it a plain string literal path so {FILE} can be checked"
                 ));
                 continue;
             }
         };
-        if exempt(path)
-            || list.own.iter().any(|o| covers(o, path))
-            || list
-                .data
-                .iter()
-                .any(|d| d.paths.iter().any(|p| covers(p, path)))
-        {
+        if exempt(path) || listed(path) {
             continue;
         }
         let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -290,6 +374,13 @@ pub fn problems(
         out.push(format!(
             "{file} includes {path}{more}, which no entry in {FILE} covers: add a [[data]] entry for third-party data, or list it under `own` if we wrote it"
         ));
+    }
+    for script in build_scripts {
+        if !listed(script) {
+            out.push(format!(
+                "{script} is a build script, which can compile in any file: list it under `own` in {FILE} if it only reads our files, or in the paths of the [[data]] entry for what it reads"
+            ));
+        }
     }
     for own in &list.own {
         if !exists(own) {
@@ -388,13 +479,24 @@ pub fn check(root: &Path) -> Result<Vec<String>, Error> {
 
     let crates = root.join("core").join("crates");
     let mut files = Vec::new();
+    let mut build_scripts = Vec::new();
     for entry in fs::read_dir(&crates).map_err(|e| format!("can't list crates: {e}"))? {
-        let src = entry.map_err(|e| e.to_string())?.path().join("src");
+        let dir = entry.map_err(|e| e.to_string())?.path();
+        let src = dir.join("src");
         if src.is_dir() {
             rust_files(&src, &mut files)?;
         }
+        let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+        if let Some(script) = build_script(&manifest, dir.join("build.rs").is_file()) {
+            let build = dir.join(script);
+            build_scripts.push(repo_path(root, &build));
+            if build.is_file() {
+                files.push(build);
+            }
+        }
     }
     files.sort();
+    build_scripts.sort();
     let mut included = Vec::new();
     for file in &files {
         let rel = repo_path(root, file);
@@ -407,6 +509,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, Error> {
     let found = problems(
         &list,
         &included,
+        &build_scripts,
         &|rel| {
             if rel.ends_with('/') {
                 root.join(rel).is_dir()
@@ -490,6 +593,11 @@ fn f() {
     );
 }
 static GENERATED: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/x.dat\"));
+static JOINED: &str = include_str!(concat!(\"../data/\", \"x.dat\"));
+// include_str!(\"../data/commented.dat\") and /// docs aren't code.
+/// See include_str!(\"../data/doc.dat\").
+const OTHER: &str = my_include_str!(\"../data/other.dat\");
+include!(\"generated.rs\");
 
 #[cfg(test)]
 mod tests {
@@ -511,6 +619,12 @@ struct Pool {
     #[cfg(test)]
     opened: usize,
 }
+
+#[cfg(test)]
+mod helpers {
+    const H: &str = include_str!(\"../data/helper.txt\");
+} // mod helpers
+const AFTER_COMMENTED_CLOSE: &str = include_str!(\"../data/after-close.dat\");
 const AFTER_FIELD: &str = include_str!(\"../data/after-field.dat\");
 
 #[cfg(test)]
@@ -529,7 +643,9 @@ fn wrapped(
                 ok("core/crates/m/src/data/one.dat"),
                 ok("core/crates/m/src/data/two.dat"),
                 ok("core/crates/m/src/data/next-line.dat"),
-                Err(11),
+                Err(12),
+                ok("core/crates/m/src/x/generated.rs"),
+                ok("core/crates/m/src/data/after-close.dat"),
                 ok("core/crates/m/src/data/after-field.dat"),
                 // Not a module: scanned, so at worst it asks for an entry.
                 ok("core/crates/m/src/data/in-test-fn.txt"),
@@ -541,6 +657,30 @@ fn wrapped(
                 "const L: &str = include_str!(\"../data/list.dat\");"
             ),
             vec![ok("core/crates/m/data/list.dat")]
+        );
+        // Build output wrapped by rustfmt is still build output.
+        let wrapped = "\
+    include!(concat!(
+        env!(\"OUT_DIR\"),
+        \"/role_names.rs\"
+    ));
+";
+        assert_eq!(includes("core/crates/m/src/lib.rs", wrapped), vec![]);
+        // A test module that never closes at its indentation skips nothing:
+        // the includes below it are still checked.
+        let unclosed = "\
+#[cfg(test)]
+mod tests {
+    const X: &str = include_str!(\"t.txt\");
+  }
+const SHIPPED: &str = include_str!(\"shipped.dat\");
+";
+        assert_eq!(
+            includes("core/crates/m/src/lib.rs", unclosed),
+            vec![
+                ok("core/crates/m/src/t.txt"),
+                ok("core/crates/m/src/shipped.dat")
+            ]
         );
     }
 
@@ -565,7 +705,14 @@ fn wrapped(
                 .find(|(f, _)| *f == p)
                 .map(|(_, t)| t.to_string())
         };
-        problems(list, &included, &exists, &read, &["MPL-2.0".to_string()])
+        problems(
+            list,
+            &included,
+            &[],
+            &exists,
+            &read,
+            &["MPL-2.0".to_string()],
+        )
     }
 
     const SRC: &str = "core/crates/m/src/lib.rs";
@@ -577,6 +724,8 @@ fn wrapped(
             (SRC, "core/crates/m/data/list.dat"),
             (SRC, "core/crates/m/data/ours.toml"),
             (SRC, "tests/fixtures/x.eml"),
+            (SRC, "core/crates/m/tests/fixtures/y.xml"),
+            (SRC, "core/crates/m/src/gen/table.rs"),
             (SRC, "core/crates/m/src/server.rs"),
         ];
         let list = sample();
@@ -607,6 +756,19 @@ fn wrapped(
             found[0].contains("db/a.xml (and 2 more in core/crates/n/data/db/)"),
             "{found:?}"
         );
+        // A `tests` folder elsewhere isn't a test fixture.
+        let found = run(
+            &list,
+            &[
+                (SRC, "core/crates/m/data/tests/list.txt"),
+                (SRC, "core/crates/m/src/tests/list.txt"),
+            ],
+            &files(),
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        // Rust source outside `src/` isn't scanned, so it is data to list.
+        let found = run(&list, &[(SRC, "core/crates/m/data/table.rs")], &files());
+        assert_eq!(found.len(), 1, "{found:?}");
         // Any folder, not only `data/`.
         let found = run(
             &list,
@@ -616,9 +778,53 @@ fn wrapped(
         assert_eq!(found.len(), 1, "{found:?}");
         // An include the scan can't resolve is a problem, not a pass.
         let unreadable = [(SRC.to_string(), Err(12))];
-        let found = problems(&list, &unreadable, &|_| true, &|_| None, &[]);
+        let found = problems(&list, &unreadable, &[], &|_| true, &|_| None, &[]);
         assert!(
             found[0].starts_with("core/crates/m/src/lib.rs:12:"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn finds_the_build_script() {
+        let manifest = "[package]\nname = \"m\"\nbuild = \"build/main.rs\"\n";
+        assert_eq!(build_script(manifest, false), Some("build/main.rs".into()));
+        assert_eq!(build_script("[package]\nbuild = false\n", true), None);
+        assert_eq!(
+            build_script("[package]\nname = \"m\"\n", true),
+            Some("build.rs".into())
+        );
+        assert_eq!(build_script("[package]\nname = \"m\"\n", false), None);
+        // Only [package] says where the build script is.
+        let other = "[package]\nname = \"m\"\n[dependencies]\nbuild = \"1\"\n";
+        assert_eq!(build_script(other, false), None);
+    }
+
+    #[test]
+    fn an_unlisted_build_script_fails() {
+        let list = sample();
+        let scripts = [
+            "core/crates/m/build.rs".to_string(),
+            "core/crates/n/build.rs".to_string(),
+        ];
+        let mut list_with_m = sample();
+        list_with_m.own.push("core/crates/m/build.rs".to_string());
+        let check = |l: &BundledData| {
+            problems(
+                l,
+                &[],
+                &scripts,
+                &|_| true,
+                &|_| Some("// VERSION: 2026-12-05\n- Version: `v1`\n".into()),
+                &["MPL-2.0".to_string()],
+            )
+        };
+        let found = check(&list);
+        assert_eq!(found.len(), 2, "{found:?}");
+        let found = check(&list_with_m);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("core/crates/n/build.rs is a build script"),
             "{found:?}"
         );
     }
@@ -674,6 +880,7 @@ fn wrapped(
             vec![
                 "core/crates/mailcrane-mime/data/trackers.toml",
                 "core/crates/mailcrane-store/migrations/",
+                "core/crates/mailcrane-ffi/build.rs",
             ]
         );
         let list = parse(&fs::read_to_string(root.join(FILE)).unwrap()).unwrap();
