@@ -287,9 +287,10 @@ function Split-OwnerReport($Lines, [int] $Max = 2000) {
         if ($text.Length -le $Max) { $pieces.Add($text); continue }
         $acc = [System.Collections.Generic.List[string]]::new()
         $flush = {
-            # A lone heading at the end moves to the next piece.
+            param([int] $NextLen)
+            # A lone heading at the end moves to the next piece, if it fits there with the next line.
             $carry = $null
-            if ($acc.Count -gt 1 -and (& $isHeading $acc[$acc.Count - 1])) { $carry = $acc[$acc.Count - 1]; $acc.RemoveAt($acc.Count - 1) }
+            if ($acc.Count -gt 1 -and (& $isHeading $acc[$acc.Count - 1]) -and $acc[$acc.Count - 1].Length + 1 + $NextLen -le $Max) { $carry = $acc[$acc.Count - 1]; $acc.RemoveAt($acc.Count - 1) }
             if ($acc.Count -gt 0) { $pieces.Add($acc -join "`n") }
             $acc.Clear()
             if ($null -ne $carry) { $acc.Add($carry) }
@@ -297,10 +298,13 @@ function Split-OwnerReport($Lines, [int] $Max = 2000) {
         foreach ($l in $b) {
             $rest = $l
             while ($rest.Length -gt $Max) {
-                if ($acc.Count -gt 0) { & $flush }
-                $pieces.Add($rest.Substring(0, $Max)); $rest = $rest.Substring($Max)
+                if ($acc.Count -gt 0) { & $flush $Max }
+                $cut = $Max
+                # Not between the halves of a surrogate pair (an emoji).
+                if ([char]::IsHighSurrogate($rest[$cut - 1])) { $cut-- }
+                $pieces.Add($rest.Substring(0, $cut)); $rest = $rest.Substring($cut)
             }
-            if ((($acc + $rest) -join "`n").Length -gt $Max) { & $flush }
+            if ((($acc + $rest) -join "`n").Length -gt $Max) { & $flush $rest.Length }
             $acc.Add($rest)
         }
         if ($acc.Count -gt 0) { $pieces.Add($acc -join "`n") }

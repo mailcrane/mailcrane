@@ -177,6 +177,8 @@ Check (($sp.Parts -join "`n") -match '#120 a merged change' -and ($sp.Parts -joi
 $pad = @(1..40 | ForEach-Object { "x" * 48 })
 $edge = Split-OwnerReport (@('**First**') + $pad + @("**Second heading**", ("b" * 30))) 2000
 Check (@($edge.Parts).Count -eq 2 -and $edge.Parts[1] -match '^\*\*Second heading\*\*\nb{30}' -and $edge.Parts[0] -notmatch 'Second heading') "#1271: a heading at a part boundary starts the next part with its lines (got $(@($edge.Parts | ForEach-Object { $_.Length }) -join ', '))"
+$near = Split-OwnerReport (@('**H**', ('y' * 10), ('w' * 1995))) 2000
+Check (@($near.Parts | Where-Object { $_.Length -gt 2000 }).Count -eq 0) "#1271: a heading carried to the next part never pushes it over the limit"
 $one = Split-OwnerReport @('**x**', 'y') 2000
 Check (@($one.Parts).Count -eq 1 -and $one.Data -eq '') "#1271: a short report is one message, with no data line when there is none (the first report: no previous data comment)"
 $cut = Split-OwnerReport @('z' * 4500) 2000
