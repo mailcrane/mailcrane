@@ -620,6 +620,39 @@ class SnoozeWakerTest {
         }
 
     @Test
+    fun aRequestThatANewerOneIsAppendedBehindDuringItsRunEndsInsteadOfRetrying() =
+        runTest {
+            core.serverWork = listOf(1L)
+            var latest = 1L
+            // A wake appends a newer request while this run replays: the start check saw 1, the end sees 2.
+            core.leftFor = {
+                latest = 2
+                1u
+            }
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 2, mine = 1) { latest })
+            assertEquals(
+                listOf("accounts with server work", "replay 1", "accounts with server work"),
+                core.calls,
+            )
+        }
+
+    @Test
+    fun aGenerationSavedLateNeverMovesTheNewestBack() {
+        // Generation 1's store completing after 2 was saved leaves 2 the newest (#1921 review).
+        assertEquals(false, SnoozeReplayWorker.supersedes(1, saved = 2))
+        assertEquals(true, SnoozeReplayWorker.supersedes(1, saved = 0))
+        assertEquals(true, SnoozeReplayWorker.supersedes(6, saved = 5))
+        assertEquals(false, SnoozeReplayWorker.supersedes(Long.MAX_VALUE, saved = Long.MAX_VALUE))
+    }
+
+    @Test
+    fun generationsSaturateRatherThanWrap() {
+        assertEquals(1L, SnoozeReplayWorker.nextGeneration(0))
+        assertEquals(Long.MAX_VALUE, SnoozeReplayWorker.nextGeneration(Long.MAX_VALUE - 1))
+        assertEquals(Long.MAX_VALUE, SnoozeReplayWorker.nextGeneration(Long.MAX_VALUE))
+    }
+
+    @Test
     fun theNewestRequestRunsAsBefore() =
         runTest {
             core.serverWork = listOf(1L, 3L)
