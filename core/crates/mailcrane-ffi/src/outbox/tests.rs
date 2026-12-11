@@ -539,6 +539,7 @@ async fn a_scheduled_message_is_decided_on_the_send_pass() {
         "nothing sent before its time"
     );
     assert_eq!(status.remaining, 1);
+    assert_eq!(status.held, 0, "queued, not held");
     let listed = list_outbox(s.db_path.clone(), s.account).expect("list");
     assert_eq!(listed[0].scheduled_by, Some(ScheduledBy::Device));
     assert_eq!(listed[0].state, OutboxEntryState::Queued);
@@ -758,6 +759,9 @@ async fn a_held_send_keeps_the_sender_looping() {
         .expect("pass");
     let after = now();
     assert_eq!(status.remaining, 1);
+    // #1947 review: said apart from queued mail, so the app checks it again
+    // (recovery) and saves Sent copies while only held mail is left.
+    assert_eq!(status.held, 1);
     let at = status.next_attempt_at.expect("a time to look again");
     assert!(
         (before + outbox::HOLD_RECHECK_SECS..=after + outbox::HOLD_RECHECK_SECS).contains(&at),
@@ -781,6 +785,7 @@ async fn a_held_send_keeps_the_sender_looping() {
         .await
         .expect("pass");
     assert_eq!(status.remaining, 2);
+    assert_eq!(status.held, 1);
     assert_eq!(status.next_attempt_at, Some(soon));
 }
 

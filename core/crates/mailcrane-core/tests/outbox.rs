@@ -757,7 +757,10 @@ async fn a_held_send_is_counted_and_checked_again() {
     // The one place that counts: a message being sent right now isn't left.
     let pending = status(&s.store, s.account, now, &|id| id == held).expect("status");
     assert_eq!(pending.remaining, 1);
+    assert_eq!(pending.held, 0);
     assert_eq!(pending.next_attempt_at, Some(now + HOLD_RECHECK_SECS + 60));
+    let pending = status(&s.store, s.account, now, &|_| false).expect("status");
+    assert_eq!((pending.remaining, pending.held), (2, 1));
 }
 
 /// #1932: a message being sent right now is `sending` because of that
@@ -775,6 +778,47 @@ async fn recovery_leaves_a_message_being_sent_alone() {
     assert_eq!(found, 0);
     assert_eq!(state(&s, going).state, OutboxState::Sending);
     assert_eq!(state(&s, stopped).state, OutboxState::Queued);
+}
+
+/// #1947 review: a compose send (outside the sender's per-account lock)
+/// finishes while recovery's Sent search for the same message is out: it
+/// records the message sent, with a refused recipient, and drops its mark.
+/// Recovery, which read the message as `sending` before, must not write
+/// over that: it would wipe the refused recipient and ask for a second
+/// Sent copy. Before the fix it did.
+#[tokio::test]
+async fn recovery_never_overwrites_a_send_that_just_finished() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("race.db");
+    let s = setup_with(&[], Store::open(&path).expect("store")).await;
+    let (id, due) = interrupted(&s, "Raced");
+    let message_id = state(&s, id).message_id_header;
+    let imap = imap_with_sent_as(&[&message_id], &[], &[]).await;
+    let now = due + 100;
+    // Asked before the list is used, before the search, then after it:
+    // the compose send records the message as the search comes back.
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let finish_compose = |asked_about: OutboxId| {
+        if asked_about == id && asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+            let other = Store::open(&path).expect("second connection");
+            other
+                .outbox_sent(id, &["refused@example.org".to_owned()], now - 5)
+                .expect("compose records it");
+            other
+                .set_sent_copy(id, SentCopy::Saved)
+                .expect("copy saved");
+        }
+        false
+    };
+    let found = try_recover_except(&s, &imap, now, &finish_compose)
+        .await
+        .expect("recover");
+    assert_eq!(found, 0, "compose had already recorded it");
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Sent);
+    assert_eq!(m.rejected, ["refused@example.org"]);
+    assert_eq!(m.sent_at, Some(now - 5));
+    assert_eq!(m.sent_copy, SentCopy::Saved, "no second copy");
 }
 
 /// #1932: the connection drops on the Sent search for message 2 of 3.

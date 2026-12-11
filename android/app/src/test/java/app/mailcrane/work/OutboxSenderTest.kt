@@ -1,5 +1,6 @@
 package app.mailcrane.work
 
+import app.mailcrane.core.OutboxStatus
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -32,4 +33,23 @@ class OutboxSenderTest {
             assertEquals(listOf("replay 7"), core.calls)
             assertEquals(listOf(7L), changed)
         }
+
+    /**
+     * #1947 review, #1948: a pass that leaves only held messages ("sending", waiting for their Sent check) saves the
+     * Sent copies of what did go out, once, and the loop goes on to check the held ones again. Before, copies waited
+     * for nothing to be left, up to a day.
+     */
+    @Test
+    fun onlyHeldMailLeftSavesTheSentCopiesOnceAndKeepsLooping() {
+        fun status(
+            remaining: UInt,
+            held: UInt,
+        ) = OutboxStatus(remaining, held, null)
+        assertEquals(AfterPass.SAVE_AND_STOP, afterPass(status(0u, 0u), savedWhileHeld = false))
+        assertEquals(AfterPass.SAVE_AND_STOP, afterPass(status(0u, 0u), savedWhileHeld = true))
+        assertEquals(AfterPass.SAVE_AND_WAIT, afterPass(status(1u, 1u), savedWhileHeld = false))
+        assertEquals(AfterPass.WAIT, afterPass(status(1u, 1u), savedWhileHeld = true))
+        assertEquals(AfterPass.WAIT, afterPass(status(2u, 1u), savedWhileHeld = false))
+        assertEquals(AfterPass.WAIT, afterPass(null, savedWhileHeld = false))
+    }
 }

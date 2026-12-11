@@ -453,6 +453,11 @@ pub struct OutboxStatus {
     /// `recover_outbox` (held while the Sent search gets no answer, #1924),
     /// not counting those this process is sending right now (#1932).
     pub remaining: u32,
+    /// Of `remaining`, those left `sending` (#1947 review). While it isn't
+    /// zero the app runs `recover_outbox` again before its next pass, and
+    /// when it equals `remaining` (nothing queued) it saves the Sent copies
+    /// of what went out rather than wait for the held ones.
+    pub held: u32,
     /// When to look again (Unix seconds), if anything is left: when the
     /// next queued message is due, or a few minutes from now when one left
     /// `sending` is to be checked again, whichever comes first.
@@ -516,6 +521,7 @@ fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure
         .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {
         remaining: u32::try_from(pending.remaining).unwrap_or(u32::MAX),
+        held: u32::try_from(pending.held).unwrap_or(u32::MAX),
         next_attempt_at: pending.next_attempt_at,
     })
 }

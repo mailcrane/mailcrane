@@ -47,6 +47,25 @@ internal suspend fun saveSentCopies(
     }
 }
 
+/** What [OutboxSender]'s loop does after a pass. */
+internal enum class AfterPass { SAVE_AND_STOP, SAVE_AND_WAIT, WAIT }
+
+/**
+ * Nothing left: the Sent copies are saved and the loop ends. Only held messages left ("sending", waiting for their
+ * Sent check, #1947 review, #1948): the copies of what went out are saved once ([savedWhileHeld] says it's done),
+ * and the loop goes on, to check the held ones again; before, copies waited up to a day for them. Otherwise it waits.
+ */
+internal fun afterPass(
+    status: OutboxStatus?,
+    savedWhileHeld: Boolean,
+): AfterPass =
+    when {
+        status == null -> AfterPass.WAIT
+        status.remaining == 0u -> AfterPass.SAVE_AND_STOP
+        status.remaining == status.held && !savedWhileHeld -> AfterPass.SAVE_AND_WAIT
+        else -> AfterPass.WAIT
+    }
+
 /**
  * Sends the outbox while the app runs (M2-06): on start-up, when the network comes back, after a
  * message is queued, and when the next retry is due. [OutboxWorker] does the same when the app is in
@@ -148,6 +167,7 @@ class OutboxSender
         ): Job =
             scope.launch {
                 ready.await()
+                var savedWhileHeld = false
                 while (true) {
                     val status =
                         try {
@@ -155,9 +175,17 @@ class OutboxSender
                         } catch (_: SyncFailure) {
                             null
                         }
-                    if (status != null && status.remaining == 0u) {
-                        saveSentCopies(mailbox.get(), accountId)
-                        break
+                    when (afterPass(status, savedWhileHeld)) {
+                        AfterPass.SAVE_AND_STOP -> {
+                            saveSentCopies(mailbox.get(), accountId)
+                            break
+                        }
+                        AfterPass.SAVE_AND_WAIT -> {
+                            saveSentCopies(mailbox.get(), accountId)
+                            savedWhileHeld = true
+                        }
+                        // Queued mail again: its copies are saved once only held mail is left.
+                        AfterPass.WAIT -> if (status != null && status.remaining > status.held) savedWhileHeld = false
                     }
                     val now = System.currentTimeMillis()
                     val wait =
@@ -208,6 +236,10 @@ class OutboxSender
             internal suspend fun sendAccount(
                 dbPath: String,
                 accountId: Long,
-            ): OutboxStatus = sends.send(accountId, { recover(dbPath, it) }) { sendOutbox(dbPath, it) }
+            ): OutboxStatus =
+                sends.send(accountId, { recover(dbPath, it) }) {
+                    // A message left "sending" is checked again before the next pass (#1947 review).
+                    sendOutbox(dbPath, it).also { status -> if (status.held > 0u) sends.checkAgain(it) }
+                }
         }
     }
