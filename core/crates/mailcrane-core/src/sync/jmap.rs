@@ -886,9 +886,12 @@ impl<'a> JmapSyncer<'a> {
     /// list is written first, so a run cut off between the two lists them
     /// again with the next state.
     fn keep_first_state(&self, state: &str) -> Result<(), SyncError> {
+        let mailboxes = self.store.jmap_mailboxes(self.account)?;
         let mut list = self.catch_up_list()?;
-        let before = list.len();
-        for (folder, _) in self.store.jmap_mailboxes(self.account)? {
+        let before = list.clone();
+        // A folder removed since it was listed leaves the list (#1907 self-review).
+        list.retain(|f| mailboxes.iter().any(|(m, _)| m == f));
+        for (folder, _) in mailboxes {
             if self
                 .store
                 .get_folder(folder)?
@@ -897,7 +900,7 @@ impl<'a> JmapSyncer<'a> {
                 list.insert(folder);
             }
         }
-        if list.len() > before {
+        if list != before {
             self.write_catch_up_list(&list)?;
         }
         self.store.set_jmap_state(self.account, EMAIL, state)?;
@@ -927,20 +930,17 @@ impl<'a> JmapSyncer<'a> {
     /// A listed folder's catch-up (#1901): its newest emails, queried after the
     /// state was kept, as [`Self::catch_up`] does after a first sync. Then it
     /// leaves the list; a failure keeps it there, so the next sync tries again.
-    /// Rows stored below its newest one filled a gap: they don't notify.
+    /// One email at a time where a batch fails with a lasting error, so one the
+    /// server chokes on doesn't fail every sync of the folder (#1347). What it
+    /// stores arrived after the folder was synced, so it notifies as new mail:
+    /// no gap acknowledgement.
     async fn catch_up_listed(
         &mut self,
         folder: FolderId,
         mailbox: &str,
     ) -> Result<usize, SyncError> {
         let limit = u32::try_from(self.sync.initial_count).unwrap_or(u32::MAX);
-        let started = super::incremental::unix_now();
-        let mark = self.store.folder_mark(folder)?;
-        let stored = self.catch_up(folder, mailbox, limit).await?;
-        if let Some(mark) = mark {
-            self.store
-                .ack_filled_gap(self.account, folder, mark, started)?;
-        }
+        let stored = self.catch_up(folder, mailbox, limit, true).await?;
         self.unlist_catch_up(folder)?;
         Ok(stored)
     }
@@ -966,20 +966,22 @@ impl<'a> JmapSyncer<'a> {
             if !counts || now == 0 {
                 return Ok(());
             }
+            // A run again in a folder marked synced already (#1901) has nothing
+            // to give up: it isn't counted, and its orphan colour hides keep
+            // their age.
+            if self
+                .store
+                .get_folder(folder)?
+                .is_some_and(|f| f.details.uidvalidity.is_some())
+            {
+                return Ok(());
+            }
             if self.store.bump_first_sync_failures(folder)? < FIRST_SYNC_GIVE_UP {
                 return Ok(());
             }
-            // A run again in a folder marked synced already (#1901) leaves its
-            // orphan colour hides' age as it was.
-            let was_synced = self
-                .store
-                .get_folder(folder)?
-                .is_some_and(|f| f.details.uidvalidity.is_some());
             self.store.mark_folder_synced(folder)?;
-            if !was_synced {
-                self.store
-                    .folder_synced_at(folder, super::incremental::unix_now())?;
-            }
+            self.store
+                .folder_synced_at(folder, super::incremental::unix_now())?;
             tracing::warn!(
                 folder = folder.0,
                 kind = ?error.kind(),
@@ -1050,14 +1052,18 @@ impl<'a> JmapSyncer<'a> {
         // What the folder held before this run: rows stored below its newest
         // message filled a gap, they didn't arrive, so they don't notify (#1347, #1348).
         let mark = self.store.folder_mark(folder)?;
-        let mut result = self.store_into(folder, mailbox, &missing, false).await;
+        // A run again in a folder marked synced already fetches one email at a
+        // time where a batch keeps failing: the give-up for first syncs (#1347)
+        // doesn't count it, so one email the server chokes on would otherwise
+        // fail every sync while the account has no state (#1907 self-review).
+        let mut result = self.store_into(folder, mailbox, &missing, was_synced).await;
         if let (true, Ok(stored)) = (fallback, &result) {
             let stored = *stored;
             result = match self.store.jmap_state(self.account, EMAIL) {
                 // Before the gap acknowledgement: a row the catch-up stores below
                 // the mark filled a gap too (#1834 self-review).
                 Ok(Some(_)) => self
-                    .catch_up(folder, mailbox, limit)
+                    .catch_up(folder, mailbox, limit, was_synced)
                     .await
                     .map(|more| stored.saturating_add(more)),
                 // No batch, no state: the next sync runs the first sync again (#1901).
@@ -1108,12 +1114,13 @@ impl<'a> JmapSyncer<'a> {
     /// the first sync it runs again queries after the state too; a folder
     /// marked synced before is on the catch-up list ([`CATCH_UP`]), and its
     /// next sync runs this again (#1907 review). The query is `Email/query` (RFC
-    /// 8621 §4.4), as in `first_sync`.
+    /// 8621 §4.4), as in `first_sync`. `isolate` is [`Self::store_into`]'s.
     async fn catch_up(
         &mut self,
         folder: FolderId,
         mailbox: &str,
         limit: u32,
+        isolate: bool,
     ) -> Result<usize, SyncError> {
         let page = mailcrane_jmap::query_mailbox(
             &self.session,
@@ -1134,7 +1141,7 @@ impl<'a> JmapSyncer<'a> {
         if missing.is_empty() {
             return Ok(0);
         }
-        self.store_into(folder, mailbox, &missing, false).await
+        self.store_into(folder, mailbox, &missing, isolate).await
     }
 
     /// Returns how many ids the server listed, not how many were stored:

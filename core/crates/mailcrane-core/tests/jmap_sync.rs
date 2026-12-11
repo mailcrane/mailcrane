@@ -2355,7 +2355,10 @@ async fn a_failed_catch_up_in_a_folder_synced_with_no_state_runs_again() {
             .expect("the server reached the held Email/get");
         s.server
             .deliver(email("t2", "mb-trash", "2026-11-26T09:00:00Z", false));
+        // An outage for requests that name t2: a transient failure, which
+        // ends even a fetch one email at a time.
         s.server.fail_email_get_for("t2");
+        s.server.fail_email_get_with(503);
         hold.release();
     };
     let (synced, ()) = tokio::join!(syncing, racing);
@@ -2418,6 +2421,78 @@ async fn a_first_sync_run_again_leaves_the_synced_stamp() {
         .expect("stamp");
     j.sync_folder(trash).await.expect("run again");
     assert_eq!(stamp(&conn), Some(1));
+}
+
+/// #1907 self-review: a listed folder's catch-up, where the server keeps
+/// failing one email, stores the others and leaves the list, rather than
+/// failing every sync of the folder.
+#[tokio::test]
+async fn a_catch_up_stores_around_an_email_the_server_fails() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = folder_of(&s, "mb-trash");
+    j.sync_folder(trash).await.expect("first sync");
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    s.server
+        .deliver(email("t2", "mb-trash", "2026-11-26T09:00:00Z", false));
+    s.server.fail_email_get_for("t1");
+    // The Inbox's batch keeps the state, which lists Trash.
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    j.sync_folder(trash).await.expect("catch-up");
+    assert_eq!(subjects(&s.store, trash), ["Subject t2"]);
+    j.sync_folder(trash).await.expect("next sync");
+}
+
+/// #1907 self-review: mail a listed folder's catch-up stores arrived after the
+/// folder was synced, so it notifies, even when a newer email reached the
+/// folder through `Email/changes` first.
+#[tokio::test]
+async fn mail_a_catch_up_stores_notifies() {
+    let s = setup_mailboxes(
+        &[("mb-other", "Other", None)],
+        vec![email("o1", "mb-other", "2026-11-20T08:00:00Z", false)],
+    )
+    .await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let other = folder_of(&s, "mb-other");
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    let own = "alice@example.org";
+    let first = s
+        .store
+        .take_new_mail(s.account, inbox, own, 0, 1_800_000_000, 50)
+        .expect("first look");
+    assert!(first.is_empty());
+
+    s.server
+        .deliver(email("x", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    // Other's batch keeps the state, which lists the Inbox.
+    j.sync_folder(other).await.expect("other first sync");
+    s.server
+        .deliver(email("y", "mb-inbox", "2026-11-26T09:00:00Z", false));
+    j.sync_folder(inbox).await.expect("catch-up");
+    assert_eq!(subjects(&s.store, inbox), ["Subject x", "Subject y"]);
+    let mut new: Vec<String> = s
+        .store
+        .take_new_mail(s.account, inbox, own, 0, 1_800_000_100, 50)
+        .expect("new mail")
+        .into_iter()
+        .map(|m| m.subject)
+        .collect();
+    new.sort();
+    assert_eq!(new, ["Subject x", "Subject y"]);
 }
 
 #[tokio::test]
