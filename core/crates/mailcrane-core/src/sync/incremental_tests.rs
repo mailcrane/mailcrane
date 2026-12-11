@@ -2623,3 +2623,315 @@ async fn each_strategy_reads_an_esearch_answer() {
         );
     }
 }
+
+// ---- #1923: a UID SEARCH window with no answer is unknown, not empty ----
+
+/// The UIDs the fake server holds in the Inbox, ascending.
+async fn server_uids(imap: &FakeImap) -> Vec<u32> {
+    imap.mailbox()
+        .messages(INBOX)
+        .await
+        .iter()
+        .map(|m| m.uid)
+        .collect()
+}
+
+/// A second server on `imap`'s mailbox with `quirks` and `faults`.
+async fn sharing(imap: &FakeImap, quirks: &[Quirk], faults: &[Fault]) -> FakeImap {
+    let mut builder = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox());
+    for quirk in quirks {
+        builder = builder.quirk(*quirk);
+    }
+    for fault in faults {
+        builder = builder.fault(fault.clone());
+    }
+    builder.start().await.expect("fake imap starts")
+}
+
+/// Delivers messages `numbers` at UID `from` on (raising `UIDNEXT` first).
+async fn deliver_at(imap: &FakeImap, from: u32, numbers: std::ops::RangeInclusive<usize>) {
+    let mailbox = imap.mailbox();
+    mailbox.set_uidnext(INBOX, from).await;
+    for n in numbers {
+        mailbox.deliver(INBOX, raw(n)).await;
+    }
+}
+
+/// #1923: the new-mail search of a folder with a message count gets no
+/// answer (a window of sequence numbers below `EXISTS` can't be empty, RFC
+/// 9051 §2.3.1.2). The sync fails and keeps the stored `UIDNEXT`, so the
+/// next one stores the new mail. Before the fix the window read as empty,
+/// `UIDNEXT` moved past the new mail and it was never stored.
+#[tokio::test]
+async fn new_mail_behind_an_unanswered_search_is_stored_by_the_next_sync() {
+    for quirk in [None, Some(Quirk::NoQresync), Some(Quirk::NoCondstore)] {
+        let imap = fake(10, quirk, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        let uidnext = stored_uidnext(&store, folder);
+        imap.mailbox().deliver(INBOX, raw(11)).await;
+        imap.mailbox().deliver(INBOX, raw(12)).await;
+
+        let quirks: Vec<Quirk> = quirk.into_iter().collect();
+        // Under CONDSTORE the expunge check asks the same window first
+        // (and, unanswered, takes nothing as expunged, #1753): both go
+        // unanswered, the second fault matching the second search.
+        let mut faults = vec![Fault::SearchWithoutAnswerOnce("UID SEARCH".into())];
+        if quirk == Some(Quirk::NoQresync) {
+            faults.push(Fault::SearchWithoutAnswerOnce("SEARCH 1:".into()));
+        }
+        let unanswering = sharing(&imap, &quirks, &faults).await;
+        let mut session = connect(&unanswering).await;
+        let failed = FolderSyncer::new(
+            &store,
+            &mut session,
+            &events,
+            account,
+            SyncConfig::default(),
+        )
+        .sync_changes(folder)
+        .await;
+        assert!(
+            matches!(failed, Err(SyncError::Imap(ImapError::Protocol))),
+            "{quirk:?}: {failed:?}"
+        );
+        assert_eq!(stored_uidnext(&store, folder), uidnext, "{quirk:?}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            (1..=10).collect::<Vec<u32>>(),
+            "{quirk:?}"
+        );
+
+        let mut session = connect(&unanswering).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.new, 2, "{quirk:?}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            server_uids(&imap).await,
+            "{quirk:?}"
+        );
+    }
+}
+
+/// #1923: the upward UID scan of a folder with no message count stops at a
+/// window with an unknown answer: the UIDs below it are stored, the stored
+/// `UIDNEXT` is that window's bottom, and the next sync stores the rest.
+/// Before the fix the scan went on past the window: `UIDNEXT` moved above
+/// UID 5000 and it was never stored.
+#[tokio::test]
+async fn the_uid_scan_stored_up_to_an_unanswered_window_resumes_there() {
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    // Windows from UID 11: 11:4106, 4107:8202 and 8203:9000.
+    imap.mailbox().deliver(INBOX, raw(11)).await;
+    deliver_at(&imap, 5000, 12..=12).await;
+    deliver_at(&imap, 9000, 13..=13).await;
+
+    let liar = sharing(
+        &imap,
+        &[Quirk::NoQresync],
+        &[
+            Fault::SelectExistsOnce(None),
+            Fault::EsearchUnreadableOnce("UID 4107:".into()),
+        ],
+    )
+    .await;
+    let mut session = connect(&liar).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 1);
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        (1..=11).collect::<Vec<u32>>()
+    );
+    assert_eq!(stored_uidnext(&store, folder), Some(4107));
+
+    let mut session = connect(&liar).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.new, 2);
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        server_uids(&imap).await
+    );
+}
+
+/// #1923: an IMAP4rev1 server that leaves out an empty `* SEARCH` (RFC 3501
+/// asks for it, some servers don't send it) doesn't stall a folder whose
+/// UID windows hold no new mail: no answer there is nothing found.
+#[tokio::test]
+async fn a_rev1_server_leaving_out_empty_answers_still_syncs() {
+    let imap = fake(0, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_folder(folder)
+    .await
+    .expect("first sync");
+    // UIDs used and expunged since: new UIDs, no new mail, in 3 windows.
+    imap.mailbox().deliver(INBOX, raw(1)).await;
+    imap.mailbox().expunge(INBOX, 1).await;
+    imap.mailbox().set_uidnext(INBOX, 9000).await;
+
+    let silent = sharing(
+        &imap,
+        &[Quirk::NoQresync, Quirk::SearchWithoutAnswer],
+        &[Fault::SelectExistsOnce(None)],
+    )
+    .await;
+    let skip = silent.received_commands().await.len();
+    let mut session = connect(&silent).await;
+    FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_changes(folder)
+    .await
+    .expect("syncs");
+    assert!(
+        uid_searches_after(&silent, skip).await > 0,
+        "the windows were asked"
+    );
+    assert_eq!(stored_uidnext(&store, folder), Some(9000));
+    assert!(store.list_uids(folder).expect("uids").is_empty());
+}
+
+/// #1923: the first sync's scan stops at a window with an unknown answer and
+/// stores only what is above it, so `load_older` (which pages below the
+/// oldest stored UID) then reads the window: nothing is skipped. Before the
+/// fix the scan went on below the window and stored UIDs 1..10, and the
+/// messages in it were never stored.
+#[tokio::test]
+async fn a_first_sync_stopped_at_an_unanswered_window_leaves_no_gap() {
+    let imap = fake(10, None, &[]).await;
+    // UID windows from 9004: 4909:9004, 813:4908 and 1:812.
+    deliver_at(&imap, 3000, 11..=15).await;
+    deliver_at(&imap, 9000, 16..=20).await;
+    let faulty = sharing(
+        &imap,
+        &[],
+        &[
+            Fault::SelectExistsOnce(None),
+            Fault::EsearchUnreadableOnce("UID 813:".into()),
+        ],
+    )
+    .await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&faulty).await;
+    FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_folder(folder)
+    .await
+    .expect("first sync");
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        (9000..=9004).collect::<Vec<u32>>()
+    );
+
+    let mut session = connect(&faulty).await;
+    FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .load_older(folder, 200)
+    .await
+    .expect("load older");
+    assert_eq!(
+        store.list_uids(folder).expect("uids"),
+        server_uids(&imap).await
+    );
+}
+
+/// #1923: a first sync whose first window gets no answer made no progress:
+/// an error, nothing stored, and the folder not marked synced, so the next
+/// sync is a first sync again and stores the mail.
+#[tokio::test]
+async fn a_first_sync_with_no_answer_at_all_fails_and_stores_nothing() {
+    let imap = fake(
+        10,
+        None,
+        &[Fault::SearchWithoutAnswerOnce("UID SEARCH".into())],
+    )
+    .await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let failed = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_changes(folder)
+    .await;
+    assert!(
+        matches!(failed, Err(SyncError::Imap(ImapError::Protocol))),
+        "{failed:?}"
+    );
+    assert!(store.list_uids(folder).expect("uids").is_empty());
+
+    // Still a first sync: the failed one wasn't recorded as done.
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!((report.strategy, report.new), (Strategy::Initial, 10));
+}
+
+/// #1923: the cost. A window with an unknown answer at the top of a folder
+/// scanned in 3 windows costs 1 `UID SEARCH`, not 3: before the fix the scan
+/// never stopped early and walked every window down to 1.
+#[tokio::test]
+async fn an_unanswered_top_window_costs_one_search() {
+    let imap = fake(10, None, &[]).await;
+    // UID windows from 9004: 4909:9004, 813:4908 and 1:812.
+    deliver_at(&imap, 3000, 11..=15).await;
+    deliver_at(&imap, 9000, 16..=20).await;
+    let unreadable = sharing(
+        &imap,
+        &[Quirk::EsearchUnreadable],
+        &[Fault::SelectExistsOnce(None)],
+    )
+    .await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let skip = unreadable.received_commands().await.len();
+    let mut session = connect(&unreadable).await;
+    let failed = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_changes(folder)
+    .await;
+    assert!(
+        matches!(failed, Err(SyncError::Imap(ImapError::Protocol))),
+        "{failed:?}"
+    );
+    assert_eq!(uid_searches_after(&unreadable, skip).await, 1);
+    assert!(store.list_uids(folder).expect("uids").is_empty());
+}

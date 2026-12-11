@@ -202,7 +202,9 @@ impl FolderSyncer<'_> {
         // SEARCH HEADER (RFC 9051 §6.4.4). The value goes as a quoted string
         // or literal, so a hostile Message-ID can't change the command.
         let uids = match self.session.uid_search_message_id(message_id).await {
-            Ok(uids) => uids,
+            Ok(mailcrane_imap::SearchAnswer::Hits(uids)) => uids,
+            // No answer: best effort, as for a refused search (#1924).
+            Ok(mailcrane_imap::SearchAnswer::Unknown) => return Ok(Vec::new()),
             Err(ChangeError::Imap(e)) => return Err(SyncError::Imap(e)),
             Err(ChangeError::Refused { .. }) => return Ok(Vec::new()),
         };

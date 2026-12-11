@@ -605,10 +605,19 @@ impl<'a> FolderSyncer<'a> {
         if info.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self
+        let scan = self
             .session
-            .uid_search_newest(info.exists, 1, high, &[], want)
-            .await?)
+            .uid_search_newest_scan(info.exists, 1, high, &[], want)
+            .await?;
+        // A window with no answer stops the scan (#1923): what it found is
+        // all above the gap, and `load_older` pages below the oldest stored
+        // UID, so the gap is read later and nothing is skipped. With nothing
+        // found there is no progress: an error, so the sync is tried again.
+        if scan.unanswered && scan.uids.is_empty() {
+            tracing::warn!("newest-mail search got no answer");
+            return Err(SyncError::Imap(ImapError::Protocol));
+        }
+        Ok(scan.uids)
     }
 
     /// Fetches and stores `uids` one batch at a time, in the order given.

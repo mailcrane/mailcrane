@@ -121,10 +121,17 @@ impl FolderSyncer<'_> {
         if high == 0 {
             return Ok(ServerSearch::asked_nothing_found());
         }
-        let mut found = self
+        let scan = self
             .session
-            .uid_search_newest(info.exists, 1, high, keys, want)
+            .uid_search_newest_scan(info.exists, 1, high, keys, want)
             .await?;
+        // A window with no answer and nothing found: the server may have
+        // matches, so this is an error, never "asked, nothing found"
+        // (#1923). What was found above such a window is still shown.
+        if scan.unanswered && scan.uids.is_empty() {
+            return Err(SyncError::Imap(mailcrane_imap::ImapError::Protocol));
+        }
+        let mut found = scan.uids;
         // Newest first: higher UIDs are newer.
         found.sort_unstable_by(|a, b| b.cmp(a));
         found.dedup();

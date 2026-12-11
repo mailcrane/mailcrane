@@ -2166,3 +2166,142 @@ async fn only_this_commands_uid_esearch_answers_it() {
         assert!(scan.unanswered, "{answer:?}");
     }
 }
+
+// ---- #1923: a window with no answer stops the scan where it is ---------
+
+/// A scripted server with capabilities `caps` for the UID scans: each
+/// answer is the untagged lines for one window, in order.
+fn scan_script_as(caps: &[&str], answers: &[&str]) -> (Session, Arc<Mutex<Vec<u8>>>) {
+    let mut script = Script::new();
+    for (n, lines) in answers.iter().enumerate() {
+        script = script
+            .text(lines)
+            .text(&format!("A{:04} OK done\r\n", n + 1));
+    }
+    script.session_as(caps, Duration::from_secs(60))
+}
+
+/// #1923: a sequence window with no keys lists messages that all exist
+/// (RFC 9051 §2.3.1.2), so no answer is unknown even from an IMAP4rev1
+/// server: the scan stops there with what it found above it, instead of
+/// walking every window down to 1. With keys, no answer from a rev1 server
+/// is nothing matched, and the scan goes on.
+#[tokio::test]
+async fn a_sequence_window_with_no_answer_stops_the_scan() {
+    // 9,000 messages: windows 4905:*, 809:4904 and 1:808.
+    let (mut session, written) = scan_script(&["* SEARCH 9000\r\n", "", "* SEARCH 1\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(9_000, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!((scan.uids, scan.unanswered), (vec![9000], true));
+    assert_eq!(sent(&written).lines().count(), 2, "{}", sent(&written));
+
+    // The top window: nothing found, one command.
+    let (mut session, written) = scan_script(&["", "* SEARCH 5\r\n", "* SEARCH 1\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(9_000, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!((scan.uids, scan.unanswered), (Vec::new(), true));
+    assert_eq!(sent(&written).lines().count(), 1, "{}", sent(&written));
+
+    let keys = [crate::SearchKey::Unseen];
+    let (mut session, written) = scan_script(&["* SEARCH 9000\r\n", "", "* SEARCH 1\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(9_000, 1, 10_000, &keys, usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!((scan.uids, scan.unanswered), (vec![9000, 1], false));
+    assert_eq!(sent(&written).lines().count(), 3);
+}
+
+/// #1923: the downward UID scan stops at the first window with an unknown
+/// answer (here an ESEARCH it can't read). A UID window may hold nothing,
+/// so a rev1 server leaving out an empty `* SEARCH` is nothing found.
+#[tokio::test]
+async fn a_uid_window_with_an_unknown_answer_stops_the_scan() {
+    // Windows UID 5905:10000, 1809:5904 and 1:1808.
+    for (caps, second) in [
+        (["IMAP4rev1"], "* ESEARCH (TAG \"A0002\") UID ALL 3:\r\n"),
+        (["IMAP4rev2"], ""),
+        (["IMAP4rev1"], "* ESEARCH (TAG \"A0009\") UID ALL 3\r\n"),
+    ] {
+        let (mut session, written) =
+            scan_script_as(&caps, &["* SEARCH 9000\r\n", second, "* SEARCH 1\r\n"]);
+        let scan = session
+            .uid_search_newest_scan(0, 1, 10_000, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert_eq!(
+            (scan.uids, scan.unanswered),
+            (vec![9000], true),
+            "{second:?}"
+        );
+        assert_eq!(sent(&written).lines().count(), 2, "{second:?}");
+    }
+
+    let (mut session, written) = scan_script(&["", "", "* SEARCH 1\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(0, 1, 10_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!((scan.uids, scan.unanswered), (vec![1], false));
+    assert_eq!(sent(&written).lines().count(), 3);
+}
+
+/// #1923: a window with an unknown answer in a later round of the UID scan
+/// stops it there: no further rounds.
+#[tokio::test]
+async fn an_unknown_window_in_a_later_round_stops_the_rounds() {
+    let windows = usize::try_from(crate::MAX_UID_WINDOWS).expect("fits");
+    let mut answers = vec!["* SEARCH\r\n"; windows];
+    answers.push("* ESEARCH (TAG \"x\") UID ALL 3:\r\n");
+    answers.resize(windows * 4, "* SEARCH 7\r\n");
+    let (mut session, written) = scan_script(&answers);
+    let scan = session
+        .uid_search_newest_scan(0, 1, 50_000_000, &[], usize::MAX)
+        .await
+        .expect("scanned");
+    assert_eq!((scan.uids, scan.unanswered), (Vec::new(), true));
+    assert_eq!(sent(&written).lines().count(), windows + 1);
+}
+
+/// #1923: the upward UID scan stops at the first window with an unknown
+/// answer and says to resume at its bottom: everything below was read.
+#[tokio::test]
+async fn the_upward_uid_scan_stops_at_an_unknown_window() {
+    // Windows UID 1:4096, 4097:8192 and 8193:10000.
+    let (mut session, written) = scan_script_as(
+        &["IMAP4rev2"],
+        &[
+            "* ESEARCH (TAG \"A0001\") UID ALL 1:3\r\n",
+            "",
+            "* ESEARCH (TAG \"A0003\") UID ALL 9000\r\n",
+        ],
+    );
+    let scan = session.uid_scan_up(1, 10_000).await.expect("scanned");
+    assert_eq!(scan.uids, [1, 2, 3]);
+    assert_eq!(scan.next, Some(4097));
+    assert!(scan.unanswered);
+    assert_eq!(sent(&written).lines().count(), 2);
+
+    // A rev1 server leaving out the empty answers goes on to the top.
+    let (mut session, _) = scan_script(&["* SEARCH 1\r\n", "", "* SEARCH 9000\r\n"]);
+    let scan = session.uid_scan_up(1, 10_000).await.expect("scanned");
+    assert_eq!(scan.uids, [1, 9000]);
+    assert_eq!((scan.next, scan.unanswered), (None, false));
+}
+
+/// #1923: an ESEARCH for another command is never expanded, so a range of
+/// billions in it counts as one item and can't fail the command with
+/// `ResponseTooLarge`; the window is unknown, not an error.
+#[tokio::test]
+async fn an_esearch_for_another_tag_with_billions_of_uids_is_one_item() {
+    let mut session = rev2_scan_script(&["* ESEARCH (TAG \"other\") UID ALL 1:4000000000\r\n"]);
+    let scan = session
+        .uid_search_newest_scan(100, 1, 1_000, &[], usize::MAX)
+        .await
+        .expect("not ResponseTooLarge");
+    assert_eq!((scan.uids, scan.unanswered), (Vec::new(), true));
+}

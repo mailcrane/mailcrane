@@ -537,3 +537,32 @@ async fn server_search_of_a_never_used_folder_sends_no_search() {
         "{after:?}"
     );
 }
+
+/// #1923: a server search whose answer can't be read and found nothing is
+/// an error, never "asked, no matches" (only that lets the app say the
+/// server has none). Before the fix it said the server had no matches.
+#[tokio::test]
+async fn a_server_search_with_no_answer_is_an_error_not_no_matches() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "Noon?")])
+        .fault(Fault::EsearchUnreadableOnce("ZEBRAFISH".into()))
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    imap.mailbox()
+        .deliver("INBOX", raw("Holiday photos", "From the zebrafish trip"))
+        .await;
+    let mut session = connect(&imap).await;
+    let failed = FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default())
+        .search_server(inbox, &parse_query("zebrafish"))
+        .await;
+    session.logout().await;
+    assert!(failed.is_err(), "{failed:?}");
+
+    let found = server_search(&imap, &store, account, inbox, "zebrafish").await;
+    assert!(found.asked);
+    assert_eq!((found.stored, found.matches.len()), (1, 1));
+}

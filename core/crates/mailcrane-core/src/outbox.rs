@@ -10,7 +10,11 @@
 //! Sent folder. Found: it went out, so it's marked sent. Not found: it is
 //! sent again. That can duplicate a message the server accepted but didn't
 //! file in Sent (a server that doesn't save sent mail, before M2-07 saves a
-//! copy); a lost message would be worse.
+//! copy); a lost message would be worse. A search the server must answer
+//! but didn't (#1924) is neither: the message stays `sending` and is
+//! checked again next time, for up to [`GIVE_UP_AFTER_SECS`] after it was
+//! due. After that it is sent again as for "not found", by the same
+//! trade-off.
 
 mod save_sent;
 mod schedule;
@@ -18,7 +22,7 @@ mod schedule;
 pub use save_sent::{save_sent_copies, SaveReport, SENT_FOLDER_NAME};
 pub use schedule::{decide_scheduled, reschedule, schedule, schedule_protected};
 
-use mailcrane_imap::Session;
+use mailcrane_imap::{ImapError, SearchAnswer, Session};
 use mailcrane_store::{
     AccountId, DraftFields, DraftId, FolderRole, NewOutboxMessage, OutboxId, OutboxMessage,
     OutboxState, Store, StoreError,
@@ -504,6 +508,13 @@ pub async fn send_due(
 /// Message-ID is in the Sent folder, otherwise queues them again (see the
 /// module docs for the trade-off). Returns how many were found sent.
 /// Leaves the Sent folder selected.
+///
+/// When the search got no answer the server had to send
+/// ([`SearchAnswer::Unknown`], #1924), the message is held: left `sending`,
+/// so it is neither sent again nor marked sent, while `now` is within
+/// [`GIVE_UP_AFTER_SECS`] of when it was due; after that it is queued again.
+/// The other messages are still handled, then an error says the check is
+/// to be run again (the account's next send attempt does).
 pub async fn recover_interrupted(
     store: &Store,
     session: &mut Session,
@@ -523,21 +534,46 @@ pub async fn recover_interrupted(
         None => false,
     };
     let mut found = 0;
+    let mut held = false;
     for message in interrupted {
-        let in_sent = selected
-            && session
+        let answer = if selected {
+            session
                 .uid_search_message_id(&message.message_id_header)
                 .await
-                .map(|uids| !uids.is_empty())
                 // Can't tell: send again rather than lose it.
-                .unwrap_or(false);
-        if in_sent {
-            store.outbox_sent(message.id, &[], now)?;
-            crate::contacts::record_sent(store, &message, now)?;
-            found += 1;
+                .unwrap_or(SearchAnswer::Hits(Vec::new()))
         } else {
-            store.requeue_interrupted(message.id, now)?;
+            SearchAnswer::Hits(Vec::new())
+        };
+        match answer {
+            SearchAnswer::Hits(uids) if !uids.is_empty() => {
+                store.outbox_sent(message.id, &[], now)?;
+                crate::contacts::record_sent(store, &message, now)?;
+                found += 1;
+            }
+            // No answer the server had to send: it may be in Sent, so
+            // sending it again could deliver it twice. Hold it while it is
+            // young enough to wait (#1924).
+            SearchAnswer::Unknown
+                if now
+                    < message
+                        .next_attempt_at
+                        .max(message.not_before)
+                        .saturating_add(GIVE_UP_AFTER_SECS) =>
+            {
+                tracing::warn!(
+                    outbox = message.id.0,
+                    "held an interrupted send: the Sent search got no answer"
+                );
+                held = true;
+            }
+            _ => {
+                store.requeue_interrupted(message.id, now)?;
+            }
         }
+    }
+    if held {
+        return Err(crate::sync::SyncError::Imap(ImapError::Protocol));
     }
     Ok(found)
 }

@@ -55,6 +55,15 @@ pub enum Fault {
     /// text, ignoring case, is answered with bytes that aren't IMAP instead
     /// of its reply, and not carried out. Only once per server.
     MalformedReplyOnce(String),
+    /// IMAP: the first `UID SEARCH` (on any connection) whose line contains
+    /// this text, ignoring case, gets only its tagged `OK`: no `* SEARCH`
+    /// and no `* ESEARCH` (#1923). Only once per server, so a retry works.
+    SearchWithoutAnswerOnce(String),
+    /// IMAP: the first `UID SEARCH` (on any connection) whose line contains
+    /// this text, ignoring case, gets an `* ESEARCH` for its tag that can't
+    /// be read (`UID ALL 3:`), then its tagged `OK` (#1923). Only once per
+    /// server, so a retry works.
+    EsearchUnreadableOnce(String),
     /// IMAP: the first SELECT or EXAMINE (on any connection) that succeeds
     /// reports `* <text> EXISTS` in place of the real count; `None` leaves
     /// the EXISTS line out. The mailbox itself is unchanged. Only once per
@@ -173,4 +182,13 @@ pub enum Quirk {
     /// IMAP: answer `UID SEARCH` with an `* ESEARCH` for another command's
     /// tag only, so the command itself gets no answer (#1922 review).
     EsearchOtherTag,
+    /// IMAP: `UID SEARCH` gets only its tagged `OK`, as a server that leaves
+    /// out an empty `* SEARCH` does, matches or not (#1923, #1924).
+    SearchWithoutAnswer,
+    /// IMAP: `UID SEARCH` gets an `* ESEARCH` for its tag that can't be read
+    /// (`UID ALL 3:`), then its tagged `OK` (#1923, #1924).
+    EsearchUnreadable,
+    /// IMAP: `CAPABILITY` lists `IMAP4rev2` without `IMAP4rev1`, so the
+    /// server has to answer every `SEARCH` (RFC 9051 §6.4.4; #1924).
+    Imap4Rev2Only,
 }
