@@ -4,7 +4,11 @@ import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.Worker
@@ -39,6 +43,11 @@ class SnoozeWorkManagerTest {
     private val core = FakeSnoozes()
     private lateinit var work: WorkManager
 
+    /** How many replays each replay request made, by request id, for those that made any (#1830). */
+    private val replaysBy = mutableMapOf<UUID, Int>()
+
+    private fun replays() = core.calls.count { it.startsWith("replay") }
+
     /** Runs the workers inline, on the fake core. */
     private inner class Factory : WorkerFactory() {
         override fun createWorker(
@@ -61,7 +70,20 @@ class SnoozeWorkManagerTest {
                     }
                 SnoozeReplayWorker::class.java.name ->
                     object : Worker(appContext, workerParameters) {
-                        override fun doWork(): Result = runBlocking { snoozeReplayWork(core, runAttemptCount) }
+                        override fun doWork(): Result {
+                            val before = replays()
+                            val result =
+                                runBlocking {
+                                    snoozeReplayWork(
+                                        core,
+                                        runAttemptCount,
+                                        SnoozeReplayWorker.requestGeneration(inputData),
+                                    ) { SnoozeReplayWorker.latestGeneration(applicationContext) }
+                                }
+                            val made = replays() - before
+                            if (made > 0) replaysBy[id] = (replaysBy[id] ?: 0) + made
+                            return result
+                        }
                     }
                 else -> null
             }
@@ -202,13 +224,57 @@ class SnoozeWorkManagerTest {
 
         core.serverWork = listOf(1L, 2L)
         SnoozeReplayWorker.enqueue(context)
-        // The spent request's last run gives up...
+        // The spent request's last run ends, the newer one being queued behind it (#1830)...
         assertEquals(WorkInfo.State.SUCCEEDED, runReplay().state)
         // ...and the new one starts its count from 0, so it retries instead of giving up after one run.
         val fresh = runReplay()
         assertNotEquals(spent.id, fresh.id)
         assertEquals(WorkInfo.State.ENQUEUED, fresh.state)
         assertEquals(1, fresh.runAttemptCount)
+    }
+
+    @Test
+    fun manyOfflineWakesLeaveOneRequestReplaying() {
+        // #1830: four wakes while offline append four requests, each with runs of its own. The account
+        // never gets through, so each used to spend all its runs: 4 x 8.
+        core.serverWork = listOf(1L)
+        core.leftFor = { 1u }
+        repeat(4) { SnoozeReplayWorker.enqueue(context) }
+        val chain = infos(REPLAY)
+        assertEquals(4, chain.size)
+        assertEquals(1, chain.count { it.state == WorkInfo.State.ENQUEUED })
+        assertEquals(3, chain.count { it.state == WorkInfo.State.BLOCKED })
+
+        // The network comes back: run the chain until nothing waits.
+        var runs = 0
+        while (infos(REPLAY).any { it.state == WorkInfo.State.ENQUEUED }) {
+            runReplay()
+            runs++
+            assertTrue("runs $runs", runs <= 3 + SNOOZE_REPLAY_ATTEMPTS)
+        }
+        val done = infos(REPLAY)
+        assertTrue("states ${done.map { it.state }}", done.all { it.state == WorkInfo.State.SUCCEEDED })
+        // One request replayed, the newest, with its own runs; the three before it ended at once.
+        assertEquals(1, replaysBy.size)
+        assertEquals(SNOOZE_REPLAY_ATTEMPTS * 1, replaysBy.values.single())
+        assertEquals(SNOOZE_REPLAY_ATTEMPTS, replays())
+        assertEquals(3 + SNOOZE_REPLAY_ATTEMPTS, runs)
+    }
+
+    @Test
+    fun aRequestFromAnOlderBuildWithNoGenerationRunsAsBefore() {
+        // Generations given out since, then a request enqueued without one, as an older build did.
+        repeat(3) { SnoozeReplayWorker.enqueue(context) }
+        work.cancelUniqueWork(REPLAY).result.get()
+        assertEquals(3L, SnoozeReplayWorker.latestGeneration(context))
+        core.serverWork = listOf(1L)
+        val old =
+            OneTimeWorkRequestBuilder<SnoozeReplayWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .build()
+        work.enqueueUniqueWork(REPLAY, ExistingWorkPolicy.APPEND_OR_REPLACE, old).result.get()
+        assertEquals(WorkInfo.State.SUCCEEDED, runReplay().state)
+        assertEquals(listOf("replay 1"), core.calls.filter { it.startsWith("replay") })
     }
 
     private companion object {
