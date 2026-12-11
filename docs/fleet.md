@@ -134,7 +134,7 @@ Triage: the spec seat reads each unlabelled issue and the code, and writes the s
 | `build` | CI results on agent PRs and on `main` |
 | `qa` | QA results, screenshots (`dev_send_file`), new bugs filed |
 | `alerts` | `main` is red, a flaky test, a seat stuck for over an hour |
-| `reports` | Not used for the owner report any more: that goes to Discord `#reports`, daily at 07:00 UTC, with only its hidden data line on #1069 (`pr-sweep.ps1 -Report -Edition daily -ReportDir <dir>`, #1070, #1271) |
+| `reports` | The owner report, one message per block of `owner-report-discord.txt` (at most 2,000 characters each); Synapse maps this channel to Discord `#reports`. Daily at 07:00 UTC; #1069 keeps only the hidden data line (`pr-sweep.ps1 -Report -Edition daily -ReportDir <dir>`, #1070, #1271) |
 
 **Who hears what** (#1299). start-fleet starts each seat with an MCP config of its own (`%LOCALAPPDATA%\mailcrane\mcp-<seat>.json`) that sets its Synapse `--channels`: lead `all`; dev1 `code,build,tasks,alerts,dev1,dev2,dev3`; review `code,review,alerts`; qa `qa,build,alerts`; docs, spec and coach as seats of their own `code,build,tasks,alerts,qa,docs`, `tasks,alerts,spec` and `all`; any other seat `code,build,tasks,alerts,<seat>`. The lists live in start-fleet's `$seatChannels`. Direct messages, `dev_wake` and `dev_sync_alert` reach a seat whatever its channels, so a hand-off that must land goes by `dev_wake`. `all` in a list means every channel, so only the lead and coach hear a post in `all` or a `dev_msg_broadcast`: a fleet-wide order goes in `alerts` as `FLEET: <order>` (for example `FLEET: PAUSE`, `FLEET: DISK CRITICAL`). A session started by hand from `.mcp.json` still hears every channel.
 

@@ -45,7 +45,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
      - `owner-report-discord.txt`: the report as Discord messages of at most 2,000 characters each, split by a line `<!-- next message -->`. No HTML: each of your parts is a `[LEAD: ..., at most N characters]` fill-in;
      - `owner-report-data.txt`: only the hidden `<!-- report-data: {...} -->` line;
      - `owner-report-merged.txt`: the merged-changes list, for your users' part. Not posted.
-   - **Post:** replace every fill-in with your text, within its N characters (the sizes assume each fill-in at its N, so count a longer one). Post the messages to Discord `#reports` in order, one message per block. Then post the data file's line as a comment on #1069: `gh issue comment 1069 --body-file <dir>/owner-report-data.txt`. Nothing else goes to #1069, and no link goes to the Synapse `reports` channel. The next report reads its trends from that data line.
+   - **Post:** replace every fill-in with your text, within its N characters (the sizes assume each fill-in at its N, so count a longer one). Post each block of `owner-report-discord.txt` as its own message with `dev_msg_send`, channel `reports`, in order: Synapse maps `reports` to Discord `#reports`. Then post the data file's line as a comment on #1069: `gh issue comment 1069 --body-file <dir>/owner-report-data.txt`. Nothing else goes to #1069. The next report reads its trends from that data line.
    - **What the script fills in:** every number and list:
      - Needs you, oldest first;
      - the alpha tally, with #917's stale ticks;
