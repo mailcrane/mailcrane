@@ -751,8 +751,10 @@ impl SyncEngine {
             let _ = outbox::purge_deleted(&store, now());
             // A hand-over cut off by the app stopping needs no server: done
             // here, so it reaches the device even when IMAP can't (#1940).
-            outbox::recover_interrupted_holds(&store, account, &|id| is_in_flight(&scope, id))
-                .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+            outbox::recover_interrupted_holds(&store, account, now(), &|id| {
+                is_in_flight(&scope, id)
+            })
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
             let interrupted = store
                 .interrupted_outbox(account)
                 .map_err(|_| failed(events::SyncErrorKind::Storage))?

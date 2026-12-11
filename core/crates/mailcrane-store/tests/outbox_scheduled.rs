@@ -174,12 +174,15 @@ fn a_failed_hand_over_goes_to_the_device_in_one_write() -> R {
     let id = scheduled(&store, ann, 1)?;
     assert!(!store.requeue_for_device(id, AT)?, "only from sending");
     assert!(store.claim_scheduled(id, AT)?);
+    assert!(store.requeue_hold(id, AT, "network")?);
+    assert!(store.claim_scheduled(id, AT)?);
     assert!(store.requeue_for_device(id, AT)?);
     let m = row(&store, id)?;
     assert_eq!(
         (m.state, m.schedule_mode, m.next_attempt_at, m.attempts),
         (OutboxState::Queued, ScheduleMode::Device, AT, 0)
     );
+    assert_eq!(m.last_error, None, "waiting for its time, not failed");
     // A device send in progress isn't a hand-over.
     store.set_outbox_state(id, OutboxState::Sending)?;
     assert!(!store.requeue_for_device(id, AT)?);
@@ -197,5 +200,36 @@ fn a_move_clears_the_last_error() -> R {
     assert!(store.requeue_hold(id, AT, "network")?);
     assert!(store.reschedule_outbox(id, AT + 60)?);
     assert_eq!(row(&store, id)?.last_error, None);
+    Ok(())
+}
+
+/// #1970 review: the device's claim applies only to the message as the
+/// pass read it, and takes an undecided one for the device in the same
+/// write, so a message moved meanwhile is never sent early, nor left
+/// `sending` and undecided for recovery to take for a hand-over.
+#[test]
+fn the_device_claim_applies_only_as_read_and_decides_it() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let id = scheduled(&store, ann, 1)?;
+    assert!(store.reschedule_outbox(id, AT + 60)?);
+    assert!(!store.claim_outbox_as_read(id, AT)?, "moved after the read");
+    let m = row(&store, id)?;
+    assert_eq!(
+        (m.state, m.schedule_mode),
+        (OutboxState::Queued, ScheduleMode::Pending)
+    );
+    assert!(store.claim_outbox_as_read(id, AT + 60)?);
+    let m = row(&store, id)?;
+    assert_eq!(
+        (m.state, m.schedule_mode),
+        (OutboxState::Sending, ScheduleMode::Device)
+    );
+    assert!(!store.claim_outbox_as_read(id, AT + 60)?, "claimed once");
+    // A message that isn't scheduled keeps its mode.
+    let plain = scheduled(&store, ann, 2)?;
+    store.set_schedule_mode(plain, ScheduleMode::None)?;
+    assert!(store.claim_outbox_as_read(plain, AT)?);
+    assert_eq!(row(&store, plain)?.schedule_mode, ScheduleMode::None);
     Ok(())
 }

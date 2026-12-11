@@ -601,7 +601,7 @@ impl Store {
     pub fn requeue_for_device(&self, id: OutboxId, not_before: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2, \
-             schedule_mode = 'device' \
+             schedule_mode = 'device', last_error = NULL \
              WHERE id = ?1 AND state = 'sending' AND schedule_mode = 'pending'",
             params![id.0, not_before],
         )?;
@@ -740,6 +740,23 @@ impl Store {
             params![account.0],
             |r| r.get(0),
         )?)
+    }
+
+    /// The device's claim (#1970 review): claims a queued message for
+    /// sending only as the pass read it (the same `not_before`), and takes
+    /// one still undecided for the device in the same write. False if it
+    /// isn't queued, or was moved since: don't send it then. So a message
+    /// moved to a later time is never sent early, and a row left `sending`
+    /// and undecided is only ever a hand-over to the server
+    /// ([`Store::claim_scheduled`]).
+    pub fn claim_outbox_as_read(&self, id: OutboxId, not_before: i64) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = 'sending', schedule_mode = CASE schedule_mode \
+             WHEN 'pending' THEN 'device' ELSE schedule_mode END \
+             WHERE id = ?1 AND state = 'queued' AND not_before = ?2",
+            params![id.0, not_before],
+        )?;
+        Ok(n > 0)
     }
 
     /// Claims a queued message for sending. Returns false if it isn't queued

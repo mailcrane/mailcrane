@@ -1549,8 +1549,13 @@ async fn a_temporary_hold_failure_leaves_it_undecided_and_the_device_sends_it_at
     let report = send_due_at(&s, NOW).await;
     assert!(s.smtp.sent().await.is_empty());
     // The next pass, that asks again, comes within minutes, not at its
-    // time, when the device would take it (#1940 review).
-    assert_eq!(report.next_attempt_at, Some(NOW + HOLD_RECHECK_SECS));
+    // time, when the device would take it (#1940 review). `send_due` adds
+    // the seconds the pass took, so a range (#1970 review).
+    let next = report.next_attempt_at.expect("a next pass");
+    assert!(
+        (NOW + HOLD_RECHECK_SECS..=NOW + HOLD_RECHECK_SECS + 30).contains(&next),
+        "{next}"
+    );
     let m = state(&s, id);
     assert_eq!(
         (m.state, m.schedule_mode, m.next_attempt_at, m.attempts),
@@ -1967,7 +1972,8 @@ async fn a_cut_off_hold_goes_to_the_device_without_imap() {
     let busy = schedule(&s.store, &draft(&s, "Busy"), NOW + 3_600, NOW).expect("scheduled");
     assert!(s.store.claim_scheduled(id, NOW + 3_600).expect("claim"));
     assert!(s.store.claim_scheduled(busy, NOW + 3_600).expect("claim"));
-    let moved = recover_interrupted_holds(&s.store, s.account, &|m| m == busy).expect("recover");
+    let moved =
+        recover_interrupted_holds(&s.store, s.account, NOW + 100, &|m| m == busy).expect("recover");
     assert_eq!(moved, 1);
     let m = state(&s, id);
     assert_eq!(
@@ -1979,4 +1985,51 @@ async fn a_cut_off_hold_goes_to_the_device_without_imap() {
         (OutboxState::Sending, ScheduleMode::Pending, NOW + 3_600),
         "one being handed over is left alone"
     );
+}
+
+/// #1970 review: a device send the previous version cut off. It claimed a
+/// due message still undecided (its probe had failed), so the row is left
+/// `sending` and undecided, past its time. That is no hand-over (a hold is
+/// only ever tried for a time still ahead): it is looked for in Sent, and
+/// found there it isn't sent again.
+#[tokio::test]
+async fn an_undecided_send_cut_off_after_its_time_is_looked_for_in_sent() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Old build"), NOW + 60, NOW).expect("scheduled");
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Pending);
+    // As main's `prepare` left it: claimed by the due loop, still undecided.
+    s.store
+        .set_outbox_state(id, OutboxState::Sending)
+        .expect("state");
+    let message_id = state(&s, id).message_id_header;
+    let imap = imap_with_sent(Some(&message_id)).await;
+    assert_eq!(
+        recover_interrupted_holds(&s.store, s.account, NOW + 100, &|_| false).expect("holds"),
+        0,
+        "not a hand-over"
+    );
+    assert_eq!(recover(&s, &imap).await, 1, "found in Sent");
+    assert_eq!(state(&s, id).state, OutboxState::Sent);
+    send_due_at(&s, NOW + 200).await;
+    assert!(s.smtp.sent().await.is_empty(), "not sent again");
+}
+
+/// #1970 review: a message whose hand-over failed once doesn't keep the
+/// sender waking every few minutes while the account is signed out for
+/// sending: nothing can be asked until the user signs in again.
+#[tokio::test]
+async fn no_quick_recheck_while_signed_out_for_sending() {
+    let s = holding(&[Fault::TempFailure]).await;
+    schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    s.store
+        .set_sign_in_needed(
+            s.account,
+            mailcrane_store::SignInScope::Sending,
+            mailcrane_store::SignInMethod::Password,
+            NOW,
+        )
+        .expect("sign out");
+    let pending = status(&s.store, s.account, NOW, &|_| false).expect("status");
+    assert_eq!(pending.next_attempt_at, Some(NOW + 3_600));
 }
