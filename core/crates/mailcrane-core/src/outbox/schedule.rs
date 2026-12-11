@@ -75,6 +75,13 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 ///   may mean the server has it: the server may get it twice that way,
 ///   and the device sends it at its time, 3 copies at most, the bound the
 ///   spec accepts).
+/// - Each such undecided try is counted for the account
+///   ([`Store::note_schedule_recheck`], #1973), so [`super::status`] names
+///   a look within 5 minutes, then 10, 20, 40 and at most an hour, never
+///   past the message's own time. A pass that decides them clears it. A
+///   signed-out account isn't counted (`status` names no early look for
+///   it), nor a database failure (the write would fail too; the FFI's send
+///   pass logs it and goes on).
 /// - A permanent problem gives them to the device, whose send at the time
 ///   reports it.
 /// - Every write applies only to the message as it was read: one moved,
@@ -152,6 +159,8 @@ pub async fn decide_scheduled_marking<G>(
         }
     }
     if undecided.is_empty() {
+        // Nothing left to ask about: no early look (#1973).
+        store.clear_schedule_recheck(account)?;
         return Ok(());
     }
     // Server-held sending is an SMTP extension; JMAP accounts send from the
@@ -186,6 +195,7 @@ pub async fn decide_scheduled_marking<G>(
                 code = error_code(&error),
                 "scheduled messages left undecided for now"
             );
+            store.note_schedule_recheck(account, now)?;
             return Ok(());
         }
         Err(error) => {
@@ -200,7 +210,11 @@ pub async fn decide_scheduled_marking<G>(
     };
     let limit = match mailcrane_smtp::future_release_limit(&config).await {
         Ok(limit) => limit,
-        Err(_) => return Ok(()),
+        // The connection failed or dropped: it may work in a while (#1973).
+        Err(_) => {
+            store.note_schedule_recheck(account, now)?;
+            return Ok(());
+        }
     };
     for (index, message) in undecided.iter().enumerate() {
         let wait = message.not_before.saturating_sub(now);
@@ -284,6 +298,7 @@ pub async fn decide_scheduled_marking<G>(
                 if message.last_error.is_none() {
                     tracing::info!(code, "a scheduled hand-over failed for now");
                     store.requeue_hold(message.id, message.not_before, code)?;
+                    store.note_schedule_recheck(account, now)?;
                 } else {
                     tracing::info!(
                         code,
@@ -303,11 +318,16 @@ pub async fn decide_scheduled_marking<G>(
                     error,
                     SendError::AuthFailed | SendError::AppPasswordRequired
                 ) {
-                    return to_device(store, undecided.get(index + 1..).unwrap_or_default());
+                    to_device(store, undecided.get(index + 1..).unwrap_or_default())?;
+                    store.clear_schedule_recheck(account)?;
+                    return Ok(());
                 }
             }
         }
     }
+    // Every one is decided, or left for the next pass for a reason that
+    // isn't trouble (moved meanwhile): no early look (#1973).
+    store.clear_schedule_recheck(account)?;
     Ok(())
 }
 

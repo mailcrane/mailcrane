@@ -2305,3 +2305,168 @@ async fn a_hold_record_takes_back_a_message_a_recovery_queued_meanwhile() {
     assert_eq!(send_due_at(&s, NOW + 3_600).await.sent, 0);
     assert_eq!(s.smtp.sent().await.len(), sent, "only the server's copy");
 }
+
+// ---- Scheduled send: asked again soon after a try that may pass (#1973)
+
+const DAY: i64 = 86_400;
+
+fn next_look(s: &Setup, now: i64) -> Option<i64> {
+    status(&s.store, s.account, now, &|_| false)
+        .expect("status")
+        .next_attempt_at
+}
+
+fn recheck_of(s: &Setup, account: AccountId) -> (Option<i64>, i64) {
+    s.store.schedule_recheck(account).expect("recheck")
+}
+
+#[tokio::test]
+async fn recheck_soon_after_secure_storage_was_locked() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    s.secrets
+        .fail_with(Some(mailcrane_core::secrets::SecretError::Unavailable));
+    decide_at(&s, NOW).await;
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + DAY)
+    );
+    assert_eq!(next_look(&s, NOW), Some(NOW + 300));
+}
+
+#[tokio::test]
+async fn recheck_soon_after_the_probe_failed() {
+    // The connection drops at EHLO: the FUTURERELEASE probe fails.
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + DAY)
+    );
+    assert!(s.smtp.sent().await.is_empty());
+    assert_eq!(next_look(&s, NOW), Some(NOW + 300));
+}
+
+#[tokio::test]
+async fn recheck_soon_after_a_first_hand_over_failure() {
+    let s = holding(&[Fault::TempFailure]).await;
+    schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300), 1));
+    assert_eq!(next_look(&s, NOW), Some(NOW + 300));
+}
+
+/// Each look `status` names fails again: the gaps, worked out by hand,
+/// are 300 · 2^(n-1) seconds, at most an hour.
+#[tokio::test]
+async fn recheck_gaps_double_up_to_an_hour() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    let mut at = NOW;
+    for gap in [300, 600, 1_200, 2_400, 3_600, 3_600] {
+        decide_at(&s, at).await;
+        let next = next_look(&s, at).expect("a next look");
+        assert_eq!(next - at, gap, "after the try at {at}");
+        at = next;
+    }
+}
+
+#[tokio::test]
+async fn recheck_never_runs_past_the_message_or_before_now() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    let id = schedule(&s.store, &draft(&s, "Soon"), NOW + 900, NOW).expect("scheduled");
+    for _ in 0..3 {
+        decide_at(&s, NOW).await;
+    }
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 1_200), 3));
+    assert_eq!(next_look(&s, NOW), Some(NOW + 900), "capped at its time");
+    // Moved later: the cap follows the row as it is now.
+    reschedule(&s.store, id, NOW + DAY).expect("moved");
+    assert_eq!(next_look(&s, NOW), Some(NOW + 1_200));
+    // A clock set back past the stored time: the next look is now.
+    assert_eq!(next_look(&s, NOW + 2_000), Some(NOW + 2_000));
+    // Deleted: nothing undecided left, so no early look.
+    delete(&s.store, id, NOW).expect("deleted");
+    assert_eq!(next_look(&s, NOW), None);
+}
+
+/// A pass that decides every message clears the recheck: one held by the
+/// server, one too far ahead for it (a week at most), given to the device.
+#[tokio::test]
+async fn recheck_cleared_once_a_pass_decides_them() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    let held = schedule(&s.store, &draft(&s, "Held"), NOW + DAY, NOW).expect("scheduled");
+    let far = schedule(&s.store, &draft(&s, "Far"), NOW + 8 * DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    decide_at(&s, NOW + 300).await;
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300 + 600), 2));
+    s.smtp.set_faults(Vec::new());
+    decide_at(&s, NOW + 900).await;
+    assert_eq!(state(&s, held).schedule_mode, ScheduleMode::Server);
+    assert_eq!(state(&s, far).schedule_mode, ScheduleMode::Device);
+    assert_eq!(recheck_of(&s, s.account), (None, 0));
+    assert_eq!(
+        next_look(&s, NOW + 900),
+        Some(NOW + 8 * DAY),
+        "its own time"
+    );
+}
+
+#[tokio::test]
+async fn recheck_only_for_the_failing_account() {
+    let s = holding(&[]).await;
+    // Nothing listens on port 1: its probe can't connect.
+    let failing = account_at(&s, "dan@example.org", 1, Security::Tls, false);
+    schedule(&s.store, &draft(&s, "Fine"), NOW + DAY, NOW).expect("scheduled");
+    schedule(
+        &s.store,
+        &draft_from(&s, failing, "Failing"),
+        NOW + DAY,
+        NOW,
+    )
+    .expect("scheduled");
+    decide_at(&s, NOW).await;
+    decide_scheduled(&s.store, &s.secrets, failing, &options(&s), NOW)
+        .await
+        .expect("decide");
+    assert_eq!(recheck_of(&s, s.account), (None, 0));
+    assert_eq!(recheck_of(&s, failing), (Some(NOW + 300), 1));
+    let failing_next = status(&s.store, failing, NOW, &|_| false).expect("status");
+    assert_eq!(failing_next.next_attempt_at, Some(NOW + 300));
+    assert_eq!(
+        next_look(&s, NOW),
+        None,
+        "held by the server: nothing to do"
+    );
+}
+
+/// A JMAP account's scheduled messages go to the device before any probe:
+/// never noted.
+#[tokio::test]
+async fn recheck_never_noted_for_a_jmap_account() {
+    let s = holding(&[Fault::DropAfterCommands(1)]).await;
+    let jmap = s
+        .store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: String::new(),
+                email: "erin@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "erin@example.org".into(),
+            },
+            "https://jmap.example.invalid/session",
+        )
+        .expect("jmap account");
+    let id = schedule(&s.store, &draft_from(&s, jmap, "Later"), NOW + DAY, NOW).expect("scheduled");
+    decide_scheduled(&s.store, &s.secrets, jmap, &options(&s), NOW)
+        .await
+        .expect("decide");
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Device);
+    assert_eq!(recheck_of(&s, jmap), (None, 0));
+}

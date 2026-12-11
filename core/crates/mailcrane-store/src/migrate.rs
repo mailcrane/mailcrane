@@ -64,6 +64,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0056_snooze_notice_ids.sql"),
     include_str!("../migrations/0057_jmap_bearer.sql"),
     include_str!("../migrations/0058_draft_forward_excluded.sql"),
+    include_str!("../migrations/0059_schedule_recheck.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -387,9 +388,14 @@ mod tests {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
-        // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347).
+        // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
+        // (#1973).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
+            .replace(
+                ", schedule_recheck_at INTEGER, schedule_recheck_failures INTEGER NOT NULL DEFAULT 0",
+                "",
+            )
             .replace(
                 ", encrypted INTEGER NOT NULL DEFAULT 0
     CHECK (encrypted IN (0, 1))",

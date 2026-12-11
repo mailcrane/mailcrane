@@ -259,6 +259,23 @@ fn split(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The first wait before asking the server again about undecided scheduled
+/// messages (#1973), and the longest.
+const RECHECK_FIRST_SECS: i64 = 5 * 60;
+const RECHECK_MAX_SECS: i64 = 60 * 60;
+/// Where the count of undecided tries stops growing: far past the cap, and
+/// never near overflowing.
+const RECHECK_FAILURES_MAX: i64 = 1_000;
+
+/// The wait after the `failures`th undecided try in a row: 5 min, 10, 20,
+/// 40, then an hour. Capped before the shift, so it can't overflow.
+fn schedule_recheck_gap(failures: i64) -> i64 {
+    let doublings = u32::try_from(failures.saturating_sub(1).clamp(0, 8)).unwrap_or(8);
+    RECHECK_FIRST_SECS
+        .checked_shl(doublings)
+        .map_or(RECHECK_MAX_SECS, |gap| gap.min(RECHECK_MAX_SECS))
+}
+
 const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_header, \
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
@@ -620,6 +637,55 @@ impl Store {
             params![id.0, not_before],
         )?;
         Ok(n > 0)
+    }
+
+    /// A try at deciding the account's scheduled messages left them
+    /// undecided for a reason that may pass (#1973): secure storage locked,
+    /// the `FUTURERELEASE` probe failed, a hand-over failed for now. Counts
+    /// the try and sets when to ask again: 5 minutes after `now` the first
+    /// time, doubling each time after, at most an hour. Returns that time.
+    pub fn note_schedule_recheck(&self, account: AccountId, now: i64) -> Result<i64, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let failures: i64 = tx.query_row(
+            "UPDATE accounts SET schedule_recheck_failures = \
+             MIN(schedule_recheck_failures, ?2) + 1 WHERE id = ?1 \
+             RETURNING schedule_recheck_failures",
+            params![account.0, RECHECK_FAILURES_MAX],
+            |r| r.get(0),
+        )?;
+        let at = now.saturating_add(schedule_recheck_gap(failures));
+        tx.execute(
+            "UPDATE accounts SET schedule_recheck_at = ?2 WHERE id = ?1",
+            params![account.0, at],
+        )?;
+        tx.commit()?;
+        Ok(at)
+    }
+
+    /// The account's scheduled messages are decided (#1973): no early look,
+    /// and the next undecided try starts the back-off again.
+    pub fn clear_schedule_recheck(&self, account: AccountId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE accounts SET schedule_recheck_at = NULL, schedule_recheck_failures = 0 \
+             WHERE id = ?1 AND (schedule_recheck_at IS NOT NULL OR schedule_recheck_failures != 0)",
+            params![account.0],
+        )?;
+        Ok(())
+    }
+
+    /// When to ask the server again about the account's scheduled messages
+    /// (#1973), and how many tries in a row left them undecided. `(None, 0)`
+    /// for none, or for an account that doesn't exist.
+    pub fn schedule_recheck(&self, account: AccountId) -> Result<(Option<i64>, i64), StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT schedule_recheck_at, schedule_recheck_failures FROM accounts WHERE id = ?1",
+                params![account.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, 0)))
     }
 
     /// Moves a queued scheduled message to `send_at` (and lets the server

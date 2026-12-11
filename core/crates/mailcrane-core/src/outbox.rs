@@ -506,9 +506,10 @@ pub struct OutboxPending {
     /// its next pass, and saves the Sent copies of what went out when
     /// these are all that is left.
     pub held: usize,
-    /// When the next queued message is due, or [`HOLD_RECHECK_SECS`] from
-    /// `now` when a message left `sending` is to be checked again,
-    /// whichever comes first.
+    /// When the next queued message is due, [`HOLD_RECHECK_SECS`] from
+    /// `now` when a message left `sending` is to be checked again, or the
+    /// account's recheck time when its scheduled messages are to be asked
+    /// about again (#1973), whichever comes first.
     pub next_attempt_at: Option<i64>,
 }
 
@@ -524,10 +525,13 @@ pub struct OutboxPending {
 /// counts too, in [`OutboxPending::held`]: the sender runs recovery again
 /// whenever that isn't zero (#1947 review), so it is checked too.
 ///
-/// A scheduled message whose hand-over to the server failed for now
-/// (undecided, with an error) also brings the next look to at most
-/// [`HOLD_RECHECK_SECS`] away, so it is asked again before its time
-/// (#1940 review).
+/// When a try at deciding the account's scheduled messages left them
+/// undecided for a reason that may pass (#1973; secure storage locked, the
+/// probe failed, a hand-over failed for now), the account's recheck time
+/// ([`Store::schedule_recheck`]) brings the next look forward, so the
+/// server is asked again before their time, when the device would take
+/// them. Only while an undecided message is still ahead, never past the
+/// earliest one's time, and never before `now` (a clock set back).
 pub fn status(
     store: &Store,
     account: AccountId,
@@ -536,7 +540,8 @@ pub fn status(
 ) -> Result<OutboxPending, StoreError> {
     let mut queued = 0;
     let mut held = 0;
-    let mut hold_retry = false;
+    // The earliest undecided scheduled message still ahead (#1973).
+    let mut undecided_ahead: Option<i64> = None;
     // Nothing is asked while signed out for sending (#766), so no quick
     // look then (#1970 review).
     let can_ask = !store.needs_sign_in_for(account, SignInScope::Sending)?;
@@ -544,13 +549,11 @@ pub fn status(
         match message.state {
             OutboxState::Queued => {
                 queued += 1;
-                // A hand-over that failed for now (#1940 review): asked
-                // again in a few minutes, not only at its time, when the
-                // device would take it.
-                hold_retry |= can_ask
-                    && message.schedule_mode == ScheduleMode::Pending
-                    && message.last_error.is_some()
-                    && message.not_before > now;
+                if message.schedule_mode == ScheduleMode::Pending && message.not_before > now {
+                    undecided_ahead = Some(
+                        undecided_ahead.map_or(message.not_before, |at| at.min(message.not_before)),
+                    );
+                }
             }
             OutboxState::Sending if !in_flight(message.id) => held += 1,
             _ => {}
@@ -562,10 +565,18 @@ pub fn status(
         (None, true) => Some(now.saturating_add(HOLD_RECHECK_SECS)),
         (at, false) => at,
     };
-    let next_attempt_at = match (next_attempt_at, hold_retry) {
-        (Some(at), true) => Some(at.min(now.saturating_add(HOLD_RECHECK_SECS))),
-        (None, true) => Some(now.saturating_add(HOLD_RECHECK_SECS)),
-        (at, false) => at,
+    // Asked again early (#1973): at the account's recheck time, capped at
+    // the earliest undecided message's own time, and never in the past.
+    let recheck = match (can_ask, undecided_ahead) {
+        (true, Some(ahead)) => store
+            .schedule_recheck(account)?
+            .0
+            .map(|at| at.min(ahead).max(now)),
+        _ => None,
+    };
+    let next_attempt_at = match (next_attempt_at, recheck) {
+        (Some(at), Some(recheck)) => Some(at.min(recheck)),
+        (at, recheck) => at.or(recheck),
     };
     Ok(OutboxPending {
         remaining: queued + held,
