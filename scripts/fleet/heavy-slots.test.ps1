@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Tests heavy.ps1's two slots: two cargo jobs run together when 4 GB is available and take turns when it
+Tests heavy.ps1's two slots: two cargo jobs run together when 6 GB is available and take turns when it
 isn't, any other job (Gradle first) takes both slots and runs alone, -Status lists both holders, -Cancel
 stops your own job in either slot, and the second slot has its own lock file.
 
@@ -101,38 +101,38 @@ function Test-Disjoint($t, [string] $X, [string] $Y) {
 }
 function Get-NewLog { return (Join-Path $dir "log-$([guid]::NewGuid().ToString('N')).txt") }
 
-# 1. Two cargo jobs run together with 6000 MB available (over the 4 GB second-slot gate).
-Set-Free 6000
+# 1. Two cargo jobs run together with 7000 MB available (over the 6 GB second-slot gate, #1971).
+Set-Free 7000
 $log = Get-NewLog
 $p = @((Start-Run 'cargo' 'a' $log 12000), (Start-Run 'cargo' 'b' $log 12000))
 $p | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
 $t = Read-Times $log
 $ok = ($t.Count -eq 4 -and $t['start a'] -lt $t['end b'] -and $t['start b'] -lt $t['end a'])
-Check $ok 'two cargo jobs overlap when 4 GB is available' (Format-Runs $p $log)
+Check $ok 'two cargo jobs overlap when 6 GB is available' (Format-Runs $p $log)
 
-# 2. With 3000 MB (over the 1.5 GB floor, under 4 GB) the second waits for the first, in either order.
-Set-Free 3000
+# 2. With 4000 MB (over the 3 GB floor, under 6 GB) the second waits for the first, in either order.
+Set-Free 4000
 $log = Get-NewLog
 $p = @((Start-Run 'cargo' 'a' $log), (Start-Run 'cargo' 'b' $log))
 $p | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
-Check (Test-Disjoint (Read-Times $log) 'a' 'b') 'two cargo jobs take turns under 4 GB available' (Format-Runs $p $log)
+Check (Test-Disjoint (Read-Times $log) 'a' 'b') 'two cargo jobs take turns under 6 GB available' (Format-Runs $p $log)
 
-# 3. The 4 GB gate holds for slot 1 too: A (slot 1) and B (slot 2) run on 6000 MB, memory falls to 2000 MB,
+# 3. The 6 GB gate holds for slot 1 too: A (slot 1) and B (slot 2) run on 7000 MB, memory falls to 4000 MB,
 #    A ends, and C must wait for B instead of taking the free slot 1.
-Set-Free 6000
+Set-Free 7000
 $log = Get-NewLog
 $pa = Start-Run 'cargo' 'a' $log 4000
 $null = Wait-LogLine $log 'start a *'
 $pb = Start-Run 'cargo' 'b' $log 14000
 $null = Wait-LogLine $log 'start b *'
-Set-Free 2000
+Set-Free 4000
 $pc = Start-Run 'cargo' 'c' $log 1000
 @($pa, $pb, $pc) | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
 $t = Read-Times $log
-Check ($t.Count -eq 6 -and (Test-Disjoint $t 'b' 'c')) 'a third cargo job does not take the freed slot while another runs and memory is under 4 GB' (Format-Runs @($pa, $pb, $pc) $log)
+Check ($t.Count -eq 6 -and (Test-Disjoint $t 'b' 'c')) 'a third cargo job does not take the freed slot while another runs and memory is under 6 GB' (Format-Runs @($pa, $pb, $pc) $log)
 
 # 4. Any other job takes both slots: it never overlaps a cargo job, whichever starts first.
-Set-Free 6000
+Set-Free 7000
 $log = Get-NewLog
 $p = @((Start-Run 'other' 'x' $log), (Start-Run 'cargo' 'c' $log))
 $p | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
@@ -165,7 +165,7 @@ Check (Test-Disjoint (Read-Times $log) 'c' 'ci') 'cargo xtask ci never overlaps 
 Remove-Item Env:\T_NAME, Env:\T_LOG, Env:\T_MS -ErrorAction SilentlyContinue
 
 # 6. -Status lists both holders, the second slot has its own lock file, and -Cancel stops a job in either slot.
-Set-Free 6000
+Set-Free 7000
 $sleeper = Join-Path $dir 'sleep.ps1'
 'Start-Sleep -Seconds 60' | Set-Content -Encoding utf8 $sleeper
 New-Item -ItemType Directory -Force (Join-Path $dir 'long') | Out-Null

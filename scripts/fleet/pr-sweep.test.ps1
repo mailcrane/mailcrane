@@ -995,6 +995,32 @@ try {
     Remove-Item -Recurse -Force -LiteralPath $liveDir -ErrorAction SilentlyContinue
 }
 
+# MEMORY LOW (#1971): a row under 2 GB available naming the 5 processes using the most; none at 2 GB, with
+# -NoMemory, or with -Json and no stub (the real memory never decides). A warning: it doesn't fail the sweep.
+$memDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-memory-$PID"
+New-Item -ItemType Directory -Force $memDir | Out-Null
+try {
+    $memFixture = Join-Path $memDir 'prs.json'
+    Set-Content -LiteralPath $memFixture -Encoding utf8 -Value '{"data":{"repository":{"pullRequests":{"nodes":[]}}}}'
+    $sweepScript = Join-Path $PSScriptRoot 'pr-sweep.ps1'
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 1500 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $code = $LASTEXITCODE
+    $row = @($memOut -split "`n" | Where-Object { $_ -like 'MEMORY LOW:*' })
+    $named = if ($row.Count -eq 1) { @(($row[0] -replace '^.*using the most: ', '' -replace '\. Claude Code.*$', '') -split '; ' | Where-Object { $_ -match '^.+ \d+ \d+ MB$' }).Count } else { 0 }
+    Check ($row.Count -eq 1 -and $row[0] -match '^MEMORY LOW: 1500 MB available' -and $named -eq 5) "pr-sweep prints MEMORY LOW under 2 GB with 5 processes (name pid MB): $memOut"
+    Check ($memOut -match 'memory is low') "MEMORY LOW is in the summary"
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 2048 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($memOut -notmatch 'MEMORY LOW' -and $memOut -notmatch 'memory is low') "no MEMORY LOW at 2 GB available: $memOut"
+    # The fixture flags an issue either way (exit 1); the row must not change the exit code.
+    Check ($LASTEXITCODE -eq $code) "MEMORY LOW doesn't change the sweep's exit code ($code with it, $LASTEXITCODE without)"
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 1500 -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($memOut -notmatch 'MEMORY LOW') "-NoMemory skips the memory check: $memOut"
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($memOut -notmatch 'MEMORY LOW') "-Json without -MemoryFreeMB doesn't read the real memory: $memOut"
+} finally {
+    Remove-Item -Recurse -Force -LiteralPath $memDir -ErrorAction SilentlyContinue
+}
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

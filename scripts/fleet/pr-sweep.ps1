@@ -111,6 +111,14 @@ heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass t
 .PARAMETER DiskFreeGB
 For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
 
+.PARAMETER NoMemory
+Don't check memory (#1971). Without it, a table sweep on this machine prints a MEMORY LOW row when less than
+2 GB is available, naming the 5 processes using the most (name, pid, MB): Claude Code stops background
+processes (QA's tunnel, dev-mail) when memory runs low. A warning row: it doesn't fail the sweep.
+
+.PARAMETER MemoryFreeMB
+For the tests: the available memory the check assumes, in MB. Giving it runs the check with -Json too.
+
 .PARAMETER NoHeavy
 Don't run heavy.ps1 -Status (#1210). Without it, a table sweep on this machine prints who holds the heavy slot
 and for how long, and a HEAVY-STUCK row (pid and seat) when one job has held it for over 15 minutes, which
@@ -158,6 +166,9 @@ param(
     # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoDisk,
     [double] $DiskFreeGB = -1,
+    # Skip the memory check (#1971). It's skipped anyway with -Json, -Out json and in CI.
+    [switch] $NoMemory,
+    [double] $MemoryFreeMB = -1,
     # Skip the heavy slot check (heavy.ps1 -Status, #1210). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoHeavy,
     [string] $HeavyLockFile = '',
@@ -1364,6 +1375,24 @@ if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -
     if ($diskCode -eq 10) { $diskLow = $true }
     elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
 }
+# Memory (#1971): MEMORY LOW under 2 GB available, with what uses the most. -MemoryFreeMB (the tests) runs it
+# anywhere; otherwise only a table sweep on this machine. No reading, no row.
+$memoryLow = $false
+if (-not $NoMemory -and ($MemoryFreeMB -ge 0 -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
+    $availMB = $null
+    if ($MemoryFreeMB -ge 0) { $availMB = [int]$MemoryFreeMB } else {
+        try {
+            $perf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
+            if ([int]$perf.AvailableMBytes -gt 0) { $availMB = [int]$perf.AvailableMBytes }
+        } catch {}
+    }
+    if ($null -ne $availMB -and $availMB -lt 2048) {
+        $memoryLow = $true
+        $top = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 |
+            ForEach-Object { '{0} {1} {2} MB' -f $_.ProcessName, $_.Id, [int]($_.WorkingSet64 / 1MB) })
+        Write-Output "MEMORY LOW: $availMB MB available (under 2048); using the most: $($top -join '; '). Claude Code stops background processes when memory runs out: hold heavy jobs (#1971)."
+    }
+}
 # The heavy slot (#1210): its holder and age; HEAVY-STUCK, with the pid and seat, over 15 minutes.
 $heavyStuck = $false
 $heavyError = $false
@@ -1414,6 +1443,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
 if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0

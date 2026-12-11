@@ -1,0 +1,119 @@
+<#
+.SYNOPSIS
+Tests heavy.ps1's low-memory limits (#1971): a cargo job gets CARGO_BUILD_JOBS=4 and a Gradle command
+--max-workers=2 unless the caller set them, every job waits while less than 3 GB is available and starts as
+soon as there is enough, and a wait that runs out exits 3.
+
+.DESCRIPTION
+A fake cargo and a fake gradlew, never a real build; the memory reading comes from a file. Exits 1 if any
+check fails.
+#>
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$heavy = Join-Path $here 'heavy.ps1'
+$failed = $false
+$saved = @{}
+$names = 'CARGO_BUILD_JOBS', 'DEV_SYNC_SEAT', 'MAILCRANE_HEAVY_MUTEX', 'MAILCRANE_HEAVY_LOCK_FILE', 'MAILCRANE_HEAVY_WATCH_SECONDS',
+    'MAILCRANE_HEAVY_REFUSALS_FILE', 'MAILCRANE_HEAVY_FREE_MB_FILE', 'MAILCRANE_HEAVY_FREE_DISK_GB', 'MAILCRANE_HEAVY_NO_SCCACHE',
+    'MAILCRANE_HEAVY_MEMORY_POLL_SECONDS', 'MAILCRANE_HEAVY_MAX_WAIT_SECONDS', 'MAILCRANE_FAKE_LOG', 'RUSTC_WRAPPER'
+foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+# Its own mutex and lock file, so the tests never wait behind (or block) a real build.
+$env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-threads-test-$PID"
+$dir = Join-Path ([IO.Path]::GetTempPath()) "heavy-threads-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path $dir 'heavy.lock'
+$env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
+$env:MAILCRANE_HEAVY_REFUSALS_FILE = Join-Path $dir 'refusals.csv'
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
+$env:MAILCRANE_HEAVY_NO_SCCACHE = '1'
+$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS = '1'
+$env:DEV_SYNC_SEAT = 'threads-seat'
+Remove-Item Env:\RUSTC_WRAPPER -ErrorAction SilentlyContinue
+$freeFile = Join-Path $dir 'free-mb.txt'
+$env:MAILCRANE_HEAVY_FREE_MB_FILE = $freeFile
+$log = Join-Path $dir 'fake.log'
+$env:MAILCRANE_FAKE_LOG = $log
+function Check([bool]$ok, [string]$what, [string]$detail) {
+    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; if ($detail) { Write-Host $detail }; $script:failed = $true }
+}
+
+$fakeCargo = Join-Path $dir 'cargo.bat'
+@('@echo off', '>> "%MAILCRANE_FAKE_LOG%" echo cargo jobs=[%CARGO_BUILD_JOBS%] %*', 'exit /b 0') | Set-Content -Encoding ascii $fakeCargo
+$fakeGradle = Join-Path $dir 'gradlew.bat'
+@('@echo off', '>> "%MAILCRANE_FAKE_LOG%" echo gradle %*', 'exit /b 0') | Set-Content -Encoding ascii $fakeGradle
+
+# The calls the command made, without the daemon stop heavy.ps1 runs after every Gradle job (rule 52).
+function Read-Log { if (Test-Path $log) { @(Get-Content $log | ForEach-Object { $_.TrimEnd() } | Where-Object { $_ -ne 'gradle --stop' }) } else { @() } }
+# One heavy.ps1 run: the given free memory (a number, or text that isn't one) and environment.
+function Invoke-Case([string] $FreeMB, [hashtable] $EnvVars, [string[]] $Command) {
+    Remove-Item -Force $log -ErrorAction SilentlyContinue
+    Remove-Item Env:\CARGO_BUILD_JOBS, Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS -ErrorAction SilentlyContinue
+    $FreeMB | Set-Content $freeFile
+    foreach ($k in $EnvVars.Keys) { Set-Item "Env:\$k" $EnvVars[$k] }
+    $started = Get-Date
+    $ErrorActionPreference = 'Continue'
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy @Command 2>&1) -join "`n"
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    return [pscustomobject]@{ Code = $code; Out = $out; Seconds = ((Get-Date) - $started).TotalSeconds; Log = @(Read-Log) }
+}
+function Format-Case($R) {
+    $lines = @("     exit $($R.Code), $([int]$R.Seconds) s") + @($R.Out -split "`n" | ForEach-Object { "       $_" })
+    $lines += '     the command saw:'; $lines += @($R.Log | ForEach-Object { "       $_" })
+    return ($lines -join "`n")
+}
+
+try {
+    # 1. A cargo job gets CARGO_BUILD_JOBS=4; the caller's own value wins.
+    $r = Invoke-Case '65536' @{} @($fakeCargo, 'test', '-p', 'x')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'cargo jobs=[4] test -p x') 'a cargo job runs with CARGO_BUILD_JOBS=4' (Format-Case $r)
+    $r = Invoke-Case '65536' @{ CARGO_BUILD_JOBS = '7' } @($fakeCargo, 'clippy')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'cargo jobs=[7] clippy') 'a CARGO_BUILD_JOBS the caller set is kept' (Format-Case $r)
+
+    # 2. A Gradle command gets --max-workers=2, at the end; one that sets it (either form) is left alone.
+    $r = Invoke-Case '65536' @{} @($fakeGradle, ':app:testDebugUnitTest', '--tests', 'X')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle :app:testDebugUnitTest --tests X --max-workers=2') 'a Gradle command runs with --max-workers=2' (Format-Case $r)
+    $r = Invoke-Case '65536' @{} @($fakeGradle, 'lintDebug', '--max-workers=6')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle lintDebug --max-workers=6') 'a --max-workers=N the caller set is kept, and not doubled' (Format-Case $r)
+    $r = Invoke-Case '65536' @{} @($fakeGradle, 'lintDebug', '--max-workers', '3')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle lintDebug --max-workers 3') 'a "--max-workers N" the caller set is kept' (Format-Case $r)
+    $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', $fakeGradle, 'assembleDebug')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle assembleDebug --max-workers=2') 'gradlew as one whole argument (cmd /c gradlew.bat) gets --max-workers=2' (Format-Case $r)
+    # gradlew inside a longer string: run as it is, with a note.
+    $r = Invoke-Case '65536' @{} @('cmd.exe', '/c', "`"$fakeGradle`" assembleDebug")
+    # (Not the exit code: the daemon stop after it runs the whole string and fails, a bug of its own, #1972.)
+    Check ($r.Log.Count -eq 1 -and $r.Log[0] -eq 'gradle assembleDebug' -and $r.Out -match "wasn't added") 'gradlew inside a longer string runs unchanged, with a note' (Format-Case $r)
+
+    # 3. Under 3 GB available a non-Gradle job waits and says why; above the fail-fast margin it waits out the
+    #    budget and exits 3 (busy).
+    $r = Invoke-Case '2500' @{ MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3' } @('cmd.exe', '/c', 'echo', 'ran')
+    Check ($r.Code -eq 3 -and $r.Out -notmatch '(?m)^ran' -and $r.Out -match '3072 MB') 'a job waits under 3 GB available, says so, and exits 3 when the wait runs out' (Format-Case $r)
+    # A cargo job alone too (the floor is the same for every non-Gradle job).
+    $r = Invoke-Case '2500' @{ MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3' } @($fakeCargo, 'build')
+    Check ($r.Code -eq 3 -and $r.Log.Count -eq 0) 'a cargo job alone waits under 3 GB available too' (Format-Case $r)
+
+    # 4. Memory frees up during the wait: the job starts at once (within a poll or two), not after the budget.
+    Remove-Item -Force $log -ErrorAction SilentlyContinue
+    '2500' | Set-Content $freeFile
+    $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '60'
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy, $fakeCargo, 'check')
+    $null = $p.Handle
+    Start-Sleep -Seconds 3
+    $early = @(Read-Log).Count
+    '8000' | Set-Content $freeFile
+    $freed = Get-Date
+    $null = $p.WaitForExit(30000)
+    $after = ((Get-Date) - $freed).TotalSeconds
+    Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS -ErrorAction SilentlyContinue
+    Check ($early -eq 0 -and $p.HasExited -and $p.ExitCode -eq 0 -and @(Read-Log).Count -eq 1 -and $after -lt 15) "a waiting job starts once memory frees up ($([int]$after) s after)" "     ran before: $early; exit: $(if ($p.HasExited) { $p.ExitCode } else { 'still running' })"
+    if (-not $p.HasExited) { $p | Stop-Process -Force }
+
+    # 5. At 3 GB a job runs.
+    $r = Invoke-Case '3072' @{} @($fakeCargo, 'test')
+    Check ($r.Code -eq 0 -and $r.Log.Count -eq 1) 'a job runs with 3 GB available' (Format-Case $r)
+} finally {
+    foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+}
+if ($failed) { Write-Host 'heavy-threads: FAILED'; exit 1 }
+Write-Host 'heavy-threads: all checks passed'
