@@ -356,6 +356,13 @@ internal class MessageWebView(
      */
     private var awaitingDraw = false
 
+    /**
+     * True once the view is laid out at a width since it was attached (#1612 QA, d1531fe). The list composes and
+     * measures a card ahead of time (prefetch) without laying it out: its settle timers start only once it's on screen,
+     * so its zoomed-out layouts there are still held, however long it waited.
+     */
+    private var placed = false
+
     private val settled: Runnable =
         Runnable {
             removeCallbacks(settleDeadline)
@@ -384,6 +391,8 @@ internal class MessageWebView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        // Laid out again even at an unchanged size, so [placed] is set once it's on screen and the timers start.
+        requestLayout()
         startSettling()
     }
 
@@ -393,12 +402,12 @@ internal class MessageWebView(
         if (isAttachedToWindow) startSettling()
     }
 
-    /** The page loaded last is drawn: [onDrawn] is told, and a view waiting for it starts to settle. */
+    /** The page loaded last is drawn: [onDrawn] is told, and a view waiting for it starts to settle once placed. */
     fun pageDrawn() {
         onDrawn()
         if (!awaitingDraw) return
         awaitingDraw = false
-        if (settling) {
+        if (settling && placed) {
             removeCallbacks(settled)
             removeCallbacks(settleDeadline)
             postDelayed(settled, SETTLE_MS)
@@ -411,6 +420,10 @@ internal class MessageWebView(
         onSettling(true)
         removeCallbacks(settled)
         removeCallbacks(settleDeadline)
+        if (placed) startTimers()
+    }
+
+    private fun startTimers() {
         if (awaitingDraw) {
             // A page that's never drawn (a stuck renderer) doesn't hold the card for ever.
             postDelayed(settleDeadline, DRAW_MAX_MS)
@@ -421,6 +434,7 @@ internal class MessageWebView(
     }
 
     override fun onDetachedFromWindow() {
+        placed = false
         removeCallbacks(settled)
         removeCallbacks(settleDeadline)
         // Not held while detached (#1612 self-review): attached again, it settles again.
@@ -434,6 +448,23 @@ internal class MessageWebView(
     /** Settles again as a view the list attaches again does, its page already loaded (#1612 QA, the jump). */
     @VisibleForTesting
     internal fun attachedAgainForTest() = onAttachedToWindow()
+
+    /**
+     * As a card the list composed and measured ahead of time (prefetch): attached, its layouts not yet on screen, until
+     * this is set back to false. Robolectric lays out every attached view, so a test can't leave one unplaced.
+     */
+    @VisibleForTesting
+    internal var offScreenForTest = false
+        set(value) {
+            field = value
+            if (value) placed = false
+        }
+
+    /** Changes the stand-in page height with no layout at all (#1612 self-review): only something else lays it out. */
+    @VisibleForTesting
+    internal fun pageHeightUnseenForTest(px: Int) {
+        stand = px
+    }
 
     /**
      * Stands in for the renderer's content height in a test (Robolectric has none); -1 measures as a web view does.
@@ -486,6 +517,10 @@ internal class MessageWebView(
         b: Int,
     ) {
         super.onLayout(changed, l, t, r, b)
+        if (!placed && r - l > 0 && !offScreenForTest) {
+            placed = true
+            if (settling) startTimers()
+        }
         val height = b - t
         if (height <= 0) return
         val moved = height != latest

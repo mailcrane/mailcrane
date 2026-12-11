@@ -251,6 +251,58 @@ class ContentHeightTest {
     }
 
     @Test
+    fun aCardComposedAheadOfTimeIsHeldThroughItsLayoutsOnceItIsOnScreen() {
+        show()
+        page(200)
+
+        // #1612 QA at d1531fe, logcat: the list composed the card ahead of time and its view was attached with no
+        // width; its page was drawn there and it settled at once, so 13 s later, on screen, it took the zoomed-out
+        // layouts (39329 px, then 157317, for a 7023 px page) and the list jumped.
+        compose.runOnUiThread {
+            webView().offScreenForTest = true
+            webView().attachedAgainForTest()
+            webView().loadingAtKnownHeight()
+        }
+        drawn()
+        compose.runOnUiThread {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(4 * MessageWebView.SETTLE_MAX_MS))
+        }
+        compose.waitForIdle()
+        compose.runOnUiThread { webView().offScreenForTest = false }
+        lay(39329)
+        assertEquals("held through the overview layout once on screen", 200, heightPx())
+        lay(157317)
+        assertEquals("held through the mixed one", 200, heightPx())
+        lay(240)
+        assertEquals("held until it settles", 200, heightPx())
+        settle()
+
+        assertEquals("then its own height", 240, heightPx())
+    }
+
+    @Test
+    fun aCardAttachedAgainAtItsOldSizeStillSettles() {
+        show()
+        page(200)
+
+        // #1612 self-review: attached again with nothing to lay it out, a view never placed would settle for ever, its
+        // card held at the old height and every new height unreported.
+        compose.runOnUiThread {
+            webView().pageHeightUnseenForTest(240)
+            webView().offScreenForTest = true
+            webView().offScreenForTest = false
+            webView().attachedAgainForTest()
+        }
+        compose.waitForIdle()
+        compose.runOnUiThread {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MessageWebView.SETTLE_MAX_MS))
+        }
+        compose.waitForIdle()
+
+        assertEquals("laid out on screen and settled", 240, heightPx())
+    }
+
+    @Test
     fun aPageThatKeepsChangingHeightSettlesAnyway() {
         show()
         page(200)
