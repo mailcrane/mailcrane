@@ -284,6 +284,7 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
     assert_eq!(imap.connections_accepted(), 1);
 
     collect.0.lock().expect("lock").clear();
+    let idles_before_3 = idles();
     runtime.block_on(
         imap.mailbox()
             .deliver("INBOX", b"Subject: Message 3\r\n\r\nBody 3\r\n".to_vec()),
@@ -295,6 +296,9 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
             )
     });
     assert_eq!(imap.connections_accepted(), 1, "by push, not a reconnect");
+    // Back in IDLE after message 3's sync (#1939), so message 4 arrives
+    // while the loop idles, not while it is still syncing.
+    wait_for(HANG_GUARD, || idles() > idles_before_3);
 
     // One writer per account (issue #282): while an app sync holds the
     // account's lock, new mail seen by IDLE waits instead of writing
@@ -307,13 +311,28 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
     );
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(uids(), 3, "live updates wrote while the account was locked");
+    // The IDLE message 4 interrupted was counted before the lock was taken,
+    // and the next one only comes after message 4's sync, which waits for
+    // the lock: any IDLE counted from here on is that next one.
+    let idles_before_stop = idles();
     drop(guard);
     wait_for(HANG_GUARD, || uids() == 4);
+    // The row is stored before the sync's rules, threading and listener
+    // are done; a stop then can't be seen until they are (#1939). Stop
+    // once the loop is back in IDLE.
+    wait_for(HANG_GUARD, || idles() > idles_before_stop);
 
-    // Stop ends IDLE and logs out (the commands below), not by waiting.
+    // Stop ends IDLE and logs out (the commands below), not by waiting:
+    // the thread ended within the stop's limit, so its entry is gone.
     let started = std::time::Instant::now();
     engine.stop_live_updates(account.0);
-    assert!(started.elapsed() < HANG_GUARD);
+    let elapsed = started.elapsed();
+    assert_eq!(
+        engine.live_finished(account.0),
+        None,
+        "stop ran over its limit (took {elapsed:?})"
+    );
+    assert!(elapsed < engine.stop_limit(), "{elapsed:?}");
     let commands = runtime.block_on(imap.received_commands());
     assert!(
         commands.ends_with(&["DONE".to_string(), "LOGOUT".to_string()]),
