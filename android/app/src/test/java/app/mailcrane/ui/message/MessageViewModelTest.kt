@@ -43,6 +43,7 @@ import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.ViewModelsUnderTest
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.first
 import app.mailcrane.ui.compose.ComposePrefill
@@ -99,7 +100,12 @@ private fun messageViewModel(
     refresher: FolderRefresher = FolderRefresher {},
     snoozeWakes: SnoozeWakeSchedule = SnoozeWakeSchedule {},
     saved: SavedStateHandle = SavedStateHandle(),
-) = MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, refresher, snoozeWakes, saved, ID)
+) = madeViewModels.make(MessageViewModel::class) {
+    MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, refresher, snoozeWakes, saved, ID)
+}
+
+/** Every view model a test made: `@After` clears them before `resetMain()`, so none outlives its test (#2003). */
+private val madeViewModels = ViewModelsUnderTest()
 
 private const val ACCOUNT = 3L
 
@@ -487,6 +493,7 @@ class MessageViewModelTest {
 
     @After
     fun tearDown() {
+        madeViewModels.clear()
         Dispatchers.resetMain()
     }
 
