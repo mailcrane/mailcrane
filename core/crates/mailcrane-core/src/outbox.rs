@@ -569,10 +569,10 @@ pub fn status(
     // Asked again early (#1973): at the account's recheck time, capped at
     // the earliest undecided message's own time.
     let recheck = match (can_ask, undecided_ahead) {
-        (true, Some(ahead)) => store
-            .schedule_recheck(account)?
-            .0
-            .map(|at| recheck_at(at, now).min(ahead)),
+        (true, Some(ahead)) => {
+            let (at, failures) = store.schedule_recheck(account)?;
+            at.map(|at| recheck_at(at, failures, now).min(ahead))
+        }
         _ => None,
     };
     let next_attempt_at = match (next_attempt_at, recheck) {
@@ -587,13 +587,17 @@ pub fn status(
 }
 
 /// The stored recheck time as a wake-up time (#1973 review). One already
-/// past means the pass that should have asked didn't get that far (it
-/// failed early, or is still running): looked at again in 5 minutes, not
-/// at once, so the app never wakes in a tight loop. One more than an hour
-/// ahead means the clock was set back: an hour at most, the longest gap.
-fn recheck_at(stored: i64, now: i64) -> i64 {
+/// past means the pass that should have asked didn't conclude (it failed
+/// early, or is still running): taken as one more failed try, so the next
+/// look is the back-off's next gap after the `failures` counted (10
+/// minutes after one, up to an hour), never at once and never a flat
+/// 5-minute loop (#2004 self-review). One more than an hour ahead means
+/// the clock was set back: an hour at most, the longest gap.
+fn recheck_at(stored: i64, failures: i64, now: i64) -> i64 {
     if stored <= now {
-        now.saturating_add(HOLD_RECHECK_SECS)
+        now.saturating_add(mailcrane_store::schedule_recheck_gap(
+            failures.saturating_add(1),
+        ))
     } else {
         stored.min(now.saturating_add(mailcrane_store::SCHEDULE_RECHECK_MAX_SECS))
     }

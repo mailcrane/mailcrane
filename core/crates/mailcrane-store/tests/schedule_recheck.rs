@@ -264,3 +264,18 @@ fn a_reset_starts_the_back_off_again_and_keeps_the_look() -> R {
     );
     Ok(())
 }
+
+/// #2004 self-review: a refusal ends the look even with messages left
+/// undecided, where a clear waits.
+#[test]
+fn ending_the_look_ignores_what_is_left_undecided() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store, "ann@example.org")?;
+    scheduled(&store, a, 1)?;
+    store.note_schedule_recheck(a, NOW)?;
+    store.clear_schedule_recheck(a)?;
+    assert_eq!(store.schedule_recheck(a)?, (Some(NOW + 300), 1));
+    store.end_schedule_recheck(a)?;
+    assert_eq!(store.schedule_recheck(a)?, (None, 0));
+    Ok(())
+}

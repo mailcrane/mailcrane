@@ -241,6 +241,9 @@ pub async fn decide_scheduled_marking<G>(
                     code = error_code(&error),
                     "the server refused the hold check"
                 );
+                // A look left from an earlier failure would otherwise stay
+                // past and keep waking the app (#2004 self-review).
+                end_recheck(store, account);
             }
             return Ok(());
         }
@@ -335,8 +338,14 @@ pub async fn decide_scheduled_marking<G>(
                     );
                     back_to_device(store, message)?;
                 }
-                // Either way the rest wait undecided: ask again soon (#1973).
-                note_recheck(store, account, now);
+                // Either way the rest wait undecided: ask again soon
+                // (#1973). None left (the last went to the device): the
+                // look ends, so no count is left over (#2004 self-review).
+                if message.last_error.is_none() || index + 1 < undecided.len() {
+                    note_recheck(store, account, now);
+                } else {
+                    clear_recheck(store, account);
+                }
                 return Ok(());
             }
             // Not held: this device sends it at the time.
@@ -423,6 +432,18 @@ fn note_recheck(store: &Store, account: AccountId, now: i64) {
             account = account.0,
             %error,
             "couldn't note when to ask the server again"
+        );
+    }
+}
+
+/// Ends the account's early look whatever is left ([`Store::end_schedule_recheck`]);
+/// best effort, as [`note_recheck`].
+fn end_recheck(store: &Store, account: AccountId) {
+    if let Err(error) = store.end_schedule_recheck(account) {
+        tracing::warn!(
+            account = account.0,
+            %error,
+            "couldn't end when to ask the server again"
         );
     }
 }

@@ -271,7 +271,7 @@ const RECHECK_FAILURES_MAX: i64 = 1_000;
 
 /// The wait after the `failures`th undecided try in a row: 5 min, 10, 20,
 /// 40, then an hour. Capped before the shift, so it can't overflow.
-fn schedule_recheck_gap(failures: i64) -> i64 {
+pub fn schedule_recheck_gap(failures: i64) -> i64 {
     let doublings = u32::try_from(failures.saturating_sub(1).clamp(0, 8)).unwrap_or(8);
     RECHECK_FIRST_SECS
         .checked_shl(doublings)
@@ -688,6 +688,18 @@ impl Store {
              WHERE id = ?1 AND (schedule_recheck_at IS NOT NULL OR schedule_recheck_failures != 0) \
              AND NOT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 \
              AND schedule_mode = 'pending' AND state IN ('queued', 'sending'))",
+            params![account.0],
+        )?;
+        Ok(())
+    }
+
+    /// Ends the account's early look whatever is left undecided (#2004
+    /// self-review): the server refused outright, so nothing will change by
+    /// asking again soon. The messages wait for their time, or a later pass.
+    pub fn end_schedule_recheck(&self, account: AccountId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE accounts SET schedule_recheck_at = NULL, schedule_recheck_failures = 0 \
+             WHERE id = ?1 AND (schedule_recheck_at IS NOT NULL OR schedule_recheck_failures != 0)",
             params![account.0],
         )?;
         Ok(())

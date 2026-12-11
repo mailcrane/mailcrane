@@ -2405,8 +2405,10 @@ async fn recheck_never_past_the_message_nor_a_loop_nor_past_an_hour() {
     reschedule(&s.store, id, NOW + DAY).expect("moved");
     assert_eq!(next_look(&s, NOW), Some(NOW + 1_200));
     // Past the stored time with no pass since (one failed early, or is
-    // still running): 5 minutes on, never a wake-up loop at `now`.
-    assert_eq!(next_look(&s, NOW + 2_000), Some(NOW + 2_300));
+    // still running): taken as a fourth failed try, so the back-off's next
+    // gap (40 minutes), never a wake-up loop at `now` nor a flat 5-minute
+    // one (#2004 self-review).
+    assert_eq!(next_look(&s, NOW + 2_000), Some(NOW + 2_000 + 2_400));
     // The clock set back 10 hours: an hour at most, the longest gap, not
     // the stored time 10 hours and 20 minutes away.
     let back = NOW - 10 * 3_600;
@@ -2554,8 +2556,10 @@ fn refusing_server() -> u16 {
 }
 
 /// #2004 review: a probe the server refuses outright notes no early look
-/// (it would wake the app hourly for nothing); the message stays undecided
-/// and the device sends it at its time.
+/// (it would wake the app hourly for nothing), and ends one an earlier
+/// failure left, which would otherwise stay past and wake the app every
+/// few minutes (#2004 self-review); the message stays undecided and the
+/// device sends it at its time.
 #[tokio::test]
 async fn recheck_not_noted_when_the_probe_is_refused_outright() {
     let s = holding(&[]).await;
@@ -2568,7 +2572,9 @@ async fn recheck_not_noted_when_the_probe_is_refused_outright() {
     );
     let id =
         schedule(&s.store, &draft_from(&s, refusing, "Later"), NOW + DAY, NOW).expect("scheduled");
-    decide_scheduled(&s.store, &s.secrets, refusing, &options(&s), NOW)
+    // An earlier probe failed for now.
+    s.store.note_schedule_recheck(refusing, NOW).expect("note");
+    decide_scheduled(&s.store, &s.secrets, refusing, &options(&s), NOW + 300)
         .await
         .expect("decide");
     assert_eq!(
@@ -2617,4 +2623,18 @@ async fn recheck_count_starts_again_when_signed_out() {
     decide_at(&s, NOW).await;
     assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Pending);
     assert_eq!(recheck_of(&s, s.account).1, 0);
+}
+
+/// #2004 self-review: the last undecided message fails its hand-over a
+/// second time and goes to the device: nothing is left to ask about, so the
+/// look ends and no count is left over to lengthen the next one.
+#[tokio::test]
+async fn recheck_ends_when_the_last_one_goes_to_the_device() {
+    let s = holding(&[Fault::TempFailure]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300), 1));
+    decide_at(&s, NOW + 300).await;
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Device);
+    assert_eq!(recheck_of(&s, s.account), (None, 0));
 }
