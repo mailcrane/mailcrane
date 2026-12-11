@@ -2634,6 +2634,53 @@ async fn a_first_sync_run_again_whose_query_keeps_failing_does_not_fail_the_sync
     assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
 }
 
+/// #1912 self-review: an account or method error on a catch-up (`forbidden`)
+/// is still reported, as a refused sign-in is, and isn't counted.
+#[tokio::test]
+async fn an_account_error_on_a_catch_up_is_reported_and_not_counted() {
+    let s = setup().await;
+    let events = Events::default();
+    let (mut j, _, trash) = listed_trash(&s, &events, &["t1"]).await;
+    s.server.fail_email_query_method("forbidden");
+    assert!(j.sync_folder(trash).await.is_err());
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+    assert!(listed(&s, trash));
+}
+
+/// #1912 self-review: runs again with no Email state count in the same column,
+/// so the catch-up the account's first state lists the folder for starts its
+/// count again rather than giving up on its first try.
+#[tokio::test]
+async fn a_folder_listed_after_failed_runs_again_gets_its_own_tries() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = folder_of(&s, "mb-trash");
+    s.store.mark_folder_synced(trash).expect("synced");
+    s.server.fail_email_query_with(500);
+    for _ in 0..4 {
+        j.sync_folder(trash).await.expect("not a sync error");
+    }
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 4);
+    s.server.accept_api();
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    s.server
+        .deliver(email("i1", "mb-inbox", "2026-11-26T09:00:00Z", false));
+    s.server.fail_email_get_for("t1");
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    assert!(listed(&s, trash));
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+    j.sync_folder(trash).await.expect("catch-up");
+    assert!(listed(&s, trash), "a first try, not a give-up");
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 1);
+}
+
 /// #1912: a passing outage (503, 429) on a catch-up is still a sync error, and
 /// it neither counts nor starts the count again; a lasting failure between
 /// them counts.

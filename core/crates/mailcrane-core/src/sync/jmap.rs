@@ -101,6 +101,24 @@ fn is_lasting(error: &JmapError) -> bool {
     }
 }
 
+/// Whether a lasting failure is about the account or the method rather than the
+/// folder's emails (RFC 8620 §3.6.2): a catch-up reports it, as it does a
+/// refused sign-in, rather than counting it (#1912 self-review).
+fn about_the_account(error: &JmapError) -> bool {
+    matches!(
+        error,
+        JmapError::Method(kind) if matches!(
+            kind.as_str(),
+            "accountNotFound"
+                | "accountNotSupportedByMethod"
+                | "accountReadOnly"
+                | "forbidden"
+                | "unknownMethod"
+                | "unknownCapability"
+        )
+    )
+}
+
 /// What a fetch stored, and how many emails it left out because the server
 /// kept failing on them with a lasting error (#1912). A count, never a list,
 /// so a server failing on thousands of ids costs no memory.
@@ -909,9 +927,8 @@ impl<'a> JmapSyncer<'a> {
         // marked synced that way before this fix are caught up too.
         //
         // A run again in a folder marked synced already is a catch-up too: what it
-        // leaves out, or a lasting failure, is counted and doesn't fail the sync,
-        // so the rows `Email/changes` stored above are still threaded and
-        // announced (#1912).
+        // leaves out, or a lasting failure, is counted and doesn't fail the sync
+        // of a folder that syncs otherwise (#1912).
         let marked = row.details.uidvalidity.is_some();
         if !marked || state.is_none() {
             let before = self.store.count_folder_messages(folder)?;
@@ -973,6 +990,9 @@ impl<'a> JmapSyncer<'a> {
             {
                 // What it holds now: the catch-up's rows below it filled a gap.
                 list.insert(folder, self.store.folder_mark(folder)?);
+                // Its runs again with no state counted in the same column: the
+                // catch-up gets its own tries (#1912 self-review).
+                self.store.reset_first_sync_failures(folder)?;
             }
         }
         if list != before {
@@ -1068,8 +1088,10 @@ impl<'a> JmapSyncer<'a> {
     /// list, and the emails it left out stay out, as with #1347's give-up. A
     /// first sync run again (no state) can't stop: it keeps trying each sync,
     /// quietly after the give-up. Any other failure (a lost connection, 401,
-    /// 429, 503, `serverUnavailable`, the store) is returned as before, and
-    /// neither counts nor starts the count again.
+    /// 429, 503, `serverUnavailable`, an account or method error such as
+    /// `accountNotFound` or `forbidden`, the store) is returned as before, and
+    /// neither counts nor starts the count again. The list and count updates
+    /// are best effort.
     fn settle_catch_up(
         &self,
         folder: FolderId,
@@ -1078,12 +1100,14 @@ impl<'a> JmapSyncer<'a> {
     ) -> Result<usize, SyncError> {
         let (run, error) = match result {
             Ok(run) if run.left_out == 0 => {
-                self.unlist_catch_up(folder)?;
-                self.store.reset_first_sync_failures(folder)?;
+                self.settled(folder, "catch-up done", |s| {
+                    s.unlist_catch_up(folder)?;
+                    Ok(s.store.reset_first_sync_failures(folder)?)
+                });
                 return Ok(run.stored);
             }
             Ok(run) => (run, None),
-            Err(SyncError::Jmap(e)) if is_lasting(&e) => {
+            Err(SyncError::Jmap(e)) if is_lasting(&e) && !about_the_account(&e) => {
                 // A run cut off by it may have stored a batch first.
                 let now = self.store.count_folder_messages(folder)?;
                 let stored = usize::try_from(now.saturating_sub(before)).unwrap_or(usize::MAX);
@@ -1098,13 +1122,21 @@ impl<'a> JmapSyncer<'a> {
             Err(e) => return Err(e),
         };
         if run.stored > 0 {
-            self.store.reset_first_sync_failures(folder)?;
+            self.settled(folder, "catch-up progress", |s| {
+                Ok(s.store.reset_first_sync_failures(folder)?)
+            });
             if let Some(e) = &error {
                 tracing::warn!(folder = folder.0, error = %e, "catch-up failed; it runs again next sync");
             }
             return Ok(run.stored);
         }
-        let failures = self.store.bump_first_sync_failures(folder)?;
+        let failures = match self.store.bump_first_sync_failures(folder) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(folder = folder.0, error = %e, "catch-up failure not counted");
+                return Ok(run.stored);
+            }
+        };
         match failures.cmp(&FIRST_SYNC_GIVE_UP) {
             std::cmp::Ordering::Less => match &error {
                 Some(e) => {
@@ -1117,18 +1149,52 @@ impl<'a> JmapSyncer<'a> {
                 ),
             },
             std::cmp::Ordering::Equal => {
-                self.unlist_catch_up(folder)?;
-                tracing::warn!(
-                    folder = folder.0,
-                    "catch-up gave up; an email the server fails on is left out"
-                );
+                self.settled(folder, "catch-up give-up", |s| s.unlist_catch_up(folder));
+                // With no Email state the first sync runs again each sync anyway:
+                // only a listed catch-up stops.
+                let stops = self
+                    .store
+                    .jmap_state(self.account, EMAIL)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                match (&error, stops) {
+                    (Some(e), true) => tracing::warn!(
+                        folder = folder.0,
+                        error = %e,
+                        "catch-up gave up after failing three times"
+                    ),
+                    (Some(e), false) => tracing::warn!(
+                        folder = folder.0,
+                        error = %e,
+                        "first sync run again keeps failing; it goes on quietly"
+                    ),
+                    (None, _) => tracing::warn!(
+                        folder = folder.0,
+                        "catch-up gave up; an email the server fails on is left out"
+                    ),
+                }
             }
             std::cmp::Ordering::Greater => {
-                self.unlist_catch_up(folder)?;
+                self.settled(folder, "catch-up give-up", |s| s.unlist_catch_up(folder));
                 tracing::debug!(folder = folder.0, "catch-up still failing after giving up");
             }
         }
         Ok(run.stored)
+    }
+
+    /// The catch-up list and count updates of [`Self::settle_catch_up`], best
+    /// effort: a store failure here costs one more catch-up, not the rows this
+    /// sync stored (#1912 self-review).
+    fn settled(
+        &self,
+        folder: FolderId,
+        what: &str,
+        update: impl FnOnce(&Self) -> Result<(), SyncError>,
+    ) {
+        if let Err(e) = update(self) {
+            tracing::warn!(folder = folder.0, error = %e, what, "catch-up bookkeeping failed");
+        }
     }
 
     /// A first sync failed; `before` is how many rows the folder held when it
