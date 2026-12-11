@@ -32,11 +32,13 @@ root (target-dev1-agent, agent-a73...) is busy, and kept, when a live heavy job'
 it, when any process's command line or executable path names a path in it (quoted or not, / or \, 8.3 or
 \\?\ forms, inside --out-dir=, -C incremental=, /OUT:, @file...), or when a fixture gives a process's
 working directory in it (Windows doesn't expose a live process's, so none is assumed). A cargo or rustc
-that names no path under either root could be writing anywhere: then every target folder written in the
-last 15 minutes is busy and the rest are swept. A Java process (a Gradle daemon) naming no such path keeps
-every agent worktree, which it may hold files in, but no target. A dev-mail server (`cargo xtask
+that names no target folder (a cargo names only its --manifest-path; its CARGO_TARGET_DIR is in its
+environment) could be writing to any: then every target folder written in the last 15 minutes (read before
+the sweep deletes anything in it) is busy and the rest are swept, and every agent worktree is kept, since
+sub-agents build into the shared target folders. A Java process (a Gradle daemon) naming no such path
+keeps every agent worktree, which it may hold files in, but no target. A dev-mail server (`cargo xtask
 dev-mail`) and what it runs, apart from rustc, is never unattributed (#1473). Right before each deletion
-the processes are scanned again, so a build that starts mid-run keeps its folder.
+the processes are scanned again (at most every 2 s), so a build that starts mid-run keeps its folder.
 
 -Apply runs only inside scripts/fleet/heavy.ps1, whose mutex is the one heavy-job queue (docs/fleet.md
 rule 11), so two sweeps never overlap; it refuses outside it (heavy.ps1 sets MAILCRANE_HEAVY=1 for the
@@ -138,7 +140,13 @@ function Measure-Tree([string] $Path, [double] $CapSeconds = 0) {
     return $result
 }
 
-function Get-Size([string] $Path) { return (Measure-Tree $Path).bytes }
+# For the report-only sizes: a folder moved to another drive behind a junction is measured where it is.
+# Deletion never uses this.
+function Get-Size([string] $Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item -and (Test-Reparse $item) -and $item.Target) { $Path = @($item.Target)[0] }
+    return (Measure-Tree $Path).bytes
+}
 
 # When anything last wrote to a hash directory: the directory itself or its
 # direct children (cargo rewrites fingerprints and outputs there). A junction or symlink isn't cargo's.
@@ -269,15 +277,16 @@ function Test-SweepPath([string] $Full) {
     }
     if (-not $root) { return $false }
     $p = $Full
-    while ($true) {
+    # The root itself may be a junction (.worktrees moved to another drive); below it, nothing may be.
+    while ($p.Length -gt $root.Length) {
         try { $attr = [IO.File]::GetAttributes($p) } catch { return $false }
         if ($attr -band [IO.FileAttributes]::ReparsePoint) { return $false }
-        if ($p.Length -le $root.Length) { return $true }
         $parent = [IO.Path]::GetDirectoryName($p)
         # No parent, or no shorter one: never loop, never allow.
         if (-not $parent -or $parent.Length -ge $p.Length) { return $false }
         $p = $parent.TrimEnd('\')
     }
+    return $true
 }
 
 # --- Where ---------------------------------------------------------------------
@@ -374,6 +383,9 @@ foreach ($r in @(Get-HeavyJobRecords $HeavyLockFile)) {
 # Processes are scanned unless a test asked for a cargo-only run (this machine's processes aren't the fixture's).
 $scanProcesses = (-not $CargoOnly) -or [bool]$ProcessesFile
 $script:scans = 0
+$script:lastScan = $null
+$script:lastTable = $null
+$namedCache = @{}
 
 function Get-ProcessTable {
     $script:scans++
@@ -387,6 +399,9 @@ function Get-ProcessTable {
         $parsed = $raw | ConvertFrom-Json
         return , @($parsed | ForEach-Object { $_ })
     }
+    # A live scan at most every 2 s: a sweep makes one before each deletion, and a WMI scan takes up to a
+    # second while the sweep holds the heavy slot.
+    if ($script:lastScan -and $script:lastScan.Elapsed.TotalSeconds -lt 2) { return , $script:lastTable }
     $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
     # Without a process table (WMI failing), every cargo, rustc and java counts as unattributed.
     if ($procs.Count -eq 0) {
@@ -394,6 +409,8 @@ function Get-ProcessTable {
                 [pscustomobject]@{ ProcessId = $_.Id; ParentProcessId = 0; Name = $_.ProcessName; CommandLine = '' }
             })
     }
+    $script:lastScan = [Diagnostics.Stopwatch]::StartNew()
+    $script:lastTable = $procs
     return , $procs
 }
 
@@ -407,12 +424,20 @@ function Get-BusyInfo($Procs) {
     $serving = Get-ServingIds $Procs
     foreach ($p in $Procs) {
         $name = "$($p.Name)" -replace '(?i)\.exe$', ''
-        $named = @(foreach ($text in @("$($p.CommandLine)", "$($p.ExecutablePath)", "$($p.WorkingDirectory)")) { Get-NamedTops $text })
+        $key = "$($p.CommandLine)`n$($p.ExecutablePath)`n$($p.WorkingDirectory)"
+        if (-not $namedCache.ContainsKey($key)) {
+            $namedCache[$key] = @(foreach ($text in @("$($p.CommandLine)", "$($p.ExecutablePath)", "$($p.WorkingDirectory)")) { Get-NamedTops $text })
+        }
+        $named = @($namedCache[$key])
         foreach ($top in $named) {
             if (-not $tops.ContainsKey($top)) { $tops[$top] = "$name pid $($p.ProcessId)" }
         }
-        if ($named.Count -gt 0) { continue }
-        if ($name -match '^(?i)rustc$' -or ($name -match '^(?i)cargo$' -and -not $serving.Contains([int]$p.ProcessId))) {
+        $isCargo = $name -match '^(?i)rustc$' -or ($name -match '^(?i)cargo$' -and -not $serving.Contains([int]$p.ProcessId))
+        # A cargo naming only a seat worktree (--manifest-path) writes to its CARGO_TARGET_DIR, which it
+        # doesn't name: it is attributed only when it names a target folder.
+        if ($isCargo -and @($named | Where-Object { (Split-Path $_ -Leaf) -like 'target-*' }).Count -gt 0) { continue }
+        if (-not $isCargo -and $named.Count -gt 0) { continue }
+        if ($isCargo) {
             if (-not $info.cargo) { $info.cargo = $p }
         } elseif ($name -match '^(?i)java$' -and -not $serving.Contains([int]$p.ProcessId)) {
             if (-not $info.java) { $info.java = $p }
@@ -445,11 +470,21 @@ function Get-NewestWrite([string] $Top) {
 
 # Why a top folder is busy, or '' when it isn't. -Agent: an agent worktree, which an unattributed java
 # (a Gradle daemon holding android/.gradle files) also keeps.
+# The newest write of each folder, read once before the sweep deletes anything in it, so its own deletions
+# never read as a build's writes.
+$writeCache = @{}
+function Get-CachedWrite([string] $Top) {
+    if (-not $writeCache.ContainsKey($Top)) { $writeCache[$Top] = Get-NewestWrite $Top }
+    return $writeCache[$Top]
+}
+
 function Get-BusyReason($Info, [string] $Top, [switch] $Agent) {
     if ($Info.tops.ContainsKey($Top)) { return "busy ($($Info.tops[$Top]))" }
     if ($Agent -and $Info.java) { return "busy (java pid $($Info.java.ProcessId), naming no folder, may hold its files)" }
+    # Sub-agents build into the shared target folders, so a cargo naming no folder may be building one.
+    if ($Agent -and $Info.cargo) { return "busy ($("$($Info.cargo.Name)" -replace '(?i)\.exe$', '') pid $($Info.cargo.ProcessId), naming no folder, may be building in it)" }
     if ($Info.cargo) {
-        $minutes = ([datetime]::UtcNow - (Get-NewestWrite $Top)).TotalMinutes
+        $minutes = ([datetime]::UtcNow - (Get-CachedWrite $Top)).TotalMinutes
         if ($minutes -lt 15) { return ('busy: written {0} min ago while an unattributed cargo runs' -f [Math]::Max(0, [int][Math]::Floor($minutes))) }
     }
     return ''
@@ -503,10 +538,12 @@ function Remove-Swept([string] $Category, $Items, [string] $Top) {
         if (-not (Test-SweepPath $full)) { $kept.Add("$full`: outside the roots or behind a junction or symlink, not touched"); continue }
         $m = Measure-Tree $full
         if ($m.reparse) { $kept.Add("$full`: holds a junction or symlink, not followed or deleted"); continue }
-        Add-Report $Category $m.bytes
+        if (-not $Apply) { Add-Report $Category $m.bytes; continue }
         if ($Apply) {
             try {
                 Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
+                # Counted once gone, so the total (disk-watch's reclaimedGB) is what was freed.
+                Add-Report $Category $m.bytes
                 $script:deleted += $m.bytes
             } catch {
                 $script:failures++
@@ -528,6 +565,8 @@ foreach ($cr in $cargoRoots) {
         if (Test-Reparse $target) { Add-Kept $top 'a junction or symlink, not followed'; continue }
         $why = Get-BusyReason $busy $top
         if ($why) { Add-Kept $top $why; continue }
+        # Read before any deletion here, for a cargo that a later scan finds.
+        if ($Apply -and $scanProcesses) { [void](Get-CachedWrite $top) }
         foreach ($profile in @(Get-Profiles $top)) {
             # build/<crate>/<hash>/: only this workspace's crates.
             $build = Join-Path $profile 'build'
@@ -590,7 +629,8 @@ $script:staleSeen = $false
 function Get-UnsafeReason([string] $Path, [string] $Head, [string] $Branch) {
     if (-not $Branch) {
         if (Test-Ancestor $Path $Head 'origin/main') { return '' }
-        $refs = @(Invoke-Git @('-C', $Path, 'branch', '-a', '--contains', $Head, '--format=%(refname)') | Where-Object { $_ -like 'refs/*' })
+        # Local branches only: a remote-tracking ref goes with the next fetch --prune once its branch is deleted.
+        $refs = @(Invoke-Git @('-C', $Path, 'branch', '--contains', $Head, '--format=%(refname)') | Where-Object { $_ -like 'refs/heads/*' })
         if ($LASTEXITCODE -eq 0 -and $refs.Count -gt 0) { return '' }
         return 'unreachable commits (a detached HEAD no ref holds)'
     }

@@ -19,7 +19,7 @@ check, so the check no longer depends on anyone remembering it.
 - Each sweep it runs (-RunSweep) appends one row to .worktrees\disk-sweep-log.csv (#1952): started and
   ended (ISO UTC), trigger (auto when this script started it, else manual), freeBeforeGB, freeAfterGB,
   exit, reclaimedGB (from disk-sweep's total line, empty without one) and reason (the last non-empty
-  line). A sweep whose process ended without a result gets a row with exit `lost`. Past 5 MB the file is
+  line before disk-sweep's report-only block). A sweep whose process ended without a result gets a row with exit `lost`. Past 5 MB the file is
   renamed to disk-sweep-log.1.csv, replacing the old one. A row that can't be written (the file is open
   elsewhere) is a warning, never a failure.
 - Under -CriticalGB (10): it also prints DISK CRITICAL. A script can't call Synapse, so the lead tells the
@@ -132,7 +132,11 @@ if ($RunSweep) {
     $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $heavyScript $ps -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Apply 2>&1 |
         ForEach-Object { "$_" }
     $code = $LASTEXITCODE
-    $last = @($out | Where-Object { $_.Trim() }) | Select-Object -Last 1
+    # The reason: the last non-empty line of the sweep's own report, before its report-only block.
+    $body = @($out)
+    $cut = [array]::IndexOf($body, 'Not touched (report only):')
+    if ($cut -gt 0) { $body = $body[0..($cut - 1)] }
+    $last = @($body | Where-Object { $_.Trim() }) | Select-Object -Last 1
     $endedAt = Get-UtcStamp
     $state = Read-State
     Set-Field $state 'lastExit' $code

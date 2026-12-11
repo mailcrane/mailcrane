@@ -196,8 +196,8 @@ try {
     }
     function Get-Units([string] $Dir) { Get-Count (Join-Path $Dir 'debug\build\mailcrane-r') }
     function Save-Procs([string] $Path, $Procs) { ConvertTo-Json -Depth 3 -InputObject @($Procs) | Set-Content -LiteralPath $Path -Encoding utf8 }
-    function Invoke-Reach($R, [string] $ProcFile, [switch] $Dry) {
-        $a = @('-NoProfile', '-File', $sweep, '-WorktreesDir', $R.wt, '-AgentWorktreesDir', $R.cw, '-Crates', 'mailcrane-r', '-Targets', 'none', '-CargoOnly', '-FreeGB', '100', '-ProcessesFile', $ProcFile, '-HeavyLockFile', (Join-Path $R.base 'none.lock'))
+    function Invoke-Reach($R, [string] $ProcFile, [switch] $Dry, [string] $Wt = $R.wt, [string] $Targets = 'none') {
+        $a = @('-NoProfile', '-File', $sweep, '-WorktreesDir', $Wt, '-AgentWorktreesDir', $R.cw, '-Crates', 'mailcrane-r,mailcrane-s', '-Targets', $Targets, '-CargoOnly', '-FreeGB', '100', '-ProcessesFile', $ProcFile, '-HeavyLockFile', (Join-Path $R.base 'none.lock'))
         if (-not $Dry) { $a += '-Apply' }
         $out = & powershell @a *>&1
         return [pscustomobject]@{ code = $LASTEXITCODE; text = (@($out | ForEach-Object { "$_" }) -join "`n") }
@@ -243,6 +243,36 @@ try {
     Assert-Equal 10 (Get-Units (Join-Path $r2.wt 'target-new')) 'case 2: written 5 min ago beside an unattributed cargo: kept'
     Assert-Equal $true ($o.text -match 'kept target-new: busy: written [5-6] min ago while an unattributed cargo runs') "case 2: its reason (got: $($o.text))"
     Assert-Equal 8 (Get-Units (Join-Path $r2.wt 'target-old')) 'case 2: written 2 days ago: swept'
+
+    # 2b. A cargo naming only a seat worktree (its --manifest-path) writes to a target it doesn't name:
+    #     still unattributed, so a target written 5 minutes ago is kept.
+    $r2b = New-Roots 'case2b'
+    New-Target (Join-Path $r2b.wt 'target-new')
+    $lockFile = Join-Path $r2b.wt 'target-new\debug\.cargo-lock'
+    Set-Content -LiteralPath $lockFile -Value '' -Encoding ascii
+    (Get-Item -LiteralPath $lockFile).LastWriteTime = (Get-Date).AddMinutes(-5)
+    (Get-Item -LiteralPath (Join-Path $r2b.wt 'target-new\debug')).LastWriteTime = (Get-Date).AddHours(-48)
+    $p2b = Join-Path $r2b.base 'procs.json'
+    Save-Procs $p2b @(@{ ProcessId = 610; ParentProcessId = 1; Name = 'cargo.exe'; CommandLine = "cargo ndk build --manifest-path $($r2b.wt)\dev1\core\Cargo.toml" })
+    $o = Invoke-Reach $r2b $p2b
+    Assert-Equal 10 (Get-Units (Join-Path $r2b.wt 'target-new')) "case 2b: a cargo naming only a seat worktree doesn't attribute away the target's recent write (got: $($o.text))"
+
+    # 2c. A cargo that starts mid-run: the sweep's own deletions (which date the profile folders now) never
+    #     read as its writes (deleting incremental\<target>-<hash> dates debug\incremental now), so both
+    #     incremental targets of an old target folder are swept.
+    $r2c = New-Roots 'case2c'
+    New-Target (Join-Path $r2c.wt 'target-q')
+    $incDir = Join-Path $r2c.wt 'target-q\debug\incremental'
+    foreach ($t in 'mailcrane_s', 'mailcrane_t') {
+        for ($i = 0; $i -lt 10; $i++) { New-Unit (Join-Path $incDir ("{0}-{1}abcdefghij" -f $t, $i)) 100 }
+    }
+    (Get-Item -LiteralPath $incDir).LastWriteTime = (Get-Date).AddHours(-48)
+    $p2c = Join-Path $r2c.base 'procs.json'
+    Save-Procs $p2c @()
+    Save-Procs "$p2c.2" @(@{ ProcessId = 620; ParentProcessId = 1; Name = 'cargo.exe'; CommandLine = 'cargo test' })
+    $o = Invoke-Reach $r2c $p2c -Targets 'mailcrane_s,mailcrane_t'
+    Assert-Equal 8 (Get-Units (Join-Path $r2c.wt 'target-q')) 'case 2c: the build units swept'
+    Assert-Equal 16 (Get-Count $incDir) "case 2c: both incremental targets swept, the sweep's own deletions not read as a build's writes (got: $($o.text))"
 
     # 3. Sub-agent worktrees, with stand-ins for git and gh that answer from a world file and log each call.
     $r3 = New-Roots 'case3'
@@ -309,6 +339,7 @@ exit 0
     New-AgentWorktree 'agent-after' 3
     New-AgentWorktree 'agent-gone' 3
     New-AgentWorktree 'agent-reachable' 3
+    New-AgentWorktree 'agent-remote' 3
     New-Item -ItemType Directory -Force (Join-Path $r3.cw 'agent-stale') | Out-Null
     Set-Content -LiteralPath (Join-Path $r3.cw 'agent-stale\.git') -Value "gitdir: $($r3.admin)\agent-missing" -Encoding ascii
     $merged = "feat/merged-$([char]0xFC)"
@@ -323,6 +354,7 @@ exit 0
             'agent-after' = @{ head = 'a6'; branch = 'after-br' }
             'agent-gone' = @{ head = 'a7'; branch = 'gone-br'; track = '[gone]' }
             'agent-reachable' = @{ head = 'a8'; contains = @('refs/heads/1234-other') }
+            'agent-remote' = @{ head = 'a9'; contains = @('refs/remotes/origin/feat-x') }
         }
         prs = [ordered]@{
             $merged = '[{"number":11,"state":"MERGED","headRefOid":"a2"}]'
@@ -339,7 +371,7 @@ exit 0
     $env:DISK_SWEEP_FAKE_LOG = $gitLog
     $p3 = Join-Path $r3.base 'procs.json'
     Save-Procs $p3 @()
-    $all = 'agent-locked', 'agent-dirty', 'agent-merged', 'agent-open', 'agent-young', 'agent-detached', 'agent-after', 'agent-gone', 'agent-reachable', 'agent-stale'
+    $all = 'agent-locked', 'agent-dirty', 'agent-merged', 'agent-open', 'agent-young', 'agent-detached', 'agent-after', 'agent-gone', 'agent-reachable', 'agent-remote', 'agent-stale'
 
     # gh failing: every agent worktree kept, "PR state unknown"; the targets are still swept.
     $env:DISK_SWEEP_FAKE_GH_FAIL = '1'
@@ -363,6 +395,13 @@ exit 0
     $o = Invoke-Reach $r3 $pj
     Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-merged')) 'case 3: an unattributed java keeps agent-merged'
     Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-merged: busy \(java pid 700') "case 3: the java's reason (got: $($o.text))"
+
+    # A cargo naming no folder keeps every agent worktree too (sub-agents build into the shared targets).
+    $pc = Join-Path $r3.base 'procs-cargo.json'
+    Save-Procs $pc @(@{ ProcessId = 710; ParentProcessId = 1; Name = 'cargo.exe'; CommandLine = 'cargo test -p mailcrane-core' })
+    $o = Invoke-Reach $r3 $pc
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-merged')) 'case 3: an unattributed cargo keeps agent-merged'
+    Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-merged: busy \(cargo pid 710') "case 3: the cargo's reason (got: $($o.text))"
 
     # 7 (agent): a process naming agent-merged that starts after the decision keeps it.
     $p7a = Join-Path $r3.base 'procs7.json'
@@ -389,6 +428,7 @@ exit 0
         'agent-open' = 'PR #12 is open'
         'agent-young' = 'active 1\.0 h ago'
         'agent-detached' = 'unreachable commits'
+        'agent-remote' = 'unreachable commits'
         'agent-after' = "commits after PR #14's head"
         'agent-stale' = 'stale: its admin dir is missing'
     }
@@ -420,6 +460,16 @@ exit 0
     Assert-Equal $true (Test-Path -LiteralPath $oldest) 'case 4: the unit holding a junction is not deleted'
     Assert-Equal $true ($o.text -match 'holds a junction or symlink') "case 4: reported (got: $($o.text))"
     Assert-Equal 9 (Get-Units (Join-Path $r4.wt 'target-j')) 'case 4: the other stale unit is swept'
+
+    # 8. .worktrees itself a junction (moved to another drive): swept as before, through the root only.
+    $r8 = New-Roots 'case8'
+    New-Target (Join-Path $r8.wt 'target-z')
+    $wtLink = Join-Path $r8.base 'wt-link'
+    New-Item -ItemType Junction -Path $wtLink -Target $r8.wt | Out-Null
+    $p8 = Join-Path $r8.base 'procs.json'
+    Save-Procs $p8 @()
+    $o = Invoke-Reach $r8 $p8 -Wt $wtLink
+    Assert-Equal 8 (Get-Units (Join-Path $r8.wt 'target-z')) "case 8: a root that is a junction is still swept (got: $($o.text))"
 
     # 6. A dev-mail server and a java under it block nothing: its targets are swept, nothing is kept.
     $r6 = New-Roots 'case6'

@@ -48,6 +48,9 @@ if ((Test-Path -LiteralPath '$heavyMode') -and (Get-Content -Raw -LiteralPath '$
     '  cargo build/                4.5 GB  (12 items)'
     '  total                       4.5 GB'
     'done, "really" now'
+    ''
+    'Not touched (report only):'
+    '  free on C:                41.2 GB'
     exit 0
 }
 Start-Sleep -Seconds 6
@@ -109,7 +112,7 @@ try {
     Check ($cols -eq 'started,ended,trigger,freeBeforeGB,freeAfterGB,exit,reclaimedGB,reason') "the log's columns: $cols"
     Check ($rows.Count -eq 1 -and $rows[0].trigger -eq 'manual' -and $rows[0].exit -eq '0' -and $rows[0].freeBeforeGB -eq '20.0' -and $rows[0].freeAfterGB -eq '20.0' -and $rows[0].reclaimedGB -eq '4.5') "one manual row with the free space and the reclaimed GB: $(($rows | ConvertTo-Json -Compress))"
     Check ($rows.Count -eq 1 -and $rows[0].started -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$' -and $rows[0].ended -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') "started and ended are ISO UTC: $($rows[0].started) $($rows[0].ended)"
-    Check ($rows.Count -eq 1 -and $rows[0].reason -ceq 'done, "really" now') "a reason with a comma and a quote round-trips: [$($rows[0].reason)]"
+    Check ($rows.Count -eq 1 -and $rows[0].reason -ceq 'done, "really" now') "a reason with a comma and a quote (the last line before the report-only block) round-trips: [$($rows[0].reason)]"
 
     # Locked by another process: a warning, the same exit, and the state is still recorded.
     $lock = [IO.File]::Open("$sLog.csv", 'Open', 'ReadWrite', 'None')
