@@ -91,6 +91,7 @@ fun MailHome(
     // can't start the next message, and a Compose opened during that fade starts afresh.
     // Counted on from a random start: never the last id again, nor, likely, one a longer-lived Compose closed.
     var composeSession by rememberSaveable { mutableLongStateOf(Random.nextLong()) }
+
     // Sets what Compose opens with, under a new session. False, changing nothing, while Compose is already open
     // (#1983 review): a tap on the mailbox as Compose fades in would otherwise swap the message under the first one,
     // keeping its From and signature.
