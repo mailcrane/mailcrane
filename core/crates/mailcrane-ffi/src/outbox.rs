@@ -42,8 +42,9 @@ fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usi
 /// what [`outbox::record_held`] needs to record it later.
 #[derive(Debug, Clone)]
 struct Unrecorded {
-    /// As the hand-over read it.
-    message: OutboxMessage,
+    /// As the hand-over read it, shared so a pass doesn't copy its raw
+    /// MIME (#1999 self-review).
+    message: std::sync::Arc<OutboxMessage>,
     rejected: Vec<String>,
     /// The hand-over time, kept from the first attempt.
     at: i64,
@@ -545,7 +546,7 @@ async fn decide_scheduled(
             unrecorded_set().insert(
                 (scope.clone(), message.id.0),
                 Unrecorded {
-                    message: message.clone(),
+                    message: std::sync::Arc::new(message.clone()),
                     rejected: rejected.to_vec(),
                     at,
                 },
@@ -556,12 +557,12 @@ async fn decide_scheduled(
 }
 
 /// Tries again to record the holds this process couldn't record, for every
-/// account in `scope` (#1978). Each is forgotten once recorded, or once its message is no
-/// longer `sending` and undecided (deleted, or changed meanwhile: nothing is
-/// written then); one that fails again is kept for the next pass. Not
-/// capped: forgetting one would let recovery send it a second time, so it
-/// is tried on each pass for the life of the process, and each failure is
-/// logged with its kind (#1999 review).
+/// account in `scope` (#1978). Each is forgotten once recorded, or once its
+/// message has moved on (deleted, or changed meanwhile: nothing is written
+/// then, and that is logged). At the first that fails again, it and the
+/// rest are kept for the next pass. Not capped: forgetting one would let
+/// recovery send it a second time, so it is tried on each pass for the life
+/// of the process, and each failure is logged with its kind (#1999 review).
 fn record_unrecorded(store: &Store, scope: &str) {
     let waiting: Vec<(i64, Unrecorded)> = unrecorded_set()
         .iter()
@@ -572,14 +573,25 @@ fn record_unrecorded(store: &Store, scope: &str) {
         .collect();
     for (id, hold) in waiting {
         match outbox::record_held(store, &hold.message, &hold.rejected, hold.at) {
-            Ok(_) => {
+            Ok(recorded) => {
+                if !recorded {
+                    tracing::warn!(
+                        account = hold.message.account_id.0,
+                        "a hold the server accepted found its message moved on"
+                    );
+                }
                 unrecorded_set().remove(&(scope.to_owned(), id));
             }
-            Err(error) => tracing::warn!(
-                account = hold.message.account_id.0,
-                kind = store_error_kind(&error),
-                "still couldn't record a hold the server accepted"
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    account = hold.message.account_id.0,
+                    kind = store_error_kind(&error),
+                    "still couldn't record a hold the server accepted"
+                );
+                // The store is failing: the rest would wait out the same
+                // error (#1999 self-review). Tried on the next pass.
+                break;
+            }
         }
     }
 }

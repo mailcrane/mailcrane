@@ -169,13 +169,18 @@ fn a_held_message_is_one_write_and_its_copy_waits_for_its_time() -> R {
 /// #1978: a hold recorded late (its first write failed) lands only on the
 /// hand-over as its claim left it, never on a message that moved on.
 #[test]
-fn outbox_held_writes_only_a_claimed_undecided_message() -> R {
+fn outbox_held_never_writes_a_message_that_moved_on() -> R {
     let store = Store::open_in_memory()?;
     let ann = account(&store, "ann@example.org")?;
     let id = scheduled(&store, ann, 1)?;
+    // Queued undecided at its time looks like what a recovery leaves of a
+    // hand-over (#1999 review): only the ids the server accepted are ever
+    // recorded. Moved to another time, it isn't this hold.
+    assert!(store.reschedule_outbox(id, AT + 60)?);
     let before = row(&store, id)?;
-    assert!(!store.outbox_held(id, AT, &[], NOW)?, "queued, not claimed");
+    assert!(!store.outbox_held(id, AT, &[], NOW)?, "rescheduled");
     assert_eq!(row(&store, id)?, before, "nothing written");
+    assert!(store.reschedule_outbox(id, AT)?);
     // A device send in progress isn't a hand-over.
     assert!(store.decide_schedule_mode(id, AT, ScheduleMode::Device)?);
     store.set_outbox_state(id, OutboxState::Sending)?;
@@ -225,6 +230,12 @@ fn outbox_held_takes_back_only_what_a_recovery_left() -> R {
         (m.state, m.schedule_mode, m.sent_at),
         (OutboxState::Sent, ScheduleMode::Server, Some(NOW))
     );
+    // Queued again undecided, by start-up recovery after its time.
+    let undecided = scheduled(&store, ann, 5)?;
+    assert!(store.claim_scheduled(undecided, AT)?);
+    assert!(store.requeue_interrupted(undecided, AT + 5)?);
+    assert!(store.outbox_held(undecided, AT, &[], NOW)?);
+    assert_eq!(row(&store, undecided)?.schedule_mode, ScheduleMode::Server);
     // A hold of another time isn't this one.
     let other_time = requeued(2)?;
     let before = row(&store, other_time)?;

@@ -91,8 +91,9 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 ///   still send such a message twice: only the FFI tracks them.
 /// - A recovery run beside the pass that `mark` didn't keep out (core's own
 ///   callers pass none) may give a message to the device mid-hand-over:
-///   the record takes it back while the device hasn't tried it yet, so only
-///   a device send already started goes out beside the server's copy
+///   the record takes it back while nothing has tried it since, so only a
+///   device send already started, or a copy recovery found in Sent, goes
+///   out beside the server's
 ///   (#1999 review).
 pub async fn decide_scheduled(
     store: &Store,
@@ -314,8 +315,8 @@ pub async fn decide_scheduled_marking<G>(
 /// (#1978): sent at `at`, the hand-over, with the recipients it `rejected`,
 /// and its Sent copy due at the message's time ([`Store::outbox_held`]),
 /// then counts its recipients for suggestions. Only a message still
-/// `sending` and undecided, as the hand-over's claim left it, or queued for
-/// the device by a recovery that ran meanwhile and not tried yet (#1999
+/// `sending` and undecided, as the hand-over's claim left it, or queued
+/// again by a recovery that ran meanwhile and not tried since (#1999
 /// review): false, with nothing written, for one that moved on otherwise
 /// (deleted, rescheduled, being sent by the device) or was recorded
 /// already. One try; [`decide_scheduled`] tries again itself.
