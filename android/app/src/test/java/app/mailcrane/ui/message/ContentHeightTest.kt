@@ -63,6 +63,31 @@ class ContentHeightTest {
     }
 
     @Test
+    fun aPageLaidOutByTheViewSystemAloneStillSizesItsRow() {
+        val list = LazyListState()
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    Column {
+                        Text("Sam, 09:12")
+                        body()
+                    }
+                }
+                item { Text("Next message", Modifier.testTag(NEXT)) }
+            }
+        }
+        compose.waitForIdle()
+
+        // #1612 QA, the log on vm1: the web view was measured and laid out at its page's 6061 px by the view system,
+        // but Compose kept the row at the 0 px it first had, so a drag past that height dropped the card off the list.
+        compose.runOnUiThread { webView().layOutByItselfForTest(DRAWN_PX) }
+        compose.waitForIdle()
+
+        assertEquals(DRAWN_PX, heightPx())
+        assertTrue(compose.onNodeWithTagBounds(NEXT).top >= compose.onNodeWithTagBounds(WEB).bottom)
+    }
+
+    @Test
     fun aBodyWhosePageGetsShorterShrinksItsRow() {
         show()
         page(800)

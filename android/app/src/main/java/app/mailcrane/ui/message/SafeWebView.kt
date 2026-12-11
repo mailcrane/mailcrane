@@ -127,7 +127,13 @@ fun SafeWebView(
         val width = LocalConfiguration.current.screenWidthDp
         val lastHeight = rememberSaveable(html, width, fontScale) { mutableIntStateOf(0) }
         val placeholder = remember(html, width, fontScale) { mutableIntStateOf(0) }
+        // The height the view last laid itself out at. Compose reads it when it measures the row, so a page that grows
+        // or shrinks resizes the row even when the view system lays the web view out on its own and its requestLayout
+        // never reaches Compose (#1612 QA: on vm1 a card stayed 801 px while its page was 6061, and a drag past those
+        // 801 px dropped it off the list).
+        val laidOut = remember(html, width, fontScale) { mutableIntStateOf(0) }
         val onHeight by rememberUpdatedState { px: Int ->
+            laidOut.intValue = px
             // A height under the placeholder is a page still loading: not saved, so a card scrolled away before its
             // page is drawn comes back at its whole height, not that partial one (#1612 self-review).
             if (px >= placeholder.intValue) {
@@ -137,7 +143,7 @@ fun SafeWebView(
         }
         val onPageShown by rememberUpdatedState { placeholder.intValue = 0 }
         AndroidView(
-            modifier = modifier.scrolledOnlyByHand().atLeast { placeholder.intValue },
+            modifier = modifier.scrolledOnlyByHand().atLeast { maxOf(placeholder.intValue, laidOut.intValue) },
             factory = { context ->
                 MessageWebView(context) { onHeight(it) }.apply {
                     fitToWidth(this)
@@ -289,11 +295,25 @@ internal class MessageWebView(
      * Setting it lays the view out again, as the renderer does when its page's height changes.
      */
     @VisibleForTesting
-    internal var contentHeightForTest = -1
+    internal var contentHeightForTest
+        get() = stand
         set(value) {
-            field = value
+            stand = value
             requestLayout()
         }
+    private var stand = -1
+
+    /**
+     * Lays the view out at a page of [px] by itself, with no requestLayout (#1612 QA): as on a device, where the view
+     * system measured and laid out a web view whose page grew and Compose was never told.
+     */
+    @VisibleForTesting
+    internal fun layOutByItselfForTest(px: Int) {
+        stand = px
+        val across = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY)
+        measure(across, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        layout(left, top, right, top + measuredHeight)
+    }
 
     /** The next layout tells [onHeight] its height, even if unchanged (a new document of the same height). */
     fun reportAgain() {
@@ -305,7 +325,7 @@ internal class MessageWebView(
         widthMeasureSpec: Int,
         heightMeasureSpec: Int,
     ) {
-        val stand = contentHeightForTest
+        val stand = stand
         if (stand < 0) {
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         } else {
