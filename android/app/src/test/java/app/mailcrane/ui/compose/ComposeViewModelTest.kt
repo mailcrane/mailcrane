@@ -2641,7 +2641,11 @@ class ComposeViewModelTest {
         vm.pickedFilesRead(listOf(link), picked(pickedFile()))
         assertTrue(vm.state.value.canSend)
         assertNull(vm.state.value.pickedFiles)
-        assertEquals(listOf("a.txt"), vm.state.value.attachments.map { it.filename })
+        assertEquals(
+            listOf("a.txt"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
         // The same read ending again (a rotation started it again) adds nothing.
         vm.pickedFilesRead(listOf(link), picked(pickedFile()))
         assertEquals(1, vm.state.value.attachments.size)
@@ -2679,9 +2683,79 @@ class ComposeViewModelTest {
         vm.requestClose()
         vm.pickedFilesRead(listOf(link), picked(refused = listOf(RefusedFile("a.txt", RefusedReason.UNREADABLE))))
         assertNull(vm.state.value.result)
-        assertEquals(listOf("a.txt"), vm.state.value.attachNotice?.map { it.name })
+        assertEquals(
+            listOf("a.txt"),
+            vm.state.value.attachNotice
+                ?.map { it.name },
+        )
         assertFalse(vm.state.value.closeWhenRead)
         assertTrue(vm.state.value.canSend)
+    }
+
+    @Test
+    fun closingDuringAPickOfAFileAlreadyAttachedStaysOpenWithItsNotice() {
+        // #1960 review: a refusal made while attaching (not by the reader) keeps Compose open too.
+        val core = FakeCore()
+        val vm = readyToSend(core)
+        vm.addAttachments(picked(pickedFile()))
+        vm.filesPicked(listOf(link))
+        vm.requestClose()
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertNull(vm.state.value.result)
+        assertEquals(
+            listOf(RefusedReason.ALREADY_ATTACHED),
+            vm.state.value.attachNotice
+                ?.map { it.reason },
+        )
+        assertFalse(vm.state.value.closeWhenRead)
+    }
+
+    @Test
+    fun aRefusalFromTheFirstOfTwoReadsIsStillNamedWhenTheSecondEnds() {
+        // #1960 review: the read ending second adds to the notice instead of wiping it, so the close it stopped
+        // is explained.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.filesPicked(listOf(link))
+        vm.requestClose()
+        vm.sharedFilesRead(
+            vm.state.value.sharedFiles!!,
+            picked(refused = listOf(RefusedFile("a.pdf", RefusedReason.UNREADABLE))),
+        )
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        assertNull(vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf"),
+            vm.state.value.attachNotice
+                ?.map { it.name },
+        )
+        assertEquals(
+            listOf("a.txt"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
+    fun aPickAfterOverlappingReadsEndedReplacesTheNoticeAgain() {
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.filesPicked(listOf(link))
+        vm.sharedFilesRead(
+            vm.state.value.sharedFiles!!,
+            picked(refused = listOf(RefusedFile("a.pdf", RefusedReason.UNREADABLE))),
+        )
+        vm.pickedFilesRead(listOf(link), picked(pickedFile()))
+        val later = "content://org.example.files/document/c.txt"
+        vm.filesPicked(listOf(later))
+        vm.pickedFilesRead(listOf(later), picked(refused = listOf(RefusedFile("c.txt", RefusedReason.UNREADABLE))))
+        assertEquals(
+            listOf("c.txt"),
+            vm.state.value.attachNotice
+                ?.map { it.name },
+        )
     }
 
     @Test
@@ -2729,11 +2803,18 @@ class ComposeViewModelTest {
         // The first read's result is for a list no longer waiting: the read started again with both takes it.
         vm.pickedFilesRead(listOf(link), picked(pickedFile()))
         assertFalse(vm.state.value.canSend)
-        assertTrue(vm.state.value.attachments.isEmpty())
+        assertTrue(
+            vm.state.value.attachments
+                .isEmpty(),
+        )
         val b = ComposeAttachment("b.txt", "text/plain", "world".toByteArray())
         vm.pickedFilesRead(listOf(link, second), picked(pickedFile(), b))
         assertTrue(vm.state.value.canSend)
-        assertEquals(listOf("a.txt", "b.txt"), vm.state.value.attachments.map { it.filename })
+        assertEquals(
+            listOf("a.txt", "b.txt"),
+            vm.state.value.attachments
+                .map { it.filename },
+        )
     }
 
     @Test
@@ -2744,7 +2825,10 @@ class ComposeViewModelTest {
         assertNull(vm.state.value.pickedFiles)
         vm.start(1)
         vm.pickedFilesRead(listOf(link), picked(pickedFile()))
-        assertTrue(vm.state.value.attachments.isEmpty())
+        assertTrue(
+            vm.state.value.attachments
+                .isEmpty(),
+        )
     }
 
     @Test

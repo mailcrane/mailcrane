@@ -1111,12 +1111,17 @@ class ComposeViewModel
          * added by the core at send time and don't count toward this cap, which bounds what the user's own files
          * copy into memory; the size warning ([ComposeUiState.attachmentsTooLarge]) counts the kept ones (#1349
          * review). A file with the
-         * same (non-empty) contents as one already attached isn't attached again (#1442). A pick replaces the last notice; a
-         * cancelled one (nothing picked) changes nothing.
+         * same (non-empty) contents as one already attached isn't attached again (#1442). A pick replaces the last notice,
+         * unless [keepNotice] (a read that overlapped another, #1960), which adds to it; a cancelled one (nothing
+         * picked) changes nothing. Returns every file left out, those refused here included.
          */
-        fun addAttachments(picked: PickedFiles) {
-            if (picked.files.isEmpty() && picked.refused.isEmpty()) return
+        fun addAttachments(
+            picked: PickedFiles,
+            keepNotice: Boolean = false,
+        ): List<RefusedFile> {
+            if (picked.files.isEmpty() && picked.refused.isEmpty()) return emptyList()
             var addedAny = false
+            var leftOut = emptyList<RefusedFile>()
             _state.update { s ->
                 var total = s.attachments.sumOf { it.bytes.size.toLong() }
                 val added = mutableListOf<ComposeAttachment>()
@@ -1134,14 +1139,23 @@ class ComposeViewModel
                     }
                 }
                 addedAny = added.isNotEmpty()
-                s.copy(attachments = s.attachments + added, attachNotice = refused.ifEmpty { null })
+                leftOut = refused
+                val notice = if (keepNotice) s.attachNotice.orEmpty() + refused else refused
+                s.copy(attachments = s.attachments + added, attachNotice = notice.ifEmpty { null })
             }
             // Kept by autosave too, not only on close (#1414); nothing to save when every file was refused.
             if (addedAny) {
                 scheduleSave()
                 refreshForwarded()
             }
+            return leftOut
         }
+
+        /**
+         * A share read and a pick read overlapped (#1960): the one that ends second adds to the notice of the first
+         * rather than wiping it, so a file left out by either is named.
+         */
+        private var readsOverlapped = false
 
         /**
          * The files another app shared were read (#1341): [picked] is added as a pick is, once. A result for files
@@ -1180,13 +1194,15 @@ class ComposeViewModel
         }
 
         private fun filesRead(picked: PickedFiles) {
-            addAttachments(picked)
+            val leftOut = addAttachments(picked, keepNotice = readsOverlapped)
+            readsOverlapped = _state.value.readsPending
             // Closed while they were read (#1341 review): it closes now, the draft saved with them, once no other read
-            // is left (#1960). With a file left out it stays open instead, so its notice is seen rather than closed
-            // away; the notice wins over a close the other read would make.
+            // is left (#1960). With a file left out (by the reader, or here as already attached or too large) it stays
+            // open instead, so its notice is seen rather than closed away; the notice wins over a close the other read
+            // would make.
             val s = _state.value
             if (!s.closeWhenRead) return
-            if (picked.refused.isNotEmpty()) {
+            if (leftOut.isNotEmpty()) {
                 _state.update { it.copy(closeWhenRead = false) }
             } else if (!s.readsPending) {
                 _state.update { it.copy(closeWhenRead = false) }
@@ -1613,6 +1629,7 @@ class ComposeViewModel
             // Nor may a signature lookup for it land on the next one (#449).
             signatureGeneration++
             signatureToAdd = false
+            readsOverlapped = false
             _state.update {
                 // New revisions, so the body and subject fields drop whatever they still show (#419, #429).
                 rememberBody(it.bodyRevision, it.body)
