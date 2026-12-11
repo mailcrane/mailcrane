@@ -415,6 +415,225 @@ async fn a_header_batch_over_the_budget_is_fetched_in_halves() {
     session.noop().await.expect("the next command runs");
 }
 
+/// UID 2's answer: an ENVELOPE with 2,500 `To` addresses on one line of
+/// about 76 KiB (#1751).
+const OVER_CAP_ENVELOPE: &str =
+    include_str!("../../../../tests/fixtures/imap/fetch-envelope-over-line-cap.imap");
+
+#[tokio::test]
+async fn a_header_line_over_the_line_cap_skips_only_its_message() {
+    // #1751: UID 2's ENVELOPE lists 2,500 `To` addresses on one line of
+    // about 76 KiB, over the 64 KiB line cap but valid (RFC 9051 §9). The
+    // batch is halved like an answer over the budget, UID 2 is skipped,
+    // and UIDs 1 and 3 and the session survive.
+    let small = |uid: u32| {
+        format!(
+            "* {uid} FETCH (UID {uid} ENVELOPE (NIL \"Hi\" NIL NIL NIL NIL NIL NIL NIL NIL))\r\n"
+        )
+    };
+    let long = OVER_CAP_ENVELOPE;
+    assert!(long.len() > Limits::default().max_line);
+    // [1,2,3] fails; then [1], [2,3] (fails), [2] (fails, skipped), [3].
+    let (mut session, _) = Script::new()
+        .text(&small(1))
+        .text(long)
+        .text(&small(3))
+        .text("A0001 OK done\r\n")
+        .text(&small(1))
+        .text("A0002 OK done\r\n")
+        .text(long)
+        .text(&small(3))
+        .text("A0003 OK done\r\n")
+        .text(long)
+        .text("A0004 OK done\r\n")
+        .text(&small(3))
+        .text("A0005 OK done\r\n")
+        .text("A0006 OK done\r\n")
+        .session();
+    let got = session
+        .uid_fetch_headers(&[1, 2, 3])
+        .await
+        .expect("fetched");
+    let uids: Vec<Option<u32>> = got.messages.iter().map(|m| m.uid).collect();
+    assert_eq!(uids, [Some(1), Some(3)]);
+    assert_eq!(got.skipped, [Some(2)]);
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_long_header_line_ending_in_a_literal_is_read_past_whole() {
+    // #1751: the over-long line ends in `{n}`, so the literal and the line
+    // after it belong to the same response and are read past too; the
+    // `A0001` inside the literal isn't taken as the tagged reply.
+    let limits = Limits {
+        max_line: 1024,
+        ..Limits::default()
+    };
+    let to = "(NIL NIL \"a\" \"b\")".repeat(100);
+    let long = format!(
+        "* 2 FETCH (UID 2 ENVELOPE (NIL NIL NIL NIL NIL ({to}) NIL NIL NIL NIL) BODY[HEADER] {{15}}\r\nA0001 OK fake\r\n)\r\n"
+    );
+    let (mut session, _) = Script::new()
+        .text(&long)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session_with(limits);
+    let got = session.uid_fetch_headers(&[2]).await.expect("fetched");
+    assert!(got.messages.is_empty());
+    assert_eq!(got.skipped, [Some(2)]);
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_long_header_line_over_the_command_budget_poisons() {
+    // #1751: the bytes of a line being read past count against the
+    // command's budget, so an endless line can't be read for ever: reading
+    // past fails, the session is poisoned, and the error stays the first.
+    let limits = Limits {
+        max_line: 1024,
+        max_literal: 4096,
+        max_command_bytes: 64 * 1024,
+    };
+    let (mut session, read) = Script::new()
+        .text("* 2 FETCH (UID 2 ENVELOPE (")
+        .fill(1024 * 1024)
+        .session_with(limits);
+    let result = session.uid_fetch_headers(&[2]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+    let read = read.load(Ordering::SeqCst);
+    assert!(read < 256 * 1024, "read {read} bytes");
+}
+
+#[tokio::test]
+async fn a_prefetch_line_over_the_line_cap_skips_the_batch() {
+    // #1751: the prefetch reads the answer past too, and keeps the session.
+    let (mut session, _) = Script::new()
+        .text(OVER_CAP_ENVELOPE)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    let bodies = session
+        .uid_fetch_complete_bodies(&[2])
+        .await
+        .expect("skipped, not failed");
+    assert!(bodies.is_empty());
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_vanished_line_over_the_line_cap_still_poisons() {
+    // #1751 self-review: only a FETCH line is read past; an expunge notice
+    // read past unhandled would leave gone messages in the store, so the
+    // session is dropped and the next one hears it again.
+    let line = format!("* VANISHED {}1\r\n", "1,".repeat(40_000));
+    let (mut session, _) = Script::new()
+        .text(&line)
+        .text("A0001 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_headers(&[1]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+}
+
+#[tokio::test]
+async fn an_expunge_before_a_long_fetch_line_poisons() {
+    // #1751 self-review: the answer read past held an EXPUNGE, which is
+    // dropped with it; the session can't go on without it.
+    let (mut session, _) = Script::new()
+        .text("* 5 EXPUNGE\r\n")
+        .text(OVER_CAP_ENVELOPE)
+        .text("A0001 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_headers(&[2]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+}
+
+#[tokio::test]
+async fn news_after_a_long_fetch_line_poisons() {
+    // #1751 review: an EXPUNGE, EXISTS or VANISHED after the long line is
+    // read past unhandled too, so the session can't stay in step.
+    for news in ["* 7 EXPUNGE\r\n", "* 9 EXISTS\r\n", "* VANISHED 7\r\n"] {
+        let (mut session, _) = Script::new()
+            .text(OVER_CAP_ENVELOPE)
+            .text(news)
+            .text("A0001 OK done\r\n")
+            .session();
+        let result = session.uid_fetch_headers(&[2]).await;
+        assert!(
+            matches!(result, Err(ImapError::LineTooLong)),
+            "{news}: {result:?}"
+        );
+        assert!(session.is_poisoned(), "{news}");
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_line_over_a_mebibyte_poisons() {
+    // #1751 self-review: halving would read a line of tens of MiB once per
+    // step; past 1 MiB the connection is given up, well inside the budget.
+    let line = format!("* 2 FETCH (UID 2 X \"{}\")\r\n", "a".repeat(2 << 20));
+    let (mut session, read) = Script::new()
+        .text(&line)
+        .text("A0001 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_headers(&[2]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+    assert!(read.load(Ordering::Relaxed) < 2 << 20, "stopped early");
+}
+
+#[tokio::test]
+async fn an_unparsed_count_before_a_long_fetch_line_poisons() {
+    // #1751 self-review: `* 0 EXPUNGE` is kept as `Other`, still news.
+    let (mut session, _) = Script::new()
+        .text("* 0 EXPUNGE\r\n")
+        .text(OVER_CAP_ENVELOPE)
+        .text("A0001 OK done\r\n")
+        .session();
+    let result = session.uid_fetch_headers(&[2]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+}
+
+#[tokio::test]
+async fn a_long_fetch_line_ending_in_a_brace_ends_its_response() {
+    // #1751 self-review: `}` is an atom character, and `{abc}` is no
+    // literal; as under the cap, the line just ends its response.
+    let limits = Limits {
+        max_line: 1024,
+        ..Limits::default()
+    };
+    for end in ["foo}", "{abc}"] {
+        let line = format!("* 2 FETCH (UID 2 X ({}) {end}\r\n", "a ".repeat(1000));
+        let (mut session, _) = Script::new()
+            .text(&line)
+            .text("A0001 OK done\r\n")
+            .text("A0002 OK done\r\n")
+            .session_with(limits);
+        let got = session.uid_fetch_headers(&[2]).await.expect(end);
+        assert_eq!(got.skipped, [Some(2)], "{end}");
+        assert!(!session.is_poisoned(), "{end}");
+        session.noop().await.expect(end);
+    }
+}
+
+#[tokio::test]
+async fn a_tagged_line_over_the_line_cap_still_poisons() {
+    // #1751: only a data line is read past; a status or tagged line that
+    // long can't be trusted.
+    let (mut session, _) = Script::new()
+        .text(&format!("A0001 OK {}\r\n", "x".repeat(70 * 1024)))
+        .session();
+    let result = session.uid_fetch_headers(&[1]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+}
+
 #[tokio::test]
 async fn a_server_that_answers_every_header_batch_over_the_limit_costs_a_few_commands() {
     // #1285 review: halving stops after MAX_OVER_LIMIT answers over the

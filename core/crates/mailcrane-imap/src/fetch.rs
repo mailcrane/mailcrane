@@ -604,8 +604,8 @@ impl Session {
     /// cannot be read is skipped and reported in
     /// [`FetchedHeaders::skipped`].
     ///
-    /// An answer over a limit (the command budget, or one header literal
-    /// over `max_literal`) is read past, and the batch is asked for again in
+    /// An answer over a limit (the command budget, one header literal over
+    /// `max_literal`, or a FETCH line over the line cap, #1751) is read past, and the batch is asked for again in
     /// halves (#1285 review): one message whose answer alone is over the
     /// limit is skipped, so the same batch can't stop the folder syncing.
     /// After [`MAX_OVER_LIMIT`] such answers in one call, what is left is
@@ -630,8 +630,13 @@ impl Session {
                     out.messages.extend(got.messages);
                     out.skipped.extend(got.skipped);
                 }
-                // Not poisoned: the rest of the answer was read past.
-                Err(ImapError::ResponseTooLarge) if !self.is_poisoned() => {
+                // Not poisoned: the rest of the answer was read past. A
+                // data line over the line cap counts too (#1751): an
+                // ENVELOPE with thousands of addresses, or a BODYSTRUCTURE
+                // with thousands of parts, is one line from any sender.
+                Err(ImapError::ResponseTooLarge | ImapError::LineTooLong)
+                    if !self.is_poisoned() =>
+                {
                     over_limit = over_limit.saturating_add(1);
                     if let [only] = part {
                         tracing::warn!(
@@ -793,7 +798,8 @@ impl Session {
             // read past, so the session can go on; if that failed, the
             // error is returned and the batch isn't counted as tried
             // (#1285 review).
-            Err(ImapError::ResponseTooLarge) if !self.is_poisoned() => {
+            // A data line over the line cap was read past too (#1751).
+            Err(ImapError::ResponseTooLarge | ImapError::LineTooLong) if !self.is_poisoned() => {
                 tracing::warn!(
                     batch = uids.len(),
                     "prefetch answer over a limit; batch skipped"
