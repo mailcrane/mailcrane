@@ -2,6 +2,7 @@ package app.mailcrane.ui.message
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -162,7 +163,9 @@ fun SafeWebView(
                     minHeight = { maxOf(placeholder.intValue, laidOut.intValue) },
                 ),
             factory = { context ->
-                MessageWebView(context, onSettling = { onSettling(it) }) { onHeight(it) }.apply {
+                MessageWebView(context, onSettling = { onSettling(it) }, onDrawn = { onPageShown() }) {
+                    onHeight(it)
+                }.apply {
                     fitToWidth(this)
                     layoutParams =
                         ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -174,6 +177,20 @@ fun SafeWebView(
                             onOpenLink = { currentOpenLink(it) },
                             onRenderGone = { _, crashed -> onGone(crashed) },
                         ) {
+                            // The document whose load last started: a load that finishes after a newer one started
+                            // (a page load the view model asked for) isn't taken for the newer page (#1612
+                            // self-review).
+                            private var started: Any? = null
+
+                            override fun onPageStarted(
+                                view: WebView,
+                                url: String?,
+                                favicon: Bitmap?,
+                            ) {
+                                super.onPageStarted(view, url, favicon)
+                                started = view.tag
+                            }
+
                             override fun onPageFinished(
                                 view: WebView,
                                 url: String?,
@@ -181,12 +198,13 @@ fun SafeWebView(
                                 super.onPageFinished(view, url)
                                 // Once the finished page is drawn (its pictures loaded), the view's own height is
                                 // the page's: the placeholder goes, even if the page is now shorter.
-                                val document = view.tag
+                                val document = started
+                                if (document != view.tag) return
                                 view.postVisualStateCallback(
                                     0,
                                     object : WebView.VisualStateCallback() {
                                         override fun onComplete(requestId: Long) {
-                                            if (view.tag == document) onPageShown()
+                                            if (view.tag == document) (view as? MessageWebView)?.pageDrawn()
                                         }
                                     },
                                 )
@@ -211,6 +229,9 @@ fun SafeWebView(
                     // The same document, back on screen in a new view or loaded again, holds the height it had
                     // until it's drawn; a new one has none (0).
                     placeholder.intValue = lastHeight.intValue
+                    // Held at that height until its page is drawn, however long it loads (#1612 QA, 6699db5: a page
+                    // loading for more than the settle time came out of it before its zoomed-out layouts).
+                    if (lastHeight.intValue > 0) (view as? MessageWebView)?.loadingAtKnownHeight()
                     // A new document (nothing saved for it yet) has its height told at the next layout, even if it
                     // takes the old page's (#1612 self-review). The same one loaded again keeps its placeholder.
                     if (lastHeight.intValue == 0) view.reportAgain()
@@ -318,6 +339,7 @@ private fun Modifier.heldOrAtLeast(
 internal class MessageWebView(
     context: Context,
     private val onSettling: (Boolean) -> Unit = {},
+    private val onDrawn: () -> Unit = {},
     private val onHeight: (Int) -> Unit,
 ) : WebView(context) {
     /** The height last told to onHeight, in px. */
@@ -327,6 +349,12 @@ internal class MessageWebView(
     private var latest = 0
 
     private var settling = false
+
+    /**
+     * True from a load at a height the card already had until that page is drawn (#1612 QA, 6699db5): it settles
+     * only after that, since the page's zoomed-out layouts come once it loads, which can take longer than [SETTLE_MS].
+     */
+    private var awaitingDraw = false
 
     private val settled: Runnable =
         Runnable {
@@ -340,16 +368,56 @@ internal class MessageWebView(
         }
 
     /** A page that never stops changing height (pictures one after another) settles anyway (#1612 self-review). */
-    private val settleDeadline: Runnable = Runnable { if (settling) settled.run() }
+    private val settleDeadline: Runnable =
+        Runnable {
+            if (awaitingDraw) {
+                // Never drawn in time: it settles as an attached view does, not on whatever its last layout was.
+                awaitingDraw = false
+                if (settling) {
+                    postDelayed(settled, SETTLE_MS)
+                    postDelayed(settleDeadline, SETTLE_MAX_MS)
+                }
+            } else if (settling) {
+                settled.run()
+            }
+        }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        startSettling()
+    }
+
+    /** Its page loads again at the height the card had: it settles only once that page is drawn ([pageDrawn]). */
+    fun loadingAtKnownHeight() {
+        awaitingDraw = true
+        if (isAttachedToWindow) startSettling()
+    }
+
+    /** The page loaded last is drawn: [onDrawn] is told, and a view waiting for it starts to settle. */
+    fun pageDrawn() {
+        onDrawn()
+        if (!awaitingDraw) return
+        awaitingDraw = false
+        if (settling) {
+            removeCallbacks(settled)
+            removeCallbacks(settleDeadline)
+            postDelayed(settled, SETTLE_MS)
+            postDelayed(settleDeadline, SETTLE_MAX_MS)
+        }
+    }
+
+    private fun startSettling() {
         settling = true
         onSettling(true)
         removeCallbacks(settled)
         removeCallbacks(settleDeadline)
-        postDelayed(settled, SETTLE_MS)
-        postDelayed(settleDeadline, SETTLE_MAX_MS)
+        if (awaitingDraw) {
+            // A page that's never drawn (a stuck renderer) doesn't hold the card for ever.
+            postDelayed(settleDeadline, DRAW_MAX_MS)
+        } else {
+            postDelayed(settled, SETTLE_MS)
+            postDelayed(settleDeadline, SETTLE_MAX_MS)
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -423,8 +491,8 @@ internal class MessageWebView(
         val moved = height != latest
         latest = height
         if (settling) {
-            // Still changing: settles that long after this layout instead.
-            if (moved) {
+            // Still changing: settles that long after this layout instead (once its page is drawn).
+            if (moved && !awaitingDraw) {
                 removeCallbacks(settled)
                 postDelayed(settled, SETTLE_MS)
             }
@@ -440,6 +508,9 @@ internal class MessageWebView(
 
         /** The longest a view settles after it's attached, however often its height changes, in ms. */
         const val SETTLE_MAX_MS = 1_000L
+
+        /** The longest a view waits for a page loading at a known height to be drawn before it settles, in ms. */
+        const val DRAW_MAX_MS = 5_000L
     }
 }
 

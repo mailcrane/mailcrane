@@ -1371,9 +1371,19 @@ class MessageViewModel
                 refusedWhileClosed.set(true)
                 return null
             }
-            val parts = inlinePartsFor(id, open)?.parts ?: return null
+            val parts = inlinePartsFor(id, open)?.parts ?: return overtaken(open)
             if (contentId !in parts) return null
-            return parts[contentId] ?: largeInlinePart(id, open, contentId)
+            return parts[contentId] ?: largeInlinePart(id, open, contentId) ?: overtaken(open)
+        }
+
+        /**
+         * Nothing for a request a reload or close overtook (#1612 self-review): if the message is open again, the
+         * card that kept its page (a conversation card scrolled back) loads it once more after the read, as for a
+         * request refused while closed, so its image isn't left broken.
+         */
+        private fun overtaken(open: Long): InlinePart? {
+            if (inlineOpen.get() != open) refusedWhileClosed.set(true)
+            return null
         }
 
         /** This open's images, read once for every request; null when a close or reload overtook the request. */

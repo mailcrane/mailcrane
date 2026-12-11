@@ -142,13 +142,55 @@ class ContentHeightTest {
         // A new view, its page not drawn yet: the card holds the height it had, the next row under it.
         assertEquals(293, heightPx())
         assertTrue(compose.onNodeWithTagBounds(NEXT).top >= compose.onNodeWithTagBounds(WEB).bottom)
-        // A first draw before its picture loads doesn't shrink it.
+        // A first layout before its page is drawn doesn't shrink it.
         page(100)
         assertEquals(293, heightPx())
-        // Once the page reaches it, the view's own height rules again, down as well as up.
-        page(293)
+        // Once the page is drawn, the view's own height rules again, down as well as up.
+        drawn()
         page(150)
         assertEquals(150, heightPx())
+    }
+
+    @Test
+    fun aCardScrolledBackWhosePageLoadsSlowlyKeepsItsHeightUntilItIsDrawn() {
+        val list = scrolledAwayAndBack(200)
+
+        // #1612 QA at 6699db5, the jump on row 17 scrolling back: the new view's page took longer to load than the
+        // settle time, so the card settled on its empty page and took the zoomed-out layouts that came after it.
+        lay(10)
+        compose.runOnUiThread {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(4 * MessageWebView.SETTLE_MS))
+        }
+        compose.waitForIdle()
+        assertEquals("held while its page loads", 200, heightPx())
+        lay(33815)
+        assertEquals("held through the overview layout", 200, heightPx())
+        lay(135261)
+        assertEquals("held through the mixed one", 200, heightPx())
+        drawn()
+        lay(240)
+        assertEquals("held until it settles after it's drawn", 200, heightPx())
+        settle()
+
+        assertEquals("then its own height", 240, heightPx())
+        assertEquals("the list didn't move", 0, list.firstVisibleItemIndex)
+        assertTrue(compose.onNodeWithTagBounds(NEXT).top >= compose.onNodeWithTagBounds(WEB).bottom)
+    }
+
+    @Test
+    fun aCardWhosePageIsNeverDrawnTakesItsOwnHeightAfterAWhile() {
+        scrolledAwayAndBack(200)
+
+        lay(240)
+        compose.runOnUiThread {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(MessageWebView.DRAW_MAX_MS))
+        }
+        compose.waitForIdle()
+        assertEquals("still held when the wait ends", 200, heightPx())
+        // It then settles as any attached view does, not on whatever its last layout was.
+        settle()
+
+        assertEquals("a stuck renderer doesn't hold it for ever", 240, heightPx())
     }
 
     @Test
@@ -168,6 +210,7 @@ class ContentHeightTest {
         compose.waitForIdle()
         page(120)
         assertEquals("held at its height while the page loads again", 200, heightPx())
+        drawn()
         page(380)
 
         assertEquals(380, heightPx())
@@ -238,6 +281,38 @@ class ContentHeightTest {
                 pageLoad = pageLoad,
             )
         }
+
+    /** A card whose page was [px] tall, scrolled off the list and back: a new view, its page loading again. */
+    private fun scrolledAwayAndBack(px: Int): LazyListState {
+        val list = LazyListState()
+        compose.setContent {
+            LazyColumn(state = list) {
+                item {
+                    Column {
+                        Text("Sam, 09:12")
+                        body()
+                    }
+                }
+                item { Text("Next message", Modifier.testTag(NEXT)) }
+                items(40) { Text("Row $it", Modifier.height(100.dp)) }
+            }
+        }
+        compose.waitForIdle()
+        page(px)
+        compose.runOnUiThread { runBlocking { list.scrollToItem(30) } }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag(WEB)).assertDoesNotExist()
+        compose.runOnUiThread { runBlocking { list.scrollToItem(0) } }
+        compose.waitForIdle()
+        assertEquals("starts at the height it had", px, heightPx())
+        return list
+    }
+
+    /** The page loaded last is drawn, as the web view's visual state callback reports it. */
+    private fun drawn() {
+        compose.runOnUiThread { webView().pageDrawn() }
+        compose.waitForIdle()
+    }
 
     private fun show() {
         compose.setContent { LazyColumn { item { body() } } }
