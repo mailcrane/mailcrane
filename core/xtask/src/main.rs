@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod apk;
+mod bundled_data;
 mod devmail;
 mod init_order;
 mod ispdb;
@@ -115,8 +116,10 @@ Commands:
             PROPTEST_RNG_SEED pinned unless it is set (#1311); NEXTEST_PROFILE picks the
             profile in core/.config/nextest.toml, local by default (#1541);
             MAILCRANE_TEST_PARTITION=m/n runs part m of n (#1617)
-  deny      cargo deny check bans licenses sources, then a check that
-            android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
+  deny      android/app/licences/bundled-data.toml covers the data compiled in from
+            crates' data/ folders (#1655); cargo deny check bans licenses sources, then a
+            check that android/app/licences/rust-licences.txt is current (needs
+            cargo-about 0.9.3)
   advisories
             cargo deny check advisories: RustSec advisories against the locked
             dependencies, its own step so CI can run it outside the fast fail (#1016)
@@ -930,6 +933,18 @@ fn deny_missing(ctx: &Ctx) -> Option<Outcome> {
 /// What we decide: banned crates, licences and sources. Advisories are the
 /// `advisories` step (#1016).
 fn deny(ctx: &Ctx) -> Result<Outcome, Error> {
+    // Data compiled in outside any crate (#1655): needs no tool, so it runs
+    // even where cargo-deny or cargo-about is missing.
+    match bundled_data::check(&ctx.root) {
+        Ok(own) => {
+            for file in own {
+                say(format_args!(
+                    "bundled data: {file} is listed as our own work, not in the licences screen"
+                ));
+            }
+        }
+        Err(e) => return Ok(Outcome::Failed(e)),
+    }
     if let Some(skipped) = deny_missing(ctx) {
         return Ok(skipped);
     }

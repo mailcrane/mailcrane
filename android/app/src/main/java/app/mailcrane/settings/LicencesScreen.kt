@@ -3,6 +3,7 @@ package app.mailcrane.settings
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,20 +33,26 @@ import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.text.ltrIsolate
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 
-/** One library the app ships, from assets/licences.json (#366). */
+/** One library or dataset the app ships, from assets/licences.json (#366). */
 data class OssLibrary(
     val name: String,
     val version: String,
-    /** "rust" for a crate in the core, "android" for a Java or Kotlin library. */
+    /**
+     * "rust" for a crate in the core, "android" for a Java or Kotlin library, "data" for
+     * third-party data compiled into the core, such as the Public Suffix List (#1655).
+     */
     val kind: String,
     /** SPDX licence id, e.g. Apache-2.0. */
     val licence: String,
     /** Key of its licence text in [OssLicences.texts]. */
     val textKey: String,
+    /** Where its source can be obtained (MPL-2.0 §3.2(a)); blank when unknown. */
+    val url: String = "",
 )
 
 /** The bundled notices: every library and the licence texts they use. */
@@ -75,6 +82,7 @@ data class OssLicences(
                             kind = o.optString("kind"),
                             licence = o.optString("licence"),
                             textKey = o.optString("text"),
+                            url = o.optString("url"),
                         )
                     }
                 OssLicences(libraries, texts)
@@ -132,7 +140,11 @@ internal fun LicencesContent(
                     supportingContent = {
                         Text(
                             stringResource(
-                                if (lib.kind == "rust") R.string.about_licence_rust else R.string.about_licence_android,
+                                when (lib.kind) {
+                                    "rust" -> R.string.about_licence_rust
+                                    "data" -> R.string.about_licence_data
+                                    else -> R.string.about_licence_android
+                                },
                                 lib.version,
                                 lib.licence,
                             ),
@@ -153,11 +165,16 @@ private fun LicenceText(
 ) {
     LicencesScaffold(library.name, onBack) { modifier ->
         SelectionContainer(modifier.verticalScroll(rememberScrollState())) {
-            Text(
-                text,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(16.dp),
-            )
+            Column(Modifier.padding(16.dp)) {
+                if (library.url.isNotBlank()) {
+                    Text(
+                        stringResource(R.string.about_licence_source, ltrIsolate(library.url)),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(bottom = 16.dp),
+                    )
+                }
+                Text(text, style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }

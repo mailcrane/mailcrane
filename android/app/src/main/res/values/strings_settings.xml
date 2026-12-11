@@ -131,4 +131,8 @@
     <string name="settings_trusted_images_remove">Remove %1$s</string>
     <string name="settings_trusted_images_unreadable">Couldn’t read the trusted senders.</string>
     <string name="settings_trusted_images_remove_failed">Couldn’t remove %1$s.</string>
+    <!-- Under a bundled dataset's name, such as Public Suffix List (#1655). %1$s: its version, a date or a commit; %2$s: its licence, such as MPL-2.0 -->
+    <string name="about_licence_data">Data %1$s · %2$s</string>
+    <!-- Above a licence text: where the library or data can be obtained. %1$s: a web address -->
+    <string name="about_licence_source">Source: %1$s</string>
 </resources>
