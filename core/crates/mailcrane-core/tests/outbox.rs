@@ -1963,6 +1963,21 @@ async fn a_due_undecided_message_is_the_device_s_once_claimed() {
     );
 }
 
+/// #1970 self-review: a message moved to a later time after the due pass
+/// read it isn't claimed or sent early, though `prepare` reads it again.
+#[tokio::test]
+async fn a_message_not_yet_due_is_not_claimed() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW + 60);
+    assert!(matches!(prepared, Ok(None)));
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode),
+        (OutboxState::Queued, ScheduleMode::Pending)
+    );
+}
+
 /// #1940 review: a hand-over cut off by the app stopping goes to the
 /// device without any server, so it isn't stuck when IMAP can't be reached.
 #[tokio::test]

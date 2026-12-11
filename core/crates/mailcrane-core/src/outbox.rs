@@ -295,15 +295,12 @@ pub fn prepare(
             }
         }
     }
-    // Only as it was read (#1970 review): a message moved since isn't sent
-    // early. One still undecided (the pass's `decide_scheduled` failed, or
+    // Only while due (#1970 review): a message moved to a later time since
+    // the pass read it isn't sent early. One still undecided (the pass's `decide_scheduled` failed, or
     // it fell due just after) becomes the device's in the same write, so a
     // row left `sending` and undecided is only ever a hand-over to the
     // server, which recovery doesn't look for in Sent (#1940).
-    if !store
-        .claim_outbox_as_read(id, message.not_before)
-        .map_err(storage)?
-    {
+    if !store.claim_due_outbox(id, now).map_err(storage)? {
         return Ok(None);
     }
     match send_settings(store, secrets, message.account_id, options) {

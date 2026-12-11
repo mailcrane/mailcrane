@@ -203,33 +203,53 @@ fn a_move_clears_the_last_error() -> R {
     Ok(())
 }
 
-/// #1970 review: the device's claim applies only to the message as the
-/// pass read it, and takes an undecided one for the device in the same
-/// write, so a message moved meanwhile is never sent early, nor left
-/// `sending` and undecided for recovery to take for a hand-over.
+/// #1970 review: the device's claim applies only to a message due now,
+/// and takes an undecided one for the device in the same write, so a
+/// message moved meanwhile is never sent early, nor left `sending` and
+/// undecided for recovery to take for a hand-over.
 #[test]
-fn the_device_claim_applies_only_as_read_and_decides_it() -> R {
+fn the_device_claim_applies_only_when_due_and_decides_it() -> R {
     let store = Store::open_in_memory()?;
     let ann = account(&store, "ann@example.org")?;
     let id = scheduled(&store, ann, 1)?;
     assert!(store.reschedule_outbox(id, AT + 60)?);
-    assert!(!store.claim_outbox_as_read(id, AT)?, "moved after the read");
+    assert!(!store.claim_due_outbox(id, AT)?, "moved after the read");
     let m = row(&store, id)?;
     assert_eq!(
         (m.state, m.schedule_mode),
         (OutboxState::Queued, ScheduleMode::Pending)
     );
-    assert!(store.claim_outbox_as_read(id, AT + 60)?);
+    assert!(store.claim_due_outbox(id, AT + 60)?);
     let m = row(&store, id)?;
     assert_eq!(
         (m.state, m.schedule_mode),
         (OutboxState::Sending, ScheduleMode::Device)
     );
-    assert!(!store.claim_outbox_as_read(id, AT + 60)?, "claimed once");
+    assert!(!store.claim_due_outbox(id, AT + 60)?, "claimed once");
     // A message that isn't scheduled keeps its mode.
     let plain = scheduled(&store, ann, 2)?;
     store.set_schedule_mode(plain, ScheduleMode::None)?;
-    assert!(store.claim_outbox_as_read(plain, AT)?);
+    assert!(store.claim_due_outbox(plain, AT)?);
     assert_eq!(row(&store, plain)?.schedule_mode, ScheduleMode::None);
+    Ok(())
+}
+
+/// #1970 self-review: deciding who sends a message, or queueing a
+/// hand-over again after a sign-out, leaves no error from before.
+#[test]
+fn deciding_or_requeueing_clears_the_last_error() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let id = scheduled(&store, ann, 1)?;
+    assert!(store.claim_scheduled(id, AT)?);
+    assert!(store.requeue_hold(id, AT, "network")?);
+    assert!(store.decide_schedule_mode(id, AT, ScheduleMode::Server)?);
+    assert_eq!(row(&store, id)?.last_error, None);
+    let other = scheduled(&store, ann, 2)?;
+    assert!(store.claim_scheduled(other, AT)?);
+    assert!(store.requeue_hold(other, AT, "network")?);
+    assert!(store.claim_scheduled(other, AT)?);
+    assert!(store.requeue_interrupted(other, AT)?);
+    assert_eq!(row(&store, other)?.last_error, None);
     Ok(())
 }

@@ -546,7 +546,8 @@ impl Store {
         mode: ScheduleMode,
     ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "UPDATE outbox SET schedule_mode = ?3 WHERE id = ?1 AND state = 'queued' \
+            "UPDATE outbox SET schedule_mode = ?3, last_error = NULL WHERE id = ?1 \
+             AND state = 'queued' \
              AND schedule_mode = 'pending' AND not_before = ?2",
             params![id.0, not_before, mode.as_str()],
         )?;
@@ -743,18 +744,18 @@ impl Store {
     }
 
     /// The device's claim (#1970 review): claims a queued message for
-    /// sending only as the pass read it (the same `not_before`), and takes
-    /// one still undecided for the device in the same write. False if it
-    /// isn't queued, or was moved since: don't send it then. So a message
-    /// moved to a later time is never sent early, and a row left `sending`
-    /// and undecided is only ever a hand-over to the server
-    /// ([`Store::claim_scheduled`]).
-    pub fn claim_outbox_as_read(&self, id: OutboxId, not_before: i64) -> Result<bool, StoreError> {
+    /// sending only while it is due at `now` (its time and its next try
+    /// both reached), and takes one still undecided for the device in the
+    /// same write. False if it isn't queued or due, for example moved to a
+    /// later time since the pass read it: don't send it then. So a message
+    /// is never sent early, and a row left `sending` and undecided is only
+    /// ever a hand-over to the server ([`Store::claim_scheduled`]).
+    pub fn claim_due_outbox(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE outbox SET state = 'sending', schedule_mode = CASE schedule_mode \
              WHEN 'pending' THEN 'device' ELSE schedule_mode END \
-             WHERE id = ?1 AND state = 'queued' AND not_before = ?2",
-            params![id.0, not_before],
+             WHERE id = ?1 AND state = 'queued' AND not_before <= ?2 AND next_attempt_at <= ?2",
+            params![id.0, now],
         )?;
         Ok(n > 0)
     }
@@ -843,15 +844,16 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Queues a message in `sending` again, due at `now`. Only for the
+    /// Queues a message in `sending` again, due at `now`, with no error
+    /// left from before (#1970 self-review). Only for the
     /// sender's own code (#1360): start-up recovery of a message a stopped
     /// app left in `sending`, and a scheduled message this pass claimed
     /// that the server couldn't hold. Never for a user action, which can't
     /// know whether a send is running. Returns whether it was sending.
     pub fn requeue_interrupted(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2 \
-             WHERE id = ?1 AND state = 'sending'",
+            "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2, \
+             last_error = NULL WHERE id = ?1 AND state = 'sending'",
             params![id.0, now],
         )?;
         Ok(n > 0)

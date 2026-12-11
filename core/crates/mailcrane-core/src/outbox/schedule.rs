@@ -70,7 +70,9 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 ///   locked, a database hiccup) leaves them undecided, to ask again next
 ///   pass. A hand-over that fails that way is asked once more; a second
 ///   such failure gives it to the device (#1940: a lost reply after DATA
-///   may mean the server has it, so it is sent again at most once more).
+///   may mean the server has it: the server may get it twice that way,
+///   and the device sends it at its time, 3 copies at most, the bound the
+///   spec accepts).
 /// - A permanent problem gives them to the device, whose send at the time
 ///   reports it.
 /// - Every write applies only to the message as it was read: one moved,
