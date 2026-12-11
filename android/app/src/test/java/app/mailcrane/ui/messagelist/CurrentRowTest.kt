@@ -196,7 +196,6 @@ class CurrentRowTest {
                     title = "Plans",
                     messages = messages,
                     onBack = {},
-                    onOpenMessage = {},
                     openMessageIds = setOf(3),
                 )
             }

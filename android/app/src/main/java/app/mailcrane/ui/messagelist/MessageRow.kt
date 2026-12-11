@@ -490,7 +490,7 @@ internal var SemanticsPropertyReceiver.rowLines by RowLinesKey
 internal val CurrentBarWidth = 4.dp
 
 /** The bar on the start edge, full height: the right edge in a right-to-left layout. */
-private fun Modifier.currentBar(color: Color): Modifier =
+internal fun Modifier.currentBar(color: Color): Modifier =
     drawBehind {
         val width = CurrentBarWidth.toPx()
         val x = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f

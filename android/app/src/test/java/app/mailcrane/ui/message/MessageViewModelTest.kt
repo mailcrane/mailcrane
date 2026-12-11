@@ -1349,6 +1349,34 @@ class MessageViewModelTest {
         }
 
     /**
+     * #1612 QA: a conversation card scrolled away closes its images; back on screen, its new web view asks for them
+     * before the message is read again, and is refused. Once read, the page loads again (same HTML) and they're
+     * served. A card none was refused for keeps its page (#1612 self-review).
+     */
+    @Test
+    fun aCardBackOnScreenLoadsItsPageAgainForImagesRefusedWhileClosed() =
+        runTest {
+            val png = InlinePart("image/png", byteArrayOf(1))
+            val core = FakeMessageCore().apply { parts[ID] = mapOf("logo@example.org" to png) }
+            val vm = messageViewModel(core)
+            vm.onShown()
+            assertEquals(png, vm.inlinePart("logo@example.org"))
+
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            vm.onShown(keepShown = true)
+            assertEquals("nothing refused: the same page", 0, ready(vm).pageLoad)
+
+            vm.closeDecryptedAttachments(release = {}, delete = {})
+            assertNull(vm.inlinePart("logo@example.org"))
+            vm.onShown(keepShown = true)
+
+            assertEquals(1, ready(vm).pageLoad)
+            assertEquals(png, vm.inlinePart("logo@example.org"))
+            vm.onShown(keepShown = true)
+            assertEquals("loaded again once", 1, ready(vm).pageLoad)
+        }
+
+    /**
      * #1407 review: once the message is closed, a part left out for its size isn't read alone: for an OpenPGP message
      * that would decrypt it again and keep it open with no view showing it (#1514).
      */
