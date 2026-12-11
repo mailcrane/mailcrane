@@ -154,6 +154,9 @@ class SettingsRegistryTest {
         }
         assertEquals(SettingsScreenId.Top, settingsScreenIdSaver.restore("InboxAndReading"))
         assertEquals(SettingsScreenId.Advanced, SettingsScreenId.PushWakeUps.parent)
+        // #2024: the trusted picture senders' page Back returns to Privacy & security, where it opened.
+        assertEquals(SettingsScreenId.PrivacyAndSecurity, SettingsScreenId.TrustedImages.parent)
+        assertEquals(SettingsScreenId.PrivacyAndSecurity, settingsBack(SettingsScreenId.TrustedImages))
         assertEquals(SettingsScreenId.Top, SettingsScreenId.Advanced.parent)
         assertEquals(null, SettingsScreenId.Top.parent)
     }
