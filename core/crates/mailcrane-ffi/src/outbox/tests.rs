@@ -742,7 +742,10 @@ async fn a_held_send_keeps_the_sender_looping() {
         outbox::HOLD_RECHECK_SECS
     );
     assert_eq!(stored(&s, held.0).state, OutboxState::Sending);
-    assert!(s.smtp.sent().await.is_empty(), "the held message isn't sent");
+    assert!(
+        s.smtp.sent().await.is_empty(),
+        "the held message isn't sent"
+    );
 
     // Queued mail due sooner: its time comes first.
     let queued = enqueue_draft(&s.db_path, draft(&s, "Soon")).expect("queued");

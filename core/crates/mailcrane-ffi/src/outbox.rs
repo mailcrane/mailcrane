@@ -25,7 +25,9 @@ static IN_FLIGHT: Mutex<BTreeSet<(String, i64)>> = Mutex::new(BTreeSet::new());
 
 fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeSet<(String, i64)>> {
     // A panic while it was held leaves the set itself whole.
-    IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether this process is sending message `id` of the database `scope`
@@ -489,7 +491,7 @@ fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailu
 fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure> {
     let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
     let scope = store.cache_scope();
-    let pending = outbox::status(&store, account, now(), &|id| is_in_flight(&scope, id))
+    let pending = outbox::status(&store, account, now(), &|id| is_in_flight(scope, id))
         .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {
         remaining: u32::try_from(pending.remaining).unwrap_or(u32::MAX),
@@ -724,8 +726,7 @@ impl SyncEngine {
         let found = self.with_session(account, |store, session, _listener| {
             Box::pin(async move {
                 let in_flight = |id| is_in_flight(&scope, id);
-                outbox::recover_interrupted_except(store, session, account, now(), &in_flight)
-                    .await
+                outbox::recover_interrupted_except(store, session, account, now(), &in_flight).await
             })
         })?;
         Ok(u32::try_from(found).unwrap_or(u32::MAX))

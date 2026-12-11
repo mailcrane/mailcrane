@@ -710,7 +710,8 @@ async fn try_recover_except(
             .expect("connects");
     let listed = session.list_folders().await.expect("list");
     save_folders(&s.store, s.account, &listed).expect("save");
-    let result = recover_interrupted_except(&s.store, &mut session, s.account, now, in_flight).await;
+    let result =
+        recover_interrupted_except(&s.store, &mut session, s.account, now, in_flight).await;
     session.logout().await;
     result
 }
@@ -858,7 +859,7 @@ async fn a_refused_search_or_select_sends_it_again_but_a_dropped_select_holds_it
     ] {
         let s = setup(&[]).await;
         let (id, due) = interrupted(&s, "Crash");
-        let imap = imap_with_sent_as(&[], &[], &[fault.clone()]).await;
+        let imap = imap_with_sent_as(&[], &[], std::slice::from_ref(&fault)).await;
         let result = try_recover(&s, &imap, due + 100).await;
         if requeued {
             assert_eq!(result.expect("recover"), 0, "{fault:?}");
