@@ -53,6 +53,7 @@ class OutboxWorkerTest {
         val saved = mutableListOf<Long>()
         var next: () -> Long? = { null }
         var ownAt: Long? = null
+        var attempt = 0
         val woken = mutableListOf<Long>()
 
         suspend fun run() =
@@ -66,6 +67,7 @@ class OutboxWorkerTest {
                 nextCopyAt = { next() },
                 wakeAt = { woken += it },
                 ownAt = ownAt,
+                attempt = attempt,
                 send = { account ->
                     sent += account
                     val before = queued
@@ -226,13 +228,65 @@ class OutboxWorkerTest {
         assertEquals(listOf(700L), woken)
     }
 
-    /** #1974 review: a [OutboxWorker.scheduleAt] run carries its time as a tag, for [outboxWork]'s `ownAt`. */
+    /**
+     * #1974 review: a [OutboxWorker.scheduleCopyAt] run carries its time as a tag, for [outboxWork]'s `ownAt`, under
+     * its own name; a scheduled message's run at the same second is a separate request with no such tag.
+     */
     @Test
-    fun aRunAtATimeIsTaggedWithIt() {
+    fun aCopyWakeIsTaggedWithItsTimeApartFromAScheduledSend() {
         val at = 4_102_444_900L
+        OutboxWorker.scheduleCopyAt(context, at)
         OutboxWorker.scheduleAt(context, at)
-        assertEquals(true, infos("outbox-at-$at").single().tags.contains("outbox-at:$at"))
+        assertEquals(true, infos("outbox-copy-at-$at").single().tags.contains("outbox-copy-at:$at"))
+        assertEquals(false, infos("outbox-at-$at").single().tags.any { it.startsWith("outbox-copy-at:") })
     }
+
+    /**
+     * #1974 review: a copy wake whose save couldn't reach the server (replayActionsNow reports it to no one, and
+     * nothing defers the copy) finds the copy still due, so it retries, up to [COPY_RUN_RETRIES] attempts.
+     */
+    @Test
+    fun aCopyWakeWhoseSaveCantConnectRetriesForAWhile() =
+        runBlocking {
+            val fake =
+                Fake(emptyList()).apply {
+                    copies = { listOf(1L) }
+                    ownAt = 500L
+                }
+            assertEquals(retry, fake.run())
+            fake.attempt = COPY_RUN_RETRIES - 1
+            assertEquals(retry, fake.run())
+            fake.attempt = COPY_RUN_RETRIES
+            assertEquals(success, fake.run())
+            // A run not started for a copy leaves it to the next sync or send.
+            val other = Fake(emptyList()).apply { copies = { listOf(1L) } }
+            assertEquals(success, other.run())
+        }
+
+    /** #1974 review: a copy wake whose save saved (or deferred) the copy succeeds and wakes at the next one. */
+    @Test
+    fun aCopyWakeWhoseSaveWorkedSucceeds() =
+        runBlocking {
+            val fake = Fake(emptyList()).apply { ownAt = 500L }
+            fake.copies = { if (fake.saved.isEmpty()) listOf(1L) else emptyList() }
+            fake.next = { 800L }
+            assertEquals(success, fake.run())
+            assertEquals(listOf(1L), fake.saved)
+            assertEquals(listOf(800L), fake.woken)
+        }
+
+    /**
+     * #1974 review: a copy wake reports only its copy's result; mail still queued (here one scheduled for next week)
+     * is sent but its retry is left to the outbox requests, so copy wakes never back off beside them.
+     */
+    @Test
+    fun aCopyWakeLeavesQueuedMailToTheOutboxRequests() =
+        runBlocking {
+            val fake = Fake(listOf(1L)).apply { ownAt = 500L }
+            fake.onSend = { 1u }
+            assertEquals(success, fake.run())
+            assertEquals(listOf(1L), fake.sent)
+        }
 
     /** #1974: copies that can't be read, or a save that fails, leave them for the next sync; nothing is left to send. */
     @Test
@@ -263,8 +317,8 @@ class OutboxWorkerTest {
     fun aCopyDueLaterGetsOneRunAtItsTime() {
         val at = 4_102_444_800L
         val status = OutboxStatus(0u, 0u, null, at)
-        repeat(2) { scheduleCopySave(status) { OutboxWorker.scheduleAt(context, it) } }
-        assertEquals(1, infos("outbox-at-$at").size)
+        repeat(2) { scheduleCopySave(status) { OutboxWorker.scheduleCopyAt(context, it) } }
+        assertEquals(1, infos("outbox-copy-at-$at").size)
         var called = false
         scheduleCopySave(OutboxStatus(0u, 0u, null, null)) { called = true }
         scheduleCopySave(null) { called = true }

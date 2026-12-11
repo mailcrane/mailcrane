@@ -229,7 +229,7 @@ class OutboxSender
                         } catch (_: SyncFailure) {
                             null
                         }
-                    scheduleCopySave(status) { OutboxWorker.scheduleAt(context, it) }
+                    scheduleCopySave(status) { OutboxWorker.scheduleCopyAt(context, it) }
                     when (afterPass(status, savedWhileHeld)) {
                         AfterPass.SAVE_AND_STOP -> {
                             saveAndWake(accountId)
@@ -256,7 +256,7 @@ class OutboxSender
             try {
                 saveSentCopies(mailbox.get(), accountId)
             } finally {
-                wakeForNextCopy({ nextSentCopyAt(dbPath) }) { OutboxWorker.scheduleAt(context, it) }
+                wakeForNextCopy({ nextSentCopyAt(dbPath) }) { OutboxWorker.scheduleCopyAt(context, it) }
             }
         }
 
