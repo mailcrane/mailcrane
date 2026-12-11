@@ -294,28 +294,90 @@ fn with_no_row_in_snoozed_the_snooze_still_ends_with_its_notice() -> R {
 }
 
 /// #1918 tricky input: the user already queued a move of the Snoozed copy
-/// during the snooze: no second move is queued.
+/// during the snooze: no second move is queued, and the user's move is
+/// neither listed in Work early nor locked. The snooze waits, `to_wake`
+/// with no notice, until that move lands or is undone (#1840 review):
+/// undone, the next wake moves it back to the Inbox.
 #[test]
 fn a_move_already_queued_on_the_snoozed_copy_is_not_doubled() -> R {
     let f = fixture(Kind::Jmap, true)?;
+    let inbox = f.inbox.ok_or("inbox")?;
     let m = row(&f.store, f.snoozed, 7, true)?;
     snooze_in_snoozed(&f, m, None)?;
+    let message = [OpMessage {
+        message_id: m,
+        uid: 7,
+    }];
     f.store
         .queue_op(
             f.account,
             OpKind::Move,
             f.snoozed,
             Some(f.work),
-            &[OpMessage {
-                message_id: m,
-                uid: 7,
-            }],
+            &message,
             WAKE - 60,
         )?
         .ok_or("queued")?;
-    f.store.take_due_snoozes(WAKE)?;
-    assert_eq!(snoozes(&f)?, 0);
+    let due = f.store.take_due_snoozes(WAKE)?;
+    assert_eq!(
+        (due[0].hidden_in, due[0].shown_in, due[0].back_in),
+        (None, None, None)
+    );
+    let s = f
+        .store
+        .get_snooze(f.account, HEADER)?
+        .ok_or("snooze kept")?;
+    assert_eq!((s.state, s.step), (SnoozeState::ToWake, 0));
+    assert_eq!(notices(&f)?, 0, "the user's move replaced the wake");
     assert_eq!(ops(&f)?, [(OpKind::Move, f.snoozed, Some(f.work))]);
+    assert!(f.store.list_messages(f.work, 10, 0)?.is_empty());
+    assert!(f.store.list_messages(inbox, 10, 0)?.is_empty());
+    // Not taken again, nor reported due, while the move is queued.
+    assert!(f.store.take_due_snoozes(WAKE + 60)?.is_empty());
+    assert_eq!(f.store.next_snooze_wake(WAKE + 60)?, None);
+
+    assert_eq!(f.store.cancel_queued(m)?, Some(f.snoozed));
+    assert_eq!(f.store.next_snooze_wake(WAKE + 120)?, Some(WAKE + 120));
+    assert_eq!(f.store.take_due_snoozes(WAKE + 120)?.len(), 1);
+    assert_eq!(snoozes(&f)?, 0);
+    assert_eq!(
+        ops(&f)?,
+        [
+            (OpKind::MarkUnread, f.snoozed, None),
+            (OpKind::Move, f.snoozed, Some(inbox)),
+        ]
+    );
+    Ok(())
+}
+
+/// #1840 review: a move queued out of Snoozed to Trash, with no snooze left
+/// (a message a wake or unsnooze moved back already shows this way), is
+/// listed by Trash until it lands, but its thread leaves it out, as it
+/// leaves out every message in Trash.
+#[test]
+fn a_move_out_of_snoozed_to_trash_leaves_its_thread() -> R {
+    let f = fixture(Kind::Jmap, true)?;
+    let trash = folder(&f.store, f.account, "Trash", Some(FolderRole::Trash))?;
+    let thread = f.store.create_thread(f.account, "Lunch", WAKE)?;
+    let m = row(&f.store, f.snoozed, 7, true)?;
+    sql(&f)?.execute("UPDATE messages SET thread_id = ?1", [thread.0])?;
+    assert_eq!(ids(&f.store.thread_messages(thread)?), [m]);
+    let message = [OpMessage {
+        message_id: m,
+        uid: 7,
+    }];
+    f.store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.snoozed,
+            Some(trash),
+            &message,
+            WAKE,
+        )?
+        .ok_or("queued")?;
+    assert_eq!(ids(&f.store.list_messages(trash, 10, 0)?), [m]);
+    assert!(f.store.thread_messages(thread)?.is_empty());
     Ok(())
 }
 
@@ -389,6 +451,11 @@ fn a_to_wake_row_left_by_an_older_version_is_finished() -> R {
         "UPDATE snoozes SET state = 'to_wake', step = 0, wake_at = 1795600000; \
          UPDATE messages SET hidden = 1;",
     )?;
+    assert_eq!(
+        f.store.next_snooze_wake(WAKE - 86_400)?,
+        Some(WAKE - 86_400),
+        "due at once, so the background wake takes it"
+    );
     let due = f.store.take_due_snoozes(WAKE - 86_400)?;
     assert_eq!(due.len(), 1);
     assert_eq!(snoozes(&f)?, 0);
@@ -499,10 +566,75 @@ fn snoozed_again_after_the_wake_and_the_account_deleted() -> R {
     assert!(matches!(again, Snoozing::Done(_)), "{again:?}");
     let s = f.store.get_snooze(f.account, HEADER)?.ok_or("snooze")?;
     assert_eq!(s.state, SnoozeState::ToSnooze);
+    // Snoozed again from the Inbox listing: the move back is undone, so it
+    // stays in Snoozed, shown (#1840 review).
+    assert_eq!(ops(&f)?, [(OpKind::MarkUnread, f.snoozed, None)]);
+    assert!(!hidden(&f, m)?);
+    assert!(f
+        .store
+        .list_messages(f.inbox.ok_or("inbox")?, 10, 0)?
+        .is_empty());
+    assert_eq!(ids(&f.store.list_messages(f.snoozed, 10, 0)?), [m]);
 
     assert!(f.store.delete_account(f.account)?);
     let left: i64 = sql(&f)?.query_row("SELECT count(*) FROM pending_ops", [], |r| r.get(0))?;
     assert_eq!(left, 0);
     assert!(f.store.take_due_snoozes(WAKE + 90_000)?.is_empty());
+    Ok(())
+}
+
+/// #1840 review: snoozed again from the Inbox listing after the replay has
+/// tried the move back, which can't be undone any more: refused as waking,
+/// nothing changed.
+#[test]
+fn snoozed_again_once_the_move_back_was_tried_is_refused() -> R {
+    let f = fixture(Kind::Jmap, true)?;
+    let m = row(&f.store, f.snoozed, 7, true)?;
+    snooze_in_snoozed(&f, m, None)?;
+    f.store.take_due_snoozes(WAKE)?;
+    sql(&f)?.execute(
+        "UPDATE pending_ops SET attempts = 1 WHERE kind = 'move'",
+        [],
+    )?;
+    let again = f.store.snooze_messages(&[NewSnooze {
+        account_id: f.account,
+        message_id_header: HEADER.into(),
+        original_folder_id: None,
+        hide_message: None,
+        snapshot_from: Some(m),
+        wake_at: WAKE + 86_400,
+    }])?;
+    assert_eq!(again, Snoozing::Waking);
+    assert_eq!(snoozes(&f)?, 0);
+    assert!(hidden(&f, m)?);
+    assert_eq!(ops(&f)?.len(), 2);
+    Ok(())
+}
+
+/// #1840 review: a JMAP message snoozed from the Inbox (its copy there
+/// hidden) that also has a copy in Snoozed comes back once: its Inbox copy
+/// is shown and the Snoozed copy stays where it is, not moved in as well.
+#[test]
+fn a_shown_copy_is_not_doubled_by_a_move_back() -> R {
+    let f = fixture(Kind::Jmap, true)?;
+    let inbox = f.inbox.ok_or("inbox")?;
+    let local = row(&f.store, inbox, 3, true)?;
+    let in_snoozed = row(&f.store, f.snoozed, 7, true)?;
+    f.store
+        .snooze_message(&NewSnooze {
+            account_id: f.account,
+            message_id_header: HEADER.into(),
+            original_folder_id: Some(inbox),
+            hide_message: Some(local),
+            snapshot_from: Some(local),
+            wake_at: WAKE,
+        })?
+        .ok_or("snooze refused")?;
+    let due = f.store.take_due_snoozes(WAKE)?;
+    assert_eq!((due[0].shown_in, due[0].back_in), (Some(inbox), None));
+    assert!(ops(&f)?.is_empty());
+    assert_eq!(ids(&f.store.list_messages(inbox, 10, 0)?), [local]);
+    assert_eq!(ids(&f.store.list_messages(f.snoozed, 10, 0)?), [in_snoozed]);
+    assert_eq!(snoozes(&f)?, 0);
     Ok(())
 }

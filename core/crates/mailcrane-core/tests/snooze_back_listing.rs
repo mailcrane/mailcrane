@@ -174,6 +174,12 @@ fn jmap_in_snoozed(store: &Store) -> (AccountId, FolderId, FolderId, MessageId) 
             "https://jmap.example.org/session",
         )
         .expect("account");
+    in_snoozed(store, account)
+}
+
+/// An Inbox and a Snoozed folder for `account`, and a read message in
+/// Snoozed carrying a wake keyword: (account, Inbox, Snoozed, message).
+fn in_snoozed(store: &Store, account: AccountId) -> (AccountId, FolderId, FolderId, MessageId) {
     let mut ids = Vec::new();
     for (name, role) in [("Inbox", Some(FolderRole::Inbox)), ("Snoozed", None)] {
         ids.push(
@@ -281,4 +287,50 @@ fn a_jmap_wake_from_snoozed_is_finished_on_the_device() {
     assert!(store.list_snoozes(None).expect("list").is_empty());
     assert_eq!(store.accounts_with_server_work().expect("work"), [account]);
     assert_eq!(visible(&store, inbox), [(message, false)]);
+}
+
+/// #1840 review: the woken message, listed by the Inbox until its move back,
+/// snoozed again from there. The move back is undone, so it stays in
+/// Snoozed, shown, and leaves the Inbox; both folders are told.
+#[test]
+fn a_jmap_message_snoozed_again_after_its_wake_stays_in_snoozed() {
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox, snoozed, message) = jmap_in_snoozed(&store);
+    snooze(&store, &[message], WAKE, &Changed::default()).expect("snooze");
+    wake_due(&store, WAKE, &Changed::default()).expect("wake");
+    assert_eq!(visible(&store, inbox), [(message, false)]);
+
+    let changed = Changed::default();
+    snooze(&store, &[message], WAKE + 86_400, &changed).expect("snooze again");
+    let mut expected = vec![inbox, snoozed];
+    expected.sort();
+    assert_eq!(changed.take(), expected);
+    assert!(visible(&store, inbox).is_empty());
+    assert_eq!(visible(&store, snoozed), [(message, false)]);
+    let ops: Vec<OpKind> = store
+        .pending_ops(account)
+        .expect("ops")
+        .into_iter()
+        .map(|o| o.kind)
+        .collect();
+    assert_eq!(ops, [OpKind::MarkUnread], "the move back is undone");
+    let left = store.list_snoozes(None).expect("list");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].wake_at, WAKE + 86_400);
+}
+
+/// #1840 review (found while there): on IMAP, a message snoozed from Snoozed
+/// and unsnoozed before the snooze reached the server has no move back to
+/// wait for, so it stays shown in Snoozed rather than hidden for good.
+#[test]
+fn an_imap_unsnooze_before_the_server_saw_the_snooze_leaves_it_shown() {
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&new_account("i@example.org"))
+        .expect("account");
+    let (_, _, snoozed, message) = in_snoozed(&store, account);
+    snooze(&store, &[message], WAKE, &Changed::default()).expect("snooze");
+    unsnooze(&store, &[message], NOW, &Changed::default()).expect("unsnooze");
+    assert!(store.list_snoozes(None).expect("list").is_empty());
+    assert_eq!(visible(&store, snoozed), [(message, true)]);
 }

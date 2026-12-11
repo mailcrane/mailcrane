@@ -366,7 +366,11 @@ impl Store {
                  WHERE m.thread_id = ?1 AND m.deleted = 0 \
                  AND (m.hidden = 0 OR m.id IN (SELECT id FROM ({woken}))) \
                  AND COALESCE(f.role, '') NOT IN ('trash', 'spam')",
-                woken = woken_rows("1", true),
+                woken = woken_rows(
+                    "w.dest IN (SELECT t.id FROM folders t \
+                     WHERE COALESCE(t.role, '') NOT IN ('trash', 'spam', 'junk'))",
+                    true
+                ),
             ),
             "ORDER BY m.date, m.id",
         );

@@ -83,6 +83,7 @@ pub fn snooze(
     listener: &dyn EventListener,
 ) -> Result<Vec<AccountId>, SnoozeError> {
     let mut plans = Vec::with_capacity(messages.len());
+    let mut listed: Vec<FolderId> = Vec::new();
     for id in messages {
         let header = store
             .get_message_header(*id)?
@@ -98,6 +99,14 @@ pub fn snooze(
             .ok_or(SnoozeError::UnknownMessage)?;
         let folders = store.list_folders(folder.details.account_id)?;
         let in_snoozed = crate::folder_match::is_snoozed(&folders, &folder);
+        // A woken message is listed by its destination until its move back
+        // lands, by its hidden row in Snoozed (#1840): snoozed again, it
+        // stays in Snoozed ([`Store::snooze_messages`]) and leaves that list.
+        if in_snoozed {
+            if let Some(dest) = store.woken_listed_in(*id)? {
+                listed.push(dest);
+            }
+        }
         plans.push((
             NewSnooze {
                 account_id: folder.details.account_id,
@@ -116,10 +125,12 @@ pub fn snooze(
     }
     let mut changed: Vec<FolderId> = Vec::new();
     let mut accounts: Vec<AccountId> = Vec::new();
-    for (plan, folder) in &plans {
+    for folder in plans.iter().map(|(_, f)| f).chain(&listed) {
         if !changed.contains(folder) {
             changed.push(*folder);
         }
+    }
+    for (plan, _) in &plans {
         if !accounts.contains(&plan.account_id) {
             accounts.push(plan.account_id);
         }
@@ -158,10 +169,16 @@ pub fn unsnooze(
             if !accounts.contains(&account) {
                 accounts.push(account);
             }
-            // With no snooze replay the queued move back hides it (#1918).
+            // Hidden from Snoozed while a server wake moves it back, which
+            // its destination lists it until (#1840). With no snooze replay
+            // the queued move back hides it (#1918); a snooze dropped before
+            // it reached the server leaves it where it is.
             let folders = store.list_folders(account)?;
             if crate::folder_match::is_snoozed(&folders, &folder)
                 && store.has_snooze_replay(account)?
+                && store
+                    .get_snooze(account, mid)?
+                    .is_some_and(|s| s.state == SnoozeState::ToWake)
             {
                 store.set_message_hidden(*id, true)?;
             }

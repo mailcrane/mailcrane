@@ -109,9 +109,9 @@ pub(crate) fn unread_moving_into(dest: &str) -> String {
 ///   Inbox), and it shows unread when the wake marks it so, unless the user
 ///   has read it since (a queued "mark read" of the row);
 /// - with `moves`, a row a queued move is taking out of Snoozed on an account
-///   with no snooze replay (JMAP, local-only: its wake queues one, #1918; a
-///   move the user queued there is listed the same way): the destination is
-///   the move's. Its unread count is already `unread_moving_into`'s, so counts
+///   with no snooze replay (JMAP, local-only: its wake or unsnooze queues
+///   one, #1918), with no snooze left (not a move the user queued while it
+///   was snoozed): the destination is the move's. Its unread count is already `unread_moving_into`'s, so counts
 ///   leave `moves` off.
 ///
 /// Never in Snoozed itself, never a `\Deleted` row, one row per snooze (the
@@ -153,7 +153,9 @@ pub(crate) fn woken_rows(dest: &str, moves: bool) -> String {
              JOIN messages m ON m.id = pm.message_id AND m.uid = pm.uid \
                AND m.folder_id = o.folder_id \
              JOIN folders f ON f.id = m.folder_id JOIN accounts a ON a.id = f.account_id \
-             WHERE o.kind = 'move' AND m.hidden = 1 AND m.deleted = 0 AND NOT ",
+             WHERE o.kind = 'move' AND m.hidden = 1 AND m.deleted = 0 \
+             AND NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.account_id = f.account_id \
+               AND z.message_id_header = m.message_id_header) AND NOT ",
             snooze_replay_sql!("a"),
             " AND ",
             snoozed_folder_sql!()

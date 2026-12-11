@@ -216,8 +216,10 @@ pub struct QueuedOps {
 /// locked: a move or delete of it is queued, the wake waits for it and then
 /// finds Snoozed empty (#459), so the user's action replaces the wake.
 /// On an account with no snooze replay (#1918), a copy in Snoozed that a
-/// queued move is taking out of it is locked: the destination lists it, and
-/// a second move of it would cross the first.
+/// queued move is taking out of it, with no snooze left (the move a wake or
+/// unsnooze queued, not one the user queued while it was snoozed), is
+/// locked: the destination lists it, and a second move of it would cross
+/// the first.
 fn waking_copy(
     conn: &rusqlite::Connection,
     message: MessageId,
@@ -238,7 +240,9 @@ fn waking_copy(
              JOIN accounts a ON a.id = f.account_id \
              JOIN pending_op_messages pm ON pm.message_id = msg.id AND pm.uid = msg.uid \
              JOIN pending_ops o ON o.id = pm.op_id AND o.folder_id = msg.folder_id \
-             WHERE msg.id = ?1 AND f.account_id = ?2 AND o.kind = 'move' AND NOT ",
+             WHERE msg.id = ?1 AND f.account_id = ?2 AND o.kind = 'move' \
+             AND NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.account_id = f.account_id \
+               AND z.message_id_header = msg.message_id_header) AND NOT ",
             snooze_replay_sql!("a"),
             " AND ",
             snoozed_folder_sql!(),
@@ -386,7 +390,10 @@ fn apply_and_queue_in_tx(
 }
 
 /// [`Store::cancel_queued`]'s work inside an open transaction.
-fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<FolderId>, StoreError> {
+pub(crate) fn cancel_in_tx(
+    tx: &Transaction<'_>,
+    message: MessageId,
+) -> Result<Option<FolderId>, StoreError> {
     // Only an action queued for the message the row holds now: row ids are
     // reused, so an older action may name an id that is another message
     // now (#503). Never an undelete: the store queued it, not the user

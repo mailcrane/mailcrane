@@ -178,6 +178,15 @@ fn a_woken_message_is_listed_unread_in_the_inbox_before_its_move_back() -> R {
     let inbox = f.store.list_messages(f.inbox, 10, 0)?;
     assert_eq!(ids(&inbox), [woken, other], "once, newest first");
     assert!(!inbox[0].details.flags.seen, "the wake marks it unread");
+    assert!(
+        !f.store
+            .get_message_header(woken)?
+            .ok_or("row")?
+            .details
+            .flags
+            .seen,
+        "the row itself, so reading it queues a mark read"
+    );
     assert_eq!(f.store.count_unread(f.inbox)?, 1);
     assert!(f.store.list_messages(f.snoozed, 10, 0)?.is_empty());
     assert_eq!(f.store.count_unread(f.snoozed)?, 0);
@@ -477,5 +486,7 @@ fn per_account_deleted_missing_and_snoozed_again() -> R {
     assert!(matches!(again, Snoozing::Done(_)), "{again:?}");
     assert!(f.store.list_messages(f.inbox, 10, 0)?.is_empty());
     assert_eq!(f.store.count_unified_unread()?, 0);
+    // Shown in Snoozed again, where it stays (#1840 review).
+    assert_eq!(ids(&f.store.list_messages(f.snoozed, 10, 0)?), [a_row]);
     Ok(())
 }
