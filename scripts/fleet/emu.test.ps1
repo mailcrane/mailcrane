@@ -44,16 +44,23 @@ elseif ($rest[0] -eq 'get-state') { if ($env:FAKE_STATE) { $env:FAKE_STATE } els
 elseif ($rest -join ' ' -eq 'shell getprop ro.kernel.qemu') { [Console]::Out.Write((Prop $env:FAKE_KERNEL '1') + "`r`n") }
 elseif ($rest -join ' ' -eq 'shell getprop ro.boot.qemu') { [Console]::Out.Write((Prop $env:FAKE_BOOT '') + "`r`n") }
 elseif ($rest[0] -eq 'install') {
+    # What it installs: the file's content at the moment adb reads it.
+    Write-FakeLog ("adb-content " + "$(Get-Content -Raw -LiteralPath $args[-1])".Trim())
     'Performing Streamed Install'
     if ($env:FAKE_INSTALL) { $env:FAKE_INSTALL } else { 'Success' }
     if ($env:FAKE_INSTALL_EXIT) { exit [int]$env:FAKE_INSTALL_EXIT }
 }
 exit 0
 '@)
-# aapt2: logs, prints FAKE_PKG and exits FAKE_AAPT2_EXIT.
+# aapt2: logs, prints FAKE_PKG and exits FAKE_AAPT2_EXIT. FAKE_SWAP: once it has answered, it writes
+# 'release' over that file (the APK path given to emu.ps1) and tries the same on the path it read.
 Set-Content -LiteralPath (Join-Path $dir 'aapt2.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
 Write-FakeLog ("aapt2 " + ($args -join ' '))
 if ($env:FAKE_PKG) { $env:FAKE_PKG }
+if ($env:FAKE_SWAP) {
+    [IO.File]::WriteAllText($env:FAKE_SWAP, 'release')
+    try { [IO.File]::WriteAllText($args[-1], 'release'); Write-FakeLog 'aapt2-swap-read-path ok' } catch { Write-FakeLog 'aapt2-swap-read-path refused' }
+}
 if ($env:FAKE_AAPT2_EXIT) { exit [int]$env:FAKE_AAPT2_EXIT }
 exit 0
 '@)
@@ -65,9 +72,11 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0$tool.
 exit /b %ERRORLEVEL%
 "@
 }
-# heavy.ps1: `cargo xtask dev-mail ...` logs to FAKE_HEAVY_LOG, listens on EMU_PORT and runs until its
-# caller (the keeper) is gone, as the real one stops its server; FAKE_HEAVY_FAIL=1 fails the build.
-# -Status lists the server while it runs, -Cancel stops it.
+# heavy.ps1: like the real one, a run first relaunches itself in a child powershell, and only that child
+# writes the server record, so -Status names the child's pid. `cargo xtask dev-mail ...` logs to
+# FAKE_HEAVY_LOG, listens on EMU_PORT and runs until its caller (the keeper) is gone, as the real one stops
+# its server; FAKE_HEAVY_FAIL=1 fails the build. FAKE_HEAVY_ORPHAN=1 leaves the port to a detached process
+# (its pid in orphan.pid) that outlives the run. -Status lists the server while it runs, -Cancel stops it.
 $serverPidFile = Join-Path $dir 'server.pid'
 Set-Content -LiteralPath (Join-Path $dir 'heavy.ps1') -Encoding utf8 -Value @'
 $pidFile = Join-Path $env:FAKE_DIR 'server.pid'
@@ -88,14 +97,29 @@ if ($args[0] -eq '-Cancel') {
     if ($s) { Stop-Process -Id $s.Id -Force }
     exit 0
 }
+$parent = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+if ($env:FAKE_HEAVY_PARENT -ne "$parent") {
+    $env:FAKE_HEAVY_PARENT = "$PID"
+    $env:FAKE_HEAVY_CALLER = "$parent"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @args
+    exit $LASTEXITCODE
+}
 [IO.File]::AppendAllText($env:FAKE_HEAVY_LOG, ("heavy " + ($args -join ' ') + " in " + (Get-Location).Path + "`r`n"))
 if ($env:FAKE_HEAVY_FAIL -eq '1') { 'error: could not compile'; exit 101 }
-$parent = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+$caller = [int]$env:FAKE_HEAVY_CALLER
+Set-Content -LiteralPath $pidFile -Value $PID
+if ($env:FAKE_HEAVY_ORPHAN -eq '1') {
+    $code = "`$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $($env:EMU_PORT)); `$l.Start(); while (`$true) { Start-Sleep 1 }"
+    $o = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-Command', $code) -WindowStyle Hidden -PassThru
+    Set-Content -LiteralPath (Join-Path $env:FAKE_DIR 'orphan.pid') -Value $o.Id
+    'heavy: built; running the server'
+    while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and (Get-Process -Id $caller -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
+    exit 0
+}
 $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU_PORT)
 $l.Start()
-Set-Content -LiteralPath $pidFile -Value $PID
 'heavy: built; running the server'
-while (Get-Process -Id $parent -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }
+while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and (Get-Process -Id $caller -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
 $l.Stop()
 '@
 
@@ -110,7 +134,15 @@ $apk = Join-Path $dir 'my app.apk'
 Set-Content -LiteralPath $apk -Value 'apk'
 $heavyLog = Join-Path $dir 'heavy-log.txt'
 [IO.File]::WriteAllText($heavyLog, '')
-$testPort = 20000 + ($PID % 20000)
+# A port the OS says is free now, not one picked from the pid that something may already hold.
+$probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$probe.Start()
+$testPort = $probe.LocalEndpoint.Port
+$probe.Stop()
+function Test-TestPort {
+    $c = New-Object Net.Sockets.TcpClient
+    try { $c.Connect('127.0.0.1', $testPort); return $true } catch { return $false } finally { $c.Close() }
+}
 
 function Set-TestEnv {
     $env:EMU_TEST = '1'
@@ -124,7 +156,7 @@ function Set-TestEnv {
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAVY_LOG = $heavyLog
     $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'EMU_DEV_MAIL_TOKEN') {
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_SWAP', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
 }
@@ -138,7 +170,20 @@ function Run([string[]] $ScriptArgs) {
     return [pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log = "$(Get-Content -LiteralPath $env:FAKE_LOG -Raw)" }
 }
 function Get-LogLines($Run) { return @("$($Run.Log)" -split "`r?`n" | Where-Object { $_ }) }
-$installArgs = "adb -s 127.0.0.1:5557 install -r $apk"
+# aapt2 and adb install read one private copy of the APK, never the path given twice (#1958 review).
+function Get-ReadPaths($Run) {
+    $lines = Get-LogLines $Run
+    $a = @($lines | Where-Object { $_ -like 'aapt2 dump packagename *' } | ForEach-Object { $_.Substring('aapt2 dump packagename '.Length) })
+    $i = @($lines | Where-Object { $_ -like 'adb -s * install -r *' } | ForEach-Object { $_ -replace '^adb -s \S+ install -r ', '' })
+    return [pscustomobject]@{ Aapt2 = $a; Install = $i }
+}
+function Test-PrivateCopy($Run, [string] $Leaf) {
+    $p = Get-ReadPaths $Run
+    if ($p.Aapt2.Count -ne 1 -or $p.Install.Count -ne 1 -or $p.Aapt2[0] -cne $p.Install[0]) { return $false }
+    $c = $p.Install[0]
+    return ((Split-Path -Leaf $c) -ceq $Leaf -and (Split-Path -Leaf (Split-Path -Parent $c)) -like 'emu-apk-*' -and -not (Test-Path -LiteralPath (Split-Path -Parent $c)))
+}
+$installPrefix = 'adb -s 127.0.0.1:5557 install -r '
 
 # ---- install
 Set-TestEnv
@@ -147,19 +192,31 @@ $r = Run @('install', '-Apk', $apk)
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'installed app\.mailcrane\.debug on 127\.0\.0\.1:5557') 'a debug APK on an emulator installs (exit 0)'
 CheckRun $r ($r.Out -match 'WARNING: EMU_TEST=1') 'the test overrides print a warning'
 $lines = Get-LogLines $r
-CheckRun $r ($lines[0] -eq "aapt2 dump packagename $apk") "aapt2 reads the package name first (got '$($lines[0])')"
+CheckRun $r ($lines[0] -like 'aapt2 dump packagename *') "aapt2 reads the package name first (got '$($lines[0])')"
+CheckRun $r (Test-PrivateCopy $r 'my app.apk') 'aapt2 and adb install read the same private copy, deleted afterwards'
 # 7. order: connect, get-state, the qemu check, then install
 $adb = @($lines | Where-Object { $_ -like 'adb *' })
-$expected = @('adb connect 127.0.0.1:5557', 'adb -s 127.0.0.1:5557 get-state', 'adb -s 127.0.0.1:5557 shell getprop ro.kernel.qemu', 'adb -s 127.0.0.1:5557 shell getprop ro.boot.qemu', $installArgs)
+$copy = @((Get-ReadPaths $r).Install)[0]
+$expected = @('adb connect 127.0.0.1:5557', 'adb -s 127.0.0.1:5557 get-state', 'adb -s 127.0.0.1:5557 shell getprop ro.kernel.qemu', 'adb -s 127.0.0.1:5557 shell getprop ro.boot.qemu', "$installPrefix$copy")
 CheckRun $r (($adb -join '|') -ceq ($expected -join '|')) "adb: connect, get-state, the qemu check, then install (got $($adb -join ' | '))"
 # 8. exactly -r and the path, as one argument with its space; every call but connect is -s <serial>
-CheckRun $r (@($adb | Where-Object { $_ -like '*install*' }).Count -eq 1 -and $adb[-1] -ceq $installArgs) 'install gets exactly -r and the path'
+CheckRun $r (@($adb | Where-Object { $_ -like '*install*' }).Count -eq 1 -and $adb[-1] -ceq "$installPrefix$copy" -and $r.Log -match 'adb-content apk') 'install gets exactly -r and the path, and installs the checked content'
 CheckRun $r (@($adb | Where-Object { $_ -ne 'adb connect 127.0.0.1:5557' -and $_ -notlike 'adb -s 127.0.0.1:5557 *' }).Count -eq 0) 'every other adb call is -s <serial>'
 # The path as given on the command line: relative works too.
 Push-Location $dir
 $r = Run @('install', 'my app.apk')
 Pop-Location
-CheckRun $r ($r.Code -eq 0 -and (Get-LogLines $r)[-1] -ceq $installArgs) 'a relative APK path, given positionally, is installed by its full path'
+CheckRun $r ($r.Code -eq 0 -and (Test-PrivateCopy $r 'my app.apk') -and $r.Out -match [regex]::Escape("from $apk")) 'a relative APK path, given positionally, is installed by its full path'
+
+# The file swapped after aapt2 read it: what gets installed is still what aapt2 checked.
+$swap = Join-Path $dir 'swap.apk'
+Set-Content -LiteralPath $swap -Value 'debug'
+$env:FAKE_SWAP = $swap
+$r = Run @('install', '-Apk', $swap)
+Remove-Item Env:\FAKE_SWAP
+CheckRun $r ((Get-Content -Raw -LiteralPath $swap).Trim() -eq 'release') 'the fake aapt2 swapped the APK after answering'
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb-content debug' -and -not ($r.Log -match 'adb-content release')) 'a file swapped after the app-id check is not what gets installed'
+CheckRun $r ($r.Log -match 'aapt2-swap-read-path refused' -and (Test-PrivateCopy $r 'swap.apk')) 'the private copy is held read-only until the install ends, then deleted'
 
 # 1. a phone: no qemu property
 $env:FAKE_KERNEL = 'EMPTY'
@@ -318,6 +375,35 @@ Check ($hl.Count -eq 1 -and @(Get-Keepers).Count -eq 1 -and @($racers | Where-Ob
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'and one stop stops it'
 
+# A stop while a start is still going: it waits for the start, then stops what it started; never "isn't
+# running" with dev-mail coming up after it. The keeper waits 3 s before it reads start's token record.
+[IO.File]::WriteAllText($heavyLog, '')
+$env:EMU_KEEPER_DELAY_MS = '3000'
+$starter = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir 'start-during-stop.txt')
+$null = $starter.Handle
+for ($i = 0; $i -lt 200 -and -not (Read-StateFile).token; $i++) { Start-Sleep -Milliseconds 50 }
+$tokenSeen = [bool](Read-StateFile).token
+$r = Run @('dev-mail', 'stop')
+$starter.WaitForExit()
+Remove-Item Env:\EMU_KEEPER_DELAY_MS
+Start-Sleep -Milliseconds 500
+Check $tokenSeen 'the stop below ran while start had only written its token'
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped' -and -not ($r.Out -match "isn't running")) 'a stop during a start waits for it and stops it'
+Check (@(Get-Keepers).Count -eq 0 -and -not (Read-StateFile) -and -not (Test-TestPort)) "after that stop: no keeper, no record, port closed (keepers: $(@(Get-Keepers).Count))"
+
+# The port still open after the keeper and its heavy run are stopped: exit 1, and the record is kept.
+[IO.File]::WriteAllText($heavyLog, '')
+$env:FAKE_HEAVY_ORPHAN = '1'
+$r = Run @('dev-mail', 'start')
+$orphanFile = Join-Path $dir 'orphan.pid'
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still listens' -and (Read-StateFile).heavyPid) 'a stop that leaves the port open exits 1 and keeps the record'
+if (Test-Path -LiteralPath $orphanFile) { Stop-Process -Id ([int](Get-Content $orphanFile)) -Force -ErrorAction SilentlyContinue; Remove-Item -Force $orphanFile }
+Remove-Item Env:\FAKE_HEAVY_ORPHAN
+Start-Sleep -Milliseconds 300
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and -not (Read-StateFile)) 'once the port is closed, the next stop clears the record'
+
 # The keeper killed by hand: status says so; the next start starts a new one.
 [IO.File]::WriteAllText($heavyLog, '')
 $r = Run @('dev-mail', 'start')
@@ -374,6 +460,8 @@ CheckRun $r ($r.Code -ne 0 -and -not $r.Log) 'there is no -Serial parameter'
 
 # Clean up anything left running.
 foreach ($k in Get-Keepers) { Stop-Process -Id $k.ProcessId -Force -ErrorAction SilentlyContinue }
+$orphanFile = Join-Path $dir 'orphan.pid'
+if (Test-Path -LiteralPath $orphanFile) { Stop-Process -Id ([int](Get-Content $orphanFile)) -Force -ErrorAction SilentlyContinue }
 if (Test-Path -LiteralPath $serverPidFile) { Stop-Process -Id ([int](Get-Content $serverPidFile)) -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 300
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue

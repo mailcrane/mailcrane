@@ -37,7 +37,8 @@ function Test-DeviceState([string] $Serial) {
 function Read-EmulatorConfig([string] $Path) {
     if (-not (Test-Path -LiteralPath $Path)) { Exit-Refused "no emulator config at $Path." }
     $cfg = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    return @($cfg.emulators | Where-Object { $_.enabled -ne $false })
+    # Without an emulators array, Windows PowerShell pipes one $null through: dropped, so the list is empty.
+    return @($cfg.emulators | Where-Object { $null -ne $_ -and $_.enabled -ne $false })
 }
 # A port from 1024 to 65535, an even console port for a local one, a plain host name: or the run stops.
 function Assert-EmulatorEntry($Emus) {

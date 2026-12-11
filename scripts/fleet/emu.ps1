@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-The one way a seat installs a debug APK on the QA emulator or runs dev-mail (#1950, rule 140): only on an
+The one way a seat installs a debug APK on the QA emulator or runs dev-mail (#1950): only on an
 emulator named in qa-emulators.json that says it is one, and only the app id app.mailcrane.debug.
 
 .DESCRIPTION
@@ -24,7 +24,9 @@ install:
   app.mailcrane, any other id, an aapt2 error or no aapt2 at all: refused, before the device check).
   aapt2 is the newest build-tools/*/aapt2 under ANDROID_HOME, ANDROID_SDK_ROOT or
   %LOCALAPPDATA%\Android\Sdk, in that order.
-- Then `adb -s <serial> install -r <apk>`, no other flag. Success needs exit 0 and a `Success` line.
+- The APK is first copied to a private temp folder and held open read-only: aapt2 and the install both
+  read that copy, so a file swapped after the check is never what gets installed. Deleted afterwards.
+- Then `adb -s <serial> install -r <copy>`, no other flag. Success needs exit 0 and a `Success` line.
 - Never uninstall or pm: a signature mismatch is reported, and QA clears it by hand.
 
 dev-mail:
@@ -35,12 +37,15 @@ dev-mail:
   (the main checkout's). start waits up to 10 minutes (a cold build) for port 1993, then prints the ports.
   A recorded keeper still alive: "already running" once the port listens, nothing new. Port 1993 taken by
   something else: exit 1. Two starts at once: the second waits for the first (a mutex), then finds its keeper.
-- stop: stops the recorded keeper only if its pid, start time and command line (emu.ps1) still match, so
-  a reused pid is never killed; waits up to 30 s for port 1993 to close (the fallback stops the keeper's own
-  recorded heavy.ps1 run, never `heavy.ps1 -Cancel`, which would cancel the seat's build), then clears the
-  record. When WMI can't tell whether the keeper runs, it keeps the record and exits 1.
-- status: the keeper is alive, heavy.ps1 -Status lists the keeper's dev-mail server, port 1993 listens. Exit 0 when
-  all three hold, 1 otherwise.
+- stop: takes the same mutex, so a stop during a start waits for it, then stops what it started. Stops the
+  recorded keeper only if its pid, start time and command line (emu.ps1) still match, so a reused pid is
+  never killed; waits up to 30 s for port 1993 to close (the fallback stops the keeper's own recorded
+  heavy.ps1 run and its relaunched child, never `heavy.ps1 -Cancel`, which would cancel the seat's build),
+  then clears the record. Port 1993 still open: exit 1, the record kept for a retry. When WMI can't tell
+  whether the keeper runs, it keeps the record and exits 1.
+- status: the keeper is alive, heavy.ps1 -Status lists the keeper's dev-mail server (heavy relaunches
+  itself, so that is the server record of the recorded heavy run or its child), port 1993 listens. Exit 0
+  when all three hold, 1 otherwise.
 - keep-dev-mail runs only with the one-time token start wrote to the record and passed in its
   environment, so no seat can use it to skip the device check.
 
@@ -65,7 +70,8 @@ Installs that debug APK on vm1, after checking it is app.mailcrane.debug and vm1
 
 .NOTES
 For the tests only: EMU_ADB, EMU_AAPT2, EMU_HEAVY, EMU_CONFIG, EMU_STATE_DIR, EMU_PORT and
-EMU_WAIT_SECONDS swap the tools, the config, the record's folder, the port and the start wait. They are
+EMU_WAIT_SECONDS swap the tools, the config, the record's folder, the port and the start wait;
+EMU_KEEPER_DELAY_MS makes the keeper wait before it reads start's record (the stop-during-start test). They are
 honoured only when EMU_TEST=1 is set too, and the script then prints a warning line.
 #>
 param(
@@ -86,7 +92,7 @@ function Exit-Refused([string] $Why) { [Console]::Error.WriteLine("emu: $Why"); 
 # The test overrides count only with EMU_TEST=1, and say so (#1950): otherwise a seat could point the
 # script at another adb, config or device.
 $testMode = $env:EMU_TEST -eq '1'
-$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS')
+$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS')
 if ($testMode) {
     $set = @($overrideNames | Where-Object { [Environment]::GetEnvironmentVariable($_) })
     if ($set.Count -gt 0) { Write-Output "emu: WARNING: EMU_TEST=1, test overrides in use: $($set -join ', ')." }
@@ -134,8 +140,7 @@ $logPath = Join-Path $stateDir 'emu-dev-mail.log'
 # The config entry: -Emulator's, or the first enabled one. No adb call.
 function Resolve-Emulator {
     $emus = @()
-    # A config without an emulators array reads as one $null entry in Windows PowerShell: dropped here.
-    try { $emus = @(Read-EmulatorConfig $configPath | Where-Object { $null -ne $_ }) }
+    try { $emus = @(Read-EmulatorConfig $configPath) }
     catch { Exit-Refused "can't read the emulator config $configPath ($($_.Exception.Message))." }
     if ($emus.Count -eq 0) { Exit-Refused "no enabled emulator in $configPath." }
     Assert-EmulatorEntry $emus
@@ -196,24 +201,43 @@ function Invoke-Install {
     if (-not $aapt2) {
         Exit-Refused "can't read the APK's app id: no aapt2 under ANDROID_HOME, ANDROID_SDK_ROOT or %LOCALAPPDATA%\Android\Sdk build-tools. Expected $DebugAppId; nothing was installed."
     }
-    $r = Invoke-Native $aapt2 @('dump', 'packagename', $full)
+    # One private copy, held open read-only from the check to the end of the install: aapt2 and adb read the
+    # same bytes, and no other process can change or replace them in between (#1958 review).
+    $copyDir = Join-Path ([IO.Path]::GetTempPath()) "emu-apk-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $copyDir | Out-Null
+    $copy = Join-Path $copyDir (Split-Path -Leaf $full)
+    $hold = $null
+    try {
+        Copy-Item -LiteralPath $full -Destination $copy
+        $hold = [IO.File]::Open($copy, 'Open', 'Read', 'Read')
+        Install-Copy $aapt2 $copy $full $entry
+    } finally {
+        if ($hold) { $hold.Dispose() }
+        Remove-Item -Recurse -Force -LiteralPath $copyDir -ErrorAction SilentlyContinue
+    }
+}
+
+# The app-id check, the device check and the install, all on the held copy. It exits the script; the
+# caller's finally still deletes the copy.
+function Install-Copy([string] $Aapt2, [string] $Copy, [string] $Full, $Entry) {
+    $r = Invoke-Native $Aapt2 @('dump', 'packagename', $Copy)
     if ($r.Code -ne 0 -or -not $r.Out) {
         Exit-Refused "can't read the APK's app id (aapt2 exit $($r.Code), read '$($r.Out)'). Expected $DebugAppId; nothing was installed."
     }
     if ($r.Out -cne $DebugAppId) {
         Exit-Refused "the APK's app id is '$($r.Out)', not $DebugAppId. Only the debug app is installed here; nothing was installed."
     }
-    $serial = Assert-Emulator $entry
-    $res = Invoke-Adb $serial @('install', '-r', $full) -KeepErr
+    $serial = Assert-Emulator $Entry
+    $res = Invoke-Adb $serial @('install', '-r', $Copy) -KeepErr
     $lines = @($res.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($res.Code -eq 0 -and @($lines | Where-Object { $_ -ceq 'Success' }).Count -gt 0) {
-        Write-Output "emu: installed $DebugAppId on $serial from $full."
+        Write-Output "emu: installed $DebugAppId on $serial from $Full."
         exit 0
     }
     $last = if ($lines.Count -gt 0) { $lines[-1] } else { '(no output)' }
     $why = "adb install failed on $serial (exit $($res.Code)): $last"
     if ($res.Out -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures do not match|INCONSISTENT_CERTIFICATES') {
-        $why += " The installed $DebugAppId is signed with another key. This script never uninstalls: QA clears it by hand (docs/fleet.md, QA)."
+        $why += " The installed $DebugAppId is signed with another key. This script never uninstalls: the QA seat clears it by hand."
     }
     Exit-Refused $why
 }
@@ -267,17 +291,35 @@ function Test-Keeper($State) {
     if (-not $State) { return 'no' }
     return (Test-Recorded $State.pid $State.start '*emu.ps1*')
 }
+# The keeper's heavy.ps1 run as it is now: the recorded pid (if it is still that process) and the children
+# it started after it. heavy relaunches itself in a child powershell, and only that child writes the server
+# record that -Status prints, so its pid is the one to look for (#1958 review). Empty when the run is gone
+# or WMI didn't answer: never a guess.
+function Get-HeavyRunIds($State) {
+    if (-not $State -or -not $State.heavyPid) { return @() }
+    if ((Test-Recorded $State.heavyPid $State.heavyStart '*heavy*') -ne 'yes') { return @() }
+    $ids = @([int]$State.heavyPid)
+    $kids = @()
+    try { $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$State.heavyPid)" -ErrorAction Stop) } catch { }
+    foreach ($k in $kids) {
+        # A child older than the run has a parent id Windows gave out before: not this run's.
+        if ($k.CreationDate -and $k.CreationDate.ToUniversalTime().Ticks -ge [long]$State.heavyStart - 10000000) { $ids += [int]$k.ProcessId }
+    }
+    return $ids
+}
 
-# One start at a time, per record: held from reading the record until the server listens or start gives
-# up, so a second start waits and then finds the first one's keeper, never launching another.
+# One start or stop at a time, per record: held from reading the record until the server listens or start
+# gives up, so a second start waits and then finds the first one's keeper, never launching another, and a
+# stop during a start waits and then stops what it started. Global, like heavy.ps1's lock: the record is the
+# whole machine's, whichever logon session a seat runs in.
 function Enter-StartLock {
     $sha = [Security.Cryptography.SHA256]::Create()
     $hash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($statePath.ToLowerInvariant())) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
-    $script:startLock = New-Object Threading.Mutex($false, "Local\mailcrane-emu-dev-mail-$hash")
+    $script:startLock = New-Object Threading.Mutex($false, "Global\mailcrane-emu-dev-mail-$hash")
     $got = $false
     try { $got = $script:startLock.WaitOne([TimeSpan]::FromSeconds($startWait + 60)) }
     catch [Threading.AbandonedMutexException] { $got = $true }
-    if (-not $got) { Exit-Refused 'another dev-mail start is still running; try again later.' }
+    if (-not $got) { Exit-Refused 'another dev-mail start or stop is still running; try again later.' }
 }
 
 # Waits for the port; $Keeper, when given, is the process whose exit ends the wait early.
@@ -349,38 +391,50 @@ function Invoke-HeavyStatus {
     finally { Pop-Location }
 }
 
+function Wait-PortClosed([int] $Seconds) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (-not (Test-PortOpen)) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return (-not (Test-PortOpen))
+}
+
 function Stop-DevMail {
+    Enter-StartLock
     $st = Read-State
     $alive = Test-Keeper $st
     if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer); the record is kept. Try again." }
-    if ($alive -eq 'no') {
+    $run = @(Get-HeavyRunIds $st)
+    if ($alive -eq 'no' -and $run.Count -eq 0) {
         Clear-State
         Write-Output "emu: dev-mail isn't running (no live keeper recorded)."
         exit 0
     }
-    $id = [int]$st.pid
-    try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { Exit-Refused "couldn't stop the keeper (pid $id): $($_.Exception.Message)" }
-    Write-Output "emu: stopped the keeper (pid $id); waiting for port $port to close."
     $closed = $false
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if (-not (Test-PortOpen)) { $closed = $true; break }
-        Start-Sleep -Milliseconds 500
+    if ($alive -eq 'yes') {
+        $id = [int]$st.pid
+        try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { Exit-Refused "couldn't stop the keeper (pid $id): $($_.Exception.Message)" }
+        Write-Output "emu: stopped the keeper (pid $id); waiting for port $port to close."
+        $closed = Wait-PortClosed 30
     }
     # heavy stops its server when the keeper goes. If it hasn't, stop the keeper's own heavy run (recorded
-    # pid and start time), never `heavy.ps1 -Cancel`, which would cancel this seat's build or test instead.
-    if (-not $closed -and (Test-Recorded $st.heavyPid $st.heavyStart '*heavy*') -eq 'yes') {
-        Write-Output "emu: port $port is still open; stopping the keeper's heavy.ps1 run (pid $($st.heavyPid))."
-        Stop-Process -Id ([int]$st.heavyPid) -Force -ErrorAction SilentlyContinue
-        $deadline = [DateTime]::UtcNow.AddSeconds(10)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            if (-not (Test-PortOpen)) { $closed = $true; break }
-            Start-Sleep -Milliseconds 500
+    # pid and start time, and its relaunched child), never `heavy.ps1 -Cancel`, which would cancel this
+    # seat's build or test instead.
+    if (-not $closed) {
+        $run = @(Get-HeavyRunIds $st)
+        if ($run.Count -gt 0) {
+            Write-Output "emu: port $port is still open; stopping the keeper's heavy.ps1 run (pid $($run -join ', '))."
+            foreach ($h in $run) { Stop-Process -Id $h -Force -ErrorAction SilentlyContinue }
         }
+        $closed = Wait-PortClosed 10
+    }
+    if (-not $closed) {
+        # Kept, so a retry can still find the run; once the port is closed, the next stop clears it.
+        Exit-Refused "the keeper is stopped, but port $port still listens; the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
     }
     Clear-State
-    if ($closed) { Write-Output 'emu: dev-mail stopped.' }
-    else { Write-Output "emu: the keeper is stopped, but port $port still listens. heavy.ps1 -Status says whose server it is." }
+    Write-Output 'emu: dev-mail stopped.'
     exit 0
 }
 
@@ -388,10 +442,10 @@ function Get-DevMailStatus {
     $st = Read-State
     $alive = (Test-Keeper $st) -eq 'yes'
     $r = Invoke-HeavyStatus
-    # The keeper's own server: heavy's record names the heavy.ps1 run the keeper started.
+    # The keeper's own server: heavy's record names the heavy.ps1 run the keeper started, or its child.
     $server = @()
-    if ($st -and $st.heavyPid) {
-        $server = @($r.Out -split "`n" | Where-Object { $_ -match 'server outside the slot:.*dev-mail' -and $_ -match "\(pid $([int]$st.heavyPid)\)" })
+    foreach ($id in @(Get-HeavyRunIds $st)) {
+        $server += @($r.Out -split "`n" | Where-Object { $_ -match 'server outside the slot:.*dev-mail' -and $_ -match "\(pid $id\)" })
     }
     $open = Test-PortOpen
     $keeperLine = if ($alive) { "running (pid $($st.pid), started by $($st.seat))" } else { 'not running' }
@@ -407,6 +461,8 @@ function Get-DevMailStatus {
 function Invoke-Keeper {
     $token = $env:EMU_DEV_MAIL_TOKEN
     Remove-Item Env:\EMU_DEV_MAIL_TOKEN -ErrorAction SilentlyContinue
+    $delay = Get-Override 'EMU_KEEPER_DELAY_MS'
+    if ($delay) { Start-Sleep -Milliseconds ([int]$delay) }
     $st = Read-State
     # One-time and short-lived: start claims it within seconds, so an older token is never honoured.
     $fresh = $st -and $st.created -and ([DateTime]::UtcNow.Ticks - [long]$st.created) -lt [TimeSpan]::FromMinutes(2).Ticks
