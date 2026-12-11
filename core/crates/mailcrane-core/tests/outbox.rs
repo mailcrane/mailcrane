@@ -2348,6 +2348,24 @@ async fn recheck_soon_after_the_probe_failed() {
     assert_eq!(next_look(&s, NOW), Some(NOW + 300));
 }
 
+/// A second hand-over failure gives that message to the device; the next
+/// one, not tried in that pass, still gets the early look (#1973 review).
+#[tokio::test]
+async fn recheck_soon_after_a_second_hand_over_failure() {
+    let s = holding(&[Fault::TempFailure]).await;
+    let first = schedule(&s.store, &draft(&s, "First"), NOW + DAY, NOW).expect("scheduled");
+    let next = schedule(&s.store, &draft(&s, "Next"), NOW + 2 * DAY, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    decide_at(&s, NOW + 300).await;
+    assert_eq!(mode_of(&s, first).1, ScheduleMode::Device);
+    assert_eq!(
+        mode_of(&s, next),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 2 * DAY)
+    );
+    assert_eq!(recheck_of(&s, s.account), (Some(NOW + 300 + 600), 2));
+    assert_eq!(next_look(&s, NOW + 300), Some(NOW + 900));
+}
+
 #[tokio::test]
 async fn recheck_soon_after_a_first_hand_over_failure() {
     let s = holding(&[Fault::TempFailure]).await;
@@ -2373,7 +2391,7 @@ async fn recheck_gaps_double_up_to_an_hour() {
 }
 
 #[tokio::test]
-async fn recheck_never_runs_past_the_message_or_before_now() {
+async fn recheck_never_past_the_message_nor_a_loop_nor_past_an_hour() {
     let s = holding(&[Fault::DropAfterCommands(1)]).await;
     let id = schedule(&s.store, &draft(&s, "Soon"), NOW + 900, NOW).expect("scheduled");
     for _ in 0..3 {
@@ -2384,8 +2402,13 @@ async fn recheck_never_runs_past_the_message_or_before_now() {
     // Moved later: the cap follows the row as it is now.
     reschedule(&s.store, id, NOW + DAY).expect("moved");
     assert_eq!(next_look(&s, NOW), Some(NOW + 1_200));
-    // A clock set back past the stored time: the next look is now.
-    assert_eq!(next_look(&s, NOW + 2_000), Some(NOW + 2_000));
+    // Past the stored time with no pass since (one failed early, or is
+    // still running): 5 minutes on, never a wake-up loop at `now`.
+    assert_eq!(next_look(&s, NOW + 2_000), Some(NOW + 2_300));
+    // The clock set back 10 hours: an hour at most, the longest gap, not
+    // the stored time 10 hours and 20 minutes away.
+    let back = NOW - 10 * 3_600;
+    assert_eq!(next_look(&s, back), Some(back + 3_600));
     // Deleted: nothing undecided left, so no early look.
     delete(&s.store, id, NOW).expect("deleted");
     assert_eq!(next_look(&s, NOW), None);

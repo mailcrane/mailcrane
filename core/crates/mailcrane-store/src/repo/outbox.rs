@@ -643,23 +643,33 @@ impl Store {
     /// undecided for a reason that may pass (#1973): secure storage locked,
     /// the `FUTURERELEASE` probe failed, a hand-over failed for now. Counts
     /// the try and sets when to ask again: 5 minutes after `now` the first
-    /// time, doubling each time after, at most an hour. Returns that time.
-    pub fn note_schedule_recheck(&self, account: AccountId, now: i64) -> Result<i64, StoreError> {
+    /// time, doubling each time after, at most an hour. Returns that time,
+    /// or `None` (and writes nothing) for an account deleted meanwhile.
+    pub fn note_schedule_recheck(
+        &self,
+        account: AccountId,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
-        let failures: i64 = tx.query_row(
-            "UPDATE accounts SET schedule_recheck_failures = \
-             MIN(schedule_recheck_failures, ?2) + 1 WHERE id = ?1 \
-             RETURNING schedule_recheck_failures",
-            params![account.0, RECHECK_FAILURES_MAX],
-            |r| r.get(0),
-        )?;
+        let Some(failures) = tx
+            .query_row(
+                "UPDATE accounts SET schedule_recheck_failures = \
+                 MIN(schedule_recheck_failures, ?2) + 1 WHERE id = ?1 \
+                 RETURNING schedule_recheck_failures",
+                params![account.0, RECHECK_FAILURES_MAX],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
         let at = now.saturating_add(schedule_recheck_gap(failures));
         tx.execute(
             "UPDATE accounts SET schedule_recheck_at = ?2 WHERE id = ?1",
             params![account.0, at],
         )?;
         tx.commit()?;
-        Ok(at)
+        Ok(Some(at))
     }
 
     /// The account's scheduled messages are decided (#1973): no early look,

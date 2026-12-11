@@ -531,7 +531,8 @@ pub struct OutboxPending {
 /// ([`Store::schedule_recheck`]) brings the next look forward, so the
 /// server is asked again before their time, when the device would take
 /// them. Only while an undecided message is still ahead, never past the
-/// earliest one's time, and never before `now` (a clock set back).
+/// earliest one's time; a recheck time already past gives 5 minutes from
+/// `now`, and one set before the clock went back at most an hour.
 pub fn status(
     store: &Store,
     account: AccountId,
@@ -566,12 +567,12 @@ pub fn status(
         (at, false) => at,
     };
     // Asked again early (#1973): at the account's recheck time, capped at
-    // the earliest undecided message's own time, and never in the past.
+    // the earliest undecided message's own time.
     let recheck = match (can_ask, undecided_ahead) {
         (true, Some(ahead)) => store
             .schedule_recheck(account)?
             .0
-            .map(|at| at.min(ahead).max(now)),
+            .map(|at| recheck_at(at, now).min(ahead)),
         _ => None,
     };
     let next_attempt_at = match (next_attempt_at, recheck) {
@@ -584,6 +585,22 @@ pub fn status(
         next_attempt_at,
     })
 }
+
+/// The stored recheck time as a wake-up time (#1973 review). One already
+/// past means the pass that should have asked didn't get that far (it
+/// failed early, or is still running): looked at again in 5 minutes, not
+/// at once, so the app never wakes in a tight loop. One more than an hour
+/// ahead means the clock was set back: an hour at most, the longest gap.
+fn recheck_at(stored: i64, now: i64) -> i64 {
+    if stored <= now {
+        now.saturating_add(HOLD_RECHECK_SECS)
+    } else {
+        stored.min(now.saturating_add(SCHEDULE_RECHECK_MAX_SECS))
+    }
+}
+
+/// The longest gap between early looks (#1973), as the store's back-off.
+const SCHEDULE_RECHECK_MAX_SECS: i64 = 60 * 60;
 
 /// Sends the account's queued messages that are due by `now`, oldest first.
 pub async fn send_due(

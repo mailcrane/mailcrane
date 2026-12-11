@@ -1,12 +1,16 @@
 //! #1973: when to ask the server again about an account's undecided
 //! scheduled messages, kept with the account through the store.
 
-use mailcrane_store::{AccountId, NewAccount, Security, Store};
+use mailcrane_store::{
+    AccountId, DraftFields, NewAccount, NewOutboxMessage, OutboxId, ScheduleMode, Security, Store,
+};
 use rusqlite::Connection;
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
 const NOW: i64 = 1_800_000_000;
+/// Far ahead of the wall clock, so the upgrade test's message is ahead.
+const AT: i64 = 4_000_000_000;
 
 fn account(store: &Store, email: &str) -> Result<AccountId, Box<dyn std::error::Error>> {
     Ok(store.insert_account(&NewAccount {
@@ -45,7 +49,7 @@ fn each_note_doubles_the_wait_up_to_an_hour_and_reads_back() -> R {
         .enumerate()
     {
         let at = store.note_schedule_recheck(a, NOW)?;
-        assert_eq!(at, NOW + gap, "try {}", n + 1);
+        assert_eq!(at, Some(NOW + gap), "try {}", n + 1);
         assert_eq!(store.schedule_recheck(a)?, (Some(NOW + gap), n as i64 + 1));
     }
     Ok(())
@@ -59,7 +63,10 @@ fn clearing_starts_the_back_off_again() -> R {
     store.note_schedule_recheck(a, NOW)?;
     store.clear_schedule_recheck(a)?;
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
-    assert_eq!(store.note_schedule_recheck(a, NOW + 10)?, NOW + 10 + 300);
+    assert_eq!(
+        store.note_schedule_recheck(a, NOW + 10)?,
+        Some(NOW + 10 + 300)
+    );
     // Clearing one with none set is a no-op.
     store.clear_schedule_recheck(a)?;
     store.clear_schedule_recheck(a)?;
@@ -80,6 +87,18 @@ fn only_the_noted_account_gets_a_recheck() -> R {
     Ok(())
 }
 
+/// An account deleted while its pass ran (#1973 review): noting writes
+/// nothing and is no error, so the pass goes on.
+#[test]
+fn noting_a_deleted_account_is_a_no_op() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store, "ann@example.org")?;
+    assert_eq!(store.note_schedule_recheck(AccountId(999), NOW)?, None);
+    store.clear_schedule_recheck(AccountId(999))?;
+    assert_eq!(store.schedule_recheck(a)?, (None, 0));
+    Ok(())
+}
+
 /// Weeks offline: a huge count, or a time near the end of i64, never
 /// overflows.
 #[test]
@@ -92,8 +111,11 @@ fn a_huge_count_or_late_clock_does_not_overflow() -> R {
         "UPDATE accounts SET schedule_recheck_failures = ?2 WHERE id = ?1",
         rusqlite::params![a.0, i64::MAX],
     )?;
-    assert_eq!(store.note_schedule_recheck(a, NOW)?, NOW + 3_600);
-    assert_eq!(store.note_schedule_recheck(a, i64::MAX - 10)?, i64::MAX);
+    assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 3_600));
+    assert_eq!(
+        store.note_schedule_recheck(a, i64::MAX - 10)?,
+        Some(i64::MAX)
+    );
     Ok(())
 }
 
@@ -112,6 +134,76 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
     let store = Store::open(&path)?;
     assert_eq!(store.schema_version()?, 59);
     assert_eq!(store.schedule_recheck(a)?, (None, 0));
-    assert_eq!(store.note_schedule_recheck(a, NOW)?, NOW + 300);
+    assert_eq!(store.note_schedule_recheck(a, NOW)?, Some(NOW + 300));
     Ok(())
+}
+
+/// Before 0059, a hand-over that failed for now (its `last_error` set) got a
+/// look within a few minutes (#1940 review). The upgrade keeps that: such an
+/// account gets a recheck 5 minutes after the upgrade (#1973 review); an
+/// account without one gets none.
+#[test]
+fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let (ann, bob) = {
+        let store = Store::open(&path)?;
+        let ann = account(&store, "ann@example.org")?;
+        let bob = account(&store, "bob@example.org")?;
+        let failed = scheduled(&store, ann, 1)?;
+        assert!(store.claim_scheduled(failed, AT)?);
+        assert!(store.requeue_hold(failed, AT, "network")?);
+        scheduled(&store, bob, 2)?;
+        (ann, bob)
+    };
+    Connection::open(&path)?.execute_batch(
+        "ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
+         ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
+         PRAGMA user_version = 58;",
+    )?;
+    let before = wall_clock();
+    let store = Store::open(&path)?;
+    let after = wall_clock();
+    let (at, failures) = store.schedule_recheck(ann)?;
+    let at = at.ok_or("a recheck for the failed hand-over")?;
+    assert!(
+        (before + 300..=after + 300).contains(&at),
+        "{at} not 5 minutes after the upgrade ({before}..={after})"
+    );
+    assert_eq!(failures, 1);
+    assert_eq!(store.schedule_recheck(bob)?, (None, 0));
+    Ok(())
+}
+
+fn wall_clock() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn scheduled(
+    store: &Store,
+    account: AccountId,
+    n: u32,
+) -> Result<OutboxId, Box<dyn std::error::Error>> {
+    let id = store.insert_outbox(
+        &NewOutboxMessage {
+            account_id: account,
+            raw: b"Subject: Hi\r\n\r\nHello\r\n".to_vec(),
+            envelope_from: "ann@example.org".into(),
+            envelope_to: vec!["bob@example.net".into()],
+            message_id_header: format!("m{n}@example.org"),
+            fields: DraftFields {
+                subject: "Hi".into(),
+                ..Default::default()
+            },
+            not_before: AT,
+            scheduled: true,
+            draft_message_id: None,
+            draft_server_copy: None,
+        },
+        NOW,
+    )?;
+    store.set_schedule_mode(id, ScheduleMode::Pending)?;
+    Ok(id)
 }

@@ -80,8 +80,8 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 ///   a look within 5 minutes, then 10, 20, 40 and at most an hour, never
 ///   past the message's own time. A pass that decides them clears it. A
 ///   signed-out account isn't counted (`status` names no early look for
-///   it), nor a database failure (the write would fail too; the FFI's send
-///   pass logs it and goes on).
+///   it). The count is bookkeeping: a failed write is logged, never the
+///   pass's error.
 /// - A permanent problem gives them to the device, whose send at the time
 ///   reports it.
 /// - Every write applies only to the message as it was read: one moved,
@@ -160,7 +160,7 @@ pub async fn decide_scheduled_marking<G>(
     }
     if undecided.is_empty() {
         // Nothing left to ask about: no early look (#1973).
-        store.clear_schedule_recheck(account)?;
+        clear_recheck(store, account);
         return Ok(());
     }
     // Server-held sending is an SMTP extension; JMAP accounts send from the
@@ -195,7 +195,7 @@ pub async fn decide_scheduled_marking<G>(
                 code = error_code(&error),
                 "scheduled messages left undecided for now"
             );
-            store.note_schedule_recheck(account, now)?;
+            note_recheck(store, account, now);
             return Ok(());
         }
         Err(error) => {
@@ -212,7 +212,7 @@ pub async fn decide_scheduled_marking<G>(
         Ok(limit) => limit,
         // The connection failed or dropped: it may work in a while (#1973).
         Err(_) => {
-            store.note_schedule_recheck(account, now)?;
+            note_recheck(store, account, now);
             return Ok(());
         }
     };
@@ -298,7 +298,6 @@ pub async fn decide_scheduled_marking<G>(
                 if message.last_error.is_none() {
                     tracing::info!(code, "a scheduled hand-over failed for now");
                     store.requeue_hold(message.id, message.not_before, code)?;
-                    store.note_schedule_recheck(account, now)?;
                 } else {
                     tracing::info!(
                         code,
@@ -306,6 +305,8 @@ pub async fn decide_scheduled_marking<G>(
                     );
                     back_to_device(store, message)?;
                 }
+                // Either way the rest wait undecided: ask again soon (#1973).
+                note_recheck(store, account, now);
                 return Ok(());
             }
             // Not held: this device sends it at the time.
@@ -319,7 +320,7 @@ pub async fn decide_scheduled_marking<G>(
                     SendError::AuthFailed | SendError::AppPasswordRequired
                 ) {
                     to_device(store, undecided.get(index + 1..).unwrap_or_default())?;
-                    store.clear_schedule_recheck(account)?;
+                    clear_recheck(store, account);
                     return Ok(());
                 }
             }
@@ -327,7 +328,7 @@ pub async fn decide_scheduled_marking<G>(
     }
     // Every one is decided, or left for the next pass for a reason that
     // isn't trouble (moved meanwhile): no early look (#1973).
-    store.clear_schedule_recheck(account)?;
+    clear_recheck(store, account);
     Ok(())
 }
 
@@ -380,6 +381,30 @@ async fn record_held_retrying(
             },
             recorded => return recorded,
         }
+    }
+}
+
+/// Counts an undecided try for the account's early look (#1973). Only
+/// bookkeeping: a failed write is logged and the pass goes on, so it never
+/// turns a pass that left mail safely queued into a failed one.
+fn note_recheck(store: &Store, account: AccountId, now: i64) {
+    if let Err(error) = store.note_schedule_recheck(account, now) {
+        tracing::warn!(
+            account = account.0,
+            %error,
+            "couldn't note when to ask the server again"
+        );
+    }
+}
+
+/// Ends the account's early look (#1973); best effort, as [`note_recheck`].
+fn clear_recheck(store: &Store, account: AccountId) {
+    if let Err(error) = store.clear_schedule_recheck(account) {
+        tracing::warn!(
+            account = account.0,
+            %error,
+            "couldn't clear when to ask the server again"
+        );
     }
 }
 
