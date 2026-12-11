@@ -305,10 +305,14 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match "isn't running") 'a second stop do
 # Two starts at once: the second waits for the first and finds its keeper.
 [IO.File]::WriteAllText($heavyLog, '')
 $env:FAKE_LOG = Join-Path $dir 'log-race.txt'
+# Each handle is read the moment its process starts: PowerShell 5.1 has no ExitCode for a process that
+# exited before its handle was opened, and the second start can finish while the first is still awaited.
 $racers = foreach ($n in 1, 2) {
-    Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir "race-$n.txt")
+    $p = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir "race-$n.txt")
+    $null = $p.Handle
+    $p
 }
-foreach ($p in $racers) { $null = $p.Handle; $p.WaitForExit() }
+foreach ($p in $racers) { $p.WaitForExit() }
 $hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
 Check ($hl.Count -eq 1 -and @(Get-Keepers).Count -eq 1 -and @($racers | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0) "two starts at once: both exit 0, one keeper (heavy runs: $($hl.Count), keepers: $(@(Get-Keepers).Count), exits: $(($racers | ForEach-Object { $_.ExitCode }) -join ','))"
 $r = Run @('dev-mail', 'stop')
