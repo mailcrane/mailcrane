@@ -33,11 +33,15 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- singleTask (#1341 QA): a share or mail link reaches the running app through onNewIntent, which waits
+                 while a message is being written, instead of starting a second copy over it (or in the sharing
+                 app's task). -->
             <!-- Shares and mail links from other apps (#1341). Any app, web page or email can send these, with
                  anything in them: they only fill Compose in, after the app lock, and nothing is sent without the
                  user. ShareIntents.kt reads them. -->

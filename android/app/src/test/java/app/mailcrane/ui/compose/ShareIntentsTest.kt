@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
 import android.os.Parcel
@@ -36,6 +37,14 @@ class ShareIntentsTest {
     val compose = createComposeRule()
 
     private val app = ApplicationProvider.getApplicationContext<Application>()
+
+    // QA of #1953, row 10: a share while a message is being written must reach the running app's onNewIntent
+    // (which waits for Compose to close), not start a second MainActivity over it or in the sharing app's task.
+    @Test
+    fun aShareReachesTheRunningAppNotASecondCopy() {
+        val info = app.packageManager.getActivityInfo(ComponentName(app.packageName, "app.mailcrane.MainActivity"), 0)
+        assertEquals(ActivityInfo.LAUNCH_SINGLE_TASK, info.launchMode)
+    }
 
     private fun prefill(raw: String): ComposePrefill = (parseMailto(raw) as MailtoResult.Prefill).prefill
 
