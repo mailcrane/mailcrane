@@ -100,6 +100,27 @@ pub fn install_secret_store(store: Arc<dyn PlatformSecretStore>) {
 #[cfg(test)]
 static TEST_LEASE: RwLock<()> = RwLock::new(());
 
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread holds the test lease. The lock isn't re-entrant: a second take on the
+    /// same thread would wait forever behind a test waiting to hold it alone, so it panics
+    /// instead (#1995 review).
+    static HOLDS_LEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as holding the lease, or panics if it already does.
+#[cfg(test)]
+fn mark_lease_taken() {
+    HOLDS_LEASE.with(|held| {
+        assert!(
+            !held.get(),
+            "this test already holds the secret-store lease: take it once per test \
+             (share_for_test or install_for_test, not both, and not twice)"
+        );
+        held.set(true);
+    });
+}
+
 /// What [`install_for_test`] and [`share_for_test`] return: the slot holds
 /// this test's store until it is dropped. Bind it before the engine
 /// (`let _lease = ...`, never `let _ = ...`), so it is dropped after the
@@ -112,6 +133,13 @@ pub(crate) struct SecretStoreLease {
     // Held across `.await` in async tests on purpose: that is what keeps
     // the store in the slot for the test's whole body.
     _guard: TestLeaseGuard,
+}
+
+#[cfg(test)]
+impl Drop for SecretStoreLease {
+    fn drop(&mut self) {
+        HOLDS_LEASE.with(|held| held.set(false));
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +156,7 @@ enum TestLeaseGuard {
 /// recovered, so one failure doesn't fail every later test.
 #[cfg(test)]
 pub(crate) fn install_for_test(store: Arc<dyn PlatformSecretStore>) -> SecretStoreLease {
+    mark_lease_taken();
     let guard = TEST_LEASE
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -142,10 +171,11 @@ pub(crate) fn install_for_test(store: Arc<dyn PlatformSecretStore>) -> SecretSto
 /// lets a test change. A test that needs anything else uses
 /// [`install_for_test`]. Take it once per test, and never with
 /// [`install_for_test`]: the lock isn't re-entrant, so a second take on
-/// the same thread can wait forever behind a test waiting to hold it alone.
+/// the same thread panics rather than waiting forever.
 #[cfg(test)]
 pub(crate) fn share_for_test() -> SecretStoreLease {
     static SHARED: std::sync::OnceLock<Arc<SharedPasswords>> = std::sync::OnceLock::new();
+    mark_lease_taken();
     let guard = TEST_LEASE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

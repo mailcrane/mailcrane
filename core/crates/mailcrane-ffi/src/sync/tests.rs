@@ -250,7 +250,13 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
     let _lease = share_for_test();
 
     let collect = Arc::new(Collect::default());
-    let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
+    let mut engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
+    // A loaded runner can stall the fake for seconds (#487): the check below is that the thread
+    // ended, not the production stop budget (#1995 review).
+    Arc::get_mut(&mut engine)
+        .expect("only reference")
+        .live_config
+        .stop_within = HANG_GUARD;
     *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
     let uids = || store.list_uids(inbox).map(|u| u.len()).unwrap_or(0);
     let idles = || {

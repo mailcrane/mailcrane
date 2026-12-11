@@ -324,6 +324,17 @@ fn read_from(slot: &Slot) -> Result<Arc<dyn KeyWrap>, WrapError> {
 /// used. Calling it again replaces the first.
 #[uniffi::export]
 pub fn install_key_wrap(key_wrap: Arc<dyn PlatformKeyWrap>) {
+    // Tests read the global slot as empty (the FFI's sends, drafts and reads run without a key
+    // wrap), so a test that filled it would change them all under each other (#1927). Tests use
+    // `install_into` on a slot of their own; this makes the rule fail loudly (#1995 review).
+    #[cfg(test)]
+    {
+        drop(key_wrap);
+        panic!(
+            "tests install a key wrap with install_into on their own slot, never the global one"
+        );
+    }
+    #[cfg(not(test))]
     install_into(&KEY_WRAP, key_wrap);
 }
 
