@@ -1481,6 +1481,63 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aSendFailingAfterTheSwitchKeepsTheLeftMessageAsADraftAndLeavesTheNextAlone() {
+        // #1989 self-review: a send still running when the screen left landed its failure on the next message.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            throw SendFailure.CannotConnect()
+        }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Noon?")
+        vm.send()
+        assertTrue(vm.state.value.sending)
+        vm.start(2, session = 2)
+        assertTrue("nothing saved while it may still go", core.saves.isEmpty())
+        gate.complete(Unit)
+        val s = vm.state.value
+        assertNull("the failure is not the next message's", s.error)
+        assertFalse(s.sending)
+        assertNull(s.result)
+        assertEquals(2L, s.fromAccountId)
+        assertEquals("", s.body)
+        assertNull("the next message gets no draft from it", s.draftId)
+        val (draftId, saved) = core.saves.single()
+        assertNull(draftId)
+        assertEquals(1L, saved.accountId)
+        assertEquals(listOf("bob@example.net"), saved.to)
+        assertEquals("Noon?", saved.bodyText)
+        assertTrue(1L in core.uploadsSoon)
+    }
+
+    @Test
+    fun aSendEndingAfterTheSwitchNeverClosesTheNextMessage() {
+        // #1989 self-review: a send's Sent landed on the next message, whose screen then closed.
+        val core = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        core.outcome = {
+            gate.await()
+            SendResult(emptyList())
+        }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, session = 1)
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.send()
+        vm.start(2, session = 2)
+        vm.onBodyChange("Next")
+        gate.complete(Unit)
+        val s = vm.state.value
+        assertNull(s.result)
+        assertFalse(s.sending)
+        assertEquals("Next", s.body)
+        assertEquals(1L, core.sent?.accountId)
+        assertTrue("a sent message is not kept as a draft", core.saves.isEmpty())
+    }
+
+    @Test
     fun aSaveRunningAtTheSwitchKeepsOneDraftOfTheLeftMessage() {
         // #1989, tricky input: the first autosave is inside saveDraft when the next session starts. The left message
         // ends up in one draft, the one that save makes, and the next message never gets its id.
