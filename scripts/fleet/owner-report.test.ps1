@@ -163,6 +163,25 @@ Check ((Get-CiRunOutcome 'cancelled' @([pscustomobject]@{ name = 'android-test';
 Check ((Get-CiRunOutcome 'failure' @([pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'cancel-on-lint'; conclusion = 'timed_out' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'success' })) -eq 'success') "#1121: a cancel job timing out alone isn't a CI failure"
 Check (@(Select-CiFailedJobs 'cancelled' @([pscustomobject]@{ name = 'cancel-on-test'; conclusion = 'cancelled' }, [pscustomobject]@{ name = 'test'; conclusion = 'failure' })).name -join ',' -eq 'test') "#1121: the failed job named is the build, never its cancel job"
 
+# #1271: Split-OwnerReport makes Discord messages of at most 2,000 characters and sets the data comment apart.
+$dataLine = '<!-- report-data: {"merged":1} -->'
+$longBlock = @('**Merged**') + @(1..120 | ForEach-Object { "- #$_ a merged change with a title of some length" })
+$splitIn = @('**Title**', '', 'headline') + @('') + @('**Needs you**', '1. thing') + @('') + $longBlock + @('', '**Next up**', 'soon', '', $dataLine)
+$sp = Split-OwnerReport $splitIn 2000
+Check ($sp.Parts.Count -ge 3) "#1271: a report over 4,000 characters gives 3 or more messages (got $($sp.Parts.Count))"
+Check (@($sp.Parts | Where-Object { $_.Length -gt 2000 }).Count -eq 0) "#1271: every message is at most 2,000 characters"
+Check ($sp.Data -eq $dataLine -and ($sp.Parts -join "`n") -notmatch 'report-data') "#1271: the data comment is kept apart from the messages"
+Check ((@($sp.Parts | ForEach-Object { ($_ -split "`n")[-1] }) | Where-Object { $_ -match '^\*\*[^*]+\*\*$' }).Count -eq 0) "#1271: no message ends on a lone section heading"
+Check (($sp.Parts -join "`n") -match '#120 a merged change' -and ($sp.Parts -join "`n") -match 'soon') "#1271: no line is lost across the parts"
+# A heading that would fall as the last line of a part moves to the next part.
+$pad = @(1..40 | ForEach-Object { "x" * 48 })
+$edge = Split-OwnerReport (@('**First**') + $pad + @("**Second heading**", ("b" * 30))) 2000
+Check (@($edge.Parts).Count -eq 2 -and $edge.Parts[1] -match '^\*\*Second heading\*\*\nb{30}' -and $edge.Parts[0] -notmatch 'Second heading') "#1271: a heading at a part boundary starts the next part with its lines (got $(@($edge.Parts | ForEach-Object { $_.Length }) -join ', '))"
+$one = Split-OwnerReport @('**x**', 'y') 2000
+Check (@($one.Parts).Count -eq 1 -and $one.Data -eq '') "#1271: a short report is one message, with no data line when there is none (the first report: no previous data comment)"
+$cut = Split-OwnerReport @('z' * 4500) 2000
+Check (@($cut.Parts).Count -eq 3 -and @($cut.Parts | Where-Object { $_.Length -gt 2000 }).Count -eq 0) "#1271: one line longer than the limit is cut"
+
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0

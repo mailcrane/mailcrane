@@ -80,6 +80,12 @@ report's trends compare with. Exit 0 with a report to post; exit 3 for an hourly
 With -Json, the fixture's `report` object holds `comments` (#1069's), `merged`, `runs` (CI's), `checklist`
 (#917's body), `issueStates` (number -> state, createdAt), `bugs`, `dataLoss` and `needsHuman`.
 
+.PARAMETER ReportDir
+With -Report, a folder: the report is written there as two files and not printed (#1271). owner-report-discord.txt
+holds the Discord text in messages of at most 2,000 characters, one per block, split by a line `<!-- next message -->`
+(post each message to #reports in order); owner-report-data.txt holds only the hidden report-data comment, for
+`gh issue comment 1069 --body-file`. The report goes to Discord only; #1069 gets nothing else. The sizes are printed.
+
 .PARAMETER Edition
 hourly (the default: since the last report) or daily (since 07:00 UTC the day before, at 07:00).
 
@@ -157,6 +163,8 @@ param(
     [datetime] $Now = [datetime]::UtcNow,
     [ValidateSet('table', 'json')] [string] $Out = 'table',
     [switch] $Report,
+    # With -Report: a folder to write the report's two files into (#1271) instead of printing it.
+    [string] $ReportDir = '',
     [ValidateSet('hourly', 'daily')] [string] $Edition = 'hourly',
     # With -Report: the window's start, instead of the edition's (a dry run over a chosen day).
     [string] $Since = '',
@@ -1297,7 +1305,19 @@ if ($Report) {
         Write-Output "pr-sweep: nothing new since $(Format-OwnerTime $windowStart 'HH:mm') UTC: no report to post."
         exit 3
     }
-    Format-OwnerReport $Edition $windowStart $windowEnd $figures $previous | Write-Output
+    $reportLines = Format-OwnerReport $Edition $windowStart $windowEnd $figures $previous
+    if ($ReportDir) {
+        $split = Split-OwnerReport $reportLines 2000
+        $null = New-Item -ItemType Directory -Force -Path $ReportDir
+        $utf8 = New-Object Text.UTF8Encoding $false
+        $discordFile = Join-Path $ReportDir 'owner-report-discord.txt'
+        $dataFile = Join-Path $ReportDir 'owner-report-data.txt'
+        [IO.File]::WriteAllText($discordFile, ($split.Parts -join "`n<!-- next message -->`n"), $utf8)
+        [IO.File]::WriteAllText($dataFile, $split.Data, $utf8)
+        Write-Output "pr-sweep: owner report written: $discordFile ($($split.Parts.Count) message(s), $(@($split.Parts | ForEach-Object { $_.Length }) -join ' + ') characters); $dataFile ($($split.Data.Length) characters)."
+        exit 0
+    }
+    $reportLines | Write-Output
     exit 0
 }
 

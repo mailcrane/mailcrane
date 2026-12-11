@@ -265,3 +265,53 @@ function Format-OwnerReport([string] $Edition, [datetime] $Since, [datetime] $At
     $out.Add("<!-- report-data: $json -->")
     return , $out.ToArray()
 }
+
+# The report for Discord (#1271): the report's lines without the hidden data comment, in messages of at most
+# $Max characters (Discord's limit is 2,000). It breaks between blocks (blank-line groups: a heading stays with its
+# lines); a block longer than $Max breaks between lines, never leaving a lone **heading** at the end of a message,
+# and a single line longer than $Max is cut. Returns the messages, and the data comment on its own for #1069.
+function Split-OwnerReport($Lines, [int] $Max = 2000) {
+    $data = @($Lines | Where-Object { "$_" -match '^<!-- report-data: ' })
+    $body = @($Lines | Where-Object { "$_" -notmatch '^<!-- report-data: ' })
+    $blocks = [System.Collections.Generic.List[string[]]]::new()
+    $cur = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in $body) {
+        if ("$l".Trim() -eq '') { if ($cur.Count -gt 0) { $blocks.Add($cur.ToArray()); $cur = [System.Collections.Generic.List[string]]::new() } } else { $cur.Add("$l") }
+    }
+    if ($cur.Count -gt 0) { $blocks.Add($cur.ToArray()) }
+    $isHeading = { param($t) $t -match '^(\*\*[^*]+\*\*|#{1,6} .*)$' }
+    # Split one oversized block into pieces of at most $Max.
+    $pieces = [System.Collections.Generic.List[string]]::new()
+    foreach ($b in $blocks) {
+        $text = $b -join "`n"
+        if ($text.Length -le $Max) { $pieces.Add($text); continue }
+        $acc = [System.Collections.Generic.List[string]]::new()
+        $flush = {
+            # A lone heading at the end moves to the next piece.
+            $carry = $null
+            if ($acc.Count -gt 1 -and (& $isHeading $acc[$acc.Count - 1])) { $carry = $acc[$acc.Count - 1]; $acc.RemoveAt($acc.Count - 1) }
+            if ($acc.Count -gt 0) { $pieces.Add($acc -join "`n") }
+            $acc.Clear()
+            if ($null -ne $carry) { $acc.Add($carry) }
+        }
+        foreach ($l in $b) {
+            $rest = $l
+            while ($rest.Length -gt $Max) {
+                if ($acc.Count -gt 0) { & $flush }
+                $pieces.Add($rest.Substring(0, $Max)); $rest = $rest.Substring($Max)
+            }
+            if ((($acc + $rest) -join "`n").Length -gt $Max) { & $flush }
+            $acc.Add($rest)
+        }
+        if ($acc.Count -gt 0) { $pieces.Add($acc -join "`n") }
+    }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $msg = ''
+    foreach ($pc in $pieces) {
+        if ($msg -eq '') { $msg = $pc }
+        elseif (($msg + "`n`n" + $pc).Length -le $Max) { $msg = $msg + "`n`n" + $pc }
+        else { $parts.Add($msg); $msg = $pc }
+    }
+    if ($msg -ne '') { $parts.Add($msg) }
+    return [pscustomobject]@{ Parts = $parts.ToArray(); Data = ($data -join "`n") }
+}
