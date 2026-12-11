@@ -1,33 +1,47 @@
 <#
 .SYNOPSIS
-Finds stale build output under .worktrees and, with -Apply, deletes it. A dry
-run by default.
+Finds stale build output under .worktrees and .claude\worktrees and, with -Apply, deletes it, and removes
+finished sub-agent worktrees. A dry run by default.
 
 .DESCRIPTION
 The seats' cargo target directories grow by about 20 GB a day each: every
 source change leaves a new hash directory behind (#615). This reports, in GB
 per category, and with -Apply deletes:
 
-1. Cargo: in each .worktrees/target-*/<profile>/ (and <triple>/<profile>/),
-   the hash directories under build/<crate>/ and incremental/ that belong to
-   this workspace's own crates and targets (read from `cargo metadata`), and
-   that nothing has written for over 24 hours, keeping the 8 newest of each
-   crate or target. Third-party crates are never touched.
-2. QA: *.apk files in .worktrees/qa-artifacts/<pr>-*/ whose PR is merged or
+1. Cargo: in each target-*/<profile>/ (and <triple>/<profile>/) of both roots, .worktrees and
+   .claude\worktrees (sub-agent targets, #1952), the hash directories under build/<crate>/ and
+   incremental/ that belong to this workspace's own crates and targets (read from `cargo metadata`), and
+   that nothing has written for over 24 hours, keeping the 8 newest of each crate or target. Third-party
+   crates are never touched. Each root's target folders have their own heading.
+2. Sub-agent worktrees, .claude\worktrees\agent-* (#1952): removed with `git worktree remove` (never
+   --force, and never their branch) only when, checked in this order, each is: not locked (the lock is its
+   owner's to clear, even when the pid in it is dead); clean (`git status --porcelain` prints nothing);
+   its work is safe elsewhere (its branch's PR is merged or closed at HEAD or past it, or its upstream is
+   gone and origin/main or another local branch holds HEAD, or a detached HEAD that a ref holds); idle for
+   -AgentIdleHours (2); and not busy. Anything else is kept, with its reason in the report. If gh fails
+   (offline, rate-limited) every agent worktree is kept, "PR state unknown", and the targets are still
+   swept. One `gh pr list` per branch per run, never on a timer: disk-watch's hourly dry run passes
+   -SkipAgentWorktrees.
+3. QA: *.apk files in .worktrees/qa-artifacts/<pr>-*/ whose PR is merged or
    closed, and main-* APKs older than the newest. Screenshots and logs stay.
-3. Report only, never deleted: AVDs and system images, the Gradle caches,
+4. Report only, never deleted: AVDs and system images, the Gradle caches,
    Temp, and qa-target.
 
--Apply runs only inside scripts/fleet/heavy.ps1, whose mutex is the one
-heavy-job queue (docs/fleet.md rule 11), so no build starts while it deletes;
-it refuses outside it (heavy.ps1 sets MAILCRANE_HEAVY=1 for the command it
-runs, #721). It also refuses while a cargo, rustc or Java process is running, except a dev-mail server
-(`cargo xtask dev-mail`) and what it runs, which serve all day outside the heavy slot (#1473). It never deletes outside
-.worktrees/, and never a worktree, a branch or a source file.
+Busy folders (#1952, replacing the refusal of the whole sweep while any build ran). The top folder under a
+root (target-dev1-agent, agent-a73...) is busy, and kept, when a live heavy job's target or worktree is in
+it, when any process's command line or executable path names a path in it (quoted or not, / or \, 8.3 or
+\\?\ forms, inside --out-dir=, -C incremental=, /OUT:, @file...), or when a fixture gives a process's
+working directory in it (Windows doesn't expose a live process's, so none is assumed). A cargo or rustc
+that names no path under either root could be writing anywhere: then every target folder written in the
+last 15 minutes is busy and the rest are swept. A Java process (a Gradle daemon) naming no such path keeps
+every agent worktree, which it may hold files in, but no target. A dev-mail server (`cargo xtask
+dev-mail`) and what it runs, apart from rustc, is never unattributed (#1473). Right before each deletion
+the processes are scanned again, so a build that starts mid-run keeps its folder.
 
-It never touches the target folder of a live heavy job (#1673), checked against heavy.ps1's job records
-first, dry run or not: every run's process that is still alive, apart from the sweep's own. Each kept
-folder is named in the report.
+-Apply runs only inside scripts/fleet/heavy.ps1, whose mutex is the one heavy-job queue (docs/fleet.md
+rule 11), so two sweeps never overlap; it refuses outside it (heavy.ps1 sets MAILCRANE_HEAVY=1 for the
+command it runs, #721). It never deletes outside the two roots, never a root itself, never through a
+junction or symlink, and never a seat worktree, a branch or a source file.
 
 .EXAMPLE
 scripts/fleet/disk-sweep.ps1
@@ -54,14 +68,24 @@ param(
     [double] $FreeGB = -1,
     # How many of the newest hash directories of each crate or target are kept, whatever their age.
     [int] $KeepNewest = 8,
+    # A sub-agent worktree whose git admin files (HEAD, index, logs/HEAD) changed more recently is kept.
+    [double] $AgentIdleHours = 2,
+    # Leaves the sub-agent worktrees out (so no gh calls): disk-watch's hourly dry run.
+    [switch] $SkipAgentWorktrees,
     # For the tests: another .worktrees folder, and the crate and target names to treat as the workspace's.
+    # With -WorktreesDir and no -AgentWorktreesDir, there is no second root.
     [string] $WorktreesDir,
+    # For the tests: another .claude\worktrees folder. Given, its agent worktrees are checked even with
+    # -CargoOnly.
+    [string] $AgentWorktreesDir,
     [string[]] $Crates,
     [string[]] $Targets,
     # For the tests: no QA, report-only or process checks (they look at this machine, not the fixture).
     [switch] $CargoOnly,
-    # For the tests: a JSON list of processes (ProcessId, ParentProcessId, Name, CommandLine) to check
-    # instead of this machine's; with it, -Apply checks them even with -CargoOnly.
+    # For the tests: a JSON list of processes (ProcessId, ParentProcessId, Name, CommandLine,
+    # ExecutablePath, WorkingDirectory, CreationDate) to use instead of this machine's, even with -CargoOnly.
+    # Scan N (the first is the start of the run) reads <file>.<k> for the highest k <= N that exists, else
+    # the file itself, so a test can start a process mid-run.
     [string] $ProcessesFile,
     # For the tests: the heavy lock file whose job records name the live jobs' target folders (#1673).
     # Default: MAILCRANE_HEAVY_LOCK_FILE, else heavy.ps1's own.
@@ -76,20 +100,52 @@ function Stop-Sweep([string] $Message) {
     exit 1
 }
 
+# git prints UTF-8; a branch name that isn't ASCII must come back as it is, to be passed on to gh.
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
+
+# git status may rewrite a worktree's index to refresh it, which would make the sweep's own check read as
+# activity in the idle test below; no git call here takes an optional lock.
+$env:GIT_OPTIONAL_LOCKS = '0'
+
+# For the tests: scripts standing in for git and gh (#1952).
+$script:GitCmd = if ($env:DISK_SWEEP_GIT) { $env:DISK_SWEEP_GIT } else { 'git' }
+$script:GhCmd = if ($env:DISK_SWEEP_GH) { $env:DISK_SWEEP_GH } else { 'gh' }
+
 function Format-GB([double] $Bytes) { '{0:n1} GB' -f ($Bytes / 1GB) }
 
-function Get-Size([string] $Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { return 0 }
-    $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue |
-            Measure-Object -Property Length -Sum).Sum
-    if ($sum) { return [double]$sum } else { return 0 }
+function Test-Reparse($Item) { return [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+
+# The size of a file or folder, never following a junction or symlink: bytes, whether the walk finished
+# within $CapSeconds (0: no cap), and whether it met a reparse point.
+function Measure-Tree([string] $Path, [double] $CapSeconds = 0) {
+    $result = [pscustomobject]@{ bytes = 0.0; complete = $true; reparse = $false }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return $result }
+    if (Test-Reparse $item) { $result.reparse = $true; return $result }
+    if ($item -is [IO.FileInfo]) { $result.bytes = [double]$item.Length; return $result }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($item)
+    while ($stack.Count -gt 0) {
+        if ($CapSeconds -gt 0 -and $clock.Elapsed.TotalSeconds -gt $CapSeconds) { $result.complete = $false; break }
+        $dir = $stack.Pop()
+        try { $entries = $dir.GetFileSystemInfos() } catch { continue }
+        foreach ($e in $entries) {
+            if (Test-Reparse $e) { $result.reparse = $true; continue }
+            if ($e -is [IO.DirectoryInfo]) { $stack.Push($e) } else { $result.bytes += [double]$e.Length }
+        }
+    }
+    return $result
 }
 
+function Get-Size([string] $Path) { return (Measure-Tree $Path).bytes }
+
 # When anything last wrote to a hash directory: the directory itself or its
-# direct children (cargo rewrites fingerprints and outputs there).
+# direct children (cargo rewrites fingerprints and outputs there). A junction or symlink isn't cargo's.
 function Get-LastWrite([IO.DirectoryInfo] $Dir) {
     $last = $Dir.LastWriteTimeUtc
     foreach ($child in (Get-ChildItem -LiteralPath $Dir.FullName -Force -ErrorAction SilentlyContinue)) {
+        if (Test-Reparse $child) { continue }
         if ($child.LastWriteTimeUtc -gt $last) { $last = $child.LastWriteTimeUtc }
     }
     return $last
@@ -103,18 +159,33 @@ function Select-Stale($Dirs, [int] $Keep, [datetime] $Cutoff) {
     return @($dated | Select-Object -Skip $Keep | Where-Object { $_.last -lt $Cutoff } | ForEach-Object { $_.dir })
 }
 
+# A cargo target folder's profiles: debug and release, and <triple>/<profile> for cross builds
+# (cargo-ndk's aarch64-linux-android, x86_64-linux-android).
+function Get-Profiles([string] $Target) {
+    foreach ($p in 'debug', 'release') {
+        $direct = Join-Path $Target $p
+        if (Test-Path -LiteralPath $direct) { $direct }
+    }
+    foreach ($triple in (Get-ChildItem -LiteralPath $Target -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*-*-*' -and -not (Test-Reparse $_) })) {
+        foreach ($p in 'debug', 'release') {
+            $nested = Join-Path $triple.FullName $p
+            if (Test-Path -LiteralPath $nested) { $nested }
+        }
+    }
+}
+
 # A dev-mail server's own command line (#1473), as heavy.ps1 knows the servers (#1210): `cargo xtask
 # dev-mail`, the xtask.exe it starts (`xtask.exe dev-mail`), and `cargo run ... --bin dev-mail` (or
 # `--bin=dev-mail`), which that one starts. A build, test or clippy of the binary isn't one.
 $script:DevMailPattern = '(?i)\bxtask(?:\.exe)?"?[ \t]+dev-mail\b|(?:^|[ \t"])run[ \t][^\r\n]*?--bin(?:=|[ \t]+)"?dev-mail\b'
 
-# Of $Procs (every process: ProcessId, ParentProcessId, Name, CommandLine, CreationDate when known), the
-# ones that may be writing build output: cargo, rustc and java, except a dev-mail server (#1473). QA keeps
-# dev-mail up most of the day, outside the heavy slot (#1210), so counting it blocked every sweep. A server
-# is a cargo or xtask process whose command line starts one (never a shell that runs it), and the cargo and
-# xtask processes under it; a rustc under it still counts, since a server that is compiling writes to its
-# target. A child counts only if it started after its parent, so a reused process id never adopts a build.
-function Get-BuildProcesses($Procs) {
+# Of $Procs (every process: ProcessId, ParentProcessId, Name, CommandLine, CreationDate when known), the ids
+# of the dev-mail servers and what they run (#1473). QA keeps dev-mail up most of the day, outside the
+# heavy slot (#1210). A server is a cargo or xtask process whose command line starts one (never a shell that
+# runs it), and the processes under it. A child counts only if it started after its parent, so a reused
+# process id never adopts a build. The caller still treats a rustc among them as a build, since a server
+# that is compiling writes to its target.
+function Get-ServingIds($Procs) {
     $children = @{}
     foreach ($p in $Procs) {
         $k = [int]$p.ParentProcessId
@@ -134,10 +205,79 @@ function Get-BuildProcesses($Procs) {
             $queue.Enqueue($c)
         }
     }
-    return , @($Procs | Where-Object {
-            "$($_.Name)" -match '^(?i)rustc(\.exe)?$' -or
-            ("$($_.Name)" -match '^(?i)(cargo|java)(\.exe)?$' -and -not $serving.Contains([int]$_.ProcessId))
-        })
+    return , $serving
+}
+
+# --- Paths ---------------------------------------------------------------------
+
+# An 8.3 path (C:\Users\ALEX~1\...) in its long form, component by component; the part that doesn't
+# exist (yet) is kept as it is.
+function Expand-ShortPath([string] $Path) {
+    if (-not $Path.Contains('~')) { return $Path }
+    $parts = $Path.Split('\')
+    $cur = $parts[0]
+    $i = 1
+    for (; $i -lt $parts.Count; $i++) {
+        $part = $parts[$i]
+        if (-not $part.Contains('~')) { $cur = "$cur\$part"; continue }
+        $hit = $null
+        try { $hit = @([IO.Directory]::EnumerateFileSystemEntries($cur + '\', $part))[0] } catch { $hit = $null }
+        if (-not $hit) { break }
+        $cur = "$hit".TrimEnd('\')
+    }
+    if ($i -lt $parts.Count) { $cur = $cur + '\' + ($parts[$i..($parts.Count - 1)] -join '\') }
+    return $cur
+}
+
+# A folder as the sweep compares it: absolute, long form, no trailing separator.
+function Get-Normal([string] $Path) {
+    return (Expand-ShortPath ([IO.Path]::GetFullPath($Path.Replace('/', '\')))).TrimEnd('\')
+}
+
+# What ends a path's first segment after a root.
+$script:SegmentPattern = '^([^\\"''\s;,=*?<>|:]+)'
+
+# The top folders under the roots (root\<first segment>) that a command line, executable path or working
+# directory names, wherever the path sits in it: quoted or not, with / or \, \\?\ or 8.3 forms, after
+# --out-dir=, -C incremental=, --emit=...=, /OUT: or @. Case doesn't matter.
+function Get-NamedTops([string] $Text) {
+    if (-not $Text) { return }
+    $t = $Text.Replace('/', '\')
+    $t = $t -replace '\\\\\?\\|\\\?\?\\', ''
+    $t = $t -replace '\\{2,}', '\'
+    if ($t.Contains('~')) {
+        $t = [regex]::Replace($t, '[A-Za-z]:\\[^"''\s;,=*?<>|]*~[^"''\s;,=*?<>|]*', [Text.RegularExpressions.MatchEvaluator] { param($m) Expand-ShortPath $m.Value })
+    }
+    foreach ($r in $script:roots) {
+        $needle = $r + '\'
+        $at = 0
+        while (($at = $t.IndexOf($needle, $at, [StringComparison]::OrdinalIgnoreCase)) -ge 0) {
+            $rest = $t.Substring($at + $needle.Length)
+            if ($rest -match $script:SegmentPattern) { "$r\$($Matches[1])" }
+            $at += $needle.Length
+        }
+    }
+}
+
+# Whether the sweep may delete $Full: strictly inside one of the two roots, after GetFullPath, and no
+# junction or symlink from that root down to it.
+function Test-SweepPath([string] $Full) {
+    $Full = ([IO.Path]::GetFullPath($Full)).TrimEnd('\')
+    $root = $null
+    foreach ($r in $script:roots) {
+        if ($Full.StartsWith($r + '\', [StringComparison]::OrdinalIgnoreCase)) { $root = $r }
+    }
+    if (-not $root) { return $false }
+    $p = $Full
+    while ($true) {
+        try { $attr = [IO.File]::GetAttributes($p) } catch { return $false }
+        if ($attr -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        if ($p.Length -le $root.Length) { return $true }
+        $parent = [IO.Path]::GetDirectoryName($p)
+        # No parent, or no shorter one: never loop, never allow.
+        if (-not $parent -or $parent.Length -ge $p.Length) { return $false }
+        $p = $parent.TrimEnd('\')
+    }
 }
 
 # --- Where ---------------------------------------------------------------------
@@ -146,6 +286,8 @@ function Get-BuildProcesses($Procs) {
 $Crates = @($Crates | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $Targets = @($Targets | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
+# Both roots come from the main checkout (the git common dir's parent), never from the current folder.
+$agentRoot = $null
 if ($WorktreesDir) {
     $worktrees = (Resolve-Path -LiteralPath $WorktreesDir -ErrorAction SilentlyContinue).Path
     if (-not $worktrees) { Stop-Sweep "$WorktreesDir doesn't exist." }
@@ -156,7 +298,18 @@ if ($WorktreesDir) {
     $root = Split-Path ($common -replace '/', '\') -Parent
     $worktrees = Join-Path $root '.worktrees'
     if (-not (Test-Path -LiteralPath $worktrees)) { Stop-Sweep "$worktrees doesn't exist." }
+    $agentRoot = Join-Path $root '.claude\worktrees'
 }
+if ($AgentWorktreesDir) {
+    $agentRoot = (Resolve-Path -LiteralPath $AgentWorktreesDir -ErrorAction SilentlyContinue).Path
+    if (-not $agentRoot) { Stop-Sweep "$AgentWorktreesDir doesn't exist." }
+}
+if ($agentRoot -and -not (Test-Path -LiteralPath $agentRoot -PathType Container)) { $agentRoot = $null }
+$worktrees = Get-Normal $worktrees
+if ($agentRoot) { $agentRoot = Get-Normal $agentRoot }
+$script:roots = @(@($worktrees, $agentRoot) | Where-Object { $_ })
+# Where git and gh run for the repository-wide calls (worktree remove and prune, pr list).
+$repoDir = if ($root) { $root } elseif ($agentRoot) { Split-Path $agentRoot -Parent } else { $worktrees }
 
 # The workspace's crate names (build/<crate>/) and target names (incremental/<target>-<hash>).
 if ($Crates.Count -eq 0 -or $Targets.Count -eq 0) {
@@ -173,31 +326,148 @@ foreach ($c in $Crates) { [void]$crateSet.Add($c) }
 $targetSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 foreach ($t in $Targets) { [void]$targetSet.Add($t) }
 
-# --- Before deleting -----------------------------------------------------------
+if ($Apply -and $env:MAILCRANE_HEAVY -ne '1') {
+    Stop-Sweep '-Apply deletes build output, so it runs only inside the heavy-job mutex (docs/fleet.md rule 11): scripts/fleet/heavy.ps1 powershell -NoProfile -File scripts/fleet/disk-sweep.ps1 -Apply'
+}
 
-if ($Apply) {
-    if ($env:MAILCRANE_HEAVY -ne '1') {
-        Stop-Sweep '-Apply deletes build output, so it runs only inside the heavy-job mutex (docs/fleet.md rule 11): scripts/fleet/heavy.ps1 powershell -NoProfile -File scripts/fleet/disk-sweep.ps1 -Apply'
+# --- Busy folders ----------------------------------------------------------------
+
+$report = [ordered]@{}
+$kept = New-Object System.Collections.Generic.List[string]
+$keptTops = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+$script:deleted = 0.0
+$script:failures = 0
+
+# How a top folder is named in the report: its name, under .claude/worktrees/ for the second root.
+function Get-Label([string] $Top) {
+    if ($agentRoot -and $Top.StartsWith($agentRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        return '.claude/worktrees/' + $Top.Substring($agentRoot.Length + 1)
     }
-    if (-not $CargoOnly -or $ProcessesFile) {
-        $procs = if ($ProcessesFile) {
-            @(Get-Content -Raw -LiteralPath $ProcessesFile | ConvertFrom-Json)
-        } else {
-            @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-        }
-        # Without a process table (WMI failing), every cargo, rustc and java counts, as before #1473.
-        if ($procs.Count -eq 0) {
-            $procs = @(Get-Process -Name cargo, rustc, java -ErrorAction SilentlyContinue | ForEach-Object {
-                    [pscustomobject]@{ ProcessId = $_.Id; ParentProcessId = 0; Name = $_.ProcessName; CommandLine = '' }
-                })
-        }
-        $busy = Get-BuildProcesses $procs
-        if ($busy.Count -gt 0) {
-            $names = ($busy | ForEach-Object { "$($_.Name -replace '(?i)\.exe$', '') ($($_.ProcessId))" }) -join ', '
-            Stop-Sweep "a build may be writing: $names. Wait for it (and run ./gradlew --stop), then try again."
+    if ($Top.StartsWith($worktrees + '\', [StringComparison]::OrdinalIgnoreCase)) { return $Top.Substring($worktrees.Length + 1) }
+    return $Top
+}
+
+# A kept folder, reported once.
+function Add-Kept([string] $Top, [string] $Why) {
+    if ($keptTops.Add($Top)) { $kept.Add("$(Get-Label $Top): $Why") }
+}
+
+# The live heavy jobs' target folders and worktrees (#1673), read once: with -Apply the sweep holds the
+# heavy slot, so no new job starts during it. Its own run is left out, by its command.
+. (Join-Path $PSScriptRoot 'heavy-jobs.ps1')
+if (-not $HeavyLockFile) {
+    $HeavyLockFile = if ($env:MAILCRANE_HEAVY_LOCK_FILE) { $env:MAILCRANE_HEAVY_LOCK_FILE } else { Join-Path $env:LOCALAPPDATA 'mailcrane\heavy.lock' }
+}
+$heavyTops = @{}
+foreach ($r in @(Get-HeavyJobRecords $HeavyLockFile)) {
+    if ("$($r.command)" -match 'disk-sweep\.ps1') { continue }
+    if (-not (Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart))) { continue }
+    foreach ($path in @("$($r.target)", "$($r.dir)")) {
+        if (-not $path) { continue }
+        # A record names the folder itself; with a separator after it, Get-NamedTops finds its top folder.
+        foreach ($top in @(Get-NamedTops ($path.TrimEnd('\', '/') + '\'))) {
+            if (-not $heavyTops.ContainsKey($top)) { $heavyTops[$top] = "heavy job of $($r.seat) pid $($r.pid)" }
         }
     }
 }
+
+# Processes are scanned unless a test asked for a cargo-only run (this machine's processes aren't the fixture's).
+$scanProcesses = (-not $CargoOnly) -or [bool]$ProcessesFile
+$script:scans = 0
+
+function Get-ProcessTable {
+    $script:scans++
+    if ($ProcessesFile) {
+        $file = $ProcessesFile
+        for ($k = 2; $k -le $script:scans; $k++) {
+            if (Test-Path -LiteralPath "$ProcessesFile.$k") { $file = "$ProcessesFile.$k" }
+        }
+        $raw = Get-Content -Raw -LiteralPath $file
+        if (-not "$raw".Trim()) { return , @() }
+        $parsed = $raw | ConvertFrom-Json
+        return , @($parsed | ForEach-Object { $_ })
+    }
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    # Without a process table (WMI failing), every cargo, rustc and java counts as unattributed.
+    if ($procs.Count -eq 0) {
+        $procs = @(Get-Process -Name cargo, rustc, java -ErrorAction SilentlyContinue | ForEach-Object {
+                [pscustomobject]@{ ProcessId = $_.Id; ParentProcessId = 0; Name = $_.ProcessName; CommandLine = '' }
+            })
+    }
+    return , $procs
+}
+
+# What a process table says is busy: tops (top folder -> "<process> pid N"), plus the first cargo or rustc
+# and the first java that name no path under either root (unattributed). The heavy jobs' folders are in it.
+function Get-BusyInfo($Procs) {
+    $tops = @{}
+    foreach ($k in $heavyTops.Keys) { $tops[$k] = $heavyTops[$k] }
+    $info = [pscustomobject]@{ tops = $tops; cargo = $null; java = $null }
+    if (-not $Procs) { return $info }
+    $serving = Get-ServingIds $Procs
+    foreach ($p in $Procs) {
+        $name = "$($p.Name)" -replace '(?i)\.exe$', ''
+        $named = @(foreach ($text in @("$($p.CommandLine)", "$($p.ExecutablePath)", "$($p.WorkingDirectory)")) { Get-NamedTops $text })
+        foreach ($top in $named) {
+            if (-not $tops.ContainsKey($top)) { $tops[$top] = "$name pid $($p.ProcessId)" }
+        }
+        if ($named.Count -gt 0) { continue }
+        if ($name -match '^(?i)rustc$' -or ($name -match '^(?i)cargo$' -and -not $serving.Contains([int]$p.ProcessId))) {
+            if (-not $info.cargo) { $info.cargo = $p }
+        } elseif ($name -match '^(?i)java$' -and -not $serving.Contains([int]$p.ProcessId)) {
+            if (-not $info.java) { $info.java = $p }
+        }
+    }
+    return $info
+}
+
+# The newest write in a folder's top two levels, and in each cargo profile's .fingerprint (of the folder
+# itself, a target folder, or of its target\, an agent worktree's own).
+function Get-NewestWrite([string] $Top) {
+    $newest = [datetime]::MinValue
+    foreach ($e in @(Get-ChildItem -LiteralPath $Top -Force -ErrorAction SilentlyContinue)) {
+        if ($e.LastWriteTimeUtc -gt $newest) { $newest = $e.LastWriteTimeUtc }
+        if (-not $e.PSIsContainer -or (Test-Reparse $e)) { continue }
+        foreach ($e2 in @(Get-ChildItem -LiteralPath $e.FullName -Force -ErrorAction SilentlyContinue)) {
+            if ($e2.LastWriteTimeUtc -gt $newest) { $newest = $e2.LastWriteTimeUtc }
+        }
+    }
+    $targets = @($Top) + @(Join-Path $Top 'target' | Where-Object { Test-Path -LiteralPath $_ })
+    foreach ($t in $targets) {
+        foreach ($profile in @(Get-Profiles $t)) {
+            foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $profile '.fingerprint') -Force -ErrorAction SilentlyContinue)) {
+                if ($f.LastWriteTimeUtc -gt $newest) { $newest = $f.LastWriteTimeUtc }
+            }
+        }
+    }
+    return $newest
+}
+
+# Why a top folder is busy, or '' when it isn't. -Agent: an agent worktree, which an unattributed java
+# (a Gradle daemon holding android/.gradle files) also keeps.
+function Get-BusyReason($Info, [string] $Top, [switch] $Agent) {
+    if ($Info.tops.ContainsKey($Top)) { return "busy ($($Info.tops[$Top]))" }
+    if ($Agent -and $Info.java) { return "busy (java pid $($Info.java.ProcessId), naming no folder, may hold its files)" }
+    if ($Info.cargo) {
+        $minutes = ([datetime]::UtcNow - (Get-NewestWrite $Top)).TotalMinutes
+        if ($minutes -lt 15) { return ('busy: written {0} min ago while an unattributed cargo runs' -f [Math]::Max(0, [int][Math]::Floor($minutes))) }
+    }
+    return ''
+}
+
+# One more process scan right before a deletion (#1952), so a build that started since the decision keeps
+# its folder. $true when the folder is (now) kept.
+function Test-BusyNow([string] $Top, [switch] $Agent) {
+    if ($keptTops.Contains($Top)) { return $true }
+    if (-not $scanProcesses) { return $false }
+    $why = Get-BusyReason (Get-BusyInfo (Get-ProcessTable)) $Top -Agent:$Agent
+    if ($why) { Add-Kept $Top $why; return $true }
+    return $false
+}
+
+$busy = Get-BusyInfo $(if ($scanProcesses) { Get-ProcessTable } else { @() })
+
+# --- Cutoff ----------------------------------------------------------------------
 
 # Under -LowSpaceGB free, today's build output is fair game too (#761): a 24-h cutoff freed only 2.7 GB
 # while the drive sat near 49 GB. The newest -KeepNewest of each crate or target always stay.
@@ -214,24 +484,30 @@ elseif ($freeNow -lt $LowSpaceGB) { $tierGB = $LowSpaceGB; $tierHours = $LowSpac
 if ($null -ne $tierGB -and -not $PSBoundParameters.ContainsKey('KeepHours')) { $KeepHours = $tierHours }
 if ($null -ne $tierGB) { Write-Output ('disk-sweep: under {0} GB free ({1:n1} GB), so the cutoff is {2} h.' -f $tierGB, $freeNow, $KeepHours) }
 $cutoff = [datetime]::UtcNow.AddHours(-$KeepHours)
-$report = [ordered]@{}
-$deleted = 0.0
-$failures = 0
 
-# Deletes (or only measures) $Dirs, counting them under $Category.
-function Remove-Swept([string] $Category, $Items) {
+function Add-Report([string] $Category, [double] $Bytes) {
+    if (-not $report.Contains($Category)) { $report[$Category] = [pscustomobject]@{ count = 0; bytes = 0.0 } }
+    $report[$Category].count++
+    $report[$Category].bytes += $Bytes
+}
+
+# Deletes (or only measures) $Items, counting them under $Category. $Top is the folder they are in: with
+# -Apply it is checked for a new build first, once per call.
+function Remove-Swept([string] $Category, $Items, [string] $Top) {
+    $Items = @($Items | Where-Object { $_ })
+    if ($Items.Count -eq 0) { return }
+    if ($Apply -and $Top -and (Test-BusyNow $Top)) { return }
     foreach ($item in $Items) {
         $full = $item.FullName
-        # Never outside .worktrees, whatever a path contains.
-        if (-not $full.StartsWith($worktrees + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { continue }
-        $size = if ($item -is [IO.FileInfo]) { [double]$item.Length } else { Get-Size $full }
-        if (-not $report.Contains($Category)) { $report[$Category] = [pscustomobject]@{ count = 0; bytes = 0.0 } }
-        $report[$Category].count++
-        $report[$Category].bytes += $size
+        # Never outside the two roots, never a root, never through a junction, whatever a path contains.
+        if (-not (Test-SweepPath $full)) { $kept.Add("$full`: outside the roots or behind a junction or symlink, not touched"); continue }
+        $m = Measure-Tree $full
+        if ($m.reparse) { $kept.Add("$full`: holds a junction or symlink, not followed or deleted"); continue }
+        Add-Report $Category $m.bytes
         if ($Apply) {
             try {
                 Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
-                $script:deleted += $size
+                $script:deleted += $m.bytes
             } catch {
                 $script:failures++
                 Write-Verbose "couldn't delete $full`: $_"
@@ -242,59 +518,198 @@ function Remove-Swept([string] $Category, $Items) {
 
 # --- 1. Cargo ------------------------------------------------------------------
 
-# The target folders live heavy jobs build in (#1673): never swept, whatever their age. The sweep's own
-# run (it runs inside heavy.ps1) is left out, by its command.
-. (Join-Path $PSScriptRoot 'heavy-jobs.ps1')
-if (-not $HeavyLockFile) {
-    $HeavyLockFile = if ($env:MAILCRANE_HEAVY_LOCK_FILE) { $env:MAILCRANE_HEAVY_LOCK_FILE } else { Join-Path $env:LOCALAPPDATA 'mailcrane\heavy.lock' }
+$cargoRoots = @([pscustomobject]@{ dir = $worktrees; build = 'cargo build/'; incremental = 'cargo incremental/' })
+if ($agentRoot) {
+    $cargoRoots += [pscustomobject]@{ dir = $agentRoot; build = 'agent cargo build/'; incremental = 'agent cargo incremental/' }
 }
-$liveTargets = @{}
-foreach ($r in @(Get-HeavyJobRecords $HeavyLockFile)) {
-    if (-not $r.target -or "$($r.command)" -match 'disk-sweep\.ps1') { continue }
-    if (-not (Test-HeavyJobAlive ([int]$r.pid) ([long]$r.pidStart))) { continue }
-    $liveTargets[([IO.Path]::GetFullPath("$($r.target)").TrimEnd('\'))] = "$($r.seat) (pid $($r.pid))"
-}
-$kept = @()
-
-$profiles = foreach ($target in (Get-ChildItem -LiteralPath $worktrees -Directory -Filter 'target-*' -ErrorAction SilentlyContinue)) {
-    $user = $null
-    foreach ($k in $liveTargets.Keys) {
-        if ([string]::Equals($k, $target.FullName.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { $user = $liveTargets[$k] }
-    }
-    if ($user) { $kept += "$($target.Name): a live heavy job uses it, $user"; continue }
-    foreach ($p in 'debug', 'release') {
-        $direct = Join-Path $target.FullName $p
-        if (Test-Path -LiteralPath $direct) { $direct }
-    }
-    # Cross builds: <triple>/debug (cargo-ndk's aarch64-linux-android, x86_64-linux-android).
-    foreach ($triple in (Get-ChildItem -LiteralPath $target.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*-*-*' })) {
-        foreach ($p in 'debug', 'release') {
-            $nested = Join-Path $triple.FullName $p
-            if (Test-Path -LiteralPath $nested) { $nested }
+foreach ($cr in $cargoRoots) {
+    foreach ($target in (Get-ChildItem -LiteralPath $cr.dir -Directory -Filter 'target-*' -ErrorAction SilentlyContinue)) {
+        $top = $target.FullName.TrimEnd('\')
+        if (Test-Reparse $target) { Add-Kept $top 'a junction or symlink, not followed'; continue }
+        $why = Get-BusyReason $busy $top
+        if ($why) { Add-Kept $top $why; continue }
+        foreach ($profile in @(Get-Profiles $top)) {
+            # build/<crate>/<hash>/: only this workspace's crates.
+            $build = Join-Path $profile 'build'
+            foreach ($crate in (Get-ChildItem -LiteralPath $build -Directory -ErrorAction SilentlyContinue)) {
+                if (-not $crateSet.Contains($crate.Name)) { continue }
+                $hashes = @(Get-ChildItem -LiteralPath $crate.FullName -Directory -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Name -match '^[0-9a-f]{16}$' })
+                Remove-Swept $cr.build (Select-Stale $hashes $KeepNewest $cutoff) $top
+            }
+            # incremental/<target>-<hash>/: only this workspace's targets, grouped by target.
+            $incremental = Join-Path $profile 'incremental'
+            $groups = Get-ChildItem -LiteralPath $incremental -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^(.+)-[0-9a-z]{10,16}$' -and $targetSet.Contains(($_.Name -replace '-[0-9a-z]{10,16}$', '')) } |
+                Group-Object { $_.Name -replace '-[0-9a-z]{10,16}$', '' }
+            foreach ($g in $groups) {
+                Remove-Swept $cr.incremental (Select-Stale $g.Group $KeepNewest $cutoff) $top
+            }
         }
     }
 }
 
-foreach ($profile in $profiles) {
-    # build/<crate>/<hash>/: only this workspace's crates.
-    $build = Join-Path $profile 'build'
-    foreach ($crate in (Get-ChildItem -LiteralPath $build -Directory -ErrorAction SilentlyContinue)) {
-        if (-not $crateSet.Contains($crate.Name)) { continue }
-        $hashes = @(Get-ChildItem -LiteralPath $crate.FullName -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match '^[0-9a-f]{16}$' })
-        Remove-Swept 'cargo build/' (Select-Stale $hashes $KeepNewest $cutoff)
+# --- 2. Sub-agent worktrees --------------------------------------------------------
+
+# Runs git (or the test's stand-in) with these arguments, each passed as one: its output lines, stderr
+# included, with $LASTEXITCODE set.
+function Invoke-Git([string[]] $Arguments) {
+    return @(& $script:GitCmd @Arguments 2>&1 | ForEach-Object { "$_" })
+}
+
+# A branch's PRs, one gh call per branch per run (rule 128): ok (gh answered) and prs.
+$ghCache = @{}
+function Get-BranchPrs([string] $Branch) {
+    if ($ghCache.ContainsKey($Branch)) { return $ghCache[$Branch] }
+    $entry = [pscustomobject]@{ ok = $false; prs = @() }
+    Push-Location -LiteralPath $repoDir
+    try {
+        $out = @(& $script:GhCmd pr list --state all --head $Branch --json 'number,state,headRefOid' 2>$null | ForEach-Object { "$_" })
+        if ($LASTEXITCODE -eq 0) {
+            try {
+                $parsed = ($out -join "`n") | ConvertFrom-Json -ErrorAction Stop
+                $entry.prs = @($parsed | ForEach-Object { $_ })
+                $entry.ok = $true
+            } catch { $entry.ok = $false }
+        }
+    } finally { Pop-Location }
+    $ghCache[$Branch] = $entry
+    return $entry
+}
+
+function Test-Ancestor([string] $Path, [string] $A, [string] $B) {
+    [void](Invoke-Git @('-C', $Path, 'merge-base', '--is-ancestor', $A, $B))
+    return ($LASTEXITCODE -eq 0)
+}
+
+$script:ghDown = $false
+$script:staleSeen = $false
+
+# Why a worktree's work isn't known to be safe elsewhere, or '' when it is. The repo squash-merges, so
+# being in origin/main alone never makes a branch merged.
+function Get-UnsafeReason([string] $Path, [string] $Head, [string] $Branch) {
+    if (-not $Branch) {
+        if (Test-Ancestor $Path $Head 'origin/main') { return '' }
+        $refs = @(Invoke-Git @('-C', $Path, 'branch', '-a', '--contains', $Head, '--format=%(refname)') | Where-Object { $_ -like 'refs/*' })
+        if ($LASTEXITCODE -eq 0 -and $refs.Count -gt 0) { return '' }
+        return 'unreachable commits (a detached HEAD no ref holds)'
     }
-    # incremental/<target>-<hash>/: only this workspace's targets, grouped by target.
-    $incremental = Join-Path $profile 'incremental'
-    $groups = Get-ChildItem -LiteralPath $incremental -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^(.+)-[0-9a-z]{10,16}$' -and $targetSet.Contains(($_.Name -replace '-[0-9a-z]{10,16}$', '')) } |
-        Group-Object { $_.Name -replace '-[0-9a-z]{10,16}$', '' }
-    foreach ($g in $groups) {
-        Remove-Swept 'cargo incremental/' (Select-Stale $g.Group $KeepNewest $cutoff)
+    $prs = Get-BranchPrs $Branch
+    if (-not $prs.ok) { $script:ghDown = $true; return 'PR state unknown (gh failed)' }
+    $open = @($prs.prs | Where-Object { "$($_.state)" -eq 'OPEN' })
+    if ($open.Count -gt 0) { return "PR #$($open[0].number) is open" }
+    $done = @($prs.prs | Where-Object { "$($_.state)" -in 'MERGED', 'CLOSED' })
+    foreach ($pr in $done) {
+        $oid = "$($pr.headRefOid)"
+        if (-not $oid) { continue }
+        if ($oid -eq $Head -or (Test-Ancestor $Path $Head $oid)) { return '' }
+    }
+    if ($done.Count -gt 0) { return "commits after PR #$($done[0].number)'s head" }
+    $track = (Invoke-Git @('-C', $Path, 'for-each-ref', '--format=%(upstream:track)', "refs/heads/$Branch")) -join ' '
+    if ($track -match '\[gone\]') {
+        if (Test-Ancestor $Path $Head 'origin/main') { return '' }
+        $others = @(Invoke-Git @('-C', $Path, 'branch', '--contains', $Head, '--format=%(refname)') |
+                Where-Object { $_ -like 'refs/heads/*' -and $_ -ne "refs/heads/$Branch" })
+        if ($LASTEXITCODE -eq 0 -and $others.Count -gt 0) { return '' }
+        return 'upstream gone, and no other branch or origin/main holds HEAD'
+    }
+    return "no merged or closed PR for $Branch"
+}
+
+# Why an agent worktree stays, or '' when it can go: each check in the spec's order (#1952).
+function Get-AgentKeepReason([string] $Path) {
+    $dotGit = Join-Path $Path '.git'
+    if (-not (Test-Path -LiteralPath $dotGit -PathType Leaf)) { return 'not a linked worktree (no .git file)' }
+    $line = "$(Get-Content -LiteralPath $dotGit -TotalCount 1 -ErrorAction SilentlyContinue)"
+    if ($line -notmatch '^gitdir:\s*(.+?)\s*$') { return 'not a linked worktree (.git names no gitdir)' }
+    $admin = $Matches[1].Replace('/', '\')
+    if (-not [IO.Path]::IsPathRooted($admin)) { $admin = Join-Path $Path $admin }
+    if (-not (Test-Path -LiteralPath $admin -PathType Container)) {
+        $script:staleSeen = $true
+        return 'stale: its admin dir is missing (see git worktree prune --dry-run below; the sweep never prunes)'
+    }
+    # When its git admin files last changed, read before any git call here can touch them (used by check 4).
+    $newest = $null
+    foreach ($f in 'HEAD', 'index', 'logs\HEAD') {
+        $item = Get-Item -LiteralPath (Join-Path $admin $f) -Force -ErrorAction SilentlyContinue
+        if ($item -and ($null -eq $newest -or $item.LastWriteTimeUtc -gt $newest)) { $newest = $item.LastWriteTimeUtc }
+    }
+    # 1. Not locked: the lock is its owner's to clear, even when the pid in it is gone.
+    $lock = Join-Path $admin 'locked'
+    if (Test-Path -LiteralPath $lock) {
+        $reason = "$(Get-Content -Raw -LiteralPath $lock -ErrorAction SilentlyContinue)".Trim()
+        $alive = ''
+        if ($reason -match '\(pid (\d+)\)') {
+            $alive = if (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue) { ", pid $($Matches[1]) alive" } else { ", pid $($Matches[1]) not running" }
+        }
+        if (-not $reason) { $reason = '(no reason given)' }
+        return "locked: $reason$alive"
+    }
+    # 2. Clean. Ignored files (android/.gradle, build/, target/) don't count; git worktree remove deletes them.
+    $status = @(Invoke-Git @('-C', $Path, 'status', '--porcelain'))
+    if ($LASTEXITCODE -ne 0) { return "git status failed: $(@($status)[0])" }
+    $dirty = @($status | Where-Object { $_.Trim() }).Count
+    if ($dirty -gt 0) { return "dirty ($dirty files)" }
+    # 3. Its work is safe elsewhere.
+    $head = "$(@(Invoke-Git @('-C', $Path, 'rev-parse', 'HEAD'))[0])".Trim()
+    if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-fA-F]+$') { return "HEAD unreadable: $head" }
+    $branch = "$(@(Invoke-Git @('-C', $Path, 'symbolic-ref', '-q', '--short', 'HEAD'))[0])".Trim()
+    if ($LASTEXITCODE -ne 0) { $branch = '' }
+    $unsafe = Get-UnsafeReason $Path $head $branch
+    if ($unsafe) { return $unsafe }
+    # 4. Idle: its git admin files haven't changed for -AgentIdleHours.
+    if ($null -eq $newest) { return 'idle time unknown (no HEAD, index or logs/HEAD)' }
+    $hours = ([datetime]::UtcNow - $newest).TotalHours
+    if ($hours -lt $AgentIdleHours) { return ('active {0:0.0} h ago (under {1} h)' -f $hours, $AgentIdleHours) }
+    # 5. Not busy.
+    return (Get-BusyReason $busy $Path -Agent)
+}
+
+$plans = New-Object System.Collections.Generic.List[string]
+$sweepAgents = $agentRoot -and -not $SkipAgentWorktrees -and ((-not $CargoOnly) -or $PSBoundParameters.ContainsKey('AgentWorktreesDir'))
+if ($sweepAgents) {
+    $removable = @()
+    foreach ($wt in @(Get-ChildItem -LiteralPath $agentRoot -Directory -Filter 'agent-*' -ErrorAction SilentlyContinue)) {
+        $path = $wt.FullName.TrimEnd('\')
+        # The main checkout and .claude\worktrees itself are never candidates; neither is a junction.
+        if ($root -and [string]::Equals($path, $root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not (Test-SweepPath $path)) { Add-Kept $path 'a junction or symlink, or outside the roots'; continue }
+        $why = Get-AgentKeepReason $path
+        if ($why) { Add-Kept $path $why } else { $removable += $path }
+    }
+    # gh failing for one branch means it may fail for any: no agent worktree is removed this run.
+    if ($script:ghDown) {
+        foreach ($path in $removable) { Add-Kept $path 'PR state unknown (gh failed)' }
+        $removable = @()
+    }
+    if ($script:staleSeen) {
+        foreach ($l in @(Invoke-Git @('-C', $repoDir, 'worktree', 'prune', '--dry-run', '--verbose'))) { if ($l.Trim()) { $plans.Add("prune --dry-run: $l") } }
+    }
+    foreach ($path in $removable) {
+        $m = Measure-Tree $path 60
+        if ($m.reparse) { Add-Kept $path 'holds a junction or symlink, not followed or removed'; continue }
+        $size = if ($m.complete) { Format-GB $m.bytes } else { 'size unknown' }
+        $bytes = if ($m.complete) { $m.bytes } else { 0.0 }
+        if (-not $Apply) {
+            Add-Report 'agent worktrees' $bytes
+            $plans.Add("would remove $(Get-Label $path) ($size)")
+            continue
+        }
+        if (Test-BusyNow $path -Agent) { continue }
+        # Never --force: git refuses a dirty or locked worktree once more. The branch stays.
+        $out = @(Invoke-Git @('-C', $repoDir, 'worktree', 'remove', $path))
+        if ($LASTEXITCODE -ne 0) {
+            $first = @($out | Where-Object { $_.Trim() })[0]
+            Add-Kept $path "git worktree remove failed: $first"
+            continue
+        }
+        Add-Report 'agent worktrees' $bytes
+        $script:deleted += $bytes
+        $plans.Add("removed $(Get-Label $path) ($size)")
     }
 }
 
-# --- 2. QA APKs ------------------------------------------------------------------
+# --- 3. QA APKs ------------------------------------------------------------------
 
 if (-not $CargoOnly) {
     $qa = Join-Path $worktrees 'qa-artifacts'
@@ -327,9 +742,10 @@ foreach ($k in $report.Keys) {
     $total += $report[$k].bytes
 }
 if ($report.Count -eq 0) { Write-Output '  nothing' }
+foreach ($p in $plans) { Write-Output "  $p" }
 foreach ($k in $kept) { Write-Output "  kept $k" }
 Write-Output ('  {0,-24} {1,10}' -f 'total', (Format-GB $total))
-if ($Apply -and $failures -gt 0) { Write-Output "  $failures item(s) couldn't be deleted (in use?); run again later." }
+if ($Apply -and $script:failures -gt 0) { Write-Output "  $($script:failures) item(s) couldn't be deleted (in use?); run again later." }
 
 if (-not $CargoOnly) {
     Write-Output ''
