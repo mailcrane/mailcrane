@@ -24,6 +24,9 @@ enum class SettingsScreenId(
 
     /** UnifiedPush, opened from Advanced (#1282). */
     PushWakeUps(R.string.settings_screen_push_wake_ups),
+
+    /** Every account's trusted picture senders, opened from Privacy & security (#2024). */
+    TrustedImages(R.string.settings_trusted_images_title),
     About(R.string.about_title),
 
     /** One account's page; a breadcrumb names the account instead. */
@@ -32,13 +35,15 @@ enum class SettingsScreenId(
 
     /**
      * The screen Back returns to, and the first part of a breadcrumb when it isn't the top level: Advanced for Push
-     * wake-ups (#1282), the top level for every other screen, none for the top level itself.
+     * wake-ups (#1282), Privacy & security for the trusted picture senders (#2024), the top level for every other
+     * screen, none for the top level itself.
      */
     val parent: SettingsScreenId?
         get() =
             when (this) {
                 Top -> null
                 PushWakeUps -> Advanced
+                TrustedImages -> PrivacyAndSecurity
                 else -> Top
             }
 }
@@ -312,11 +317,13 @@ val settingsRegistry: List<SettingEntry> =
             screen = SettingsScreenId.Account,
             scope = SettingScope.Account,
         ),
-        // The account page's trusted image senders (#555).
+        // The account page's row to its trusted image senders (#555, their own page since #2024). One key, on the
+        // account page: the Privacy & security row opens a view over the same per-account lists.
         SettingEntry(
             TRUSTED_IMAGES_KEY,
-            R.string.settings_trusted_images_header,
+            R.string.settings_trusted_images_title,
             R.string.settings_trusted_images_explain,
+            listOf(R.string.settings_trusted_images_header),
             screen = SettingsScreenId.Account,
             scope = SettingScope.Account,
         ),

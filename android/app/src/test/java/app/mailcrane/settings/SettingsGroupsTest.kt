@@ -47,6 +47,7 @@ class SettingsGroupsTest {
             appLock = { Text("app lock") },
             advanced = { Text("advanced") },
             debugTools = { Text("debug tools") },
+            trustedImages = { Text("trusted images page") },
         )
 
     /** The groups and the screens they open, by hand (#1282): every app-wide setting lives on one of them. */
@@ -147,6 +148,25 @@ class SettingsGroupsTest {
         compose.onAllNodesWithText("debug tools").assertCountEquals(1)
         compose.onNodeWithTag("group-PushWakeUps").assert(hasText("Push wake-ups")).performClick()
         assertEquals(listOf(SettingsScreenId.PushWakeUps), opened)
+    }
+
+    /** #2024: Privacy & security opens every account's trusted picture senders, a page with no registry key. */
+    @Test
+    fun privacyOpensTheTrustedPictureSendersPage() {
+        val opened = mutableListOf<SettingsScreenId>()
+        show(SettingsScreenId.PrivacyAndSecurity, onOpen = { opened += it })
+        compose
+            .onNodeWithTag("group-TrustedImages")
+            .assert(hasText("Pictures from senders you trust"))
+            .assert(hasText("Each account keeps its own list.", substring = true))
+            .performClick()
+        assertEquals(listOf(SettingsScreenId.TrustedImages), opened)
+    }
+
+    @Test
+    fun theTrustedPictureSendersScreenIsThePage() {
+        show(SettingsScreenId.TrustedImages)
+        compose.onAllNodesWithText("trusted images page").assertCountEquals(1)
     }
 
     @Test

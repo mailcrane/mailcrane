@@ -295,6 +295,13 @@ fun SettingsScreen(
                 appLock = { AppLockSection() },
                 advanced = { AdvancedSection(showHeading = false) },
                 debugTools = { DebugToolsSection(onAccountsChanged) },
+                // Every account's list, each its own section (#2024); new view models each time it opens, so it
+                // starts with no search typed.
+                trustedImages = { back ->
+                    PageViewModels(TRUSTED_IMAGES_ALL) {
+                        TrustedImageSendersPage(accounts, onBack = back, key = TRUSTED_IMAGES_ALL)
+                    }
+                },
             )
         CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
             // Advanced opens Push wake-ups, whose Back returns to Advanced (#1282).
@@ -495,6 +502,7 @@ internal fun groupStatus(
             if (backgroundDownload == null) "" else stringResource(backgroundDownloadLabel(backgroundDownload))
         SettingsScreenId.Encryption,
         SettingsScreenId.PushWakeUps,
+        SettingsScreenId.TrustedImages,
         SettingsScreenId.Top,
         SettingsScreenId.About,
         SettingsScreenId.Account,
