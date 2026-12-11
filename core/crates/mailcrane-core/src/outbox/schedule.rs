@@ -129,6 +129,14 @@ pub async fn decide_scheduled_marking<G>(
         Ok(settings) => settings,
         // It may work next pass: an OAuth token that couldn't be refreshed
         // offline, secure storage locked, the database busy (#1940).
+        // Signed out (an OAuth refresh token gone, #663): recorded as a
+        // sign-out, as a hand-over's 535 is below, and left undecided until
+        // the user signs in again (#1940 review).
+        Err(SendError::SignInAgain) => {
+            tracing::info!("scheduled messages wait for the user to sign in again");
+            crate::account::stored::record_send_sign_out(store, account);
+            return Ok(());
+        }
         Err(error) if is_temporary(&error) || error == SendError::Storage => {
             tracing::info!(
                 code = error_code(&error),
@@ -257,8 +265,6 @@ fn to_device(store: &Store, messages: &[OutboxMessage]) -> Result<(), StoreError
 /// again for its time, for the device to send. Claimed above, so it's in
 /// `sending`: Retry's requeue doesn't match that (#1360).
 fn back_to_device(store: &Store, message: &OutboxMessage) -> Result<(), StoreError> {
-    if store.requeue_interrupted(message.id, message.not_before)? {
-        store.decide_schedule_mode(message.id, message.not_before, ScheduleMode::Device)?;
-    }
+    store.requeue_for_device(message.id, message.not_before)?;
     Ok(())
 }

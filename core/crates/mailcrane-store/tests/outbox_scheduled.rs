@@ -165,3 +165,37 @@ fn a_held_message_is_one_write_and_its_copy_waits_for_its_time() -> R {
     );
     Ok(())
 }
+
+/// #1940 review: back to the device in one write, only from a hand-over.
+#[test]
+fn a_failed_hand_over_goes_to_the_device_in_one_write() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let id = scheduled(&store, ann, 1)?;
+    assert!(!store.requeue_for_device(id, AT)?, "only from sending");
+    assert!(store.claim_scheduled(id, AT)?);
+    assert!(store.requeue_for_device(id, AT)?);
+    let m = row(&store, id)?;
+    assert_eq!(
+        (m.state, m.schedule_mode, m.next_attempt_at, m.attempts),
+        (OutboxState::Queued, ScheduleMode::Device, AT, 0)
+    );
+    // A device send in progress isn't a hand-over.
+    store.set_outbox_state(id, OutboxState::Sending)?;
+    assert!(!store.requeue_for_device(id, AT)?);
+    Ok(())
+}
+
+/// #1940 review: a move starts afresh, so an error from before it doesn't
+/// count as a failed hand-over at the new time.
+#[test]
+fn a_move_clears_the_last_error() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let id = scheduled(&store, ann, 1)?;
+    assert!(store.claim_scheduled(id, AT)?);
+    assert!(store.requeue_hold(id, AT, "network")?);
+    assert!(store.reschedule_outbox(id, AT + 60)?);
+    assert_eq!(row(&store, id)?.last_error, None);
+    Ok(())
+}

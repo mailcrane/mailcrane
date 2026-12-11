@@ -1546,8 +1546,11 @@ fn mode_of(s: &Setup, id: OutboxId) -> (OutboxState, ScheduleMode, i64) {
 async fn a_temporary_hold_failure_leaves_it_undecided_and_the_device_sends_it_at_its_time() {
     let s = holding(&[Fault::TempFailure]).await;
     let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
-    send_due_at(&s, NOW).await;
+    let report = send_due_at(&s, NOW).await;
     assert!(s.smtp.sent().await.is_empty());
+    // The next pass, that asks again, comes within minutes, not at its
+    // time, when the device would take it (#1940 review).
+    assert_eq!(report.next_attempt_at, Some(NOW + HOLD_RECHECK_SECS));
     let m = state(&s, id);
     assert_eq!(
         (m.state, m.schedule_mode, m.next_attempt_at, m.attempts),
@@ -1912,5 +1915,68 @@ async fn a_hand_over_is_marked_from_before_its_claim_until_it_is_recorded() {
             (OutboxState::Sent, ScheduleMode::Server)
         ],
         "recovery never sees it `sending` unmarked"
+    );
+}
+
+/// #1940 review: an OAuth account whose refresh token is gone is signed out,
+/// like a 535 on a hand-over: recorded, and its scheduled messages wait,
+/// undecided, for the user to sign in again, never given to the device.
+#[tokio::test]
+async fn an_oauth_account_signed_out_keeps_its_scheduled_messages_undecided() {
+    let s = holding(&[]).await;
+    s.store
+        .set_oauth_provider(s.account, Some("google"))
+        .expect("provider");
+    let id = schedule(&s.store, &draft(&s, "Later"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(
+        mode_of(&s, id),
+        (OutboxState::Queued, ScheduleMode::Pending, NOW + 3_600)
+    );
+    assert!(s
+        .store
+        .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+        .expect("read"));
+    assert_eq!(s.smtp.connections(), 0, "never asked");
+}
+
+/// #1940 review: a due message still undecided when the device claims it
+/// (the pass's decide step failed, or it fell due just after) is the
+/// device's from the claim, so recovery would look for it in Sent rather
+/// than take it for a hand-over.
+#[tokio::test]
+async fn a_due_undecided_message_is_the_device_s_once_claimed() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Due"), NOW + 60, NOW).expect("scheduled");
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Pending);
+    let prepared = prepare(&s.store, &s.secrets, id, &options(&s), NOW + 60);
+    assert!(matches!(prepared, Ok(Some(_))));
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode),
+        (OutboxState::Sending, ScheduleMode::Device)
+    );
+}
+
+/// #1940 review: a hand-over cut off by the app stopping goes to the
+/// device without any server, so it isn't stuck when IMAP can't be reached.
+#[tokio::test]
+async fn a_cut_off_hold_goes_to_the_device_without_imap() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    let busy = schedule(&s.store, &draft(&s, "Busy"), NOW + 3_600, NOW).expect("scheduled");
+    assert!(s.store.claim_scheduled(id, NOW + 3_600).expect("claim"));
+    assert!(s.store.claim_scheduled(busy, NOW + 3_600).expect("claim"));
+    let moved = recover_interrupted_holds(&s.store, s.account, &|m| m == busy).expect("recover");
+    assert_eq!(moved, 1);
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode, m.next_attempt_at),
+        (OutboxState::Queued, ScheduleMode::Device, NOW + 3_600)
+    );
+    assert_eq!(
+        mode_of(&s, busy),
+        (OutboxState::Sending, ScheduleMode::Pending, NOW + 3_600),
+        "one being handed over is left alone"
     );
 }

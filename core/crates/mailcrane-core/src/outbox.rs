@@ -295,13 +295,16 @@ pub fn prepare(
             }
         }
     }
-    // A scheduled row comes here only once it is due, and the pass's
-    // `decide_scheduled` first marks every due undecided row `device`
-    // (#1940). So a row left `sending` with `schedule_mode = 'pending'` was
-    // claimed by a hand-over to the server, which is how recovery tells the
-    // two apart. The one exception, a row that falls due in the seconds
-    // between the two steps of a pass, is at worst sent again by the device
-    // after a crash: the at-least-once trade-off recovery makes anyway.
+    // A scheduled message comes here only once it is due. One still
+    // undecided (the pass's `decide_scheduled` failed, or it fell due just
+    // after) is the device's from here: recovery takes a message left
+    // `sending` and undecided for a hand-over to the server, and wouldn't
+    // look for it in Sent (#1940 review).
+    if message.schedule_mode == ScheduleMode::Pending {
+        store
+            .decide_schedule_mode(id, message.not_before, ScheduleMode::Device)
+            .map_err(storage)?;
+    }
     if !store.claim_outbox(id).map_err(storage)? {
         return Ok(None);
     }
@@ -524,6 +527,11 @@ pub struct OutboxPending {
 /// (a send whose outcome couldn't be recorded, `NotPrepared::Unrecorded`)
 /// counts too, in [`OutboxPending::held`]: the sender runs recovery again
 /// whenever that isn't zero (#1947 review), so it is checked too.
+///
+/// A scheduled message whose hand-over to the server failed for now
+/// (undecided, with an error) also brings the next look to at most
+/// [`HOLD_RECHECK_SECS`] away, so it is asked again before its time
+/// (#1940 review).
 pub fn status(
     store: &Store,
     account: AccountId,
@@ -532,15 +540,29 @@ pub fn status(
 ) -> Result<OutboxPending, StoreError> {
     let mut queued = 0;
     let mut held = 0;
+    let mut hold_retry = false;
     for message in store.list_outbox(account)? {
         match message.state {
-            OutboxState::Queued => queued += 1,
+            OutboxState::Queued => {
+                queued += 1;
+                // A hand-over that failed for now (#1940 review): asked
+                // again in a few minutes, not only at its time, when the
+                // device would take it.
+                hold_retry |= message.schedule_mode == ScheduleMode::Pending
+                    && message.last_error.is_some()
+                    && message.not_before > now;
+            }
             OutboxState::Sending if !in_flight(message.id) => held += 1,
             _ => {}
         }
     }
     let next_queued = store.next_outbox_attempt(account)?;
     let next_attempt_at = match (next_queued, held > 0) {
+        (Some(at), true) => Some(at.min(now.saturating_add(HOLD_RECHECK_SECS))),
+        (None, true) => Some(now.saturating_add(HOLD_RECHECK_SECS)),
+        (at, false) => at,
+    };
+    let next_attempt_at = match (next_attempt_at, hold_retry) {
         (Some(at), true) => Some(at.min(now.saturating_add(HOLD_RECHECK_SECS))),
         (None, true) => Some(now.saturating_add(HOLD_RECHECK_SECS)),
         (at, false) => at,
@@ -615,6 +637,32 @@ pub async fn recover_interrupted(
     recover_interrupted_except(store, session, account, now, &|_| false).await
 }
 
+/// The local part of recovery (#1940): a hand-over to the server cut off
+/// by the app stopping. Only `decide_scheduled` claims an undecided
+/// message, so one left `sending` and undecided was being handed to the
+/// server. Sent can't tell (a held message isn't there before its time),
+/// and holding it again could leave the server two copies, so the device
+/// sends it at its time: at most one extra copy, never a lost one. Needs no
+/// server, so the FFI runs it even when IMAP can't be reached (#1940
+/// review); [`recover_interrupted_except`] runs it too. Returns how many it
+/// gave to the device.
+pub fn recover_interrupted_holds(
+    store: &Store,
+    account: AccountId,
+    in_flight: &dyn Fn(OutboxId) -> bool,
+) -> Result<usize, StoreError> {
+    let mut moved = 0;
+    for message in store.interrupted_outbox(account)? {
+        if message.schedule_mode != ScheduleMode::Pending || in_flight(message.id) {
+            continue;
+        }
+        if store.requeue_for_device(message.id, message.not_before)? {
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
 /// [`recover_interrupted`], leaving alone the messages `in_flight` says are
 /// being sent right now by this process (#1932): they are `sending`
 /// because a send claimed them, not because one stopped, and queueing one
@@ -630,24 +678,12 @@ pub async fn recover_interrupted_except(
 ) -> Result<usize, crate::sync::SyncError> {
     use mailcrane_imap::ChangeError;
 
-    // A hold cut off by the app stopping (#1940): only `decide_scheduled`
-    // claims an undecided message, so one left `sending` and undecided was
-    // being handed to the server. Sent can't tell (a held message isn't
-    // there before its time), and holding it again could leave the server
-    // two copies, so the device sends it at its time: at most one extra
-    // copy, never a lost one.
-    let (holds, interrupted): (Vec<_>, Vec<_>) = store
+    recover_interrupted_holds(store, account, in_flight)?;
+    let interrupted: Vec<_> = store
         .interrupted_outbox(account)?
         .into_iter()
-        .partition(|m| m.schedule_mode == ScheduleMode::Pending);
-    for message in holds {
-        if in_flight(message.id) {
-            continue;
-        }
-        if store.requeue_interrupted(message.id, message.not_before)? {
-            store.decide_schedule_mode(message.id, message.not_before, ScheduleMode::Device)?;
-        }
-    }
+        .filter(|m| m.schedule_mode != ScheduleMode::Pending)
+        .collect();
     if !interrupted.iter().any(|m| !in_flight(m.id)) {
         return Ok(0);
     }

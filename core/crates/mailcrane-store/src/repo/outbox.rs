@@ -594,13 +594,27 @@ impl Store {
         Ok(())
     }
 
+    /// A hand-over to the server that didn't happen, or one a stopped app
+    /// cut off (#1940): back to `queued` for its time, for this device to
+    /// send, in one write, so a crash can't leave it undecided to be handed
+    /// over again. Only from `sending` and undecided. False if it wasn't.
+    pub fn requeue_for_device(&self, id: OutboxId, not_before: i64) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2, \
+             schedule_mode = 'device' \
+             WHERE id = ?1 AND state = 'sending' AND schedule_mode = 'pending'",
+            params![id.0, not_before],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Moves a queued scheduled message to `send_at` (and lets the server
     /// question be asked again). Returns false if it isn't queued, or the
     /// server already holds it.
     pub fn reschedule_outbox(&self, id: OutboxId, send_at: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "UPDATE outbox SET not_before = ?2, next_attempt_at = ?2, schedule_mode = 'pending' \
-             WHERE id = ?1 AND state = 'queued' AND schedule_mode != 'none'",
+            "UPDATE outbox SET not_before = ?2, next_attempt_at = ?2, schedule_mode = 'pending', \
+             last_error = NULL WHERE id = ?1 AND state = 'queued' AND schedule_mode != 'none'",
             params![id.0, send_at],
         )?;
         Ok(n > 0)
