@@ -410,6 +410,8 @@ class ComposeViewModel
             val startFrom = prefill?.accountId?.takeIf { draft == null } ?: accountId
             _state.update { if (it.fromAccountId == null) it.copy(fromAccountId = startFrom) else it }
             if (prefill != null && _state.value.prefilledWith != prefill) {
+                // A save of an earlier message still running must not give it its draftId back (#1989).
+                endSaves().forEach(core::uploadDraftsSoon)
                 _state.update {
                     it.withOutsideBody(prefill.body).copy(
                         prefilledWith = prefill,
@@ -731,6 +733,9 @@ class ComposeViewModel
          */
         private val leftDraftIds = mutableMapOf<Long, Long?>()
 
+        /** The [saveGeneration] of the message being discarded, which [finishLeft] keeps nothing of (#1989). */
+        private var discardedAt = -1L
+
         /**
          * Ends the message for any save still running (#1352). Returns the accounts the draft moved off (#1254),
          * for the caller to push once its own delete is queued, so their old copies go soon (#1554 review).
@@ -814,47 +819,73 @@ class ComposeViewModel
                 false
             }
 
-        /** Saves [draft] into [draftId], or as a new draft when that one is gone. Returns the draft's id. */
+        /**
+         * Saves [draft] into [draftId], or, with [retryGone], as a new draft when that one is gone. Returns the
+         * draft's id.
+         */
         private suspend fun writeDraft(
             draftId: Long?,
             draft: ComposeDraft,
+            retryGone: Boolean = true,
         ): Long =
             try {
                 core.saveDraft(draftId, draft)
             } catch (e: DraftFailure.NotFound) {
                 // Gone meanwhile, e.g. moved by a save that ran past a failed Send (#1554 review): what's on screen is
                 // kept as a new draft.
-                if (draftId == null) throw e
+                if (draftId == null || !retryGone) throw e
                 core.saveDraft(null, draft)
             }
 
         /**
          * Ends the message on screen when its screen left without closing it (#1989): what was typed is saved as a
          * draft of its own account and pushed, then the screen is [reset] for the next message at once, without
-         * waiting for the save. Nothing is saved for a reply or draft still loading (nothing new to keep), or for a
-         * message being sent or already sent, which keeps its own outcome. Shared files still being read are dropped:
-         * the read belongs to the screen that left, and [sharedFilesRead] ignores it once the state is reset; waiting
-         * for it would hold up the next message. A save that fails (the account was removed) is logged by account id.
+         * waiting for the save. A message emptied has its draft deleted, as on Close. Nothing is kept of a reply or
+         * draft still loading (nothing new to keep), of a message being discarded, or of one being sent or already
+         * sent, which keeps its own outcome. Shared files still being read are dropped, with a log line: the read
+         * belongs to the screen that left, and [sharedFilesRead] ignores it once the state is reset; waiting for it
+         * would hold up the next message.
          */
         private fun finishLeft() {
-            val s = _state.value.copy(sharedFiles = null)
-            val draft = s.toDraft()?.takeIf { s.hasContent && !s.loadingContent && !s.sending && s.result == null }
+            val s = _state.value
+            // Being discarded: nothing to keep, and its delete runs on.
+            val open = discardedAt != saveGeneration && !s.loadingContent && !s.sending && s.result == null
+            val dropped = s.sharedFiles != null
+            if (dropped) runCatching { Log.w(CoreLog.TAG, "compose: shared files still being read dropped") }
+            val kept = s.copy(sharedFiles = null)
+            val draft = kept.toDraft()?.takeIf { open && kept.hasContent }
+            // Emptied: its draft is deleted, as on Close.
+            val emptied = open && !kept.hasContent
             val generation = saveGeneration
-            if (draft != null) leftDraftIds[generation] = s.draftId
+            // Pushed once the draft's move or delete is queued (#1554 review), not at reset().
+            val moved = movedOff.toList().also { movedOff.clear() }
+            if (draft != null || emptied) leftDraftIds[generation] = s.draftId
             reset()
-            if (draft == null) return
             // Read under the lock: a save of that message still running stored its draft here.
-            keepLeft(draft) { leftDraftIds.remove(generation) }
+            when {
+                // Not saved again if gone: the user deleted it from Drafts since.
+                draft != null -> keepLeft(draft, moved, retryGone = false) { leftDraftIds.remove(generation) }
+                emptied ->
+                    viewModelScope.launch {
+                        saveLock.withLock {
+                            val id = leftDraftIds.remove(generation)
+                            id?.let { deleteQuietly(it) }
+                            pushAll(moved, s.fromAccountId.takeIf { id != null })
+                        }
+                    }
+                else -> pushAll(moved, null)
+            }
         }
 
         /**
          * Saves [draft] of a message whose screen has left (#1989) into the draft [draftId] gives (read under
          * [saveLock]), or a new one, and pushes it with the accounts in [moved]. A failure (the account was removed) is
-         * logged by account id.
+         * logged by its error's class.
          */
         private fun keepLeft(
             draft: ComposeDraft,
-            moved: List<Long> = emptyList(),
+            moved: List<Long>,
+            retryGone: Boolean,
             draftId: () -> Long?,
         ) {
             viewModelScope.launch {
@@ -862,17 +893,12 @@ class ComposeViewModel
                     saveLock.withLock {
                         val id = draftId()
                         try {
-                            withContext(NonCancellable) { writeDraft(id, draft) }
+                            withContext(NonCancellable) { writeDraft(id, draft, retryGone) }
                             true
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
-                            runCatching {
-                                Log.w(
-                                    CoreLog.TAG,
-                                    "compose: left draft not saved for account ${draft.accountId}",
-                                )
-                            }
+                        } catch (e: Exception) {
+                            runCatching { Log.w(CoreLog.TAG, "compose: left draft not saved: ${e::class.simpleName}") }
                             false
                         }
                     }
@@ -893,7 +919,7 @@ class ComposeViewModel
             moved: List<Long>,
         ): Boolean {
             if (opening == startGeneration) return false
-            if (failed) keepLeft(draft, moved) { draftId }
+            if (failed) keepLeft(draft, moved, retryGone = true) { draftId }
             return true
         }
 
@@ -1027,8 +1053,9 @@ class ComposeViewModel
 
         /** Fills the screen with the core's reply draft: recipients as chips, subject, quoted body. */
         private fun prefill(reply: ReplyRequest) {
-            // A reply is a message of its own (#1989): it never saves into another message's draft. Its In-Reply-To and
-            // References come with the load.
+            // A reply is a message of its own (#1989): it never saves into another message's draft, nor does a save of
+            // one still running give it its draftId back. Its In-Reply-To and References come with the load.
+            endSaves().forEach(core::uploadDraftsSoon)
             _state.update {
                 it.copy(
                     prefilledFor = reply,
@@ -1651,6 +1678,9 @@ class ComposeViewModel
         /** Discards the message and its saved draft. */
         fun confirmDiscard() {
             val moved = endSaves()
+            // Its screen leaving before the delete ends keeps nothing (#1989 self-review).
+            discardedAt = saveGeneration
+            val opening = startGeneration
             val id = _state.value.draftId
             _state.update { it.copy(confirmingDiscard = false) }
             val account = _state.value.fromAccountId
@@ -1658,7 +1688,8 @@ class ComposeViewModel
                 // Pushed after the delete is queued: the draft may still be on an account it was moving off.
                 id?.let { deleteAfterSaves(it) }
                 pushAll(moved, account.takeIf { id != null })
-                _state.update { it.copy(result = ComposeResult.Closed) }
+                // Left meanwhile: the state is the next message's.
+                if (opening == startGeneration) _state.update { it.copy(result = ComposeResult.Closed) }
             }
         }
 

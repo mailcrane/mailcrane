@@ -1401,7 +1401,7 @@ class ComposeViewModelTest {
         assertTrue("the reply is a draft of its own: $reply", reply != null && reply != 7L)
         assertTrue(
             core.drafts
-                .getValue(reply!!)
+                .getValue(checkNotNull(reply))
                 .bodyText
                 .startsWith("Yes. "),
         )
@@ -1563,6 +1563,98 @@ class ComposeViewModelTest {
         assertEquals("Hi there", draft.bodyText)
         assertEquals(1L, draft.accountId)
         assertTrue("nothing deleted: ${fake.deleted}", fake.deleted.isEmpty())
+    }
+
+    /** A view model on account 1 of [core], session 1, whose first autosave has made draft 100 of "Hi". */
+    private fun savedOnce(
+        core: ComposeCore,
+        scheduler: TestCoroutineScheduler,
+    ) = ComposeViewModel(core, FakeAppSettings()).apply {
+        start(1, session = 1)
+        onRecipientInput(RecipientField.TO, "bob@example.net")
+        onBodyChange("Hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(100L, state.value.draftId)
+    }
+
+    @Test
+    fun anEmptiedMessageLeftOpenHasItsDraftDeleted() {
+        // #1989 self-review: emptied, then left, its draft stayed in Drafts with the old text; Close deletes it.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = twoAccounts()
+        val vm = savedOnce(core, scheduler)
+        vm.onRecipientInput(RecipientField.TO, "")
+        vm.onBodyChange("")
+        core.uploadsSoon.clear()
+        vm.start(2, session = 2)
+        scheduler.runCurrent()
+        assertEquals(listOf(100L), core.deleted)
+        assertEquals("nothing saved after the first", 1, core.saves.size)
+        assertTrue("the delete goes to the server soon", 1L in core.uploadsSoon)
+        assertNull(vm.state.value.draftId)
+    }
+
+    @Test
+    fun aDraftDeletedFromDraftsAfterTheScreenLeftIsNotBroughtBack() {
+        // #1989 self-review: the left message's draft, deleted from Drafts before the next Compose, came back.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = twoAccounts()
+        val vm = savedOnce(core, scheduler)
+        core.drafts.remove(100L)
+        vm.start(2, session = 2)
+        scheduler.runCurrent()
+        assertTrue("not saved as a new draft: ${core.drafts}", core.drafts.isEmpty())
+        assertEquals("tried in place, not again as new: ${core.saves}", listOf(null, 100L), core.saves.map { it.first })
+        assertNull(vm.state.value.error)
+    }
+
+    @Test
+    fun aDiscardEndingAfterTheSwitchKeepsNothingAndLeavesTheNextOpen() {
+        // #1989 self-review: a discard still deleting when the screen left brought the message back as a new draft,
+        // then closed the next message.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            object : ComposeCore by fake {
+                override suspend fun deleteDraft(draftId: Long) {
+                    gate.await()
+                    fake.deleteDraft(draftId)
+                }
+            }
+        val vm = savedOnce(core, scheduler)
+        vm.requestDiscard()
+        vm.confirmDiscard()
+        vm.start(2, session = 2)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertTrue("nothing kept: ${fake.drafts}", fake.drafts.isEmpty())
+        assertEquals("only the autosave", 1, fake.saves.size)
+        assertNull("the next message stays open", vm.state.value.result)
+        assertEquals(2L, vm.state.value.fromAccountId)
+    }
+
+    @Test
+    fun aReplyStartedDuringASaveNeverGetsItsDraft() {
+        // #1989 self-review, with no session: a save of the earlier message still running gave the reply its draftId.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = twoAccounts()
+        val gate = CompletableDeferred<Unit>()
+        val vm = ComposeViewModel(blockingSave(fake, gate), FakeAppSettings())
+        vm.start(1)
+        vm.onBodyChange("hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        vm.start(2, reply = ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertNull(vm.state.value.draftId)
+        assertTrue("the draft it made belongs to no message", 100L in fake.deleted)
     }
 
     @Test
