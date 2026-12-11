@@ -350,6 +350,13 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     })
 }
 
+/// Failed tries after which a deferred Sent copy no longer wakes the app
+/// at its retry time (#1974 review); syncs still retry it. The copy's
+/// back-off doubles from 5 s up to 10 minutes, so 20 tries cover about two
+/// hours of a server that can't be reached; syncs and snooze replays that
+/// fail count too.
+pub const COPY_WAKE_ATTEMPTS: u32 = 20;
+
 impl Store {
     /// Puts a message in the outbox, queued and due at `now` (or at its
     /// `not_before`, if later).
@@ -766,6 +773,57 @@ impl Store {
             |r| r.get(0),
         )?;
         narrow(n, "count")
+    }
+
+    /// When the account's next Sent copy comes due after `now` (#1974): a
+    /// server-held message's copy waits for its time, and a deferred one
+    /// for its retry, up to [`COPY_WAKE_ATTEMPTS`] failed tries (#1974
+    /// review: a copy that can never be saved, as on a server refusing a
+    /// Sent folder, would otherwise wake the phone every 10 minutes
+    /// forever; after that only syncs retry it, as before). `None` when none
+    /// waits for a later time (one due now is the next pass's to save).
+    pub fn next_sent_copy_at(
+        &self,
+        account: AccountId,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(copy_next_attempt_at) FROM outbox WHERE account_id = ?1 \
+             AND state = 'sent' AND sent_copy = 'pending' AND copy_next_attempt_at > ?2 \
+             AND copy_attempts < ?3",
+            params![account.0, now, COPY_WAKE_ATTEMPTS],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// When any account's next Sent copy comes due after `now` (#1974),
+    /// for the background run to wake then: after its own saves (one that
+    /// failed is deferred to its retry) and when it finds none due yet. As
+    /// [`Self::next_sent_copy_at`], a copy failed [`COPY_WAKE_ATTEMPTS`]
+    /// times wakes nothing.
+    pub fn next_sent_copy_wake(&self, now: i64) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(copy_next_attempt_at) FROM outbox WHERE state = 'sent' \
+             AND sent_copy = 'pending' AND copy_next_attempt_at > ?1 AND copy_attempts < ?2",
+            params![now, COPY_WAKE_ATTEMPTS],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Accounts with a Sent copy due by `now` (#1974), as
+    /// [`Self::pending_sent_copies`] would list, for the background sender
+    /// woken to save them.
+    pub fn sent_copy_accounts(&self, now: i64) -> Result<Vec<AccountId>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT account_id FROM outbox WHERE state = 'sent' \
+             AND sent_copy = 'pending' AND copy_next_attempt_at <= ?1 ORDER BY account_id",
+        )?;
+        let mut rows = stmt.query(params![now])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(AccountId(r.get(0)?));
+        }
+        Ok(out)
     }
 
     /// Records where a sent message's copy stands.

@@ -506,7 +506,8 @@ async fn a_sent_folder_deleted_on_the_server_leaves_the_folder_list() {
 
 /// #1940: a message the server holds (RFC 4865 `FUTURERELEASE`) has its
 /// copy saved in Sent only once its time has come, when the server sends
-/// it: never while it is still waiting.
+/// it: never while it is still waiting. The status names that time as
+/// the next save, so the app wakes for it (#1974).
 #[tokio::test]
 async fn a_held_message_reaches_sent_only_at_its_time() {
     let imap = with_sent().await;
@@ -542,6 +543,17 @@ async fn a_held_message_reaches_sent_only_at_its_time() {
         .await
         .expect("send");
     assert_eq!(s.smtp.sent().await.len(), 1, "handed to the server");
+    // Nothing left to send, but the app is told when to save its copy
+    // (#1974): at its time, and not after.
+    let copy_at = |now| {
+        status(&s.store, s.account, now, &|_| false)
+            .expect("status")
+            .next_copy_at
+    };
+    let pending = status(&s.store, s.account, NOW, &|_| false).expect("status");
+    assert_eq!((pending.remaining, pending.held), (0, 0));
+    assert_eq!(copy_at(NOW), Some(NOW + 3_600));
+    assert_eq!(copy_at(NOW + 3_600), None);
     let appends = |commands: Vec<String>| commands.iter().filter(|c| c.contains("APPEND")).count();
     save(&s, &imap, NOW).await;
     save(&s, &imap, NOW + 3_599).await;
@@ -553,6 +565,7 @@ async fn a_held_message_reaches_sent_only_at_its_time() {
     save(&s, &imap, NOW + 3_600).await;
     save(&s, &imap, NOW + 3_700).await;
     assert_eq!(appends(imap.received_commands().await), 1, "saved once");
+    assert_eq!(copy_at(NOW), None, "saved: nothing to wake for");
     let header = header_of(&s, id);
     let in_sent = imap.mailbox().messages("Sent").await;
     assert_eq!(in_sent.len(), 1);

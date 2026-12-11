@@ -271,8 +271,13 @@ data class ComposeUiState(
     /** The share that gave [sharedFiles] granted access to them (#1341 review): see [ComposePrefill.filesGranted]. */
     val sharedFilesGranted: Boolean = false,
     /**
-     * Closing waits for [sharedFiles] (#1341 review): the person closed while they were read, so the draft is saved
-     * with them once they are, rather than without them.
+     * Files picked with Attach (#1960), as links, still to be read in by the screen; null once read. Screen state
+     * only, like [sharedFiles]: never saved with a draft, Undo send or the outbox.
+     */
+    val pickedFiles: List<String>? = null,
+    /**
+     * Closing waits for [sharedFiles] and [pickedFiles] (#1341 review, #1960): the person closed while they were
+     * read, so the draft is saved with them once they are, rather than without them.
      */
     val closeWhenRead: Boolean = false,
     /** Bold, italic and links of [body], one per character (M2-09). */
@@ -318,12 +323,13 @@ data class ComposeUiState(
     val keptForwarded: List<ForwardedFile>
         get() = forwardedFiles.orEmpty().filter { it.position !in forwardExcluded }
 
-    // Off while shared files are still being read (#1341 review): sent then, the message would go without them.
+    // Off while shared or picked files are still being read (#1341 review, #1960): sent then, the message would go
+    // without them.
     val canSend: Boolean
         get() =
             !sending &&
                 !loadingContent &&
-                sharedFiles == null &&
+                !readsPending &&
                 fromAccountId != null &&
                 !fromHasNoServer &&
                 hasValidRecipient
@@ -340,7 +346,10 @@ data class ComposeUiState(
     /** Anything in any field, or files (#1986 keeps this rule as "not empty"): an emptied draft is deleted. */
     val hasContent: Boolean
         // A draft with only a file is kept too (#1554 review).
-        get() = hasText || attachments.isNotEmpty() || !sharedFiles.isNullOrEmpty()
+        get() = hasText || attachments.isNotEmpty() || !sharedFiles.isNullOrEmpty() || !pickedFiles.isNullOrEmpty()
+
+    /** Shared or picked files are still being read (#1960): Send waits, and so does closing. */
+    val readsPending: Boolean get() = sharedFiles != null || pickedFiles != null
 
     /** The content now, in [FilledContent]'s terms (#1986). */
     val content: FilledContent
@@ -962,19 +971,20 @@ class ComposeViewModel
          * draft of its own account and pushed, then the screen is [reset] for the next message at once, without
          * waiting for the save. A message emptied has its draft deleted, as on Close. Nothing is kept of a reply or
          * draft still loading (nothing new to keep), of a message being discarded, or of one being sent or already
-         * sent, which keeps its own outcome. Shared files still being read are dropped, with a log line: the read
-         * belongs to the screen that left, and [sharedFilesRead] ignores it once the state is reset; waiting for it
-         * would hold up the next message.
+         * sent, which keeps its own outcome. Shared and picked files still being read are dropped, with a log line:
+         * the read belongs to the screen that left, and [sharedFilesRead] and [pickedFilesRead] ignore it once the
+         * state is reset; waiting for it would hold up the next message (#1960 review).
          */
         private fun finishLeft() {
             val s = _state.value
             // Being discarded: nothing to keep, and its delete runs on.
             val open = discardedAt != saveGeneration && !s.loadingContent && !s.sending && s.result == null
-            val dropped = s.sharedFiles != null
-            if (dropped) runCatching { Log.w(CoreLog.TAG, "compose: shared files still being read dropped") }
-            val kept = s.copy(sharedFiles = null)
-            // Kept and dropped as on Close (#1986, merged with #1989): an untouched reply or link keeps no draft. Shared
-            // files still being read count, as the user brought them, so what came with them is kept.
+            val dropped = s.readsPending
+            if (dropped) runCatching { Log.w(CoreLog.TAG, "compose: files still being read dropped") }
+            // A pick's names alone aren't worth a draft (#1960 review): only what was typed is kept.
+            val kept = s.copy(sharedFiles = null, pickedFiles = null)
+            // Kept and dropped as on Close (#1986, merged with #1989): an untouched reply or link keeps no draft. Files
+            // still being read count, as the user brought them, so what came with them is kept.
             val draft = kept.toDraft()?.takeIf { open && s.worthSaving && kept.hasContent }
             val emptied = open && draft == null && kept.dropsDraft
             val generation = saveGeneration
@@ -1383,12 +1393,17 @@ class ComposeViewModel
          * added by the core at send time and don't count toward this cap, which bounds what the user's own files
          * copy into memory; the size warning ([ComposeUiState.attachmentsTooLarge]) counts the kept ones (#1349
          * review). A file with the
-         * same (non-empty) contents as one already attached isn't attached again (#1442). A pick replaces the last notice; a
-         * cancelled one (nothing picked) changes nothing.
+         * same (non-empty) contents as one already attached isn't attached again (#1442). A pick replaces the last notice,
+         * unless [keepNotice] (a read that overlapped another, #1960), which adds to it; a cancelled one (nothing
+         * picked) changes nothing. Returns every file left out, those refused here included.
          */
-        fun addAttachments(picked: PickedFiles) {
-            if (picked.files.isEmpty() && picked.refused.isEmpty()) return
+        fun addAttachments(
+            picked: PickedFiles,
+            keepNotice: Boolean = false,
+        ): List<RefusedFile> {
+            if (picked.files.isEmpty() && picked.refused.isEmpty()) return emptyList()
             var addedAny = false
+            var leftOut = emptyList<RefusedFile>()
             _state.update { s ->
                 var total = s.attachments.sumOf { it.bytes.size.toLong() }
                 val added = mutableListOf<ComposeAttachment>()
@@ -1406,14 +1421,23 @@ class ComposeViewModel
                     }
                 }
                 addedAny = added.isNotEmpty()
-                s.copy(attachments = s.attachments + added, attachNotice = refused.ifEmpty { null })
+                leftOut = refused
+                val notice = if (keepNotice) s.attachNotice.orEmpty() + refused else refused
+                s.copy(attachments = s.attachments + added, attachNotice = notice.ifEmpty { null })
             }
             // Kept by autosave too, not only on close (#1414); nothing to save when every file was refused.
             if (addedAny) {
                 scheduleSave()
                 refreshForwarded()
             }
+            return leftOut
         }
+
+        /**
+         * A share read and a pick read overlapped (#1960): the one that ends second adds to the notice of the first
+         * rather than wiping it, so a file left out by either is named.
+         */
+        private var readsOverlapped = false
 
         /**
          * The files another app shared were read (#1341): [picked] is added as a pick is, once. A result for files
@@ -1425,12 +1449,46 @@ class ComposeViewModel
         ) {
             if (_state.value.sharedFiles != files) return
             _state.update { it.copy(sharedFiles = null) }
-            addAttachments(picked)
-            // Closed while they were read (#1341 review): it closes now, the draft saved with them. With a file left
-            // out it stays open instead, so its notice is seen rather than closed away.
-            if (_state.value.closeWhenRead) {
+            filesRead(picked)
+        }
+
+        /**
+         * The person picked [uris] with Attach (#1960): they wait in [ComposeUiState.pickedFiles] until the screen
+         * has read them, after any picked before. A cancelled picker (none) changes nothing.
+         */
+        fun filesPicked(uris: List<String>) {
+            if (uris.isEmpty()) return
+            _state.update { it.copy(pickedFiles = it.pickedFiles.orEmpty() + uris) }
+        }
+
+        /**
+         * The files picked with Attach were read (#1960): [picked] is added, once. A result for a list that is no
+         * longer waiting (a pick added meanwhile, a read started again after a rotation, or the message ended)
+         * changes nothing.
+         */
+        fun pickedFilesRead(
+            files: List<String>,
+            picked: PickedFiles,
+        ) {
+            if (_state.value.pickedFiles != files) return
+            _state.update { it.copy(pickedFiles = null) }
+            filesRead(picked)
+        }
+
+        private fun filesRead(picked: PickedFiles) {
+            val leftOut = addAttachments(picked, keepNotice = readsOverlapped)
+            readsOverlapped = _state.value.readsPending
+            // Closed while they were read (#1341 review): it closes now, the draft saved with them, once no other read
+            // is left (#1960). With a file left out (by the reader, or here as already attached or too large) it stays
+            // open instead, so its notice is seen rather than closed away; the notice wins over a close the other read
+            // would make.
+            val s = _state.value
+            if (!s.closeWhenRead) return
+            if (leftOut.isNotEmpty()) {
                 _state.update { it.copy(closeWhenRead = false) }
-                if (picked.refused.isEmpty()) requestClose()
+            } else if (!s.readsPending) {
+                _state.update { it.copy(closeWhenRead = false) }
+                requestClose()
             }
         }
 
@@ -1768,9 +1826,9 @@ class ComposeViewModel
         fun requestClose() {
             val s = _state.value
             if (s.sending || s.result != null) return
-            // Shared files still being read (#1341 review): saved now, the draft would have none of them. The read
-            // ends within readSharedFiles' timeout and closes then.
-            if (s.sharedFiles != null) {
+            // Shared or picked files still being read (#1341 review, #1960): saved now, the draft would have none of
+            // them. Each read ends within its timeout, and the last one closes.
+            if (s.readsPending) {
                 _state.update { it.copy(closeWhenRead = true) }
                 return
             }
@@ -1872,6 +1930,7 @@ class ComposeViewModel
             // Nor may a signature lookup for it land on the next one (#449).
             signatureGeneration++
             signatureToAdd = false
+            readsOverlapped = false
             _state.update {
                 // New revisions, so the body and subject fields drop whatever they still show (#419, #429).
                 rememberBody(it.bodyRevision, it.body)
