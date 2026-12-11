@@ -1,0 +1,364 @@
+<#
+.SYNOPSIS
+Tests emu.ps1 (#1950) against a fake adb, aapt2 and heavy.ps1: only an emulator from the config that says
+it is one, only app.mailcrane.debug, exactly `install -r <apk>`, one dev-mail keeper, a reused pid never
+killed, and the test overrides and the keeper verb closed to a seat.
+
+.EXAMPLE
+scripts/fleet/emu.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+$script = Join-Path $PSScriptRoot 'emu.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "emu-test-$PID"
+$state = Join-Path $dir 'state'
+New-Item -ItemType Directory -Force $dir, $state | Out-Null
+$failed = 0
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
+}
+function CheckRun($Run, [bool] $ok, [string] $what) {
+    Check $ok $what
+    if (-not $ok) {
+        Write-Output "     exit $($Run.Code)"
+        Write-Output "     output:"; @("$($Run.Out)" -split "`n") | ForEach-Object { "       $_" }
+        Write-Output "     log:"; @("$($Run.Log)" -split "`r?`n") | ForEach-Object { "       $_" }
+    }
+}
+
+$fakeLogHelper = @'
+function Write-FakeLog([string] $Line) {
+    for ($try = 1; $try -le 20; $try++) {
+        try { [IO.File]::AppendAllText($env:FAKE_LOG, "$Line`r`n"); return } catch { Start-Sleep -Milliseconds 50 }
+    }
+    exit 97
+}
+'@
+# adb: logs every call. FAKE_KERNEL and FAKE_BOOT are the qemu properties ('EMPTY' for none; defaults 1 and
+# none), FAKE_STATE get-state's answer, FAKE_INSTALL the install's output and FAKE_INSTALL_EXIT its exit.
+Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
+Write-FakeLog ("adb " + ($args -join ' '))
+function Prop([string] $v, [string] $def) { if (-not $v) { return $def }; if ($v -eq 'EMPTY') { return '' }; return $v }
+$rest = @($args | Select-Object -Skip 2)
+if ($args[0] -eq 'connect') { "connected to $($args[1])" }
+elseif ($rest[0] -eq 'get-state') { if ($env:FAKE_STATE) { $env:FAKE_STATE } else { 'device' } }
+elseif ($rest -join ' ' -eq 'shell getprop ro.kernel.qemu') { [Console]::Out.Write((Prop $env:FAKE_KERNEL '1') + "`r`n") }
+elseif ($rest -join ' ' -eq 'shell getprop ro.boot.qemu') { [Console]::Out.Write((Prop $env:FAKE_BOOT '') + "`r`n") }
+elseif ($rest[0] -eq 'install') {
+    'Performing Streamed Install'
+    if ($env:FAKE_INSTALL) { $env:FAKE_INSTALL } else { 'Success' }
+    if ($env:FAKE_INSTALL_EXIT) { exit [int]$env:FAKE_INSTALL_EXIT }
+}
+exit 0
+'@)
+# aapt2: logs, prints FAKE_PKG and exits FAKE_AAPT2_EXIT.
+Set-Content -LiteralPath (Join-Path $dir 'aapt2.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
+Write-FakeLog ("aapt2 " + ($args -join ' '))
+if ($env:FAKE_PKG) { $env:FAKE_PKG }
+if ($env:FAKE_AAPT2_EXIT) { exit [int]$env:FAKE_AAPT2_EXIT }
+exit 0
+'@)
+foreach ($tool in 'adb', 'aapt2') {
+    Set-Content -LiteralPath (Join-Path $dir "$tool.cmd") -Encoding ascii -Value @"
+@echo off
+echo * $tool note on stderr 1>&2
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0$tool.ps1" %*
+exit /b %ERRORLEVEL%
+"@
+}
+# heavy.ps1: `cargo xtask dev-mail ...` logs to FAKE_HEAVY_LOG, listens on EMU_PORT and runs until its
+# caller (the keeper) is gone, as the real one stops its server; FAKE_HEAVY_FAIL=1 fails the build.
+# -Status lists the server while it runs, -Cancel stops it.
+$serverPidFile = Join-Path $dir 'server.pid'
+Set-Content -LiteralPath (Join-Path $dir 'heavy.ps1') -Encoding utf8 -Value @'
+$pidFile = Join-Path $env:FAKE_DIR 'server.pid'
+function Get-Server {
+    if (-not (Test-Path -LiteralPath $pidFile)) { return $null }
+    $id = [int](Get-Content -LiteralPath $pidFile)
+    return (Get-Process -Id $id -ErrorAction SilentlyContinue)
+}
+if ($args[0] -eq '-Status') {
+    if (Get-Server) { "heavy: server outside the slot: test (pid 1) running cargo xtask dev-mail since 00:00:00" }
+    exit 0
+}
+if ($args[0] -eq '-Cancel') {
+    [IO.File]::AppendAllText($env:FAKE_HEAVY_LOG, "heavy -Cancel`r`n")
+    $s = Get-Server
+    if ($s) { Stop-Process -Id $s.Id -Force }
+    exit 0
+}
+[IO.File]::AppendAllText($env:FAKE_HEAVY_LOG, ("heavy " + ($args -join ' ') + " in " + (Get-Location).Path + "`r`n"))
+if ($env:FAKE_HEAVY_FAIL -eq '1') { 'error: could not compile'; exit 101 }
+$parent = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU_PORT)
+$l.Start()
+Set-Content -LiteralPath $pidFile -Value $PID
+'heavy: built; running the server'
+while (Get-Process -Id $parent -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }
+$l.Stop()
+'@
+
+$cfgOne = Join-Path $dir 'one.json'
+Set-Content -LiteralPath $cfgOne -Value '{"emulators":[{"name":"vm1","port":5557}]}'
+$cfgMany = Join-Path $dir 'many.json'
+Set-Content -LiteralPath $cfgMany -Value '{"emulators":[{"name":"off","port":5560,"enabled":false},{"name":"vm1","port":5557},{"name":"vm2","port":5558,"host":"10.0.0.2"}]}'
+$cfgEmpty = Join-Path $dir 'empty.json'
+Set-Content -LiteralPath $cfgEmpty -Value '{}'
+
+$apk = Join-Path $dir 'my app.apk'
+Set-Content -LiteralPath $apk -Value 'apk'
+$heavyLog = Join-Path $dir 'heavy-log.txt'
+[IO.File]::WriteAllText($heavyLog, '')
+$testPort = 20000 + ($PID % 20000)
+
+function Set-TestEnv {
+    $env:EMU_TEST = '1'
+    $env:EMU_ADB = Join-Path $dir 'adb.cmd'
+    $env:EMU_AAPT2 = Join-Path $dir 'aapt2.cmd'
+    $env:EMU_HEAVY = Join-Path $dir 'heavy.ps1'
+    $env:EMU_CONFIG = $cfgOne
+    $env:EMU_STATE_DIR = $state
+    $env:EMU_PORT = "$testPort"
+    $env:EMU_WAIT_SECONDS = '30'
+    $env:FAKE_DIR = $dir
+    $env:FAKE_HEAVY_LOG = $heavyLog
+    $env:FAKE_PKG = 'app.mailcrane.debug'
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'EMU_DEV_MAIL_TOKEN') {
+        Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
+    }
+}
+$runCount = 0
+function Run([string[]] $ScriptArgs) {
+    $script:runCount++
+    $env:FAKE_LOG = Join-Path $dir "log-$($script:runCount).txt"
+    [IO.File]::WriteAllText($env:FAKE_LOG, '')
+    $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @ScriptArgs 2>&1
+    $code = $LASTEXITCODE
+    return [pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log = "$(Get-Content -LiteralPath $env:FAKE_LOG -Raw)" }
+}
+function Get-LogLines($Run) { return @("$($Run.Log)" -split "`r?`n" | Where-Object { $_ }) }
+$installArgs = "adb -s 127.0.0.1:5557 install -r $apk"
+
+# ---- install
+Set-TestEnv
+# 0. the happy path, and the warning that the overrides are on
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'installed app\.mailcrane\.debug on 127\.0\.0\.1:5557') 'a debug APK on an emulator installs (exit 0)'
+CheckRun $r ($r.Out -match 'WARNING: EMU_TEST=1') 'the test overrides print a warning'
+$lines = Get-LogLines $r
+CheckRun $r ($lines[0] -eq "aapt2 dump packagename $apk") "aapt2 reads the package name first (got '$($lines[0])')"
+# 7. order: connect, get-state, the qemu check, then install
+$adb = @($lines | Where-Object { $_ -like 'adb *' })
+$expected = @('adb connect 127.0.0.1:5557', 'adb -s 127.0.0.1:5557 get-state', 'adb -s 127.0.0.1:5557 shell getprop ro.kernel.qemu', 'adb -s 127.0.0.1:5557 shell getprop ro.boot.qemu', $installArgs)
+CheckRun $r (($adb -join '|') -ceq ($expected -join '|')) "adb: connect, get-state, the qemu check, then install (got $($adb -join ' | '))"
+# 8. exactly -r and the path, as one argument with its space; every call but connect is -s <serial>
+CheckRun $r (@($adb | Where-Object { $_ -like '*install*' }).Count -eq 1 -and $adb[-1] -ceq $installArgs) 'install gets exactly -r and the path'
+CheckRun $r (@($adb | Where-Object { $_ -ne 'adb connect 127.0.0.1:5557' -and $_ -notlike 'adb -s 127.0.0.1:5557 *' }).Count -eq 0) 'every other adb call is -s <serial>'
+# The path as given on the command line: relative works too.
+Push-Location $dir
+$r = Run @('install', 'my app.apk')
+Pop-Location
+CheckRun $r ($r.Code -eq 0 -and (Get-LogLines $r)[-1] -ceq $installArgs) 'a relative APK path, given positionally, is installed by its full path'
+
+# 1. a phone: no qemu property
+$env:FAKE_KERNEL = 'EMPTY'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match [regex]::Escape("127.0.0.1:5557 is not an emulator (ro.kernel.qemu / ro.boot.qemu isn't 1). Nothing was installed or changed.")) 'a phone is refused with the message'
+CheckRun $r (-not ($r.Log -match ' install ')) 'a phone gets no install'
+foreach ($v in '0', 'true', '1 x') {
+    $env:FAKE_KERNEL = $v
+    $r = Run @('install', '-Apk', $apk)
+    CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -match ' install ')) "ro.kernel.qemu '$v' is refused"
+}
+$env:FAKE_KERNEL = '1 '
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 0) "ro.kernel.qemu '1 ' with CRLF is trimmed and allowed"
+# 2. ro.boot.qemu alone
+$env:FAKE_KERNEL = 'EMPTY'; $env:FAKE_BOOT = '1'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match ' install ') 'ro.boot.qemu 1 with ro.kernel.qemu empty is allowed'
+Set-TestEnv
+# offline
+$env:FAKE_STATE = 'offline'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'offline or not connected' -and -not ($r.Log -match 'getprop|install')) 'an offline device exits 1 before the qemu check'
+Set-TestEnv
+
+# 3, 4. other app ids
+foreach ($id in 'app.mailcrane', 'app.mailcrane.debugx', 'app.mailcrane.debug.test', 'App.Mailcrane.Debug', 'com.example') {
+    $env:FAKE_PKG = $id
+    $r = Run @('install', '-Apk', $apk)
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match [regex]::Escape("'$id', not app.mailcrane.debug")) "app id '$id' is refused, naming both"
+    CheckRun $r (-not ($r.Log -match 'adb ')) "app id '$id' gets no adb call at all"
+}
+Set-TestEnv
+# 5. aapt2 failing, empty or missing
+$env:FAKE_AAPT2_EXIT = '1'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't read the APK's app id" -and -not ($r.Log -match 'adb ')) 'aapt2 exiting 1 is refused'
+Set-TestEnv
+Remove-Item Env:\FAKE_PKG
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't read the APK's app id" -and -not ($r.Log -match 'adb ')) 'empty aapt2 output is refused'
+Set-TestEnv
+$env:EMU_AAPT2 = Join-Path $dir 'no-such-aapt2.exe'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -match 'adb ')) 'a missing aapt2 is refused'
+Set-TestEnv
+# no APK, a directory
+foreach ($p in (Join-Path $dir 'none.apk'), $state) {
+    $r = Run @('install', '-Apk', $p)
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no APK file' -and -not $r.Log) "'$p' isn't an APK file: refused before aapt2 and adb"
+}
+
+# 6. unknown, disabled, empty config
+$r = Run @('install', '-Apk', $apk, '-Emulator', 'nope')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "no enabled emulator named 'nope'.*Enabled: vm1" -and -not $r.Log) '-Emulator nope exits 1, names the config, and calls nothing'
+$env:EMU_CONFIG = $cfgMany
+$r = Run @('install', '-Apk', $apk, '-Emulator', 'off')
+CheckRun $r ($r.Code -eq 1 -and -not $r.Log) 'a disabled entry is refused by -Emulator'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb -s 127\.0\.0\.1:5557 install') 'the default is the first enabled entry'
+$r = Run @('install', '-Apk', $apk, '-Emulator', 'vm2')
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb connect 10\.0\.0\.2:5558' -and $r.Log -match 'adb -s 10\.0\.0\.2:5558 install -r') '-Emulator picks the named entry and its host'
+$env:EMU_CONFIG = $cfgEmpty
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no enabled emulator in' -and $r.Out -match 'empty\.json' -and -not $r.Log) 'a config with no emulators exits 1 naming the file'
+Set-TestEnv
+
+# 9. a failed install
+$env:FAKE_INSTALL = 'Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package app.mailcrane.debug signatures do not match]'
+$env:FAKE_INSTALL_EXIT = '1'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE' -and $r.Out -match 'never uninstalls') 'a signature mismatch exits 1 and points to QA'
+CheckRun $r (-not ($r.Log -match 'uninstall| pm ')) 'never uninstall or pm'
+$env:FAKE_INSTALL_EXIT = '0'
+$env:FAKE_INSTALL = 'Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1) 'exit 0 without a Success line is a failure'
+Set-TestEnv
+
+# 12. the overrides need EMU_TEST=1
+Remove-Item Env:\EMU_TEST
+$fakeOnly = Join-Path $dir 'fakeonly.json'
+Set-Content -LiteralPath $fakeOnly -Value '{"emulators":[{"name":"fakeonly","port":5557}]}'
+$env:EMU_CONFIG = $fakeOnly
+$r = Run @('install', '-Apk', $apk, '-Emulator', 'fakeonly')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match "no enabled emulator named 'fakeonly'" -and $r.Out -match 'qa-emulators\.json') 'without EMU_TEST=1, EMU_CONFIG is ignored (the real config is read)'
+CheckRun $r (-not $r.Log -and -not ($r.Out -match 'WARNING')) 'without EMU_TEST=1, no fake tool runs and no warning'
+$env:EMU_TEST = 'true'
+$r = Run @('install', '-Apk', $apk, '-Emulator', 'fakeonly')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'qa-emulators\.json' -and -not $r.Log) "EMU_TEST must be exactly 1 ('true' isn't)"
+Set-TestEnv
+
+# ---- dev-mail
+function Get-Keepers { return @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like "*keep-dev-mail*" -and $_.CommandLine -like "*$PSScriptRoot*" }) }
+function Read-StateFile { $p = Join-Path $state 'emu-dev-mail.json'; if (Test-Path -LiteralPath $p) { Get-Content -Raw -LiteralPath $p | ConvertFrom-Json } }
+
+# 13. the keeper without start's token
+$r = Run @('keep-dev-mail')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'runs only when') 'keep-dev-mail without a token is refused'
+Set-Content -LiteralPath (Join-Path $state 'emu-dev-mail.json') -Value ('{"token":"abc","created":' + [DateTime]::UtcNow.Ticks + '}')
+$env:EMU_DEV_MAIL_TOKEN = 'abd'
+$r = Run @('keep-dev-mail')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'runs only when') 'keep-dev-mail with the wrong token is refused'
+Set-Content -LiteralPath (Join-Path $state 'emu-dev-mail.json') -Value ('{"token":"abc","created":' + [DateTime]::UtcNow.AddMinutes(-5).Ticks + '}')
+$env:EMU_DEV_MAIL_TOKEN = 'abc'
+$r = Run @('keep-dev-mail')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'runs only when') 'keep-dev-mail with a stale token is refused'
+Check (-not (Get-Content -Raw -LiteralPath $heavyLog)) 'a refused keeper never runs heavy'
+Remove-Item -Force (Join-Path $state 'emu-dev-mail.json')
+Set-TestEnv
+
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "dev-mail isn't running") 'stop with no record: not running, exit 0'
+$r = Run @('dev-mail', 'status')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'keeper: not running' -and $r.Out -match 'closed') 'status with nothing running exits 1'
+
+# a phone: start refused, nothing launched
+$env:FAKE_KERNEL = 'EMPTY'
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'is not an emulator' -and @(Get-Keepers).Count -eq 0 -and -not (Read-StateFile)) 'dev-mail start on a phone starts nothing'
+Set-TestEnv
+
+# 10. start twice: one keeper
+$r = Run @('dev-mail', 'start', '-NewMailEvery', '30')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'IMAP 1993/1143, SMTP 1465/1587, JMAP 1443') 'dev-mail start waits for the port and prints the ports'
+$st = Read-StateFile
+Check ($st -and $st.pid -and $st.start -and -not $st.token) "the keeper recorded its pid and start time and cleared the token (got $($st | ConvertTo-Json -Compress))"
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
+Check ($hl.Count -eq 1 -and $hl[0] -like 'heavy cargo xtask dev-mail --new-mail-every 30 in *') "the keeper runs heavy.ps1 cargo xtask dev-mail --new-mail-every 30 (got $($hl -join ' | '))"
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "dev-mail is already running \(pid $($st.pid)") 'a second start says already running'
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
+Check ($hl.Count -eq 1 -and @(Get-Keepers).Count -eq 1 -and (Read-StateFile).pid -eq $st.pid) "a second start starts no second keeper (heavy runs: $($hl.Count), keepers: $(@(Get-Keepers).Count))"
+$r = Run @('dev-mail', 'status')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'keeper: running' -and $r.Out -match 'server outside the slot' -and $r.Out -match 'listening') 'status: all three facts hold, exit 0'
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'stop stops the keeper and the port closes'
+Start-Sleep -Milliseconds 500
+Check (@(Get-Keepers).Count -eq 0 -and -not (Read-StateFile)) 'after stop: no keeper, no record'
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "isn't running") 'a second stop does nothing'
+
+# The keeper killed by hand: status says so; the next start starts a new one.
+[IO.File]::WriteAllText($heavyLog, '')
+$r = Run @('dev-mail', 'start')
+$st = Read-StateFile
+if ($st) { Stop-Process -Id ([int]$st.pid) -Force -ErrorAction SilentlyContinue }
+for ($i = 0; $i -lt 40 -and (Test-Path -LiteralPath $serverPidFile) -and (Get-Process -Id ([int](Get-Content $serverPidFile)) -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+$r = Run @('dev-mail', 'status')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'keeper: not running') 'a keeper killed by hand: status exits 1'
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and (Read-StateFile).pid -ne $st.pid) 'the next start starts a new keeper'
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0) 'and stop stops it'
+
+# A failing build: the keeper exits, start shows its log.
+$env:FAKE_HEAVY_FAIL = '1'
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'keeper exited' -and $r.Out -match 'could not compile') 'a keeper that exits before the port listens: exit 1 with its log'
+Check (-not (Read-StateFile)) 'and leaves no record'
+Set-TestEnv
+
+# The port taken by something that isn't ours.
+$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $testPort)
+$l.Start()
+try {
+    $r = Run @('dev-mail', 'start')
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match "port $testPort is in use \(another seat's dev-mail\?\)" -and @(Get-Keepers).Count -eq 0) 'a port in use with no keeper of ours: exit 1, nothing started'
+} finally { $l.Stop() }
+
+# 11. stop with a recorded pid whose start time differs: nothing killed, even with emu.ps1 in its command line.
+$decoy = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60 # emu.ps1 keep-dev-mail') -WindowStyle Hidden -PassThru
+Start-Sleep -Milliseconds 500
+$ticks = (Get-Process -Id $decoy.Id).StartTime.ToUniversalTime().Ticks
+Set-Content -LiteralPath (Join-Path $state 'emu-dev-mail.json') -Value ('{"pid":' + $decoy.Id + ',"start":' + ($ticks - 10000000) + '}')
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match "isn't running") 'stop with a reused pid: not running'
+Check (-not $decoy.HasExited) 'the reused pid is not killed'
+# The same pid and start time, but a command line without emu.ps1: never killed either.
+$other = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -WindowStyle Hidden -PassThru
+Start-Sleep -Milliseconds 500
+$ticks = (Get-Process -Id $other.Id).StartTime.ToUniversalTime().Ticks
+Set-Content -LiteralPath (Join-Path $state 'emu-dev-mail.json') -Value ('{"pid":' + $other.Id + ',"start":' + $ticks + '}')
+$r = Run @('dev-mail', 'stop')
+Check (-not $other.HasExited -and $r.Out -match "isn't running") 'a process whose command line is not emu.ps1 is not killed'
+foreach ($p in $decoy, $other) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+
+# -NewMailEvery is a validated integer.
+foreach ($v in '0', '86401', '5; calc', 'x') {
+    $r = Run @('dev-mail', 'start', '-NewMailEvery', $v)
+    CheckRun $r ($r.Code -ne 0 -and -not $r.Log -and @(Get-Keepers).Count -eq 0) "-NewMailEvery '$v' is refused by the parameter"
+}
+# No pass-through parameter.
+$r = Run @('install', '-Apk', $apk, '-Serial', 'R58M123')
+CheckRun $r ($r.Code -ne 0 -and -not $r.Log) 'there is no -Serial parameter'
+
+# Clean up anything left running.
+foreach ($k in Get-Keepers) { Stop-Process -Id $k.ProcessId -Force -ErrorAction SilentlyContinue }
+if (Test-Path -LiteralPath $serverPidFile) { Stop-Process -Id ([int](Get-Content $serverPidFile)) -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Milliseconds 300
+Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
+Write-Host 'all checks passed'
+exit 0
