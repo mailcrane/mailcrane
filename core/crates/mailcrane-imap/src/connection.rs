@@ -253,10 +253,16 @@ impl Connection {
     /// poisons the connection, so the buffer is never read again. How much
     /// it reads isn't capped: the bodies a command refused are read past so
     /// the session goes on (#1285 review), and the timeout bounds the time.
-    /// A line of `max_line` bytes or more (as in `frame_resume`), a
-    /// malformed literal or a failed read poisons the connection. Status
-    /// and tagged lines end at their LF whatever they end with, as the
-    /// framer reads them: RFC 9051 §7.1's `resp-text` has no literal.
+    /// A data line of `max_line` bytes or more (as in `frame_resume`), such
+    /// as an ENVELOPE with thousands of addresses (#1751), is read past
+    /// too, keeping only its last bytes for a literal that may end it; its
+    /// bytes, and those of the literals in the rest of its response, count
+    /// against the command's budget, and running out of it is
+    /// [`ImapError::ResponseTooLarge`] with the connection poisoned. A
+    /// status or tagged line that long, a malformed literal or a failed
+    /// read poisons the connection. Status and tagged lines end at their LF
+    /// whatever they end with, as the framer reads them: RFC 9051 §7.1's
+    /// `resp-text` has no literal.
     pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<(), ImapError> {
         let result = self.skip_to_tagged_inner(tag).await;
         self.note(&result);
@@ -279,10 +285,19 @@ impl Connection {
         // literal inside one: only a first line can be a status line or the
         // tagged reply, as in `frame_resume`.
         let mut first = true;
+        // The last bytes of an over-long data line being read past (#1751),
+        // or `None` outside one.
+        let mut long: Option<Vec<u8>> = None;
+        // Whether the response being read past has an over-long line: its
+        // literals count against the budget too.
+        let mut long_response = false;
         loop {
             let rest = self.buf.get(pos..).unwrap_or_default();
             if literal > 0 {
                 let here = literal.min(rest.len());
+                if long_response {
+                    self.spend(here)?;
+                }
                 pos = pos.saturating_add(here);
                 literal = literal.saturating_sub(here);
                 if literal > 0 {
@@ -291,21 +306,63 @@ impl Connection {
                 }
                 continue;
             }
+            if let Some(tail) = long.as_mut() {
+                // Past the cap: nothing of this line is kept but its end.
+                let found = rest.iter().position(|&b| b == b'\n');
+                let upto = found.unwrap_or(rest.len());
+                keep_tail(tail, rest.get(..upto).unwrap_or_default());
+                let Some(lf) = found else {
+                    let all = rest.len();
+                    self.spend(all)?;
+                    pos = pos.saturating_add(all);
+                    self.drop_read(&mut pos);
+                    self.fill().await?;
+                    continue;
+                };
+                let line = tail.strip_suffix(b"\r").unwrap_or(tail);
+                let suffix = literal_suffix(line);
+                // A `}` whose `{` fell outside the kept bytes: a size of
+                // more digits than any literal can have.
+                let malformed =
+                    matches!(suffix, Some(None)) || (suffix.is_none() && line.ends_with(b"}"));
+                long = None;
+                self.spend(lf.saturating_add(1))?;
+                if malformed {
+                    return Err(ImapError::Protocol);
+                }
+                if let Some(Some(len)) = suffix {
+                    literal = len;
+                    first = false;
+                } else {
+                    first = true;
+                    long_response = false;
+                }
+                pos = pos.saturating_add(lf).saturating_add(1);
+                continue;
+            }
             let unsearched = rest.get(searched..).unwrap_or_default();
-            let Some(found) = unsearched.iter().position(|&b| b == b'\n') else {
-                searched = rest.len();
-                if searched >= self.active.max_line {
+            let found = unsearched.iter().position(|&b| b == b'\n');
+            let lf = found.map(|f| searched.saturating_add(f));
+            if lf.unwrap_or(rest.len()) >= self.active.max_line {
+                // A status or tagged line has no business being this long,
+                // and might be ours: the connection can't be trusted.
+                if first && ends_at_line(rest) {
                     return Err(ImapError::LineTooLong);
                 }
+                // A data line: read past it from its start, its bytes
+                // counted against the budget as they go (#1751).
+                searched = 0;
+                long = Some(Vec::new());
+                long_response = true;
+                continue;
+            }
+            let Some(lf) = lf else {
+                searched = rest.len();
                 self.drop_read(&mut pos);
                 self.fill().await?;
                 continue;
             };
-            let lf = searched.saturating_add(found);
             searched = 0;
-            if lf >= self.active.max_line {
-                return Err(ImapError::LineTooLong);
-            }
             let line = rest.get(..lf).unwrap_or_default();
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let next = pos.saturating_add(lf).saturating_add(1);
@@ -326,7 +383,10 @@ impl Connection {
                         first = false;
                     }
                     Some(None) => return Err(ImapError::Protocol),
-                    None => first = true,
+                    None => {
+                        first = true;
+                        long_response = false;
+                    }
                 }
             }
             pos = next;
@@ -380,6 +440,18 @@ impl Connection {
     pub(crate) async fn shutdown(&mut self) {
         let _ = self.io.shutdown().await;
     }
+}
+
+/// How many bytes of an over-long line [`Connection::skip_to_tagged`]
+/// keeps: enough for any `{n+}` literal size that fits a `usize`.
+const LONG_LINE_TAIL: usize = 64;
+
+/// Appends `more` to `tail`, keeping only its last [`LONG_LINE_TAIL`] bytes.
+fn keep_tail(tail: &mut Vec<u8>, more: &[u8]) {
+    let from = more.len().saturating_sub(LONG_LINE_TAIL);
+    tail.extend_from_slice(more.get(from..).unwrap_or_default());
+    let over = tail.len().saturating_sub(LONG_LINE_TAIL);
+    tail.drain(..over);
 }
 
 fn map_parse(error: ParseError) -> ImapError {

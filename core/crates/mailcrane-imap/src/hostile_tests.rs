@@ -416,6 +416,107 @@ async fn a_header_batch_over_the_budget_is_fetched_in_halves() {
 }
 
 #[tokio::test]
+async fn a_header_line_over_the_line_cap_skips_only_its_message() {
+    // #1751: UID 2's ENVELOPE lists 4,000 `To` addresses on one line of
+    // about 70 KiB, over the 64 KiB line cap but valid (RFC 9051 §9). The
+    // batch is halved like an answer over the budget, UID 2 is skipped,
+    // and UIDs 1 and 3 and the session survive.
+    let small = |uid: u32| {
+        format!(
+            "* {uid} FETCH (UID {uid} ENVELOPE (NIL \"Hi\" NIL NIL NIL NIL NIL NIL NIL NIL))\r\n"
+        )
+    };
+    let to = "(NIL NIL \"a\" \"b\")".repeat(4_000);
+    let long =
+        format!("* 2 FETCH (UID 2 ENVELOPE (NIL NIL NIL NIL NIL ({to}) NIL NIL NIL NIL))\r\n");
+    assert!(long.len() > Limits::default().max_line);
+    // [1,2,3] fails; then [1], [2,3] (fails), [2] (fails, skipped), [3].
+    let (mut session, _) = Script::new()
+        .text(&small(1))
+        .text(&long)
+        .text(&small(3))
+        .text("A0001 OK done\r\n")
+        .text(&small(1))
+        .text("A0002 OK done\r\n")
+        .text(&long)
+        .text(&small(3))
+        .text("A0003 OK done\r\n")
+        .text(&long)
+        .text("A0004 OK done\r\n")
+        .text(&small(3))
+        .text("A0005 OK done\r\n")
+        .text("A0006 OK done\r\n")
+        .session();
+    let got = session
+        .uid_fetch_headers(&[1, 2, 3])
+        .await
+        .expect("fetched");
+    let uids: Vec<Option<u32>> = got.messages.iter().map(|m| m.uid).collect();
+    assert_eq!(uids, [Some(1), Some(3)]);
+    assert_eq!(got.skipped, [Some(2)]);
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_long_header_line_ending_in_a_literal_is_read_past_whole() {
+    // #1751: the over-long line ends in `{n}`, so the literal and the line
+    // after it belong to the same response and are read past too; the
+    // `A0001` inside the literal isn't taken as the tagged reply.
+    let limits = Limits {
+        max_line: 1024,
+        ..Limits::default()
+    };
+    let to = "(NIL NIL \"a\" \"b\")".repeat(100);
+    let long = format!(
+        "* 2 FETCH (UID 2 ENVELOPE (NIL NIL NIL NIL NIL ({to}) NIL NIL NIL NIL) BODY[HEADER] {{15}}\r\nA0001 OK fake\r\n)\r\n"
+    );
+    let (mut session, _) = Script::new()
+        .text(&long)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session_with(limits);
+    let got = session.uid_fetch_headers(&[2]).await.expect("fetched");
+    assert!(got.messages.is_empty());
+    assert_eq!(got.skipped, [Some(2)]);
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_long_header_line_over_the_command_budget_poisons() {
+    // #1751: the bytes of a line being read past count against the
+    // command's budget, so an endless line can't be read for ever: reading
+    // past fails, the session is poisoned, and the error stays the first.
+    let limits = Limits {
+        max_line: 1024,
+        max_literal: 4096,
+        max_command_bytes: 64 * 1024,
+    };
+    let (mut session, read) = Script::new()
+        .text("* 2 FETCH (UID 2 ENVELOPE (")
+        .fill(1024 * 1024)
+        .session_with(limits);
+    let result = session.uid_fetch_headers(&[2]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+    let read = read.load(Ordering::SeqCst);
+    assert!(read < 256 * 1024, "read {read} bytes");
+}
+
+#[tokio::test]
+async fn a_tagged_line_over_the_line_cap_still_poisons() {
+    // #1751: only a data line is read past; a status or tagged line that
+    // long can't be trusted.
+    let (mut session, _) = Script::new()
+        .text(&format!("A0001 OK {}\r\n", "x".repeat(70 * 1024)))
+        .session();
+    let result = session.uid_fetch_headers(&[1]).await;
+    assert!(matches!(result, Err(ImapError::LineTooLong)), "{result:?}");
+    assert!(session.is_poisoned());
+}
+
+#[tokio::test]
 async fn a_server_that_answers_every_header_batch_over_the_limit_costs_a_few_commands() {
     // #1285 review: halving stops after MAX_OVER_LIMIT answers over the
     // limit, and the rest is skipped, not asked for one message at a time.

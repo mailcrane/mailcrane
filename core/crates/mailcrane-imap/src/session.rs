@@ -644,8 +644,10 @@ impl Session {
         label: &str,
         result: &Result<Result<Done, ImapError>, ImapError>,
     ) {
-        if matches!(result, Ok(Err(ImapError::ResponseTooLarge)))
-            && !READ_ONLY_COMMANDS.contains(&label)
+        if matches!(
+            result,
+            Ok(Err(ImapError::ResponseTooLarge | ImapError::LineTooLong))
+        ) && !READ_ONLY_COMMANDS.contains(&label)
         {
             self.conn.poison();
         }
@@ -1349,9 +1351,15 @@ async fn exchange(
     let result = exchange_counted(conn, tag, segments, wipe, &mut in_step).await;
     conn.end_command();
     // An error that leaves the connection in an unknown state poisons it
-    // (#614), except an answer over a limit whose rest was read past: the
-    // connection is in step again (#1285 review).
-    if !(in_step && matches!(result, Err(ImapError::ResponseTooLarge))) {
+    // (#614), except an answer over a limit, or with a data line over the
+    // line cap (#1751), whose rest was read past: the connection is in step
+    // again (#1285 review).
+    if !(in_step
+        && matches!(
+            result,
+            Err(ImapError::ResponseTooLarge | ImapError::LineTooLong)
+        ))
+    {
         conn.note(&result);
     }
     result
@@ -1458,12 +1466,16 @@ async fn exchange_counted(
             // with the framing intact: what was kept is dropped and the rest
             // read past, so the caller can retry a smaller command on the
             // same session (#1285 review).
-            Err(ImapError::ResponseTooLarge) => {
+            // A data line over the line cap is read past the same way
+            // (#1751): one message whose ENVELOPE or BODYSTRUCTURE is that
+            // long must not stop its folder syncing. The error stays
+            // `LineTooLong`, so a caller can tell it apart (#1752).
+            Err(e @ (ImapError::ResponseTooLarge | ImapError::LineTooLong)) => {
                 drop(std::mem::take(&mut untagged));
                 // If that fails too, the connection is poisoned; the error
                 // is still this one, which callers know how to handle.
                 *in_step = conn.skip_to_tagged(&tag).await.is_ok();
-                return Err(ImapError::ResponseTooLarge);
+                return Err(e);
             }
             Err(e) => return Err(e),
         }
