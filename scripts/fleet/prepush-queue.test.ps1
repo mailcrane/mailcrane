@@ -105,17 +105,38 @@ try {
             Check $ok "prepush.sh as the hook: $($case[2]) (exit $code): $out"
         }
         # #1146: run by hand (no arguments, or a base) with stdin a pipe that stays open, it waits at most 2 s for
-        # refs, then checks the checked-out branch (some-branch, queued here). The writer is `sleep 8`, so the
-        # pipeline itself always ends; the script prints how long it took: about 2 s, where a blocking read
-        # would take the full 8. No process outlives the call, and a hard 60 s limit kills it (no CI hang).
+        # refs, then checks the checked-out branch (some-branch, queued here). Checked by order, not by a clock
+        # (#1984): the writer holds the pipe open for up to 30 s and creates writer-closed just before it lets
+        # go, so a read that waits for EOF can only end after that file exists. The script must return while it
+        # doesn't exist yet. A slow runner (bash start-up, a first run of timeout.exe) only moves the return
+        # later inside those 30 s, about 10 times the 2-3 s it takes. Once the script returns, the writer stops
+        # within a second, so a pass costs seconds, not 30. A hard 90 s limit kills the lot (no CI hang).
+        $pipeSh = @'
+d=$1; shift
+rm -f "$d/check-done" "$d/writer-closed"
+start=$(date +%s)
+{
+    i=0
+    while [ "$i" -lt 30 ] && [ ! -e "$d/check-done" ]; do sleep 1; i=$((i + 1)); done
+    : > "$d/writer-closed"
+} | {
+    sh "$d/check.sh" "$@"
+    code=$?
+    if [ -e "$d/writer-closed" ]; then order=after; else order=before; fi
+    : > "$d/check-done"
+    echo "code=$code order=$order took=$(($(date +%s) - start))"
+}
+'@
+        [IO.File]::WriteAllText("$dir\pipe.sh", ($pipeSh -replace "`r", ''), (New-Object Text.UTF8Encoding $false))
         foreach ($args1 in @('', 'origin/main')) {
             $outFile = Join-Path $dir 'pipe-out.txt'
-            $cmd = "start=`$(date +%s); sleep 8 | { sh '$unix/check.sh' $args1; echo `"code=`$? took=`$((`$(date +%s) - start))`"; }"
-            $p = Start-Process -FilePath $bash -ArgumentList @('-c', "`"$($cmd -replace '"', '\"')`"") -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError (Join-Path $dir 'pipe-err.txt')
-            if (-not $p.WaitForExit(60000)) { & taskkill /T /F /PID $p.Id 2>$null | Out-Null }
+            $pipeArgs = @("`"$unix/pipe.sh`"", "`"$unix`"")
+            if ($args1) { $pipeArgs += $args1 }
+            $p = Start-Process -FilePath $bash -ArgumentList $pipeArgs -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError (Join-Path $dir 'pipe-err.txt')
+            if (-not $p.WaitForExit(90000)) { & taskkill /T /F /PID $p.Id 2>$null | Out-Null }
             $out = if (Test-Path -LiteralPath $outFile) { (Get-Content -Raw -LiteralPath $outFile) } else { '' }
-            $took = if ($out -match 'took=(\d+)') { [int]$Matches[1] } else { 99 }
-            Check ($out -match 'code=1' -and $took -le 5 -and $out -match "refused \(rule 130\): some-branch's") "prepush.sh by hand$(if ($args1) { " ($args1)" }) with an open stdin pipe doesn't wait on it (took $took s of the writer's 8): $out"
+            $took = if ($out -match 'took=(\d+)') { $Matches[1] } else { '?' }
+            Check ($out -match 'code=1 order=before' -and $out -match "refused \(rule 130\): some-branch's") "prepush.sh by hand$(if ($args1) { " ($args1)" }) with an open stdin pipe returns before the writer closes it (took $took s; the writer holds it up to 30): $out"
         }
     } elseif (-not $bash) {
         Write-Host 'prepush.sh check not run: no Git bash here.'
