@@ -153,10 +153,13 @@ function Set-TestEnv {
     $env:EMU_STATE_DIR = $state
     $env:EMU_PORT = "$testPort"
     $env:EMU_WAIT_SECONDS = '30'
+    # No built binaries by default (#2020): dev-mail goes through the fake heavy.ps1. The direct-run tests set their own.
+    $env:EMU_CORE_DIR = Join-Path $dir 'core'
+    $env:EMU_TARGET_DIR = Join-Path $dir 'no-target'
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAVY_LOG = $heavyLog
     $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_SWAP', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN') {
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_SWAP', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
 }
@@ -340,16 +343,115 @@ $r = Run @('dev-mail', 'start')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'is not an emulator' -and @(Get-Keepers).Count -eq 0 -and -not (Read-StateFile)) 'dev-mail start on a phone starts nothing'
 Set-TestEnv
 
+# ---- dev-mail run directly when its binaries are current (#2020)
+# A fake workspace: sources under core/, and target/debug/{xtask,dev-mail}.exe (their content is never run:
+# EMU_XTASK_RUN is the fake launcher, which listens on the port like the server).
+$coreFake = Join-Path $dir 'core'
+$tgtFake = Join-Path $dir 'target-fake'
+New-Item -ItemType Directory -Force (Join-Path $coreFake 'crates\a\src'), (Join-Path $tgtFake 'debug') | Out-Null
+$srcFile = Join-Path $coreFake 'crates\a\src\lib.rs'
+$lockFile = Join-Path $coreFake 'Cargo.lock'
+Set-Content -LiteralPath $srcFile -Value 'fn a() {}'
+Set-Content -LiteralPath $lockFile -Value 'lock'
+$xtaskBin = Join-Path $tgtFake 'debug\xtask.exe'
+$devBin = Join-Path $tgtFake 'debug\dev-mail.exe'
+Set-Content -LiteralPath $xtaskBin -Value 'x'
+Set-Content -LiteralPath $devBin -Value 'd'
+# The fake launcher (named xtask so the record finds it): logs, listens, runs until the keeper is gone.
+Set-Content -LiteralPath (Join-Path $dir 'xtask.ps1') -Encoding utf8 -Value @'
+[IO.File]::AppendAllText($env:FAKE_HEAVY_LOG, ("xtask " + ($args -join ' ') + "`
+`
+"))
+if ($env:FAKE_XTASK_FAIL -eq '1') { 'error: cannot run'; exit 101 }
+$keeper = (Get-CimInstance Win32_Process -Filter "ProcessId = $((Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId)").ParentProcessId
+$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU_PORT)
+$l.Start()
+while (Get-Process -Id $keeper -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }
+$l.Stop()
+'@
+Set-Content -LiteralPath (Join-Path $dir 'xtask.cmd') -Encoding ascii -Value @"
+@echo off
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0xtask.ps1" %*
+exit /b %ERRORLEVEL%
+"@
+function Set-Direct {
+    Set-TestEnv
+    $env:EMU_CORE_DIR = $coreFake
+    $env:EMU_TARGET_DIR = $tgtFake
+    $env:EMU_XTASK_RUN = Join-Path $dir 'xtask.cmd'
+    Remove-Item Env:\FAKE_XTASK_FAIL -ErrorAction SilentlyContinue
+}
+function Set-Fresh {
+    $old = (Get-Date).AddMinutes(-10)
+    foreach ($f in $srcFile, $lockFile) { (Get-Item $f).LastWriteTimeUtc = $old.ToUniversalTime() }
+    foreach ($f in $xtaskBin, $devBin) { (Get-Item $f).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5) }
+}
+function Get-HeavyCalls { return @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy *' }) }
+
+# Fresh: the binary runs, heavy is never called.
+Set-Direct; Set-Fresh
+[IO.File]::WriteAllText($heavyLog, '')
+$r = Run @('dev-mail', 'start', '-NewMailEvery', '7')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail is up') 'current binaries: dev-mail start comes up'
+$calls = @(Get-Content -LiteralPath $heavyLog | Where-Object { $_ })
+Check ((Get-HeavyCalls).Count -eq 0 -and $calls.Count -eq 1 -and $calls[0] -like 'xtask dev-mail --new-mail-every 7*') "current binaries: xtask runs directly with no heavy.ps1 call (got $($calls -join ' | '))"
+$st = Read-StateFile
+Check ($st.mode -eq 'direct' -and $st.runPid) "the record names the direct run (got $($st | ConvertTo-Json -Compress))"
+$r = Run @('dev-mail', 'status')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'direct run' -and $r.Out -match 'listening') 'status works for a direct run (exit 0)'
+$runPid = [int]$st.runPid
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'stop works for a direct run'
+Check (-not (Test-TestPort) -and -not (Get-Process -Id $runPid -ErrorAction SilentlyContinue)) 'and the direct run is gone, the port closed'
+
+# Stale or missing: heavy, with the priority flag.
+foreach ($case in @(
+        @{ Name = 'a source newer than the binary'; Setup = { Set-Fresh; (Get-Item $srcFile).LastWriteTimeUtc = [DateTime]::UtcNow } },
+        @{ Name = 'Cargo.lock newer than the binary'; Setup = { Set-Fresh; (Get-Item $lockFile).LastWriteTimeUtc = [DateTime]::UtcNow } },
+        @{ Name = 'dev-mail.exe older than a source'; Setup = { Set-Fresh; (Get-Item $devBin).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-20) } },
+        @{ Name = 'xtask.exe missing'; Setup = { Set-Fresh; Rename-Item $xtaskBin 'xtask.gone' } })) {
+    Set-Direct
+    & $case.Setup
+    [IO.File]::WriteAllText($heavyLog, '')
+    $r = Run @('dev-mail', 'start')
+    $hc = @(Get-HeavyCalls)
+    CheckRun $r ($r.Code -eq 0 -and $hc.Count -eq 1 -and $hc[0] -like 'heavy -Priority cargo xtask dev-mail*' -and @(Get-Content -LiteralPath $heavyLog | Where-Object { $_ -like 'xtask *' }).Count -eq 0) "$($case.Name): the build goes through heavy.ps1 -Priority, no direct run"
+    $r = Run @('dev-mail', 'stop')
+    CheckRun $r ($r.Code -eq 0) "$($case.Name): stop works for the heavy run"
+    if (Test-Path "$xtaskBin.gone") { }
+    if (Test-Path (Join-Path $tgtFake 'debug\xtask.gone')) { Rename-Item (Join-Path $tgtFake 'debug\xtask.gone') 'xtask.exe' }
+}
+
+# A binary being rewritten at that moment (open for writing): not run, built through heavy.
+Set-Direct; Set-Fresh
+[IO.File]::WriteAllText($heavyLog, '')
+$writer = [IO.File]::Open($xtaskBin, 'Open', 'Write', 'Read')
+try {
+    $r = Run @('dev-mail', 'start')
+    CheckRun $r ($r.Code -eq 0 -and (Get-HeavyCalls).Count -eq 1 -and @(Get-Content -LiteralPath $heavyLog | Where-Object { $_ -like 'xtask *' }).Count -eq 0) 'a binary open for writing is never run: the build goes through heavy.ps1'
+} finally { $writer.Dispose() }
+$r = Run @('dev-mail', 'stop')
+
+# A direct run that fails at once (a half-written exe): falls back to heavy.
+Set-Direct; Set-Fresh
+$env:FAKE_XTASK_FAIL = '1'
+[IO.File]::WriteAllText($heavyLog, '')
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and (Get-HeavyCalls).Count -eq 1) 'a direct run that fails at once falls back to heavy.ps1'
+$r = Run @('dev-mail', 'stop')
+Set-TestEnv
+[IO.File]::WriteAllText($heavyLog, '')
+
 # 10. start twice: one keeper
 $r = Run @('dev-mail', 'start', '-NewMailEvery', '30')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'IMAP 1993/1143, SMTP 1465/1587, JMAP 1443') 'dev-mail start waits for the port and prints the ports'
 $st = Read-StateFile
 Check ($st -and $st.pid -and $st.start -and -not $st.token -and -not $st.tokenHash) "the keeper recorded its pid and start time and cleared the token (got $($st | ConvertTo-Json -Compress))"
-$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
-Check ($hl.Count -eq 1 -and $hl[0] -like 'heavy cargo xtask dev-mail --new-mail-every 30 in *') "the keeper runs heavy.ps1 cargo xtask dev-mail --new-mail-every 30 (got $($hl -join ' | '))"
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy -Priority cargo*' })
+Check ($hl.Count -eq 1 -and $hl[0] -like 'heavy -Priority cargo xtask dev-mail --new-mail-every 30 in *') "the keeper runs heavy.ps1 -Priority cargo xtask dev-mail --new-mail-every 30 (got $($hl -join ' | '))"
 $r = Run @('dev-mail', 'start')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match "dev-mail is already running \(pid $($st.pid)") 'a second start says already running'
-$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy -Priority cargo*' })
 Check ($hl.Count -eq 1 -and @(Get-Keepers).Count -eq 1 -and (Read-StateFile).pid -eq $st.pid) "a second start starts no second keeper (heavy runs: $($hl.Count), keepers: $(@(Get-Keepers).Count))"
 $r = Run @('dev-mail', 'status')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'keeper: running' -and $r.Out -match 'server outside the slot' -and $r.Out -match 'listening') 'status: all three facts hold, exit 0'
@@ -371,7 +473,7 @@ $racers = foreach ($n in 1, 2) {
     $p
 }
 foreach ($p in $racers) { $p.WaitForExit() }
-$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy -Priority cargo*' })
 Check ($hl.Count -eq 1 -and @(Get-Keepers).Count -eq 1 -and @($racers | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0) "two starts at once: both exit 0, one keeper (heavy runs: $($hl.Count), keepers: $(@(Get-Keepers).Count), exits: $(($racers | ForEach-Object { $_.ExitCode }) -join ','))"
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'and one stop stops it'

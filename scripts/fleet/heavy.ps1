@@ -99,6 +99,14 @@ Two other ways to call it, instead of a command:
   it, and only then starts the server, outside the slot. A failed build never starts it. The server still
   stops when its caller goes away, or with heavy.ps1 -Cancel. Other servers join $KnownServers below.
 
+- Priority (#2020): `heavy.ps1 -Priority cargo xtask dev-mail ...` goes ahead of every queued request that
+  isn't priority: while a priority run waits, the others don't take a slot (they keep waiting, inside their
+  own wait budget), so it takes the next free one. It never interrupts a run that holds a slot. Two
+  priority runs go in the order they started waiting. Only emu.ps1's keeper may ask for it, for the dev-mail
+  build: any other caller, or any other command, gets a note and runs as a normal request. The check reads
+  the caller's command line, so it guards against mistakes, not malice. A waiting priority run leaves
+  <lock file>.priority-<pid> (pid, start time, seat, since when), removed when it holds a slot or ends.
+
 - Under 10 GB free on the repository's drive it refuses at once with exit 3, "disk: X GB free, run
   disk-sweep" (#1067; MAILCRANE_HEAVY_MIN_DISK_GB changes the limit). disk-sweep.ps1 itself is never refused.
 
@@ -123,7 +131,8 @@ scripts/fleet/heavy.ps1 -Cancel
 #>
 # No param block: every argument is passed through as it is, so the wrapped command's own options
 # (`-p`, `-Command`, `--release`) are never taken as this script's. Only a first argument of exactly
-# -Cancel, -Release or -Status (and -Watch, used internally) is this script's own.
+# -Cancel, -Release or -Status (and -Watch, used internally) is this script's own, and a first -Priority
+# (#2020), which is dropped from the command once checked.
 $ErrorActionPreference = 'Stop'
 $Command = @($args)
 if ($Command.Count -eq 0) {
@@ -519,6 +528,17 @@ if ($env:MAILCRANE_HEAVY_PARENT -ne "$myParent") {
 # The wrapped command must not inherit the marker.
 Remove-Item Env:\MAILCRANE_HEAVY_PARENT -ErrorAction SilentlyContinue
 
+# A first -Priority (#2020) is dropped here, checked once the command is known.
+$priorityAsked = $false
+if ($Command[0] -eq '-Priority') {
+    $priorityAsked = $true
+    $Command = @($Command | Select-Object -Skip 1)
+    if ($Command.Count -eq 0) {
+        Write-Host 'usage: scripts/fleet/heavy.ps1 -Priority <command...>'
+        exit 2
+    }
+}
+
 $exe = $Command[0]
 $arguments = @($Command | Select-Object -Skip 1)
 $gradlewArg = $Command | Where-Object { $_ -match 'gradlew' } | Select-Object -First 1
@@ -635,6 +655,20 @@ function Get-ServerBuilds([string] $Exe, [string[]] $Arguments) {
     return $null
 }
 $serverBuilds = Get-ServerBuilds $exe $arguments
+
+# -Priority (#2020): only emu.ps1's keeper, for the dev-mail build. The caller is whoever started the copy
+# of this script that relaunched this one, as the watchdog finds it below. Anything else runs as a normal
+# request, with a note. The check reads a command line: it stops mistakes (a seat adding the flag to jump
+# the queue), it isn't a lock against someone who forges one.
+$priority = $false
+if ($priorityAsked) {
+    $callerPid = [int](Get-CimRetry Win32_Process "ProcessId = $myParent").ParentProcessId
+    $callerLine = if ($callerPid -gt 0) { "$((Get-CimRetry Win32_Process "ProcessId = $callerPid").CommandLine)" } else { '' }
+    $fromKeeper = $callerLine -match '[\\/]emu\.ps1"?\s+keep-dev-mail(\s|$)'
+    $isDevMailBuild = ($serverBuilds -and $exe -match '(^|[\\/])cargo(\.exe|\.cmd|\.bat)?$' -and $arguments -contains 'xtask' -and $arguments -contains 'dev-mail')
+    if ($fromKeeper -and $isDevMailBuild) { $priority = $true }
+    else { Write-Host "heavy: -Priority is only for the dev-mail build that emu.ps1 starts; running this as a normal request." }
+}
 
 # Available memory in MB: free plus the standby cache Windows reclaims at once (#763). Tests point
 # MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
@@ -975,6 +1009,44 @@ foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
 }
 Write-JobRecord
 
+# The priority queue (#2020): a waiting priority run leaves <lock file>.priority-<pid>, and a run that is
+# behind it doesn't take a slot. "Behind" is every run that isn't priority, and a priority run that began
+# waiting later (ties by pid): plain first come, first served among priority runs. A marker whose run is gone
+# is deleted as it is read.
+$priorityPath = "$lockPath.priority-$PID"
+function Get-PriorityAhead {
+    $dir = Split-Path -Parent $lockPath
+    $leaf = (Split-Path -Leaf $lockPath) + '.priority-*'
+    $mine = [pscustomobject]@{ since = [long]$script:prioritySince; pid = $PID }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter $leaf -File -ErrorAction SilentlyContinue)) {
+        $r = $null
+        try { $r = Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json } catch { $r = $null }
+        if (-not $r) { continue }
+        if ([int]$r.pid -eq $PID) { continue }
+        if (-not (Test-Alive ([int]$r.pid) ([long]$r.pidStart) -Sure)) {
+            Remove-Item -Force -LiteralPath $f.FullName -ErrorAction SilentlyContinue
+            continue
+        }
+        if (-not $script:priority) { $r; continue }
+        if ([long]$r.sinceTicks -lt $mine.since -or ([long]$r.sinceTicks -eq $mine.since -and [int]$r.pid -lt $PID)) { $r }
+    }
+}
+# Whether this run has to let a priority run go first; $true also prints which, once per change.
+$priorityReported = $null
+function Test-YieldToPriority {
+    $ahead = @(Get-PriorityAhead | Select-Object -First 1)
+    if ($ahead.Count -eq 0) { $script:priorityReported = $null; return $false }
+    $line = "heavy: letting a priority request go first ($($ahead[0].seat), pid $($ahead[0].pid))"
+    if ($line -ne $script:priorityReported) { Write-Host $line; $script:priorityReported = $line }
+    return $true
+}
+$prioritySince = [DateTime]::UtcNow.Ticks
+if ($priority) {
+    [pscustomobject]@{ pid = $PID; pidStart = $myStart; seat = Get-Seat; sinceTicks = $prioritySince } |
+        ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $priorityPath
+}
+function Remove-PriorityMarker { Remove-Item -Force -LiteralPath $priorityPath -ErrorAction SilentlyContinue }
+
 $mutex1 = [System.Threading.Mutex]::new($false, $mutexName)
 $mutex2 = [System.Threading.Mutex]::new($false, $mutexName2)
 $have1 = $false
@@ -1055,7 +1127,14 @@ try {
             # Both slots, one after the other: slot 1 first (holding it keeps new cargo jobs out of it), then 2.
             # Each is recorded as soon as it's held, so a wait for slot 2 is visible.
             while (-not $have1) {
-                $have1 = Wait-Mutex $mutex1 $mutexPoll
+                # A request behind a priority run waits in short slices, so one that arrives meanwhile is seen.
+                if (-not $priority -and -not $isSweep -and (Test-YieldToPriority)) {
+                    if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy 'a priority request' }
+                    Start-Sleep -Milliseconds 1000
+                    continue
+                }
+                $have1 = Wait-Mutex $mutex1 $(if ($priority) { $mutexPoll } else { [Math]::Min($mutexPoll, 1) })
+                if ($have1 -and -not $priority -and -not $isSweep -and (Test-YieldToPriority)) { $mutex1.ReleaseMutex(); $have1 = $false; continue }
                 if ($have1) { Write-Records; break }
                 if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holders) }
                 $line = Get-WaitLine
@@ -1078,6 +1157,12 @@ try {
             $pollMs = [Math]::Max(100, [Math]::Min(2000, [int]($mutexPoll * 1000)))
             $nextLine = [DateTime]::UtcNow
             while ($true) {
+                # A priority run waiting goes first: this one takes no slot until it has (or has gone).
+                if (-not $isSweep -and (Test-YieldToPriority)) {
+                    if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy 'a priority request' }
+                    Start-Sleep -Milliseconds $pollMs
+                    continue
+                }
                 if (Wait-Mutex $mutex1 0) {
                     # Is another cargo job in slot 2? Taking it for a moment says so.
                     if (Wait-Mutex $mutex2 0) {
@@ -1121,6 +1206,9 @@ try {
             Start-Sleep -Milliseconds ([int]($memoryPoll * 1000))
         }
     }
+
+    # It holds a slot now: no longer waiting ahead of anyone (#2020).
+    Remove-PriorityMarker
 
     # Another run may have started restarting the shared server after this run's probe and before it
     # took its slot (that run's slot check didn't see it): its compile requests would be dropped, so it
@@ -1178,6 +1266,7 @@ try {
         & $gradlewArg --stop | Out-Null
     }
 } finally {
+    Remove-PriorityMarker
     Remove-LockIfOurs $PID $myStart
     Release-Slots
     $mutex1.Dispose()

@@ -34,8 +34,12 @@ install:
 
 dev-mail:
 - start: the device check, then a hidden keeper process (this script's internal keep-dev-mail verb) runs
-  `heavy.ps1 cargo xtask dev-mail [--new-mail-every <s>]` from the repo root, logging to
-  .worktrees/emu-dev-mail.log. heavy builds in the slot, then runs the server outside it, and stops the
+  `heavy.ps1 -Priority cargo xtask dev-mail [--new-mail-every <s>]` from the repo root, logging to
+  .worktrees/emu-dev-mail.log. When xtask.exe and dev-mail.exe are both newer than every file under core/
+  and not being written (#2020), the keeper runs xtask directly instead, outside the heavy slot (the
+  record says mode direct; stop and status handle it); otherwise -Priority puts the build ahead of queued
+  dev jobs in the slot. Test overrides: EMU_CORE_DIR, EMU_TARGET_DIR, EMU_XTASK_RUN.
+  On the heavy path, heavy builds in the slot, then runs the server outside it, and stops the
   server when the keeper goes away. The keeper's pid and start time are in .worktrees/emu-dev-mail.json
   (the main checkout's). start waits up to 10 minutes (a cold build) for port 1993, then prints the ports.
   A recorded keeper still alive: "already running" once the port listens, nothing new. Port 1993 taken by
@@ -137,7 +141,7 @@ function Exit-Refused([string] $Why) {
 # The test overrides count only with EMU_TEST=1, and say so (#1950): otherwise a seat could point the
 # script at another adb, config or device.
 $testMode = $env:EMU_TEST -eq '1'
-$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB')
+$overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN')
 if ($testMode) {
     $set = @($overrideNames | Where-Object { [Environment]::GetEnvironmentVariable($_) })
     if ($set.Count -gt 0) { Write-Output "emu: WARNING: EMU_TEST=1, test overrides in use: $($set -join ', ')." }
@@ -175,6 +179,11 @@ $pollMs = 5000
 if ($waitOverride) { $vmWait = $startWait; $deviceWait = $startWait; $pollMs = 200 }
 
 $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+# The dev-mail binaries (#2020): cargo's workspace is core/, and its target folder is CARGO_TARGET_DIR or core/target.
+$coreDir = Get-Override 'EMU_CORE_DIR'
+if (-not $coreDir) { $coreDir = Join-Path $repoRoot 'core' }
+$targetDir = Get-Override 'EMU_TARGET_DIR'
+if (-not $targetDir) { $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $coreDir 'target' } }
 $stateDir = Get-Override 'EMU_STATE_DIR'
 if (-not $stateDir) {
     # The main checkout's .worktrees, also from a seat's worktree inside it (as disk-watch finds it).
@@ -377,6 +386,7 @@ function Test-Keeper($State) {
 # record that -Status prints, so its pid is the one to look for (#1958 review). Empty when the run is gone
 # or WMI didn't answer: never a guess.
 function Get-HeavyRunIds($State) {
+    if ($State -and $State.mode -eq 'direct') { return @(Get-DirectRunIds $State) }
     if (-not $State -or -not $State.heavyPid) { return @() }
     if ((Test-Recorded $State.heavyPid $State.heavyStart '*heavy*') -ne 'yes') { return @() }
     $ids = @([int]$State.heavyPid)
@@ -386,6 +396,30 @@ function Get-HeavyRunIds($State) {
         # A child older than the run has a parent id Windows gave out before: not this run's (heavy.ps1's
         # 1 ms tolerance).
         if ($k.CreationDate -and $k.CreationDate.ToUniversalTime().Ticks -ge [long]$State.heavyStart - 10000) { $ids += [int]$k.ProcessId }
+    }
+    return $ids
+}
+# A direct run (#2020), started by the keeper without heavy.ps1: the recorded xtask process (if it is still
+# that one) and everything under it, each started after its parent. Empty when it is gone or WMI didn't answer.
+function Get-DirectRunIds($State) {
+    if (-not $State -or -not $State.runPid) { return @() }
+    if ((Test-Recorded $State.runPid $State.runStart '*xtask*') -ne 'yes') { return @() }
+    $all = @()
+    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { return @([int]$State.runPid) }
+    $ids = @([int]$State.runPid)
+    $from = @{ ([int]$State.runPid) = [long]$State.runStart }
+    $queue = [Collections.Generic.Queue[int]]::new()
+    $queue.Enqueue([int]$State.runPid)
+    while ($queue.Count -gt 0) {
+        $parent = $queue.Dequeue()
+        foreach ($k in @($all | Where-Object { [int]$_.ParentProcessId -eq $parent })) {
+            if ($ids -contains [int]$k.ProcessId) { continue }
+            if ($k.CreationDate -and $k.CreationDate.ToUniversalTime().Ticks -ge $from[$parent] - 10000) {
+                $ids += [int]$k.ProcessId
+                $from[[int]$k.ProcessId] = $k.CreationDate.ToUniversalTime().Ticks
+                $queue.Enqueue([int]$k.ProcessId)
+            }
+        }
     }
     return $ids
 }
@@ -501,6 +535,8 @@ function Stop-DevMail {
         $id = [int]$st.pid
         try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { Exit-Refused "couldn't stop the keeper (pid $id): $($_.Exception.Message)" }
         Write-Output "emu: stopped the keeper (pid $id); waiting for port $port to close."
+        # A direct run (#2020) has no heavy.ps1 watchdog: it is stopped here, with what it started.
+        if ($st.mode -eq 'direct') { foreach ($h in $run) { Stop-Process -Id $h -Force -ErrorAction SilentlyContinue } }
         $closed = Wait-PortClosed 30
     }
     # heavy stops its server when the keeper goes. If it hasn't, stop the keeper's own heavy run (recorded
@@ -509,7 +545,7 @@ function Stop-DevMail {
     if (-not $closed) {
         $run = @(Get-HeavyRunIds $st)
         if ($run.Count -gt 0) {
-            Write-Output "emu: port $port is still open; stopping the keeper's heavy.ps1 run (pid $($run -join ', '))."
+            Write-Output "emu: port $port is still open; stopping the keeper's $(if ($st.mode -eq 'direct') { 'direct run' } else { 'heavy.ps1 run' }) (pid $($run -join ', '))."
             foreach ($h in $run) { Stop-Process -Id $h -Force -ErrorAction SilentlyContinue }
         }
         $closed = Wait-PortClosed 10
@@ -530,13 +566,18 @@ function Get-DevMailStatus {
     $r = Invoke-HeavyStatus
     # The keeper's own server: heavy's record names the heavy.ps1 run the keeper started, or its child.
     $server = @()
+    if ($st -and $st.mode -eq 'direct') {
+        # Outside the heavy slot (#2020): heavy.ps1 knows nothing of it, so the record is the answer.
+        if (@(Get-DirectRunIds $st).Count -gt 0) { $server += "direct run: xtask dev-mail (pid $($st.runPid)), outside the heavy slot" }
+    } else {
     foreach ($id in @(Get-HeavyRunIds $st)) {
         $server += @($r.Out -split "`n" | Where-Object { $_ -match 'server outside the slot:.*dev-mail' -and $_ -match "\(pid $id\)" })
+    }
     }
     $open = Test-PortOpen
     $keeperLine = if ($alive) { "running (pid $($st.pid), started by $($st.seat))" } elseif ($keeper -eq 'unknown') { "unknown: WMI didn't answer (pid $($st.pid)); try again" } else { 'not running' }
     Write-Output "emu: keeper: $keeperLine"
-    Write-Output "emu: heavy.ps1 -Status: $(if ($server.Count -gt 0) { $server[0].Trim() } else { "no dev-mail server of this keeper's listed" })"
+    Write-Output "emu: $(if ($st -and $st.mode -eq 'direct') { 'run' } else { 'heavy.ps1 -Status' }): $(if ($server.Count -gt 0) { $server[0].Trim() } else { "no dev-mail server of this keeper's listed" })"
     Write-Output "emu: port ${port}: $(if ($open) { 'listening' } else { 'closed' })"
     if ($alive -and $server.Count -gt 0 -and $open) { exit 0 }
     exit 1
@@ -557,38 +598,142 @@ function Invoke-Keeper {
     }
     $mine = Get-StartTicks $PID
     Write-State ([pscustomobject]@{ pid = $PID; start = $mine; seat = $st.seat; serial = $st.serial; since = [DateTime]::UtcNow.Ticks })
-    $heavyArgs = @('cargo', 'xtask', 'dev-mail')
-    if ($NewMailEvery) { $heavyArgs += @('--new-mail-every', "$NewMailEvery") }
-    $psi = New-Object Diagnostics.ProcessStartInfo $psExeForHeavy
-    $psi.Arguments = (@('-NoProfile', '-File', "`"$heavyScript`"") + $heavyArgs) -join ' '
-    $psi.WorkingDirectory = $repoRoot
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
+    $devArgs = @('dev-mail')
+    if ($NewMailEvery) { $devArgs += @('--new-mail-every', "$NewMailEvery") }
     New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
     $fs = [IO.File]::Open($logPath, 'Create', 'Write', 'ReadWrite')
     $w = New-Object IO.StreamWriter($fs)
     $w.AutoFlush = $true
     $code = 1
     try {
-        $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid $PID runs heavy.ps1 $($heavyArgs -join ' ')")
-        $p = [Diagnostics.Process]::Start($psi)
-        # Its pid and start time, so stop can find this run and status its server line.
-        Write-State ([pscustomobject]@{ pid = $PID; start = $mine; seat = $st.seat; serial = $st.serial; since = [DateTime]::UtcNow.Ticks
-                heavyPid = $p.Id; heavyStart = (Get-StartTicks $p.Id) })
-        $errTask = $p.StandardError.ReadToEndAsync()
-        while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $w.WriteLine($line) }
-        $p.WaitForExit()
-        $w.Write($errTask.Result)
-        $code = $p.ExitCode
-        $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) heavy.ps1 exited $code")
+        # A built, current dev-mail runs at once, outside the heavy slot (#2020); anything else is built in it.
+        $why = ''
+        $xtaskExe = Get-FreshXtask ([ref]$why)
+        $ran = $false
+        if ($xtaskExe) {
+            $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: the dev-mail binaries are current ($why); running $xtaskExe $($devArgs -join ' ') outside the heavy slot")
+            $started = [DateTime]::UtcNow
+            $code = Invoke-KeeperRun $w $mine $st $true $xtaskExe $devArgs
+            # It stopped within a minute with an error: a binary half-written or not runnable. The build, in the slot.
+            if ($code -ne 0 -and ([DateTime]::UtcNow - $started).TotalSeconds -lt 60 -and -not (Test-PortOpen)) {
+                $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) the direct run exited $code within a minute; building through heavy.ps1")
+            } else { $ran = $true }
+        } else {
+            $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: $why; building through heavy.ps1")
+        }
+        if (-not $ran) {
+            # -Priority: QA's request goes ahead of queued dev jobs, never ahead of the one running (#2020).
+            $code = Invoke-KeeperRun $w $mine $st $false $heavyScript (@('-Priority', 'cargo', 'xtask') + $devArgs)
+        }
     } finally {
         $w.Dispose()
         $now = Read-State
         if ($now -and [int]$now.pid -eq $PID) { Clear-State }
     }
     exit $code
+}
+
+# One run of the server for the keeper: heavy.ps1 (it builds in the slot and runs the server outside it) or,
+# $Direct, the xtask binary itself, as the keeper's child. Logs its output, records its pid and start time,
+# and returns its exit code. A direct run is stopped with the keeper (Stop-DevMail does it) or, here, when
+# the keeper ends in any way it can still run code.
+function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [string[]] $RunArgs) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    if ($Direct) {
+        $psi.FileName = $File
+        $psi.Arguments = $RunArgs -join ' '
+    } else {
+        $psi.FileName = $psExeForHeavy
+        $psi.Arguments = (@('-NoProfile', '-File', "`"$File`"") + $RunArgs) -join ' '
+    }
+    $psi.WorkingDirectory = $repoRoot
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $code = 1
+    $p = $null
+    try {
+        if (-not $Direct) { $W.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid $PID runs heavy.ps1 $($RunArgs -join ' ')") }
+        $p = [Diagnostics.Process]::Start($psi)
+        # Its pid and start time, so stop can find this run and status its server line.
+        $rec = [ordered]@{ pid = $PID; start = $Mine; seat = $St.seat; serial = $St.serial; since = [DateTime]::UtcNow.Ticks }
+        if ($Direct) { $rec.mode = 'direct'; $rec.runPid = $p.Id; $rec.runStart = (Get-StartTicks $p.Id) }
+        else { $rec.heavyPid = $p.Id; $rec.heavyStart = (Get-StartTicks $p.Id) }
+        Write-State ([pscustomobject]$rec)
+        $errTask = $p.StandardError.ReadToEndAsync()
+        while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $W.WriteLine($line) }
+        $p.WaitForExit()
+        $W.Write($errTask.Result)
+        $code = $p.ExitCode
+        $W.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) $(if ($Direct) { 'the direct run' } else { 'heavy.ps1' }) exited $code")
+    } finally {
+        if ($Direct -and $p -and -not $p.HasExited) {
+            foreach ($id in @(Get-DirectRunIds (Read-State))) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    return $code
+}
+
+# ---- the direct run (#2020)
+
+# The newest write time under core/, except target folders and .git: every file cargo may rebuild xtask or
+# dev-mail from (sources, Cargo.toml and Cargo.lock of each crate, build scripts and what they include). More
+# than cargo reads, on purpose: a file touched but not changed only costs a build in the slot, while a missed
+# input would run an old dev-mail. $null when core/ can't be read.
+function Get-NewestInput {
+    $newest = [DateTime]::MinValue
+    $stack = [Collections.Generic.Stack[string]]::new()
+    if (-not [IO.Directory]::Exists($coreDir)) { return $null }
+    $stack.Push($coreDir)
+    try {
+        while ($stack.Count -gt 0) {
+            $d = $stack.Pop()
+            foreach ($f in [IO.Directory]::EnumerateFiles($d)) {
+                $t = [IO.File]::GetLastWriteTimeUtc($f)
+                if ($t -gt $newest) { $newest = $t }
+            }
+            foreach ($sub in [IO.Directory]::EnumerateDirectories($d)) {
+                $leaf = Split-Path -Leaf $sub
+                if ($leaf -ieq 'target' -or $leaf -ieq '.git') { continue }
+                $stack.Push($sub)
+            }
+        }
+    } catch { return $null }
+    # What cargo also reads from outside core/: the alias, the toolchain pin.
+    foreach ($extra in '.cargo\config.toml', 'rust-toolchain.toml', 'rust-toolchain', 'core\rust-toolchain.toml') {
+        $f = Join-Path $repoRoot $extra
+        if ([IO.File]::Exists($f)) { $t = [IO.File]::GetLastWriteTimeUtc($f); if ($t -gt $newest) { $newest = $t } }
+    }
+    return $newest
+}
+
+# The xtask binary to run directly, or $null with the reason in $Why: both binaries exist, each is newer than
+# every input, and neither is being written (it opens for reading, and its size and time hold for half a second).
+function Get-FreshXtask([ref] $Why) {
+    $dir = Join-Path $targetDir 'debug'
+    $xtask = Join-Path $dir 'xtask.exe'
+    $devmail = Join-Path $dir 'dev-mail.exe'
+    foreach ($f in $xtask, $devmail) {
+        if (-not [IO.File]::Exists($f)) { $Why.Value = "$f is missing"; return $null }
+    }
+    $newest = Get-NewestInput
+    if ($null -eq $newest) { $Why.Value = "the inputs under $coreDir can't be read"; return $null }
+    foreach ($f in $xtask, $devmail) {
+        if ([IO.File]::GetLastWriteTimeUtc($f) -lt $newest) { $Why.Value = "$f is older than the newest input ($($newest.ToString('u')))"; return $null }
+    }
+    $before = foreach ($f in $xtask, $devmail) { $i = New-Object IO.FileInfo $f; "$($i.Length)/$($i.LastWriteTimeUtc.Ticks)" }
+    Start-Sleep -Milliseconds 500
+    foreach ($f in $xtask, $devmail) {
+        try { $fs = [IO.File]::Open($f, 'Open', 'Read', 'Read'); $fs.Dispose() }
+        catch { $Why.Value = "$f is open for writing (a build is replacing it)"; return $null }
+    }
+    $after = foreach ($f in $xtask, $devmail) { $i = New-Object IO.FileInfo $f; "$($i.Length)/$($i.LastWriteTimeUtc.Ticks)" }
+    if (($before -join '|') -ne ($after -join '|')) { $Why.Value = 'a build is replacing the binaries'; return $null }
+    $Why.Value = "newer than every input under $coreDir"
+    $run = Get-Override 'EMU_XTASK_RUN'
+    if ($run) { return $run }
+    return $xtask
 }
 
 # ---- restore and shutdown: the VM, the tunnel (and dev-mail) as one command (#2011)

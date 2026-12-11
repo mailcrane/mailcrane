@@ -1,0 +1,182 @@
+<#
+.SYNOPSIS
+Tests heavy.ps1's priority request (#2020): emu.ps1's dev-mail build goes ahead of queued requests that
+aren't priority and after the run holding the slots, two priority requests go in order, and nobody else
+can set the flag.
+
+.DESCRIPTION
+A fake cargo and a fake emu.ps1, never a real build. Exits 1 if any check fails.
+#>
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$heavy = Join-Path $here 'heavy.ps1'
+$failed = $false
+$env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-priority-test-$PID"
+$savedNoSccache = $env:MAILCRANE_HEAVY_NO_SCCACHE
+$env:MAILCRANE_HEAVY_NO_SCCACHE = '1'
+$lockDir = Join-Path ([IO.Path]::GetTempPath()) "heavy-priority-test-$PID"
+New-Item -ItemType Directory -Force $lockDir | Out-Null
+$env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path $lockDir 'heavy.lock'
+$env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
+$env:MAILCRANE_HEAVY_REFUSALS_FILE = Join-Path $lockDir 'refusals.csv'
+# 3 GB: above the 2 GB floor, under the 6 GB a second cargo job needs, so two cargo jobs never overlap.
+$memFile = Join-Path $lockDir 'free-mb.txt'
+'3000' | Set-Content $memFile
+$env:MAILCRANE_HEAVY_FREE_MB_FILE = $memFile
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '500'
+$env:MAILCRANE_HEAVY_POLL_SECONDS = '1'
+function Check([bool]$ok, [string]$what, [string]$detail) {
+    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; if ($detail) { Write-Host $detail }; $script:failed = $true }
+}
+$runCount = 0
+function Start-Proc([string[]] $PsArgs) {
+    $script:runCount++
+    $out = Join-Path $lockDir "run-$($script:runCount).out"
+    $err = Join-Path $lockDir "run-$($script:runCount).err"
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err `
+        -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File') + $PsArgs)
+    $null = $p.Handle
+    $p | Add-Member -NotePropertyMembers @{ OutFile = $out; ErrFile = $err }
+    return $p
+}
+function Format-Run($Run) {
+    $code = if ($Run.HasExited) { $Run.ExitCode } else { 'still running' }
+    $lines = @("     exit $code") + @(foreach ($f in $Run.OutFile, $Run.ErrFile) { if (Test-Path $f) { Get-Content $f | ForEach-Object { "       $_" } } })
+    return ($lines -join "`n")
+}
+function Wait-Exit($Run, [int] $Seconds = 60) { $null = $Run.WaitForExit($Seconds * 1000) }
+function Wait-Log([string] $Pattern, [int] $Seconds = 30) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $until) {
+        if (@(Read-Log) -match $Pattern) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
+# One log for everything: the fake cargo's calls (tagged with MAILCRANE_TAG) and the plain commands.
+$log = Join-Path $lockDir 'order.log'
+$env:MAILCRANE_ORDER_LOG = $log
+function Read-Log { if (Test-Path $log) { @(Get-Content $log) } else { @() } }
+$fakeCargo = Join-Path $lockDir 'cargo.bat'
+@(
+    '@echo off',
+    '>> "%MAILCRANE_ORDER_LOG%" echo cargo %MAILCRANE_TAG% %*',
+    'exit 0'
+) | Set-Content -Encoding ascii $fakeCargo
+# A fake emu.ps1: its keeper verb starts heavy.ps1 as a process of its own with -Priority, as the real keeper does.
+$fakeEmu = Join-Path $lockDir 'emu.ps1'
+Set-Content -Encoding utf8 -LiteralPath $fakeEmu -Value @'
+param([string] $Verb)
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $env:FAKE_HEAVY -Priority @args
+exit $LASTEXITCODE
+'@
+$env:FAKE_HEAVY = $heavy
+# A command that holds both slots for a while, then logs.
+function Start-Holder([string] $Tag, [int] $Seconds) {
+    return Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Start-Sleep -Seconds $Seconds; Add-Content '$log' '$Tag done'")
+}
+function Start-Priority([string] $Tag, [string[]] $Cmd) {
+    $env:MAILCRANE_TAG = $Tag
+    $p = Start-Proc (@($fakeEmu, 'keep-dev-mail') + $Cmd)
+    Remove-Item Env:\MAILCRANE_TAG
+    return $p
+}
+function Start-Plain([string] $Tag, [string[]] $Cmd) {
+    $env:MAILCRANE_TAG = $Tag
+    $p = Start-Proc (@($heavy) + $Cmd)
+    Remove-Item Env:\MAILCRANE_TAG
+    return $p
+}
+function Get-Descendants([int] $Id) {
+    foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $Id" -ErrorAction SilentlyContinue)) { $c; Get-Descendants ([int]$c.ProcessId) }
+}
+function Get-Index([string] $Pattern) {
+    $lines = @(Read-Log)
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match $Pattern) { return $i } }
+    return -1
+}
+function Wait-Waiting($Run, [int] $Seconds = 20) {
+    # Its job record exists from the start; the markers show it is queued.
+    Start-Sleep -Milliseconds 2500
+}
+
+try {
+    $dev = @($fakeCargo, 'xtask', 'dev-mail')
+
+    # 1. A request that isn't emu.ps1's keeper can't set the flag: it runs, as a normal request, with a note.
+    $p = Start-Proc (@($heavy, '-Priority') + $dev)
+    Wait-Exit $p
+    $out = (Get-Content $p.OutFile -Raw)
+    Check ($p.ExitCode -eq 0 -and $out -match '-Priority is only for the dev-mail build that emu\.ps1 starts') 'a seat calling heavy.ps1 -Priority gets a note and a normal request' (Format-Run $p)
+    Check (-not (Get-ChildItem $lockDir -Filter 'heavy.lock.priority-*' -ErrorAction SilentlyContinue)) 'a refused priority leaves no marker'
+    # Only the dev-mail build, even from emu.ps1's keeper.
+    $p = Start-Priority 'X' @($fakeCargo, 'build')
+    Wait-Exit $p
+    $out = (Get-Content $p.OutFile -Raw)
+    Check ($p.ExitCode -eq 0 -and $out -match '-Priority is only for') 'emu.ps1 asking for priority on another command gets the note too' (Format-Run $p)
+    # A usage error: -Priority with no command.
+    $p = Start-Proc @($heavy, '-Priority')
+    Wait-Exit $p
+    Check ($p.ExitCode -eq 2) '-Priority alone is a usage error (exit 2)' (Format-Run $p)
+
+    # 2. With [A holding both slots, B waiting], a priority request runs after A and before B.
+    Remove-Item -Force $log -ErrorAction SilentlyContinue
+    $a = Start-Holder 'A' 10
+    Start-Sleep -Seconds 3
+    # B: a request that isn't priority, needing both slots (a plain command), queued first.
+    $b = Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Add-Content '$log' 'B ran'")
+    Start-Sleep -Seconds 2
+    $p1 = Start-Priority 'P1' (@($dev) + @('--new-mail-every', '5'))
+    Wait-Exit $p1 90
+    Wait-Exit $b 90
+    Wait-Exit $a 30
+    Check ($p1.ExitCode -eq 0) 'the priority dev-mail request ran (exit 0)' (Format-Run $p1)
+    $iA = Get-Index '^A done'; $iP = Get-Index '^cargo P1 build'; $iB = Get-Index '^B ran'
+    Check ($iA -ge 0 -and $iP -gt $iA) "it ran after the run that held the slots (A done at $iA, P1 at $iP)" (Read-Log -join "`n")
+    Check ($iP -ge 0 -and $iB -gt $iP) "and before the request that was queued first (P1 at $iP, B at $iB)" ((Read-Log) -join "`n")
+    Check ((Get-Content $b.OutFile -Raw) -match 'letting a priority request go first') 'the queued request says it let the priority one go first' (Format-Run $b)
+    Check (-not (Get-ChildItem $lockDir -Filter 'heavy.lock.priority-*' -ErrorAction SilentlyContinue)) 'no marker is left behind'
+
+    # 3. Two priority requests: first come, first served. Both are cargo, and 3 GB keeps them from overlapping.
+    Remove-Item -Force $log -ErrorAction SilentlyContinue
+    $a = Start-Holder 'A' 10
+    Start-Sleep -Seconds 3
+    $q1 = Start-Priority 'Q1' (@($dev) + @('--new-mail-every', '1'))
+    Start-Sleep -Seconds 2
+    $q2 = Start-Priority 'Q2' (@($dev) + @('--new-mail-every', '2'))
+    Wait-Exit $q1 90
+    Wait-Exit $q2 90
+    Wait-Exit $a 30
+    $i1 = Get-Index '^cargo Q1 '; $i2 = Get-Index '^cargo Q2 '
+    Check ($q1.ExitCode -eq 0 -and $q2.ExitCode -eq 0 -and $i1 -ge 0 -and $i2 -gt $i1) "two priority requests run in the order they asked (Q1 at $i1, Q2 at $i2)" ((Read-Log) -join "`n")
+    $lastQ1 = @(Read-Log | Where-Object { $_ -match '^cargo Q1 ' }).Count
+    $firstQ2 = Get-Index '^cargo Q2 '
+    Check ($lastQ1 -eq 3 -and $firstQ2 -ge 3) "the second waits for the first's builds, never overlapping them (Q1 made $lastQ1 calls before Q2 began at $firstQ2)" ((Read-Log) -join "`n")
+
+    # 4. A priority run that is killed while it waits doesn't hold the others back.
+    Remove-Item -Force $log -ErrorAction SilentlyContinue
+    $a = Start-Holder 'A' 8
+    Start-Sleep -Seconds 3
+    $dead = Start-Priority 'D' (@($dev) + @('--new-mail-every', '3'))
+    $c = Start-Proc @($heavy, 'powershell.exe', '-NoProfile', '-Command', "Add-Content '$log' 'C ran'")
+    Start-Sleep -Seconds 3
+    # The fake keeper's waiting heavy.ps1 and its relaunched child, then the keeper itself.
+    foreach ($d in @(Get-Descendants $dead.Id)) { Stop-Process -Id $d.ProcessId -Force -ErrorAction SilentlyContinue }
+    Stop-Process -Id $dead.Id -Force -ErrorAction SilentlyContinue
+    Wait-Exit $c 90
+    Wait-Exit $a 30
+    Check ($c.ExitCode -eq 0 -and (Get-Index '^C ran') -ge 0) 'a priority request that died while waiting no longer holds the queue' (Format-Run $c)
+}
+finally {
+    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match [regex]::Escape($lockDir) } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Remove-Item -Recurse -Force $lockDir -ErrorAction SilentlyContinue
+    Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS, Env:\MAILCRANE_HEAVY_REFUSALS_FILE, Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_FREE_DISK_GB, Env:\MAILCRANE_HEAVY_POLL_SECONDS, Env:\MAILCRANE_ORDER_LOG, Env:\FAKE_HEAVY -ErrorAction SilentlyContinue
+    if ($null -eq $savedNoSccache) { Remove-Item Env:\MAILCRANE_HEAVY_NO_SCCACHE -ErrorAction SilentlyContinue } else { $env:MAILCRANE_HEAVY_NO_SCCACHE = $savedNoSccache }
+}
+
+if ($failed) { exit 1 }
+Write-Host 'all heavy.ps1 priority tests passed'
+exit 0
