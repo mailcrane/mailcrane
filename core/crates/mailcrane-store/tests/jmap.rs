@@ -346,6 +346,21 @@ fn first_sync_failures_count_and_reset() -> R {
     Ok(())
 }
 
+/// #1912: marking a folder marked already, as a first sync run again does,
+/// keeps its count, which then counts its catch-ups that make no progress.
+#[test]
+fn marking_a_marked_folder_again_keeps_its_failure_count() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    store.mark_folder_synced(inbox)?;
+    assert_eq!(store.bump_first_sync_failures(inbox)?, 1);
+    assert_eq!(store.bump_first_sync_failures(inbox)?, 2);
+    store.mark_folder_synced(inbox)?;
+    assert_eq!(store.first_sync_failures(inbox)?, 2);
+    Ok(())
+}
+
 /// #1347, #1348: rows stored below the folder's newest message are recorded as seen by the
 /// notifications, those above it and read ones are not.
 #[test]

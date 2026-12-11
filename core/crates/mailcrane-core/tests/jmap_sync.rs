@@ -2424,8 +2424,9 @@ async fn a_first_sync_run_again_leaves_the_synced_stamp() {
 }
 
 /// #1907 self-review: a listed folder's catch-up, where the server keeps
-/// failing one email, stores the others and leaves the list, rather than
-/// failing every sync of the folder.
+/// failing one email, stores the others rather than failing every sync of the
+/// folder. #1912: it stays listed, so once the server heals the next sync
+/// stores the email it failed on, which `Email/changes` never reports.
 #[tokio::test]
 async fn a_catch_up_stores_around_an_email_the_server_fails() {
     let s = setup().await;
@@ -2447,7 +2448,283 @@ async fn a_catch_up_stores_around_an_email_the_server_fails() {
     j.sync_folder(inbox).await.expect("inbox first sync");
     j.sync_folder(trash).await.expect("catch-up");
     assert_eq!(subjects(&s.store, trash), ["Subject t2"]);
+    assert!(listed(&s, trash), "kept for t1");
+    s.server.accept_api();
     j.sync_folder(trash).await.expect("next sync");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1", "Subject t2"]);
+    assert!(!listed(&s, trash));
+}
+
+/// Whether `folder` is on the catch-up list (#1901).
+fn listed(s: &Setup, folder: FolderId) -> bool {
+    s.store
+        .jmap_state(s.account, "mailcrane:catch-up")
+        .expect("list")
+        .is_some_and(|text| {
+            text.split(' ')
+                .any(|entry| entry.split(':').next() == Some(folder.0.to_string().as_str()))
+        })
+}
+
+/// A Trash synced empty while the account had no Email state, then listed for a
+/// catch-up by the Inbox's first sync, which keeps the state. `trash` emails
+/// reach it in between, so only the catch-up can store them (#1912).
+async fn listed_trash<'a>(
+    s: &'a Setup,
+    listener: &'a dyn mailcrane_core::events::EventListener,
+    trash: &[&str],
+) -> (JmapSyncer<'a>, FolderId, FolderId) {
+    s.server.refuse_empty_get();
+    let mut j = syncer_with(s, listener).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let folder = folder_of(s, "mb-trash");
+    j.sync_folder(folder).await.expect("trash first sync");
+    for (n, id) in trash.iter().enumerate() {
+        s.server.deliver(email(
+            id,
+            "mb-trash",
+            &format!("2026-11-26T0{n}:00:00Z"),
+            false,
+        ));
+    }
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    assert!(listed(s, folder));
+    (j, inbox, folder)
+}
+
+/// The `SyncError` events sent so far.
+fn sync_errors(events: &Events) -> usize {
+    events
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|e| matches!(e, mailcrane_core::events::CoreEvent::SyncError { .. }))
+        .count()
+}
+
+/// How many `MessagesChanged` events for `folder` were sent so far.
+fn messages_changed(events: &Events, folder: FolderId) -> usize {
+    events
+        .0
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|e| {
+            matches!(e, mailcrane_core::events::CoreEvent::MessagesChanged { folder_id } if *folder_id == folder)
+        })
+        .count()
+}
+
+/// #1912: a first sync run again in a folder marked synced, while the account
+/// has no Email state, that leaves out an email the server fails on keeps the
+/// folder listed, so a later sync stores it once the server heals.
+#[tokio::test]
+async fn a_first_sync_run_again_that_leaves_an_email_out_fetches_it_later() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = folder_of(&s, "mb-trash");
+    s.store.mark_folder_synced(trash).expect("synced");
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    s.server
+        .deliver(email("t2", "mb-trash", "2026-11-26T09:00:00Z", false));
+    s.server.fail_email_get_for("t1");
+    j.sync_folder(trash).await.expect("run again");
+    assert_eq!(subjects(&s.store, trash), ["Subject t2"]);
+    assert!(listed(&s, trash), "kept for t1");
+    // t2 was progress: the run isn't counted.
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+
+    s.server.accept_api();
+    j.sync_folder(trash).await.expect("next sync");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1", "Subject t2"]);
+    assert!(!listed(&s, trash));
+}
+
+/// #1912: an email the server always fails on keeps the folder listed for
+/// exactly three catch-ups that store nothing; then the folder leaves the
+/// list and syncs stop asking for it.
+#[tokio::test]
+async fn a_catch_up_gives_up_an_email_the_server_always_fails_after_three_tries() {
+    let s = setup().await;
+    let (mut j, _, trash) = listed_trash(&s, &NoListener, &["t1"]).await;
+    s.server.fail_email_get_for("t1");
+    for run in 1..=2 {
+        j.sync_folder(trash).await.expect("catch-up");
+        assert!(listed(&s, trash), "still listed after {run}");
+        assert_eq!(s.store.first_sync_failures(trash).expect("count"), run);
+    }
+    j.sync_folder(trash).await.expect("third catch-up");
+    assert!(!listed(&s, trash), "given up");
+    assert!(subjects(&s.store, trash).is_empty());
+    let asked = |s: &Setup| {
+        s.server
+            .failed_api_bodies()
+            .iter()
+            .chain(s.server.api_bodies().iter())
+            .filter(|b| b.contains("Email/get") && b.contains("\"t1\""))
+            .count()
+    };
+    let before = asked(&s);
+    assert!(before > 0);
+    j.sync_folder(trash).await.expect("sync after giving up");
+    j.sync_folder(trash).await.expect("and again");
+    assert_eq!(asked(&s), before, "t1 isn't asked for again");
+}
+
+/// #1912: a listed folder whose `Email/query` keeps failing with a lasting
+/// error doesn't fail its syncs: new mail `Email/changes` brings in the same
+/// pass is stored and announced, and the folder leaves the list after three
+/// such runs.
+#[tokio::test]
+async fn a_catch_up_whose_query_keeps_failing_does_not_fail_the_sync() {
+    let s = setup().await;
+    let events = Events::default();
+    let (mut j, inbox, trash) = listed_trash(&s, &events, &["t1"]).await;
+    s.server.fail_email_query_with(500);
+    for run in 1..=3u32 {
+        let id = format!("n{run}");
+        s.server.deliver(email(
+            &id,
+            "mb-inbox",
+            &format!("2026-11-27T0{run}:00:00Z"),
+            false,
+        ));
+        let announced = messages_changed(&events, inbox);
+        j.sync_folder(trash).await.expect("not a sync error");
+        assert!(subjects(&s.store, inbox).contains(&format!("Subject {id}")));
+        assert!(messages_changed(&events, inbox) > announced, "announced");
+        assert_eq!(s.store.first_sync_failures(trash).expect("count"), run);
+        assert_eq!(listed(&s, trash), run < 3, "listed after {run}");
+    }
+    assert_eq!(sync_errors(&events), 0);
+}
+
+/// #1912: the same for a first sync run again in a marked folder while the
+/// account has no Email state: it can't leave a list, so it keeps trying, but
+/// it never fails the sync.
+#[tokio::test]
+async fn a_first_sync_run_again_whose_query_keeps_failing_does_not_fail_the_sync() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    j.refresh_mailboxes().await.expect("mailboxes");
+    let trash = folder_of(&s, "mb-trash");
+    s.store.mark_folder_synced(trash).expect("synced");
+    s.server.fail_email_query_with(500);
+    for run in 1..=4u32 {
+        j.sync_folder(trash).await.expect("not a sync error");
+        assert_eq!(s.store.first_sync_failures(trash).expect("count"), run);
+        assert!(is_synced(&s, trash));
+    }
+    assert_eq!(sync_errors(&events), 0);
+    s.server.accept_api();
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(trash).await.expect("healed");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1"]);
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+}
+
+/// #1912 self-review: an account or method error on a catch-up (`forbidden`)
+/// is still reported, as a refused sign-in is, and isn't counted.
+#[tokio::test]
+async fn an_account_error_on_a_catch_up_is_reported_and_not_counted() {
+    let s = setup().await;
+    let events = Events::default();
+    let (mut j, _, trash) = listed_trash(&s, &events, &["t1"]).await;
+    s.server.fail_method_with("Email/query", "forbidden");
+    assert!(j.sync_folder(trash).await.is_err());
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+    assert!(listed(&s, trash));
+}
+
+/// #1929 review: the same error on the catch-up's `Email/get` is reported too,
+/// not taken for emails the server fails on and given up after three syncs.
+#[tokio::test]
+async fn an_account_error_on_a_catch_up_fetch_is_reported_and_not_counted() {
+    let s = setup().await;
+    let (mut j, _, trash) = listed_trash(&s, &NoListener, &["t1", "t2"]).await;
+    s.server.fail_method_with("Email/get", "forbidden");
+    for _ in 0..4 {
+        assert!(j.sync_folder(trash).await.is_err());
+    }
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+    assert!(listed(&s, trash));
+    s.server.accept_api();
+    j.sync_folder(trash).await.expect("healed");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1", "Subject t2"]);
+}
+
+/// #1912 self-review: runs again with no Email state count in the same column,
+/// so the catch-up the account's first state lists the folder for starts its
+/// count again rather than giving up on its first try.
+#[tokio::test]
+async fn a_folder_listed_after_failed_runs_again_gets_its_own_tries() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let trash = folder_of(&s, "mb-trash");
+    s.store.mark_folder_synced(trash).expect("synced");
+    s.server.fail_email_query_with(500);
+    for _ in 0..4 {
+        j.sync_folder(trash).await.expect("not a sync error");
+    }
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 4);
+    s.server.accept_api();
+    s.server
+        .deliver(email("t1", "mb-trash", "2026-11-26T08:00:00Z", false));
+    s.server
+        .deliver(email("i1", "mb-inbox", "2026-11-26T09:00:00Z", false));
+    s.server.fail_email_get_for("t1");
+    j.sync_folder(inbox).await.expect("inbox first sync");
+    assert!(listed(&s, trash));
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+    j.sync_folder(trash).await.expect("catch-up");
+    assert!(listed(&s, trash), "a first try, not a give-up");
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 1);
+}
+
+/// #1912: a passing outage (503, 429) on a catch-up is still a sync error, and
+/// it neither counts nor starts the count again; a lasting failure between
+/// them counts.
+#[tokio::test]
+async fn a_passing_outage_on_a_catch_up_is_reported_and_not_counted() {
+    let s = setup().await;
+    let (mut j, _, trash) = listed_trash(&s, &NoListener, &["t1"]).await;
+    s.server.fail_email_get_with(503);
+    assert!(j.sync_folder(trash).await.is_err());
+    s.server.accept_api();
+    s.server.fail_email_query_with(429);
+    assert!(j.sync_folder(trash).await.is_err());
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
+    assert!(listed(&s, trash));
+    s.server.fail_email_query_with(500);
+    j.sync_folder(trash)
+        .await
+        .expect("lasting: not a sync error");
+    s.server.fail_email_query_with(503);
+    assert!(j.sync_folder(trash).await.is_err());
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 1);
+    assert!(listed(&s, trash));
+    s.server.accept_api();
+    j.sync_folder(trash).await.expect("healed");
+    assert_eq!(subjects(&s.store, trash), ["Subject t1"]);
+    assert!(!listed(&s, trash));
+    assert_eq!(s.store.first_sync_failures(trash).expect("count"), 0);
 }
 
 /// #1907 self-review: mail a listed folder's catch-up stores arrived after the
