@@ -13,10 +13,14 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -27,6 +31,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.InputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Supplier
 
 /**
@@ -409,6 +415,105 @@ class AttachmentReaderTest {
             serve("small") { CountingStream(23) }
             val picked = readSharedFiles(app, listOf(uri("small")), MAX_ATTACHMENT_BYTES, granted = true)
             assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+        }
+
+    @Test
+    fun aPickedReadThatNeverEndsIsGivenUpAfterTheTimeout() =
+        runBlocking {
+            // #1960: a provider that never answers can't keep Send off for a pick either.
+            val release = CountDownLatch(1)
+            serve("small") { CountingStream(23) }
+            serve("liar") {
+                object : InputStream() {
+                    override fun read(): Int {
+                        release.await()
+                        return -1
+                    }
+                }
+            }
+            try {
+                val picked =
+                    readPickedFiles(
+                        app,
+                        listOf(uri("small"), uri("liar"), uri("exact")),
+                        MAX_ATTACHMENT_BYTES,
+                        timeoutMillis = 500,
+                    )
+                assertEquals(listOf("small.bin"), picked.files.map { it.filename })
+                assertEquals(
+                    listOf("liar", "exact").map { RefusedFile(it, RefusedReason.UNREADABLE) },
+                    picked.refused,
+                )
+            } finally {
+                release.countDown()
+            }
+        }
+
+    @Test
+    fun aCancelledReadStopsWithinAChunkAndClosesTheStream() =
+        runBlocking {
+            // #1960 review: a pick during a read restarts it; the old read stopped only between files, so it went
+            // on downloading the file it was in, beside the new read of the same file.
+            val reads = AtomicInteger()
+            val readsAtCancel = AtomicInteger(-1)
+            val closed = CountDownLatch(1)
+            val readsAtClose = AtomicInteger(-1)
+            // No reported size, as a cloud file being downloaded.
+            serve("huge") {
+                object : InputStream() {
+                    override fun read(): Int = 7
+
+                    override fun read(
+                        b: ByteArray,
+                        off: Int,
+                        len: Int,
+                    ): Int {
+                        Thread.sleep(5)
+                        reads.incrementAndGet()
+                        return len
+                    }
+
+                    override fun close() {
+                        readsAtClose.compareAndSet(-1, reads.get())
+                        closed.countDown()
+                    }
+                }
+            }
+            val read = async(Dispatchers.Default) { readPickedFiles(app, listOf(uri("huge")), MAX_ATTACHMENT_BYTES) }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (reads.get() < 3) {
+                assertTrue("the read started", System.nanoTime() < deadline)
+                Thread.sleep(1)
+            }
+            readsAtCancel.set(reads.get())
+            read.cancel()
+            assertTrue("closed", closed.await(5, TimeUnit.SECONDS))
+            assertTrue(
+                "read ${readsAtClose.get()} chunks, ${readsAtCancel.get()} by the cancel",
+                // The read in flight ends, and the cancel reaches the detached read a step or two later (more on a
+                // loaded CI runner): a few chunks at most, never the rest of the file.
+                readsAtClose.get() - readsAtCancel.get() <= 5,
+            )
+        }
+
+    @Test
+    fun readAtMostStopsOnceTheReadIsGivenUp() {
+        val endless = CountingStream(null)
+        var chunks = 0
+        assertThrows(CancellationException::class.java) {
+            readAtMost(endless, MAX_ATTACHMENT_BYTES, stopped = { ++chunks > 2 })
+        }
+        assertTrue("read ${endless.read} bytes", endless.read <= 2L * 64 * 1024)
+    }
+
+    @Test
+    fun aPickHasNoShareFileCountCap() =
+        runBlocking {
+            // #1960: the picker's own links, so a share's 50-file cap doesn't apply; only the size limit does.
+            serve("small") { CountingStream(23) }
+            val picked = readPickedFiles(app, List(MAX_SHARED_FILES + 1) { uri("small") }, MAX_ATTACHMENT_BYTES)
+            assertEquals(MAX_SHARED_FILES + 1, picked.files.size)
+            assertTrue(picked.refused.isEmpty())
         }
 
     @Test
