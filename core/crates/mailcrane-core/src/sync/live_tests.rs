@@ -677,11 +677,6 @@ async fn a_delivered_message_is_stored_and_announced_by_push() {
         })
         .await;
         events.clear();
-        let idles = || {
-            imap.received_commands()
-                .now_or_never()
-                .map_or(0, |c| c.iter().filter(|c| *c == "IDLE").count())
-        };
         let idles_before = imap
             .received_commands()
             .await
@@ -697,7 +692,7 @@ async fn a_delivered_message_is_stored_and_announced_by_push() {
         // The row is stored before the sync is over: stop once the loop is
         // back in IDLE, or the stop comes mid-sync and no DONE is sent
         // (#1939).
-        wait_for(HANG_GUARD, || idles() > idles_before).await;
+        wait_for(HANG_GUARD, || idle_count(&imap) > idles_before).await;
     })
     .await;
     let commands = imap.received_commands().await;

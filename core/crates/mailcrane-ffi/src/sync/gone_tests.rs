@@ -7,6 +7,7 @@
 use super::prefetch_tests::{imap_engine_with, raws, runtime_for_fakes};
 use super::tests::Collect;
 use super::*;
+use crate::secrets::SecretStoreLease;
 use mailcrane_store::NewFolder;
 use mailcrane_testkit::{FakeImap, Fault};
 
@@ -48,10 +49,12 @@ fn not_found() -> SyncFailure {
 }
 
 /// An engine for an account with an Inbox and `Work` (3 messages), both
-/// listed and `Work` synced.
+/// listed and `Work` synced. The lease comes first, so it is dropped last
+/// (#1927).
 fn with_work(
     runtime: &tokio::runtime::Runtime,
 ) -> (
+    SecretStoreLease,
     FakeImap,
     tempfile::TempDir,
     Arc<SyncEngine>,
@@ -71,14 +74,14 @@ fn with_work(
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let events = Arc::new(Collect::default());
-    let (_lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
+    let (lease, engine, path, inbox) = imap_engine_with(&dir, &imap, events.clone());
     let account = engine.folder_account(inbox).expect("account");
     engine.refresh_folders(account.0).expect("folders");
     let work = folder_id(&path, account, "Work");
     assert_eq!(engine.sync_folder(work.0), Ok(3));
     // Only what follows the server's delete counts.
     events.0.lock().expect("events").clear();
-    (imap, dir, engine, path, account, work, events)
+    (lease, imap, dir, engine, path, account, work, events)
 }
 
 fn folder_changed(events: &Collect, folder: FolderId) -> usize {
@@ -98,7 +101,7 @@ fn folder_changed(events: &Collect, folder: FolderId) -> usize {
 #[test]
 fn sync_of_a_folder_deleted_on_the_server_removes_it() {
     let runtime = runtime_for_fakes();
-    let (imap, _dir, engine, path, account, work, events) = with_work(&runtime);
+    let (_lease, imap, _dir, engine, path, account, work, events) = with_work(&runtime);
     runtime.block_on(imap.mailbox().delete_folder("Work"));
 
     assert_eq!(engine.sync_folder(work.0), Err(not_found()));
@@ -114,7 +117,7 @@ fn sync_of_a_folder_deleted_on_the_server_removes_it() {
 #[test]
 fn load_older_in_a_folder_deleted_on_the_server_removes_it() {
     let runtime = runtime_for_fakes();
-    let (imap, _dir, engine, path, account, work, events) = with_work(&runtime);
+    let (_lease, imap, _dir, engine, path, account, work, events) = with_work(&runtime);
     runtime.block_on(imap.mailbox().delete_folder("Work"));
 
     assert_eq!(engine.load_older(work.0, 50), Err(not_found()));
@@ -125,7 +128,7 @@ fn load_older_in_a_folder_deleted_on_the_server_removes_it() {
 #[test]
 fn opening_a_message_in_a_folder_deleted_on_the_server_removes_it() {
     let runtime = runtime_for_fakes();
-    let (imap, _dir, engine, path, account, work, events) = with_work(&runtime);
+    let (_lease, imap, _dir, engine, path, account, work, events) = with_work(&runtime);
     let message = Store::open(&path)
         .expect("store")
         .list_messages(work, 1, 0)
