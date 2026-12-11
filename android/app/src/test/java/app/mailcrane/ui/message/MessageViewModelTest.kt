@@ -43,6 +43,7 @@ import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.ViewModelsUnderTest
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.first
 import app.mailcrane.ui.compose.ComposePrefill
@@ -99,7 +100,12 @@ private fun messageViewModel(
     refresher: FolderRefresher = FolderRefresher {},
     snoozeWakes: SnoozeWakeSchedule = SnoozeWakeSchedule {},
     saved: SavedStateHandle = SavedStateHandle(),
-) = MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, refresher, snoozeWakes, saved, ID)
+) = madeViewModels.make(MessageViewModel::class) {
+    MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, refresher, snoozeWakes, saved, ID)
+}
+
+/** Every view model a test made: `@After` clears them before `resetMain()`, so none outlives its test (#2003). */
+private val madeViewModels = ViewModelsUnderTest()
 
 private const val ACCOUNT = 3L
 
@@ -487,7 +493,11 @@ class MessageViewModelTest {
 
     @After
     fun tearDown() {
-        Dispatchers.resetMain()
+        try {
+            madeViewModels.clear()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 
     private fun ready(vm: MessageViewModel) = vm.state.value as MessageState.Ready
@@ -2814,8 +2824,9 @@ class MessageViewModelTest {
                 vm.openAttachment(attachment(), cache)
                 assertNull(vm.pendingOpen.value)
                 assertEquals(emptyList<java.io.File>(), openedFiles(vm))
-                // Not locked: the next tap works.
-                vm.openAttachment(attachment(), cache)
+                // Not locked: the next tap works. It saves into another folder: the late copy is deleted on a thread,
+                // and Windows refuses to open a file whose delete is still pending (#2003).
+                vm.openAttachment(attachment(), java.io.File(cache, "next-$asks"))
                 assertTrue(vm.pendingOpen.value != null || openedFiles(vm).isNotEmpty())
             }
         }
