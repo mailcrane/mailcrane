@@ -2638,3 +2638,75 @@ async fn recheck_ends_when_the_last_one_goes_to_the_device() {
     assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Device);
     assert_eq!(recheck_of(&s, s.account), (None, 0));
 }
+
+// ---- A held message's Sent copy wakes the app at its time (#1974)
+
+#[tokio::test]
+async fn copy_at_names_a_held_message_s_time() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    assert_eq!(state(&s, id).schedule_mode, ScheduleMode::Server);
+    let pending = status(&s.store, s.account, NOW, &|_| false).expect("status");
+    assert_eq!(
+        (pending.remaining, pending.held, pending.next_copy_at),
+        (0, 0, Some(NOW + 3_600))
+    );
+    // Due at its time, not later: the pass then saves it.
+    let at_time = status(&s.store, s.account, NOW + 3_600, &|_| false).expect("status");
+    assert_eq!(at_time.next_copy_at, None);
+}
+
+#[tokio::test]
+async fn copy_at_skips_saved_and_failed_copies_and_other_accounts() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    let other = account_at(&s, "dan@example.org", 1, Security::Tls, false);
+    let copy_at = |account| {
+        status(&s.store, account, NOW, &|_| false)
+            .expect("status")
+            .next_copy_at
+    };
+    assert_eq!(copy_at(other), None, "another account's copy");
+    for copy in [SentCopy::Saved, SentCopy::Failed] {
+        s.store.set_sent_copy(id, copy).expect("copy");
+        assert_eq!(copy_at(s.account), None, "{copy:?}");
+    }
+}
+
+/// A copy deferred after a failure for now isn't woken for either: its
+/// retry time counts too (the same root cause, #1974 spec).
+#[tokio::test]
+async fn copy_at_names_a_deferred_copy_s_retry() {
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Sent"), 0, NOW).expect("queued");
+    send_due_at(&s, NOW).await;
+    assert_eq!(state(&s, id).state, OutboxState::Sent);
+    let copy_at = || {
+        status(&s.store, s.account, NOW, &|_| false)
+            .expect("status")
+            .next_copy_at
+    };
+    assert_eq!(copy_at(), None, "due now: the pass saves it");
+    s.store.defer_sent_copy(id, 1, NOW + 120).expect("deferred");
+    assert_eq!(copy_at(), Some(NOW + 120));
+}
+
+/// Deleting a held message before its time leaves no copy to wake for;
+/// Undo brings the wake back with it.
+#[tokio::test]
+async fn copy_at_gone_once_a_held_message_is_deleted() {
+    let s = holding(&[]).await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    decide_at(&s, NOW).await;
+    let copy_at = |now| {
+        status(&s.store, s.account, now, &|_| false)
+            .expect("status")
+            .next_copy_at
+    };
+    delete(&s.store, id, NOW + 10).expect("deleted");
+    assert_eq!(copy_at(NOW + 10), None);
+    assert!(undo_delete(&s.store, id, NOW + 20).expect("undo"));
+    assert_eq!(copy_at(NOW + 20), Some(NOW + 3_600));
+}

@@ -68,6 +68,18 @@ internal suspend fun sendAndCheck(
         }
     }
 
+/**
+ * After a pass (#1974): a Sent copy due later (a message the server holds has its copy saved at its time, a deferred
+ * copy at its retry) gets an [OutboxWorker] run then, through [scheduleAt]. Nothing else wakes the app for it: nothing
+ * is left to send. The run's unique name is the time, so the same time from every pass makes one run.
+ */
+internal fun scheduleCopySave(
+    status: OutboxStatus?,
+    scheduleAt: (Long) -> Unit,
+) {
+    status?.nextCopyAt?.let(scheduleAt)
+}
+
 /** What [OutboxSender]'s loop does after a pass. */
 internal enum class AfterPass { SAVE_AND_STOP, SAVE_AND_WAIT, WAIT }
 
@@ -196,6 +208,7 @@ class OutboxSender
                         } catch (_: SyncFailure) {
                             null
                         }
+                    scheduleCopySave(status) { OutboxWorker.scheduleAt(context, it) }
                     when (afterPass(status, savedWhileHeld)) {
                         AfterPass.SAVE_AND_STOP -> {
                             saveSentCopies(mailbox.get(), accountId)

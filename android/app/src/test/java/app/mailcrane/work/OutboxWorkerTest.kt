@@ -14,6 +14,7 @@ import androidx.work.WorkManager
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import app.mailcrane.core.OutboxFailure
+import app.mailcrane.core.OutboxStatus
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import kotlinx.coroutines.runBlocking
@@ -48,6 +49,8 @@ class OutboxWorkerTest {
         val sent = mutableListOf<Long>()
         var reads = 0
         var onSend: (Long) -> UInt = { 0u }
+        var copies: () -> List<Long> = { emptyList() }
+        val saved = mutableListOf<Long>()
 
         suspend fun run() =
             outboxWork(
@@ -55,6 +58,8 @@ class OutboxWorkerTest {
                     reads++
                     queued
                 },
+                copyAccounts = { copies() },
+                save = { saved += it },
                 send = { account ->
                     sent += account
                     val before = queued
@@ -144,6 +149,61 @@ class OutboxWorkerTest {
             assertEquals(emptyList<Long>(), fake.sent)
             assertEquals(1, fake.reads)
         }
+
+    /**
+     * #1974: a run with nothing left to send saves the Sent copies due now, once per account; the run at a held
+     * message's time is there for them.
+     */
+    @Test
+    fun aRunWithNothingQueuedSavesTheCopiesDueOnce() =
+        runBlocking {
+            val fake = Fake(emptyList()).apply { copies = { listOf(3L, 4L) } }
+            assertEquals(success, fake.run())
+            assertEquals(listOf(3L, 4L), fake.saved)
+            assertEquals(emptyList<Long>(), fake.sent)
+        }
+
+    /** #1974: a run with mail left retries and saves nothing yet; the retry, or the send loop, saves them. */
+    @Test
+    fun aRunWithMailLeftSavesNoCopies() =
+        runBlocking {
+            val fake = Fake(listOf(1L)).apply { copies = { listOf(1L) } }
+            fake.onSend = { 1u }
+            assertEquals(retry, fake.run())
+            assertEquals(emptyList<Long>(), fake.saved)
+        }
+
+    /** #1974: copies that can't be read, or a save that fails, leave them for the next sync; nothing is left to send. */
+    @Test
+    fun aFailedCopySaveStillSucceeds() =
+        runBlocking {
+            val unread = outboxWork({ emptyList() }, { 0u }, { throw OutboxFailure.Storage() }, {})
+            assertEquals(success, unread)
+            val tried = mutableListOf<Long>()
+            val failed =
+                outboxWork({ emptyList() }, { 0u }, { listOf(1L, 2L) }) {
+                    tried += it
+                    if (it == 1L) throw SyncFailure.Failed(SyncErrorKind.NETWORK)
+                }
+            assertEquals(success, failed)
+            assertEquals(listOf(1L, 2L), tried)
+        }
+
+    /**
+     * #1974: a pass whose status names a Sent copy due later enqueues one run at that time; the same time from the
+     * next pass adds no second run, and a status with none enqueues nothing.
+     */
+    @Test
+    fun aCopyDueLaterGetsOneRunAtItsTime() {
+        val at = 4_102_444_800L
+        val status = OutboxStatus(0u, 0u, null, at)
+        repeat(2) { scheduleCopySave(status) { OutboxWorker.scheduleAt(context, it) } }
+        assertEquals(1, infos("outbox-at-$at").size)
+        var called = false
+        scheduleCopySave(OutboxStatus(0u, 0u, null, null)) { called = true }
+        scheduleCopySave(null) { called = true }
+        assertEquals(false, called)
+    }
 
     @Before
     fun setUp() {

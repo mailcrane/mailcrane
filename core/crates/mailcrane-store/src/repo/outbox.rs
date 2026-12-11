@@ -768,6 +768,39 @@ impl Store {
         narrow(n, "count")
     }
 
+    /// When the account's next Sent copy comes due after `now` (#1974): a
+    /// server-held message's copy waits for its time, and a deferred one
+    /// for its retry. `None` when none waits for a later time (one due now
+    /// is the next pass's to save).
+    pub fn next_sent_copy_at(
+        &self,
+        account: AccountId,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(copy_next_attempt_at) FROM outbox WHERE account_id = ?1 \
+             AND state = 'sent' AND sent_copy = 'pending' AND copy_next_attempt_at > ?2",
+            params![account.0, now],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Accounts with a Sent copy due by `now` (#1974), as
+    /// [`Self::pending_sent_copies`] would list, for the background sender
+    /// woken to save them.
+    pub fn sent_copy_accounts(&self, now: i64) -> Result<Vec<AccountId>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT account_id FROM outbox WHERE state = 'sent' \
+             AND sent_copy = 'pending' AND copy_next_attempt_at <= ?1 ORDER BY account_id",
+        )?;
+        let mut rows = stmt.query(params![now])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(AccountId(r.get(0)?));
+        }
+        Ok(out)
+    }
+
     /// Records where a sent message's copy stands.
     pub fn set_sent_copy(&self, id: OutboxId, copy: SentCopy) -> Result<(), StoreError> {
         self.conn.execute(

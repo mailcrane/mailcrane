@@ -12,10 +12,16 @@ import androidx.work.Operation
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.databasePath
 import app.mailcrane.core.outboxAccounts
+import app.mailcrane.core.sentCopyAccounts
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -36,8 +42,25 @@ class OutboxWorker(
         return outboxWork(
             accounts = { outboxAccounts(dbPath) },
             // Under the same per-account lock as the app's send loops (#838 review).
-            send = { OutboxSender.sendAccount(dbPath, it).remaining },
+            send = { account ->
+                val status = OutboxSender.sendAccount(dbPath, account)
+                // A hold this pass handed over has its copy saved at its time (#1974).
+                scheduleCopySave(status) { scheduleAt(applicationContext, it) }
+                status.remaining
+            },
+            copyAccounts = { sentCopyAccounts(dbPath) },
+            save = { account ->
+                val mailbox = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java).mailbox()
+                saveSentCopies(mailbox, account)
+            },
         )
+    }
+
+    /** The app's core, for saving Sent copies on it (#1974), as the send loop does. */
+    @EntryPoint
+    @InstallIn(SingletonComponent::class)
+    interface Deps {
+        fun mailbox(): MailboxCore
     }
 
     companion object {
@@ -46,8 +69,9 @@ class OutboxWorker(
         private const val READY_TIMEOUT_MS = 60_000L
 
         /**
-         * Runs the job at [sendAt] (Unix seconds) once there is a network, for a scheduled message. Not an
-         * exact alarm (that needs a special permission): Android may run it a little late.
+         * Runs the job at [sendAt] (Unix seconds) once there is a network, for a scheduled message, or for a Sent
+         * copy due then (#1974: the run saves the copies due once nothing is left to send). Not an exact alarm
+         * (that needs a special permission): Android may run it a little late.
          */
         fun scheduleAt(
             context: Context,
@@ -182,10 +206,16 @@ private const val MAX_PASSES = 3
  * included, for at most [MAX_PASSES] passes. An account whose send left mail (waiting out its retry delay) or
  * threw isn't sent again in this run. `success()` only when every send left nothing and the outbox reads empty;
  * otherwise `retry()`, as when the accounts can't be read. "Left" is a flag, never a sum that could wrap.
+ *
+ * Once nothing is left, the Sent copies due now are saved with [save], for each of [copyAccounts] (#1974): a
+ * run at a held message's time is there for its copy. A save or read that fails leaves the copies for the next
+ * sync or send, as the send loop's do; the run still succeeds, as nothing is left to send.
  */
 internal suspend fun outboxWork(
     accounts: suspend () -> List<Long>,
     send: suspend (Long) -> UInt,
+    copyAccounts: suspend () -> List<Long> = { emptyList() },
+    save: suspend (Long) -> Unit = {},
 ): ListenableWorker.Result {
     // Accounts whose send left mail or failed: they wait for the retry.
     val waiting = mutableSetOf<Long>()
@@ -200,6 +230,7 @@ internal suspend fun outboxWork(
         // The read after the last pass only checks: anything new then waits for the retry.
         if (toSend.isEmpty() || pass == MAX_PASSES) {
             val done = waiting.isEmpty() && queued.isEmpty()
+            if (done) saveDueCopies(copyAccounts, save)
             return if (done) ListenableWorker.Result.success() else ListenableWorker.Result.retry()
         }
         for (account in toSend) {
@@ -213,4 +244,24 @@ internal suspend fun outboxWork(
         }
     }
     return ListenableWorker.Result.retry()
+}
+
+/** [outboxWork]'s save of the Sent copies due now (#1974); failures wait for the next sync or send. */
+private suspend fun saveDueCopies(
+    copyAccounts: suspend () -> List<Long>,
+    save: suspend (Long) -> Unit,
+) {
+    val accounts =
+        try {
+            copyAccounts()
+        } catch (_: OutboxFailure) {
+            return
+        }
+    for (account in accounts) {
+        try {
+            save(account)
+        } catch (_: SyncFailure) {
+            // Left pending: the next sync or send saves it.
+        }
+    }
 }

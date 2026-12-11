@@ -573,6 +573,13 @@ async fn a_server_with_futurerelease_holds_a_scheduled_message() {
         (ScheduleMode::Server, OutboxState::Sent)
     );
     assert_eq!(status.remaining, 0);
+    // Its Sent copy is due at its time: the app wakes then (#1974), and
+    // until then no account has a copy to save.
+    assert_eq!(status.next_copy_at, Some(send_at));
+    assert_eq!(status_of(&s).next_copy_at, Some(send_at));
+    assert!(sent_copy_accounts(s.db_path.clone())
+        .expect("accounts")
+        .is_empty());
     let listed = list_outbox(s.db_path.clone(), s.account).expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].state, OutboxEntryState::HeldByServer);
@@ -581,6 +588,33 @@ async fn a_server_with_futurerelease_holds_a_scheduled_message() {
 
     pass(&s, s.account).await;
     assert_eq!(s.smtp.sent().await.len(), 1, "never handed over twice");
+}
+
+/// #1974: an account whose sent message's copy is due now is listed for
+/// the background sender to save; one saved already is not.
+#[tokio::test]
+async fn sent_copy_accounts_lists_a_copy_due_now() {
+    let s = setup(&[]).await;
+    send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "Now"), &options(&s))
+        .await
+        .expect("sent");
+    assert_eq!(
+        sent_copy_accounts(s.db_path.clone()).expect("accounts"),
+        [s.account]
+    );
+    assert_eq!(status_of(&s).next_copy_at, None, "due now, not later");
+    let store = Store::open(&s.db_path).expect("store");
+    for m in store
+        .pending_sent_copies(AccountId(s.account), i64::MAX)
+        .expect("copies")
+    {
+        store
+            .set_sent_copy(m.id, mailcrane_store::SentCopy::Saved)
+            .expect("saved");
+    }
+    assert!(sent_copy_accounts(s.db_path.clone())
+        .expect("accounts")
+        .is_empty());
 }
 
 #[tokio::test]
@@ -854,7 +888,10 @@ async fn the_in_flight_mark_is_cleared_on_every_path() {
     assert!(result.queued);
     assert!(nothing_in_flight(&s), "compose: queued");
     let store = Store::open(&s.db_path).expect("store");
-    for m in store.list_outbox(AccountId(s.account)).expect("list") {
+    for m in store
+        .pending_sent_copies(AccountId(s.account), i64::MAX)
+        .expect("copies")
+    {
         store
             .outbox_retry_at(m.id, 1, 0, "network")
             .expect("due now");

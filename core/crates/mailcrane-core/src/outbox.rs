@@ -511,6 +511,10 @@ pub struct OutboxPending {
     /// account's recheck time when its scheduled messages are to be asked
     /// about again (#1973), whichever comes first.
     pub next_attempt_at: Option<i64>,
+    /// When the next Sent copy comes due after `now` (#1974): a message the
+    /// server holds has its copy saved at its time, a deferred copy at its
+    /// retry. Nothing else wakes the app then, as neither is left to send.
+    pub next_copy_at: Option<i64>,
 }
 
 /// The one place that counts what is left to send (#1932). A message left
@@ -583,6 +587,7 @@ pub fn status(
         remaining: queued + held,
         held,
         next_attempt_at,
+        next_copy_at: store.next_sent_copy_at(account, now)?,
     })
 }
 
