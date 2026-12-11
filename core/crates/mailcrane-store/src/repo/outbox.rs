@@ -522,6 +522,78 @@ impl Store {
         Ok(())
     }
 
+    /// Claims an undecided scheduled message for a hand-over to the server
+    /// (`decide_scheduled`, #1940), only while it is as that pass read it:
+    /// queued, undecided, and still due at `not_before`. Returns false if it
+    /// was moved, cancelled or claimed meanwhile: don't submit it then.
+    pub fn claim_scheduled(&self, id: OutboxId, not_before: i64) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = 'sending' WHERE id = ?1 AND state = 'queued' \
+             AND schedule_mode = 'pending' AND not_before = ?2",
+            params![id.0, not_before],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Records who sends an undecided scheduled message (`decide_scheduled`,
+    /// #1940), only while it is as that pass read it (see
+    /// [`Self::claim_scheduled`]). Returns false if it was moved, cancelled
+    /// or claimed meanwhile: the next pass decides it.
+    pub fn decide_schedule_mode(
+        &self,
+        id: OutboxId,
+        not_before: i64,
+        mode: ScheduleMode,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET schedule_mode = ?3 WHERE id = ?1 AND state = 'queued' \
+             AND schedule_mode = 'pending' AND not_before = ?2",
+            params![id.0, not_before, mode.as_str()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// A hand-over to the server failed for now (`decide_scheduled`,
+    /// #1940): back to queued, still undecided, due at its own time
+    /// `not_before`, with the error's code, so the next pass asks once more
+    /// and knows it already failed once. Only a message in `sending`; no
+    /// attempt is counted (it wasn't a send). Returns whether it was
+    /// sending.
+    pub fn requeue_hold(
+        &self,
+        id: OutboxId,
+        not_before: i64,
+        code: &str,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = 'queued', next_attempt_at = ?2, last_error = ?3 \
+             WHERE id = ?1 AND state = 'sending'",
+            params![id.0, not_before, code],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The server took a scheduled message to hold until its time
+    /// (`decide_scheduled`, #1940), in one write: sent at `now` (the
+    /// hand-over), held by the server, and its Sent copy due only at the
+    /// message's own `not_before`, when the server sends it, so the Sent
+    /// folder never shows it before it has gone. `rejected` lists
+    /// recipients the server refused.
+    pub fn outbox_held(
+        &self,
+        id: OutboxId,
+        rejected: &[String],
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE outbox SET state = 'sent', rejected = ?2, sent_at = ?3, last_error = NULL, \
+             schedule_mode = 'server', sent_copy = 'pending', copy_next_attempt_at = not_before \
+             WHERE id = ?1",
+            params![id.0, lines(rejected), now],
+        )?;
+        Ok(())
+    }
+
     /// Moves a queued scheduled message to `send_at` (and lets the server
     /// question be asked again). Returns false if it isn't queued, or the
     /// server already holds it.

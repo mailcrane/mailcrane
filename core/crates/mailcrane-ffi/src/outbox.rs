@@ -24,9 +24,9 @@ use std::sync::Mutex;
 /// and the background sender can both mark one message (only one of them
 /// claims it): the mark holds until the last of them is done.
 ///
-/// Scheduled messages handed to the server (`decide_scheduled`) aren't
-/// marked: on Android the background sender runs that and recovery one at a
-/// time per account (`AccountSends`), so they never overlap.
+/// Scheduled messages handed to the server (`decide_scheduled`) are marked
+/// too (#1940), though on Android the background sender runs that and
+/// recovery one at a time per account (`AccountSends`).
 static IN_FLIGHT: Mutex<BTreeMap<(String, i64), usize>> = Mutex::new(BTreeMap::new());
 
 fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usize>> {
@@ -473,13 +473,14 @@ fn purge_deleted(db_path: &str) {
 }
 
 /// Decides who sends the account's scheduled messages whose sender isn't
-/// decided yet (M4-07, #1938), through core's [`outbox::decide_scheduled`]:
-/// the server holds what it can (RFC 4865 `FUTURERELEASE`), the rest is
-/// marked for this device, and a scheduled message whose time has passed
-/// goes to the device and out in this same pass. A server that can't be
-/// reached for its capabilities leaves them undecided, to ask again next
-/// pass. Its own function so the `Store` is dropped before the due loop
-/// opens one per message.
+/// decided yet (M4-07, #1938), through core's
+/// [`outbox::decide_scheduled_marking`]: the server holds what it can (RFC
+/// 4865 `FUTURERELEASE`), the rest is marked for this device, and a
+/// scheduled message whose time has passed goes to the device and out in
+/// this same pass. Core leaves them undecided while the account is signed
+/// out for sending (#766) or the server can't be reached. Each hand-over is
+/// marked in flight (#1940), so recovery leaves it alone. Its own function
+/// so the `Store` is dropped before the due loop opens one per message.
 async fn decide_scheduled(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -487,19 +488,11 @@ async fn decide_scheduled(
     options: &core::SendOptions,
 ) -> Result<(), mailcrane_store::StoreError> {
     let store = Store::open(db_path)?;
-    // Signed out for sending (#766): no SMTP login until the user signs in
-    // again, so the server isn't asked and they stay undecided. One that
-    // comes due meanwhile is kept queued by the due loop, as other mail is.
-    // A JMAP account is decided without a login (the device sends), so it
-    // goes on to core either way.
-    let jmap = matches!(
-        store.account_protocol(account)?,
-        Some(mailcrane_store::Protocol::Jmap { .. })
-    );
-    if !jmap && store.needs_sign_in_for(account, mailcrane_store::SignInScope::Sending)? {
-        return Ok(());
-    }
-    outbox::decide_scheduled(&store, secrets, account, options, now()).await
+    let scope = Store::scope_of(db_path);
+    outbox::decide_scheduled_marking(&store, secrets, account, options, now(), &|id| {
+        InFlight::mark(&scope, id)
+    })
+    .await
 }
 
 fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {

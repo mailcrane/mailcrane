@@ -1,0 +1,167 @@
+//! #1940: the writes `decide_scheduled` makes to a scheduled message apply
+//! only to the message as that pass read it (queued, undecided, due at the
+//! same time), a hand-over that failed for now goes back undecided, and a
+//! held message is recorded in one write with its Sent copy due at its
+//! own time.
+
+use mailcrane_store::{
+    AccountId, DraftFields, NewAccount, NewOutboxMessage, OutboxId, OutboxMessage, OutboxState,
+    ScheduleMode, Security, SentCopy, Store,
+};
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+const NOW: i64 = 1_800_000_000;
+const AT: i64 = NOW + 3_600;
+
+fn account(store: &Store, email: &str) -> Result<AccountId, Box<dyn std::error::Error>> {
+    Ok(store.insert_account(&NewAccount {
+        display_name: "Ann".into(),
+        email: email.into(),
+        imap_host: "localhost".into(),
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "localhost".into(),
+        smtp_port: 465,
+        smtp_security: Security::Tls,
+        username: email.into(),
+    })?)
+}
+
+/// A message scheduled for `AT`, undecided.
+fn scheduled(
+    store: &Store,
+    account: AccountId,
+    n: u32,
+) -> Result<OutboxId, Box<dyn std::error::Error>> {
+    let id = store.insert_outbox(
+        &NewOutboxMessage {
+            account_id: account,
+            raw: b"Subject: Hi\r\n\r\nHello\r\n".to_vec(),
+            envelope_from: "ann@example.org".into(),
+            envelope_to: vec!["bob@example.net".into()],
+            message_id_header: format!("m{n}@example.org"),
+            fields: DraftFields {
+                subject: "Hi".into(),
+                ..Default::default()
+            },
+            not_before: AT,
+            scheduled: true,
+            draft_message_id: None,
+            draft_server_copy: None,
+        },
+        NOW,
+    )?;
+    store.set_schedule_mode(id, ScheduleMode::Pending)?;
+    Ok(id)
+}
+
+fn row(store: &Store, id: OutboxId) -> Result<OutboxMessage, Box<dyn std::error::Error>> {
+    Ok(store.get_outbox(id)?.ok_or("the row is gone")?)
+}
+
+#[test]
+fn a_claim_or_decision_never_applies_to_a_moved_message() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let id = scheduled(&store, ann, 1)?;
+    assert!(store.reschedule_outbox(id, AT + 60)?);
+    assert!(!store.claim_scheduled(id, AT)?, "read before the move");
+    assert!(!store.decide_schedule_mode(id, AT, ScheduleMode::Device)?);
+    assert_eq!(row(&store, id)?.schedule_mode, ScheduleMode::Pending);
+    assert_eq!(row(&store, id)?.state, OutboxState::Queued);
+    assert!(store.decide_schedule_mode(id, AT + 60, ScheduleMode::Device)?);
+    assert_eq!(row(&store, id)?.schedule_mode, ScheduleMode::Device);
+    // Decided already: no second decision.
+    assert!(!store.decide_schedule_mode(id, AT + 60, ScheduleMode::Server)?);
+    assert!(!store.claim_scheduled(id, AT + 60)?);
+
+    let other = scheduled(&store, ann, 2)?;
+    assert!(store.claim_scheduled(other, AT)?);
+    assert_eq!(row(&store, other)?.state, OutboxState::Sending);
+    assert!(!store.claim_scheduled(other, AT)?, "claimed once");
+    assert!(!store.decide_schedule_mode(other, AT, ScheduleMode::Device)?);
+    Ok(())
+}
+
+#[test]
+fn neither_matches_a_message_sent_failed_or_not_scheduled() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    for (n, state) in [OutboxState::Sent, OutboxState::Failed]
+        .into_iter()
+        .enumerate()
+    {
+        let id = scheduled(&store, ann, u32::try_from(n)?)?;
+        store.set_outbox_state(id, state)?;
+        assert!(!store.claim_scheduled(id, AT)?);
+        assert!(!store.decide_schedule_mode(id, AT, ScheduleMode::Device)?);
+        assert_eq!(row(&store, id)?.state, state);
+    }
+    let plain = scheduled(&store, ann, 9)?;
+    store.set_schedule_mode(plain, ScheduleMode::None)?;
+    assert!(!store.claim_scheduled(plain, AT)?);
+    assert!(!store.decide_schedule_mode(plain, AT, ScheduleMode::Device)?);
+    Ok(())
+}
+
+#[test]
+fn a_hold_that_failed_for_now_goes_back_undecided_for_its_time() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let id = scheduled(&store, ann, 1)?;
+    assert!(!store.requeue_hold(id, AT, "network")?, "only from sending");
+    assert!(store.claim_scheduled(id, AT)?);
+    assert!(store.requeue_hold(id, AT, "network")?);
+    let m = row(&store, id)?;
+    assert_eq!(
+        (m.state, m.schedule_mode, m.next_attempt_at, m.attempts),
+        (OutboxState::Queued, ScheduleMode::Pending, AT, 0)
+    );
+    assert_eq!(m.last_error.as_deref(), Some("network"));
+    Ok(())
+}
+
+#[test]
+fn a_held_message_is_one_write_and_its_copy_waits_for_its_time() -> R {
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let bea = account(&store, "bea@example.org")?;
+    let id = scheduled(&store, ann, 1)?;
+    let untouched = scheduled(&store, bea, 2)?;
+    let before = row(&store, untouched)?;
+    assert!(store.claim_scheduled(id, AT)?);
+    assert!(store.requeue_hold(id, AT, "network")?);
+    assert!(store.claim_scheduled(id, AT)?);
+    store.outbox_held(id, &["carol@example.com".to_owned()], NOW)?;
+    let m = row(&store, id)?;
+    assert_eq!(
+        (m.state, m.schedule_mode, m.sent_copy, m.sent_at),
+        (
+            OutboxState::Sent,
+            ScheduleMode::Server,
+            SentCopy::Pending,
+            Some(NOW)
+        )
+    );
+    assert_eq!(m.rejected, ["carol@example.com"]);
+    assert_eq!(m.last_error, None);
+    let due = |at| -> Result<Vec<OutboxId>, Box<dyn std::error::Error>> {
+        Ok(store
+            .pending_sent_copies(ann, at)?
+            .into_iter()
+            .map(|m| m.id)
+            .collect())
+    };
+    assert!(due(NOW)?.is_empty());
+    assert!(due(AT - 1)?.is_empty());
+    assert_eq!(due(AT)?, [id]);
+    assert_eq!(store.count_pending_sent_copies(ann)?, 1);
+    // The other account's message is as it was.
+    let after = row(&store, untouched)?;
+    assert_eq!(
+        (after.state, after.schedule_mode, after.not_before),
+        (before.state, before.schedule_mode, before.not_before)
+    );
+    Ok(())
+}

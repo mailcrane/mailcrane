@@ -20,12 +20,14 @@ mod save_sent;
 mod schedule;
 
 pub use save_sent::{save_sent_copies, SaveReport, SENT_FOLDER_NAME};
-pub use schedule::{decide_scheduled, reschedule, schedule, schedule_protected};
+pub use schedule::{
+    decide_scheduled, decide_scheduled_marking, reschedule, schedule, schedule_protected,
+};
 
 use mailcrane_imap::{SearchAnswer, Session};
 use mailcrane_store::{
     AccountId, DraftFields, DraftId, FolderRole, NewOutboxMessage, OutboxId, OutboxMessage,
-    OutboxState, Store, StoreError,
+    OutboxState, ScheduleMode, Store, StoreError,
 };
 
 use crate::compose::{
@@ -396,7 +398,14 @@ pub fn record(
                 };
                 store.set_sent_copy(id, copy)?;
             }
-            crate::contacts::record_sent(store, &message, now)?;
+            // Suggestions only: a failed count must not report the pass as
+            // failed and stop the account's other mail (#1940).
+            if crate::contacts::record_sent(store, &message, now).is_err() {
+                tracing::warn!(
+                    account = message.account_id.0,
+                    "couldn't count the recipients of a sent message"
+                );
+            }
             SendOutcome::Sent {
                 rejected: report.rejected,
             }
@@ -614,7 +623,24 @@ pub async fn recover_interrupted_except(
 ) -> Result<usize, crate::sync::SyncError> {
     use mailcrane_imap::ChangeError;
 
-    let interrupted = store.interrupted_outbox(account)?;
+    // A hold cut off by the app stopping (#1940): only `decide_scheduled`
+    // claims an undecided message, so one left `sending` and undecided was
+    // being handed to the server. Sent can't tell (a held message isn't
+    // there before its time), and holding it again could leave the server
+    // two copies, so the device sends it at its time: at most one extra
+    // copy, never a lost one.
+    let (holds, interrupted): (Vec<_>, Vec<_>) = store
+        .interrupted_outbox(account)?
+        .into_iter()
+        .partition(|m| m.schedule_mode == ScheduleMode::Pending);
+    for message in holds {
+        if in_flight(message.id) {
+            continue;
+        }
+        if store.requeue_interrupted(message.id, message.not_before)? {
+            store.decide_schedule_mode(message.id, message.not_before, ScheduleMode::Device)?;
+        }
+    }
     if !interrupted.iter().any(|m| !in_flight(m.id)) {
         return Ok(0);
     }
@@ -674,7 +700,13 @@ pub async fn recover_interrupted_except(
             // list was read, refused recipients and Sent copy included.
             SearchAnswer::Hits(uids) if !uids.is_empty() => {
                 if store.recovered_sent(message.id, now)? {
-                    crate::contacts::record_sent(store, &message, now)?;
+                    // Suggestions only, as in `record` (#1940).
+                    if crate::contacts::record_sent(store, &message, now).is_err() {
+                        tracing::warn!(
+                            account = account.0,
+                            "couldn't count the recipients of a recovered message"
+                        );
+                    }
                     found += 1;
                 }
             }

@@ -36,6 +36,10 @@ struct Setup {
 
 async fn setup(imap: FakeImap) -> Setup {
     let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    setup_with(imap, smtp).await
+}
+
+async fn setup_with(imap: FakeImap, smtp: FakeSmtp) -> Setup {
     let store = Store::open_in_memory().expect("store");
     let account = store
         .insert_account(&NewAccount {
@@ -498,4 +502,61 @@ async fn a_sent_folder_deleted_on_the_server_leaves_the_folder_list() {
             .map(|f| f.details.remote_name.as_str()),
         Some("Sent Items")
     );
+}
+
+/// #1940: a message the server holds (RFC 4865 `FUTURERELEASE`) has its
+/// copy saved in Sent only once its time has come, when the server sends
+/// it: never while it is still waiting.
+#[tokio::test]
+async fn a_held_message_reaches_sent_only_at_its_time() {
+    let imap = with_sent().await;
+    let smtp = FakeSmtp::builder()
+        .quirk(Quirk::FutureRelease)
+        .start()
+        .await
+        .expect("fake smtp");
+    let s = setup_with(imap.clone(), smtp).await;
+    let draft = ComposeDraft {
+        security: Default::default(),
+        priority: Default::default(),
+        account_id: s.account,
+        to: vec!["bob@example.net".into()],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Held".into(),
+        body_text: "Hello".into(),
+        in_reply_to: None,
+        references: vec![],
+        attachments: Vec::new(),
+        forward_attachments_of: None,
+        forward_excluded: Vec::new(),
+        rich: None,
+        identity: None,
+    };
+    let id = schedule(&s.store, &draft, NOW + 3_600, NOW).expect("scheduled");
+    let options = SendOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![s.smtp.root_cert_der().to_vec()],
+    };
+    send_due(&s.store, &s.secrets, s.account, &options, NOW)
+        .await
+        .expect("send");
+    assert_eq!(s.smtp.sent().await.len(), 1, "handed to the server");
+    let appends = |commands: Vec<String>| commands.iter().filter(|c| c.contains("APPEND")).count();
+    save(&s, &imap, NOW).await;
+    save(&s, &imap, NOW + 3_599).await;
+    assert_eq!(
+        appends(imap.received_commands().await),
+        0,
+        "not before its time"
+    );
+    save(&s, &imap, NOW + 3_600).await;
+    save(&s, &imap, NOW + 3_700).await;
+    assert_eq!(appends(imap.received_commands().await), 1, "saved once");
+    let header = header_of(&s, id);
+    let in_sent = imap.mailbox().messages("Sent").await;
+    assert_eq!(in_sent.len(), 1);
+    assert!(String::from_utf8_lossy(&in_sent[0].raw)
+        .to_ascii_lowercase()
+        .contains(&header.to_ascii_lowercase()));
 }

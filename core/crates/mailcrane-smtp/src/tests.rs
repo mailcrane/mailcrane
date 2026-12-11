@@ -177,6 +177,22 @@ async fn drop_mid_data_is_never_success() {
     }
 }
 
+/// #1940: the server has the whole message but its reply never comes. The
+/// client can't tell that from a drop before the end, so it's never success
+/// either: the caller decides whether to send it again.
+#[tokio::test]
+async fn drop_after_data_is_never_success() {
+    for security in [SmtpSecurity::ImplicitTls, SmtpSecurity::StartTls] {
+        let smtp = fake(vec![Fault::DropAfterData]).await;
+        let result = send(&config(&smtp, security), &auth(), &envelope(), MESSAGE).await;
+        assert!(matches!(
+            result,
+            Err(SmtpError::Temporary { .. } | SmtpError::CannotConnect)
+        ));
+        assert_eq!(smtp.sent().await.len(), 1, "the server got it");
+    }
+}
+
 #[tokio::test]
 async fn partial_rejection_reports_rejected_addresses() {
     for security in [SmtpSecurity::ImplicitTls, SmtpSecurity::StartTls] {
