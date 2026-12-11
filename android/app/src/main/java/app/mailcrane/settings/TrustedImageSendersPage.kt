@@ -190,7 +190,16 @@ class TrustedImageSendersViewModel
          * The page closed (#2024 self-review). An account's page shares this view model with its row, which outlives
          * the page: the next opening starts with no search typed, and a removal's Undo can't come back with it.
          */
-        fun closed() = _state.update { it.copy(query = "", undo = null, removeFailed = null, undoFailed = null) }
+        fun closed() {
+            opening++
+            _state.update { it.copy(query = "", undo = null, removeFailed = null, undoFailed = null) }
+        }
+
+        /**
+         * Counts the page's openings (#2036 review): a removal or Undo still saving when the page closed (they run on
+         * under NonCancellable) writes its Undo or failure only into the opening it started in, never into the next.
+         */
+        private var opening = 0
 
         private fun read() {
             val list = accounts ?: return
@@ -220,6 +229,7 @@ class TrustedImageSendersViewModel
             val key = accountId to sender
             if (!removing.add(key)) return
             _state.update { it.copy(removeFailed = null, undoFailed = null) }
+            val startedIn = opening
             viewModelScope.launch {
                 try {
                     // The removal and the trust refresh are one step, as for the server name (#492 review): an open
@@ -238,11 +248,11 @@ class TrustedImageSendersViewModel
                                         section
                                     }
                                 },
-                            undo = RemovedSender(accountId, sender, clock()),
+                            undo = if (opening == startedIn) RemovedSender(accountId, sender, clock()) else s.undo,
                         )
                     }
                 } catch (_: TrustedImagesFailure) {
-                    _state.update { it.copy(removeFailed = sender.value) }
+                    if (opening == startedIn) _state.update { it.copy(removeFailed = sender.value) }
                 } finally {
                     removing.remove(key)
                 }
@@ -257,6 +267,7 @@ class TrustedImageSendersViewModel
         fun undo(entry: RemovedSender) {
             if (_state.value.undo != entry) return
             _state.update { it.copy(undo = null, undoFailed = null) }
+            val startedIn = opening
             viewModelScope.launch {
                 try {
                     // As for a removal: open messages of this sender load its pictures again straight away. The
@@ -267,7 +278,7 @@ class TrustedImageSendersViewModel
                     }
                 } catch (_: TrustedImagesFailure) {
                     // An account that's gone took its entries with it: nothing to put back, nothing to say.
-                    if (accounts.orEmpty().any { it.id == entry.accountId }) {
+                    if (opening == startedIn && accounts.orEmpty().any { it.id == entry.accountId }) {
                         _state.update { it.copy(undoFailed = entry.sender.value) }
                     }
                 }

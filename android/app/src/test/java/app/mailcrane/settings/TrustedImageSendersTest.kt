@@ -21,6 +21,7 @@ import app.mailcrane.core.TrustKind
 import app.mailcrane.core.TrustedImageSender
 import app.mailcrane.core.TrustedImagesFailure
 import app.mailcrane.ui.theme.MailcraneTheme
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -49,6 +50,9 @@ private class FakeTrustedSenders(
     val unreadable = mutableSetOf<Long>()
     var removeFails = false
 
+    /** When set, saves wait for it: the core is still working when the test moves on. */
+    var gate: CompletableDeferred<Unit>? = null
+
     /** The store drops an account's rows with it (ON DELETE CASCADE). */
     fun removeAccount(id: Long) {
         lists.remove(id)
@@ -64,6 +68,7 @@ private class FakeTrustedSenders(
         kind: TrustKind,
         value: String,
     ) {
+        gate?.await()
         if (removeFails) throw TrustedImagesFailure.Storage()
         removed += accountId to value
         lists[accountId]?.removeAll { it.kind == kind && it.value == value }
@@ -74,6 +79,7 @@ private class FakeTrustedSenders(
         kind: TrustKind,
         value: String,
     ) {
+        gate?.await()
         // A removed account's id has no row to point at: the store's foreign key refuses it.
         val list = lists[accountId] ?: throw TrustedImagesFailure.Storage()
         trusted += Triple(accountId, kind, value)
@@ -282,6 +288,40 @@ class TrustedImageSendersTest {
         assertEquals("", vm.state.value.query)
         assertNull(vm.state.value.undo)
         assertEquals(listOf(SHOP), vm.senders())
+    }
+
+    /**
+     * #2036 review: a removal or Undo still saving when the page closes runs on, but its Undo or failure never shows
+     * on the next opening.
+     */
+    @Test
+    fun aSaveThatEndsAfterThePageClosedLeavesNothingForTheNextOpening() {
+        val core = FakeTrustedSenders(WORK.id to listOf(ANA, SHOP))
+        val vm = viewModel(core)
+        core.gate = CompletableDeferred()
+        vm.remove(WORK.id, ANA)
+        vm.closed()
+        core.gate?.complete(Unit)
+        assertNull(vm.state.value.undo)
+        assertEquals(listOf(SHOP), vm.senders())
+
+        core.removeFails = true
+        core.gate = CompletableDeferred()
+        vm.remove(WORK.id, SHOP)
+        vm.closed()
+        core.gate?.complete(Unit)
+        assertNull(vm.state.value.removeFailed)
+
+        core.removeFails = false
+        core.gate = null
+        vm.remove(WORK.id, SHOP)
+        val offer = vm.offer()
+        core.lists.remove(WORK.id)
+        core.gate = CompletableDeferred()
+        vm.undo(offer)
+        vm.closed()
+        core.gate?.complete(Unit)
+        assertNull(vm.state.value.undoFailed)
     }
 
     @Test
