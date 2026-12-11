@@ -676,6 +676,25 @@ async fn a_jmap_account_sends_a_scheduled_message_from_the_device() {
         mode_and_state(&s, id),
         (ScheduleMode::Device, OutboxState::Queued)
     );
+
+    // Signed out for sending: deciding needs no login, so it is still
+    // decided (#1938 self-review).
+    let out = account_at(&s, Kind::Jmap, refused_port());
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_sign_in_needed(
+            AccountId(out),
+            mailcrane_store::SignInScope::Sending,
+            mailcrane_store::SignInMethod::Password,
+            1,
+        )
+        .expect("signed out");
+    let id = schedule_in(&s, out, "JMAP out", now() + 3_600);
+    pass(&s, out).await;
+    assert_eq!(
+        mode_and_state(&s, id),
+        (ScheduleMode::Device, OutboxState::Queued)
+    );
 }
 
 #[tokio::test]

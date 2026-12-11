@@ -421,10 +421,16 @@ async fn decide_scheduled(
     options: &core::SendOptions,
 ) -> Result<(), mailcrane_store::StoreError> {
     let store = Store::open(db_path)?;
-    // Signed out for sending (#766): no login until the user signs in
+    // Signed out for sending (#766): no SMTP login until the user signs in
     // again, so the server isn't asked and they stay undecided. One that
     // comes due meanwhile is kept queued by the due loop, as other mail is.
-    if store.needs_sign_in_for(account, mailcrane_store::SignInScope::Sending)? {
+    // A JMAP account is decided without a login (the device sends), so it
+    // goes on to core either way.
+    let jmap = matches!(
+        store.account_protocol(account)?,
+        Some(mailcrane_store::Protocol::Jmap { .. })
+    );
+    if !jmap && store.needs_sign_in_for(account, mailcrane_store::SignInScope::Sending)? {
         return Ok(());
     }
     outbox::decide_scheduled(&store, secrets, account, options, now()).await
