@@ -169,7 +169,10 @@ async fn offline_a_woken_message_is_in_the_inbox_and_once_after_the_sync() {
 /// Snoozed carrying a wake keyword another install set.
 fn jmap_in_snoozed(store: &Store) -> (AccountId, FolderId, FolderId, MessageId) {
     let account = store
-        .insert_jmap_account(&new_account("j@example.org"), "https://jmap.example.org/session")
+        .insert_jmap_account(
+            &new_account("j@example.org"),
+            "https://jmap.example.org/session",
+        )
         .expect("account");
     let mut ids = Vec::new();
     for (name, role) in [("Inbox", Some(FolderRole::Inbox)), ("Snoozed", None)] {

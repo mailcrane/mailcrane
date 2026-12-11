@@ -207,7 +207,11 @@ fn a_jmap_wake_queues_the_move_back_and_drops_the_snooze() -> R {
     );
     assert_eq!(f.store.accounts_with_server_work()?, [f.account]);
     assert_eq!(notices(&f)?, 1, "the notice is written as for any wake");
-    assert_eq!(f.store.pending_snooze_notices(WAKE)?.len(), 1, "and not held back");
+    assert_eq!(
+        f.store.pending_snooze_notices(WAKE)?.len(),
+        1,
+        "and not held back"
+    );
 
     let listed = f.store.list_messages(inbox, 10, 0)?;
     assert_eq!(ids(&listed), [m]);
@@ -220,11 +224,15 @@ fn a_jmap_wake_queues_the_move_back_and_drops_the_snooze() -> R {
     assert_eq!(f.store.pending_ops(f.account)?.len(), 2);
     // A second move or a delete of it from the Inbox would cross the queued
     // move back: refused, nothing queued.
-    let message = [OpMessage { message_id: m, uid: 7 }];
+    let message = [OpMessage {
+        message_id: m,
+        uid: 7,
+    }];
     for (kind, dest) in [(OpKind::Move, Some(inbox)), (OpKind::Expunge, None)] {
         assert!(
             matches!(
-                f.store.queue_op(f.account, kind, f.snoozed, dest, &message, WAKE + 61),
+                f.store
+                    .queue_op(f.account, kind, f.snoozed, dest, &message, WAKE + 61),
                 Err(StoreError::Waking)
             ),
             "{kind:?} is refused"
@@ -325,7 +333,10 @@ fn a_jmap_unsnooze_queues_the_move_back_without_marking_unread() -> R {
     assert!(hidden(&f, m)?, "the queued move hides it");
     let listed = f.store.list_messages(inbox, 10, 0)?;
     assert_eq!(ids(&listed), [m]);
-    assert!(listed[0].details.flags.seen, "an unsnooze doesn't mark it unread");
+    assert!(
+        listed[0].details.flags.seen,
+        "an unsnooze doesn't mark it unread"
+    );
     Ok(())
 }
 
@@ -460,7 +471,10 @@ fn only_the_account_without_replay_is_finished_here() -> R {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].account_id, imap);
     assert_eq!(left[0].state, SnoozeState::ToWake);
-    assert!(f.store.pending_ops(imap)?.is_empty(), "IMAP's sync moves it");
+    assert!(
+        f.store.pending_ops(imap)?.is_empty(),
+        "IMAP's sync moves it"
+    );
     assert_eq!(f.store.pending_ops(f.account)?.len(), 2);
     Ok(())
 }

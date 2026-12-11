@@ -116,9 +116,7 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
 /// the message's only row is the synced one in Snoozed (uid `uid`).
 fn snoozed_on_server(
     f: &Fixture,
-    account: AccountId,
-    from: FolderId,
-    snoozed: FolderId,
+    (account, from, snoozed): (AccountId, FolderId, FolderId),
     header: &str,
     uid: u32,
     date: i64,
@@ -154,9 +152,7 @@ fn a_woken_message_is_listed_unread_in_the_inbox_before_its_move_back() -> R {
     let thread = f.store.create_thread(f.account, "Lunch", WAKE - 3600)?;
     let woken = snoozed_on_server(
         &f,
-        f.account,
-        f.inbox,
-        f.snoozed,
+        (f.account, f.inbox, f.snoozed),
         HEADER,
         7,
         WAKE - 3600,
@@ -220,7 +216,14 @@ fn a_woken_message_is_listed_unread_in_the_inbox_before_its_move_back() -> R {
 #[test]
 fn the_synced_copy_replaces_the_woken_row() -> R {
     let f = fixture()?;
-    let woken = snoozed_on_server(&f, f.account, f.inbox, f.snoozed, HEADER, 7, WAKE - 60, None)?;
+    let woken = snoozed_on_server(
+        &f,
+        (f.account, f.inbox, f.snoozed),
+        HEADER,
+        7,
+        WAKE - 60,
+        None,
+    )?;
     f.store.take_due_snoozes(WAKE)?;
     assert_eq!(ids(&f.store.list_messages(f.inbox, 10, 0)?), [woken]);
 
@@ -237,7 +240,14 @@ fn the_synced_copy_replaces_the_woken_row() -> R {
 #[test]
 fn it_is_listed_in_its_original_folder_else_the_inbox() -> R {
     let f = fixture()?;
-    let woken = snoozed_on_server(&f, f.account, f.work, f.snoozed, HEADER, 7, WAKE - 60, None)?;
+    let woken = snoozed_on_server(
+        &f,
+        (f.account, f.work, f.snoozed),
+        HEADER,
+        7,
+        WAKE - 60,
+        None,
+    )?;
     let due = f.store.take_due_snoozes(WAKE)?;
     assert_eq!(due[0].back_in, Some(f.work));
     assert_eq!(ids(&f.store.list_messages(f.work, 10, 0)?), [woken]);
@@ -274,9 +284,7 @@ fn pages_mixing_woken_and_normal_rows_have_no_duplicates_or_gaps() -> R {
     for (n, date) in [(0_u32, WAKE - 950), (1, WAKE - 500), (2, WAKE - 100)] {
         let id = snoozed_on_server(
             &f,
-            f.account,
-            f.inbox,
-            f.snoozed,
+            (f.account, f.inbox, f.snoozed),
             &format!("<w{n}@example.org>"),
             50 + n,
             date,
@@ -314,22 +322,39 @@ fn pages_mixing_woken_and_normal_rows_have_no_duplicates_or_gaps() -> R {
 #[test]
 fn a_user_action_on_the_woken_row_replaces_the_wake() -> R {
     let f = fixture()?;
-    let moved = snoozed_on_server(&f, f.account, f.inbox, f.snoozed, HEADER, 7, WAKE - 60, None)?;
+    let moved = snoozed_on_server(
+        &f,
+        (f.account, f.inbox, f.snoozed),
+        HEADER,
+        7,
+        WAKE - 60,
+        None,
+    )?;
     let deleted = snoozed_on_server(
         &f,
-        f.account,
-        f.inbox,
-        f.snoozed,
+        (f.account, f.inbox, f.snoozed),
         "<tea@example.org>",
         8,
         WAKE - 120,
         None,
     )?;
     assert_eq!(f.store.take_due_snoozes(WAKE)?.len(), 2);
-    let one = |id: MessageId, uid: u32| [OpMessage { message_id: id, uid }];
+    let one = |id: MessageId, uid: u32| {
+        [OpMessage {
+            message_id: id,
+            uid,
+        }]
+    };
 
     f.store
-        .queue_op(f.account, OpKind::MarkRead, f.snoozed, None, &one(moved, 7), WAKE + 1)?
+        .queue_op(
+            f.account,
+            OpKind::MarkRead,
+            f.snoozed,
+            None,
+            &one(moved, 7),
+            WAKE + 1,
+        )?
         .ok_or("mark read queued")?;
     let inbox = f.store.list_messages(f.inbox, 10, 0)?;
     assert_eq!(ids(&inbox), [moved, deleted]);
@@ -339,10 +364,24 @@ fn a_user_action_on_the_woken_row_replaces_the_wake() -> R {
     assert_eq!(f.store.count_unified_unread()?, 1);
 
     f.store
-        .queue_op(f.account, OpKind::Move, f.snoozed, Some(f.work), &one(moved, 7), WAKE + 2)?
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.snoozed,
+            Some(f.work),
+            &one(moved, 7),
+            WAKE + 2,
+        )?
         .ok_or("move queued")?;
     f.store
-        .queue_op(f.account, OpKind::Expunge, f.snoozed, None, &one(deleted, 8), WAKE + 2)?
+        .queue_op(
+            f.account,
+            OpKind::Expunge,
+            f.snoozed,
+            None,
+            &one(deleted, 8),
+            WAKE + 2,
+        )?
         .ok_or("delete queued")?;
     assert!(f.store.list_messages(f.inbox, 10, 0)?.is_empty());
     assert!(f.store.list_unified_inbox(10, 0)?.is_empty());
@@ -367,7 +406,14 @@ fn a_user_action_on_the_woken_row_replaces_the_wake() -> R {
 #[test]
 fn an_unsnoozed_message_is_listed_before_its_move_back() -> R {
     let f = fixture()?;
-    let woken = snoozed_on_server(&f, f.account, f.inbox, f.snoozed, HEADER, 7, WAKE - 60, None)?;
+    let woken = snoozed_on_server(
+        &f,
+        (f.account, f.inbox, f.snoozed),
+        HEADER,
+        7,
+        WAKE - 60,
+        None,
+    )?;
     assert!(f.store.request_unsnooze(f.account, HEADER, WAKE - 3000)?);
     // `snooze::unsnooze` hides the row in Snoozed, as the wake does.
     f.store.set_message_hidden(woken, true)?;
@@ -389,8 +435,15 @@ fn per_account_deleted_missing_and_snoozed_again() -> R {
     let b = account(&f.store, "b")?;
     let b_inbox = folder(&f.store, b, "INBOX", Some(FolderRole::Inbox))?;
     let b_snoozed = folder(&f.store, b, "Snoozed", None)?;
-    let a_row = snoozed_on_server(&f, f.account, f.inbox, f.snoozed, HEADER, 7, WAKE - 60, None)?;
-    let b_row = snoozed_on_server(&f, b, b_inbox, b_snoozed, HEADER, 8, WAKE - 60, None)?;
+    let a_row = snoozed_on_server(
+        &f,
+        (f.account, f.inbox, f.snoozed),
+        HEADER,
+        7,
+        WAKE - 60,
+        None,
+    )?;
+    let b_row = snoozed_on_server(&f, (b, b_inbox, b_snoozed), HEADER, 8, WAKE - 60, None)?;
     // Learnt from a keyword elsewhere, Snoozed never synced here.
     assert!(f
         .store
@@ -401,11 +454,14 @@ fn per_account_deleted_missing_and_snoozed_again() -> R {
     assert_eq!(f.store.list_unified_inbox(10, 0)?.len(), 2);
     assert_eq!(f.store.count_unified_unread()?, 2);
 
-    f.store.set_flags(b_row, Flags {
-        seen: true,
-        deleted: true,
-        ..Flags::default()
-    })?;
+    f.store.set_flags(
+        b_row,
+        Flags {
+            seen: true,
+            deleted: true,
+            ..Flags::default()
+        },
+    )?;
     assert!(f.store.list_messages(b_inbox, 10, 0)?.is_empty());
     assert_eq!(f.store.count_unread(b_inbox)?, 0);
 

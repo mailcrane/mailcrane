@@ -273,7 +273,6 @@ fn move_back_on_device(
     }
 }
 
-
 /// A stored snooze.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snooze {

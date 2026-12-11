@@ -25,6 +25,7 @@ fn a_jmap_wake_from_snoozed_moves_it_back_to_the_inbox_on_the_server() {
     let server = runtime.block_on(async {
         FakeJmap::builder()
             .user("ana@example.org", "pw")
+            .mailbox("mb-inbox", "Inbox", Some("inbox"), None)
             .mailbox("mb-snoozed", "Snoozed", None, None)
             .email(FakeEmail {
                 id: "m1".into(),
@@ -84,7 +85,10 @@ fn a_jmap_wake_from_snoozed_moves_it_back_to_the_inbox_on_the_server() {
     assert_eq!(back.len(), 1, "one copy: {back:?}");
     assert_eq!(back[0].details.subject, "Lunch");
     assert!(!back[0].details.flags.seen, "unread");
-    assert!(store.list_messages(snoozed, 10, 0).expect("list").is_empty());
+    assert!(store
+        .list_messages(snoozed, 10, 0)
+        .expect("list")
+        .is_empty());
     drop(store);
     assert_eq!(engine.snooze_info(back[0].id.0), Ok(None));
 }
