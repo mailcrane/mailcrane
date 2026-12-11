@@ -166,6 +166,12 @@ fn hidden(f: &Fixture, m: MessageId) -> Result<bool, rusqlite::Error> {
     })
 }
 
+fn seen(f: &Fixture, m: MessageId) -> Result<bool, rusqlite::Error> {
+    sql(f)?.query_row("SELECT seen FROM messages WHERE id = ?1", [m.0], |r| {
+        r.get(0)
+    })
+}
+
 /// The account's queued ops as (kind, folder, destination), in order.
 fn ops(f: &Fixture) -> Result<Vec<(OpKind, FolderId, Option<FolderId>)>, StoreError> {
     Ok(f.store
@@ -566,10 +572,12 @@ fn snoozed_again_after_the_wake_and_the_account_deleted() -> R {
     assert!(matches!(again, Snoozing::Done(_)), "{again:?}");
     let s = f.store.get_snooze(f.account, HEADER)?.ok_or("snooze")?;
     assert_eq!(s.state, SnoozeState::ToSnooze);
-    // Snoozed again from the Inbox listing: the move back is undone, so it
-    // stays in Snoozed, shown (#1840 review).
-    assert_eq!(ops(&f)?, [(OpKind::MarkUnread, f.snoozed, None)]);
+    // Snoozed again from the Inbox listing: the move back is undone, with
+    // its "mark unread", so it stays in Snoozed, shown and read as it was
+    // (#1840 review, #1931 review).
+    assert!(ops(&f)?.is_empty());
     assert!(!hidden(&f, m)?);
+    assert!(seen(&f, m)?);
     assert!(f
         .store
         .list_messages(f.inbox.ok_or("inbox")?, 10, 0)?
@@ -580,6 +588,136 @@ fn snoozed_again_after_the_wake_and_the_account_deleted() -> R {
     let left: i64 = sql(&f)?.query_row("SELECT count(*) FROM pending_ops", [], |r| r.get(0))?;
     assert_eq!(left, 0);
     assert!(f.store.take_due_snoozes(WAKE + 90_000)?.is_empty());
+    Ok(())
+}
+
+/// #1931 review: the woken message is opened in the Inbox (a "mark read"
+/// queued on its row in Snoozed, after the wake's move back), then snoozed
+/// again. The wake's own move and "mark unread" are undone; the read stays.
+#[test]
+fn opened_after_the_wake_then_snoozed_again() -> R {
+    let f = fixture(Kind::Jmap, true)?;
+    let m = row(&f.store, f.snoozed, 7, true)?;
+    snooze_in_snoozed(&f, m, None)?;
+    f.store.take_due_snoozes(WAKE)?;
+    let message = [OpMessage {
+        message_id: m,
+        uid: 7,
+    }];
+    f.store
+        .queue_op(
+            f.account,
+            OpKind::MarkRead,
+            f.snoozed,
+            None,
+            &message,
+            WAKE + 30,
+        )?
+        .ok_or("queued")?;
+    let again = f.store.snooze_messages(&[NewSnooze {
+        account_id: f.account,
+        message_id_header: HEADER.into(),
+        original_folder_id: f.inbox,
+        hide_message: None,
+        snapshot_from: Some(m),
+        wake_at: WAKE + 86_400,
+    }])?;
+    assert!(matches!(again, Snoozing::Done(_)), "{again:?}");
+    let s = f.store.get_snooze(f.account, HEADER)?.ok_or("snooze")?;
+    assert_eq!(s.state, SnoozeState::ToSnooze);
+    assert_eq!(ops(&f)?, [(OpKind::MarkRead, f.snoozed, None)]);
+    assert!(!hidden(&f, m)?);
+    assert!(seen(&f, m)?);
+    assert!(f
+        .store
+        .list_messages(f.inbox.ok_or("inbox")?, 10, 0)?
+        .is_empty());
+    assert_eq!(ids(&f.store.list_messages(f.snoozed, 10, 0)?), [m]);
+    Ok(())
+}
+
+/// Queues `kind` (a flag action) on `m`, uid 7, in Snoozed at `at`.
+fn queue_flag(f: &Fixture, m: MessageId, kind: OpKind, at: i64) -> R {
+    let message = [OpMessage {
+        message_id: m,
+        uid: 7,
+    }];
+    f.store
+        .queue_op(f.account, kind, f.snoozed, None, &message, at)?
+        .ok_or("queued")?;
+    Ok(())
+}
+
+/// Snoozes `m`, the woken row in Snoozed, again from its Inbox listing.
+fn snooze_again(f: &Fixture, m: MessageId) -> Result<Snoozing, StoreError> {
+    f.store.snooze_messages(&[NewSnooze {
+        account_id: f.account,
+        message_id_header: HEADER.into(),
+        original_folder_id: f.inbox,
+        hide_message: None,
+        snapshot_from: Some(m),
+        wake_at: WAKE + 86_400,
+    }])
+}
+
+/// #1931 self-review: read, then unread again after the wake, then snoozed
+/// again. Both of the user's actions stay queued and the row shows the
+/// last one, unread, not the state from before the wake.
+#[test]
+fn read_and_unread_after_the_wake_survive_snoozing_again() -> R {
+    let f = fixture(Kind::Jmap, true)?;
+    let m = row(&f.store, f.snoozed, 7, true)?;
+    snooze_in_snoozed(&f, m, None)?;
+    f.store.take_due_snoozes(WAKE)?;
+    queue_flag(&f, m, OpKind::MarkRead, WAKE + 30)?;
+    queue_flag(&f, m, OpKind::MarkUnread, WAKE + 40)?;
+    assert!(matches!(snooze_again(&f, m)?, Snoozing::Done(_)));
+    assert_eq!(
+        ops(&f)?,
+        [
+            (OpKind::MarkRead, f.snoozed, None),
+            (OpKind::MarkUnread, f.snoozed, None)
+        ]
+    );
+    assert!(!hidden(&f, m)?);
+    assert!(!seen(&f, m)?);
+    Ok(())
+}
+
+/// #1931 self-review: the user marked the snoozed message unread before the
+/// wake, so the wake queued no "mark unread" of its own. Snoozing it again
+/// undoes only the wake's move; the user's "mark unread" stays.
+#[test]
+fn a_users_mark_unread_from_before_the_wake_is_kept() -> R {
+    let f = fixture(Kind::Jmap, true)?;
+    let m = row(&f.store, f.snoozed, 7, true)?;
+    snooze_in_snoozed(&f, m, None)?;
+    queue_flag(&f, m, OpKind::MarkUnread, WAKE - 60)?;
+    f.store.take_due_snoozes(WAKE)?;
+    assert!(matches!(snooze_again(&f, m)?, Snoozing::Done(_)));
+    assert_eq!(ops(&f)?, [(OpKind::MarkUnread, f.snoozed, None)]);
+    assert!(!hidden(&f, m)?);
+    assert!(!seen(&f, m)?);
+    Ok(())
+}
+
+/// #1931 self-review: the replay has tried the wake's "mark unread" (it is
+/// waiting to retry) but not its move: snoozing again is refused as
+/// waking, nothing changed, as when the move itself was tried.
+#[test]
+fn snoozed_again_once_the_mark_unread_was_tried_is_refused() -> R {
+    let f = fixture(Kind::Jmap, true)?;
+    let m = row(&f.store, f.snoozed, 7, true)?;
+    snooze_in_snoozed(&f, m, None)?;
+    f.store.take_due_snoozes(WAKE)?;
+    sql(&f)?.execute(
+        "UPDATE pending_ops SET attempts = 1 WHERE kind = 'mark_unread'",
+        [],
+    )?;
+    assert_eq!(snooze_again(&f, m)?, Snoozing::Waking);
+    assert_eq!(snoozes(&f)?, 0);
+    assert!(hidden(&f, m)?);
+    assert_eq!(ops(&f)?.len(), 2);
     Ok(())
 }
 

@@ -390,14 +390,100 @@ fn apply_and_queue_in_tx(
 }
 
 /// [`Store::cancel_queued`]'s work inside an open transaction.
-pub(crate) fn cancel_in_tx(
-    tx: &Transaction<'_>,
-    message: MessageId,
-) -> Result<Option<FolderId>, StoreError> {
+fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<FolderId>, StoreError> {
     // Only an action queued for the message the row holds now: row ids are
     // reused, so an older action may name an id that is another message
     // now (#503). Never an undelete: the store queued it, not the user
     // (#1435), and undoing it would leave `\Deleted` on the server.
+    cancel_matching(tx, message, "o.kind <> 'undelete'", params![message.0])
+}
+
+/// Cancels the move back a device wake queued on `message`, its row in
+/// Snoozed (#1918), with the "mark unread" queued just before it, in `tx`
+/// (#1931 review): found by kind and folder, so an action the user queued
+/// on the woken row after it (reading it, starring it) doesn't hide it, and
+/// stays queued; the row's read state is then the newest queued read or
+/// unread, if any. `false`, with nothing changed, when there is no such
+/// move, another move or delete is queued on the row too, or the replay has
+/// tried the move or its "mark unread".
+pub(crate) fn cancel_wake_move_in_tx(
+    tx: &Transaction<'_>,
+    message: MessageId,
+) -> Result<bool, StoreError> {
+    const ON_ROW: &str = "FROM pending_ops o \
+         JOIN pending_op_messages pm ON pm.op_id = o.id \
+         JOIN messages m ON m.id = pm.message_id \
+           AND m.folder_id = o.folder_id AND m.uid = pm.uid \
+         WHERE pm.message_id = ?1";
+    let moves: Vec<(i64, i64, bool)> = tx
+        .prepare(&format!(
+            "SELECT o.id, o.created_at, o.attempts = 0 AND o.step = 0 {ON_ROW} \
+             AND o.kind IN ('move', 'expunge')"
+        ))?
+        .query_map(params![message.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let [(moved, created, true)] = moves[..] else {
+        return Ok(false);
+    };
+    let is_move: bool = tx.query_row(
+        "SELECT kind = 'move' FROM pending_ops WHERE id = ?1",
+        params![moved],
+        |r| r.get(0),
+    )?;
+    if !is_move {
+        return Ok(false);
+    }
+    // `move_back_on_device` queues its "mark unread" right before the move,
+    // in the same transaction: the id just below, created at the same time.
+    let unread: Option<(i64, bool)> = match moved.checked_sub(1) {
+        Some(below) => tx
+            .query_row(
+                &format!(
+                    "SELECT o.id, o.attempts = 0 AND o.step = 0 {ON_ROW} \
+                     AND o.id = ?2 AND o.kind = 'mark_unread' AND o.created_at = ?3"
+                ),
+                params![message.0, below, created],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        None => None,
+    };
+    if matches!(unread, Some((_, false))) {
+        return Ok(false);
+    }
+    if cancel_matching(tx, message, "o.id = ?2", params![message.0, moved])?.is_none() {
+        return Ok(false);
+    }
+    if let Some((op, _)) = unread {
+        cancel_matching(tx, message, "o.id = ?2", params![message.0, op])?;
+        // A read or unread the user queued since stays queued, and the row
+        // shows it, not the state from before the wake.
+        tx.execute(
+            &format!(
+                "UPDATE messages SET seen = (SELECT o.kind = 'mark_read' {ON_ROW} \
+                   AND o.kind IN ('mark_read', 'mark_unread') ORDER BY o.id DESC LIMIT 1) \
+                 WHERE id = ?1 AND EXISTS (SELECT 1 {ON_ROW} \
+                   AND o.kind IN ('mark_read', 'mark_unread'))"
+            ),
+            params![message.0],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Cancels the newest action queued on `message` (its row as it is now)
+/// that matches `filter`, an SQL condition on `pending_ops o` with
+/// `message`'s id as `?1`, if the replay hasn't tried it: its local change
+/// is undone and it is taken off the queue. The cancelled action's folder,
+/// or `None` when there is none or it was tried.
+fn cancel_matching(
+    tx: &Transaction<'_>,
+    message: MessageId,
+    filter: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Option<FolderId>, StoreError> {
     let latest: Option<(i64, String, i64, u32)> = tx
         .query_row(
             &format!(
@@ -405,10 +491,10 @@ pub(crate) fn cancel_in_tx(
                  JOIN pending_op_messages pm ON pm.op_id = o.id \
                  JOIN messages m ON m.id = pm.message_id \
                    AND m.folder_id = o.folder_id AND m.uid = pm.uid \
-                 WHERE pm.message_id = ?1 AND o.kind <> 'undelete' \
+                 WHERE pm.message_id = ?1 AND {filter} \
                  ORDER BY o.id DESC LIMIT 1"
             ),
-            params![message.0],
+            params,
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
