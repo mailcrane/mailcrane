@@ -683,7 +683,7 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
     try {
         if (-not $Direct) { $W.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid $PID runs heavy.ps1 $($RunArgs -join ' ')") }
         $p = [Diagnostics.Process]::Start($psi)
-        if ($Direct -and -not [EmuDirectJob]::Assign($job, $p.Handle)) {
+        if ($Direct -and -not [EmuDirectJob]::Assign($job, $p.Handle, $p.Id)) {
             try { $p.Kill() } catch { }
             $script:directFallback = 'could not put it in a job object'
             return 1
@@ -693,27 +693,29 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
         if ($Direct) { $rec.mode = 'direct'; $rec.runPid = $p.Id; $rec.runStart = (Get-StartTicks $p.Id) }
         else { $rec.heavyPid = $p.Id; $rec.heavyStart = (Get-StartTicks $p.Id) }
         Write-State ([pscustomobject]$rec)
-        # Both streams, line by line: cargo prints Compiling on stderr. The direct run is for built binaries only;
-        # a rebuild it started (a deleted source, other features, a toolchain update) is stopped, and the
-        # build goes through heavy.ps1 (#2029 review).
+        # Both streams are logged line by line, and the job's processes are watched every 200 ms. The direct run is
+        # for built binaries only: xtask runs `cargo run --quiet`, which prints no Compiling lines, so a rebuild it
+        # starts (a deleted source, other features, a toolchain update) shows as a compiler or build script in the
+        # job. It is stopped at the first one, and the build goes through heavy.ps1 (#2029 review).
         $outT = $p.StandardOutput.ReadLineAsync()
         $errT = $p.StandardError.ReadLineAsync()
         $compiling = $false
         while ($outT -or $errT) {
             $pending = [Threading.Tasks.Task[]]@(@($outT, $errT) | Where-Object { $_ })
-            $i = [Threading.Tasks.Task]::WaitAny($pending)
+            $i = [Threading.Tasks.Task]::WaitAny($pending, 200)
+            if ($Direct -and (Test-JobCompiling $job)) { $compiling = $true; break }
+            if ($i -lt 0) { continue }
             $done = $pending[$i]
             $isOut = [object]::ReferenceEquals($done, $outT)
             $line = $done.Result
             if ($null -eq $line) { if ($isOut) { $outT = $null } else { $errT = $null }; continue }
             $W.WriteLine($line)
-            if ($Direct -and $line -match '^\s*Compiling\s') { $compiling = $true; break }
             if ($isOut) { $outT = $p.StandardOutput.ReadLineAsync() } else { $errT = $p.StandardError.ReadLineAsync() }
         }
         if ($compiling) {
             [void][EmuDirectJob]::Terminate($job)
             $null = $p.WaitForExit(10000)
-            $script:directFallback = 'cargo started compiling'
+            $script:directFallback = 'cargo started a compiler or build script'
             $code = 1
         } else {
             $p.WaitForExit()
@@ -754,13 +756,79 @@ public static class EmuDirectJob {
         } finally { Marshal.FreeHGlobal(info); }
         return job;
     }
-    public static bool Assign(IntPtr job, IntPtr process) { return AssignProcessToJobObject(job, process); }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process, int flags, System.Text.StringBuilder name, ref int size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snap, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snap, ref ProcessEntry entry);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ProcessEntry {
+        public uint size, usage, pid; public IntPtr heap; public uint module, threads, parent; public int priority; public uint flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string exe;
+    }
+    // Puts the process in the job, then every process already started under it (a child it spawned before
+    // this call), so no child escapes in the gap between Start and Assign. False when the process isn't in.
+    public static bool Assign(IntPtr job, IntPtr process, int pid) {
+        if (!AssignProcessToJobObject(job, process)) return false;
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+        if (snap == IntPtr.Zero || snap == (IntPtr)(-1)) return true;
+        try {
+            var all = new System.Collections.Generic.List<uint[]>();
+            var e = new ProcessEntry(); e.size = (uint)Marshal.SizeOf(typeof(ProcessEntry));
+            for (bool ok = Process32FirstW(snap, ref e); ok; ok = Process32NextW(snap, ref e)) all.Add(new uint[] { e.pid, e.parent });
+            var known = new System.Collections.Generic.HashSet<uint> { (uint)pid };
+            for (bool grew = true; grew; ) {
+                grew = false;
+                foreach (var pp in all) {
+                    if (known.Contains(pp[0]) || !known.Contains(pp[1])) continue;
+                    known.Add(pp[0]); grew = true;
+                    IntPtr h = OpenProcess(0x0500, false, (int)pp[0]); // SET_QUOTA | TERMINATE
+                    if (h != IntPtr.Zero) { AssignProcessToJobObject(job, h); CloseHandle(h); }
+                }
+            }
+        } finally { CloseHandle(snap); }
+        return true;
+    }
     public static bool Terminate(IntPtr job) { return TerminateJobObject(job, 1); }
+    // The image names (no folder) of the processes in the job now.
+    public static string[] Names(IntPtr job) {
+        int slots = 1024;
+        int size = 8 + slots * IntPtr.Size;
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        var names = new System.Collections.Generic.List<string>();
+        try {
+            if (!QueryInformationJobObject(job, 3, buffer, size, IntPtr.Zero)) return new string[0];
+            int count = Marshal.ReadInt32(buffer, 4);
+            for (int i = 0; i < count && i < slots; i++) {
+                int id = (int)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64();
+                IntPtr p = OpenProcess(0x1000, false, id); // QUERY_LIMITED_INFORMATION
+                if (p == IntPtr.Zero) continue;
+                try {
+                    var sb = new System.Text.StringBuilder(1024); int len = sb.Capacity;
+                    if (QueryFullProcessImageName(p, 0, sb, ref len)) names.Add(System.IO.Path.GetFileName(sb.ToString()));
+                } finally { CloseHandle(p); }
+            }
+        } finally { Marshal.FreeHGlobal(buffer); }
+        return names.ToArray();
+    }
 }
 '@
         } catch { return [IntPtr]::Zero }
     }
     try { return [EmuDirectJob]::Create() } catch { return [IntPtr]::Zero }
+}
+
+# Whether a compiler or build script runs in the job: rustc, a build script (build_script_build-<hash>.exe),
+# the linker, or the compiler cache wrapper. cargo, xtask and dev-mail itself are not.
+function Test-JobCompiling([IntPtr] $Job) {
+    try {
+        foreach ($n in [EmuDirectJob]::Names($Job)) {
+            if ($n -match '^(rustc|rustdoc|clippy-driver|sccache|link|lld-link|cl|cc|gcc|clang|ld)\.exe$' -or $n -match '^build[-_]script[-_]') { return $true }
+        }
+    } catch { }
+    return $false
 }
 
 # Whether the xtask binary was built from this checkout: xtask bakes its manifest folder in at compile time

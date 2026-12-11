@@ -365,7 +365,7 @@ Set-Content -LiteralPath (Join-Path $dir 'xtask.ps1') -Encoding utf8 -Value @'
 `
 "))
 if ($env:FAKE_XTASK_FAIL -eq '1') { 'error: cannot run'; exit 101 }
-if ($env:FAKE_XTASK_COMPILE -eq '1') { [Console]::Error.WriteLine('   Compiling mailcrane-testkit v0.1.0'); Start-Sleep -Seconds 60; exit 0 }
+if ($env:FAKE_XTASK_COMPILE -eq '1') { Start-Process -FilePath $env:FAKE_RUSTC -ArgumentList '/c', 'ping -n 60 127.0.0.1 > nul' -WindowStyle Hidden; Start-Sleep -Seconds 60; exit 0 }
 $keeper = (Get-CimInstance Win32_Process -Filter "ProcessId = $((Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId)").ParentProcessId
 $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU_PORT)
 $l.Start()
@@ -428,14 +428,18 @@ foreach ($case in @(
 
 # A direct run that starts compiling (cargo saw a change the time check can't): stopped at once, built in the slot.
 Set-Direct; Set-Fresh
+# cargo run --quiet prints nothing: the fake starts a child named rustc.exe (a copy of cmd.exe) and stays silent.
+$fakeRustc = Join-Path $dir 'rustc.exe'
+Copy-Item -LiteralPath "$env:SystemRoot\System32\cmd.exe" -Destination $fakeRustc -Force
+$env:FAKE_RUSTC = $fakeRustc
 $env:FAKE_XTASK_COMPILE = '1'
 [IO.File]::WriteAllText($heavyLog, '')
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $r = Run @('dev-mail', 'start')
-CheckRun $r ($r.Code -eq 0 -and (Get-HeavyCalls).Count -eq 1 -and $sw.Elapsed.TotalSeconds -lt 50) 'a direct run that starts compiling is stopped and built through heavy.ps1'
-Check ((Get-Content -LiteralPath (Join-Path $state 'emu-dev-mail.log') -Raw -ErrorAction SilentlyContinue) -match 'cargo started compiling') 'and the keeper log says why'
+CheckRun $r ($r.Code -eq 0 -and (Get-HeavyCalls).Count -eq 1 -and $sw.Elapsed.TotalSeconds -lt 50) 'a direct run whose job gets a compiler process is stopped and built through heavy.ps1'
+Check ((Get-Content -LiteralPath (Join-Path $state 'emu-dev-mail.log') -Raw -ErrorAction SilentlyContinue) -match 'cargo started a compiler or build script') 'and the keeper log says why'
 $r = Run @('dev-mail', 'stop')
-Remove-Item Env:\FAKE_XTASK_COMPILE -ErrorAction SilentlyContinue
+Remove-Item Env:\FAKE_XTASK_COMPILE, Env:\FAKE_RUSTC -ErrorAction SilentlyContinue
 
 # A keeper killed from outside takes its direct run with it (job object), so the server never outlives it.
 Set-Direct; Set-Fresh
