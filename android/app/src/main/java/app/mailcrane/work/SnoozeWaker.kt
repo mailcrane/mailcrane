@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +16,7 @@ import androidx.core.content.ContextCompat
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
@@ -44,6 +46,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -370,11 +373,24 @@ internal const val SNOOZE_REPLAY_ATTEMPTS = 8
  * are still unreplayed after the last pass, the run retries rather than succeeding with a move back
  * left (#1809 review); a wake during this run also appends a request of its own (see
  * [SnoozeReplayWorker.enqueue]).
+ *
+ * [mine] is this request's generation and [latest] the newest one enqueued (#1830). When a newer
+ * request is queued behind this one, it replays everything once this one ends, so this run ends at
+ * once with a success and calls nothing on [core]. Checked at the start of every run, a retry's too, so
+ * an older request backing off ends at its next run once a newer one is appended, and again before a
+ * retry, so one appended during a run starts once that run ends rather than after its back-off: however
+ * many wakes enqueued while offline, only the newest request replays. [latest] is a plain preferences read and never
+ * waits on WorkManager (a blocking query in the worker hung the test, #1830). The accounts it retries
+ * on are only those whose replay can do something now (#1828): signed-out accounts and work a JMAP
+ * replay has no step for don't keep it retrying.
  */
 internal suspend fun snoozeReplayWork(
     core: MailboxCore,
     attempt: Int = 0,
+    mine: Long = 0,
+    latest: () -> Long = { mine },
 ): ListenableWorker.Result {
+    if (mine < latest()) return ListenableWorker.Result.success()
     val done =
         try {
             // A Boolean, not a sum: adding the counts could wrap a UInt round to 0 (#1809 review).
@@ -395,7 +411,9 @@ internal suspend fun snoozeReplayWork(
         } catch (_: SnoozeFailure) {
             false
         }
-    return if (done || attempt + 1 >= SNOOZE_REPLAY_ATTEMPTS) {
+    // A newer request appended during this run replays what is left: ending here lets it start now
+    // instead of waiting out this request's back-off (#1921 review).
+    return if (done || attempt + 1 >= SNOOZE_REPLAY_ATTEMPTS || mine < latest()) {
         ListenableWorker.Result.success()
     } else {
         ListenableWorker.Result.retry()
@@ -463,11 +481,25 @@ class SnoozeReplayWorker(
     override suspend fun doWork(): Result =
         withContext(Dispatchers.IO) {
             val deps = EntryPointAccessors.fromApplication(applicationContext, SnoozeWorker.Deps::class.java)
-            snoozeReplayWork(deps.mailbox(), runAttemptCount)
+            snoozeReplayWork(deps.mailbox(), runAttemptCount, requestGeneration(inputData)) {
+                latestGeneration(applicationContext)
+            }
         }
 
     companion object {
         private const val NAME = "snooze-replay"
+
+        /** The input key of a request's generation (#1830). */
+        internal const val KEY_GENERATION = "generation"
+
+        /** The preferences file of the generation counter: about WorkManager requests, not mail. */
+        private const val PREFS = "snooze_replay"
+
+        /** Held while a generation is taken and its request enqueued, so the chain's order is theirs. */
+        private val generationLock = Any()
+
+        /** The last generation given out, its request stored or not yet (#1830 review). */
+        private const val KEY_GIVEN = "given"
 
         /**
          * Runs the job once the network is up. A request already waiting or running is kept, so its
@@ -476,15 +508,78 @@ class SnoozeReplayWorker(
          * account inherited the waiting request's spent attempts. The appended request replays every
          * account with work left, with [SNOOZE_REPLAY_ATTEMPTS] runs of its own; with nothing left it
          * ends at once.
+         *
+         * Each request carries the next generation of a counter in preferences (#1830), so the ones
+         * queued before it end without replaying (see [snoozeReplayWork]): offline, N wakes no longer
+         * cost N times [SNOOZE_REPLAY_ATTEMPTS] runs. Generations are given out and requests enqueued
+         * under one lock, so two racing calls get distinct generations in their chain order. The counter
+         * is saved only once WorkManager has stored the request: a request lost to a failed enqueue or a
+         * process death never makes the older ones end with nothing replaying.
          */
         fun enqueue(context: Context) {
-            val request =
-                OneTimeWorkRequestBuilder<SnoozeReplayWorker>()
-                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-                    .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+            synchronized(generationLock) {
+                val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                val current = maxOf(prefs.getLong(KEY_GENERATION, 0), prefs.getLong(KEY_GIVEN, 0))
+                val generation = nextGeneration(current)
+                prefs.edit().putLong(KEY_GIVEN, generation).commit()
+                val request =
+                    OneTimeWorkRequestBuilder<SnoozeReplayWorker>()
+                        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                        .setInputData(Data.Builder().putLong(KEY_GENERATION, generation).build())
+                        .build()
+                val stored =
+                    WorkManager
+                        .getInstance(context)
+                        .enqueueUniqueWork(NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+                        .result
+                // Runs once the operation is done, never waiting on it (#1830).
+                stored.addListener({ saveGeneration(prefs, generation, stored) }, Runnable::run)
+            }
         }
+
+        /** Saves [generation] as the newest, once [stored] succeeded, unless a newer one is saved already. */
+        private fun saveGeneration(
+            prefs: SharedPreferences,
+            generation: Long,
+            stored: Future<*>,
+        ) {
+            try {
+                stored.get()
+            } catch (_: Exception) {
+                // Not stored: the older requests keep running as the newest.
+                return
+            }
+            synchronized(generationLock) {
+                val saved = prefs.getLong(KEY_GENERATION, 0)
+                if (supersedes(generation, saved)) {
+                    prefs.edit().putLong(KEY_GENERATION, generation).commit()
+                }
+            }
+        }
+
+        /** The newest generation [enqueue] gave out; 0 when none was, or app data was cleared. */
+        internal fun latestGeneration(context: Context): Long =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_GENERATION, 0)
+
+        /**
+         * The generation after [current]. Saturates at [Long.MAX_VALUE], never reached in practice,
+         * rather than wrapping: a wrapped one would sort below the saved one (#1921 review).
+         */
+        internal fun nextGeneration(current: Long): Long = if (current == Long.MAX_VALUE) current else current + 1
+
+        /** Whether [generation] is newer than the [saved] one, so saving it never moves backwards. */
+        internal fun supersedes(
+            generation: Long,
+            saved: Long,
+        ): Boolean = saved < generation
+
+        /**
+         * The generation of a request with [input]. One enqueued by an older build has none and counts
+         * as current: it runs as before.
+         */
+        internal fun requestGeneration(input: Data): Long =
+            if (input.keyValueMap[KEY_GENERATION] is Long) input.getLong(KEY_GENERATION, 0) else Long.MAX_VALUE
     }
 }
 

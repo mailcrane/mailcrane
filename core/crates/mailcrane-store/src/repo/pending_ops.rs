@@ -421,6 +421,54 @@ fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<Folde
 const KIND: &str = "(kind || coalesce(':' || keyword, ''))";
 const O_KIND: &str = "(o.kind || coalesce(':' || o.keyword, ''))";
 
+/// Whether account `a` (an alias of `accounts`) has server work its replay
+/// can carry out now (#1828): `server_work!` while `signed_in!`. Shared by
+/// [`Store::accounts_with_server_work`] and [`Store::has_server_work`], so
+/// the two never drift.
+const HAS_SERVER_WORK: &str = concat!("(", signed_in!(), ") AND (", server_work!(), ")");
+
+/// `server_work!` that waits only for the user to sign in again (#1828).
+const WAITS_FOR_SIGN_IN: &str = concat!("NOT (", signed_in!(), ") AND (", server_work!(), ")");
+
+/// Work for account `a`'s replay, by account kind (#1828):
+/// - a queued action, for every account: a local-only account's replay
+///   completes its due actions on the device, with no session;
+/// - a folder a move went to that still owes its sync (#1448), for an
+///   account with a server (IMAP or JMAP);
+/// - a snooze not carried out yet, a Sent copy still to save, or a changed
+///   draft, for an IMAP account only: a JMAP replay does actions and the
+///   synced moves alone (M3-04).
+macro_rules! server_work {
+    () => {
+        "EXISTS (SELECT 1 FROM pending_ops p WHERE p.account_id = a.id) \
+         OR (a.local_only = 0 AND EXISTS (SELECT 1 FROM moved_into_unsynced u \
+             JOIN folders f ON f.id = u.folder_id WHERE f.account_id = a.id)) \
+         OR (a.local_only = 0 AND a.protocol = 'imap' AND ( \
+             EXISTS (SELECT 1 FROM snoozes s \
+                 WHERE s.account_id = a.id AND s.state <> 'snoozed') \
+             OR EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = a.id \
+                 AND o.state = 'sent' AND o.sent_copy = 'pending') \
+             OR EXISTS (SELECT 1 FROM drafts d \
+                 WHERE d.account_id = a.id AND d.dirty <> 0)))"
+    };
+}
+use server_work;
+
+/// Whether account `a` may use the login its replay needs (#1828). One with a
+/// server that is signed out of it isn't tried until the user signs in
+/// (#766): `receiving` for IMAP (the session is IMAP; Sent copies go up over
+/// it too), and either JMAP password scope (`JMAP_PASSWORD_SCOPES` in
+/// mailcrane-ffi's `sync/jmap.rs`, #1814). A local-only account never signs
+/// in, so a stray row changes nothing for it.
+macro_rules! signed_in {
+    () => {
+        "a.local_only = 1 OR NOT EXISTS (SELECT 1 FROM sign_in_needed n \
+         WHERE n.account_id = a.id AND (n.scope = 'receiving' \
+             OR (a.protocol = 'jmap' AND n.scope = 'sending')))"
+    };
+}
+use signed_in;
+
 /// The rows a queued action may change: `m`'s row only while it is still
 /// that UID of the action's folder. Row ids are reused once a row is
 /// deleted, so an undo or a revert that runs later could otherwise change
@@ -1698,29 +1746,42 @@ impl Store {
         Ok(out)
     }
 
-    /// Accounts with work left for the server, in id order (#1470): the
-    /// things `replay_actions` counts as left. A queued action, a snooze not
-    /// carried out yet (`to_snooze` or `to_wake`), a Sent copy still to
-    /// save, a changed draft, or a folder a move went to that still owes its
-    /// sync (#1448). A background retry replays these, not only the
-    /// accounts its own wake returned.
+    /// Accounts with work left for the server that their replay can carry
+    /// out now, in id order (#1470, #1828): see `HAS_SERVER_WORK`. A
+    /// background retry replays these, not only the accounts its own wake
+    /// returned.
     pub fn accounts_with_server_work(&self) -> Result<Vec<AccountId>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT account_id FROM pending_ops \
-             UNION SELECT account_id FROM snoozes WHERE state <> 'snoozed' \
-             UNION SELECT account_id FROM outbox \
-                   WHERE state = 'sent' AND sent_copy = 'pending' \
-             UNION SELECT account_id FROM drafts WHERE dirty <> 0 \
-             UNION SELECT f.account_id FROM moved_into_unsynced u \
-                   JOIN folders f ON f.id = u.folder_id \
-             ORDER BY account_id",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT a.id FROM accounts a WHERE {HAS_SERVER_WORK} ORDER BY a.id"
+        ))?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             out.push(AccountId(r.get(0)?));
         }
         Ok(out)
+    }
+
+    /// Whether [`Self::accounts_with_server_work`] lists `account` (#1828):
+    /// `replay_actions` checks it before it opens a session.
+    pub fn has_server_work(&self, account: AccountId) -> Result<bool, StoreError> {
+        self.account_matches(account, HAS_SERVER_WORK)
+    }
+
+    /// Whether `account` has work for its replay that waits only for the
+    /// user to sign in again (#1828): `replay_actions` reports that as a
+    /// sign-in failure, as the login it no longer tries would have, so a
+    /// caller's retry carries the work out once the user signs in.
+    pub fn server_work_waits_for_sign_in(&self, account: AccountId) -> Result<bool, StoreError> {
+        self.account_matches(account, WAITS_FOR_SIGN_IN)
+    }
+
+    fn account_matches(&self, account: AccountId, condition: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM accounts a WHERE a.id = ?1 AND ({condition}))"),
+            params![account.0],
+            |r| r.get(0),
+        )?)
     }
 
     /// The action succeeded on the server: drops it, and with

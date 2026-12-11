@@ -597,6 +597,74 @@ class SnoozeWakerTest {
         }
 
     @Test
+    fun anOlderRequestEndsWithoutReplayingWhenANewerOneIsQueued() =
+        runTest {
+            // #1830: the newer request behind it replays everything once this one ends.
+            core.serverWork = listOf(1L)
+            core.left = 1u
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 0, mine = 2) { 3 })
+            assertEquals(emptyList<String>(), core.calls)
+        }
+
+    @Test
+    fun anOlderRequestRetryingStopsOnceANewerOneIsAppended() =
+        runTest {
+            core.serverWork = listOf(1L)
+            core.left = 1u
+            // Its own retries, while it is the newest.
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core, 2, mine = 1) { 1 })
+            core.calls.clear()
+            // A wake appended a newer request: run 3 ends at once, with no account read or replay.
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 3, mine = 1) { 2 })
+            assertEquals(emptyList<String>(), core.calls)
+        }
+
+    @Test
+    fun aRequestThatANewerOneIsAppendedBehindDuringItsRunEndsInsteadOfRetrying() =
+        runTest {
+            core.serverWork = listOf(1L)
+            var latest = 1L
+            // A wake appends a newer request while this run replays: the start check saw 1, the end sees 2.
+            core.leftFor = {
+                latest = 2
+                1u
+            }
+            assertEquals(ListenableWorker.Result.success(), snoozeReplayWork(core, 2, mine = 1) { latest })
+            assertEquals(
+                listOf("accounts with server work", "replay 1", "accounts with server work"),
+                core.calls,
+            )
+        }
+
+    @Test
+    fun aGenerationSavedLateNeverMovesTheNewestBack() {
+        // Generation 1's store completing after 2 was saved leaves 2 the newest (#1921 review).
+        assertEquals(false, SnoozeReplayWorker.supersedes(1, saved = 2))
+        assertEquals(true, SnoozeReplayWorker.supersedes(1, saved = 0))
+        assertEquals(true, SnoozeReplayWorker.supersedes(6, saved = 5))
+        assertEquals(false, SnoozeReplayWorker.supersedes(Long.MAX_VALUE, saved = Long.MAX_VALUE))
+    }
+
+    @Test
+    fun generationsSaturateRatherThanWrap() {
+        assertEquals(1L, SnoozeReplayWorker.nextGeneration(0))
+        assertEquals(Long.MAX_VALUE, SnoozeReplayWorker.nextGeneration(Long.MAX_VALUE - 1))
+        assertEquals(Long.MAX_VALUE, SnoozeReplayWorker.nextGeneration(Long.MAX_VALUE))
+    }
+
+    @Test
+    fun theNewestRequestRunsAsBefore() =
+        runTest {
+            core.serverWork = listOf(1L, 3L)
+            core.leftFor = { if (it == 3L) 1u else 0u }
+            assertEquals(ListenableWorker.Result.retry(), snoozeReplayWork(core, 0, mine = 4) { 4 })
+            assertEquals(
+                listOf("accounts with server work", "replay 1", "replay 3", "accounts with server work"),
+                core.calls,
+            )
+        }
+
+    @Test
     fun theReplayJobRetriesWhenTheDatabaseFails() =
         runTest {
             core.serverWork = listOf(1L)
