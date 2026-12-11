@@ -542,6 +542,8 @@ class ComposeViewModel
                             showCcBcc = it.showCcBcc || prefill.cc.isNotEmpty() || prefill.bcc.isNotEmpty(),
                             subject = prefill.subject,
                             subjectRevision = it.subjectRevision + 1,
+                            // Never the priority of a message picked before (#264).
+                            priority = Priority.NORMAL,
                             // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
                             signatureAdded = !prefill.signature,
                             sharedFiles = prefill.attachments.ifEmpty { null },
@@ -1256,6 +1258,7 @@ class ComposeViewModel
                         subject = draft.subject,
                         subjectRevision = it.subjectRevision + 1,
                         signature = signature,
+                        priority = draft.priority,
                         inReplyTo = draft.inReplyTo,
                         references = draft.references,
                         forwardAttachmentsOf = draft.forwardAttachmentsOf,
@@ -1589,7 +1592,9 @@ class ComposeViewModel
 
         /** Sends the message with [priority] (#264); kept with its draft (#949), so a change is saved like an edit. */
         fun setPriority(priority: Priority) {
-            if (_state.value.priority == priority) return
+            val s = _state.value
+            // Nothing is edited while sending, or while a draft or reply loads: the load overwrites the form (#435).
+            if (s.priority == priority || s.loadingContent || s.sending) return
             _state.update { it.copy(priority = priority) }
             scheduleSave()
         }

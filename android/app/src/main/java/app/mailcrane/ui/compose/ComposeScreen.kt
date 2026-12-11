@@ -9,6 +9,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -444,8 +445,17 @@ private fun ComposeMoreMenu(
         )
         DropdownMenuItem(
             text = { Text(stringResource(R.string.compose_priority)) },
-            leadingIcon = { Icon(painterResource(R.drawable.ic_mc_priority_high), contentDescription = null) },
+            // The exclamation mark means High, as on list rows, so it shows only when High is picked.
+            leadingIcon = {
+                if (state.priority == Priority.HIGH) {
+                    Icon(painterResource(R.drawable.ic_mc_priority_high), contentDescription = null)
+                } else {
+                    Spacer(Modifier.size(24.dp))
+                }
+            },
             trailingIcon = { Text(stringResource(priorityLabel(state.priority))) },
+            // A draft or reply still loading overwrites the whole form (#435), its priority too.
+            enabled = !state.loadingContent,
             onClick = {
                 open = false
                 choosingPriority = true
