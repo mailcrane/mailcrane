@@ -47,6 +47,8 @@ import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.UndoResult
 import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
+import app.mailcrane.ui.compose.shareTextCutNote
+import app.mailcrane.ui.compose.shareToOpen
 import app.mailcrane.ui.folders.MailboxScreen
 import app.mailcrane.ui.message.UnsubscribeResultsViewModel
 import app.mailcrane.ui.text.ltrIsolate
@@ -75,6 +77,9 @@ fun MailHome(
     onStartShown: () -> Unit = {},
     /** The folder shown changed, for "Open the app on: Last used" (M4-16). */
     onFolderShown: (Long) -> Unit = {},
+    /** A share or mail link from another app to open Compose with (#1341); [onShareOpened] once it is. */
+    shareRequest: ComposePrefill? = null,
+    onShareOpened: () -> Unit = {},
 ) {
     var composing by rememberSaveable { mutableStateOf(false) }
     var reply by rememberSaveable { mutableStateOf<ReplyRequest?>(null) }
@@ -116,6 +121,19 @@ fun MailHome(
         onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
         onFailed = { undoNotes.value += resources.getString(R.string.undo_send_failed) },
     )
+    // A share or mail link opens Compose (#1341), from the account shown. One that comes while Compose is open waits
+    // until it closes: it never replaces what the user is typing.
+    val opened by rememberUpdatedState(onShareOpened)
+    LaunchedEffect(shareRequest, composing) {
+        val share = shareToOpen(shareRequest, composing) ?: return@LaunchedEffect
+        prefill = share
+        reply = null
+        draft = null
+        composing = true
+        // Said on the snackbar that shows over Compose, like Undo's notes.
+        if (share.textCut) undoNotes.value += shareTextCutNote(resources)
+        opened()
+    }
     // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
     val showResult: (ComposeResult) -> Unit = { result ->
         if (result is ComposeResult.Sent) {
@@ -208,6 +226,8 @@ fun MailHome(
                         reply = null
                         draft = null
                         composing = true
+                        // A mail link in a message, cut to the limit (#1341 review), says so as a share does.
+                        if (it.textCut) undoNotes.value += shareTextCutNote(resources)
                     },
                     composeFabModifier = shared,
                     notice = notice,
