@@ -688,11 +688,18 @@ pub async fn recover_interrupted_except(
                         .max(message.not_before)
                         .saturating_add(GIVE_UP_AFTER_SECS) =>
             {
-                tracing::warn!(
-                    outbox = message.id.0,
-                    "held an interrupted send: the Sent search got no answer"
-                );
-                held = true;
+                // Unless a send recorded it since the list was read: then
+                // nothing is held, and recovery hasn't failed for it.
+                if store
+                    .get_outbox(message.id)?
+                    .is_some_and(|m| m.state == OutboxState::Sending)
+                {
+                    tracing::warn!(
+                        outbox = message.id.0,
+                        "held an interrupted send: the Sent search got no answer"
+                    );
+                    held = true;
+                }
             }
             _ => {
                 store.requeue_interrupted(message.id, now)?;

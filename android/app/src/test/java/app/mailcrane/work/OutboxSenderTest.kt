@@ -1,6 +1,8 @@
 package app.mailcrane.work
 
 import app.mailcrane.core.OutboxStatus
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -52,4 +54,34 @@ class OutboxSenderTest {
         assertEquals(AfterPass.WAIT, afterPass(status(2u, 1u), savedWhileHeld = false))
         assertEquals(AfterPass.WAIT, afterPass(null, savedWhileHeld = false))
     }
+
+    /**
+     * #1947 review: a pass that may have left a message "sending" (some held, or a store error mid-pass) has the
+     * account checked again before the next pass; one that left nothing "sending" doesn't.
+     */
+    @Test
+    fun aPassThatLeavesAMessageSendingHasTheAccountCheckedAgain() =
+        runTest {
+            val sends = AccountSends()
+            val log = mutableListOf<String>()
+            val recover: suspend (Long) -> Unit = { log += "recover" }
+            suspend fun pass(result: () -> OutboxStatus) =
+                try {
+                    sendAndCheck(sends, 1, recover) {
+                        log += "send"
+                        result()
+                    }
+                } catch (_: SyncFailure) {
+                    null
+                }
+            pass { OutboxStatus(1u, 1u, null) }
+            pass { OutboxStatus(0u, 0u, null) }
+            pass { throw SyncFailure.Failed(SyncErrorKind.STORAGE) }
+            pass { throw SyncFailure.Failed(SyncErrorKind.NETWORK) }
+            pass { OutboxStatus(0u, 0u, null) }
+            assertEquals(
+                listOf("recover", "send", "recover", "send", "send", "recover", "send", "send"),
+                log,
+            )
+        }
 }

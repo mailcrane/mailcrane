@@ -932,3 +932,24 @@ async fn an_account_signed_out_for_sending_is_not_asked_to_hold() {
         (ScheduleMode::Pending, OutboxState::Queued)
     );
 }
+
+/// #1947 self-review: recovery checks a held message over IMAP, so a JMAP
+/// account's message left `sending` is never checked by it. Counted as
+/// held, it would keep the app's sender waking every few minutes for the
+/// life of the process, settling nothing; it isn't counted.
+#[tokio::test]
+async fn a_jmap_message_left_sending_keeps_no_sender_looping() {
+    let s = setup(&[]).await;
+    let account = account_at(&s, Kind::Jmap, refused_port());
+    let id = schedule_in(&s, account, "JMAP left", now() + 3_600);
+    Store::open(&s.db_path)
+        .expect("store")
+        .set_outbox_state(OutboxId(id), OutboxState::Sending)
+        .expect("state");
+    let status = status(&s.db_path, AccountId(account)).expect("status");
+    assert_eq!((status.remaining, status.held), (0, 0));
+    assert_eq!(status.next_attempt_at, None);
+    // An IMAP account's is counted, and checked again.
+    left_sending(&s, "IMAP left");
+    assert_eq!(status_of(&s).held, 1);
+}

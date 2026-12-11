@@ -517,7 +517,16 @@ fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailu
 fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure> {
     let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
     let scope = store.cache_scope();
-    let pending = outbox::status(&store, account, now(), &|id| is_in_flight(scope, id))
+    // Recovery checks a message left `sending` in the Sent folder over IMAP.
+    // A JMAP or local account's is never checked by it, so it isn't counted
+    // (#1947 self-review): it would keep the sender waking every few minutes
+    // for nothing, as it stays `sending` either way.
+    let checked = matches!(
+        store.account_protocol(account),
+        Ok(Some(mailcrane_store::Protocol::Imap))
+    ) && !store.is_local_account(account).unwrap_or(false);
+    let in_flight = |id| !checked || is_in_flight(scope, id);
+    let pending = outbox::status(&store, account, now(), &in_flight)
         .map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(OutboxStatus {
         remaining: u32::try_from(pending.remaining).unwrap_or(u32::MAX),

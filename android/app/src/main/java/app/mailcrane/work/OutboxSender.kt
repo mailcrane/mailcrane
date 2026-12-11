@@ -9,6 +9,7 @@ import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.OutboxStatus
 import app.mailcrane.core.SyncEngine
+import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.databasePath
 import app.mailcrane.core.outboxAccounts
@@ -46,6 +47,26 @@ internal suspend fun saveSentCopies(
         changed(accountId)
     }
 }
+
+/**
+ * Sends [accountId]'s outbox with [send] through [sends], and has its interrupted sends checked again before the
+ * next pass when this one may have left a message "sending" (#1947 review): the status says some are held, or a store
+ * error stopped the pass (a claimed message whose outcome couldn't be recorded stays "sending").
+ */
+internal suspend fun sendAndCheck(
+    sends: AccountSends,
+    accountId: Long,
+    recover: suspend (Long) -> Unit,
+    send: suspend (Long) -> OutboxStatus,
+): OutboxStatus =
+    sends.send(accountId, recover) {
+        try {
+            send(it).also { status -> if (status.held > 0u) sends.checkAgain(it) }
+        } catch (e: SyncFailure.Failed) {
+            if (e.kind == SyncErrorKind.STORAGE) sends.checkAgain(it)
+            throw e
+        }
+    }
 
 /** What [OutboxSender]'s loop does after a pass. */
 internal enum class AfterPass { SAVE_AND_STOP, SAVE_AND_WAIT, WAIT }
@@ -191,7 +212,8 @@ class OutboxSender
                     val wait =
                         status?.nextAttemptAt?.let { (it * 1_000 - now).coerceIn(MIN_WAIT_MS, MAX_WAIT_MS) }
                             ?: DEFAULT_WAIT_MS
-                    withTimeoutOrNull(wait) { wake.receive() }
+                    // Woken for new mail: once it has gone, its copy is saved too.
+                    if (withTimeoutOrNull(wait) { wake.receive() } != null) savedWhileHeld = false
                 }
             }
 
@@ -236,10 +258,6 @@ class OutboxSender
             internal suspend fun sendAccount(
                 dbPath: String,
                 accountId: Long,
-            ): OutboxStatus =
-                sends.send(accountId, { recover(dbPath, it) }) {
-                    // A message left "sending" is checked again before the next pass (#1947 review).
-                    sendOutbox(dbPath, it).also { status -> if (status.held > 0u) sends.checkAgain(it) }
-                }
+            ): OutboxStatus = sendAndCheck(sends, accountId, { recover(dbPath, it) }) { sendOutbox(dbPath, it) }
         }
     }
