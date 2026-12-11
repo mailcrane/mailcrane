@@ -7,6 +7,9 @@ MAILCRANE_PREPUSH_FORCE=1 pass; a gh that can't be read passes with a note.
 $failed = 0
 function Check([bool] $Ok, [string] $What) { if (-not $Ok) { Write-Host "FAIL: $What" -ForegroundColor Red; $script:failed++ } }
 
+# Run from inside the git hook, the shell has MAILCRANE_PREPUSH_HOOK=1: the check under test would then read
+# stdin in full, as the hook does, and the by-hand cases below would test the hook's path instead.
+Remove-Item Env:MAILCRANE_PREPUSH_HOOK -ErrorAction SilentlyContinue
 $dir = Join-Path ([IO.Path]::GetTempPath()) "prepush-queue-test-$PID"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $url = 'https://github.com/mailcrane/mailcrane/actions/runs/42'
@@ -105,17 +108,45 @@ try {
             Check $ok "prepush.sh as the hook: $($case[2]) (exit $code): $out"
         }
         # #1146: run by hand (no arguments, or a base) with stdin a pipe that stays open, it waits at most 2 s for
-        # refs, then checks the checked-out branch (some-branch, queued here). The writer is `sleep 8`, so the
-        # pipeline itself always ends; the script prints how long it took: about 2 s, where a blocking read
-        # would take the full 8. No process outlives the call, and a hard 60 s limit kills it (no CI hang).
+        # refs, then checks the checked-out branch (some-branch, queued here). Checked by order first, not a tight clock
+        # (#1984): the writer holds the pipe open for up to 60 s by the clock and creates writer-closed just
+        # before it lets go, so a read that waits for EOF can only end after that file exists. The script must
+        # return while it doesn't exist yet. A read with a longer time limit (say `timeout 25`) would still come
+        # first, so the script must also be done within 20 s: about 7 times the 2-3 s it takes here, and nearly
+        # twice the 11 s a loaded CI runner took (process start-up under MSYS). Once the script returns, the
+        # writer stops within a second, so a pass costs seconds. Each run has its own folder, and a hard 120 s
+        # limit kills the lot (no CI hang).
+        $pipeSh = @'
+d=$1; shift
+start=$(date +%s)
+{
+    while [ $(($(date +%s) - start)) -lt 60 ] && [ ! -e "$d/check-done" ]; do sleep 1; done
+    : > "$d/writer-closed"
+} | {
+    sh "$d/check.sh" "$@"
+    code=$?
+    if [ -e "$d/writer-closed" ]; then order=after; else order=before; fi
+    : > "$d/check-done"
+    echo "code=$code order=$order took=$(($(date +%s) - start))"
+}
+'@
+        [IO.File]::WriteAllText("$dir\pipe.sh", ($pipeSh -replace "`r", ''), (New-Object Text.UTF8Encoding $false))
+        $n = 0
         foreach ($args1 in @('', 'origin/main')) {
-            $outFile = Join-Path $dir 'pipe-out.txt'
-            $cmd = "start=`$(date +%s); sleep 8 | { sh '$unix/check.sh' $args1; echo `"code=`$? took=`$((`$(date +%s) - start))`"; }"
-            $p = Start-Process -FilePath $bash -ArgumentList @('-c', "`"$($cmd -replace '"', '\"')`"") -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError (Join-Path $dir 'pipe-err.txt')
-            if (-not $p.WaitForExit(60000)) { & taskkill /T /F /PID $p.Id 2>$null | Out-Null }
+            $n++
+            $runDir = Join-Path $dir "pipe$n"
+            New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+            $outFile = Join-Path $runDir 'out.txt'
+            $errFile = Join-Path $runDir 'err.txt'
+            $pipeArgs = @("`"$unix/pipe.sh`"", "`"$unix/pipe$n`"")
+            if ($args1) { $pipeArgs += $args1 }
+            Copy-Item -LiteralPath "$dir\check.sh" -Destination $runDir
+            $p = Start-Process -FilePath $bash -ArgumentList $pipeArgs -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            if (-not $p.WaitForExit(120000)) { & taskkill /T /F /PID $p.Id 2>$null | Out-Null }
             $out = if (Test-Path -LiteralPath $outFile) { (Get-Content -Raw -LiteralPath $outFile) } else { '' }
-            $took = if ($out -match 'took=(\d+)') { [int]$Matches[1] } else { 99 }
-            Check ($out -match 'code=1' -and $took -le 5 -and $out -match "refused \(rule 130\): some-branch's") "prepush.sh by hand$(if ($args1) { " ($args1)" }) with an open stdin pipe doesn't wait on it (took $took s of the writer's 8): $out"
+            $err = if (Test-Path -LiteralPath $errFile) { (Get-Content -Raw -LiteralPath $errFile) } else { '' }
+            $took = if ($out -match 'took=(\d+)') { [int]$Matches[1] } else { 999 }
+            Check ($out -match 'code=1 order=before' -and $took -le 20 -and $out -match "refused \(rule 130\): some-branch's") "prepush.sh by hand$(if ($args1) { " ($args1)" }) with an open stdin pipe returns before the writer closes it, within 20 s (took $took s; the writer holds it up to 60): $out$(if ($err) { "`nstderr: $err" })"
         }
     } elseif (-not $bash) {
         Write-Host 'prepush.sh check not run: no Git bash here.'
