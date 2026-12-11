@@ -207,3 +207,60 @@ fn scheduled(
     store.set_schedule_mode(id, ScheduleMode::Pending)?;
     Ok(id)
 }
+
+/// #2004 review: passes overlap. One that read its list before another
+/// queued a message again (a hand-over that failed for now) must not end
+/// the look that other pass noted for it: the clear waits until no
+/// scheduled message is left undecided, queued or being handed over.
+#[test]
+fn a_clear_keeps_the_look_while_one_is_left_undecided() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store, "ann@example.org")?;
+    let id = scheduled(&store, a, 1)?;
+    // Being handed over by another pass.
+    assert!(store.claim_scheduled(id, AT)?);
+    store.note_schedule_recheck(a, NOW)?;
+    store.clear_schedule_recheck(a)?;
+    assert_eq!(store.schedule_recheck(a)?, (Some(NOW + 300), 1));
+    // Queued again with its error: still undecided.
+    assert!(store.requeue_hold(id, AT, "network")?);
+    store.clear_schedule_recheck(a)?;
+    assert_eq!(store.schedule_recheck(a)?, (Some(NOW + 300), 1));
+    // Decided: now the look ends.
+    store.decide_schedule_mode(id, AT, ScheduleMode::Device)?;
+    store.clear_schedule_recheck(a)?;
+    assert_eq!(store.schedule_recheck(a)?, (None, 0));
+    Ok(())
+}
+
+/// #2004 review: another account's undecided message keeps nothing.
+#[test]
+fn a_clear_looks_only_at_its_own_account() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store, "ann@example.org")?;
+    let b = account(&store, "bob@example.org")?;
+    scheduled(&store, b, 1)?;
+    store.note_schedule_recheck(a, NOW)?;
+    store.clear_schedule_recheck(a)?;
+    assert_eq!(store.schedule_recheck(a)?, (None, 0));
+    Ok(())
+}
+
+/// #2004 review: the probe worked, so the next failure waits 5 minutes
+/// again; the look already set stays until that pass notes or clears it.
+#[test]
+fn a_reset_starts_the_back_off_again_and_keeps_the_look() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store, "ann@example.org")?;
+    for _ in 0..5 {
+        store.note_schedule_recheck(a, NOW)?;
+    }
+    assert_eq!(store.schedule_recheck(a)?, (Some(NOW + 3_600), 5));
+    store.reset_schedule_recheck_failures(a)?;
+    assert_eq!(store.schedule_recheck(a)?, (Some(NOW + 3_600), 0));
+    assert_eq!(
+        store.note_schedule_recheck(a, NOW + 10)?,
+        Some(NOW + 10 + 300)
+    );
+    Ok(())
+}

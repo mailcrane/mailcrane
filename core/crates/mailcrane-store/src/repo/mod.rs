@@ -38,7 +38,7 @@ pub use jmap::{JmapMailboxesApplied, JmapRow, JmapUpserted, Protocol};
 pub use notify::{NewMail, MAX_DELIVERIES as MAX_NOTICE_DELIVERIES};
 pub use outbox::{
     NewOutboxMessage, OutboxBccCopy, OutboxId, OutboxMessage, OutboxState, SaveSentCopy,
-    ScheduleMode, SentCopy,
+    ScheduleMode, SentCopy, SCHEDULE_RECHECK_MAX_SECS,
 };
 pub use pending_ops::{
     CancelReport, ColourLabel, DroppedOp, HalfDoneMessage, HalfDoneOp, KeptCandidate, KeptRow,

@@ -78,9 +78,13 @@ pub fn reschedule(store: &Store, id: OutboxId, send_at: i64) -> Result<(), Outbo
 /// - Each such undecided try is counted for the account
 ///   ([`Store::note_schedule_recheck`], #1973), so [`super::status`] names
 ///   a look within 5 minutes, then 10, 20, 40 and at most an hour, never
-///   past the message's own time. A pass that decides them clears it. A
-///   signed-out account isn't counted (`status` names no early look for
-///   it). The count is bookkeeping: a failed write is logged, never the
+///   past the message's own time. A pass that decides them clears it,
+///   once none is left undecided by an overlapping pass (#2004 review). A
+///   probe the server answers starts the count again, so a hand-over's
+///   first failure waits 5 minutes after any night of failed probes; a
+///   probe it refuses outright notes no look. A signed-out account isn't
+///   counted (`status` names no early look for it) and its count starts
+///   again. The count is bookkeeping: a failed write is logged, never the
 ///   pass's error.
 /// - A permanent problem gives them to the device, whose send at the time
 ///   reports it.
@@ -169,7 +173,9 @@ pub async fn decide_scheduled_marking<G>(
         store.account_protocol(account)?,
         Some(mailcrane_store::Protocol::Jmap { .. })
     ) {
-        return to_device(store, &undecided);
+        to_device(store, &undecided)?;
+        clear_recheck(store, account);
+        return Ok(());
     }
     // Signed out for sending (#766): no SMTP login until the user signs in
     // again, so they stay undecided. One that comes due meanwhile goes to
@@ -188,6 +194,8 @@ pub async fn decide_scheduled_marking<G>(
         Err(SendError::SignInAgain) => {
             tracing::info!("scheduled messages wait for the user to sign in again");
             crate::account::stored::record_send_sign_out(store, account);
+            // No early look while signed out; signing in starts afresh.
+            reset_failures(store, account);
             return Ok(());
         }
         Err(error) if is_temporary(&error) || error == SendError::Storage => {
@@ -205,14 +213,35 @@ pub async fn decide_scheduled_marking<G>(
                 code = error_code(&error),
                 "scheduled messages go to the device"
             );
-            return to_device(store, &undecided);
+            to_device(store, &undecided)?;
+            clear_recheck(store, account);
+            return Ok(());
         }
     };
     let limit = match mailcrane_smtp::future_release_limit(&config).await {
-        Ok(limit) => limit,
-        // The connection failed or dropped: it may work in a while (#1973).
-        Err(_) => {
-            note_recheck(store, account, now);
+        Ok(limit) => {
+            // The server answered: earlier failures (a night offline) say
+            // nothing about a hand-over now, whose first failure waits 5
+            // minutes again (#2004 review).
+            reset_failures(store, account);
+            limit
+        }
+        Err(error) => {
+            let error = crate::compose::map_smtp(error);
+            if is_temporary(&error) {
+                // The connection failed or dropped: it may work in a while
+                // (#1973).
+                note_recheck(store, account, now);
+            } else {
+                // Refused outright (a 554 greeting): asking again soon would
+                // only wake the app hourly. They stay undecided for the next
+                // pass, and the device sends them at their time (#2004
+                // review).
+                tracing::info!(
+                    code = error_code(&error),
+                    "the server refused the hold check"
+                );
+            }
             return Ok(());
         }
     };
@@ -288,6 +317,7 @@ pub async fn decide_scheduled_marking<G>(
                 );
                 crate::account::stored::record_send_sign_out(store, account);
                 store.requeue_interrupted(message.id, message.not_before)?;
+                // The probe's answer already started the count again.
                 return Ok(());
             }
             // It may work next pass (#1940). Once: a lost reply after DATA
@@ -397,7 +427,22 @@ fn note_recheck(store: &Store, account: AccountId, now: i64) {
     }
 }
 
-/// Ends the account's early look (#1973); best effort, as [`note_recheck`].
+/// Starts the account's back-off again (#2004 review); best effort, as
+/// [`note_recheck`].
+fn reset_failures(store: &Store, account: AccountId) {
+    if let Err(error) = store.reset_schedule_recheck_failures(account) {
+        tracing::warn!(
+            account = account.0,
+            %error,
+            "couldn't reset when to ask the server again"
+        );
+    }
+}
+
+/// Ends the account's early look (#1973) once none of its scheduled
+/// messages is left undecided ([`Store::clear_schedule_recheck`]): a pass
+/// overlapping this one may have queued one again. Best effort, as
+/// [`note_recheck`].
 fn clear_recheck(store: &Store, account: AccountId) {
     if let Err(error) = store.clear_schedule_recheck(account) {
         tracing::warn!(

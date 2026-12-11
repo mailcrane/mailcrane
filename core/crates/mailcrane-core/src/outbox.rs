@@ -595,12 +595,9 @@ fn recheck_at(stored: i64, now: i64) -> i64 {
     if stored <= now {
         now.saturating_add(HOLD_RECHECK_SECS)
     } else {
-        stored.min(now.saturating_add(SCHEDULE_RECHECK_MAX_SECS))
+        stored.min(now.saturating_add(mailcrane_store::SCHEDULE_RECHECK_MAX_SECS))
     }
 }
-
-/// The longest gap between early looks (#1973), as the store's back-off.
-const SCHEDULE_RECHECK_MAX_SECS: i64 = 60 * 60;
 
 /// Sends the account's queued messages that are due by `now`, oldest first.
 pub async fn send_due(

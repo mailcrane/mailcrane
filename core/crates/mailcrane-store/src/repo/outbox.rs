@@ -260,9 +260,11 @@ fn split(text: &str) -> Vec<String> {
 }
 
 /// The first wait before asking the server again about undecided scheduled
-/// messages (#1973), and the longest.
+/// messages (#1973).
 const RECHECK_FIRST_SECS: i64 = 5 * 60;
-const RECHECK_MAX_SECS: i64 = 60 * 60;
+/// The longest wait before asking again (#1973): core's `status` caps a
+/// stored time with it too, for a clock set back.
+pub const SCHEDULE_RECHECK_MAX_SECS: i64 = 60 * 60;
 /// Where the count of undecided tries stops growing: far past the cap, and
 /// never near overflowing.
 const RECHECK_FAILURES_MAX: i64 = 1_000;
@@ -273,7 +275,9 @@ fn schedule_recheck_gap(failures: i64) -> i64 {
     let doublings = u32::try_from(failures.saturating_sub(1).clamp(0, 8)).unwrap_or(8);
     RECHECK_FIRST_SECS
         .checked_shl(doublings)
-        .map_or(RECHECK_MAX_SECS, |gap| gap.min(RECHECK_MAX_SECS))
+        .map_or(SCHEDULE_RECHECK_MAX_SECS, |gap| {
+            gap.min(SCHEDULE_RECHECK_MAX_SECS)
+        })
 }
 
 const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_header, \
@@ -673,11 +677,30 @@ impl Store {
     }
 
     /// The account's scheduled messages are decided (#1973): no early look,
-    /// and the next undecided try starts the back-off again.
+    /// and the next undecided try starts the back-off again. Only once none
+    /// is left undecided, queued or being handed over (#2004 review): passes
+    /// overlap, and one that read its list before another queued a message
+    /// again must not end the look that other pass just noted for it. One
+    /// write, so nothing can be queued between the check and the clear.
     pub fn clear_schedule_recheck(&self, account: AccountId) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE accounts SET schedule_recheck_at = NULL, schedule_recheck_failures = 0 \
-             WHERE id = ?1 AND (schedule_recheck_at IS NOT NULL OR schedule_recheck_failures != 0)",
+             WHERE id = ?1 AND (schedule_recheck_at IS NOT NULL OR schedule_recheck_failures != 0) \
+             AND NOT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 \
+             AND schedule_mode = 'pending' AND state IN ('queued', 'sending'))",
+            params![account.0],
+        )?;
+        Ok(())
+    }
+
+    /// Starts the account's back-off again without ending its early look
+    /// (#2004 review): the server answered (the probe worked), or the
+    /// account is signed out, so earlier failures say nothing about the
+    /// next try. The next undecided try waits 5 minutes again.
+    pub fn reset_schedule_recheck_failures(&self, account: AccountId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE accounts SET schedule_recheck_failures = 0 \
+             WHERE id = ?1 AND schedule_recheck_failures != 0",
             params![account.0],
         )?;
         Ok(())
