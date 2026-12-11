@@ -18,7 +18,9 @@ per category, and with -Apply deletes:
    owner's to clear, even when the pid in it is dead); clean (`git status --porcelain` prints nothing);
    its work is safe elsewhere (its branch's PR is merged or closed at HEAD or past it, or its upstream is
    gone and origin/main or another local branch holds HEAD, or a detached HEAD that a ref holds); idle for
-   -AgentIdleHours (2); and not busy. Anything else is kept, with its reason in the report. If gh fails
+   -AgentIdleHours (2); and not busy. Anything else is kept, with its reason in the report. A sub-agent runs
+   inside its parent session's process, so no process names its worktree: one that only reads, for over
+   -AgentIdleHours, in a clean worktree whose work is safe elsewhere, can lose it (accepted, #1963). If gh fails
    (offline, rate-limited) every agent worktree is kept, "PR state unknown", and the targets are still
    swept. One `gh pr list` per branch per run, never on a timer: disk-watch's hourly dry run passes
    -SkipAgentWorktrees.
@@ -38,7 +40,9 @@ the sweep deletes anything in it) is busy and the rest are swept, and every agen
 sub-agents build into the shared target folders. A Java process (a Gradle daemon) naming no such path
 keeps every agent worktree, which it may hold files in, but no target. A dev-mail server (`cargo xtask
 dev-mail`) and what it runs, apart from rustc, is never unattributed (#1473). Right before each deletion
-the processes are scanned again (at most every 2 s), so a build that starts mid-run keeps its folder.
+the processes are scanned again (at most every 2 s), so a build that starts mid-run keeps its folder. When
+the process table can't be read (WMI failing), every agent worktree is kept, "process table unavailable",
+and the targets fall back to the cargo, rustc and java processes Get-Process lists.
 
 -Apply runs only inside scripts/fleet/heavy.ps1, whose mutex is the one heavy-job queue (docs/fleet.md
 rule 11), so two sweeps never overlap; it refuses outside it (heavy.ps1 sets MAILCRANE_HEAVY=1 for the
@@ -131,7 +135,8 @@ function Measure-Tree([string] $Path, [double] $CapSeconds = 0) {
     while ($stack.Count -gt 0) {
         if ($CapSeconds -gt 0 -and $clock.Elapsed.TotalSeconds -gt $CapSeconds) { $result.complete = $false; break }
         $dir = $stack.Pop()
-        try { $entries = $dir.GetFileSystemInfos() } catch { continue }
+        # A folder that can't be listed was never checked for junctions: the walk isn't complete.
+        try { $entries = $dir.GetFileSystemInfos() } catch { $result.complete = $false; continue }
         foreach ($e in $entries) {
             if (Test-Reparse $e) { $result.reparse = $true; continue }
             if ($e -is [IO.DirectoryInfo]) { $stack.Push($e) } else { $result.bytes += [double]$e.Length }
@@ -246,11 +251,14 @@ function Get-Normal([string] $Path) {
 $script:SegmentPattern = '^([^\\"''\s;,=*?<>|:]+)'
 
 # The top folders under the roots (root\<first segment>) that a command line, executable path or working
-# directory names, wherever the path sits in it: quoted or not, with / or \, \\?\ or 8.3 forms, after
-# --out-dir=, -C incremental=, --emit=...=, /OUT: or @. Case doesn't matter.
+# directory names, wherever the path sits in it: quoted or not, with / or \, \\?\ or 8.3 forms, as a Git
+# Bash or Cygwin path (/c/..., /mnt/c/..., /cygdrive/c/...), after --out-dir=, -C incremental=, --emit=...=,
+# /OUT: or @. Case doesn't matter.
 function Get-NamedTops([string] $Text) {
     if (-not $Text) { return }
-    $t = $Text.Replace('/', '\')
+    # A drive as Git Bash writes it, not inside a longer path or a URL (C:/a/b, http://h/c/ stay as they are).
+    $t = $Text -replace '(?<![\w.:~/\\-])/(?:mnt/|cygdrive/)?([A-Za-z])/', '$1:/'
+    $t = $t.Replace('/', '\')
     $t = $t -replace '\\\\\?\\|\\\?\?\\', ''
     $t = $t -replace '\\{2,}', '\'
     if ($t.Contains('~')) {
@@ -385,6 +393,9 @@ $scanProcesses = (-not $CargoOnly) -or [bool]$ProcessesFile
 $script:scans = 0
 $script:lastScan = $null
 $script:lastTable = $null
+# Set when a scan couldn't read the process table (WMI failing): no process check is possible, so every agent
+# worktree stays (#1963 review). The targets fall back to the cargo, rustc and java processes Get-Process sees.
+$script:procsUnknown = $false
 $namedCache = @{}
 
 function Get-ProcessTable {
@@ -395,6 +406,8 @@ function Get-ProcessTable {
             if (Test-Path -LiteralPath "$ProcessesFile.$k") { $file = "$ProcessesFile.$k" }
         }
         $raw = Get-Content -Raw -LiteralPath $file
+        # For the tests: a scan that couldn't read the table.
+        if ("$raw".Trim() -eq 'unavailable') { $script:procsUnknown = $true; return , @() }
         if (-not "$raw".Trim()) { return , @() }
         $parsed = $raw | ConvertFrom-Json
         return , @($parsed | ForEach-Object { $_ })
@@ -403,8 +416,10 @@ function Get-ProcessTable {
     # second while the sweep holds the heavy slot.
     if ($script:lastScan -and $script:lastScan.Elapsed.TotalSeconds -lt 2) { return , $script:lastTable }
     $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    # Without a process table (WMI failing), every cargo, rustc and java counts as unattributed.
+    # Without a process table (WMI failing), every cargo, rustc and java counts as unattributed, and no agent
+    # worktree is removed this run: a table always lists at least this process.
     if ($procs.Count -eq 0) {
+        $script:procsUnknown = $true
         $procs = @(Get-Process -Name cargo, rustc, java -ErrorAction SilentlyContinue | ForEach-Object {
                 [pscustomobject]@{ ProcessId = $_.Id; ParentProcessId = 0; Name = $_.ProcessName; CommandLine = '' }
             })
@@ -448,7 +463,8 @@ function Get-BusyInfo($Procs) {
 
 # The newest write in a folder's top two levels, and in each cargo profile's .fingerprint (of the folder
 # itself, a target folder, or of its target\, an agent worktree's own).
-function Get-NewestWrite([string] $Top) {
+# The newest write in a folder's top two levels. The sweep's own deletions change these, so it is read once.
+function Get-TopWrite([string] $Top) {
     $newest = [datetime]::MinValue
     foreach ($e in @(Get-ChildItem -LiteralPath $Top -Force -ErrorAction SilentlyContinue)) {
         if ($e.LastWriteTimeUtc -gt $newest) { $newest = $e.LastWriteTimeUtc }
@@ -457,6 +473,13 @@ function Get-NewestWrite([string] $Top) {
             if ($e2.LastWriteTimeUtc -gt $newest) { $newest = $e2.LastWriteTimeUtc }
         }
     }
+    return $newest
+}
+
+# The newest write in each cargo profile's .fingerprint. The sweep never deletes there, so it is read again
+# at each re-scan: a build that starts mid-run shows here.
+function Get-FingerprintWrite([string] $Top) {
+    $newest = [datetime]::MinValue
     $targets = @($Top) + @(Join-Path $Top 'target' | Where-Object { Test-Path -LiteralPath $_ })
     foreach ($t in $targets) {
         foreach ($profile in @(Get-Profiles $t)) {
@@ -474,12 +497,17 @@ function Get-NewestWrite([string] $Top) {
 # never read as a build's writes.
 $writeCache = @{}
 function Get-CachedWrite([string] $Top) {
-    if (-not $writeCache.ContainsKey($Top)) { $writeCache[$Top] = Get-NewestWrite $Top }
-    return $writeCache[$Top]
+    if (-not $writeCache.ContainsKey($Top)) { $writeCache[$Top] = Get-TopWrite $Top }
+    # Fingerprints are read fresh each time: a build that starts after the first read writes there (#1963).
+    $newest = $writeCache[$Top]
+    $fp = Get-FingerprintWrite $Top
+    if ($fp -gt $newest) { $newest = $fp }
+    return $newest
 }
 
 function Get-BusyReason($Info, [string] $Top, [switch] $Agent) {
     if ($Info.tops.ContainsKey($Top)) { return "busy ($($Info.tops[$Top]))" }
+    if ($Agent -and $script:procsUnknown) { return 'process table unavailable (no process check possible)' }
     if ($Agent -and $Info.java) { return "busy (java pid $($Info.java.ProcessId), naming no folder, may hold its files)" }
     # Sub-agents build into the shared target folders, so a cargo naming no folder may be building one.
     if ($Agent -and $Info.cargo) { return "busy ($("$($Info.cargo.Name)" -replace '(?i)\.exe$', '') pid $($Info.cargo.ProcessId), naming no folder, may be building in it)" }
@@ -538,6 +566,7 @@ function Remove-Swept([string] $Category, $Items, [string] $Top) {
         if (-not (Test-SweepPath $full)) { $kept.Add("$full`: outside the roots or behind a junction or symlink, not touched"); continue }
         $m = Measure-Tree $full
         if ($m.reparse) { $kept.Add("$full`: holds a junction or symlink, not followed or deleted"); continue }
+        if (-not $m.complete) { $kept.Add("$full`: a folder in it couldn't be listed, so it wasn't checked for junctions"); continue }
         if (-not $Apply) { Add-Report $Category $m.bytes; continue }
         if ($Apply) {
             try {
@@ -603,7 +632,12 @@ function Get-BranchPrs([string] $Branch) {
     $entry = [pscustomobject]@{ ok = $false; prs = @() }
     Push-Location -LiteralPath $repoDir
     try {
-        $out = @(& $script:GhCmd pr list --state all --head $Branch --json 'number,state,headRefOid' 2>$null | ForEach-Object { "$_" })
+        # A gh that can't be started throws and leaves $LASTEXITCODE from the last git call: it counts as failed.
+        $global:LASTEXITCODE = 1
+        $out = @()
+        try {
+            $out = @(& $script:GhCmd pr list --state all --head $Branch --json 'number,state,headRefOid' 2>$null | ForEach-Object { "$_" })
+        } catch { $global:LASTEXITCODE = 1 }
         if ($LASTEXITCODE -eq 0) {
             try {
                 $parsed = ($out -join "`n") | ConvertFrom-Json -ErrorAction Stop
@@ -660,7 +694,8 @@ function Get-UnsafeReason([string] $Path, [string] $Head, [string] $Branch) {
 function Get-AgentKeepReason([string] $Path) {
     $dotGit = Join-Path $Path '.git'
     if (-not (Test-Path -LiteralPath $dotGit -PathType Leaf)) { return 'not a linked worktree (no .git file)' }
-    $line = "$(Get-Content -LiteralPath $dotGit -TotalCount 1 -ErrorAction SilentlyContinue)"
+    # git writes the gitdir line as UTF-8; 5.1 would read it in the ANSI code page.
+    $line = "$(Get-Content -LiteralPath $dotGit -TotalCount 1 -Encoding UTF8 -ErrorAction SilentlyContinue)"
     if ($line -notmatch '^gitdir:\s*(.+?)\s*$') { return 'not a linked worktree (.git names no gitdir)' }
     $admin = $Matches[1].Replace('/', '\')
     if (-not [IO.Path]::IsPathRooted($admin)) { $admin = Join-Path $Path $admin }
@@ -708,6 +743,8 @@ function Get-AgentKeepReason([string] $Path) {
 $plans = New-Object System.Collections.Generic.List[string]
 $sweepAgents = $agentRoot -and -not $SkipAgentWorktrees -and ((-not $CargoOnly) -or $PSBoundParameters.ContainsKey('AgentWorktreesDir'))
 if ($sweepAgents) {
+    # A run that scans no processes can't tell a busy worktree from an idle one.
+    if (-not $scanProcesses) { $script:procsUnknown = $true }
     $removable = @()
     foreach ($wt in @(Get-ChildItem -LiteralPath $agentRoot -Directory -Filter 'agent-*' -ErrorAction SilentlyContinue)) {
         $path = $wt.FullName.TrimEnd('\')
@@ -728,8 +765,10 @@ if ($sweepAgents) {
     foreach ($path in $removable) {
         $m = Measure-Tree $path 60
         if ($m.reparse) { Add-Kept $path 'holds a junction or symlink, not followed or removed'; continue }
-        $size = if ($m.complete) { Format-GB $m.bytes } else { 'size unknown' }
-        $bytes = if ($m.complete) { $m.bytes } else { 0.0 }
+        # A junction below where the walk got to would never be seen: only a finished walk clears it.
+        if (-not $m.complete) { Add-Kept $path 'junction check unfinished (over 60 s, or a folder that could not be listed)'; continue }
+        $size = Format-GB $m.bytes
+        $bytes = $m.bytes
         if (-not $Apply) {
             Add-Report 'agent worktrees' $bytes
             $plans.Add("would remove $(Get-Label $path) ($size)")
@@ -762,13 +801,13 @@ if (-not $CargoOnly) {
         if ($dir.Name -notmatch '^(\d+)(-|$)') { continue }
         $pr = $Matches[1]
         if (-not $prState.ContainsKey($pr)) {
-            $state = & gh pr view $pr --json state --jq .state 2>$null
+            $state = & $script:GhCmd pr view $pr --json state --jq .state 2>$null
             $prState[$pr] = if ($LASTEXITCODE -eq 0) { "$state".Trim() } else { 'UNKNOWN' }
         }
-        if ($prState[$pr] -in 'MERGED', 'CLOSED') { Remove-Swept 'QA APKs (closed PRs)' $apks }
+        if ($prState[$pr] -in 'MERGED', 'CLOSED') { Remove-Swept 'QA APKs (closed PRs)' $apks $qa }
     }
     if ($mainApks.Count -gt 1) {
-        Remove-Swept 'QA APKs (older main)' @($mainApks | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 1)
+        Remove-Swept 'QA APKs (older main)' @($mainApks | Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 1) $qa
     }
 }
 

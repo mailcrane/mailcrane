@@ -14,8 +14,8 @@ check, so the check no longer depends on anyone remembering it.
   `heavy.ps1 … disk-sweep.ps1 -Apply`, so it waits for the heavy-job slot and never deletes during a
   build, and records the sweep's exit code and last line in the state file. No second sweep starts while
   one is pending (its PID and start time; Windows reuses PIDs). A sweep that didn't run, for example
-  because an idle Gradle daemon is a java process disk-sweep won't delete beside, is reported on the next
-  run with its reason, and another one is started.
+  because heavy.ps1 refused it or its process was lost, is reported on the next run with its reason, and
+  another one is started.
 - Each sweep it runs (-RunSweep) appends one row to .worktrees\disk-sweep-log.csv (#1952): started and
   ended (ISO UTC), trigger (auto when this script started it, else manual), freeBeforeGB, freeAfterGB,
   exit, reclaimedGB (from disk-sweep's total line, empty without one) and reason (the last non-empty

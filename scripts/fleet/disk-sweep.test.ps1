@@ -382,6 +382,14 @@ exit 0
     Assert-Equal 8 (Get-Units (Join-Path $r3.cw 'target-dev1-agent')) 'case 3, gh failing: targets still swept'
     Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
 
+    # gh that can't be started at all (not on PATH) counts as failing too (#1963 review).
+    $env:DISK_SWEEP_GH = Join-Path $r3.base 'no-such-gh.exe'
+    $o = Invoke-Reach $r3 $p3
+    $env:DISK_SWEEP_GH = $fakeGh
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-merged')) 'case 3, gh missing: agent-merged kept'
+    Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-merged: PR state unknown') "case 3, gh missing: the reason (got: $($o.text))"
+    Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
+
     # A dry run lists what it would remove, with its size, and removes nothing.
     $o = Invoke-Reach $r3 $p3 -Dry
     Assert-Equal $true ($o.text -match 'would remove \.claude/worktrees/agent-merged \([\d.,]+ GB\)') "case 3, dry run: agent-merged listed with its size (got: $($o.text))"
@@ -414,6 +422,25 @@ exit 0
         Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw $n)) "case 7: a process started mid-run keeps $n"
     }
     Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-merged: busy \(bash pid 701\)') "case 7: its reason (got: $($o.text))"
+    Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
+
+    # A Git Bash path (/c/Users/...) names the folder too (#1963 review): the fleet's shells use it.
+    $msys = '/' + $r3.cw.Substring(0, 1).ToLower() + ($r3.cw.Substring(2) -replace '\\', '/')
+    $pm = Join-Path $r3.base 'procs-msys.json'
+    Save-Procs $pm @(@{ ProcessId = 702; ParentProcessId = 1; Name = 'bash.exe'; CommandLine = "bash -c 'cd $msys/agent-merged && make; ls /mnt$msys/agent-gone /cygdrive$msys/agent-reachable'" })
+    $o = Invoke-Reach $r3 $pm
+    foreach ($n in 'agent-gone', 'agent-merged', 'agent-reachable') {
+        Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw $n)) "case 7b: a Git Bash, WSL or Cygwin path keeps $n"
+    }
+    Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-merged: busy \(bash pid 702\)') "case 7b: its reason (got: $($o.text))"
+    Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
+
+    # No process table (WMI failing): every agent worktree is kept (#1963 review); the targets are still swept.
+    $pu = Join-Path $r3.base 'procs-unavailable.json'
+    Set-Content -LiteralPath $pu -Value 'unavailable' -Encoding ascii
+    $o = Invoke-Reach $r3 $pu
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-merged')) 'case 7c: no process table keeps agent-merged'
+    Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-merged: process table unavailable') "case 7c: its reason (got: $($o.text))"
     Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
 
     $o = Invoke-Reach $r3 $p3
@@ -490,6 +517,39 @@ exit 0
     Assert-Equal 10 (Get-Units (Join-Path $r7.wt 'target-k')) 'case 7: a build started mid-run keeps target-k'
     Assert-Equal $true ($o.text -match 'kept target-k: busy \(rustc pid 800\)') "case 7: its reason (got: $($o.text))"
     Assert-Equal 8 (Get-Units (Join-Path $r7.wt 'target-l')) 'case 7: target-l still swept'
+
+    # 9. QA APKs get the same busy check (#1963 self-review): an adb naming the older main APK keeps it;
+    #    without it, the older one goes. The report-only sizes read empty fixture folders, not this machine's.
+    $r9 = New-Roots 'case9'
+    $qa9 = Join-Path $r9.wt 'qa-artifacts'
+    foreach ($d in 'main-old', 'main-new') {
+        New-Item -ItemType Directory -Force (Join-Path $qa9 $d) | Out-Null
+        Set-Content -LiteralPath (Join-Path $qa9 "$d\app.apk") -Value ('x' * 1024) -Encoding ascii
+    }
+    (Get-Item -LiteralPath (Join-Path $qa9 'main-old\app.apk')).LastWriteTime = (Get-Date).AddHours(-50)
+    $home9 = Join-Path $r9.base 'home'
+    New-Item -ItemType Directory -Force $home9 | Out-Null
+    $saved9 = @{}
+    foreach ($v in 'USERPROFILE', 'TMP', 'TEMP', 'ANDROID_HOME') { $saved9[$v] = [Environment]::GetEnvironmentVariable($v) }
+    function Invoke-Qa([string] $ProcFile) {
+        foreach ($v in $saved9.Keys) { [Environment]::SetEnvironmentVariable($v, $home9) }
+        try {
+            $out = & powershell -NoProfile -File $sweep -WorktreesDir $r9.wt -SkipAgentWorktrees -Crates 'mailcrane-r' -Targets 'none' -FreeGB 100 -ProcessesFile $ProcFile -HeavyLockFile (Join-Path $r9.base 'none.lock') -Apply *>&1
+        } finally {
+            foreach ($v in $saved9.Keys) { [Environment]::SetEnvironmentVariable($v, $saved9[$v]) }
+        }
+        return (@($out | ForEach-Object { "$_" }) -join "`n")
+    }
+    $p9 = Join-Path $r9.base 'procs.json'
+    Save-Procs $p9 @(@{ ProcessId = 901; ParentProcessId = 1; Name = 'adb.exe'; CommandLine = "adb install -r $qa9\main-old\app.apk" })
+    $t9 = Invoke-Qa $p9
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $qa9 'main-old\app.apk')) "case 9: an adb naming the older main APK keeps it (got: $t9)"
+    Assert-Equal $true ($t9 -match 'kept qa-artifacts: busy \(adb pid 901\)') "case 9: its reason (got: $t9)"
+    $p9b = Join-Path $r9.base 'procs-none.json'
+    Save-Procs $p9b @()
+    $t9 = Invoke-Qa $p9b
+    Assert-Equal $false (Test-Path -LiteralPath (Join-Path $qa9 'main-old\app.apk')) "case 9: with no process naming it, the older main APK goes (got: $t9)"
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $qa9 'main-new\app.apk')) 'case 9: the newest main APK stays'
 } finally {
     Remove-Item Env:MAILCRANE_HEAVY, Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG, Env:DISK_SWEEP_FAKE_GH_FAIL -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
