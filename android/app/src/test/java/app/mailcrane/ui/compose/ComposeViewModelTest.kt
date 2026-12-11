@@ -135,10 +135,14 @@ class ComposeViewModelTest {
             uploadsSoon += accountId
         }
 
+        /** Every save asked for (#1989), with the draft it named, in order. */
+        val saves = mutableListOf<Pair<Long?, ComposeDraft>>()
+
         override suspend fun saveDraft(
             draftId: Long?,
             draft: ComposeDraft,
         ): Long {
+            saves += draftId to draft
             // A draft that's gone can't be saved again, as in the core.
             if (draftId != null && draftId !in drafts) throw DraftFailure.NotFound()
             // Saved with another account, it moves as the core's does (#1254): a new draft, the old one gone.
@@ -989,6 +993,323 @@ class ComposeViewModelTest {
         assertEquals(ComposeResult.Closed, vm.state.value.result)
         assertTrue(core.drafts.isEmpty())
         assertEquals(listOf(1L), core.uploadsSoon)
+    }
+
+    /** A saved draft to reopen (#1986). */
+    private fun plans() =
+        ComposeDraft(
+            1,
+            listOf("bob@example.net"),
+            emptyList(),
+            emptyList(),
+            "Plans",
+            "Body",
+            priority = Priority.NORMAL,
+        )
+
+    /** Closes [vm] and checks it closed with nothing saved or deleted on [core] (#1986). */
+    private fun closesUntouched(
+        vm: ComposeViewModel,
+        core: FakeCore,
+    ) {
+        vm.requestClose()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertTrue("no save: ${core.saves}", core.saves.isEmpty())
+        assertTrue("no delete: ${core.deleted}", core.deleted.isEmpty())
+    }
+
+    @Test
+    fun anUntouchedReplyClosesWithNoDraft() {
+        // #1986: the reply's recipient, subject and quote counted as typed, so closing saved a "Re: …" draft.
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        assertTrue(vm.state.value.hasContent)
+        closesUntouched(vm, core)
+    }
+
+    @Test
+    fun anUntouchedReplyAllOrForwardClosesWithNoDraft() {
+        val core = FakeCore()
+        ComposeViewModel(core, FakeAppSettings()).apply {
+            start(1, ReplyRequest(42, ReplyKind.REPLY_ALL, "Ana wrote:"))
+            closesUntouched(this, core)
+        }
+        val forward = FakeCore().apply { forwarded = { twoFiles } }
+        val vm = forwarding(forward)
+        assertEquals(2, vm.state.value.keptForwarded.size)
+        closesUntouched(vm, forward)
+    }
+
+    @Test
+    fun anUntouchedSignedNewMessageClosesWithNoDraft() {
+        val core = FakeCore().apply { signatures = mapOf(1L to "Ann") }
+        val vm = started(core)
+        assertEquals("\n\n-- \nAnn", vm.state.value.body)
+        closesUntouched(vm, core)
+    }
+
+    @Test
+    fun anUntouchedLinkOrSharedTextClosesWithNoDraftButSharedFilesAreKept() {
+        val core = FakeCore()
+        ComposeViewModel(core, FakeAppSettings()).apply {
+            start(1, prefill = ComposePrefill(to = "bob@example.net", subject = "Hello"))
+            closesUntouched(this, core)
+        }
+        val text = FakeCore().apply { signatures = mapOf(1L to "Ann") }
+        ComposeViewModel(text, FakeAppSettings()).apply {
+            start(1, prefill = ComposePrefill(to = "", body = "Look at this", signature = true))
+            assertEquals("Look at this\n\n-- \nAnn", state.value.body)
+            closesUntouched(this, text)
+        }
+        val files = identityCore()
+        val vm = ComposeViewModel(files, FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "", attachments = shared.attachments))
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        vm.requestClose()
+        assertEquals("the user brought the files", ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(
+            listOf("a.pdf"),
+            files.saves
+                .single()
+                .second.attachments
+                .map { it.filename },
+        )
+    }
+
+    @Test
+    fun aReplyWithOneCharacterTypedIsSavedWithItsQuote() {
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        vm.onBodyChange("k" + vm.state.value.body)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(
+            "k\n\nAna wrote:\n> Noon?\n",
+            core.saves
+                .single()
+                .second.bodyText,
+        )
+    }
+
+    @Test
+    fun aReplyWithARecipientRemovedIsSaved() {
+        // An edit that only takes something away counts.
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY_ALL, "Ana wrote:"))
+        vm.removeRecipient(RecipientField.CC, 0)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(
+            emptyList<String>(),
+            core.saves
+                .single()
+                .second.cc,
+        )
+    }
+
+    @Test
+    fun aReplyTypedIntoAndBackClosesWithNoDraft() {
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        val quote = vm.state.value.body
+        vm.onBodyChange("k$quote")
+        vm.onBodyChange(quote)
+        closesUntouched(vm, core)
+    }
+
+    @Test
+    fun aReplyTypedIntoAutosavedAndTypedBackLeavesNoDraft() {
+        // The autosave made a draft of the edit; with the edit undone, closing keeps nothing of it.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        scheduler.runCurrent()
+        val quote = vm.state.value.body
+        vm.onBodyChange("k$quote")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals(1, core.drafts.size)
+        vm.onBodyChange(quote)
+        vm.requestClose()
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertTrue(core.drafts.isEmpty())
+    }
+
+    @Test
+    fun aWhitespaceTypedIntoAReplyCountsAsAnEdit() {
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        vm.onBodyChange(" " + vm.state.value.body)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+    }
+
+    @Test
+    fun anUnfinishedRecipientCountsAsAnEdit() {
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        vm.onRecipientInput(RecipientField.TO, "ann@")
+        assertTrue(vm.state.value.edited)
+    }
+
+    @Test
+    fun aSignedMessageWhoseFromSwitchedClosesWithNoDraftEvenAfterTheAutosave() {
+        // #1986: a From switch swaps the signature, which is no edit; it also saved after AUTOSAVE_MS.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core =
+            FakeCore(
+                accounts =
+                    listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "ann@example.net", "")),
+            ).apply { signatures = mapOf(1L to "Ann", 2L to "Bea") }
+        val vm = started(core)
+        scheduler.runCurrent()
+        assertEquals("\n\n-- \nAnn", vm.state.value.body)
+        vm.onFromChange(2)
+        scheduler.runCurrent()
+        assertEquals("the signature swapped", "\n\n-- \nBea", vm.state.value.body)
+        assertFalse(vm.state.value.edited)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        vm.requestClose()
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertTrue("no save: ${core.saves}", core.saves.isEmpty())
+    }
+
+    @Test
+    fun aFromSwitchOnANewMessageWithNoSignatureIsNoEdit() {
+        val core =
+            FakeCore(
+                accounts =
+                    listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "ann@example.net", "")),
+            )
+        val vm = started(core)
+        vm.onFromChange(2)
+        assertFalse(vm.state.value.edited)
+        closesUntouched(vm, core)
+    }
+
+    @Test
+    fun aForwardWithAFileRemovedIsSaved() {
+        val core = FakeCore().apply { forwarded = { twoFiles } }
+        val vm = forwarding(core)
+        vm.removeForwarded(0u)
+        vm.requestClose()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(
+            listOf(0u),
+            core.saves
+                .single()
+                .second.forwardExcluded,
+        )
+    }
+
+    @Test
+    fun anUntouchedReopenedDraftIsNeitherSavedNorDeleted() {
+        // Also the path for Undo send and the outbox's Edit, which reopen a draft through DraftRequest.
+        val core = FakeCore()
+        val draft = plans()
+        core.drafts[50] = draft
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        assertEquals("Body", vm.state.value.body)
+        // A rotation keeps what was filled in.
+        vm.start(1, draft = DraftRequest(draftId = 50))
+        closesUntouched(vm, core)
+        assertEquals(draft, core.drafts.getValue(50))
+    }
+
+    @Test
+    fun aReopenedDraftEditedAutosavedAndTypedBackIsPutBack() {
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        core.drafts[50] = plans()
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        scheduler.runCurrent()
+        vm.onBodyChange("Body, more")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertEquals("Body, more", core.drafts.getValue(50).bodyText)
+        vm.onBodyChange("Body")
+        vm.requestClose()
+        scheduler.runCurrent()
+        assertEquals("Body", core.drafts.getValue(50).bodyText)
+        assertTrue(core.deleted.isEmpty())
+    }
+
+    @Test
+    fun aReopenedDraftClearedIsDeleted() {
+        val core = FakeCore()
+        core.drafts[50] = plans()
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        vm.removeRecipient(RecipientField.TO, 0)
+        vm.onSubjectChange("")
+        vm.onBodyChange("")
+        vm.requestClose()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertEquals(listOf(50L), core.deleted)
+    }
+
+    @Test
+    fun discardOnAnUntouchedReplyClosesWithoutAsking() {
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        vm.requestDiscard()
+        assertFalse(vm.state.value.confirmingDiscard)
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+    }
+
+    @Test
+    fun anUntouchedReplyClosedWhileItLoadsLeavesNoDraft() {
+        val core = FakeCore().apply { loadGate = CompletableDeferred() }
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        assertTrue(vm.state.value.loadingContent)
+        vm.requestClose()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        vm.reset()
+        core.loadGate?.complete(Unit)
+        assertTrue(core.saves.isEmpty())
+    }
+
+    @Test
+    fun aClosedReplyThenANewMessageClosesUntouched() {
+        // Rule 123's reset() path: the reply's filled-in content goes with the rest of its state.
+        val core = FakeCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        vm.requestClose()
+        vm.reset()
+        vm.start(1)
+        assertEquals(FilledContent(), vm.state.value.filled)
+        closesUntouched(vm, core)
+    }
+
+    @Test
+    fun theSignatureArrivingAfterTypingKeepsTheTypingAnEdit() {
+        // Tricky input: what was typed before the signature came is not taken as filled in.
+        val core = FakeCore().apply { signatures = mapOf(1L to "Ann") }
+        core.signatureGates[1L] = CompletableDeferred()
+        val vm = started(core)
+        vm.onBodyChange("Hi")
+        core.signatureGates.getValue(1L).complete(Unit)
+        assertTrue(
+            vm.state.value.body
+                .startsWith("Hi"),
+        )
+        assertEquals("\n\n-- \nAnn", vm.state.value.filled.body)
+        assertTrue(vm.state.value.edited)
     }
 
     @Test
