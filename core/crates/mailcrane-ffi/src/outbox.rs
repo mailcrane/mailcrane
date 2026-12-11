@@ -406,6 +406,26 @@ fn purge_deleted(db_path: &str) {
     }
 }
 
+/// Decides who sends the account's scheduled messages whose sender isn't
+/// decided yet (M4-07, #1938): the server holds what it can (RFC 4865
+/// `FUTURERELEASE`), the rest is marked for this device, and a scheduled
+/// message whose time has passed goes to the device and out in this same
+/// pass. Connection trouble leaves them undecided, to ask again next pass.
+/// Its own function so the `Store` is dropped before the due loop opens one
+/// per message.
+async fn decide_scheduled(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    options: &core::SendOptions,
+) -> Result<(), SyncFailure> {
+    let storage = |_| failed(events::SyncErrorKind::Storage);
+    let store = Store::open(db_path).map_err(storage)?;
+    outbox::decide_scheduled(&store, secrets, account, options, now())
+        .await
+        .map_err(storage)
+}
+
 fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {
     let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(store
@@ -459,6 +479,9 @@ pub(crate) async fn send_outbox_with(
     let storage = |_| failed(events::SyncErrorKind::Storage);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     purge_deleted(db_path);
+    // The same order as core's `send_due`: after the OAuth refresh, so the
+    // SMTP sign-in sees a fresh token, and before the due loop.
+    decide_scheduled(db_path, secrets, account, options).await?;
     for id in due_ids(db_path, account)? {
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
