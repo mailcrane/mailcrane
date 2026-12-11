@@ -11,6 +11,9 @@ real is swept: both scripts are fakes.
 - A sweep that didn't run (disk-sweep refused: a java process) is reported on the next run, which starts
   another.
 - 5 GB: the row, the sweep and DISK CRITICAL.
+- The sweep log (#1952): one row per sweep with every column, a reason with a comma and a quote that
+  round-trips through Import-Csv, a `lost` row for a sweep whose process ended without a result, the
+  rename past 5 MB, and a locked file that only warns.
 - pr-sweep prints and flags the row; -NoDisk skips it; -Json without -DiskFreeGB doesn't measure the disk.
 #>
 $failed = 0
@@ -24,7 +27,7 @@ $heavyMode = Join-Path $dir 'heavy-mode.txt'
 # The fake disk-sweep: a dry run's report (each dry run is logged).
 $fakeSweep = Join-Path $dir 'disk-sweep.ps1'
 Set-Content -LiteralPath $fakeSweep -Encoding utf8 -Value @"
-param([switch] `$Apply)
+param([switch] `$Apply, [switch] `$SkipAgentWorktrees)
 if (`$Apply) { 'fake sweep applied'; exit 0 }
 Add-Content -LiteralPath '$dryLog' -Value 'dry'
 'Stale build output (dry run):'
@@ -40,17 +43,24 @@ if ((Test-Path -LiteralPath '$heavyMode') -and (Get-Content -Raw -LiteralPath '$
     'disk-sweep: a build may be writing: java (1234). Run again when it has finished.'
     exit 1
 }
+if ((Test-Path -LiteralPath '$heavyMode') -and (Get-Content -Raw -LiteralPath '$heavyMode').Trim() -eq 'report') {
+    'disk-sweep: Deleted (keeping the 8 newest of each, and anything under 24 h):'
+    '  cargo build/                4.5 GB  (12 items)'
+    '  total                       4.5 GB'
+    'done, "really" now'
+    exit 0
+}
 Start-Sleep -Seconds 6
 'fake sweep applied'
 exit 0
 "@
 $script = Join-Path $PSScriptRoot 'disk-watch.ps1'
 $stateFiles = New-Object System.Collections.Generic.List[string]
-function Invoke-Watch([double] $Free, [string] $State) {
+function Invoke-Watch([double] $Free, [string] $State, [string[]] $More = @()) {
     $stateFiles.Add($State)
     $env:DISK_WATCH_SWEEP = $fakeSweep
     $env:DISK_WATCH_HEAVY = $fakeHeavy
-    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -FreeGB $Free -StateFile $State 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -FreeGB $Free -StateFile $State -CsvFile "$State.csv" @More 2>&1 | ForEach-Object { "$_" }) -join "`n"
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
 }
 function Get-Count([string] $Path) { if (Test-Path -LiteralPath $Path) { @(Get-Content -LiteralPath $Path).Count } else { 0 } }
@@ -85,6 +95,48 @@ try {
     Wait-For { $j = Read-Json $s25; $j -and "$($j.lastExit)" -eq '0' }
     $j = Read-Json $s25
     Check ($j -and "$($j.lastExit)" -eq '0' -and $j.lastLine -match 'fake sweep applied') "the finished sweep's result is recorded: exit $($j.lastExit), '$($j.lastLine)'"
+    Wait-For { Test-Path -LiteralPath "$s25.csv" }
+    $rows = @(Import-Csv -LiteralPath "$s25.csv")
+    Check ($rows.Count -eq 1 -and $rows[0].trigger -eq 'auto' -and $rows[0].exit -eq '0' -and $rows[0].freeBeforeGB -eq '25.0' -and $rows[0].reclaimedGB -eq '' -and $rows[0].reason -eq 'fake sweep applied') "the started sweep logs one auto row: $(($rows | ConvertTo-Json -Compress))"
+
+    # The sweep log (#1952): a sweep run by hand gives one row with every column.
+    'report' | Set-Content -LiteralPath $heavyMode
+    $sLog = Join-Path $dir 'log.json'
+    $r = Invoke-Watch 20 $sLog @('-RunSweep')
+    Check ($r.Code -eq 0) "-RunSweep exits 0 (exit $($r.Code)): $($r.Out)"
+    $rows = @(Import-Csv -LiteralPath "$sLog.csv")
+    $cols = if ($rows.Count) { @($rows[0].PSObject.Properties.Name) -join ',' } else { '' }
+    Check ($cols -eq 'started,ended,trigger,freeBeforeGB,freeAfterGB,exit,reclaimedGB,reason') "the log's columns: $cols"
+    Check ($rows.Count -eq 1 -and $rows[0].trigger -eq 'manual' -and $rows[0].exit -eq '0' -and $rows[0].freeBeforeGB -eq '20.0' -and $rows[0].freeAfterGB -eq '20.0' -and $rows[0].reclaimedGB -eq '4.5') "one manual row with the free space and the reclaimed GB: $(($rows | ConvertTo-Json -Compress))"
+    Check ($rows.Count -eq 1 -and $rows[0].started -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$' -and $rows[0].ended -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') "started and ended are ISO UTC: $($rows[0].started) $($rows[0].ended)"
+    Check ($rows.Count -eq 1 -and $rows[0].reason -ceq 'done, "really" now') "a reason with a comma and a quote round-trips: [$($rows[0].reason)]"
+
+    # Locked by another process: a warning, the same exit, and the state is still recorded.
+    $lock = [IO.File]::Open("$sLog.csv", 'Open', 'ReadWrite', 'None')
+    try { $r = Invoke-Watch 20 $sLog @('-RunSweep') } finally { $lock.Dispose() }
+    Check ($r.Code -eq 0 -and $r.Out -match "couldn't add this sweep's row") "a locked log warns and exits 0 (exit $($r.Code)): $($r.Out)"
+    Check (@(Import-Csv -LiteralPath "$sLog.csv").Count -eq 1) 'a locked log is left as it was'
+    $j = Read-Json $sLog
+    Check ($j -and "$($j.lastExit)" -eq '0') "a locked log doesn't stop the state being recorded: $($j.lastExit)"
+
+    # Past 5 MB the log is renamed to .1.csv, replacing the old one.
+    $big = Join-Path $dir 'big.json'
+    Set-Content -LiteralPath "$big.1.csv" -Value 'old' -Encoding ascii
+    $fs = [IO.File]::Create("$big.csv"); $fs.SetLength(5MB + 1); $fs.Dispose()
+    $r = Invoke-Watch 20 $big @('-RunSweep')
+    Check ((Get-Item -LiteralPath "$big.1.csv").Length -eq 5MB + 1 -and @(Import-Csv -LiteralPath "$big.csv").Count -eq 1) "past 5 MB the log becomes .1.csv and a new one starts: $($r.Out)"
+    Remove-Item -LiteralPath $heavyMode
+
+    # A sweep whose process ended without a result gets one 'lost' row, and the next run reports it.
+    $sLost = Join-Path $dir 'lost.json'
+    $dead = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'exit 0' -WindowStyle Hidden -PassThru
+    $dead.WaitForExit()
+    Set-Content -LiteralPath $sLost -Encoding utf8 -Value ('{"pid":' + $dead.Id + ',"startTicks":1,"started":"2026-11-29T00:00:00Z","freeBeforeGB":"21.0","lastExit":""}')
+    $r = Invoke-Watch 45 $sLost
+    $rows = @(Import-Csv -LiteralPath "$sLost.csv")
+    Check ($rows.Count -eq 1 -and $rows[0].exit -eq 'lost' -and $rows[0].reason -eq 'the sweep process ended without a result' -and $rows[0].started -eq '2026-11-29T00:00:00Z' -and $rows[0].trigger -eq 'auto' -and $rows[0].freeBeforeGB -eq '21.0' -and $rows[0].freeAfterGB -eq '45.0') "a lost sweep gets a 'lost' row: $(($rows | ConvertTo-Json -Compress))"
+    $r = Invoke-Watch 45 $sLost
+    Check (@(Import-Csv -LiteralPath "$sLost.csv").Count -eq 1) 'a lost sweep is logged once'
 
     $reused = Join-Path $dir 'reused.json'
     Set-Content -LiteralPath $reused -Encoding utf8 -Value ('{"pid":' + $PID + ',"startTicks":1,"started":"2026-11-29T00:00:00Z"}')

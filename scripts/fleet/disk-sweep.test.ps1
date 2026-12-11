@@ -112,46 +112,49 @@ try {
     Assert-Equal 8 (Get-Count (Join-Path $build 'mailcrane-w')) 'under 40 GB: units over 2 h beyond the newest 8 go'
 
     # A running dev-mail server isn't a build (#1473): `cargo xtask dev-mail`, the xtask.exe it starts,
-    # the `cargo run --bin dev-mail` that one starts, and the server under it. Other cargo and java
-    # processes, and any rustc (a server still compiling writes to its target), still refuse the sweep.
+    # the `cargo run --bin dev-mail` that one starts, and the server under it. Other cargo processes, and
+    # any rustc (a server still compiling writes to its target), naming no folder are unattributed builds
+    # (#1952): the run goes on, and only a target folder written in the last 15 minutes is kept. The
+    # mailcrane-w units above were just made, so target-seat was written minutes ago.
     $devMail = @(
         @{ ProcessId = 100; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T07:00:00'; CommandLine = '"C:\Users\u\.cargo\bin\cargo.exe" xtask dev-mail --state C:\tmp\dm' }
         @{ ProcessId = 101; ParentProcessId = 100; Name = 'xtask.exe'; CreationDate = '2026-12-04T07:00:01'; CommandLine = 'target\debug\xtask.exe dev-mail --state C:\tmp\dm' }
         @{ ProcessId = 102; ParentProcessId = 101; Name = 'cargo.exe'; CreationDate = '2026-12-04T07:00:02'; CommandLine = 'cargo run --quiet -p mailcrane-testkit --bin dev-mail -- --state C:\tmp\dm' }
 
         @{ ProcessId = 104; ParentProcessId = 102; Name = 'dev-mail.exe'; CreationDate = '2026-12-04T07:00:09'; CommandLine = 'target\debug\dev-mail.exe --state C:\tmp\dm' }
+        @{ ProcessId = 105; ParentProcessId = 104; Name = 'java.exe'; CreationDate = '2026-12-04T07:00:10'; CommandLine = 'java -jar helper.jar' }
         @{ ProcessId = 110; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T07:10:00'; CommandLine = 'cargo run -p mailcrane-testkit --bin dev-mail' }
         @{ ProcessId = 111; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T07:11:00'; CommandLine = 'cargo run --bin=dev-mail -- --state x' }
         @{ ProcessId = 50; ParentProcessId = 4; Name = 'powershell.exe'; CreationDate = '2026-12-04T06:00:00'; CommandLine = 'powershell.exe' }
     )
     $procFile = Join-Path $fixture 'processes.json'
-    function Test-Processes([string] $What, $Procs, [int] $Code, [string] $Pattern) {
+    $unattributed = 'kept target-seat: busy: written \d+ min ago while an unattributed cargo runs'
+    function Test-Processes([string] $What, $Procs, [bool] $Kept) {
         ConvertTo-Json -Depth 3 @($Procs) | Set-Content -LiteralPath $procFile -Encoding utf8
         $out = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-w -Targets none -CargoOnly -Apply -FreeGB 100 -ProcessesFile $procFile *>&1
-        Assert-Equal $Code $LASTEXITCODE "$What (exit)"
-        if ($Pattern) { Assert-Equal $true (($out -join "`n") -match $Pattern) "$What`: output matches '$Pattern' (got: $($out -join ' | '))" }
+        Assert-Equal 0 $LASTEXITCODE "$What (exit)"
+        Assert-Equal $Kept (($out -join "`n") -match $unattributed) "$What`: target-seat kept as recently written (got: $($out -join ' | '))"
     }
-    Test-Processes 'a dev-mail server alone lets the sweep run' $devMail 0 ''
-    Test-Processes 'a dev-mail server still compiling refuses' ($devMail + @(
+    Test-Processes 'a dev-mail server alone (and a java under it) keeps nothing' $devMail $false
+    Test-Processes 'a dev-mail server still compiling is an unattributed build' ($devMail + @(
             @{ ProcessId = 103; ParentProcessId = 102; Name = 'rustc.exe'; CreationDate = '2026-12-04T07:00:03'; CommandLine = 'rustc --crate-name dev_mail' }
-        )) 1 'a build may be writing: rustc \(103\)\.'
+        )) $true
     Test-Processes 'a test of the dev-mail binary is a build' ($devMail + @(
             @{ ProcessId = 120; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T08:00:00'; CommandLine = 'cargo test -p mailcrane-testkit --bin dev-mail' }
-        )) 1 'a build may be writing: cargo \(120\)\.'
+        )) $true
     # A shell whose command line starts dev-mail isn't a server: a build it starts beside it still counts.
     Test-Processes 'a shell that starts dev-mail adopts nothing' ($devMail + @(
             @{ ProcessId = 130; ParentProcessId = 50; Name = 'bash.exe'; CreationDate = '2026-12-04T08:00:00'; CommandLine = 'bash -c "cargo xtask dev-mail & cargo build"' }
             @{ ProcessId = 131; ParentProcessId = 130; Name = 'cargo.exe'; CreationDate = '2026-12-04T08:00:01'; CommandLine = 'cargo build' }
-        )) 1 'a build may be writing: cargo \(131\)\.'
-    Test-Processes 'a build beside dev-mail still refuses' ($devMail + @(
-            @{ ProcessId = 200; ParentProcessId = 50; Name = 'cargo.exe'; CreationDate = '2026-12-04T08:00:00'; CommandLine = 'cargo build -p mailcrane-core' }
-            @{ ProcessId = 201; ParentProcessId = 200; Name = 'rustc.exe'; CreationDate = '2026-12-04T08:00:01'; CommandLine = 'rustc --crate-name mailcrane_core' }
-            @{ ProcessId = 300; ParentProcessId = 9; Name = 'java.exe'; CreationDate = '2026-12-04T05:00:00'; CommandLine = 'java GradleDaemon' }
-        )) 1 'a build may be writing: cargo \(200\), rustc \(201\), java \(300\)\.'
+        )) $true
     # A process id reused after the dev-mail root's parent exited: a build older than the id's owner isn't its child.
-    Test-Processes 'an older process under a reused id still refuses' ($devMail + @(
+    Test-Processes 'an older process under a reused id is a build' ($devMail + @(
             @{ ProcessId = 400; ParentProcessId = 100; Name = 'cargo.exe'; CreationDate = '2026-12-04T06:30:00'; CommandLine = 'cargo test -p mailcrane-imap' }
-        )) 1 'a build may be writing: cargo \(400\)\.'
+        )) $true
+    # A Gradle daemon naming no folder keeps agent worktrees only, never a target (#1952).
+    Test-Processes 'an unattributed java keeps no target' ($devMail + @(
+            @{ ProcessId = 300; ParentProcessId = 9; Name = 'java.exe'; CreationDate = '2026-12-04T05:00:00'; CommandLine = 'java GradleDaemon' }
+        )) $false
 
     # #1673: a live heavy job's target folder is never swept; once its process is gone, it is. The job
     # records sit beside a private lock file; this test's own process stands in for the live job.
@@ -166,15 +169,279 @@ try {
     } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $record
     $out = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-v -Targets none -CargoOnly -Apply -FreeGB 100 -HeavyLockFile $jobLock
     Assert-Equal 10 (Get-Count $liveBuild) "a live heavy job's target folder isn't swept"
-    Assert-Equal $true (($out -join "`n") -match 'kept target-live: a live heavy job uses it, mailbot\.dev1') 'the kept folder is named'
+    Assert-Equal $true (($out -join "`n") -match 'kept target-live: busy \(heavy job of mailbot\.dev1 pid \d+\)') 'the kept folder is named'
     # The same record with a start time that isn't this process's: a dead job (or a reused id), swept.
     [pscustomobject]@{ pid = $PID; pidStart = $meStart - 10000000; seat = 'mailbot.dev1'; dir = 'C:\w'; command = 'cargo clippy'
         target = (Join-Path $fixture 'target-live'); sinceTicks = [DateTime]::UtcNow.Ticks; endedTicks = $null; exit = $null
     } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $record
     & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-v -Targets none -CargoOnly -Apply -FreeGB 100 -HeavyLockFile $jobLock | Out-Null
     Assert-Equal 8 (Get-Count $liveBuild) "a dead job's target folder is swept as usual"
+    # --- #1952: both roots, a busy set per folder, sub-agent worktrees ------------------------------------
+    # Each case has its own pair of roots (wt = .worktrees, cw = .claude\worktrees), so the folders a run
+    # sees are only the case's. Every expected kept or removed folder is listed here from the rules.
+    function New-Roots([string] $Name) {
+        $base = Join-Path $fixture $Name
+        foreach ($d in 'wt', 'cw', 'admin') { New-Item -ItemType Directory -Force (Join-Path $base $d) | Out-Null }
+        return [pscustomobject]@{ wt = Join-Path $base 'wt'; cw = Join-Path $base 'cw'; admin = Join-Path $base 'admin'; base = $base }
+    }
+    # A target folder with 10 units of mailcrane-r, all 100 h old, and every folder in it dated 2 days back
+    # (New-Item dates the parents now, which would read as a fresh write).
+    function New-Target([string] $Dir) {
+        $b = Join-Path $Dir 'debug\build\mailcrane-r'
+        for ($i = 0; $i -lt 10; $i++) { New-Unit (Join-Path $b ("{0:x16}" -f (700 + $i))) 100 }
+        $old = (Get-Date).AddHours(-48)
+        foreach ($d in @(Get-Item -LiteralPath $Dir) + @(Get-ChildItem -LiteralPath (Join-Path $Dir 'debug') -Recurse -Directory -Force) + @(Get-Item -LiteralPath (Join-Path $Dir 'debug'))) {
+            if ($d.FullName -notmatch '\\[0-9a-f]{16}$') { $d.LastWriteTime = $old }
+        }
+    }
+    function Get-Units([string] $Dir) { Get-Count (Join-Path $Dir 'debug\build\mailcrane-r') }
+    function Save-Procs([string] $Path, $Procs) { ConvertTo-Json -Depth 3 -InputObject @($Procs) | Set-Content -LiteralPath $Path -Encoding utf8 }
+    function Invoke-Reach($R, [string] $ProcFile, [switch] $Dry) {
+        $a = @('-NoProfile', '-File', $sweep, '-WorktreesDir', $R.wt, '-AgentWorktreesDir', $R.cw, '-Crates', 'mailcrane-r', '-Targets', 'none', '-CargoOnly', '-FreeGB', '100', '-ProcessesFile', $ProcFile, '-HeavyLockFile', (Join-Path $R.base 'none.lock'))
+        if (-not $Dry) { $a += '-Apply' }
+        $out = & powershell @a *>&1
+        return [pscustomobject]@{ code = $LASTEXITCODE; text = (@($out | ForEach-Object { "$_" }) -join "`n") }
+    }
+
+    # 1. A rustc naming target-a (any form) keeps it; target-b is swept (before: the whole run stopped).
+    #    Forward slashes and other case for target-c under .claude\worktrees, \\?\ for target-d, a build
+    #    script's own exe for target-e.
+    $r1 = New-Roots 'case1'
+    foreach ($t in 'target-a', 'target-b') { New-Target (Join-Path $r1.wt $t) }
+    foreach ($t in 'target-c', 'target-d', 'target-e', 'target-f') { New-Target (Join-Path $r1.cw $t) }
+    $p1 = Join-Path $r1.base 'procs.json'
+    Save-Procs $p1 @(
+        @{ ProcessId = 501; ParentProcessId = 1; Name = 'rustc.exe'; CommandLine = "rustc --crate-name x --out-dir $($r1.wt)\target-a\debug\deps -C opt-level=0" }
+        @{ ProcessId = 502; ParentProcessId = 1; Name = 'rustc.exe'; CommandLine = 'rustc "-C" "incremental=' + ($r1.cw.ToUpper() -replace '\\', '/') + '/target-c/debug/incremental"' }
+        @{ ProcessId = 503; ParentProcessId = 1; Name = 'link.exe'; CommandLine = "link.exe `"/OUT:\\?\$($r1.cw)\target-d\debug\deps\x.exe`"" }
+        @{ ProcessId = 504; ParentProcessId = 1; Name = 'build-script-build.exe'; CommandLine = 'build-script-build'; ExecutablePath = "$($r1.cw)\target-e\debug\build\ring-0123456789abcdef\build-script-build.exe" }
+    )
+    $o = Invoke-Reach $r1 $p1
+    Assert-Equal 0 $o.code 'case 1: the run goes on beside a build (exit)'
+    Assert-Equal 10 (Get-Units (Join-Path $r1.wt 'target-a')) 'case 1: target-a, named by rustc --out-dir, kept'
+    Assert-Equal $true ($o.text -match 'kept target-a: busy \(rustc pid 501\)') "case 1: target-a's reason (got: $($o.text))"
+    Assert-Equal 8 (Get-Units (Join-Path $r1.wt 'target-b')) 'case 1: target-b swept'
+    Assert-Equal 10 (Get-Units (Join-Path $r1.cw 'target-c')) 'case 1: target-c, named with / and other case, kept'
+    Assert-Equal 10 (Get-Units (Join-Path $r1.cw 'target-d')) 'case 1: target-d, named as \\?\ in /OUT:, kept'
+    Assert-Equal 10 (Get-Units (Join-Path $r1.cw 'target-e')) "case 1: target-e, a build script's exe, kept"
+    Assert-Equal 8 (Get-Units (Join-Path $r1.cw 'target-f')) 'case 1: target-f under .claude\worktrees swept'
+    Assert-Equal $true ($o.text -match 'agent cargo build/\s+[\d.,]+ GB\s+\(2 items\)') "case 1: .claude\worktrees targets have their own heading (got: $($o.text))"
+    Assert-Equal $true ($o.text -match '(?m)^  cargo build/\s+[\d.,]+ GB\s+\(2 items\)') 'case 1: .worktrees targets under theirs'
+    # 5. The total line keeps its format: '  {0,-24} {1,10}' (disk-watch parses it).
+    Assert-Equal $true ($o.text -cmatch '(?m)^  total {20}(?=.{10}\r?$) *[\d.,]+ GB\r?$') "case 5: the total line's format (got: $($o.text))"
+
+    # 2. A cargo naming no path: a target written 5 minutes ago is kept, one written 2 days ago swept.
+    $r2 = New-Roots 'case2'
+    foreach ($t in 'target-new', 'target-old') { New-Target (Join-Path $r2.wt $t) }
+    $lockFile = Join-Path $r2.wt 'target-new\debug\.cargo-lock'
+    Set-Content -LiteralPath $lockFile -Value '' -Encoding ascii
+    (Get-Item -LiteralPath $lockFile).LastWriteTime = (Get-Date).AddMinutes(-5)
+    (Get-Item -LiteralPath (Join-Path $r2.wt 'target-new\debug')).LastWriteTime = (Get-Date).AddHours(-48)
+    $p2 = Join-Path $r2.base 'procs.json'
+    Save-Procs $p2 @(@{ ProcessId = 600; ParentProcessId = 1; Name = 'cargo.exe'; CommandLine = 'cargo test -p mailcrane-core' })
+    $o = Invoke-Reach $r2 $p2
+    Assert-Equal 10 (Get-Units (Join-Path $r2.wt 'target-new')) 'case 2: written 5 min ago beside an unattributed cargo: kept'
+    Assert-Equal $true ($o.text -match 'kept target-new: busy: written [5-6] min ago while an unattributed cargo runs') "case 2: its reason (got: $($o.text))"
+    Assert-Equal 8 (Get-Units (Join-Path $r2.wt 'target-old')) 'case 2: written 2 days ago: swept'
+
+    # 3. Sub-agent worktrees, with stand-ins for git and gh that answer from a world file and log each call.
+    $r3 = New-Roots 'case3'
+    New-Target (Join-Path $r3.cw 'target-dev1-agent')
+    $world = Join-Path $r3.base 'world.json'
+    $gitLog = Join-Path $r3.base 'git.log'
+    $fakeGit = Join-Path $r3.base 'git.ps1'
+    $fakeGh = Join-Path $r3.base 'gh.ps1'
+    Set-Content -LiteralPath $fakeGit -Encoding utf8 -Value @'
+$world = Get-Content -Raw -LiteralPath $env:DISK_SWEEP_FAKE | ConvertFrom-Json
+Add-Content -LiteralPath $env:DISK_SWEEP_FAKE_LOG -Value ('git ' + ($args -join '|')) -Encoding utf8
+# git status would refresh (rewrite) the index, which the idle check reads, unless optional locks are off.
+if ($env:GIT_OPTIONAL_LOCKS -ne '0') { Add-Content -LiteralPath $env:DISK_SWEEP_FAKE_LOG -Value 'optional locks on' -Encoding utf8 }
+$a = @($args)
+$dir = ''
+if ($a[0] -eq '-C') { $dir = $a[1]; $a = @($a[2..($a.Count - 1)]) }
+$w = $world.wt.(Split-Path -Leaf $dir)
+switch ($a[0]) {
+    'status' { foreach ($l in @($w.status)) { if ($l) { $l } }; exit 0 }
+    'rev-parse' { $w.head; exit 0 }
+    'symbolic-ref' { if ($w.branch) { $w.branch; exit 0 }; exit 1 }
+    'merge-base' { if ($a[2] -eq $a[3] -or @($world.ancestors) -contains "$($a[2]) $($a[3])") { exit 0 }; exit 1 }
+    'for-each-ref' { "$($w.track)"; exit 0 }
+    'branch' { foreach ($l in @($w.contains)) { if ($l) { $l } }; exit 0 }
+    'worktree' {
+        if ($a[1] -eq 'remove') {
+            if ($a -contains '--force' -or $a -contains '-f') { 'fatal: --force is never expected'; exit 3 }
+            Remove-Item -LiteralPath $a[-1] -Recurse -Force
+        }
+        exit 0
+    }
+}
+exit 0
+'@
+    Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
+Add-Content -LiteralPath $env:DISK_SWEEP_FAKE_LOG -Value ('gh ' + ($args -join '|')) -Encoding utf8
+if ($env:DISK_SWEEP_FAKE_GH_FAIL) { [Console]::Error.WriteLine('HTTP 403: API rate limit exceeded'); exit 1 }
+$world = Get-Content -Raw -LiteralPath $env:DISK_SWEEP_FAKE | ConvertFrom-Json
+$branch = $args[[array]::IndexOf($args, '--head') + 1]
+$json = $world.prs.$branch
+if ($json) { $json } else { '[]' }
+exit 0
+'@
+    # name, idle hours, locked reason, state (status lines, head, branch, upstream track, refs holding HEAD).
+    function New-AgentWorktree([string] $Name, [double] $IdleHours, [string] $Locked) {
+        $wt = Join-Path $r3.cw $Name
+        $adm = Join-Path $r3.admin $Name
+        New-Item -ItemType Directory -Force $wt, (Join-Path $adm 'logs') | Out-Null
+        Set-Content -LiteralPath (Join-Path $wt 'file.txt') -Value ('x' * 1024) -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $wt '.git') -Value "gitdir: $($adm -replace '\\', '/')" -Encoding ascii
+        foreach ($f in 'HEAD', 'index', 'logs\HEAD') {
+            $p = Join-Path $adm $f
+            Set-Content -LiteralPath $p -Value 'x' -Encoding ascii
+            (Get-Item -LiteralPath $p).LastWriteTime = (Get-Date).AddHours(-$IdleHours)
+        }
+        if ($Locked) { Set-Content -LiteralPath (Join-Path $adm 'locked') -Value $Locked -Encoding ascii }
+    }
+    New-AgentWorktree 'agent-locked' 3 'claude agent agent-locked (pid 999999)'
+    New-AgentWorktree 'agent-dirty' 3
+    New-AgentWorktree 'agent-merged' 3
+    New-AgentWorktree 'agent-open' 3
+    New-AgentWorktree 'agent-young' 1
+    New-AgentWorktree 'agent-detached' 3
+    New-AgentWorktree 'agent-after' 3
+    New-AgentWorktree 'agent-gone' 3
+    New-AgentWorktree 'agent-reachable' 3
+    New-Item -ItemType Directory -Force (Join-Path $r3.cw 'agent-stale') | Out-Null
+    Set-Content -LiteralPath (Join-Path $r3.cw 'agent-stale\.git') -Value "gitdir: $($r3.admin)\agent-missing" -Encoding ascii
+    $merged = "feat/merged-$([char]0xFC)"
+    $worldData = [ordered]@{
+        wt = [ordered]@{
+            'agent-locked' = @{ head = 'a0'; branch = 'locked-br' }
+            'agent-dirty' = @{ status = @(' M src/a.rs', '?? b.txt'); head = 'a1'; branch = 'dirty-br' }
+            'agent-merged' = @{ head = 'a2'; branch = $merged }
+            'agent-open' = @{ head = 'a3'; branch = 'open-br' }
+            'agent-young' = @{ head = 'a4'; branch = 'young-br' }
+            'agent-detached' = @{ head = 'a5' }
+            'agent-after' = @{ head = 'a6'; branch = 'after-br' }
+            'agent-gone' = @{ head = 'a7'; branch = 'gone-br'; track = '[gone]' }
+            'agent-reachable' = @{ head = 'a8'; contains = @('refs/heads/1234-other') }
+        }
+        prs = [ordered]@{
+            $merged = '[{"number":11,"state":"MERGED","headRefOid":"a2"}]'
+            'open-br' = '[{"number":12,"state":"OPEN","headRefOid":"a3"}]'
+            'young-br' = '[{"number":13,"state":"MERGED","headRefOid":"a4"}]'
+            'after-br' = '[{"number":14,"state":"MERGED","headRefOid":"a6-old"}]'
+        }
+        ancestors = @('a7 origin/main')
+    }
+    $worldData | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $world -Encoding utf8
+    $env:DISK_SWEEP_GIT = $fakeGit
+    $env:DISK_SWEEP_GH = $fakeGh
+    $env:DISK_SWEEP_FAKE = $world
+    $env:DISK_SWEEP_FAKE_LOG = $gitLog
+    $p3 = Join-Path $r3.base 'procs.json'
+    Save-Procs $p3 @()
+    $all = 'agent-locked', 'agent-dirty', 'agent-merged', 'agent-open', 'agent-young', 'agent-detached', 'agent-after', 'agent-gone', 'agent-reachable', 'agent-stale'
+
+    # gh failing: every agent worktree kept, "PR state unknown"; the targets are still swept.
+    $env:DISK_SWEEP_FAKE_GH_FAIL = '1'
+    $o = Invoke-Reach $r3 $p3
+    Remove-Item Env:DISK_SWEEP_FAKE_GH_FAIL
+    foreach ($n in $all) { Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw $n)) "case 3, gh failing: $n kept" }
+    Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-gone: PR state unknown') "case 3, gh failing: the reason (got: $($o.text))"
+    Assert-Equal 8 (Get-Units (Join-Path $r3.cw 'target-dev1-agent')) 'case 3, gh failing: targets still swept'
+    Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
+
+    # A dry run lists what it would remove, with its size, and removes nothing.
+    $o = Invoke-Reach $r3 $p3 -Dry
+    Assert-Equal $true ($o.text -match 'would remove \.claude/worktrees/agent-merged \([\d.,]+ GB\)') "case 3, dry run: agent-merged listed with its size (got: $($o.text))"
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-merged')) 'case 3, dry run: nothing removed'
+    Assert-Equal 1 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -like "gh *--head|$merged|*" }).Count 'case 3: one gh call per branch, the name as one argument'
+    Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
+
+    # A java naming no folder keeps every agent worktree.
+    $pj = Join-Path $r3.base 'procs-java.json'
+    Save-Procs $pj @(@{ ProcessId = 700; ParentProcessId = 1; Name = 'java.exe'; CommandLine = 'java -cp C:\g\gradle.jar GradleDaemon' })
+    $o = Invoke-Reach $r3 $pj
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-merged')) 'case 3: an unattributed java keeps agent-merged'
+    Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-merged: busy \(java pid 700') "case 3: the java's reason (got: $($o.text))"
+
+    # 7 (agent): a process naming agent-merged that starts after the decision keeps it.
+    $p7a = Join-Path $r3.base 'procs7.json'
+    Save-Procs $p7a @()
+    $cwSlash = $r3.cw -replace '\\', '/'
+    Save-Procs "$p7a.2" @(@{ ProcessId = 701; ParentProcessId = 1; Name = 'bash.exe'; CommandLine = "bash -c 'make -C $cwSlash/agent-gone; make -C $cwSlash/agent-merged; make -C $cwSlash/agent-reachable'" })
+    # target-dev1-agent already has 8 units, so no target deletion takes scan 2 first.
+    $o = Invoke-Reach $r3 $p7a
+    foreach ($n in 'agent-gone', 'agent-merged', 'agent-reachable') {
+        Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw $n)) "case 7: a process started mid-run keeps $n"
+    }
+    Assert-Equal $true ($o.text -match 'kept \.claude/worktrees/agent-merged: busy \(bash pid 701\)') "case 7: its reason (got: $($o.text))"
+    Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
+
+    $o = Invoke-Reach $r3 $p3
+    Assert-Equal 0 $o.code 'case 3: exit'
+    $expectGone = 'agent-merged', 'agent-gone', 'agent-reachable'
+    foreach ($n in $all) {
+        Assert-Equal ($n -notin $expectGone) (Test-Path -LiteralPath (Join-Path $r3.cw $n)) "case 3: $n $(if ($n -in $expectGone) { 'removed' } else { 'kept' })"
+    }
+    $reasons = [ordered]@{
+        'agent-locked' = 'locked: claude agent agent-locked \(pid 999999\), pid 999999 not running'
+        'agent-dirty' = 'dirty \(2 files\)'
+        'agent-open' = 'PR #12 is open'
+        'agent-young' = 'active 1\.0 h ago'
+        'agent-detached' = 'unreachable commits'
+        'agent-after' = "commits after PR #14's head"
+        'agent-stale' = 'stale: its admin dir is missing'
+    }
+    foreach ($n in $reasons.Keys) {
+        Assert-Equal $true ($o.text -match ("kept \.claude/worktrees/$n`: " + $reasons[$n])) "case 3: $n's reason"
+    }
+    $removes = @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -match '\|worktree\|remove\|' })
+    Assert-Equal 3 $removes.Count "case 3: three git worktree remove calls (log: $($removes -join ' / '))"
+    Assert-Equal 0 @($removes | Where-Object { $_ -match '\|--force|\|-f(\||$)' }).Count 'case 3: never --force'
+    Assert-Equal 1 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -match '\|worktree\|prune\|--dry-run' }).Count 'case 3: the stale worktree gets a prune --dry-run report, never a prune'
+    Assert-Equal 0 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -match '\|branch\|-[dD]\|' }).Count 'case 3: no branch is deleted'
+    Assert-Equal 0 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -eq 'optional locks on' }).Count "case 3: git runs without optional locks, so the sweep's own git status never reads as activity"
+    Remove-Item Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG
+
+    # 4. A junction inside a target pointing outside the roots: not followed, not deleted.
+    $r4 = New-Roots 'case4'
+    New-Target (Join-Path $r4.wt 'target-j')
+    $outside = Join-Path $r4.base 'outside'
+    New-Item -ItemType Directory -Force $outside | Out-Null
+    Set-Content -LiteralPath (Join-Path $outside 'precious.txt') -Value 'keep' -Encoding ascii
+    $oldest = Join-Path $r4.wt ('target-j\debug\build\mailcrane-r\{0:x16}' -f 700)
+    New-Item -ItemType Junction -Path (Join-Path $oldest 'link') -Target $outside | Out-Null
+    (Get-Item -LiteralPath (Join-Path $oldest 'output')).LastWriteTime = (Get-Date).AddHours(-200)
+    (Get-Item -LiteralPath $oldest).LastWriteTime = (Get-Date).AddHours(-200)
+    $p4 = Join-Path $r4.base 'procs.json'
+    Save-Procs $p4 @()
+    $o = Invoke-Reach $r4 $p4
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $outside 'precious.txt')) 'case 4: the junction target is untouched'
+    Assert-Equal $true (Test-Path -LiteralPath $oldest) 'case 4: the unit holding a junction is not deleted'
+    Assert-Equal $true ($o.text -match 'holds a junction or symlink') "case 4: reported (got: $($o.text))"
+    Assert-Equal 9 (Get-Units (Join-Path $r4.wt 'target-j')) 'case 4: the other stale unit is swept'
+
+    # 6. A dev-mail server and a java under it block nothing: its targets are swept, nothing is kept.
+    $r6 = New-Roots 'case6'
+    New-Target (Join-Path $r6.wt 'target-m')
+    $p6 = Join-Path $r6.base 'procs.json'
+    Save-Procs $p6 $devMail
+    $o = Invoke-Reach $r6 $p6
+    Assert-Equal 8 (Get-Units (Join-Path $r6.wt 'target-m')) 'case 6: dev-mail (and its java) block no target'
+    Assert-Equal $false ($o.text -match 'kept') "case 6: nothing kept (got: $($o.text))"
+
+    # 7. A build that starts between decision and delete (the second scan names target-k): kept.
+    $r7 = New-Roots 'case7'
+    foreach ($t in 'target-k', 'target-l') { New-Target (Join-Path $r7.wt $t) }
+    $p7 = Join-Path $r7.base 'procs.json'
+    Save-Procs $p7 @()
+    Save-Procs "$p7.2" @(@{ ProcessId = 800; ParentProcessId = 1; Name = 'rustc.exe'; CommandLine = "rustc --out-dir=$($r7.wt)\target-k\debug\deps" })
+    $o = Invoke-Reach $r7 $p7
+    Assert-Equal 10 (Get-Units (Join-Path $r7.wt 'target-k')) 'case 7: a build started mid-run keeps target-k'
+    Assert-Equal $true ($o.text -match 'kept target-k: busy \(rustc pid 800\)') "case 7: its reason (got: $($o.text))"
+    Assert-Equal 8 (Get-Units (Join-Path $r7.wt 'target-l')) 'case 7: target-l still swept'
 } finally {
-    Remove-Item Env:MAILCRANE_HEAVY -ErrorAction SilentlyContinue
+    Remove-Item Env:MAILCRANE_HEAVY, Env:DISK_SWEEP_GIT, Env:DISK_SWEEP_GH, Env:DISK_SWEEP_FAKE, Env:DISK_SWEEP_FAKE_LOG, Env:DISK_SWEEP_FAKE_GH_FAIL -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
 }
 
