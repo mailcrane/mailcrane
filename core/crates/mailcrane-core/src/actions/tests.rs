@@ -904,6 +904,46 @@ async fn a_half_done_move_is_finished_by_message_id_after_a_renumber() {
     );
 }
 
+/// #1924: after a renumber the half-done move looks for its original by
+/// Message-ID and gets an ESEARCH it can't read. Whether the original is
+/// still there is unknown, so the message is not taken as finished: the
+/// op is handled as for a refused search, nothing is expunged, and the user
+/// hears the move wasn't finished. Before the fix the empty answer counted
+/// the move done, silently, with the original still in the inbox.
+#[tokio::test]
+async fn a_half_done_move_with_no_search_answer_is_kept() {
+    let imap = fake(&[Quirk::NoMove], &[]).await;
+    imap.mailbox()
+        .replace_folder("INBOX", (1..=3).map(with_id).collect())
+        .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let id = half_done_archive(&imap, &s, &events).await;
+    imap.mailbox().set_uidvalidity(2);
+    imap.mailbox()
+        .replace_folder("INBOX", [3, 1, 2].into_iter().map(with_id).collect())
+        .await;
+    let unreadable = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .quirk(Quirk::NoMove)
+        .quirk(Quirk::EsearchUnreadable)
+        .start()
+        .await
+        .expect("starts");
+
+    let report = replay_now(&unreadable, &s, &events, NOW + 60).await;
+
+    assert_eq!((report.done, report.failed), (0, 1), "not counted done");
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 2, 3], "untouched");
+    assert!(events.all().contains(&CoreEvent::ActionFailed {
+        account_id: s.account,
+        action: ActionKind::Move,
+        message_ids: vec![id],
+        reason: SyncErrorKind::FolderResetUnfinished,
+    }));
+}
+
 #[tokio::test]
 async fn a_half_done_move_that_cant_be_told_apart_is_reported_unfinished() {
     // #541: two messages share the Message-ID after the reset, so neither

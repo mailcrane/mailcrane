@@ -1703,6 +1703,8 @@ mod search_names_tests;
 #[cfg(test)]
 mod servers_changed_tests;
 #[cfg(test)]
+mod snooze_device_tests;
+#[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
 mod tests;

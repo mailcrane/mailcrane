@@ -11,7 +11,7 @@
 //! itself), that folder is synced on the same session, so the copy's row is
 //! stored and an open Sent list is told (#1417).
 
-use mailcrane_imap::{AppendFlags, ImapError, ServerQuirk, Session};
+use mailcrane_imap::{AppendFlags, ImapError, SearchAnswer, ServerQuirk, Session};
 use mailcrane_store::{
     AccountId, FolderId, FolderRole, OutboxMessage, SaveSentCopy, SentCopy, Store,
 };
@@ -236,9 +236,22 @@ async fn save_one(
     folder: &str,
     message: &OutboxMessage,
 ) -> Result<(), mailcrane_imap::ChangeError> {
-    let existing = session
+    let existing = match session
         .uid_search_message_id(&message.message_id_header)
-        .await?;
+        .await?
+    {
+        SearchAnswer::Hits(uids) => uids,
+        // No answer the server had to send (#1924): append anyway. A second
+        // Sent copy is only clutter; a missing one loses the user's record
+        // of what was sent. The Message-ID is never logged.
+        SearchAnswer::Unknown => {
+            tracing::warn!(
+                outbox = message.id.0,
+                "the Sent copy search got no answer: appending anyway"
+            );
+            Vec::new()
+        }
+    };
     if existing.is_empty() {
         session
             .append(folder, AppendFlags::Seen, &message.raw)

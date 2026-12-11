@@ -571,10 +571,21 @@ async fn strip_original_keywords(
     if !info.custom_keywords {
         return Ok(());
     }
-    for uid in session.uid_search_message_id(&s.message_id_header).await? {
+    for uid in search_message_id(session, &s.message_id_header).await? {
         strip_keywords(session, uid).await?;
     }
     Ok(())
+}
+
+/// The UIDs with Message-ID `id` in the selected folder. No answer the
+/// server had to send is a transient refusal, so the step is tried again
+/// later and nothing is moved, flagged or rolled back on a guess (#1924).
+async fn search_message_id(session: &mut Session, id: &str) -> Result<Vec<u32>, ChangeError> {
+    session
+        .uid_search_message_id(id)
+        .await?
+        .hits()
+        .ok_or(ChangeError::Refused { transient: true })
 }
 
 /// Removes every snooze keyword from `uid` in the selected folder.
@@ -779,7 +790,7 @@ fn copy_is_ours(s: &Snooze) -> bool {
 /// message's Message-ID, at or above the UIDNEXT recorded before the COPY.
 /// An older message with the same Message-ID is never included.
 async fn find_copies(session: &mut Session, s: &Snooze) -> Result<Vec<u32>, ChangeError> {
-    let found = session.uid_search_message_id(&s.message_id_header).await?;
+    let found = search_message_id(session, &s.message_id_header).await?;
     // The server named the copy (COPYUID, #450): that one, and nothing a
     // search could also match. Only while that UID still carries this
     // Message-ID: a folder renumbered since (a new UIDVALIDITY) may have
@@ -973,7 +984,7 @@ async fn back_in_destination(
     }
     let dest = wake_destination(store, s)?;
     session.select(&dest.details.remote_name).await?;
-    let found = session.uid_search_message_id(&s.message_id_header).await?;
+    let found = search_message_id(session, &s.message_id_header).await?;
     Ok(!live_uids(session, found).await?.is_empty())
 }
 
@@ -1069,7 +1080,7 @@ async fn snooze_one(
         // Only live copies: a woken original left flagged \Deleted is no
         // message to snooze, and must not hide the live one (#459).
         None => {
-            let found = session.uid_search_message_id(&s.message_id_header).await?;
+            let found = search_message_id(session, &s.message_id_header).await?;
             newest(s, live_uids(session, found).await?)
         }
     };
@@ -1165,7 +1176,7 @@ async fn wake_one(
     session.select(&snoozed.details.remote_name).await?;
     // Only live copies: an original a server kept flagged \Deleted is no
     // message to move (#459).
-    let found = session.uid_search_message_id(&s.message_id_header).await?;
+    let found = search_message_id(session, &s.message_id_header).await?;
     let live = live_uids(session, found.clone()).await?;
     // Originals this install flagged \Deleted (its move got past the COPY)
     // that are still there: a sync stopped by the guard right after

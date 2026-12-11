@@ -3,7 +3,7 @@
 // Lets clippy's test allowances (clippy.toml) cover the helpers too.
 #![cfg(test)]
 
-use mailcrane_imap::{AppendFlags, ImapConfig, ImapSecurity, Secret, Session};
+use mailcrane_imap::{AppendFlags, ImapConfig, ImapSecurity, SearchAnswer, Secret, Session};
 use mailcrane_testkit::{FakeImap, Quirk};
 use std::time::Duration;
 
@@ -60,12 +60,13 @@ async fn append_stores_the_exact_bytes_with_flags_and_reports_the_uid() {
             .uid_search_message_id("d1@example.org")
             .await
             .expect("search");
-        assert_eq!(found, [stored[0].uid]);
-        assert!(s
-            .uid_search_message_id("nope@example.org")
-            .await
-            .expect("search")
-            .is_empty());
+        assert_eq!(found, SearchAnswer::Hits(vec![stored[0].uid]));
+        assert_eq!(
+            s.uid_search_message_id("nope@example.org")
+                .await
+                .expect("search"),
+            SearchAnswer::Hits(Vec::new())
+        );
         s.logout().await;
     }
 }

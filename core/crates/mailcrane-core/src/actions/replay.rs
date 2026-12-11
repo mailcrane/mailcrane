@@ -324,7 +324,14 @@ pub(crate) async fn finish_half_done(
                 continue;
             };
             let uids = match session.uid_search_message_id_in(header, flagged).await {
-                Ok(uids) => uids,
+                Ok(mailcrane_imap::SearchAnswer::Hits(uids)) => uids,
+                // No answer the server had to send: whether the message is
+                // there is unknown, so the op is kept, as for a refused
+                // search (#1924).
+                Ok(mailcrane_imap::SearchAnswer::Unknown) => {
+                    unfinished = true;
+                    continue;
+                }
                 Err(e) if e.is_transient() => return Err(e),
                 Err(_) => {
                     unfinished = true;

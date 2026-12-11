@@ -579,9 +579,14 @@ async fn upload_one(
         .map_err(store_error)?
         .into_iter()
         .collect();
+    // No answer the server had to send (#1924): which copies are there is
+    // unknown, so the upload waits and is tried again; a guess could leave a
+    // foreign copy behind or make a conflict draft by mistake.
     let before: BTreeSet<u32> = session
         .uid_search_message_id(&draft.message_id_header)
         .await?
+        .hits()
+        .ok_or(ChangeError::Refused { transient: true })?
         .into_iter()
         .filter(|uid| !others.contains(uid))
         .collect();
@@ -634,9 +639,12 @@ async fn upload_one(
     let new_uid = match appended {
         Some(uid) => Some(uid),
         // Without UIDPLUS: the new copy is the one that wasn't there before.
+        // No answer is no new UID, as an empty one is (#1924).
         None => session
             .uid_search_message_id(&draft.message_id_header)
             .await?
+            .hits()
+            .unwrap_or_default()
             .into_iter()
             .filter(|uid| !before.contains(uid) && !others.contains(uid))
             .max(),

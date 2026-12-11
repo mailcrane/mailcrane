@@ -15,7 +15,7 @@ use crate::session::{expect_ok, Session};
 pub const SEARCH_WINDOW: u32 = 4096;
 
 /// The most `UID SEARCH` windows one round of a UID scan sends when `SELECT`
-/// gave no usable message count (#1506); [`Session::uid_search_newest`] makes
+/// gave no usable message count (#1506); [`Session::uid_search_newest_scan`] makes
 /// up to four rounds, so a sparse or hostile UID space can't cost unbounded
 /// round trips.
 pub const MAX_UID_WINDOWS: u32 = 256;
@@ -34,12 +34,19 @@ pub struct UidScan {
     /// first UID of the range it didn't reach (an upward scan: the lowest
     /// unscanned; a downward one: the highest unscanned).
     pub next: Option<u32>,
-    /// Whether a window's answer held neither `* SEARCH` nor this
-    /// command's `* ESEARCH`, which the server must send even when nothing
-    /// matched (RFC 9051 §6.4.4), or a UID scan stopped at its round cap
-    /// with UIDs below it unscanned: what that range holds is unknown, so a
-    /// caller must not read a UID missing from `uids` as gone (#1753).
+    /// Whether the scan stopped at a window whose answer is
+    /// [`SearchAnswer::Unknown`](crate::SearchAnswer::Unknown) (#1923), or a UID scan stopped at its round
+    /// cap with UIDs below it unscanned (#1922 review). The scan stops at
+    /// the first unknown window, so `uids` holds only what lies before it
+    /// in scan order (an upward scan's `next` is that window's bottom):
+    /// what lies past it is unknown, so a caller must not read a UID
+    /// missing from `uids` as gone, nor move past the gap (#1753).
     pub unanswered: bool,
+    /// Whether `unanswered` is set only because a UID scan stopped at its
+    /// round cap: every window it asked was answered, so finding nothing
+    /// there is a real "nothing found", not a server that didn't answer
+    /// (#1923 review).
+    pub capped: bool,
 }
 
 /// What `SELECT` told us about a folder (RFC 9051 §6.3.2).
@@ -356,24 +363,13 @@ impl Session {
     /// round and at most four rounds, while fewer than `want` are found
     /// (RFC 9051 §6.4.4; #1506). Callers pass the highest UID that
     /// can exist (`UIDNEXT` - 1) as `high`.
-    pub async fn uid_search_newest(
-        &mut self,
-        exists: u32,
-        low: u32,
-        high: u32,
-        keys: &[SearchKey],
-        want: usize,
-    ) -> Result<Vec<u32>, ImapError> {
-        Ok(self
-            .uid_search_newest_scan(exists, low, high, keys, want)
-            .await?
-            .uids)
-    }
-
-    /// [`Session::uid_search_newest`], saying in [`UidScan::unanswered`]
-    /// whether a window got no answer, for a caller that takes a UID it
-    /// didn't find as expunged (#1753). `next` is always `None`; a UID scan
-    /// stopped at its round cap sets `unanswered`.
+    ///
+    /// [`UidScan::unanswered`] says whether the scan stopped at a window
+    /// with no answer it could read (#1753, #1923): then `uids` holds only
+    /// what is above that window, and a caller must not take a UID it
+    /// didn't find as expunged, nor store anything that moves past the gap.
+    /// `next` is always `None`; a UID scan stopped at its round cap sets
+    /// `unanswered` and [`UidScan::capped`].
     pub async fn uid_search_newest_scan(
         &mut self,
         exists: u32,
@@ -389,6 +385,7 @@ impl Session {
             return Ok(UidScan { next: None, ..scan });
         }
         let mut unanswered = scan.unanswered;
+        let mut capped = false;
         // A UID scan cut at the window cap goes on below where it stopped, a
         // few more rounds, while it has found fewer than wanted, so a gap of
         // millions of UIDs doesn't hide what's below it for good (#1506
@@ -397,13 +394,15 @@ impl Session {
         let mut next = scan.next;
         let mut rounds = 1;
         while let Some(top) = next {
-            if found.len() >= want {
+            // Past an unknown window nothing is read (#1923).
+            if found.len() >= want || unanswered {
                 break;
             }
             if rounds >= MAX_UID_ROUNDS {
                 tracing::warn!(rounds, "stopped the UID scan at the round cap");
                 // The UIDs below `top` weren't scanned (#1922 review).
                 unanswered = true;
+                capped = true;
                 break;
             }
             let more = self
@@ -418,10 +417,11 @@ impl Session {
             uids: found,
             next: None,
             unanswered,
+            capped,
         })
     }
 
-    /// One pass of [`Session::uid_search_newest`], saying where a UID scan
+    /// One pass of [`Session::uid_search_newest_scan`], saying where a UID scan
     /// was cut short by [`MAX_UID_WINDOWS`].
     async fn uid_search_newest_once(
         &mut self,
@@ -444,7 +444,6 @@ impl Session {
         let mut vanished = CountedRanges::default();
         let mut top = exists;
         let mut first = true;
-        let mut unanswered = false;
         loop {
             let bottom = top.saturating_sub(SEARCH_WINDOW.saturating_sub(1)).max(1);
             let set = if first {
@@ -463,9 +462,22 @@ impl Session {
             expect_ok(&done)?;
 
             // `* SEARCH`, or `* ESEARCH` from an IMAP4rev2 server (#1753).
-            let hits = done.search_hits();
-            unanswered |= hits.is_none();
-            let mut window: Vec<u32> = hits.unwrap_or_default();
+            // With no keys the window lists every message in `bottom:top`,
+            // which all exist (RFC 9051 §2.3.1.2), so it can't be empty: no
+            // answer is unknown even from an IMAP4rev1 server (#1923). The
+            // scan stops there: what is below it is unknown.
+            let Some(mut window) = done
+                .search_answer(self.capabilities(), keys.is_empty())
+                .hits()
+            else {
+                found.sort_unstable_by(|a, b| b.cmp(a));
+                return Ok(UidScan {
+                    uids: found,
+                    next: None,
+                    unanswered: true,
+                    capped: false,
+                });
+            };
             for untagged in &done.untagged {
                 match untagged {
                     // RFC 9051 §7.4.1: the count only drops through
@@ -496,7 +508,8 @@ impl Session {
                         return Ok(UidScan {
                             uids: found,
                             next: None,
-                            unanswered,
+                            unanswered: false,
+                            capped: false,
                         });
                     }
                 }
@@ -516,11 +529,12 @@ impl Session {
         Ok(UidScan {
             uids: found,
             next: None,
-            unanswered,
+            unanswered: false,
+            capped: false,
         })
     }
 
-    /// The scan of [`Session::uid_search_newest`] by UID, for a folder whose
+    /// The scan of [`Session::uid_search_newest_scan`] by UID, for a folder whose
     /// message count is 0 or unknown (#1506).
     async fn uid_search_by_uid(
         &mut self,
@@ -532,7 +546,6 @@ impl Session {
         let mut found: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
         let mut top = high;
-        let mut unanswered = false;
         for _ in 0..MAX_UID_WINDOWS {
             let bottom = top.saturating_sub(SEARCH_WINDOW.saturating_sub(1)).max(low);
             let set = format!("{bottom}:{top}");
@@ -545,9 +558,17 @@ impl Session {
             crate::append::push_search_keys(&mut args, keys);
             let done = self.run_command("UID", &args).await?;
             expect_ok(&done)?;
-            let hits = done.search_hits();
-            unanswered |= hits.is_none();
-            let mut window: Vec<u32> = hits.unwrap_or_default();
+            // A UID window may hold no mail, so only the shared rule makes
+            // no answer unknown; the scan stops there (#1923).
+            let Some(mut window) = done.search_answer(self.capabilities(), false).hits() else {
+                found.sort_unstable_by(|a, b| b.cmp(a));
+                return Ok(UidScan {
+                    uids: found,
+                    next: None,
+                    unanswered: true,
+                    capped: false,
+                });
+            };
             window.sort_unstable_by(|a, b| b.cmp(a));
             for uid in window {
                 // A server may answer outside the range we asked for.
@@ -557,7 +578,8 @@ impl Session {
                         return Ok(UidScan {
                             uids: found,
                             next: None,
-                            unanswered,
+                            unanswered: false,
+                            capped: false,
                         });
                     }
                 }
@@ -567,7 +589,8 @@ impl Session {
                 return Ok(UidScan {
                     uids: found,
                     next: None,
-                    unanswered,
+                    unanswered: false,
+                    capped: false,
                 });
             }
             top = bottom.saturating_sub(1);
@@ -576,7 +599,8 @@ impl Session {
         Ok(UidScan {
             uids: found,
             next: Some(top),
-            unanswered,
+            unanswered: false,
+            capped: false,
         })
     }
 
@@ -592,7 +616,6 @@ impl Session {
             return Ok(UidScan::default());
         }
         let mut bottom = low;
-        let mut unanswered = false;
         for _ in 0..MAX_UID_WINDOWS {
             let top = bottom
                 .saturating_add(SEARCH_WINDOW.saturating_sub(1))
@@ -601,10 +624,17 @@ impl Session {
             let args = [Arg::Raw("SEARCH"), Arg::Raw("UID"), Arg::Built(&set)];
             let done = self.run_command("UID", &args).await?;
             expect_ok(&done)?;
-            let hits = done.search_hits();
-            unanswered |= hits.is_none();
+            // An unknown window stops the scan; everything below it was
+            // read, so a caller resumes at its bottom (#1923).
+            let Some(hits) = done.search_answer(self.capabilities(), false).hits() else {
+                return Ok(UidScan {
+                    uids: found,
+                    next: Some(bottom),
+                    unanswered: true,
+                    capped: false,
+                });
+            };
             let mut window: Vec<u32> = hits
-                .unwrap_or_default()
                 .into_iter()
                 // A server may answer outside the range we asked for.
                 .filter(|uid| (bottom..=top).contains(uid))
@@ -616,7 +646,8 @@ impl Session {
                 return Ok(UidScan {
                     uids: found,
                     next: None,
-                    unanswered,
+                    unanswered: false,
+                    capped: false,
                 });
             }
             bottom = top.saturating_add(1);
@@ -628,7 +659,8 @@ impl Session {
         Ok(UidScan {
             uids: found,
             next: Some(bottom),
-            unanswered,
+            unanswered: false,
+            capped: false,
         })
     }
 

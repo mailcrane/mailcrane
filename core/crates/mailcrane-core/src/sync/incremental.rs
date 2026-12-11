@@ -801,10 +801,19 @@ impl FolderSyncer<'_> {
             return Ok((0, None));
         }
         if info.exists_known {
-            let mut uids = self
+            let scan = self
                 .session
-                .uid_search_newest(info.exists, start, top, &[], usize::MAX)
+                .uid_search_newest_scan(info.exists, start, top, &[], usize::MAX)
                 .await?;
+            // A window with no answer: what it holds is unknown. The UIDs
+            // found are above it, and storing them would move the next
+            // sync's start past it for good, so nothing is fetched and the
+            // stored `UIDNEXT` stays: the next sync asks again (#1923).
+            if scan.unanswered {
+                tracing::warn!(folder = folder.0, "new-mail search got no answer");
+                return Err(SyncError::SearchUnanswered);
+            }
+            let mut uids = scan.uids;
             // Oldest first, so an interrupted fetch leaves no gap below the
             // highest stored UID, which is where the next sync starts.
             uids.reverse();
@@ -812,7 +821,15 @@ impl FolderSyncer<'_> {
         }
         // No count: scan upward from the first unread UID, so a scan cut at
         // the window cap leaves the unscanned part above what is stored.
+        // One stopped at a window with no answer resumes at that window's
+        // bottom the same way (windows below it answered empty are
+        // progress too); stopped at the first window, no progress was made,
+        // so the sync fails and is tried again (#1923).
         let scan = self.session.uid_scan_up(start, top).await?;
+        if scan.unanswered && scan.next.is_none_or(|next| next <= start) {
+            tracing::warn!(folder = folder.0, "new-mail search got no answer");
+            return Err(SyncError::SearchUnanswered);
+        }
         Ok((self.fetch_batches(folder, &scan.uids).await?, scan.next))
     }
 
