@@ -472,6 +472,11 @@ function Start-DevMail {
         Write-Output "emu: dev-mail is already running (pid $($st.pid), started by $($st.seat)). Ports: $Ports."
         exit 0
     }
+    # A keeper killed from outside leaves its direct run listening (no heavy.ps1 watchdog to stop it): stop it first.
+    if ($st -and $st.mode -eq 'direct') {
+        foreach ($id in @(Get-DirectRunIds $st)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+        $null = Wait-PortClosed 10
+    }
     if (Test-PortOpen) { Exit-Refused "port $port is in use (another seat's dev-mail?). Nothing was started." }
     $token = [guid]::NewGuid().ToString('N')
     $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { Split-Path -Leaf (Get-Location) }

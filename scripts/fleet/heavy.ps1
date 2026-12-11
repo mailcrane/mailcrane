@@ -1128,13 +1128,13 @@ try {
             # Each is recorded as soon as it's held, so a wait for slot 2 is visible.
             while (-not $have1) {
                 # A request behind a priority run waits in short slices, so one that arrives meanwhile is seen.
-                if (-not $priority -and -not $isSweep -and (Test-YieldToPriority)) {
+                if (-not $isSweep -and (Test-YieldToPriority)) {
                     if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy 'a priority request' }
                     Start-Sleep -Milliseconds 1000
                     continue
                 }
                 $have1 = Wait-Mutex $mutex1 $(if ($priority) { $mutexPoll } else { [Math]::Min($mutexPoll, 1) })
-                if ($have1 -and -not $priority -and -not $isSweep -and (Test-YieldToPriority)) { $mutex1.ReleaseMutex(); $have1 = $false; continue }
+                if ($have1 -and -not $isSweep -and (Test-YieldToPriority)) { $mutex1.ReleaseMutex(); $have1 = $false; continue }
                 if ($have1) { Write-Records; break }
                 if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holders) }
                 $line = Get-WaitLine
