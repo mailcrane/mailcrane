@@ -90,6 +90,17 @@ class UndoSendOffersTest {
         }
     }
 
+    /** #263: a calendar invite's answer names itself on the snackbar, not "Sending". */
+    @Test
+    fun anInviteAnswersUndoSaysWhichAnswer() {
+        compose.runOnIdle { undoable = PendingSend(9, 10, 0, text = "Accepted: Team sync", inviteMessageId = 42) }
+        frame()
+        compose.runOnIdle { assertEquals("Accepted: Team sync", showing) }
+        compose.runOnIdle { snackbar.currentSnackbarData!!.performAction() }
+        frame()
+        compose.runOnIdle { assertEquals(listOf(9L), undone) }
+    }
+
     @Test
     fun aSecondSendReplacesTheFirstsUndoWhichThenJustGoes() {
         compose.runOnIdle { undoable = first }

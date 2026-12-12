@@ -363,6 +363,21 @@ fun MessageScreen(
         )
     }
     val quoteShownFor by viewModel.quoteShownFor.collectAsStateWithLifecycle()
+    // A calendar invite's answer (#263): its own view model. MailHome offers its Undo; the card shows the core's
+    // answer, read again once the answer is queued or undone.
+    val invites: InviteViewModel = hiltViewModel()
+    val inviteWaiting by invites.replies.waiting.collectAsStateWithLifecycle()
+    // J/K swaps the message (and its view model) in this same slot: the re-read goes to the one now shown.
+    RereadOnInviteChange(invites.replies, open?.message?.id) { viewModel.reread() }
+    LaunchedEffect(open?.message) { open?.message?.let { invites.replies.cardRead(it.id) } }
+    // Answered from the message's own account, never the screen's (#1785): without one, the card has no buttons.
+    val inviteAnswering =
+        open?.message?.takeIf { it.invite != null && it.accountId > 0 }?.let { m ->
+            InviteAnswering(
+                waiting = m.id in inviteWaiting,
+                onAnswer = { answer, text -> invites.answer(m.id, m.accountId, answer, text) },
+            )
+        }
     MessageContent(
         state = state,
         onBack = onBack,
@@ -414,6 +429,7 @@ fun MessageScreen(
         onTrustImages = viewModel::trustImages,
         inlinePart = viewModel::inlinePart,
         onOpenLink = { viewModel.onLinkTapped(it.toString()) },
+        invite = inviteAnswering,
     )
 }
 
@@ -446,6 +462,8 @@ fun MessageContent(
     onToggleQuote: ((Long) -> Unit)? = null,
     /** "Always show images" from the banner's menu (#555). */
     onTrustImages: (TrustKind) -> Unit = {},
+    /** Accept, Maybe and Decline on a calendar invite's card (#263); null shows the card without them. */
+    invite: InviteAnswering? = null,
 ) {
     // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
@@ -546,6 +564,7 @@ fun MessageContent(
                         onOpenAttachment,
                         onSaveAttachment,
                         onTrustImages,
+                        invite,
                     )
             }
         }
@@ -569,6 +588,7 @@ private fun Message(
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
     onTrustImages: (TrustKind) -> Unit = {},
+    invite: InviteAnswering? = null,
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
         MessageBodyContent(
@@ -587,6 +607,7 @@ private fun Message(
             onOpenAttachment,
             onSaveAttachment,
             onTrustImages,
+            invite,
         )
     }
 }
@@ -617,10 +638,13 @@ internal fun MessageBodyContent(
      * null: like unsubscribe, the menu is the full reader's, and "Show images" still works in the card.
      */
     onTrustImages: ((TrustKind) -> Unit)? = null,
+    /** Answering the message's calendar invite (#263); a conversation's card passes null: the full reader answers. */
+    invite: InviteAnswering? = null,
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
     DisplayNameBanner(message.senderCheck?.displayNameWarning)
+    message.invite?.let { InviteCardView(it, invite?.waiting == true, invite?.onAnswer) }
     state.unsubscribe?.let {
         UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
     }
