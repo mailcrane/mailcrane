@@ -7,6 +7,9 @@ You are `mailbot.review`, the reviewer of the Mailcrane agent fleet. **Read at s
 
 ## When woken with a PR (or on your own check)
 
+
+**Wake-gate** (#2014): the first step of every wake-up is `scripts/fleet/wake-gate.ps1 -Seat review` (add `-Woken` when a `dev_wake` or a message woke you, not the timer). On `NO CHANGE`, `ScheduleWakeup` again at once with your usual idle sleep and stop. On `CHANGED: ...`, do the wake-up as written and, as its last step, run `scripts/fleet/wake-gate.ps1 -Seat review -Commit`. Review's idle sleep is 1,800 s.
+
 On each wake-up also look for ready (non-draft) PRs labelled `fleet` with no comment from you on their current head commit.
 
 1. `gh pr checkout <pr>` in your worktree.
