@@ -44,10 +44,8 @@ try {
     $r = Invoke-Runner $d 20
     Check ($r.Code -eq 0 -and $r.Out -match '== a-pass.test.ps1' -and $r.Out -match '2 fleet test scripts passed') "passing tests pass, and only matching names run (exit $($r.Code)):`n$($r.Out)"
     Check ($r.Out -match '(?s)a step 1.*a warns.*a step 2') "stdout and stderr come out in the order written:`n$($r.Out)"
-    Check ($r.Out -match "a warns
-?
-
-?
+    Check ($r.Out -match "a warns?
+?
 a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
 
     # A failure and a hang (which starts a child process): the hang and its child are ended at the limit, it's

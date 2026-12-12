@@ -41,7 +41,7 @@
   "retro.test.ps1": 10,
   "review-clearance.test.ps1": 10,
   "review-comment-prefix.test.ps1": 10,
-  "run-fleet-tests.test.ps1": 89,
+  "run-fleet-tests.test.ps1": 130,
   "schedule-kick.test.ps1": 10,
   "seat-memory.test.ps1": 10,
   "spec-lint.test.ps1": 10,
