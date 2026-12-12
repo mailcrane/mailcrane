@@ -251,7 +251,9 @@ try {
         $o.Trim()
     }
     $envFileCases = {
-        $cases = @(,
+        $cases = @(
+            @('plain line', "SYNAPSE_KEY_MAILCRANE=file-key-1`n", 'file-key-1'),
+            @('single quotes', "SYNAPSE_KEY_MAILCRANE='file-key-3'", 'file-key-3'),
             @('CRLF, BOM, comment, blank, export, double quotes', "$([char]0xFEFF)# c`r`n`r`nOTHER=x`r`nexport SYNAPSE_KEY_MAILCRANE = `"file-key-2`"`r`n", 'file-key-2')
         )
         foreach ($c in $cases) {
@@ -262,7 +264,7 @@ try {
         }
         $out = Invoke-EnvFileGate "SYNAPSE_KEY_MAILCRANE=file-key-4`n" 'env-key-5'
         Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match 'env-key-5 /api/tasks' -and "$(Get-Content -Raw $keyLog)" -notmatch 'file-key-4') 'an environment value wins over the file'
-        foreach ($c in @(,@('.env without the key', "OTHER=1`n"))) {
+        foreach ($c in @(@('.env without the key', "OTHER=1`n"), @('an empty value', "SYNAPSE_KEY_MAILCRANE=`n"), @('an empty quoted value', "SYNAPSE_KEY_MAILCRANE=''`r`n"))) {
             $out = Invoke-EnvFileGate $c[1] $null
             Check ($out -match 'bus unreadable') "$($c[0]) is bus unreadable (got '$out')"
             Check (-not (Test-Path $keyLog)) "$($c[0]): no key is sent"
