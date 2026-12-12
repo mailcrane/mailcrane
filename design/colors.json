@@ -13,6 +13,10 @@
     "outlineVariant": "#D5DBEA",
     "error": "#C62828",
     "success": "#157A4C",
+    "successContainer": "#E1F3E8",
+    "onSuccessContainer": "#0B5132",
+    "warningContainer": "#FFF1DC",
+    "onWarningContainer": "#7A3B00",
     "labels": [
       "#C62828",
       "#B45309",
@@ -32,6 +36,10 @@
     "outlineVariant": "#2A3350",
     "error": "#F28B82",
     "success": "#3DBE83",
+    "successContainer": "#10372A",
+    "onSuccessContainer": "#B7EBCF",
+    "warningContainer": "#3D2A0C",
+    "onWarningContainer": "#FFDCA8",
     "labels": [
       "#F28B82",
       "#FDBA74",
