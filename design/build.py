@@ -227,6 +227,9 @@ ICONS = {
                  ("M12 15.25a1.1 1.1 0 1 1 0 2.2a1.1 1.1 0 1 1 0-2.2z", F)],
     "label":    ["M3.5 3.5h8l9 9-8 8-9-9z", ("M8 6.9a1.1 1.1 0 1 1 0 2.2a1.1 1.1 0 1 1 0-2.2z", F)],
     "important": ["M4 6.5h11.5l4.5 5.5-4.5 5.5H4l4.5-5.5z"],
+    # An exclamation mark: the sender's High priority, on list rows and the reader's header (#264). Bare, so it
+    # isn't mistaken for "error" (in a circle) or "spam" (in an octagon).
+    "priority_high": ["M12 4.5v10", ("M12 18a1.4 1.4 0 1 1 0 2.8a1.4 1.4 0 1 1 0-2.8z", F)],
     "folder":   ["M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"],
     "filter":   ["M4 5h16l-6 7.5V19l-4-2v-4.5z"],
     "snooze":   ["M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18z", "M12 7.5V12l3 2"],

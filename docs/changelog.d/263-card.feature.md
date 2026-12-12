@@ -1,0 +1,1 @@
+A calendar invite now shows a card at the top of the message: the title, the time in your time zone (and as the invite gave it when that differs), the place and the organiser, with Accept, Maybe and Decline buttons that send your answer with Undo send. A cancelled event says so, and Add to calendar hands the event to your calendar app.

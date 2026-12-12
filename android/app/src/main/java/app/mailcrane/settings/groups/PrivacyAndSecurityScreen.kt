@@ -1,16 +1,24 @@
 package app.mailcrane.settings.groups
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import app.mailcrane.R
+import app.mailcrane.settings.OpeningRow
 import app.mailcrane.settings.SectionHeading
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SwitchRow
 
-/** Privacy and security (#774): links, hiding content outside the app, and App lock. */
+/**
+ * Privacy and security (#774): links, the senders whose pictures load without asking (#2024, a page through
+ * [onOpen]), hiding content outside the app, and App lock.
+ */
 @Composable
 internal fun PrivacyAndSecurityScreen(
     s: GroupSettings,
     sections: GroupSections,
+    onOpen: (SettingsScreenId) -> Unit,
     onBack: () -> Unit,
 ) {
     GroupScaffold(SettingsScreenId.PrivacyAndSecurity.title, onBack) {
@@ -34,6 +42,13 @@ internal fun PrivacyAndSecurityScreen(
         }
         // Its own heading, not under App lock's (#394, #873 review).
         SectionHeading(R.string.settings_privacy_header)
+        // Every account's list, each kept apart (#2024): the page is a view over them, not an app-wide list.
+        OpeningRow(
+            title = stringResource(SettingsScreenId.TrustedImages.title),
+            summary = stringResource(R.string.settings_trusted_images_per_account),
+            onClick = { onOpen(SettingsScreenId.TrustedImages) },
+            modifier = Modifier.testTag("group-${SettingsScreenId.TrustedImages.name}"),
+        )
         Highlightable(listOf("hide_content_outside_app")) {
             SwitchRow(
                 title = R.string.settings_hide_outside,

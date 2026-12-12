@@ -9,6 +9,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -44,7 +45,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,13 +64,15 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.contacts.RecipientSuggestion
+import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.settings.ChoiceDialog
+import app.mailcrane.settings.ChoiceOption
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.readableWidth
 import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.ltrIsolate
-import kotlinx.coroutines.launch
 
 /**
  * Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. [session] is new for
@@ -101,14 +103,11 @@ fun ComposeScreen(
     val askPermission =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { viewModel.contactsAnswered() }
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    // A pick goes into the view model's state before it is read (#1960), so Send stays off until it is in, closing
+    // waits for it, and a rotation reads it again rather than losing it.
     val pickFiles =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            // Only what fits beside the files already attached is read in (#1315).
-            val attached =
-                viewModel.state.value.attachments
-                    .sumOf { it.bytes.size.toLong() }
-            scope.launch { viewModel.addAttachments(readAttachments(context, uris, MAX_ATTACHMENT_BYTES - attached)) }
+            viewModel.filesPicked(uris.map(Uri::toString))
         }
     // Files another app shared (#1341), read in like a pick, with what is left of the limit. A rotation during the
     // read starts it again; nothing was added yet, so nothing is attached twice. Closing waits for it (the view
@@ -122,6 +121,18 @@ fun ComposeScreen(
                 .sumOf { it.bytes.size.toLong() }
         val picked = readSharedFiles(context, shared.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached, granted)
         viewModel.sharedFilesRead(shared, picked)
+    }
+    // Files picked with Attach (#1960), read the same way: only what fits beside the files already attached is read
+    // in (#1315). A second pick during the read starts it again with both picks; only the read of the whole list is
+    // taken, so nothing is attached twice.
+    val pickedFiles = state.pickedFiles
+    LaunchedEffect(viewModel, pickedFiles) {
+        if (pickedFiles.isNullOrEmpty()) return@LaunchedEffect
+        val attached =
+            viewModel.state.value.attachments
+                .sumOf { it.bytes.size.toLong() }
+        val picked = readPickedFiles(context, pickedFiles.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached)
+        viewModel.pickedFilesRead(pickedFiles, picked)
     }
     ComposeContent(
         state = state,
@@ -157,6 +168,7 @@ fun ComposeScreen(
                 onRemoveAttachment = viewModel::removeAttachment,
                 onDismissAttachNotice = viewModel::dismissAttachNotice,
                 onRemoveForwarded = viewModel::removeForwarded,
+                onPriority = viewModel::setPriority,
             ),
         modifier = modifier,
     )
@@ -193,6 +205,8 @@ data class ComposeActions(
     val onRemoveForwarded: (UInt) -> Unit = {},
     val onAllowContacts: () -> Unit = {},
     val onDeclineContacts: () -> Unit = {},
+    /** The priority picked in More options (#264). */
+    val onPriority: (Priority) -> Unit = {},
 )
 
 /**
@@ -411,7 +425,10 @@ private fun SendButton(
     }
 }
 
-/** "More options": schedule send (needs a valid recipient, as Send does) and discard. */
+/**
+ * "More options": schedule send (needs a valid recipient, as Send does), the priority (#264), with the current one
+ * beside it, and discard.
+ */
 @Composable
 private fun ComposeMoreMenu(
     state: ComposeUiState,
@@ -419,6 +436,7 @@ private fun ComposeMoreMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     var scheduling by rememberSaveable { mutableStateOf(false) }
+    var choosingPriority by rememberSaveable { mutableStateOf(false) }
     IconButton(onClick = { open = true }, enabled = !state.sending) {
         Icon(painterResource(R.drawable.ic_mc_more), contentDescription = stringResource(R.string.message_more))
     }
@@ -430,6 +448,24 @@ private fun ComposeMoreMenu(
             onClick = {
                 open = false
                 scheduling = true
+            },
+        )
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.compose_priority)) },
+            // The exclamation mark means High, as on list rows, so it shows only when High is picked.
+            leadingIcon = {
+                if (state.priority == Priority.HIGH) {
+                    Icon(painterResource(R.drawable.ic_mc_priority_high), contentDescription = null)
+                } else {
+                    Spacer(Modifier.size(24.dp))
+                }
+            },
+            trailingIcon = { Text(stringResource(priorityLabel(state.priority))) },
+            // A draft or reply still loading overwrites the whole form (#435), its priority too.
+            enabled = !state.loadingContent,
+            onClick = {
+                open = false
+                choosingPriority = true
             },
         )
         DropdownMenuItem(
@@ -450,7 +486,31 @@ private fun ComposeMoreMenu(
             onDismiss = { scheduling = false },
         )
     }
+    if (choosingPriority) {
+        ChoiceDialog(
+            title = stringResource(R.string.compose_priority),
+            options = PRIORITIES.map { ChoiceOption(it, stringResource(priorityLabel(it))) },
+            selected = state.priority,
+            onSelect = {
+                choosingPriority = false
+                actions.onPriority(it)
+            },
+            onDismiss = { choosingPriority = false },
+        )
+    }
 }
+
+/** The priorities Compose offers, most urgent first (#264). */
+private val PRIORITIES = listOf(Priority.HIGH, Priority.NORMAL, Priority.LOW)
+
+/** A priority's name in Compose (#264). */
+@StringRes
+internal fun priorityLabel(priority: Priority): Int =
+    when (priority) {
+        Priority.HIGH -> R.string.compose_priority_high
+        Priority.NORMAL -> R.string.compose_priority_normal
+        Priority.LOW -> R.string.compose_priority_low
+    }
 
 @Composable
 private fun Recipient(

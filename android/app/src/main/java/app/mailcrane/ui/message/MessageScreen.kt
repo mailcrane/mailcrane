@@ -124,6 +124,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.PrintLabels
+import app.mailcrane.core.Priority
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
@@ -363,6 +364,21 @@ fun MessageScreen(
         )
     }
     val quoteShownFor by viewModel.quoteShownFor.collectAsStateWithLifecycle()
+    // A calendar invite's answer (#263): its own view model. MailHome offers its Undo; the card shows the core's
+    // answer, read again once the answer is queued or undone.
+    val invites: InviteViewModel = hiltViewModel()
+    val inviteWaiting by invites.replies.waiting.collectAsStateWithLifecycle()
+    // J/K swaps the message (and its view model) in this same slot: the re-read goes to the one now shown.
+    RereadOnInviteChange(invites.replies, open?.message?.id) { viewModel.reread() }
+    LaunchedEffect(open?.message) { open?.message?.let { invites.replies.cardRead(it.id) } }
+    // Answered from the message's own account, never the screen's (#1785): without one, the card has no buttons.
+    val inviteAnswering =
+        open?.message?.takeIf { it.invite != null && it.accountId > 0 }?.let { m ->
+            InviteAnswering(
+                waiting = m.id in inviteWaiting,
+                onAnswer = { answer, text -> invites.answer(m.id, m.accountId, answer, text) },
+            )
+        }
     MessageContent(
         state = state,
         onBack = onBack,
@@ -414,6 +430,7 @@ fun MessageScreen(
         onTrustImages = viewModel::trustImages,
         inlinePart = viewModel::inlinePart,
         onOpenLink = { viewModel.onLinkTapped(it.toString()) },
+        invite = inviteAnswering,
     )
 }
 
@@ -446,6 +463,8 @@ fun MessageContent(
     onToggleQuote: ((Long) -> Unit)? = null,
     /** "Always show images" from the banner's menu (#555). */
     onTrustImages: (TrustKind) -> Unit = {},
+    /** Accept, Maybe and Decline on a calendar invite's card (#263); null shows the card without them. */
+    invite: InviteAnswering? = null,
 ) {
     // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
@@ -546,6 +565,7 @@ fun MessageContent(
                         onOpenAttachment,
                         onSaveAttachment,
                         onTrustImages,
+                        invite,
                     )
             }
         }
@@ -569,6 +589,7 @@ private fun Message(
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
     onTrustImages: (TrustKind) -> Unit = {},
+    invite: InviteAnswering? = null,
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
         MessageBodyContent(
@@ -587,6 +608,7 @@ private fun Message(
             onOpenAttachment,
             onSaveAttachment,
             onTrustImages,
+            invite,
         )
     }
 }
@@ -617,12 +639,15 @@ internal fun MessageBodyContent(
      * null: like unsubscribe, the menu is the full reader's, and "Show images" still works in the card.
      */
     onTrustImages: ((TrustKind) -> Unit)? = null,
+    /** Answering the message's calendar invite (#263); a conversation's card passes null: the full reader answers. */
+    invite: InviteAnswering? = null,
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
     DisplayNameBanner(message.senderCheck?.displayNameWarning)
     // Drawn here, in native UI outside the content, so a message can't imitate it (#529); behind the crypto flag.
     if (CryptoUi.enabled) CryptoBanner(cryptoBannerOf(message.crypto, message.from.email.trim()))
+    message.invite?.let { InviteCardView(it, invite?.waiting == true, invite?.onAnswer) }
     state.unsubscribe?.let {
         UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
     }
@@ -733,6 +758,33 @@ internal fun Headers(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        if (message.priority == Priority.HIGH) HighPriorityLine()
+    }
+}
+
+/**
+ * "High priority" with the list row's icon (#264), so neither the shape nor the colour alone tells it (P8). Only for
+ * High: the sender sets it, so it is a modest mark, and Low shows nothing. TalkBack reads it as one item.
+ */
+@Composable
+private fun HighPriorityLine() {
+    val iconSize = with(LocalDensity.current) { 18.sp.toDp() }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier.testTag(MESSAGE_PRIORITY).semantics(mergeDescendants = true) {},
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_mc_priority_high),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.error,
+            modifier = Modifier.size(iconSize),
+        )
+        Text(
+            text = stringResource(R.string.message_priority_high),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.error,
+        )
     }
 }
 
@@ -1446,6 +1498,7 @@ internal const val REPLY_BAR = "reply-bar"
 
 /** The open message's header, its sender address line and its details toggle (#1361). */
 internal const val MESSAGE_HEADER = "message-header"
+internal const val MESSAGE_PRIORITY = "message-priority"
 internal const val SENDER_ADDRESS = "sender-address"
 internal const val HEADER_TOGGLE = "header-toggle"
 

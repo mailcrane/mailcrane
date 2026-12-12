@@ -80,6 +80,18 @@ report's trends compare with. Exit 0 with a report to post; exit 3 for an hourly
 With -Json, the fixture's `report` object holds `comments` (#1069's), `merged`, `runs` (CI's), `checklist`
 (#917's body), `issueStates` (number -> state, createdAt), `bugs`, `dataLoss` and `needsHuman`.
 
+.PARAMETER ReportDir
+With -Report, a folder: the report is written there as two files and not printed (#1271). owner-report-discord.txt
+holds the Discord text in messages of at most 2,000 characters, one per block, split by a line `<!-- next message -->`
+(post each message to #reports in order); owner-report-data.txt holds only the hidden report-data comment, for
+`gh issue comment 1069 --body-file`. The report goes to Discord only; #1069 gets nothing else. The sizes are printed.
+The Discord text has no HTML (Discord shows it as literal text): each lead placeholder is a `[LEAD: ... at most N
+characters]` fill-in to replace with the lead's text, and the sizes are measured with every fill-in at its N, so a
+message whose fill-ins stay within their N is at most 2,000 characters (a longer fill-in can overflow: count it). The
+merged-changes list, for the lead's users' part, is in owner-report-merged.txt and is not posted. A relative folder is
+resolved against PowerShell's location. On exit 3 (nothing new) the three files are removed, so a stale report is
+never posted.
+
 .PARAMETER Edition
 hourly (the default: since the last report) or daily (since 07:00 UTC the day before, at 07:00).
 
@@ -157,6 +169,8 @@ param(
     [datetime] $Now = [datetime]::UtcNow,
     [ValidateSet('table', 'json')] [string] $Out = 'table',
     [switch] $Report,
+    # With -Report: a folder to write the report's two files into (#1271) instead of printing it.
+    [string] $ReportDir = '',
     [ValidateSet('hourly', 'daily')] [string] $Edition = 'hourly',
     # With -Report: the window's start, instead of the edition's (a dry run over a chosen day).
     [string] $Since = '',
@@ -1292,12 +1306,30 @@ if ($Report) {
         Busy = $busy; Helpers = $helpers.Count; DiskGB = $diskGB; PipelineNote = $pipelineNote
         NeedsYou = (Get-NeedsYou $alpha.MaintainerOpen $needsHuman)
     }
+    # A relative -ReportDir is resolved against PowerShell's location, not .NET's current directory (they differ after cd).
+    if ($ReportDir) { $ReportDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportDir) }
     # News is anything since the last report of either edition, so an hourly doesn't repeat the daily's.
     if ($Edition -eq 'hourly' -and -not (Test-OwnerNews $figures $previousAny)) {
+        # Remove the last run's files, so nothing that reads the folder posts them again.
+        if ($ReportDir) { foreach ($f in 'owner-report-discord.txt', 'owner-report-data.txt', 'owner-report-merged.txt') { Remove-Item -LiteralPath (Join-Path $ReportDir $f) -Force -ErrorAction SilentlyContinue } }
         Write-Output "pr-sweep: nothing new since $(Format-OwnerTime $windowStart 'HH:mm') UTC: no report to post."
         exit 3
     }
-    Format-OwnerReport $Edition $windowStart $windowEnd $figures $previous | Write-Output
+    $reportLines = Format-OwnerReport $Edition $windowStart $windowEnd $figures $previous
+    if ($ReportDir) {
+        $split = Split-OwnerReport $reportLines 2000
+        $null = New-Item -ItemType Directory -Force -Path $ReportDir
+        $utf8 = New-Object Text.UTF8Encoding $false
+        $discordFile = Join-Path $ReportDir 'owner-report-discord.txt'
+        $dataFile = Join-Path $ReportDir 'owner-report-data.txt'
+        [IO.File]::WriteAllText($discordFile, ($split.Parts -join "`n<!-- next message -->`n"), $utf8)
+        [IO.File]::WriteAllText($dataFile, $split.Data, $utf8)
+        $mergedFile = Join-Path $ReportDir 'owner-report-merged.txt'
+        [IO.File]::WriteAllText($mergedFile, $split.Merged, $utf8)
+        Write-Output "pr-sweep: owner report written: $discordFile ($($split.Parts.Count) message(s), $(@($split.Parts | ForEach-Object { $_.Length }) -join ' + ') characters); $dataFile ($($split.Data.Length) characters); $mergedFile (for the lead, not posted)."
+        exit 0
+    }
+    $reportLines | Write-Output
     exit 0
 }
 

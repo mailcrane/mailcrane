@@ -12,6 +12,7 @@ import app.mailcrane.core.SyncEngine
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.databasePath
+import app.mailcrane.core.nextSentCopyAt
 import app.mailcrane.core.outboxAccounts
 import app.mailcrane.core.outboxNetworkBack
 import app.mailcrane.core.sendOutbox
@@ -33,7 +34,9 @@ import javax.inject.Singleton
 /**
  * Saves [accountId]'s sent copies to its Sent folder (M2-07) by replaying its queued actions on the app's
  * [core] (#1417), so their events reach the lists the app shows: an open Sent list, or an Inbox a woken
- * snooze landed in. Failures wait for the next sync or send. A "sent, but not saved to Sent" row may have
+ * snooze landed in. A copy whose save fails is deferred to its retry time, which gets a background run
+ * ([wakeForNextCopy], #1974); one the save couldn't reach (a failed sign-in, say) waits for the next sync or send.
+ * A "sent, but not saved to Sent" row may have
  * left the outbox, so [changed] is told whatever happened (#1358).
  */
 internal suspend fun saveSentCopies(
@@ -67,6 +70,36 @@ internal suspend fun sendAndCheck(
             throw e
         }
     }
+
+/**
+ * After a pass (#1974): a Sent copy due later (a message the server holds has its copy saved at its time, a deferred
+ * copy at its retry) gets an [OutboxWorker] run then, through [scheduleAt]. Nothing else wakes the app for it: nothing
+ * is left to send. The run's unique name is the time, so the same time from every pass makes one run.
+ */
+internal fun scheduleCopySave(
+    status: OutboxStatus?,
+    scheduleAt: (Long) -> Unit,
+) {
+    status?.nextCopyAt?.let(scheduleAt)
+}
+
+/**
+ * After a save of Sent copies (#1974 review): a copy whose save failed waits for its retry time, which no status
+ * read before the save names, so the next copy due later ([next]) gets an [OutboxWorker] run through [scheduleAt].
+ * A read that fails leaves it for the next sync or send.
+ */
+internal fun wakeForNextCopy(
+    next: () -> Long?,
+    scheduleAt: (Long) -> Unit,
+) {
+    val at =
+        try {
+            next()
+        } catch (_: OutboxFailure) {
+            return
+        }
+    at?.let(scheduleAt)
+}
 
 /** What [OutboxSender]'s loop does after a pass. */
 internal enum class AfterPass { SAVE_AND_STOP, SAVE_AND_WAIT, WAIT }
@@ -196,13 +229,14 @@ class OutboxSender
                         } catch (_: SyncFailure) {
                             null
                         }
+                    scheduleCopySave(status) { OutboxWorker.scheduleCopyAt(context, it) }
                     when (afterPass(status, savedWhileHeld)) {
                         AfterPass.SAVE_AND_STOP -> {
-                            saveSentCopies(mailbox.get(), accountId)
+                            saveAndWake(accountId)
                             break
                         }
                         AfterPass.SAVE_AND_WAIT -> {
-                            saveSentCopies(mailbox.get(), accountId)
+                            saveAndWake(accountId)
                             savedWhileHeld = true
                         }
                         // Queued mail again: its copies are saved once only held mail is left.
@@ -216,6 +250,15 @@ class OutboxSender
                     if (withTimeoutOrNull(wait) { wake.receive() } != null) savedWhileHeld = false
                 }
             }
+
+        /** Saves [accountId]'s Sent copies due now, then wakes for the next one due later (#1974 review). */
+        private suspend fun saveAndWake(accountId: Long) {
+            try {
+                saveSentCopies(mailbox.get(), accountId)
+            } finally {
+                wakeForNextCopy({ nextSentCopyAt(dbPath) }) { OutboxWorker.scheduleCopyAt(context, it) }
+            }
+        }
 
         /** Makes sure the outbox is sent at [sendAt] (Unix seconds), even if the app isn't running then. */
         fun sendAt(sendAt: Long) = OutboxWorker.scheduleAt(context, sendAt)

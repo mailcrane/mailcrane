@@ -97,6 +97,13 @@ object CoreModule {
             pushLocalChanges = { mailbox.get().pushLocalChangesSoon(it) },
         )
 
+    /** Answers to calendar invites (#263), queued through the outbox like any send. */
+    @Provides
+    fun provideInviteCore(
+        @ApplicationContext context: Context,
+        outbox: OutboxSender,
+    ): InviteCore = UniffiInviteCore(dbPath = dbPath(context), outbox = outbox)
+
     /** The accounts whose outbox may have changed (#1358): the open Outbox re-reads on each. */
     @Provides
     @OutboxChangeFlow

@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
@@ -122,7 +123,7 @@ private suspend fun readInto(
         val resolver = context.contentResolver
         var left = budget.coerceIn(0, MAX_ATTACHMENT_BYTES)
         for ((index, uri) in uris.withIndex()) {
-            // A read given up on (readSharedFiles' timeout) stops here, before the next file.
+            // A read given up on (readTimed's timeout) stops here, before the next file.
             ensureActive()
             // Refused before anything is asked of the provider (#1341): a link another app shared may point at
             // this app's own files, which its own process could read.
@@ -136,7 +137,8 @@ private suspend fun readInto(
                 soFar.refused(RefusedFile(unopenedName(uri), reason))
                 continue
             }
-            when (val read = readOne(resolver, uri, left)) {
+            // A read given up on, or replaced by a new one, stops within a chunk, even mid-file (#1960 review).
+            when (val read = readOne(resolver, uri, left, stopped = { !isActive })) {
                 is ReadOutcome.Read -> {
                     soFar.read(read.file)
                     left -= read.file.bytes.size
@@ -194,7 +196,13 @@ internal fun mayRead(
 /** How long the files of one share may take to read (#1341 review): a provider that never answers can't keep Send off. */
 internal const val SHARED_READ_TIMEOUT_MS = 30_000L
 
-/** Reads that outlive a timed-out [readSharedFiles]: a blocked provider call can't be interrupted, only left. */
+/**
+ * How long the files of one Attach pick may take to read (#1960): longer than a share's, as the person chose them
+ * and a cloud provider downloads on open, but a provider that never answers still can't keep Send off.
+ */
+internal const val PICK_READ_TIMEOUT_MS = 120_000L
+
+/** Reads that outlive a timed-out [readTimed]: a blocked provider call can't be interrupted, only left. */
 private val sharedReads = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 /**
@@ -208,11 +216,31 @@ suspend fun readSharedFiles(
     budget: Long,
     granted: Boolean,
     timeoutMillis: Long = SHARED_READ_TIMEOUT_MS,
+): PickedFiles = readTimed(context, uris, budget, shared = true, granted = granted, timeoutMillis = timeoutMillis)
+
+/**
+ * Reads the files of an Attach pick (#1960), as [readAttachments], given up after [timeoutMillis] (real time) as
+ * [readSharedFiles] is. The system picker granted the links, and a share's file count cap doesn't apply.
+ */
+suspend fun readPickedFiles(
+    context: Context,
+    uris: List<Uri>,
+    budget: Long,
+    timeoutMillis: Long = PICK_READ_TIMEOUT_MS,
+): PickedFiles = readTimed(context, uris, budget, shared = false, granted = true, timeoutMillis = timeoutMillis)
+
+private suspend fun readTimed(
+    context: Context,
+    uris: List<Uri>,
+    budget: Long,
+    shared: Boolean,
+    granted: Boolean,
+    timeoutMillis: Long,
 ): PickedFiles {
     // The application's context: a read left running after the timeout mustn't hold the activity.
     val app = context.applicationContext
     val soFar = ReadSoFar()
-    val read = sharedReads.async { readInto(app, uris, budget, shared = true, granted = granted, soFar) }
+    val read = sharedReads.async { readInto(app, uris, budget, shared, granted, soFar) }
     return try {
         withContext(Dispatchers.IO) { withTimeoutOrNull(timeoutMillis) { read.await() } }
             ?: soFar.picked(uris, RefusedReason.UNREADABLE).also { read.cancel() }
@@ -240,11 +268,15 @@ private sealed interface ReadOutcome {
     ) : ReadOutcome
 }
 
-/** The file at [uri] read in if it holds at most [left] bytes, or why not. */
+/**
+ * The file at [uri] read in if it holds at most [left] bytes, or why not. Once [stopped] says so, it throws
+ * [CancellationException] at the next chunk and closes the stream, keeping nothing.
+ */
 private fun readOne(
     resolver: ContentResolver,
     uri: Uri,
     left: Long,
+    stopped: () -> Boolean,
 ): ReadOutcome {
     var name = FALLBACK_NAME
     var size: Long? = null
@@ -262,11 +294,11 @@ private fun readOne(
         if (reported != null && reported > left) return refuse(RefusedReason.TOO_LARGE, reported)
         val input = resolver.openInputStream(uri) ?: return refuse(RefusedReason.UNREADABLE, null)
         input.use {
-            val bytes = readAtMost(it, left, expected = reported)
+            val bytes = readAtMost(it, left, expected = reported, stopped = stopped)
             if (bytes == null) {
                 // More than fits, although the provider reported less, or nothing: count the rest, up to the limit
                 // and without keeping it, to say how large it is; past the limit its size is unknown.
-                val seen = left + 1 + countAtMost(it, MAX_ATTACHMENT_BYTES - left - 1)
+                val seen = left + 1 + countAtMost(it, MAX_ATTACHMENT_BYTES - left - 1, stopped)
                 return refuse(RefusedReason.TOO_LARGE, seen.takeIf { n -> n <= MAX_ATTACHMENT_BYTES })
             }
             ReadOutcome.Read(ComposeAttachment(name, resolver.getType(uri) ?: "application/octet-stream", bytes))
@@ -280,12 +312,14 @@ private fun readOne(
 
 /**
  * All of [input] if it holds at most [limit] bytes, or null if it holds more. It never reads more than [limit] + 1
- * bytes, so an endless stream costs no more than a file at the limit.
+ * bytes, so an endless stream costs no more than a file at the limit. Before each chunk it asks [stopped], and
+ * throws [CancellationException] once that says the read was given up (#1960 review).
  */
 internal fun readAtMost(
     input: InputStream,
     limit: Long,
     expected: Long? = null,
+    stopped: () -> Boolean = { false },
 ): ByteArray? {
     // Sized from the reported size when there is one, so a large file isn't copied as the buffer grows.
     val initial = expected?.let { minOf(it, limit) }?.coerceAtLeast(READ_CHUNK.toLong())?.toInt() ?: READ_CHUNK
@@ -293,6 +327,7 @@ internal fun readAtMost(
     val buffer = ByteArray(READ_CHUNK)
     var total = 0L
     while (true) {
+        if (stopped()) throw CancellationException("The read was given up")
         // Up to one byte past the limit: the byte that shows there is more.
         val want = minOf(buffer.size.toLong(), limit + 1 - total).toInt()
         val n = input.read(buffer, 0, want)
@@ -310,10 +345,12 @@ internal fun readAtMost(
 internal fun countAtMost(
     input: InputStream,
     limit: Long,
+    stopped: () -> Boolean = { false },
 ): Long {
     val buffer = ByteArray(READ_CHUNK)
     var total = 0L
     while (total <= limit) {
+        if (stopped()) throw CancellationException("The read was given up")
         val n = input.read(buffer, 0, minOf(buffer.size.toLong(), limit + 1 - total).toInt())
         if (n < 0) break
         total += n

@@ -67,4 +67,53 @@
     <string name="message_images_always_address">Always show images from %1$s</string>
     <string name="message_images_always_domain">Always show images from anyone at %1$s</string>
     <string name="message_images_trust_failed">Couldn’t save that. This sender’s images still ask first.</string>
+    <!-- #263: the calendar invite card at the top of a message. -->
+    <string name="invite_heading_request">Invitation</string>
+    <string name="invite_heading_cancel">Cancelled event</string>
+    <string name="invite_heading_reply">Answer to an invitation</string>
+    <string name="invite_heading_counter">New time proposed</string>
+    <string name="invite_heading_publish">Event</string>
+    <string name="invite_untitled">Untitled event</string>
+    <string name="invite_cancelled">This event was cancelled</string>
+    <string name="invite_not_attendee">You aren’t on this invite’s guest list</string>
+    <string name="invite_place">Where: %1$s</string>
+    <string name="invite_organizer">Organiser: %1$s</string>
+    <!-- The event's time as the invite gave it, when the phone's time zone differs: "9:00 AM New York". -->
+    <string name="invite_original_time">%1$s (%2$s)</string>
+    <string name="invite_all_day">%1$s, all day</string>
+    <string name="invite_range">%1$s – %2$s</string>
+    <string name="invite_repeats_daily">Repeats daily</string>
+    <string name="invite_repeats_weekly">Repeats weekly</string>
+    <string name="invite_repeats_monthly">Repeats monthly</string>
+    <string name="invite_repeats_yearly">Repeats yearly</string>
+    <string name="invite_repeats">Repeats</string>
+    <string name="invite_one_occurrence">A change to one occurrence</string>
+    <string name="invite_accept">Accept</string>
+    <string name="invite_maybe">Maybe</string>
+    <string name="invite_decline">Decline</string>
+    <string name="invite_add_to_calendar">Add to calendar</string>
+    <string name="invite_no_calendar">No calendar app can add this event</string>
+    <string name="invite_you_accepted">You accepted</string>
+    <string name="invite_you_maybe">You said maybe</string>
+    <string name="invite_you_declined">You declined</string>
+    <string name="invite_answer_queued">%1$s · Waiting in the Outbox</string>
+    <!-- The reply's subject and text, sent to the organiser in the user's language. -->
+    <string name="invite_reply_accepted">Accepted: %1$s</string>
+    <string name="invite_reply_tentative">Maybe: %1$s</string>
+    <string name="invite_reply_declined">Declined: %1$s</string>
+    <string name="invite_undo_too_late">Too late to undo: your answer was sent</string>
+    <string name="invite_undo_failed">Couldn’t take your answer back. It will be sent.</string>
+    <!-- A person on the invite card: name, then email address. -->
+    <string name="invite_person">%1$s (%2$s)</string>
+    <!-- An event time as the invite gave it: the time, then the time zone's name. -->
+    <string name="invite_time_in_zone">%1$s %2$s</string>
+    <string name="invite_failed_not_attendee">You aren’t on this invite’s guest list, so no answer was sent</string>
+    <string name="invite_failed_no_organizer">This invite has no organiser to answer</string>
+    <string name="invite_failed_already">You’ve already answered this invite</string>
+    <string name="invite_failed_earlier">Your earlier answer is still being sent. Try again in a moment.</string>
+    <string name="invite_failed">Couldn’t send your answer</string>
+    <!-- #264: the sender marked the message High priority. Read by TalkBack on a list row, among its other states. -->
+    <string name="message_a11y_high_priority">High priority.</string>
+    <!-- #264: shown with an exclamation-mark icon in the open message's header when the sender marked it High. -->
+    <string name="message_priority_high">High priority</string>
 </resources>

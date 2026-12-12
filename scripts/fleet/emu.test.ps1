@@ -2,189 +2,14 @@
 .SYNOPSIS
 Tests emu.ps1 (#1950) against a fake adb, aapt2 and heavy.ps1: only an emulator from the config that says
 it is one, only app.mailcrane.debug, exactly `install -r <apk>`, one dev-mail keeper, a reused pid never
-killed, and the test overrides and the keeper verb closed to a seat.
+killed, and the test overrides and the keeper verb closed to a seat. The direct dev-mail run is in
+emu-direct.test.ps1, restore and shutdown in emu-restore.test.ps1.
 
 .EXAMPLE
 scripts/fleet/emu.test.ps1
 Prints one line per check and exits 0, or 1 when any check failed.
 #>
-$script = Join-Path $PSScriptRoot 'emu.ps1'
-$dir = Join-Path ([IO.Path]::GetTempPath()) "emu-test-$PID"
-$state = Join-Path $dir 'state'
-New-Item -ItemType Directory -Force $dir, $state | Out-Null
-$failed = 0
-function Check([bool] $ok, [string] $what) {
-    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
-}
-function CheckRun($Run, [bool] $ok, [string] $what) {
-    Check $ok $what
-    if (-not $ok) {
-        Write-Output "     exit $($Run.Code)"
-        Write-Output "     output:"; @("$($Run.Out)" -split "`n") | ForEach-Object { "       $_" }
-        Write-Output "     log:"; @("$($Run.Log)" -split "`r?`n") | ForEach-Object { "       $_" }
-    }
-}
-
-$fakeLogHelper = @'
-function Write-FakeLog([string] $Line) {
-    for ($try = 1; $try -le 20; $try++) {
-        try { [IO.File]::AppendAllText($env:FAKE_LOG, "$Line`r`n"); return } catch { Start-Sleep -Milliseconds 50 }
-    }
-    exit 97
-}
-'@
-# adb: logs every call. FAKE_KERNEL and FAKE_BOOT are the qemu properties ('EMPTY' for none; defaults 1 and
-# none), FAKE_STATE get-state's answer, FAKE_INSTALL the install's output and FAKE_INSTALL_EXIT its exit.
-Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
-Write-FakeLog ("adb " + ($args -join ' '))
-function Prop([string] $v, [string] $def) { if (-not $v) { return $def }; if ($v -eq 'EMPTY') { return '' }; return $v }
-$rest = @($args | Select-Object -Skip 2)
-if ($args[0] -eq 'connect') { "connected to $($args[1])" }
-elseif ($rest[0] -eq 'get-state') { if ($env:FAKE_STATE) { $env:FAKE_STATE } else { 'device' } }
-elseif ($rest -join ' ' -eq 'shell getprop ro.kernel.qemu') { [Console]::Out.Write((Prop $env:FAKE_KERNEL '1') + "`r`n") }
-elseif ($rest -join ' ' -eq 'shell getprop ro.boot.qemu') { [Console]::Out.Write((Prop $env:FAKE_BOOT '') + "`r`n") }
-elseif ($rest[0] -eq 'install') {
-    # What it installs: the file's content at the moment adb reads it.
-    Write-FakeLog ("adb-content " + "$(Get-Content -Raw -LiteralPath $args[-1])".Trim())
-    'Performing Streamed Install'
-    if ($env:FAKE_INSTALL) { $env:FAKE_INSTALL } else { 'Success' }
-    if ($env:FAKE_INSTALL_EXIT) { exit [int]$env:FAKE_INSTALL_EXIT }
-}
-exit 0
-'@)
-# aapt2: logs, prints FAKE_PKG and exits FAKE_AAPT2_EXIT. FAKE_SWAP: once it has answered, it writes
-# 'release' over that file (the APK path given to emu.ps1) and tries the same on the path it read.
-Set-Content -LiteralPath (Join-Path $dir 'aapt2.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
-Write-FakeLog ("aapt2 " + ($args -join ' '))
-if ($env:FAKE_PKG) { $env:FAKE_PKG }
-if ($env:FAKE_SWAP) {
-    [IO.File]::WriteAllText($env:FAKE_SWAP, 'release')
-    try { [IO.File]::WriteAllText($args[-1], 'release'); Write-FakeLog 'aapt2-swap-read-path ok' } catch { Write-FakeLog 'aapt2-swap-read-path refused' }
-}
-if ($env:FAKE_AAPT2_EXIT) { exit [int]$env:FAKE_AAPT2_EXIT }
-exit 0
-'@)
-foreach ($tool in 'adb', 'aapt2') {
-    Set-Content -LiteralPath (Join-Path $dir "$tool.cmd") -Encoding ascii -Value @"
-@echo off
-echo * $tool note on stderr 1>&2
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0$tool.ps1" %*
-exit /b %ERRORLEVEL%
-"@
-}
-# heavy.ps1: like the real one, a run first relaunches itself in a child powershell, and only that child
-# writes the server record, so -Status names the child's pid. `cargo xtask dev-mail ...` logs to
-# FAKE_HEAVY_LOG, listens on EMU_PORT and runs until its caller (the keeper) is gone, as the real one stops
-# its server; FAKE_HEAVY_FAIL=1 fails the build. FAKE_HEAVY_ORPHAN=1 leaves the port to a detached process
-# (its pid in orphan.pid) that outlives the run. -Status lists the server while it runs, -Cancel stops it.
-$serverPidFile = Join-Path $dir 'server.pid'
-Set-Content -LiteralPath (Join-Path $dir 'heavy.ps1') -Encoding utf8 -Value @'
-$pidFile = Join-Path $env:FAKE_DIR 'server.pid'
-function Get-Server {
-    if (-not (Test-Path -LiteralPath $pidFile)) { return $null }
-    $id = [int](Get-Content -LiteralPath $pidFile)
-    return (Get-Process -Id $id -ErrorAction SilentlyContinue)
-}
-if ($args[0] -eq '-Status') {
-    "heavy: server outside the slot: other (pid 1) running cargo xtask dev-mail since 00:00:00"
-    $s = Get-Server
-    if ($s) { "heavy: server outside the slot: test (pid $($s.Id)) running cargo xtask dev-mail since 00:00:00" }
-    exit 0
-}
-if ($args[0] -eq '-Cancel') {
-    [IO.File]::AppendAllText($env:FAKE_HEAVY_LOG, "heavy -Cancel`r`n")
-    $s = Get-Server
-    if ($s) { Stop-Process -Id $s.Id -Force }
-    exit 0
-}
-$parent = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
-if ($env:FAKE_HEAVY_PARENT -ne "$parent") {
-    $env:FAKE_HEAVY_PARENT = "$PID"
-    $env:FAKE_HEAVY_CALLER = "$parent"
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @args
-    exit $LASTEXITCODE
-}
-[IO.File]::AppendAllText($env:FAKE_HEAVY_LOG, ("heavy " + ($args -join ' ') + " in " + (Get-Location).Path + "`r`n"))
-if ($env:FAKE_HEAVY_FAIL -eq '1') { 'error: could not compile'; exit 101 }
-$caller = [int]$env:FAKE_HEAVY_CALLER
-Set-Content -LiteralPath $pidFile -Value $PID
-if ($env:FAKE_HEAVY_ORPHAN -eq '1') {
-    $code = "`$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $($env:EMU_PORT)); `$l.Start(); while (`$true) { Start-Sleep 1 }"
-    $o = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile', '-Command', $code) -WindowStyle Hidden -PassThru
-    Set-Content -LiteralPath (Join-Path $env:FAKE_DIR 'orphan.pid') -Value $o.Id
-    'heavy: built; running the server'
-    while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and (Get-Process -Id $caller -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
-    exit 0
-}
-$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$env:EMU_PORT)
-$l.Start()
-'heavy: built; running the server'
-while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and (Get-Process -Id $caller -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
-$l.Stop()
-'@
-
-$cfgOne = Join-Path $dir 'one.json'
-Set-Content -LiteralPath $cfgOne -Value '{"emulators":[{"name":"vm1","port":5557}]}'
-$cfgMany = Join-Path $dir 'many.json'
-Set-Content -LiteralPath $cfgMany -Value '{"emulators":[{"name":"off","port":5560,"enabled":false},{"name":"vm1","port":5557},{"name":"vm2","port":5558,"host":"10.0.0.2"}]}'
-$cfgEmpty = Join-Path $dir 'empty.json'
-Set-Content -LiteralPath $cfgEmpty -Value '{}'
-
-$apk = Join-Path $dir 'my app.apk'
-Set-Content -LiteralPath $apk -Value 'apk'
-$heavyLog = Join-Path $dir 'heavy-log.txt'
-[IO.File]::WriteAllText($heavyLog, '')
-# A port the OS says is free now, not one picked from the pid that something may already hold.
-$probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
-$probe.Start()
-$testPort = $probe.LocalEndpoint.Port
-$probe.Stop()
-function Test-TestPort {
-    $c = New-Object Net.Sockets.TcpClient
-    try { $c.Connect('127.0.0.1', $testPort); return $true } catch { return $false } finally { $c.Close() }
-}
-
-function Set-TestEnv {
-    $env:EMU_TEST = '1'
-    $env:EMU_ADB = Join-Path $dir 'adb.cmd'
-    $env:EMU_AAPT2 = Join-Path $dir 'aapt2.cmd'
-    $env:EMU_HEAVY = Join-Path $dir 'heavy.ps1'
-    $env:EMU_CONFIG = $cfgOne
-    $env:EMU_STATE_DIR = $state
-    $env:EMU_PORT = "$testPort"
-    $env:EMU_WAIT_SECONDS = '30'
-    $env:FAKE_DIR = $dir
-    $env:FAKE_HEAVY_LOG = $heavyLog
-    $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_SWAP', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN') {
-        Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
-    }
-}
-$runCount = 0
-function Run([string[]] $ScriptArgs) {
-    $script:runCount++
-    $env:FAKE_LOG = Join-Path $dir "log-$($script:runCount).txt"
-    [IO.File]::WriteAllText($env:FAKE_LOG, '')
-    $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @ScriptArgs 2>&1
-    $code = $LASTEXITCODE
-    return [pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log = "$(Get-Content -LiteralPath $env:FAKE_LOG -Raw)" }
-}
-function Get-LogLines($Run) { return @("$($Run.Log)" -split "`r?`n" | Where-Object { $_ }) }
-# aapt2 and adb install read one private copy of the APK, never the path given twice (#1958 review).
-function Get-ReadPaths($Run) {
-    $lines = Get-LogLines $Run
-    $a = @($lines | Where-Object { $_ -like 'aapt2 dump packagename *' } | ForEach-Object { $_.Substring('aapt2 dump packagename '.Length) })
-    $i = @($lines | Where-Object { $_ -like 'adb -s * install -r *' } | ForEach-Object { $_ -replace '^adb -s \S+ install -r ', '' })
-    return [pscustomobject]@{ Aapt2 = $a; Install = $i }
-}
-function Test-PrivateCopy($Run, [string] $Leaf) {
-    $p = Get-ReadPaths $Run
-    if ($p.Aapt2.Count -ne 1 -or $p.Install.Count -ne 1 -or $p.Aapt2[0] -cne $p.Install[0]) { return $false }
-    $c = $p.Install[0]
-    return ((Split-Path -Leaf $c) -ceq $Leaf -and (Split-Path -Leaf (Split-Path -Parent $c)) -like 'emu-apk-*' -and -not (Test-Path -LiteralPath (Split-Path -Parent $c)))
-}
-$installPrefix = 'adb -s 127.0.0.1:5557 install -r '
-
+. (Join-Path $PSScriptRoot 'emu-test-lib.ps1')
 # ---- install
 Set-TestEnv
 # 0. the happy path, and the warning that the overrides are on
@@ -310,8 +135,6 @@ CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'qa-emulators\.json' -and -not $r.
 Set-TestEnv
 
 # ---- dev-mail
-function Get-Keepers { return @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like "*keep-dev-mail*" -and $_.CommandLine -like "*$PSScriptRoot*" }) }
-function Read-StateFile { $p = Join-Path $state 'emu-dev-mail.json'; if (Test-Path -LiteralPath $p) { Get-Content -Raw -LiteralPath $p | ConvertFrom-Json } }
 
 # 13. the keeper without start's token. The record holds only the token's SHA-256.
 $abcHash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('abc')) | ForEach-Object { $_.ToString('x2') })
@@ -340,16 +163,20 @@ $r = Run @('dev-mail', 'start')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'is not an emulator' -and @(Get-Keepers).Count -eq 0 -and -not (Read-StateFile)) 'dev-mail start on a phone starts nothing'
 Set-TestEnv
 
+$r = Run @('dev-mail', 'stop')
+Set-TestEnv
+[IO.File]::WriteAllText($heavyLog, '')
+
 # 10. start twice: one keeper
 $r = Run @('dev-mail', 'start', '-NewMailEvery', '30')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'IMAP 1993/1143, SMTP 1465/1587, JMAP 1443') 'dev-mail start waits for the port and prints the ports'
 $st = Read-StateFile
 Check ($st -and $st.pid -and $st.start -and -not $st.token -and -not $st.tokenHash) "the keeper recorded its pid and start time and cleared the token (got $($st | ConvertTo-Json -Compress))"
-$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
-Check ($hl.Count -eq 1 -and $hl[0] -like 'heavy cargo xtask dev-mail --new-mail-every 30 in *') "the keeper runs heavy.ps1 cargo xtask dev-mail --new-mail-every 30 (got $($hl -join ' | '))"
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy -Priority cargo*' })
+Check ($hl.Count -eq 1 -and $hl[0] -like 'heavy -Priority cargo xtask dev-mail --new-mail-every 30 in *') "the keeper runs heavy.ps1 -Priority cargo xtask dev-mail --new-mail-every 30 (got $($hl -join ' | '))"
 $r = Run @('dev-mail', 'start')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match "dev-mail is already running \(pid $($st.pid)") 'a second start says already running'
-$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy -Priority cargo*' })
 Check ($hl.Count -eq 1 -and @(Get-Keepers).Count -eq 1 -and (Read-StateFile).pid -eq $st.pid) "a second start starts no second keeper (heavy runs: $($hl.Count), keepers: $(@(Get-Keepers).Count))"
 $r = Run @('dev-mail', 'status')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'keeper: running' -and $r.Out -match 'server outside the slot' -and $r.Out -match 'listening') 'status: all three facts hold, exit 0'
@@ -371,7 +198,7 @@ $racers = foreach ($n in 1, 2) {
     $p
 }
 foreach ($p in $racers) { $p.WaitForExit() }
-$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy cargo*' })
+$hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy -Priority cargo*' })
 Check ($hl.Count -eq 1 -and @(Get-Keepers).Count -eq 1 -and @($racers | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0) "two starts at once: both exit 0, one keeper (heavy runs: $($hl.Count), keepers: $(@(Get-Keepers).Count), exits: $(($racers | ForEach-Object { $_.ExitCode }) -join ','))"
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'and one stop stops it'
@@ -396,11 +223,12 @@ Check (@(Get-Keepers).Count -eq 0 -and -not (Read-StateFile) -and -not (Test-Tes
 # The port still open after the keeper and its heavy run are stopped: exit 1, and the record is kept.
 [IO.File]::WriteAllText($heavyLog, '')
 $env:FAKE_HEAVY_ORPHAN = '1'
+$env:EMU_STOP_WAIT_SECONDS = '3'
 $r = Run @('dev-mail', 'start')
 $orphanFile = Join-Path $dir 'orphan.pid'
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still listens' -and (Read-StateFile).heavyPid) 'a stop that leaves the port open exits 1 and keeps the record'
-Remove-Item Env:\FAKE_HEAVY_ORPHAN
+Remove-Item Env:\FAKE_HEAVY_ORPHAN, Env:\EMU_STOP_WAIT_SECONDS
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'still listens' -and $r.Out -match 'not a process this script started' -and -not (Read-StateFile)) 'a retry with nothing of ours left: exit 1 (port still open), record cleared'
 if (Test-Path -LiteralPath $orphanFile) { Stop-Process -Id ([int](Get-Content $orphanFile)) -Force -ErrorAction SilentlyContinue; Remove-Item -Force $orphanFile }
@@ -462,262 +290,4 @@ foreach ($v in '0', '86401', '5; calc', 'x') {
 $r = Run @('install', '-Apk', $apk, '-Serial', 'R58M123')
 CheckRun $r ($r.Code -ne 0 -and -not $r.Log) 'there is no -Serial parameter'
 
-# ---- restore and shutdown (#2011)
-# ssh: logs every call. `qa-host status|start|stop` read and write the VM's state in vm.txt
-# (FAKE_VM_NOSTART=1: start does nothing). A `-N` call is the tunnel: it listens on the -L spec's local port
-# until it is killed (FAKE_TUNNEL_FAIL=1: it exits at once, as ssh does when the VM isn't up).
-$vmFile = Join-Path $dir 'vm.txt'
-Set-Content -LiteralPath (Join-Path $dir 'ssh.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
-$vm = Join-Path $env:FAKE_DIR 'vm.txt'
-if ($args -contains '-N') {
-    $spec = $args[[array]::IndexOf($args, '-L') + 1]
-    [IO.File]::AppendAllText((Join-Path $env:FAKE_DIR 'tunnel-log.txt'), "ssh tunnel -L $spec $($args[-1])`r`n")
-    if ($env:FAKE_TUNNEL_FAIL -eq '1') { exit 255 }
-    $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]($spec -split ':')[0])
-    $l.Start()
-    while ($true) { Start-Sleep 1 }
-}
-Write-FakeLog ("ssh " + ($args -join ' '))
-$verb = $args[-1]
-if ($args[-2] -ne 'qa-host') { 'unknown host'; exit 255 }
-$now = if (Test-Path -LiteralPath $vm) { (Get-Content -Raw -LiteralPath $vm).Trim() } else { 'stopped' }
-switch ($verb) {
-    'status' {
-        # FAKE_STATUS_FAILS=n: the first n status calls fail, as an ssh timeout does.
-        $cnt = Join-Path $env:FAKE_DIR 'status-count.txt'
-        $done = if (Test-Path -LiteralPath $cnt) { [int](Get-Content -Raw -LiteralPath $cnt) } else { 0 }
-        if ($done -lt [int]$env:FAKE_STATUS_FAILS) { Set-Content -LiteralPath $cnt -Value ($done + 1); exit 255 }
-        "status: $now"
-    }
-    'start' { if ($env:FAKE_VM_NOSTART -ne '1') { Set-Content -LiteralPath $vm -Value 'running' } }
-    'stop' { Set-Content -LiteralPath $vm -Value 'stopped' }
-    default { exit 1 }
-}
-exit 0
-'@)
-Set-Content -LiteralPath (Join-Path $dir 'ssh.cmd') -Encoding ascii -Value @"
-@echo off
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0ssh.ps1" %*
-exit /b %ERRORLEVEL%
-"@
-$sshConf = Join-Path $dir 'qa-ssh.conf'
-Set-Content -LiteralPath $sshConf -Value "Host qa-host`nHost qa-vm"
-$probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
-$probe.Start()
-$tunnelPort = $probe.LocalEndpoint.Port
-$probe.Stop()
-$cfgVm = Join-Path $dir 'vm.json'
-Set-Content -LiteralPath $cfgVm -Value ('{"emulators":[{"name":"vm1","port":' + $tunnelPort + '}]}')
-$cfgLocal = Join-Path $dir 'local.json'
-Set-Content -LiteralPath $cfgLocal -Value '{"emulators":[{"name":"avd","port":5554,"local":true}]}'
-$tunnelFile = Join-Path $state 'emu-tunnel.json'
-function Set-RestoreEnv {
-    Set-TestEnv
-    $env:EMU_SSH = Join-Path $dir 'ssh.cmd'
-    $env:EMU_SSH_CONFIG = $sshConf
-    $env:EMU_CONFIG = $cfgVm
-    $env:EMU_FREE_MB = '4096'
-    $env:EMU_WAIT_SECONDS = '20'
-    $env:DEV_SYNC_SEAT = 'mailbot.qa'
-    Remove-Item -Force -LiteralPath (Join-Path $dir 'status-count.txt') -ErrorAction SilentlyContinue
-    foreach ($n in 'FAKE_VM_NOSTART', 'FAKE_TUNNEL_FAIL', 'FAKE_STATUS_FAILS') { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue }
-}
-function Get-TunnelRecord { if (Test-Path -LiteralPath $tunnelFile) { return (Get-Content -Raw -LiteralPath $tunnelFile | ConvertFrom-Json) } }
-function Stop-TestTunnel {
-    $t = Get-TunnelRecord
-    if ($t) { & taskkill.exe /T /F /PID ([int]$t.pid) 2>&1 | Out-Null }
-    for ($i = 0; $i -lt 40 -and (Test-PortAt $tunnelPort); $i++) { Start-Sleep -Milliseconds 250 }
-}
-function Test-PortAt([int] $P) {
-    $c = New-Object Net.Sockets.TcpClient
-    try { $c.Connect('127.0.0.1', $P); return $true } catch { return $false } finally { $c.Close() }
-}
-function Get-SshCalls($Run) { return @(Get-LogLines $Run | Where-Object { $_ -like 'ssh *' } | ForEach-Object { ($_ -split ' ')[-1] }) }
-$tunnelLog = Join-Path $dir 'tunnel-log.txt'
-function Get-TunnelStarts { if (Test-Path -LiteralPath $tunnelLog) { return @(Get-Content -LiteralPath $tunnelLog | Where-Object { $_ }) } else { return @() } }
-
-Set-RestoreEnv
-Set-Content -LiteralPath $vmFile -Value 'stopped'
-# Everything down: the VM is started, the tunnel opened, the device checked; nothing else.
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'vm: started' -and $r.Out -match "tunnel: open on 127\.0\.0\.1:$tunnelPort" -and $r.Out -match 'restored') 'restore with all down: exit 0, VM started, tunnel open'
-CheckRun $r ((Get-SshCalls $r)[0..1] -join ',' -ceq 'status,start') "restore asks the VM's status, then starts it (got $((Get-SshCalls $r) -join ','))"
-CheckRun $r ($r.Log -match '(?m)^ssh -F \S+ -o BatchMode=yes -o ConnectTimeout=15 qa-host status') 'ssh runs with -F <config>, never naming a key'
-Check (Test-PortAt $tunnelPort) 'the tunnel listens afterwards'
-Check ((Get-TunnelStarts) -ccontains "ssh tunnel -L ${tunnelPort}:127.0.0.1:5555 qa-vm") 'the tunnel forwards the entry port to adb in the VM'
-$adb = @(Get-LogLines $r | Where-Object { $_ -like 'adb *' })
-CheckRun $r ($adb -ccontains "adb -s 127.0.0.1:$tunnelPort shell getprop ro.kernel.qemu") 'restore runs the qemu check'
-CheckRun $r (-not ($r.Log -match 'heavy') -and -not (Test-TestPort)) '-NoDevMail starts no dev-mail'
-$first = Get-TunnelRecord
-
-# Run twice: nothing new.
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'vm: already running' -and $r.Out -match 'tunnel: already open') 'a second restore: exit 0, VM and tunnel already up'
-CheckRun $r (-not ((Get-SshCalls $r) -contains 'start') -and (Get-TunnelRecord).pid -eq $first.pid -and (Get-TunnelStarts).Count -eq 1) 'a second restore starts no VM and no tunnel'
-
-# The tunnel killed (a memory kill), the VM up: only the tunnel comes back.
-Stop-TestTunnel
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'vm: already running' -and $r.Out -match 'tunnel: open on' -and -not ((Get-SshCalls $r) -contains 'start')) 'tunnel killed, VM up: restore reopens only the tunnel'
-Check ((Test-PortAt $tunnelPort) -and (Get-TunnelRecord).pid -ne $first.pid) 'a new tunnel listens'
-
-# The VM stopped, the tunnel still ours and open: the VM starts, and the old tunnel (which ended at the
-# old VM's sshd) is replaced rather than waited on.
-$keep = (Get-TunnelRecord).pid
-Set-Content -LiteralPath $vmFile -Value 'stopped'
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'vm: started' -and $r.Out -match "tunnel: stopped \(pid $keep\)" -and $r.Out -match 'tunnel: open on' -and (Get-TunnelRecord).pid -ne $keep) 'VM down, tunnel up: restore starts the VM and replaces the tunnel'
-Check (-not (Get-Process -Id $keep -ErrorAction SilentlyContinue) -and (Test-PortAt $tunnelPort)) 'the old tunnel is gone, the new one listens'
-
-# A status that says 'not running' is read as stopped, never as running.
-Set-Content -LiteralPath $vmFile -Value 'not running'
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'vm: started' -and (Get-SshCalls $r) -contains 'start') "a VM whose status says 'not running' is started"
-
-# Under the 2 GB floor: nothing restarted, exit 3, the reason for qa.
-Stop-TestTunnel
-Set-Content -LiteralPath $vmFile -Value 'stopped'
-$env:EMU_FREE_MB = '1500'
-$r = Run @('restore')
-CheckRun $r ($r.Code -eq 3 -and $r.Out -match '1500 MB' -and $r.Out -match 'post the reason in qa' -and (Get-SshCalls $r).Count -eq 0 -and -not (Test-PortAt $tunnelPort)) 'under 2 GB: exit 3, no ssh, no tunnel'
-$env:EMU_FREE_MB = '4096'
-
-# A second restore while one runs: exit 2 at once, nothing done.
-$sha = [Security.Cryptography.SHA256]::Create()
-$hash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tunnelFile.ToLowerInvariant())) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
-$held = New-Object Threading.Mutex($true, "Global\mailcrane-emu-restore-$hash")
-try {
-    $r = Run @('restore', '-NoDevMail')
-    CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'another restore or shutdown is running' -and (Get-SshCalls $r).Count -eq 0) 'a restore during another: exit 2, nothing done'
-    $r = Run @('shutdown')
-    CheckRun $r ($r.Code -eq 2 -and (Get-SshCalls $r).Count -eq 0) 'a shutdown during a restore: exit 2, nothing done'
-} finally { $held.ReleaseMutex(); $held.Dispose() }
-
-# The VM never comes up: exit 1, no tunnel.
-$env:FAKE_VM_NOSTART = '1'
-$env:EMU_WAIT_SECONDS = '2'
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match "didn't report running" -and -not (Test-PortAt $tunnelPort)) 'a VM that never runs: exit 1, no tunnel'
-Set-RestoreEnv
-
-# The tunnel can't open: exit 1.
-$env:FAKE_TUNNEL_FAIL = '1'
-$env:EMU_WAIT_SECONDS = '2'
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match "tunnel to the VM \(qa-vm\) didn't open") 'a tunnel that never opens: exit 1'
-Set-RestoreEnv
-
-# The port held by something this script didn't start: exit 1, and it isn't touched.
-Remove-Item -Force -LiteralPath $tunnelFile -ErrorAction SilentlyContinue
-$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $tunnelPort)
-$l.Start()
-try {
-    $r = Run @('restore', '-NoDevMail')
-    CheckRun $r ($r.Code -eq 1 -and $r.Out -match "port $tunnelPort listens, but not through a tunnel this script opened") 'a foreign listener on the tunnel port: exit 1'
-    Check (Test-PortAt $tunnelPort) 'the foreign listener is left alone'
-} finally { $l.Stop() }
-
-# Not an emulator behind the tunnel: exit 1 before dev-mail.
-$env:FAKE_KERNEL = '0'
-$r = Run @('restore')
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'is not an emulator' -and -not (Test-TestPort)) 'restore to a device that is not an emulator: exit 1, no dev-mail'
-Check (-not (Test-PortAt $tunnelPort) -and -not (Test-Path -LiteralPath $tunnelFile)) 'a restore that fails after opening the tunnel closes it again'
-Set-RestoreEnv
-
-# A local entry, or no ssh config: refused before any ssh.
-$env:EMU_CONFIG = $cfgLocal
-$r = Run @('restore')
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'local emulator' -and -not $r.Log) 'restore refuses a local emulator'
-Set-RestoreEnv
-$env:EMU_SSH_CONFIG = Join-Path $dir 'missing.conf'
-$r = Run @('restore')
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no ssh config' -and -not $r.Log) 'restore refuses without the ssh config'
-Set-RestoreEnv
-
-# With dev-mail: all three come back; again: all already up.
-[IO.File]::WriteAllText($heavyLog, '')
-$r = Run @('restore')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail is up' -and $r.Out -match 'dev-mail up' -and (Test-TestPort)) 'restore brings dev-mail back too'
-$r = Run @('restore', '-NewMailEvery', '5')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail is already running' -and $r.Out -match 'tunnel: already open') 'a second restore leaves dev-mail running'
-CheckRun $r ($r.Out -match '-NewMailEvery 5 was not applied') 'restore says a running dev-mail keeps its interval'
-
-# shutdown: dev-mail stopped, disconnect, tunnel closed, VM stopped; again: still exit 0.
-$r = Run @('shutdown')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'shut down' -and $r.Out -match 'dev-mail stopped' -and (Get-SshCalls $r) -contains 'stop' -and (Get-LogLines $r) -ccontains "adb disconnect 127.0.0.1:$tunnelPort") 'shutdown: exit 0, dev-mail stopped, adb disconnected, VM stopped'
-for ($i = 0; $i -lt 20 -and ((Test-PortAt $tunnelPort) -or (Test-TestPort)); $i++) { Start-Sleep -Milliseconds 250 }
-Check (-not (Test-PortAt $tunnelPort) -and -not (Test-Path -LiteralPath $tunnelFile) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'after shutdown: tunnel closed, no record, VM stopped'
-Check (-not (Test-TestPort) -and @(Get-Keepers).Count -eq 0) 'after shutdown: no dev-mail keeper or server left'
-$r = Run @('shutdown')
-CheckRun $r ($r.Code -eq 0 -and -not ((Get-SshCalls $r) -contains 'stop')) 'a second shutdown: exit 0, no stop sent'
-
-# A tunnel opened by hand (no record): shutdown stops the VM but says the port still listens, exit 1.
-Set-Content -LiteralPath $vmFile -Value 'running'
-$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $tunnelPort)
-$l.Start()
-try {
-    $r = Run @('shutdown')
-    CheckRun $r ($r.Code -eq 1 -and $r.Out -match "port $tunnelPort still listens" -and -not ($r.Out -match 'shut down:') -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') 'shutdown with a hand-opened tunnel: VM stopped, exit 1, port reported'
-    Check (Test-PortAt $tunnelPort) 'the hand-opened listener is left alone'
-} finally { $l.Stop() }
-
-# Only the QA seat: a dev seat's restore and shutdown, and either with -Emulator, do nothing.
-Set-RestoreEnv
-foreach ($seat in 'mailbot.dev1', 'dev3', '') {
-    if ($seat) { $env:DEV_SYNC_SEAT = $seat } else { Remove-Item Env:\DEV_SYNC_SEAT -ErrorAction SilentlyContinue }
-    foreach ($v in 'restore', 'shutdown') {
-        $r = Run @($v)
-        CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'QA seat only' -and -not $r.Log -and -not (Test-PortAt $tunnelPort)) "$v as seat '$seat': refused, nothing run"
-    }
-}
-Set-RestoreEnv
-foreach ($v in 'restore', 'shutdown') {
-    $r = Run @($v, '-Emulator', 'vm1')
-    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no -Emulator' -and -not $r.Log) "$v with -Emulator: refused, nothing run"
-}
-
-# One failed `status` (an ssh timeout) is not a stopped VM: retried, and a running VM and its tunnel are left alone.
-Set-RestoreEnv
-Set-Content -LiteralPath $vmFile -Value 'running'
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'tunnel: open on') 'status test: a first restore brings the tunnel up'
-$first = Get-TunnelRecord
-$starts = (Get-TunnelStarts).Count
-$env:FAKE_STATUS_FAILS = '1'
-Remove-Item -Force -LiteralPath (Join-Path $dir 'status-count.txt') -ErrorAction SilentlyContinue
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'vm: already running' -and -not ((Get-SshCalls $r) -contains 'start')) 'a failed first status is retried: no start sent'
-Check ((Get-TunnelRecord).pid -eq $first.pid -and (Get-TunnelStarts).Count -eq $starts -and (Test-PortAt $tunnelPort)) 'a failed first status leaves the working tunnel alone'
-# Every status fails: nothing is touched, exit 1.
-$env:FAKE_STATUS_FAILS = '99'
-Remove-Item -Force -LiteralPath (Join-Path $dir 'status-count.txt') -ErrorAction SilentlyContinue
-$r = Run @('restore', '-NoDevMail')
-CheckRun $r ($r.Code -eq 1 -and $r.Out -match "can't read the VM's state" -and -not ((Get-SshCalls $r) -contains 'start') -and (Get-TunnelRecord).pid -eq $first.pid -and (Test-PortAt $tunnelPort)) 'a status that never answers: exit 1, no start, tunnel untouched'
-Set-RestoreEnv
-
-# shutdown leaves a dev seat's dev-mail running; the tunnel and VM still go.
-$r = Run @('restore', '-NoDevMail')
-$env:DEV_SYNC_SEAT = 'mailbot.dev1'
-$r = Run @('dev-mail', 'start')
-CheckRun $r ($r.Code -eq 0 -and (Test-TestPort)) 'dev seat test: a dev seat starts dev-mail'
-$env:DEV_SYNC_SEAT = 'mailbot.qa'
-$r = Run @('shutdown')
-CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'started by mailbot\.dev1, not QA: left running' -and (Get-SshCalls $r) -contains 'stop') "shutdown leaves another seat's dev-mail running"
-Check ((Test-TestPort) -and @(Get-Keepers).Count -ge 1 -and -not (Test-PortAt $tunnelPort) -and (Get-Content -Raw $vmFile).Trim() -eq 'stopped') "the dev seat's dev-mail is still up; tunnel closed, VM stopped"
-$r = Run @('dev-mail', 'stop')
-CheckRun $r ($r.Code -eq 0) 'the dev seat stops its own dev-mail'
-for ($i = 0; $i -lt 20 -and (Test-TestPort); $i++) { Start-Sleep -Milliseconds 250 }
-Set-TestEnv
-foreach ($n in 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'DEV_SYNC_SEAT', 'FAKE_STATUS_FAILS') { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue }
-
-# Clean up anything left running.
-Stop-TestTunnel
-foreach ($k in Get-Keepers) { Stop-Process -Id $k.ProcessId -Force -ErrorAction SilentlyContinue }
-$orphanFile = Join-Path $dir 'orphan.pid'
-if (Test-Path -LiteralPath $orphanFile) { Stop-Process -Id ([int](Get-Content $orphanFile)) -Force -ErrorAction SilentlyContinue }
-if (Test-Path -LiteralPath $serverPidFile) { Stop-Process -Id ([int](Get-Content $serverPidFile)) -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Milliseconds 300
-Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
-if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
-Write-Host 'all checks passed'
-exit 0
+Complete-EmuTest
