@@ -32,7 +32,9 @@ ROLES = [
     ("Error", "error", "error"),
     ("OnError", "fixed-white", "dark.surface"),
     ("Success", "success", "success"),
-    # A warning's banner (#529): fixed, so dynamic colour can't make it look like good news.
+    # Good news' and a warning's banners (#529): fixed, so dynamic colour can't make one look like the other.
+    ("SuccessContainer", "successContainer", "successContainer"),
+    ("OnSuccessContainer", "onSuccessContainer", "onSuccessContainer"),
     ("WarningContainer", "warningContainer", "warningContainer"),
     ("OnWarningContainer", "onWarningContainer", "onWarningContainer"),
 ]
@@ -98,6 +100,7 @@ def check_contrast(data):
         ("OnPrimary", "Primary"),
         ("OnPrimaryContainer", "PrimaryContainer"),
         ("OnError", "Error"),
+        ("OnSuccessContainer", "SuccessContainer"),
         ("OnWarningContainer", "WarningContainer"),
     ] + [
         (foreground, background)
@@ -174,6 +177,9 @@ def android_source(mapped, data):
     lines.extend([
         "data class MailcraneExtendedColors(",
         "    val success: Color,",
+        "    /** Good news' container and its text and icon (#529): fixed, never from dynamic colour. */",
+        "    val successContainer: Color,",
+        "    val onSuccessContainer: Color,",
         "    /** A warning's container and its text and icon (#529): fixed, never from dynamic colour. */",
         "    val warningContainer: Color,",
         "    val onWarningContainer: Color,",
@@ -184,6 +190,8 @@ def android_source(mapped, data):
         "val MailcraneLightExtendedColors =",
         "    MailcraneExtendedColors(",
         f"        success = Color({kotlin_hex(light['Success'])}),",
+        f"        successContainer = Color({kotlin_hex(light['SuccessContainer'])}),",
+        f"        onSuccessContainer = Color({kotlin_hex(light['OnSuccessContainer'])}),",
         f"        warningContainer = Color({kotlin_hex(light['WarningContainer'])}),",
         f"        onWarningContainer = Color({kotlin_hex(light['OnWarningContainer'])}),",
         f"        labels = listOf({label_list(data['light']['labels'])}),",
@@ -192,6 +200,8 @@ def android_source(mapped, data):
         "val MailcraneDarkExtendedColors =",
         "    MailcraneExtendedColors(",
         f"        success = Color({kotlin_hex(dark['Success'])}),",
+        f"        successContainer = Color({kotlin_hex(dark['SuccessContainer'])}),",
+        f"        onSuccessContainer = Color({kotlin_hex(dark['OnSuccessContainer'])}),",
         f"        warningContainer = Color({kotlin_hex(dark['WarningContainer'])}),",
         f"        onWarningContainer = Color({kotlin_hex(dark['OnWarningContainer'])}),",
         f"        labels = listOf({label_list(data['dark']['labels'])}),",

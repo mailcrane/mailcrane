@@ -21,10 +21,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.CannotDecryptReason
@@ -177,7 +175,7 @@ internal fun groupedFingerprint(hex: String): String =
         .chunked(4)
         .joinToString(" ")
 
-/** [fingerprint]'s long key id (RFC 9580 §5.5.4), grouped: what the banner shows. */
+/** [fingerprint]'s long key id (RFC 9580 §5.5.4), grouped: what the banner shows when it isn't a problem. */
 internal fun shortFingerprint(fingerprint: String): String = groupedFingerprint(shortFingerprintHex(fingerprint))
 
 /**
@@ -203,24 +201,23 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
         }
     val detail = model.detail?.let { stringResource(it) }
     // A problem is checked against Contacts' keys, so it gets the whole fingerprint: a 64-bit key id is easy to
-    // forge (RFC 9580 §5.5.4). Good news keeps the short form (#2032 review).
-    val fingerprintHex =
+    // forge (RFC 9580 §5.5.4). Good news and neutral states keep the key id (#2032 review).
+    val fingerprint =
         model.fingerprint?.let {
-            if (model.tone ==
-                CryptoTone.POSITIVE
-            ) {
-                shortFingerprintHex(it)
+            if (model.tone.isProblem) {
+                groupedFingerprint(
+                    it,
+                )
             } else {
-                it
+                shortFingerprint(it)
             }
         }
-    val fingerprint = fingerprintHex?.let(::groupedFingerprint)
     val spoken =
         listOfNotNull(
             stringResource(toneLabel(model.tone)),
             title,
             detail,
-            fingerprintHex?.let { stringResource(R.string.pgp_fingerprint_spoken, spokenFingerprint(it)) },
+            fingerprint?.let { stringResource(R.string.pgp_fingerprint_spoken, spokenFingerprint(it)) },
         ).joinToString(". ")
     Surface(
         color = container,
@@ -252,9 +249,11 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
                 Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 detail?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                 fingerprint?.let {
-                    // Left to right always: an all-digit key id has no strong character, so in an RTL locale its
-                    // groups would read in reverse (#2032 review).
-                    Text(it, style = fingerprintTextStyle(MaterialTheme.typography.bodyMedium))
+                    Text(
+                        fingerprintLine(it),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace,
+                    )
                 }
             }
         }
@@ -268,19 +267,18 @@ internal fun cryptoToneColors(
     brand: MailcraneExtendedColors,
 ): Pair<Color, Color> =
     when (tone) {
-        CryptoTone.POSITIVE -> scheme.primaryContainer to scheme.onPrimaryContainer
+        // Both fixed, not scheme roles: dynamic colour could make a warning look like good news (#2032 review).
+        CryptoTone.POSITIVE -> brand.successContainer to brand.onSuccessContainer
         CryptoTone.NEUTRAL -> scheme.surfaceContainerHigh to scheme.onSurface
-        // Fixed, not a scheme role: dynamic colour could make a warning look like good news (#2032 review).
         CryptoTone.WARNING -> brand.warningContainer to brand.onWarningContainer
         CryptoTone.ERROR -> scheme.errorContainer to scheme.onErrorContainer
     }
 
 /**
- * A fingerprint's text: monospace, and left to right always. An all-digit key id has no strong character, so in an
- * RTL locale its groups would otherwise read in reverse (#2032 review).
+ * A grouped fingerprint as drawn: isolated left to right, so an all-digit key id keeps its group order in an RTL
+ * locale, while its lines still align with the banner's other text (#2032 review).
  */
-internal fun fingerprintTextStyle(base: TextStyle): TextStyle =
-    base.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr)
+internal fun fingerprintLine(grouped: String): String = ltrIsolate(grouped)
 
 private val CryptoTone.isProblem: Boolean get() = this == CryptoTone.WARNING || this == CryptoTone.ERROR
 

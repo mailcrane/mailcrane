@@ -12,8 +12,6 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.style.TextDirection
 import app.mailcrane.BuildConfig
 import app.mailcrane.R
 import app.mailcrane.core.CannotDecryptReason
@@ -226,12 +224,13 @@ class CryptoBannerTest {
         assertFalse(BuildConfig.CRYPTO_UI)
     }
 
-    /** #2032 review: a key not on file, or a bad signature, is compared in full; good news keeps the key id. */
+    /** #2032 review: a key not on file, or a bad signature, is compared in full; other states keep the key id. */
     @Test
-    fun aProblemShowsTheWholeFingerprintAndGoodNewsTheKeyId() {
+    fun aProblemShowsTheWholeFingerprintAndOtherStatesTheKeyId() {
         val shown =
             listOf(
                 status(CryptoSignature.Valid(fpr, true)),
+                status(CryptoSignature.Valid(fpr, true), encryption = CryptoEncryption.None),
                 status(CryptoSignature.Valid(fpr, false)),
                 status(CryptoSignature.Bad(fpr)),
             )
@@ -245,7 +244,10 @@ class CryptoBannerTest {
             }
         }
         val spoken =
-            listOf(CryptoTone.POSITIVE, CryptoTone.WARNING, CryptoTone.ERROR).mapIndexed { i, tone ->
+            listOf(CryptoTone.POSITIVE, CryptoTone.NEUTRAL, CryptoTone.WARNING, CryptoTone.ERROR).mapIndexed {
+                i,
+                tone,
+                ->
                 compose
                     .onAllNodes(hasTestTag(cryptoBannerTag(tone)) and hasAnyAncestor(hasTestTag("row-$i")))
                     .fetchSemanticsNodes()
@@ -253,26 +255,39 @@ class CryptoBannerTest {
                     .config[SemanticsProperties.ContentDescription]
                     .single()
             }
-        assertTrue(spoken[0], spoken[0].contains(spokenFingerprint("89ABCDEF01234567")))
-        assertFalse(spoken[0], spoken[0].contains(spokenFingerprint(fpr)))
-        assertTrue(spoken[1], spoken[1].contains(spokenFingerprint(fpr)))
+        for (i in 0..1) {
+            assertTrue(spoken[i], spoken[i].contains(spokenFingerprint("89ABCDEF01234567")))
+            assertFalse(spoken[i], spoken[i].contains(spokenFingerprint(fpr)))
+        }
         assertTrue(spoken[2], spoken[2].contains(spokenFingerprint(fpr)))
+        assertTrue(spoken[3], spoken[3].contains(spokenFingerprint(fpr)))
     }
 
-    /** #2032 review: a warning's colours are the brand's, whatever the (dynamic) scheme's tertiary is. */
+    /** #2032 review: good news and a warning keep the brand's colours, whatever the (dynamic) scheme is. */
     @Test
-    fun aWarningKeepsTheBrandsColoursWhateverTheScheme() {
-        val green = Color(0xFF00C853)
-        val scheme = lightColorScheme(tertiaryContainer = green, onTertiaryContainer = green)
+    fun goodNewsAndAWarningKeepTheBrandsColoursWhateverTheScheme() {
+        val amber = Color(0xFFFFF1DC)
+        val scheme =
+            lightColorScheme(
+                primaryContainer = amber,
+                onPrimaryContainer = amber,
+                tertiaryContainer = amber,
+                onTertiaryContainer = amber,
+            )
+        val brand = MailcraneLightExtendedColors
         assertEquals(
-            MailcraneLightExtendedColors.warningContainer to MailcraneLightExtendedColors.onWarningContainer,
-            cryptoToneColors(CryptoTone.WARNING, scheme, MailcraneLightExtendedColors),
+            brand.successContainer to brand.onSuccessContainer,
+            cryptoToneColors(CryptoTone.POSITIVE, scheme, brand),
+        )
+        assertEquals(
+            brand.warningContainer to brand.onWarningContainer,
+            cryptoToneColors(CryptoTone.WARNING, scheme, brand),
         )
     }
 
     /** #2032 review: an all-digit key id keeps its order in a right-to-left locale. */
     @Test
     fun aFingerprintIsAlwaysLeftToRight() {
-        assertEquals(TextDirection.Ltr, fingerprintTextStyle(TextStyle()).textDirection)
+        assertEquals("\u20660123 4567 8901 2345\u2069", fingerprintLine("0123 4567 8901 2345"))
     }
 }

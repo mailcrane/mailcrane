@@ -48,15 +48,19 @@ fun MailcraneTheme(
             darkTheme -> MailcraneDarkColors
             else -> MailcraneLightColors
         }
+    val fade: AnimationSpec<Color> = if (reducedMotion) snap() else tween(THEME_FADE_MS)
     MaterialExpressiveTheme(
         // Switching theme fades the colours across instead of snapping in one frame (#339); with
         // animations off it snaps.
-        colorScheme = animateColorScheme(target, if (reducedMotion) snap() else tween(THEME_FADE_MS)),
+        colorScheme = animateColorScheme(target, fade),
         motionScheme = if (reducedMotion) MotionScheme.standard() else MotionScheme.expressive(),
     ) {
         CompositionLocalProvider(
             LocalMailcraneExtendedColors provides
-                if (darkTheme) MailcraneDarkExtendedColors else MailcraneLightExtendedColors,
+                animateExtendedColors(
+                    if (darkTheme) MailcraneDarkExtendedColors else MailcraneLightExtendedColors,
+                    fade,
+                ),
             content = content,
         )
     }
@@ -64,6 +68,24 @@ fun MailcraneTheme(
 
 /** How long switching between light and dark takes. */
 const val THEME_FADE_MS = 300
+
+/** [target], each colour animated with [spec] whenever it changes, as the scheme's are (#2032 self-review). */
+@Composable
+fun animateExtendedColors(
+    target: MailcraneExtendedColors,
+    spec: AnimationSpec<Color>,
+): MailcraneExtendedColors {
+    @Composable
+    fun Color.animated(): Color = animateColorAsState(this, spec, label = "theme").value
+    return MailcraneExtendedColors(
+        success = target.success.animated(),
+        successContainer = target.successContainer.animated(),
+        onSuccessContainer = target.onSuccessContainer.animated(),
+        warningContainer = target.warningContainer.animated(),
+        onWarningContainer = target.onWarningContainer.animated(),
+        labels = target.labels.map { it.animated() },
+    )
+}
 
 /** [target], each colour animated with [spec] whenever it changes. */
 @Composable
