@@ -112,4 +112,8 @@
     <string name="invite_failed_already">You’ve already answered this invite</string>
     <string name="invite_failed_earlier">Your earlier answer is still being sent. Try again in a moment.</string>
     <string name="invite_failed">Couldn’t send your answer</string>
+    <!-- #264: the sender marked the message High priority. Read by TalkBack on a list row, among its other states. -->
+    <string name="message_a11y_high_priority">High priority.</string>
+    <!-- #264: shown with an exclamation-mark icon in the open message's header when the sender marked it High. -->
+    <string name="message_priority_high">High priority</string>
 </resources>

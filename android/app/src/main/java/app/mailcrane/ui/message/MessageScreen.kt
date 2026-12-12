@@ -124,6 +124,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.PrintLabels
+import app.mailcrane.core.Priority
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
@@ -754,6 +755,33 @@ internal fun Headers(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        if (message.priority == Priority.HIGH) HighPriorityLine()
+    }
+}
+
+/**
+ * "High priority" with the list row's icon (#264), so neither the shape nor the colour alone tells it (P8). Only for
+ * High: the sender sets it, so it is a modest mark, and Low shows nothing. TalkBack reads it as one item.
+ */
+@Composable
+private fun HighPriorityLine() {
+    val iconSize = with(LocalDensity.current) { 18.sp.toDp() }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier.testTag(MESSAGE_PRIORITY).semantics(mergeDescendants = true) {},
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_mc_priority_high),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.error,
+            modifier = Modifier.size(iconSize),
+        )
+        Text(
+            text = stringResource(R.string.message_priority_high),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.error,
+        )
     }
 }
 
@@ -1467,6 +1495,7 @@ internal const val REPLY_BAR = "reply-bar"
 
 /** The open message's header, its sender address line and its details toggle (#1361). */
 internal const val MESSAGE_HEADER = "message-header"
+internal const val MESSAGE_PRIORITY = "message-priority"
 internal const val SENDER_ADDRESS = "sender-address"
 internal const val HEADER_TOGGLE = "header-toggle"
 

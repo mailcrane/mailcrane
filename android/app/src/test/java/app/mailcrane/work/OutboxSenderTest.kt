@@ -46,7 +46,7 @@ class OutboxSenderTest {
         fun status(
             remaining: UInt,
             held: UInt,
-        ) = OutboxStatus(remaining, held, null)
+        ) = OutboxStatus(remaining, held, null, null)
         assertEquals(AfterPass.SAVE_AND_STOP, afterPass(status(0u, 0u), savedWhileHeld = false))
         assertEquals(AfterPass.SAVE_AND_STOP, afterPass(status(0u, 0u), savedWhileHeld = true))
         assertEquals(AfterPass.SAVE_AND_WAIT, afterPass(status(1u, 1u), savedWhileHeld = false))
@@ -75,11 +75,11 @@ class OutboxSenderTest {
                 } catch (_: SyncFailure) {
                     null
                 }
-            pass { OutboxStatus(1u, 1u, null) }
-            pass { OutboxStatus(0u, 0u, null) }
+            pass { OutboxStatus(1u, 1u, null, null) }
+            pass { OutboxStatus(0u, 0u, null, null) }
             pass { throw SyncFailure.Failed(SyncErrorKind.STORAGE) }
             pass { throw SyncFailure.Failed(SyncErrorKind.NETWORK) }
-            pass { OutboxStatus(0u, 0u, null) }
+            pass { OutboxStatus(0u, 0u, null, null) }
             assertEquals(
                 listOf("recover", "send", "recover", "send", "send", "recover", "send", "send"),
                 log,
