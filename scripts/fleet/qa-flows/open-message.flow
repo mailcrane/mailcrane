@@ -1,0 +1,9 @@
+# Opens the first message of the inbox and takes light, dark and large-text screenshots (#2016).
+# Run: scripts/fleet/qa-flow.ps1 -Flow scripts/fleet/qa-flows/open-message.flow
+# Coordinates are for the 1080x2400 emulator; the row is found by its subject text first.
+wait-text "Inbox" 20
+tap 540 520
+wait-text "Reply" 15
+shots message
+key BACK
+wait-text "Inbox" 10
