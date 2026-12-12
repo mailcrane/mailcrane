@@ -442,6 +442,7 @@ private fun AccountPageScope.AccountRows(
         },
         signature = { SignatureRow(account.id, onOpen = { open(AccountSubPage.SIGNATURE) }) },
         sentCopies = { SaveSentSection(account.id) },
+        readReceipts = { ReadReceiptsSection(account.id) },
         colour = { AccountColorSection(account.id, onChanged = onChanged) },
         trustedImages = { TrustedImagesRow(account, onOpen = { open(AccountSubPage.TRUSTED_IMAGES) }) },
     )
@@ -449,7 +450,8 @@ private fun AccountPageScope.AccountRows(
 
 /**
  * The rows of an account's page, one line each, in #1284's order: the status line, Sign-in, Your name, Signature,
- * Notifications, Sent copies, Colour, Rules and Server settings, then the trusted image senders' row (#555, #2024).
+ * Notifications, Sent copies, Read receipts (#264), Colour, Rules and Server settings, then the trusted image senders'
+ * row (#555, #2024).
  * The rows that read their own settings come in as slots. Encryption joins them once #824/#529 give it its flag.
  */
 @Composable
@@ -462,6 +464,8 @@ internal fun AccountRowsContent(
     yourName: @Composable () -> Unit,
     signature: @Composable () -> Unit,
     sentCopies: @Composable () -> Unit,
+    /** Ask or Never for the read receipts other senders ask for (#264). */
+    readReceipts: @Composable () -> Unit = {},
     colour: @Composable () -> Unit,
     /** Opens Update password for a password account (#766). */
     onUpdatePassword: () -> Unit = {},
@@ -481,6 +485,7 @@ internal fun AccountRowsContent(
         modifier = Modifier.testTag("account-notifications"),
     )
     Highlightable(listOf("save_sent")) { sentCopies() }
+    Highlightable(listOf("read_receipts")) { readReceipts() }
     Highlightable(listOf("account_color")) { colour() }
     OpeningRow(
         title = stringResource(R.string.account_page_rules_header),

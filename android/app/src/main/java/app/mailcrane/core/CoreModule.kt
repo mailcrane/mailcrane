@@ -104,6 +104,13 @@ object CoreModule {
         outbox: OutboxSender,
     ): InviteCore = UniffiInviteCore(dbPath = dbPath(context), outbox = outbox)
 
+    /** Read receipts (#264): Send queues one through the outbox, as an invite's answer. */
+    @Provides
+    fun provideReceiptCore(
+        @ApplicationContext context: Context,
+        outbox: OutboxSender,
+    ): ReceiptCore = UniffiReceiptCore(dbPath = dbPath(context), outbox = outbox)
+
     /** The accounts whose outbox may have changed (#1358): the open Outbox re-reads on each. */
     @Provides
     @OutboxChangeFlow

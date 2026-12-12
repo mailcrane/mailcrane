@@ -24,6 +24,15 @@ interface AccountSettingsCore {
         setting: SaveSentSetting,
     )
 
+    /** "Read receipts" (#264): Ask or Never. A fake without it fails, so its row is left out. @throws SettingsFailure */
+    suspend fun getReadReceiptPolicy(accountId: Long): ReceiptPolicy = throw SettingsFailure.Storage()
+
+    /** @throws SettingsFailure */
+    suspend fun setReadReceiptPolicy(
+        accountId: Long,
+        policy: ReceiptPolicy,
+    ): Unit = throw SettingsFailure.Storage()
+
     /** The marker colour the user chose (0–7), or null when automatic (M4-20). @throws SettingsFailure */
     suspend fun getAccountColor(accountId: Long): Int?
 
@@ -99,6 +108,14 @@ class UniffiAccountSettingsCore(
         accountId: Long,
         setting: SaveSentSetting,
     ) = withContext(io) { setSaveSent(dbPath, accountId, setting) }
+
+    override suspend fun getReadReceiptPolicy(accountId: Long): ReceiptPolicy =
+        withContext(io) { getReadReceiptPolicy(dbPath, accountId) }
+
+    override suspend fun setReadReceiptPolicy(
+        accountId: Long,
+        policy: ReceiptPolicy,
+    ) = withContext(io) { setReadReceiptPolicy(dbPath, accountId, policy) }
 
     override suspend fun getAccountColor(accountId: Long): Int? =
         withContext(io) { getAccountColor(dbPath, accountId)?.toInt() }

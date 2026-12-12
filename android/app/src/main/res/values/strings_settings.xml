@@ -156,4 +156,13 @@
     <string name="about_licence_data">Data %1$s · %2$s</string>
     <!-- Above a licence text, before the web address where the library or data can be obtained (shown after it, left to right) -->
     <string name="about_licence_source">Source:</string>
+    <!-- #264: the account setting for read receipts other senders ask for (RFC 8098). -->
+    <string name="settings_read_receipts_header">Read receipts</string>
+    <!-- #264: the default choice: a banner on the message offers Send and Don't send. -->
+    <string name="settings_read_receipts_ask">Ask</string>
+    <string name="settings_read_receipts_ask_summary">When a sender asks for one, the message offers Send and Don’t send. Opening a message never sends one.</string>
+    <!-- #264: never send a read receipt, and never ask. -->
+    <string name="settings_read_receipts_never">Never</string>
+    <!-- #264: words the settings search also finds "Read receipts" by, comma-separated. -->
+    <string name="search_syn_read_receipts">receipt, MDN, return receipt, disposition notification</string>
 </resources>

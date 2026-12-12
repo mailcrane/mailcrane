@@ -1,0 +1,51 @@
+package app.mailcrane.core
+
+import app.mailcrane.work.OutboxSender
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+
+/**
+ * The reader's answer to a read receipt request (#264, RFC 8098): Send queues the receipt in the outbox, Don't send
+ * sends nothing; either way the message isn't asked again. Only a tap calls these: nothing sends a receipt because
+ * a message was opened, synced or notified. An interface so the banner can be tested with a fake.
+ */
+interface ReceiptCore {
+    /** Queues the read receipt for message [messageId] of account [accountId]. @throws ReceiptFailure */
+    suspend fun send(
+        accountId: Long,
+        messageId: Long,
+    )
+
+    /** Turns down message [messageId]'s request. @throws ReceiptFailure */
+    suspend fun decline(messageId: Long)
+}
+
+class UniffiReceiptCore(
+    private val dbPath: String,
+    private val outbox: OutboxSender? = null,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    // Seams for tests: the FFI calls, and waking the outbox.
+    private val queue: (String, Long) -> Unit = ::sendReadReceipt,
+    private val turnDown: (String, Long) -> Unit = ::declineReadReceipt,
+    private val wake: (accountId: Long) -> Unit = { outbox?.kick(it) },
+) : ReceiptCore {
+    override suspend fun send(
+        accountId: Long,
+        messageId: Long,
+    ) {
+        // Not cancellable: once the core has queued the receipt, the outbox must hear of it, as for an invite's
+        // answer (#2039 review). Offline, it waits in the outbox and goes on a later run, after a restart too.
+        withContext(NonCancellable) {
+            withContext(io) { queue(dbPath, messageId) }
+            try {
+                wake(accountId)
+            } catch (_: Exception) {
+                // It's queued, so not a refusal: the outbox sends it on its next run.
+            }
+        }
+    }
+
+    override suspend fun decline(messageId: Long) = withContext(io) { turnDown(dbPath, messageId) }
+}

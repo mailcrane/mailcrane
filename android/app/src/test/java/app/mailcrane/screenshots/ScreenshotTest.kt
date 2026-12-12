@@ -24,6 +24,7 @@ import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.core.ReceiptPolicy
 import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
@@ -37,6 +38,7 @@ import app.mailcrane.settings.AccountColorState
 import app.mailcrane.settings.AccountsSection
 import app.mailcrane.settings.DisplayNameRowContent
 import app.mailcrane.settings.LocalSwipePreviewNow
+import app.mailcrane.settings.ReadReceiptsContent
 import app.mailcrane.settings.RulesList
 import app.mailcrane.settings.RulesState
 import app.mailcrane.settings.SaveSentContent
@@ -295,6 +297,7 @@ class ScreenshotTest {
                 DisplayNameRowContent(name = "Ann", onClick = {})
                 SignatureRowContent(enabled = true, onOpen = {})
                 SaveSentContent(current = SaveSentSetting.AUTOMATIC, onChange = {})
+                ReadReceiptsContent(current = ReceiptPolicy.ASK, onChange = {})
                 AccountColorContent(state = AccountColorState(chosen = null, automatic = 3), onChange = {})
             }
         }

@@ -379,6 +379,22 @@ fun MessageScreen(
                 onAnswer = { answer, text -> invites.answer(m.id, m.accountId, answer, text) },
             )
         }
+    // A read receipt's Send and Don't send (#264): its own view model. Only these taps send one, never opening the
+    // message. Answered from the message's own account, as an invite (#1785): without one, no banner.
+    val receipts: ReadReceiptViewModel = hiltViewModel()
+    val receiptsAnswered by receipts.answered.collectAsStateWithLifecycle()
+    val receiptsWaiting by receipts.waiting.collectAsStateWithLifecycle()
+    LaunchedEffect(receipts) {
+        receipts.failures.collect { snackbar.showSnackbar(resources.getString(R.string.receipt_failed)) }
+    }
+    val receiptAnswering =
+        open?.message?.takeIf { it.accountId > 0 && receiptOffer(it, receiptsAnswered) != null }?.let { m ->
+            ReceiptAnswering(
+                waiting = m.id in receiptsWaiting,
+                onSend = { receipts.send(m.id, m.accountId) },
+                onDecline = { receipts.decline(m.id) },
+            )
+        }
     MessageContent(
         state = state,
         onBack = onBack,
@@ -431,6 +447,7 @@ fun MessageScreen(
         inlinePart = viewModel::inlinePart,
         onOpenLink = { viewModel.onLinkTapped(it.toString()) },
         invite = inviteAnswering,
+        receipt = receiptAnswering,
     )
 }
 
@@ -465,6 +482,8 @@ fun MessageContent(
     onTrustImages: (TrustKind) -> Unit = {},
     /** Accept, Maybe and Decline on a calendar invite's card (#263); null shows the card without them. */
     invite: InviteAnswering? = null,
+    /** Send and Don't send on a read receipt request (#264); null shows no banner. */
+    receipt: ReceiptAnswering? = null,
 ) {
     // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
@@ -566,6 +585,7 @@ fun MessageContent(
                         onSaveAttachment,
                         onTrustImages,
                         invite,
+                        receipt,
                     )
             }
         }
@@ -590,6 +610,7 @@ private fun Message(
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
     onTrustImages: (TrustKind) -> Unit = {},
     invite: InviteAnswering? = null,
+    receipt: ReceiptAnswering? = null,
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
         MessageBodyContent(
@@ -609,6 +630,7 @@ private fun Message(
             onSaveAttachment,
             onTrustImages,
             invite,
+            receipt,
         )
     }
 }
@@ -641,6 +663,11 @@ internal fun MessageBodyContent(
     onTrustImages: ((TrustKind) -> Unit)? = null,
     /** Answering the message's calendar invite (#263); a conversation's card passes null: the full reader answers. */
     invite: InviteAnswering? = null,
+    /**
+     * Answering the message's read receipt request (#264); null shows no banner. A conversation's card passes null:
+     * the full reader answers, as for an invite.
+     */
+    receipt: ReceiptAnswering? = null,
 ) {
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
@@ -648,6 +675,7 @@ internal fun MessageBodyContent(
     // Drawn here, in native UI outside the content, so a message can't imitate it (#529); behind the crypto flag.
     if (CryptoUi.enabled) CryptoBanner(cryptoBannerOf(message.crypto, message.from.email.trim()))
     message.invite?.let { InviteCardView(it, invite?.waiting == true, invite?.onAnswer) }
+    receipt?.let { answering -> message.receiptRequest?.let { ReadReceiptBanner(it, answering) } }
     state.unsubscribe?.let {
         UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
     }

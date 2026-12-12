@@ -168,6 +168,8 @@ data class FilledContent(
     val plainTextOnly: Boolean = false,
     /** The priority it was filled with (#264): picking another is the user's change, as formatting is. */
     val priority: Priority = Priority.NORMAL,
+    /** Whether it was filled asking for a read receipt (#264): turning it on or off is the user's change too. */
+    val requestReadReceipt: Boolean = false,
 )
 
 /**
@@ -239,6 +241,11 @@ data class ComposeUiState(
     val references: List<String> = emptyList(),
     /** The priority to send it with (#264); kept with a saved draft and through Undo send (#949). */
     val priority: Priority = Priority.NORMAL,
+    /**
+     * Ask for a read receipt (#264, RFC 8098): adds `Disposition-Notification-To` with the From address. Kept with a
+     * saved draft and through Undo send, as the priority is; never carried into a reply or forward.
+     */
+    val requestReadReceipt: Boolean = false,
     /** The reply this screen was filled for, so rotation doesn't fill it again. */
     val prefilledFor: ReplyRequest? = null,
     /** The signature put into [body], so a change of From can swap it if it wasn't edited. */
@@ -377,6 +384,7 @@ data class ComposeUiState(
                 bodyStyles = formattingOf(body, bodyStyles),
                 plainTextOnly = plainTextOnly,
                 priority = priority,
+                requestReadReceipt = requestReadReceipt,
             )
 
     /** Who the message is from now, in [FilledSender]'s terms (#1986 review). */
@@ -564,8 +572,9 @@ class ComposeViewModel
                             showCcBcc = it.showCcBcc || prefill.cc.isNotEmpty() || prefill.bcc.isNotEmpty(),
                             subject = prefill.subject,
                             subjectRevision = it.subjectRevision + 1,
-                            // Never the priority of a message picked before (#264).
+                            // Never the priority or receipt request of a message picked before (#264).
                             priority = Priority.NORMAL,
+                            requestReadReceipt = false,
                             // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
                             signatureAdded = !prefill.signature,
                             sharedFiles = prefill.attachments.ifEmpty { null },
@@ -807,6 +816,7 @@ class ComposeViewModel
                         forwardExcluded = draft.forwardExcluded,
                         forwardedFiles = null,
                         priority = draft.priority,
+                        requestReadReceipt = draft.requestReadReceipt,
                         // Its identity too (#1661); its Bcc is in the saved Bcc field already.
                         identity = draft.identity,
                         identityBcc = identityBcc.toSet(),
@@ -1087,6 +1097,7 @@ class ComposeViewModel
             fun entries(f: RecipientFieldState) = f.chips.map { it.text } + listOf(f.input).filter { it.isNotBlank() }
             return ComposeDraft(
                 priority = priority,
+                requestReadReceipt = requestReadReceipt,
                 accountId = account,
                 to = entries(to),
                 cc = entries(cc),
@@ -1282,6 +1293,7 @@ class ComposeViewModel
                         subjectRevision = it.subjectRevision + 1,
                         signature = signature,
                         priority = draft.priority,
+                        requestReadReceipt = draft.requestReadReceipt,
                         inReplyTo = draft.inReplyTo,
                         references = draft.references,
                         forwardAttachmentsOf = draft.forwardAttachmentsOf,
@@ -1677,6 +1689,15 @@ class ComposeViewModel
             scheduleSave()
         }
 
+        /** Asks for a read receipt (#264); kept with its draft, so a change is saved like an edit, as the priority. */
+        fun setRequestReadReceipt(request: Boolean) {
+            val s = _state.value
+            // As the priority: nothing is edited while sending, or while a draft or reply loads (#435).
+            if (s.requestReadReceipt == request || s.loadingContent || s.sending) return
+            _state.update { it.copy(requestReadReceipt = request) }
+            scheduleSave()
+        }
+
         fun dismissError() {
             bannerHadMarks = false
             _state.update { it.copy(error = null, errorAddresses = emptyList()) }
@@ -1717,6 +1738,7 @@ class ComposeViewModel
             val draft =
                 ComposeDraft(
                     priority = committed.priority,
+                    requestReadReceipt = committed.requestReadReceipt,
                     accountId = accountId,
                     to = committed.to.chips.map { it.text },
                     cc = committed.cc.chips.map { it.text },
@@ -1792,6 +1814,7 @@ class ComposeViewModel
             val draft =
                 ComposeDraft(
                     priority = committed.priority,
+                    requestReadReceipt = committed.requestReadReceipt,
                     accountId = accountId,
                     to = committed.to.chips.map { it.text },
                     cc = committed.cc.chips.map { it.text },

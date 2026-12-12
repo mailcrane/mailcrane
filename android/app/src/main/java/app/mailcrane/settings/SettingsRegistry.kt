@@ -303,6 +303,14 @@ val settingsRegistry: List<SettingEntry> =
             screen = SettingsScreenId.Account,
             scope = SettingScope.Account,
         ),
+        // Ask or Never for read receipts (#264).
+        SettingEntry(
+            "read_receipts",
+            R.string.settings_read_receipts_header,
+            synonyms = listOf(R.string.search_syn_read_receipts),
+            screen = SettingsScreenId.Account,
+            scope = SettingScope.Account,
+        ),
         SettingEntry(
             "account_color",
             R.string.settings_account_color_header,

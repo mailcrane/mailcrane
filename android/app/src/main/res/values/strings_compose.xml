@@ -100,4 +100,6 @@
     <string name="compose_priority_high">High</string>
     <string name="compose_priority_normal">Normal</string>
     <string name="compose_priority_low">Low</string>
+    <!-- #264: Compose's More options item, with a check box: asks the recipient's app to send a read receipt (Disposition-Notification-To). -->
+    <string name="compose_request_receipt">Request read receipt</string>
 </resources>
