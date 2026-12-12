@@ -28,6 +28,8 @@ fn draft() -> OutgoingMessage {
         rich: None,
         calendar: None,
         autocrypt: None,
+        request_read_receipt: false,
+        report: None,
     }
 }
 
@@ -814,4 +816,73 @@ fn reply_to_is_written_and_bad_addresses_left_out() {
     );
     assert!(!head.contains("not an address") && !head.contains("x@example.net"));
     assert!(!text(&build(&draft())).contains("Reply-To"));
+}
+
+/// RFC 8098 §2.1 (#264): a request names the sender's address, once; none
+/// when not asked.
+#[test]
+fn a_read_receipt_request_names_the_sender_once() {
+    let mut d = draft();
+    assert!(!text(&build(&d)).contains("Disposition-Notification-To"));
+    d.request_read_receipt = true;
+    let built = text(&build(&d));
+    assert_eq!(
+        built.matches("Disposition-Notification-To:").count(),
+        1,
+        "{built}"
+    );
+    assert!(built.contains("\r\nDisposition-Notification-To: <ann@example.org>\r\n"));
+    assert_wire_format(built.as_bytes());
+    let parsed = crate::parse_message(built.as_bytes()).expect("parses");
+    assert_eq!(parsed.disposition_notification_to.len(), 1);
+    assert_eq!(
+        parsed.disposition_notification_to[0].email,
+        "ann@example.org"
+    );
+}
+
+/// RFC 8098 §3 and RFC 6522 (#264): a read receipt is `multipart/report`,
+/// the text then the 7-bit disposition notification, and never asks for a
+/// receipt itself.
+#[test]
+fn a_read_receipt_is_a_disposition_report() {
+    let mut d = draft();
+    d.subject = "Read: Lunch".into();
+    d.body_text = "Your message was displayed.".into();
+    d.request_read_receipt = true;
+    d.report = Some(DispositionReport {
+        original_message_id: Some("lunch@example.net".into()),
+    });
+    let built = text(&build(&d));
+    assert_wire_format(built.as_bytes());
+    assert!(!built.contains("Disposition-Notification-To"), "{built}");
+    let boundary = "=_mcr_abababababababababababababababab";
+    let want = format!(
+        "Content-Type: multipart/report; report-type=disposition-notification;\r\n \
+         boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n"
+    );
+    assert!(built.contains(&want), "{built}");
+    let report = format!(
+        "\r\n--{boundary}\r\nContent-Type: message/disposition-notification\r\n\r\n\
+         Reporting-UA: Mailcrane\r\n\
+         Final-Recipient: rfc822;ann@example.org\r\n\
+         Original-Message-ID: <lunch@example.net>\r\n\
+         Disposition: manual-action/MDN-sent-manually; displayed\r\n\
+         \r\n--{boundary}--\r\n"
+    );
+    assert!(built.ends_with(&report), "{built}");
+    let after_headers = built.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    assert!(after_headers.is_ascii());
+    let parsed = crate::parse_message(built.as_bytes()).expect("parses");
+    assert!(parsed
+        .text_plain
+        .as_deref()
+        .is_some_and(|t| t.contains("Your message was displayed.")));
+    // No Original-Message-ID when the original had no valid one (§3.2.5).
+    d.report = Some(DispositionReport {
+        original_message_id: Some("no id\r\nBcc: x@example.com".into()),
+    });
+    let built = text(&build(&d));
+    assert!(!built.contains("Original-Message-ID"), "{built}");
+    assert!(!built.contains("Bcc:"), "{built}");
 }

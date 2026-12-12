@@ -502,8 +502,8 @@ pub fn report_moves_dropped(
 }
 
 /// The user's action an op carries out; `None` for an
-/// [`OpKind::Undelete`], which the store queues itself (#1435) and is
-/// never reported.
+/// [`OpKind::Undelete`], which the store queues itself (#1435), and an
+/// [`OpKind::MarkMdnSent`] (#264): never reported.
 pub(crate) fn user_action(kind: OpKind) -> Option<ActionKind> {
     Some(match kind {
         OpKind::MarkRead => ActionKind::MarkRead,
@@ -513,7 +513,8 @@ pub(crate) fn user_action(kind: OpKind) -> Option<ActionKind> {
         OpKind::Move => ActionKind::Move,
         OpKind::Expunge => ActionKind::Delete,
         OpKind::AddKeyword(_) | OpKind::RemoveKeyword(_) => ActionKind::ColourFlag,
-        OpKind::Undelete => return None,
+        // Queued with a read receipt (#264), never by an action of its own.
+        OpKind::Undelete | OpKind::MarkMdnSent => return None,
     })
 }
 
@@ -683,6 +684,21 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
             session
                 .uid_store_flag(&uids, SystemFlag::Deleted, false)
                 .await?;
+            Ok(Outcome::Done { expunged: false })
+        }
+        // `UID STORE +FLAGS ($MDNSent)` (#264; RFC 3503 §2, RFC 9051 §6.4.6):
+        // a fixed atom. Where the server won't keep it for good (RFC 9051
+        // §7.1) it is kept on this device as well, so the message never asks
+        // again; nothing is reported, as the user has nothing to do.
+        OpKind::MarkMdnSent => {
+            session
+                .uid_store_keyword(&uids, mailcrane_store::MDN_SENT, true)
+                .await?;
+            if !info.keeps_keyword(mailcrane_store::MDN_SENT) {
+                store
+                    .keep_mdn_sent_local(op.folder_id, &op.messages)
+                    .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+            }
             Ok(Outcome::Done { expunged: false })
         }
         // `UID STORE +FLAGS ($labelN)` / `-FLAGS` (#262; RFC 9051 §6.4.6 STORE,

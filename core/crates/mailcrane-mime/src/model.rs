@@ -116,6 +116,16 @@ pub struct ParsedMessage {
     /// The sender's priority, from `X-Priority`, `Importance` or `Priority`
     /// (#264); [`Priority::Normal`] when none says otherwise.
     pub priority: Priority,
+    /// Where the sender asks for a read receipt to go (#264):
+    /// `Disposition-Notification-To` (RFC 8098 §2.1). Empty unless the
+    /// message holds exactly one such field and every address in it is valid;
+    /// it may still name more than one address, which the app doesn't answer.
+    pub disposition_notification_to: Vec<Address>,
+    /// The address in the first `Return-Path` (RFC 5322 §3.6.7), the
+    /// envelope sender the receiving server recorded; `None` when there is
+    /// none, or it is `<>` (RFC 5321 §4.5.5) or isn't one address. A read
+    /// receipt goes only to this address (RFC 8098 §2.1).
+    pub return_path: Option<String>,
     /// The Received and Authentication-Results headers, cleaned, in their
     /// original order, topmost first (at most [`crate::limits::MAX_TRACE_HEADERS`]).
     /// Their order decides which results can be trusted: see

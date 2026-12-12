@@ -1,0 +1,10 @@
+Return-Path: <Ann@Example.ORG>
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Please confirm
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <mdn-request@example.org>
+Disposition-Notification-To: Ann Example <Ann@example.org>
+Content-Type: text/plain; charset=utf-8
+
+Did you read this?

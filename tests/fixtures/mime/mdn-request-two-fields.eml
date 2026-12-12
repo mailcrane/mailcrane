@@ -1,0 +1,11 @@
+Return-Path: <>
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Two receipt fields
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <mdn-fields@example.org>
+Disposition-Notification-To: ann@example.org
+Disposition-Notification-To: tracker@example.net
+Content-Type: text/plain; charset=utf-8
+
+Two receipt fields and a null Return-Path.

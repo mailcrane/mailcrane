@@ -59,6 +59,9 @@ pub struct ComposeDraft {
     /// The priority to send it with (#264): High or Low write `X-Priority`
     /// and `Importance`; Normal writes nothing.
     pub priority: mailcrane_mime::Priority,
+    /// Ask for a read receipt (#264): sent with `Disposition-Notification-To`
+    /// naming its From (RFC 8098 §2.1). A reply or forward starts without.
+    pub request_read_receipt: bool,
     /// Whether to sign or encrypt it with OpenPGP (#527).
     pub security: ComposeSecurity,
     /// The JMAP identity to send as (#1661, RFC 8621 §6): From, Reply-To
@@ -304,6 +307,9 @@ pub struct PreparedSend {
     /// The JMAP identity chosen for it (#1661): used if it still covers
     /// the envelope's From, else one is matched by address.
     identity_id: Option<String>,
+    /// Whether a JMAP server files it in Sent (RFC 8621 §7.5
+    /// onSuccessUpdateEmail): not a read receipt (#264).
+    file_in_sent: bool,
 }
 
 /// The Bcc copies earlier attempts finished with (#1537 review): a retry
@@ -513,6 +519,25 @@ pub(crate) fn build_with_calendar(
     })
 }
 
+/// [`build_for_sending`] as a read receipt (#264, RFC 8098 §3): the text,
+/// then `report`. Never asks for a receipt itself.
+pub(crate) fn build_report(
+    store: &Store,
+    draft: &ComposeDraft,
+    report: mailcrane_mime::DispositionReport,
+) -> Result<BuiltMessage, SendError> {
+    let (mut message, envelope, message_id, identity_id) = outgoing(store, draft, None)?;
+    message.request_read_receipt = false;
+    message.report = Some(report);
+    let raw = build_message(&message).map_err(build_error)?;
+    Ok(BuiltMessage {
+        envelope,
+        raw,
+        message_id,
+        identity_id,
+    })
+}
+
 /// The message [`build_with_calendar`] builds, unbuilt, with its envelope,
 /// fresh Message-ID and the identity it is sent as: validated, and with the
 /// account read.
@@ -579,6 +604,8 @@ fn outgoing(
         rich: draft.rich.clone(),
         calendar,
         autocrypt,
+        request_read_receipt: draft.request_read_receipt,
+        report: None,
     };
     Ok((message, envelope, message_id, sender.identity_id))
 }
@@ -766,6 +793,7 @@ pub(crate) fn prepared(transport: Transport, envelope: Envelope, message: Vec<u8
         bcc: Vec::new(),
         copies_before: CopiesBefore::default(),
         identity_id: None,
+        file_in_sent: true,
     }
 }
 
@@ -786,6 +814,13 @@ impl PreparedSend {
     /// still covers the envelope's From.
     pub(crate) fn with_identity(mut self, identity_id: Option<String>) -> Self {
         self.identity_id = identity_id;
+        self
+    }
+
+    /// Kept out of Sent (#264: a read receipt): a JMAP server destroys its
+    /// imported copy once it is submitted, as with no Sent mailbox.
+    pub(crate) fn kept_out_of_sent(mut self, out: bool) -> Self {
+        self.file_in_sent = !out;
         self
     }
 }
@@ -905,7 +940,7 @@ pub async fn send_prepared_attempt(
         // The main message is the Sent copy. With no main message (every
         // recipient a Bcc), a JMAP server files the last copy instead, which
         // the sender can read too; an IMAP account keeps the main one itself.
-        let file_in_sent = only_copies && Some(index) == last_copy;
+        let file_in_sent = only_copies && Some(index) == last_copy && prepared.file_in_sent;
         let identity = prepared.identity_id.as_deref();
         match send_one_message(
             &prepared.transport,
@@ -950,7 +985,7 @@ pub async fn send_prepared_attempt(
             &prepared.transport,
             &prepared.envelope,
             prepared.message,
-            true,
+            prepared.file_in_sent,
             prepared.identity_id.as_deref(),
         )
         .await
@@ -1205,6 +1240,7 @@ mod tests {
         ComposeDraft {
             security: Default::default(),
             priority: Default::default(),
+            request_read_receipt: false,
             account_id: AccountId(1),
             to: v(to),
             cc: v(cc),

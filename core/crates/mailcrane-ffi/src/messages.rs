@@ -574,6 +574,11 @@ pub struct MessageDetail {
     /// its screen's account.
     #[uniffi(default = 0)]
     pub account_id: i64,
+    /// The read receipt the sender asked for (#264), if the reader may offer
+    /// to send it: every rule holds and it isn't answered yet. `None` if not,
+    /// or the body isn't downloaded. Nothing is sent without a tap.
+    #[uniffi(default = None)]
+    pub receipt_request: Option<crate::receipts::ReceiptRequest>,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -971,6 +976,7 @@ pub(crate) fn get_message_with(
         invite: None,
         crypto: None,
         account_id: account.map_or(0, |a| a.0),
+        receipt_request: None,
     };
     let Some(raw) = raw else {
         return Ok(detail);
@@ -1067,6 +1073,13 @@ pub(crate) fn get_message_with(
             let html = matches!(protected.body, ProtectedBody::Unprotected)
                 .then(|| parsed.html_or_plain_html())
                 .flatten();
+            // Like the card, extra: if it can't be read, no offer. The outer
+            // headers only, never a decrypted part's (`receipt_request_of`).
+            detail.receipt_request =
+                mailcrane_core::mdn::receipt_request_of(&store, &header, &parsed)
+                    .ok()
+                    .flatten()
+                    .map(Into::into);
             // The card is extra: if it can't be read the message still opens,
             // without it.
             if let Some(invite) = parsed.invite {

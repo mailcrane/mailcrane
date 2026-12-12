@@ -33,6 +33,7 @@ pub mod messages;
 pub mod oauth;
 pub mod opened_cache;
 pub mod outbox;
+pub mod receipts;
 pub mod rules;
 pub mod search;
 pub mod secrets;

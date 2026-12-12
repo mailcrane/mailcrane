@@ -211,6 +211,11 @@ pub struct ComposeDraft {
     /// The priority to send it with (#264). High and Low mark the message;
     /// Normal adds nothing.
     pub priority: crate::messages::Priority,
+    /// Whether to ask for a read receipt (#264, RFC 8098 §2.1): adds
+    /// `Disposition-Notification-To` with the sender's address. Kept on a
+    /// saved draft.
+    #[uniffi(default = false)]
+    pub request_read_receipt: bool,
     /// Whether to sign or encrypt it with OpenPGP (#527); `None` sends it
     /// as it is. A protected message goes through the outbox
     /// (`send_via_outbox`, `enqueue_with_delay`, `schedule_message`).
@@ -397,6 +402,7 @@ impl From<ComposeDraft> for core::ComposeDraft {
             forward_excluded: d.forward_excluded,
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
+            request_read_receipt: d.request_read_receipt,
             security: d.security.map(Into::into).unwrap_or_default(),
             identity: d.identity.map(Into::into),
         }
@@ -428,6 +434,7 @@ impl From<core::ComposeDraft> for ComposeDraft {
             // Undo send and a saved draft keep the formatting (#975).
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
+            request_read_receipt: d.request_read_receipt,
             security: d.security.any().then(|| d.security.into()),
             identity: d.identity.map(Into::into),
         }
@@ -797,6 +804,7 @@ mod tests {
         ComposeDraft {
             security: Default::default(),
             priority: Default::default(),
+            request_read_receipt: false,
             account_id,
             to: vec!["Bob <bob@example.net>".into()],
             cc: vec![],

@@ -1,0 +1,10 @@
+Return-Path: <ann@example.org>
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Two receipt addresses
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <mdn-two@example.org>
+Disposition-Notification-To: ann@example.org, tracker@example.net
+Content-Type: text/plain; charset=utf-8
+
+Two places to send a receipt.

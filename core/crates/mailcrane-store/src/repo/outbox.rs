@@ -161,6 +161,38 @@ impl SaveSentCopy {
     }
 }
 
+/// Whether to offer a read receipt when a message asks for one (#264,
+/// RFC 8098 §2.1), per account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadReceiptPolicy {
+    /// Ask each time, on opening the message.
+    #[default]
+    Ask,
+    /// Never send one, and never ask.
+    Never,
+}
+
+impl ReadReceiptPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Never => "never",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, StoreError> {
+        Ok(match text {
+            "ask" => Self::Ask,
+            "never" => Self::Never,
+            _ => {
+                return Err(StoreError::Corrupt {
+                    column: "read_receipts",
+                })
+            }
+        })
+    }
+}
+
 /// A message to put in the outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewOutboxMessage {
@@ -213,6 +245,9 @@ pub struct OutboxMessage {
     /// [`DraftFields::body`] is empty and [`DraftFields::rich_json`] is
     /// `None`. Edit and Undo decrypt `raw` to get the text back.
     pub encrypted: bool,
+    /// A read receipt the user sent (#264, RFC 8098 §3): no Undo, no Edit,
+    /// no copy in Sent.
+    pub receipt: bool,
 }
 
 /// A Bcc recipient's copy of an encrypted outbox message (#527): encrypted
@@ -284,7 +319,8 @@ const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, schedule_mode, priority, rich_json, draft_message_id, draft_server_folder_id, \
-    draft_server_uid, encrypted, pgp_sign, pgp_encrypt, identity_id, identity_email";
+    draft_server_uid, encrypted, pgp_sign, pgp_encrypt, identity_id, identity_email, \
+    request_read_receipt, receipt";
 
 /// Every column of `outbox`, which `outbox_deleted` holds too (#1364): a
 /// deleted message moves there and back with nothing lost. A column added
@@ -294,7 +330,7 @@ const MOVED_COLS: &str = "id, account_id, raw, envelope_from, envelope_to, messa
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, copy_next_attempt_at, schedule_mode, priority, rich_json, draft_message_id, \
     draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, pgp_encrypt, identity_id, \
-    identity_email";
+    identity_email, request_read_receipt, receipt";
 
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
@@ -314,6 +350,7 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
             in_reply_to: r.get(11)?,
             references: references.split_whitespace().map(str::to_owned).collect(),
             priority: crate::Priority::parse(&r.get::<_, String>(24)?),
+            request_read_receipt: r.get(34)?,
             rich_json: r.get(25)?,
             // A forward's attachments are already in `raw`.
             forward_of: None,
@@ -347,6 +384,7 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
             _ => None,
         },
         encrypted: r.get(29)?,
+        receipt: r.get(35)?,
     })
 }
 
@@ -361,7 +399,7 @@ impl Store {
     /// Puts a message in the outbox, queued and due at `now` (or at its
     /// `not_before`, if later).
     pub fn insert_outbox(&self, m: &NewOutboxMessage, now: i64) -> Result<OutboxId, StoreError> {
-        insert_row(&self.conn, m, false, now)
+        insert_row(&self.conn, m, false, false, now)
     }
 
     /// [`Store::insert_outbox`] for an encrypted message (#527), with its
@@ -374,7 +412,7 @@ impl Store {
         now: i64,
     ) -> Result<OutboxId, StoreError> {
         let tx = self.write_tx()?;
-        let id = insert_row(&tx, m, true, now)?;
+        let id = insert_row(&tx, m, true, false, now)?;
         for (position, (address, raw)) in (0_i64..).zip(bcc) {
             tx.execute(
                 "INSERT INTO outbox_bcc_copies (outbox_id, account_id, position, address, raw)                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -448,10 +486,11 @@ impl Store {
     }
 }
 
-fn insert_row(
+pub(crate) fn insert_row(
     conn: &rusqlite::Connection,
     m: &NewOutboxMessage,
     encrypted: bool,
+    receipt: bool,
     now: i64,
 ) -> Result<OutboxId, StoreError> {
     let f = &m.fields;
@@ -460,9 +499,9 @@ fn insert_row(
              to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, \
              next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json, \
              draft_message_id, draft_server_folder_id, draft_server_uid, encrypted, pgp_sign, \
-             pgp_encrypt, identity_id, identity_email) \
+             pgp_encrypt, identity_id, identity_email, request_read_receipt, receipt) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         params![
             m.account_id.0,
             m.raw,
@@ -489,7 +528,9 @@ fn insert_row(
             f.security.sign,
             f.security.encrypt,
             f.identity_id,
-            f.identity_email
+            f.identity_email,
+            f.request_read_receipt,
+            receipt
         ],
     )?;
     Ok(OutboxId(conn.last_insert_rowid()))
@@ -627,7 +668,9 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE outbox SET state = 'sent', rejected = ?2, sent_at = ?3, last_error = NULL, \
-             schedule_mode = 'server', sent_copy = 'pending', copy_next_attempt_at = not_before \
+             schedule_mode = 'server', \
+             sent_copy = CASE WHEN receipt = 1 THEN 'skipped' ELSE 'pending' END, \
+             copy_next_attempt_at = not_before \
              WHERE id = ?1 AND not_before = ?4 AND ((state = 'sending' AND schedule_mode = 'pending') \
              OR (state = 'queued' AND schedule_mode IN ('pending', 'device') \
              AND attempts = 0))",
@@ -885,6 +928,86 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// The account's read receipt setting (#264); `None` for no such account.
+    pub fn read_receipt_policy(
+        &self,
+        account: AccountId,
+    ) -> Result<Option<ReadReceiptPolicy>, StoreError> {
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT read_receipts FROM accounts WHERE id = ?1",
+                params![account.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        text.map(|t| ReadReceiptPolicy::parse(&t)).transpose()
+    }
+
+    /// Changes the account's read receipt setting (#264). Returns whether the
+    /// account exists.
+    pub fn set_read_receipt_policy(
+        &self,
+        account: AccountId,
+        value: ReadReceiptPolicy,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE accounts SET read_receipts = ?2 WHERE id = ?1",
+            params![account.0, value.as_str()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Answers the read receipt message `m` (in `folder` of `account`) asks
+    /// for (#264), in one transaction: `receipt`, the built receipt, goes in
+    /// the outbox (Send; `None` for Don't send), and `$MDNSent` is set on the
+    /// message and queued for the server either way (RFC 3503 §2), so it
+    /// isn't asked for again. `false`, with nothing changed, when the row no
+    /// longer holds `m` or it has `$MDNSent` already: a second answer sends
+    /// nothing.
+    pub fn answer_read_receipt(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+        m: crate::OpMessage,
+        receipt: Option<&NewOutboxMessage>,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self.write_tx()?;
+        if super::pending_ops::has_mdn_sent(&tx, folder, m)? != Some(false) {
+            return Ok(false);
+        }
+        if let Some(receipt) = receipt {
+            insert_row(&tx, receipt, false, true, now)?;
+        }
+        super::pending_ops::queue_in_tx(
+            &tx,
+            account,
+            crate::OpKind::MarkMdnSent,
+            folder,
+            None,
+            &[m],
+            now,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Whether outbox message `id` is a read receipt (#264): it has no draft
+    /// to go back to.
+    pub fn is_read_receipt(&self, id: OutboxId) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT receipt FROM outbox WHERE id = ?1",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Queued messages of the account that are due by `now`, oldest first.
     pub fn due_outbox(
         &self,
@@ -961,8 +1084,10 @@ impl Store {
     ) -> Result<(), StoreError> {
         // The copy for the Sent folder is due at once (M2-07).
         self.conn.execute(
+            // A read receipt is never kept in Sent (#264).
             "UPDATE outbox SET state = 'sent', rejected = ?2, sent_at = ?3, last_error = NULL, \
-             sent_copy = 'pending', copy_next_attempt_at = ?3 WHERE id = ?1",
+             sent_copy = CASE WHEN receipt = 1 THEN 'skipped' ELSE 'pending' END, \
+             copy_next_attempt_at = ?3 WHERE id = ?1",
             params![id.0, lines(rejected), now],
         )?;
         Ok(())
@@ -976,7 +1101,8 @@ impl Store {
     pub fn recovered_sent(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE outbox SET state = 'sent', rejected = ?3, sent_at = ?2, last_error = NULL, \
-             sent_copy = 'pending', copy_next_attempt_at = ?2 WHERE id = ?1 AND state = 'sending'",
+             sent_copy = CASE WHEN receipt = 1 THEN 'skipped' ELSE 'pending' END, \
+             copy_next_attempt_at = ?2 WHERE id = ?1 AND state = 'sending'",
             params![id.0, now, lines(&[])],
         )?;
         Ok(n > 0)
