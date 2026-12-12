@@ -249,6 +249,58 @@ try {
         } finally { Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue }
     }
 
+    # #2051: with no key in the environment, the key comes from <SYNAPSE_HOME>/.env as the Synapse client reads it.
+    function Invoke-EnvFileGate([string] $EnvFileBytesText, [string] $EnvValue) {
+        Reset-State; Set-Prs; Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
+        $envPath = Join-Path $home1 '.env'
+        Remove-Item -Force $envPath -ErrorAction SilentlyContinue
+        if ($null -ne $EnvFileBytesText) { [IO.File]::WriteAllText($envPath, $EnvFileBytesText, [Text.UTF8Encoding]::new($false)) }
+        $env:SYNAPSE_HOME = $home1; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir
+        Remove-Item Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
+        if ($EnvValue) { $env:SYNAPSE_KEY_MAILCRANE = $EnvValue } else { Remove-Item Env:SYNAPSE_KEY_MAILCRANE -ErrorAction SilentlyContinue }
+        $o = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review 2>&1) -join "`n"
+        Remove-Item Env:SYNAPSE_HOME, Env:SYNAPSE_KEY_MAILCRANE -ErrorAction SilentlyContinue
+        $o.Trim()
+    }
+    $job = Start-Job -ScriptBlock $serverBlock -ArgumentList $port, $secret, $true, $keyLog, $dir
+    try {
+        $up = $false
+        for ($i = 0; $i -lt 50 -and -not $up; $i++) { try { $null = Invoke-RestMethod "http://127.0.0.1:$port/api/ping" -TimeoutSec 1; $up = $true } catch { Start-Sleep -Milliseconds 200 } }
+        $cases = @(
+            @('plain line', "SYNAPSE_KEY_MAILCRANE=file-key-1`n", 'file-key-1'),
+            @('CRLF, BOM, comment, blank, export, double quotes', "$([char]0xFEFF)# c`r`n`r`nOTHER=x`r`nexport SYNAPSE_KEY_MAILCRANE = `"file-key-2`"`r`n", 'file-key-2'),
+            @('single quotes', "SYNAPSE_KEY_MAILCRANE='file-key-3'", 'file-key-3')
+        )
+        foreach ($c in $cases) {
+            $out = Invoke-EnvFileGate $c[1] $null
+            Check ($out -eq 'CHANGED: no saved state') ".env ($($c[0])) is read (got '$out')"
+            Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match "$([regex]::Escape($c[2])) /api/tasks") ".env ($($c[0])) key reaches the proven bus"
+            Check ("$out" -notmatch [regex]::Escape($c[2]) -and -not (Get-ChildItem $dir -Filter 'wake-gate-*.json' | Where-Object { (Get-Content -Raw $_.FullName) -match [regex]::Escape($c[2]) })) 'the key is not in the output or the state files'
+        }
+        $out = Invoke-EnvFileGate "SYNAPSE_KEY_MAILCRANE=file-key-4`n" 'env-key-5'
+        Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match 'env-key-5 /api/tasks' -and "$(Get-Content -Raw $keyLog)" -notmatch 'file-key-4') 'an environment value wins over the file'
+        foreach ($c in @(@('no .env', $null), @('.env without the key', "OTHER=1`n"), @('empty value', "SYNAPSE_KEY_MAILCRANE=`n"))) {
+            $out = Invoke-EnvFileGate $c[1] $null
+            Check ($out -match 'bus unreadable') "$($c[0]) is bus unreadable (got '$out')"
+            Check (-not (Test-Path $keyLog)) "$($c[0]): no key is sent"
+        }
+        # An unreadable .env (a directory in its place) is bus unreadable too.
+        Reset-State; Set-Prs; Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
+        Remove-Item -Force (Join-Path $home1 '.env') -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory (Join-Path $home1 '.env') | Out-Null
+        $env:SYNAPSE_HOME = $home1; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir; Remove-Item Env:SYNAPSE_KEY_MAILCRANE, Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
+        $out = ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review 2>&1) -join "`n").Trim()
+        Remove-Item Env:SYNAPSE_HOME -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force (Join-Path $home1 '.env')
+        Check ($out -match 'bus unreadable' -and -not (Test-Path $keyLog)) "an unreadable .env is bus unreadable (got '$out')"
+        # The registry's keyEnv names the variable.
+        Reset-State; Set-Prs
+        Set-Content -LiteralPath (Join-Path $home1 'projects.json') -Encoding utf8 -Value (ConvertTo-Json @{ version = 1; projects = @{ mailcrane = @{ root = 'x'; keyEnv = 'SYNAPSE_KEY_OTHER' } } } -Depth 5)
+        $out = Invoke-EnvFileGate "SYNAPSE_KEY_MAILCRANE=wrong-key`nSYNAPSE_KEY_OTHER=bound-key`n" $null
+        Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match 'bound-key /api/tasks') 'the key name comes from the registry binding'
+        Remove-Item -Force (Join-Path $home1 'projects.json'), (Join-Path $home1 '.env') -ErrorAction SilentlyContinue
+    } finally { Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue }
+
     # The line is one line under 200 bytes, also with many changed PRs.
     $many = 1..30 | ForEach-Object { @{ number = 1000 + $_; isDraft = $false; headRefOid = "$_".PadLeft(40, 'c'); body = ''; labels = @(@{ name = 'fleet' }); statusCheckRollup = @() } }
     Reset-State; Set-Prs; $null = Invoke-Gate
