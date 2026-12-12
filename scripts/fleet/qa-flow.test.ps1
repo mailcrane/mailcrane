@@ -26,6 +26,7 @@ function CheckRun($Run, [bool] $ok, [string] $what) {
 Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value @'
 $all = $args -join ' '
 Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
+Add-Content -LiteralPath (Join-Path (Split-Path $env:FAKE_LOG) 'times.txt') -Value "$([DateTime]::UtcNow.Ticks)|$all"
 $rest = @($args | Select-Object -Skip 2)
 $j = $rest -join ' '
 if ($rest[0] -eq 'get-state') { 'device' }
@@ -37,8 +38,10 @@ elseif ($j -like 'shell uiautomator dump*') {
     $n = 1 + $(if (Test-Path $c) { [int](Get-Content $c) } else { 0 })
     Set-Content $c $n
     $x = '<node text="Inbox" /><node content-desc="Compose" />'
+    if ($env:FAKE_DUMP) { $x = $env:FAKE_DUMP; $env:FAKE_REPLY_AFTER = 'never' }
+    if ($env:FAKE_IDLE_ERR) { $x = 'ERROR: could not get idle state.'; $env:FAKE_REPLY_AFTER = 'never' }
     $after = if ($env:FAKE_REPLY_AFTER) { $env:FAKE_REPLY_AFTER } else { '1' }
-    if ($after -ne 'never' -and $n -ge [int]$after) { $x += '<node text="Reply &amp; forward" />' }
+    if ($after -ne 'never' -and $n -ge [int]$after) { $x += '<node text="Reply &amp; forward" /><node content-desc="Reply" />' }
     $x
 }
 elseif ($rest[0] -eq 'pull') { Set-Content -LiteralPath $rest[2] -Value 'png' }
@@ -53,7 +56,7 @@ $env:QA_FLOW_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_FLOW_POLL_MS = '20'
 
 $runCount = 0
-function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra = @('-Serial', '127.0.0.1:5557')) {
+function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra = @('-Serial', '127.0.0.1:5557'), [string[]] $OutArgs = $null, [string] $Cwd = $null) {
     $script:runCount++
     $n = $script:runCount
     $work = Join-Path $dir "run$n"
@@ -62,10 +65,14 @@ function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra =
     Set-Content -LiteralPath $flow -Encoding utf8 -Value $FlowText
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
-    $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Flow $flow -OutDir (Join-Path $work 'out') @Extra 2>&1
-    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = "$($out -join "`n")"; Log = "$(Get-Content -LiteralPath $env:FAKE_LOG -Raw)"; Work = $work }
+    if ($null -eq $OutArgs) { $OutArgs = @('-OutDir', (Join-Path $work 'out')) }
+    if ($Cwd) { Push-Location $Cwd }
+    $out = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Flow $flow @OutArgs @Extra 2>&1
+    $code = $LASTEXITCODE
+    if ($Cwd) { Pop-Location }
+    return [pscustomobject]@{ Code = $code; Out = "$($out -join "`n")"; Log = "$(Get-Content -LiteralPath $env:FAKE_LOG -Raw)"; Work = $work }
 }
 
 # 1. a clean flow
@@ -138,6 +145,37 @@ $ex = Join-Path $PSScriptRoot 'qa-flows/open-message.flow'
 Check (Test-Path $ex) 'the example flow exists'
 $r = Run (Get-Content -Raw $ex) @{ FAKE_REPLY_AFTER = '1' }
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match '3 shots') 'the example flow runs against the fake'
+
+# 8. wait-text matches a whole node text, case-sensitively (review of #2048, finding 1)
+$r = Run "wait-text `"Reply`" 1" @{ FAKE_DUMP = '<node text="noreply@example.com" /><node text="reply" /><node content-desc="Reply all" />' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'timeout') 'Reply does not pass on noreply@example.com, reply or Reply all'
+$r = Run "wait-text `"Reply`" 2" @{ FAKE_DUMP = '<node text="noreply" /><node content-desc="Reply" />' }
+CheckRun $r ($r.Code -eq 0) 'Reply passes on a node whose whole content-desc is Reply'
+
+# 9. text with an apostrophe and an ampersand, as Android writes it (finding 5)
+$r = Run "wait-text `"Tom's & Co`" 2" @{ FAKE_DUMP = '<node text="Tom''s &amp; Co" />' }
+CheckRun $r ($r.Code -eq 0) "wait-text finds Tom's & Co written with only & escaped"
+
+# 10. a screen that never goes idle is named in the failure (finding 6)
+$r = Run "wait-text `"Inbox`" 1" @{ FAKE_IDLE_ERR = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'never went idle') 'the idle-state error is named in the timeout'
+
+# 11. shots settles after putting font_scale back, before the next step (finding 2)
+$r = Run "shots a`nkey BACK"
+$t = @(Get-Content -LiteralPath (Join-Path $r.Work 'times.txt'))
+$restore = ($t | Select-String -SimpleMatch 'font_scale 1.3' | Select-Object -First 1).LineNumber
+$rest1 = $t[$restore..($t.Count - 1)] | Where-Object { $_ -match 'font_scale 1\.0' } | Select-Object -First 1
+$key = $t | Where-Object { $_ -match 'keyevent' } | Select-Object -First 1
+$gap = if ($rest1 -and $key) { ([long]($key -split '\|')[0] - [long]($rest1 -split '\|')[0]) / 10000 } else { -1 }
+Check ($gap -ge 150) "the next step waits after the font_scale restore (gap $gap ms)"
+
+# 12. outside a repository it refuses with exit 2, not a crash (finding 3), and a relative -OutDir works (finding 4)
+$nogit = Join-Path $dir 'nogit'
+New-Item -ItemType Directory -Force $nogit | Out-Null
+$r = Run 'shot x' @{} @('-Serial', '127.0.0.1:5557') @([string[]]@()) $nogit
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not inside the repository') "outside a repository it refuses with exit 2 (got $($r.Code))"
+$r = Run 'shot x' @{} @('-Serial', '127.0.0.1:5557') @('-OutDir', 'relout') (Join-Path $dir 'run1')
+CheckRun $r ($r.Code -eq 0 -and (Test-Path (Join-Path $dir 'run1/relout/x.png'))) 'a relative -OutDir lands where the script says'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }

@@ -14,7 +14,9 @@ The flow file has one step per line; blank lines and lines starting with # are i
   sleep <seconds>              at most 60
   wait-text "<text>" [seconds] polls the screen (uiautomator dump) inside the script, once a second
                                (QA_FLOW_POLL_MS for tests), until the text is on screen; default 20 s.
-                               A timeout fails the step. It never costs a turn.
+                               The match is the WHOLE text or content description of one node, case-sensitive:
+                               "Reply" does not match "noreply@example.com" or "reply". A timeout fails the
+                               step (and says so when uiautomator never got an idle screen). It never costs a turn.
   shot <name>                  one screenshot, <name>.png
   shots <name>                 light, dark and large text (font_scale 1.3): <name>-light.png, -dark.png,
                                -large.png; light and 1.0 are put back afterwards, even after a failure.
@@ -90,10 +92,14 @@ if (-not (Test-DeviceState $Serial)) { Exit-Refused "$Serial is offline or not c
 if (-not (Test-IsEmulator $Serial)) { Exit-Refused "$Serial is not an emulator (ro.kernel.qemu / ro.boot.qemu isn't 1). Nothing was done." }
 
 if (-not $OutDir) {
-    $common = "$(git rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $common) { Exit-Refused 'not inside the repository: pass -OutDir.' }
+    # Invoke-Native: git's stderr outside a repository would otherwise be a terminating error under Stop.
+    $g = Invoke-Native 'git' @('rev-parse', '--path-format=absolute', '--git-common-dir')
+    $common = $g.Out.Trim()
+    if ($g.Code -ne 0 -or -not $common) { Exit-Refused 'not inside the repository: pass -OutDir.' }
     $OutDir = Join-Path (Split-Path $common -Parent) ('.worktrees/qa-artifacts/flow-' + [IO.Path]::GetFileNameWithoutExtension($Flow))
 }
+# adb pull resolves a relative path against the process directory, not PowerShell's location: make it absolute.
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 # ---- steps
@@ -113,16 +119,20 @@ function Save-Shot([string] $Name) {
     $script:shotCount++
 }
 function Wait-Text([string] $Text, [int] $Seconds) {
-    # XML-escaped, as uiautomator writes it.
-    # Both the XML-escaped and the plain form are tried (apostrophe and quote encodings vary by API level).
-    $needles = @([Security.SecurityElement]::Escape($Text), $Text, ($Text -replace "'", '&apos;')) | Select-Object -Unique
+    # The whole attribute value must equal the text, case-sensitively. Forms tried: Android's own escaping
+    # (& < > " only, an apostrophe stays), the .NET one (also &apos;), the plain text, and &apos; alone.
+    $android = $Text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
+    $needles = @($android, [Security.SecurityElement]::Escape($Text), $Text, ($Text -replace "'", '&apos;')) | Select-Object -Unique
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $idleError = $false
     do {
         $dump = (Invoke-Adb $Serial @('shell', 'uiautomator', 'dump', '/dev/tty')).Out
-        foreach ($needle in $needles) { if ($dump -match ('(text|content-desc)="[^"]*' + [regex]::Escape($needle))) { return } }
+        if ($dump -match 'could not get idle state') { $idleError = $true }
+        foreach ($needle in $needles) { if ($dump -cmatch ('(?:^|\s)(?:text|content-desc)="' + [regex]::Escape($needle) + '"')) { return } }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "timeout after $Seconds s waiting for text '$Text'"
+    $why = if ($idleError) { " (uiautomator said 'could not get idle state': the screen never went idle, e.g. an animation or a sync spinner; wait for it to stop first)" } else { '' }
+    throw "timeout after $Seconds s waiting for text '$Text'$why"
 }
 
 $script:shotCount = 0
@@ -151,6 +161,7 @@ try {
                     Wait-Settled
                     Save-Shot "$($s.Arg)-large"
                     Invoke-Step @('shell', 'settings', 'put', 'system', 'font_scale', '1.0')
+                    Wait-Settled
                 }
             }
         }
