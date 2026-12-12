@@ -60,6 +60,8 @@ android {
         // Sign in with Google (M3-02), on only where the redirect can reach this
         // app: see the release build type and CheckOAuthRedirect below.
         buildConfigField("boolean", "GOOGLE_SIGN_IN", "false")
+        // The OpenPGP and S/MIME screens (#529): off in every build until the end QA pass.
+        buildConfigField("boolean", "CRYPTO_UI", "false")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Only the ABIs the Rust core is built for (cargoNdkBuild). Without this,
         // libraries such as JNA bring armeabi-v7a, armeabi and mips folders, and
