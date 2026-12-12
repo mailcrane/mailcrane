@@ -136,6 +136,9 @@ pub struct ParsedMessage {
     pub snippet: String,
     /// The calendar invite the message carries, if any (#263).
     pub invite: Option<crate::calendar::Invite>,
+    /// The part id of the part [`Self::invite`] was read from, one of
+    /// [`Self::attachments`] (#2043). `None` when there's no invite.
+    pub invite_part: Option<String>,
 }
 
 impl ParsedMessage {

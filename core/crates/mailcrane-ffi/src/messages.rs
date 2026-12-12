@@ -1029,8 +1029,12 @@ pub(crate) fn get_message_with(
             }));
         }
     }
+    // The stored part the invite card shows (#2043): listed as a file too, it would be an
+    // "Unnamed file" beside the card.
+    let mut card_part: Option<String> = None;
     detail.body = match parse_message(&raw) {
         Ok(parsed) => {
+            card_part = mailcrane_mime::card_part(&parsed).map(str::to_owned);
             let provider_id = store
                 .provider_authserv_id_for_message(id)
                 .map_err(|_| storage())?;
@@ -1124,6 +1128,14 @@ pub(crate) fn get_message_with(
         let in_new = flags(part, html);
         let in_quote = flags(part, quoted);
         keep.extend(in_new.into_iter().zip(in_quote).map(|(a, b)| a && b));
+    }
+    // Only when the card is shown: if it couldn't be built, the part stays a file, so the
+    // invite is never lost from view.
+    let card_part = card_part.filter(|_| detail.invite.is_some());
+    for (l, keep) in outer.iter().zip(keep.iter_mut()) {
+        if card_part.as_deref() == Some(l.info.part_id.as_str()) {
+            *keep = false;
+        }
     }
     detail.attachments = listed
         .into_iter()
@@ -2989,6 +3001,26 @@ b@example.net"
             .details
             .account_id
             .0
+    }
+
+    /// #2043: an invite's nameless calendar part is shown as the card, not also listed as an
+    /// "Unnamed file", and gets no paperclip on its own; a named `.ics` stays listed.
+    #[test]
+    fn an_invites_calendar_part_is_the_card_not_a_file() {
+        let (_dir, path, folder) = setup();
+        for (uid, name, expected) in [
+            (1, "invite-request.eml", &["invite.ics"][..]),
+            (2, "invite-cancel.eml", &[][..]),
+            (3, "invite-ics-attachment.eml", &["meeting.ics"][..]),
+        ] {
+            let mut row = header(folder, uid, 1_000 + i64::from(uid));
+            row.has_attachments = true;
+            let id = with_header_and_body(&path, &row, &fixture("mime", name));
+            let m = get_message(path.clone(), id, false).expect("message");
+            let names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, expected, "{name}");
+            assert_eq!(stored_paperclip(&path, id), !expected.is_empty(), "{name}");
+        }
     }
 
     /// #1405: a message whose only parts are images its HTML shows has no attachment in the

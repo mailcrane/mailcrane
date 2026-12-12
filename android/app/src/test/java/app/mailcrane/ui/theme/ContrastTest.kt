@@ -4,6 +4,7 @@ import androidx.compose.material3.ColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import app.mailcrane.ui.message.inviteCardColor
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -96,6 +97,21 @@ class ContrastTest {
                     val ratio = contrast(s.outline, bg)
                     if (ratio < 3.0) "$scheme: outline on $name is %.2f:1".format(ratio) else null
                 }
+            }
+        assertTrue(failures.joinToString("\n"), failures.isEmpty())
+    }
+
+    /**
+     * #2043: the invite card's Accept, Maybe and Decline buttons draw their `outline` border on the card's own
+     * background, which must meet 3:1 too (WCAG 2.2 SC 1.4.11). Material's `secondaryContainer`, the old one,
+     * is 2.2:1 in dark.
+     */
+    @Test
+    fun theInviteCardsButtonOutlinesMeetNonTextContrast() {
+        val failures =
+            listOf("light" to MailcraneLightColors, "dark" to MailcraneDarkColors).mapNotNull { (scheme, s) ->
+                val ratio = contrast(s.outline, inviteCardColor(s))
+                if (ratio < 3.0) "$scheme: outline on the invite card is %.2f:1".format(ratio) else null
             }
         assertTrue(failures.joinToString("\n"), failures.isEmpty())
     }

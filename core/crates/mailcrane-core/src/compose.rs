@@ -370,8 +370,8 @@ pub struct BuiltMessage {
 /// original until the message is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardedFile {
-    /// Where it is in the order the reader lists the original's files: what
-    /// [`ComposeDraft::forward_excluded`] names.
+    /// Where it is in the order of the original's files a forward takes
+    /// along: what [`ComposeDraft::forward_excluded`] names.
     pub position: u32,
     /// The name it is sent with, cleaned as every outgoing name is (#711).
     pub filename: String,
@@ -421,8 +421,8 @@ enum Original {
     Files(Vec<(u32, mailcrane_mime::AttachmentData)>),
 }
 
-/// The files the reader lists for `message` (#1405: an inline PDF goes, an image the body
-/// shows doesn't), in its order.
+/// The files a forward of `message` takes along, in its order: those the reader lists (#1405:
+/// an inline PDF goes, an image the body shows doesn't) and an invite's calendar part (#2043).
 fn forwarded_files(
     store: &Store,
     message: mailcrane_store::MessageId,
@@ -437,7 +437,7 @@ fn forwarded_files(
     let Some(raw) = store.get_body(message).map_err(|_| SendError::Storage)? else {
         return Ok(Original::Unread);
     };
-    let Ok(files) = mailcrane_mime::listed_attachments_of(&raw) else {
+    let Ok(files) = mailcrane_mime::forwarded_attachments_of(&raw) else {
         return Ok(Original::Unread);
     };
     Ok(Original::Files((0u32..).zip(files).collect()))

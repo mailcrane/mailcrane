@@ -27,6 +27,7 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.debug.COMPOSE_LOAD_HOLD_MS
 import app.mailcrane.debug.DebugTools
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -150,6 +151,7 @@ fun WelcomeTestMailButton(
     OutlinedButton(
         onClick = { viewModel.loadFixtures(onAccountsChanged) },
         enabled = state != TestMailState.Loading,
+        border = outlinedButtonBorder(enabled = state != TestMailState.Loading),
         modifier = Modifier.padding(top = 8.dp).testTag("welcome-load-test-mail"),
     ) {
         Text(

@@ -48,6 +48,7 @@ import app.mailcrane.ui.account.ErrorCard
 import app.mailcrane.ui.account.FormField
 import app.mailcrane.ui.account.ServerFields
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.theme.outlinedButtonBorder
 
 /** What the Server settings form can do (#1460); every action defaults to nothing, for previews and tests. */
 internal class ServerEditActions(
@@ -194,6 +195,7 @@ private fun ServerDetails(
     if (locked == null) {
         OutlinedButton(
             onClick = onEdit,
+            border = outlinedButtonBorder(),
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp).testTag("server-edit"),
         ) { Text(stringResource(R.string.account_page_server_edit)) }
     }

@@ -48,8 +48,8 @@ pub use filename::is_invisible;
 pub use filename::safe_filename;
 pub use joiner::is_kept_joiner;
 pub use listed::{
-    cid_url, is_listed, listed, listed_in_order, listed_part_ids, mentions_pgp, protocol_parts,
-    shown_html, CID_URL_PREFIX, SHOWN_IMAGE_TYPES,
+    card_part, cid_url, forwarded_part_ids, is_listed, listed, listed_in_order, listed_part_ids,
+    mentions_pgp, protocol_parts, shown_html, CID_URL_PREFIX, SHOWN_IMAGE_TYPES,
 };
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 pub use quote::{split_html_quote, split_plain_quote};
@@ -250,7 +250,7 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         })
         .collect();
 
-    let invite = invite_of(&root);
+    let (invite_part, invite) = invite_of(&root).unzip();
 
     let hdrs = root.headers();
     let raw_header = |name: &str| {
@@ -309,6 +309,7 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         attachments,
         snippet,
         invite,
+        invite_part,
     })
 }
 
@@ -372,14 +373,15 @@ fn imip_method_of(part: &mail_parser::MessagePart<'_>) -> Option<String> {
 /// iMIP `method` (RFC 6047 §2.4) if there is one, otherwise the first
 /// attached calendar file. `None` if there's none, or it can't be read.
 /// Parts inside an attached message don't count: that's someone else's
-/// invite.
-fn invite_of(root: &mail_parser::MessageRef<'_>) -> Option<calendar::Invite> {
+/// invite. With the invite, the part id it was read from.
+fn invite_of(root: &mail_parser::MessageRef<'_>) -> Option<(String, calendar::Invite)> {
     let parts: Vec<mail_parser::MessagePart<'_>> = root.attachments().collect();
     let chosen = parts
         .iter()
         .find(|p| imip_method_of(p).is_some())
         .or_else(|| parts.iter().find(|p| is_calendar_part(p)))?;
-    calendar::parse_invite(&chosen.decoded()).ok()
+    let invite = calendar::parse_invite(&chosen.decoded()).ok()?;
+    Some((chosen.id().to_string(), invite))
 }
 
 /// The iMIP method of the message's `text/calendar` part, if it has one:
@@ -586,25 +588,39 @@ pub fn attachments_of(raw: &[u8]) -> Result<Vec<AttachmentData>, MimeError> {
     Ok(out)
 }
 
-/// Every part the reader lists ([`listed_part_ids`]), decoded, in message
-/// order: the files a forward takes along (#1405). An inline PDF or an iPhone
-/// photo beside a plain body goes; an image the body shows (its folded quote
-/// included) doesn't, and neither do PGP/MIME's protocol parts, such as a
-/// signature. The forward's body is plain text, so a shown image isn't sent.
-pub fn listed_attachments_of(raw: &[u8]) -> Result<Vec<AttachmentData>, MimeError> {
+/// The files a forward takes along ([`forwarded_part_ids`]), decoded, in
+/// message order (#1405): every part the reader lists, and an invite's own
+/// calendar part (#2043). An inline PDF or an iPhone photo beside a plain
+/// body goes; an image the body shows (its folded quote included) doesn't,
+/// and neither do PGP/MIME's protocol parts, such as a signature. The
+/// forward's body is plain text, so a shown image isn't sent. The nameless
+/// calendar part the reader shows as the invite card goes as
+/// [`INVITE_FILENAME`], so the forward still works as an invite and its
+/// file has a name.
+pub fn forwarded_attachments_of(raw: &[u8]) -> Result<Vec<AttachmentData>, MimeError> {
     let parsed = parse_message(raw)?;
-    let ids = listed_part_ids(raw, &parsed);
+    let ids = forwarded_part_ids(raw, &parsed);
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let card = card_part(&parsed);
     let message = parse_limited(raw)?;
     let out = file_parts(&message.root())
         .into_iter()
         .filter(|f| ids.contains(&f.part.id().to_string()))
-        .map(|f| data_of(&f.part))
+        .map(|f| {
+            let mut data = data_of(&f.part);
+            if card == Some(f.part.id().to_string().as_str()) {
+                data.filename = Some(INVITE_FILENAME.to_owned());
+            }
+            data
+        })
         .collect();
     Ok(out)
 }
+
+/// The name a forward gives the invite's nameless calendar part (#2043).
+pub const INVITE_FILENAME: &str = "invite.ics";
 
 /// At most this many `Delivered-To` addresses are read from one message.
 const MAX_DELIVERED_TO: usize = 16;
