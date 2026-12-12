@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -19,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -30,6 +32,7 @@ import app.mailcrane.core.InviteAnswer
 import app.mailcrane.core.InviteCard
 import app.mailcrane.core.InviteMethod
 import app.mailcrane.ui.text.isolate
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import app.mailcrane.ui.text.ltrIsolate
 import java.time.Instant
 import java.time.LocalDate
@@ -307,8 +310,8 @@ internal fun InviteCardView(
         )
     val here = ZoneId.systemDefault()
     Surface(
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        color = inviteCardColor(MaterialTheme.colorScheme),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag(INVITE_CARD),
     ) {
@@ -359,6 +362,12 @@ internal fun InviteCardView(
     }
 }
 
+/**
+ * The card's background (#2043): one the buttons' `outline` border meets 3:1 on in both themes (WCAG 2.2 SC
+ * 1.4.11). Material's default `secondaryContainer` doesn't, in dark (2.2:1). `ContrastTest` checks it.
+ */
+internal fun inviteCardColor(scheme: ColorScheme): Color = scheme.surfaceContainer
+
 /** The methods whose event can be added to the phone's calendar. */
 private val CALENDAR_METHODS = setOf(InviteMethod.REQUEST, InviteMethod.PUBLISH)
 
@@ -396,6 +405,7 @@ private fun InviteAnswerPart(
             OutlinedButton(
                 onClick = { onAnswer(a, replies.getValue(a)) },
                 enabled = !waiting,
+                border = outlinedButtonBorder(enabled = !waiting),
                 modifier = Modifier.testTag(inviteButtonTag(a)),
             ) { Text(stringResource(label)) }
         }

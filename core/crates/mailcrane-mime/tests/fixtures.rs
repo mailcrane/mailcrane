@@ -699,6 +699,80 @@ Content-Type: multipart/mixed; boundary=\"o\"\r\n\r\n--o\r\nContent-Type: text/p
     Ok(())
 }
 
+/// The names of the files the reader lists for fixture `name`, in order,
+/// with `""` for a nameless one.
+fn listed_names(name: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let raw = raw(name)?;
+    let m = parse_message(&raw)?;
+    let ids = mailcrane_mime::listed_part_ids(&raw, &m);
+    Ok(m.attachments
+        .into_iter()
+        .filter(|a| ids.contains(&a.part_id))
+        .map(|a| a.filename.unwrap_or_default())
+        .collect())
+}
+
+/// #2043: an invite's own nameless `text/calendar` part is shown as the card,
+/// so it isn't listed as an "Unnamed file" too; a named `.ics` stays listed.
+#[test]
+fn an_invites_nameless_calendar_part_is_not_listed() -> R {
+    assert_eq!(listed_names("invite-request.eml")?, ["invite.ics"]);
+    assert!(listed_names("invite-cancel.eml")?.is_empty());
+    assert_eq!(listed_names("invite-ics-attachment.eml")?, ["meeting.ics"]);
+    assert!(load("invite-ics-attachment.eml")?.invite.is_some());
+    Ok(())
+}
+
+/// #2043: a forward still takes the invite's calendar part along, named
+/// `invite.ics`; the parts it takes are the listed ones plus that one.
+#[test]
+fn a_forward_takes_the_invites_calendar_part_as_invite_ics() -> R {
+    let cancel = raw("invite-cancel.eml")?;
+    let files = mailcrane_mime::forwarded_attachments_of(&cancel)?;
+    let files: Vec<(Option<&str>, &str)> = files
+        .iter()
+        .map(|f| (f.filename.as_deref(), f.mime_type.as_str()))
+        .collect();
+    assert_eq!(files, [(Some("invite.ics"), "text/calendar")]);
+    let m = parse_message(&cancel)?;
+    assert_eq!(
+        mailcrane_mime::forwarded_part_ids(&cancel, &m),
+        m.invite_part.into_iter().collect::<Vec<_>>()
+    );
+    let named = raw("invite-ics-attachment.eml")?;
+    let names: Vec<Option<String>> = mailcrane_mime::forwarded_attachments_of(&named)?
+        .into_iter()
+        .map(|f| f.filename)
+        .collect();
+    assert_eq!(names, [Some("meeting.ics".to_owned())]);
+    Ok(())
+}
+
+/// #2043 tricky inputs: a nameless calendar part with no card (it doesn't
+/// parse), and a nameless file of another type, both stay listed.
+#[test]
+fn a_nameless_part_with_no_card_stays_listed() -> R {
+    let message = |content_type: &str, body: &str| {
+        format!(
+            "From: a@example.org\r\nTo: b@example.org\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: {content_type}\r\n\r\n\
+{body}\r\n--b--\r\n"
+        )
+    };
+    for (content_type, body) in [
+        ("text/calendar; method=REQUEST", "not a calendar"),
+        ("application/ics", "BEGIN:VCALENDAR"),
+        ("application/octet-stream", "data"),
+    ] {
+        let raw = message(content_type, body);
+        let m = parse_message(raw.as_bytes())?;
+        let ids = mailcrane_mime::listed_part_ids(raw.as_bytes(), &m);
+        assert_eq!(ids.len(), 1, "{content_type}: {:?}", m.attachments);
+    }
+    Ok(())
+}
+
 fn raw(name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let path = format!(
         "{}/../../../tests/fixtures/mime/{name}",

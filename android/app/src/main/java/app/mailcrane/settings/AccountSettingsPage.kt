@@ -65,6 +65,7 @@ import app.mailcrane.ui.account.UpdatePasswordDialog
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.text.isolate
 import app.mailcrane.ui.text.shownName
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -209,6 +210,7 @@ internal fun AccountSettingsPage(
                 // Last, and it asks first (P7).
                 OutlinedButton(
                     onClick = { confirmRemove = true },
+                    border = outlinedButtonBorder(),
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp).testTag("account-remove"),
                 ) {
                     Text(stringResource(R.string.accounts_remove_account))

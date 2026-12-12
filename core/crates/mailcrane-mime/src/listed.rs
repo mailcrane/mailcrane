@@ -8,7 +8,9 @@
 //! neither listed nor forwarded as a file (#1702). Of parts that share a
 //! Content-ID only the first is shown, so the others stay listed. An iPhone
 //! photo beside a plain body, an image the HTML never shows, and an SVG or
-//! HEIC image stay listed, so they can be saved.
+//! HEIC image stay listed, so they can be saved. An invite's own nameless
+//! `text/calendar` part isn't listed either: the reader shows it as the
+//! invite card ([`card_part`], #2043), and a forward still takes it along.
 
 use std::collections::HashSet;
 
@@ -136,12 +138,30 @@ where
         .collect()
 }
 
+/// The part the reader shows as the invite card rather than as a file
+/// (#2043): the part [`ParsedMessage::invite`] was read from, when it's a
+/// `text/calendar` part with no filename, such as the calendar alternative
+/// of an iMIP invite (RFC 6047 §2.4). A named `.ics` file stays a file, and
+/// a calendar part that couldn't be read has no card, so it stays listed:
+/// a sender can only hide a part the user already sees as the card.
+#[must_use]
+pub fn card_part(parsed: &ParsedMessage) -> Option<&str> {
+    parsed.invite.as_ref()?;
+    let id = parsed.invite_part.as_deref()?;
+    parsed
+        .attachments
+        .iter()
+        .find(|a| a.part_id == id && a.filename.is_none() && a.mime_type == "text/calendar")
+        .map(|a| a.part_id.as_str())
+}
+
 /// For each of `parsed.attachments`, in order, whether the reader lists it
-/// ([`listed_in_order`]).
+/// ([`listed_in_order`]), less the invite card's part ([`card_part`]).
 #[must_use]
 pub fn listed(parsed: &ParsedMessage) -> Vec<bool> {
     let shown = shown_html(parsed);
-    listed_in_order(
+    let card = card_part(parsed);
+    let mut listed = listed_in_order(
         parsed.attachments.iter().map(|a| {
             (
                 a.disposition == crate::Disposition::Inline,
@@ -150,7 +170,13 @@ pub fn listed(parsed: &ParsedMessage) -> Vec<bool> {
             )
         }),
         shown.as_deref(),
-    )
+    );
+    for (a, listed) in parsed.attachments.iter().zip(listed.iter_mut()) {
+        if Some(a.part_id.as_str()) == card {
+            *listed = false;
+        }
+    }
+    listed
 }
 
 /// Whether `raw` says "pgp" anywhere, in any case. Every PGP/MIME content
@@ -181,8 +207,22 @@ pub fn protocol_parts(raw: &[u8]) -> Vec<String> {
 /// these files along.
 #[must_use]
 pub fn listed_part_ids(raw: &[u8], parsed: &ParsedMessage) -> Vec<String> {
+    part_ids(raw, parsed, None)
+}
+
+/// The part ids of the files a forward of `raw`, parsed as `parsed`, takes
+/// along, in order: the [`listed_part_ids`], and the invite card's part
+/// ([`card_part`]), so a forwarded invite still carries its calendar data
+/// (#2043).
+#[must_use]
+pub fn forwarded_part_ids(raw: &[u8], parsed: &ParsedMessage) -> Vec<String> {
+    part_ids(raw, parsed, card_part(parsed))
+}
+
+/// The [`listed`] parts' ids and `also`'s, less the protocol parts.
+fn part_ids(raw: &[u8], parsed: &ParsedMessage, also: Option<&str>) -> Vec<String> {
     let listed = listed(parsed);
-    if !listed.contains(&true) {
+    if !listed.contains(&true) && also.is_none() {
         return Vec::new();
     }
     let protocol = protocol_parts(raw);
@@ -190,7 +230,9 @@ pub fn listed_part_ids(raw: &[u8], parsed: &ParsedMessage) -> Vec<String> {
         .attachments
         .iter()
         .zip(listed)
-        .filter(|(a, listed)| *listed && !protocol.contains(&a.part_id))
+        .filter(|(a, listed)| {
+            (*listed || Some(a.part_id.as_str()) == also) && !protocol.contains(&a.part_id)
+        })
         .map(|(a, _)| a.part_id.clone())
         .collect()
 }

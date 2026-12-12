@@ -489,6 +489,42 @@ fn forwarding_takes_what_the_reader_lists() {
     );
 }
 
+/// #2043: the reader shows an invite's nameless calendar part as the card, not as a file, but a
+/// forward still carries it, named `invite.ics`, so the forward still works as an invite.
+#[test]
+fn a_forwarded_invite_keeps_its_calendar_part_as_invite_ics() {
+    let (store, _account, folder) = setup();
+    let id = stored(&store, folder, &mime_fixture("invite-cancel.eml"));
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    assert_eq!(draft.forward_attachments_of, Some(id));
+    let chips = forward_attachments(&store, id, &[])
+        .expect("read")
+        .expect("downloaded");
+    let chips: Vec<(&str, &str)> = chips
+        .iter()
+        .map(|f| (f.filename.as_str(), f.mime_type.as_str()))
+        .collect();
+    assert_eq!(chips, [("invite.ics", "text/calendar")]);
+    draft.to = vec!["carol@example.com".into()];
+    let built = build_for_sending(&store, &draft).expect("build");
+    let sent = parse_message(&built.raw).expect("parse");
+    let files: Vec<(Option<&str>, &str)> = sent
+        .attachments
+        .iter()
+        .map(|a| (a.filename.as_deref(), a.mime_type.as_str()))
+        .collect();
+    assert_eq!(files, [(Some("invite.ics"), "text/calendar")]);
+    assert!(sent.invite.is_some(), "the forward is still an invite");
+
+    // Beside a named copy, both go: the alternative under the name it is given.
+    let id = stored(&store, folder, &mime_fixture("invite-request.eml"));
+    let chips = forward_attachments(&store, id, &[])
+        .expect("read")
+        .expect("downloaded");
+    let names: Vec<&str> = chips.iter().map(|f| f.filename.as_str()).collect();
+    assert_eq!(names, ["invite.ics", "invite.ics"]);
+}
+
 /// The names of the files `draft` sends.
 fn sent_names(store: &Store, draft: &ComposeDraft) -> Vec<Option<String>> {
     let built = build_for_sending(store, draft).expect("build");
