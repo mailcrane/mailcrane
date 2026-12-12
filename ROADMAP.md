@@ -150,7 +150,7 @@ Good ideas that wait until Android 1.0 is out. Issues get the `post-1.0` label: 
 
 - [ ] **M8-01** Attachments browser: every file across all mail, filterable by type, sender and account 🤖
 - [x] **M8-02** Multi-colour flags, synced through IMAP keywords (Thunderbird-compatible where possible) 🤖
-- [ ] **M8-03** Calendar invites: show an `.ics` invite (`METHOD:REQUEST`) and reply accept, tentative or decline, without building a calendar app 🤖
+- [x] **M8-03** Calendar invites: show an `.ics` invite (`METHOD:REQUEST`) and reply accept, tentative or decline, without building a calendar app 🤖
 - [ ] **M8-04** Read receipts (MDN, RFC 8098): ask before sending one, optionally request one; show and set the priority header 🤖
 
 ## Before going public (from the name decision)
