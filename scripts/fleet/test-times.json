@@ -35,6 +35,7 @@
   "prepush-queue.test.ps1": 12,
   "project-sync.test.ps1": 9,
   "qa-batch.test.ps1": 136,
+  "qa-flow.test.ps1": 40,
   "qa-pass.test.ps1": 21,
   "qa-shots.test.ps1": 15,
   "queue-gate.test.ps1": 8,
