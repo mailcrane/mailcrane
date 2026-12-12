@@ -21,6 +21,7 @@ import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.ReceiptCore
 import app.mailcrane.core.ReceiptFailure
 import app.mailcrane.core.ReceiptRequest
+import app.mailcrane.ui.text.ltrIsolate
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -141,7 +142,7 @@ internal fun ReadReceiptBanner(
     ) {
         Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp)) {
             Text(
-                text = stringResource(R.string.receipt_banner, request.sendTo),
+                text = stringResource(R.string.receipt_banner, ltrIsolate(request.sendTo)),
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.padding(end = 8.dp),
             )

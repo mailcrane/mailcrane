@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ComposeDraft
+import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.settings.FakeAppSettings
@@ -138,6 +139,7 @@ class ComposeReadReceiptTest {
                 emptyList(),
                 "Minutes",
                 "Body",
+                priority = Priority.NORMAL,
                 requestReadReceipt = true,
             )
         val vm = viewModel(core).apply { start(1, draft = DraftRequest(draftId = 50)) }

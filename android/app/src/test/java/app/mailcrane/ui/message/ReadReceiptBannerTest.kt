@@ -17,6 +17,7 @@ import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.Priority
 import app.mailcrane.core.ReceiptRequest
+import app.mailcrane.ui.text.ltrIsolate
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -98,7 +99,7 @@ class ReadReceiptBannerTest {
             }
         }
         compose
-            .onNodeWithText(app.getString(R.string.receipt_banner, "receipts@example.org"))
+            .onNodeWithText(app.getString(R.string.receipt_banner, ltrIsolate("receipts@example.org")))
             .assertExists()
         val send = compose.onNodeWithText(app.getString(R.string.receipt_send))
         send.assertIsEnabled().performClick()
