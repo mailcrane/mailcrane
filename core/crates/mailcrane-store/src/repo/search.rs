@@ -5,6 +5,7 @@ use super::messages::{from_row, one_copy_each, COLS};
 use super::narrow;
 use crate::{
     AccountId, ColourLabel, FolderId, FolderRole, MessageHeader, MessageId, Store, StoreError,
+    TextState,
 };
 use rusqlite::{params, types::Value};
 
@@ -47,96 +48,21 @@ impl Store {
     /// `one_copy_each` in `repo/messages.rs`), and `limit` counts messages,
     /// not copies.
     pub fn search_messages(&self, filter: &SearchFilter) -> Result<Vec<MessageHeader>, StoreError> {
-        let mut sql = String::from(
-            "SELECT m.*, {RANK} FROM messages m JOIN folders f ON f.id = m.folder_id \
-             WHERE m.hidden = 0 AND m.deleted = 0",
-        );
         let mut args: Vec<Value> = Vec::new();
-        let mut bind = |sql: &mut String, clause: &str, value: Value| {
-            args.push(value);
-            sql.push_str(&clause.replace('?', &format!("?{}", args.len())));
-        };
-        if let Some(account) = filter.account {
-            bind(&mut sql, " AND f.account_id = ?", Value::Integer(account.0));
-        }
-        if let Some(name) = &filter.account_name {
-            bind(
-                &mut sql,
-                " AND f.account_id IN (SELECT id FROM accounts WHERE \
-                 lower(email) LIKE '%' || lower(?) || '%' ESCAPE '\\' OR \
-                 lower(display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\')",
-                Value::Text(like_literal(name)),
-            );
-        }
-        if let Some(folder) = filter.folder {
-            bind(&mut sql, " AND m.folder_id = ?", Value::Integer(folder.0));
-        }
-        if let Some(name) = &filter.folder_name {
-            bind(
-                &mut sql,
-                " AND (lower(f.display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\'",
-                Value::Text(like_literal(name)),
-            );
-            if let Some(role) = filter.folder_role {
-                bind(
-                    &mut sql,
-                    " OR f.role = ?",
-                    Value::Text(role.as_str().into()),
-                );
-            }
-            sql.push(')');
-        }
-        if let Some(fts) = &filter.fts {
-            bind(
-                &mut sql,
-                " AND m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
-                Value::Text(fts.clone()),
-            );
-        }
-        if filter.unread {
-            sql.push_str(" AND m.seen = 0");
-        }
-        if filter.flagged {
-            sql.push_str(" AND m.flagged = 1");
-        }
-        if filter.has_attachment {
-            sql.push_str(" AND m.has_attachments = 1");
-        }
-        // A colour flag: on the server or kept on this device, read by the same
-        // scanner as the row's dots (`colour_mask`, #1059), so a message matches
-        // `label:N` exactly when its row shows colour N.
-        // A cheap `instr` first (#1117 review): a label the scanner accepts is a plain string, so
-        // its text is in one of the columns; most rows are skipped before the scanner runs.
-        for label in &filter.labels {
-            let keyword = Value::Text(label.keyword().to_ascii_lowercase());
-            bind(
-                &mut sql,
-                " AND (instr(lower(m.keywords_json), ?) > 0",
-                keyword.clone(),
-            );
-            bind(
-                &mut sql,
-                " OR instr(lower(m.local_keywords_json), ?) > 0)",
-                keyword,
-            );
-            bind(
-                &mut sql,
-                " AND ((colour_mask(m.keywords_json) | colour_mask(m.local_keywords_json)) & ?) <> 0",
-                Value::Integer(i64::from(crate::colour_bit(*label))),
-            );
-        }
-        if let Some(after) = filter.after {
-            bind(&mut sql, " AND m.date >= ?", Value::Integer(after));
-        }
-        if let Some(before) = filter.before {
-            bind(&mut sql, " AND m.date < ?", Value::Integer(before));
-        }
-        let mut tail = String::new();
-        bind(
-            &mut tail,
-            "ORDER BY m.date DESC, m.id DESC LIMIT ?",
-            Value::Integer(i64::from(filter.limit)),
+        let mut sql = format!(
+            "SELECT m.*, {{RANK}} FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE m.hidden = 0 AND m.deleted = 0{}",
+            on_rows(&conditions(filter, &mut args), "m", "f"),
         );
+        if let Some(fts) = &filter.fts {
+            args.push(Value::Text(fts.clone()));
+            sql.push_str(&format!(
+                " AND m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{})",
+                args.len()
+            ));
+        }
+        args.push(Value::Integer(i64::from(filter.limit)));
+        let tail = format!("ORDER BY m.date DESC, m.id DESC LIMIT ?{}", args.len());
         let sql = one_copy_each(&sql, &tail);
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
@@ -155,6 +81,110 @@ impl Store {
             params![id.0, text],
         )?;
         Ok(n > 0)
+    }
+
+    /// Indexes text found without downloading the body (#2052): `text`,
+    /// read from the message's text part, for [`TextState::TextPart`], or
+    /// nothing for [`TextState::NoText`] (there was no text to index). The
+    /// text and the state are written together. A downloaded body's text
+    /// wins: `false` (nothing written) if the row is gone, its body is
+    /// downloaded, or `state` is neither of those two.
+    pub fn index_text_part(
+        &self,
+        id: MessageId,
+        text: &str,
+        state: TextState,
+    ) -> Result<bool, StoreError> {
+        let text = match state {
+            TextState::TextPart => text,
+            TextState::NoText => "",
+            TextState::NotSearched | TextState::WholeBody => return Ok(false),
+        };
+        let tx = self.write_tx()?;
+        let n = tx.execute(
+            "UPDATE messages SET text_state = ?2 WHERE id = ?1 AND body_state = 'none'",
+            params![id.0, state.code()],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
+            params![id.0, text],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// How many messages [`Store::search_messages`] would search with
+    /// `filter` without their text (#2052): no body downloaded and no text
+    /// indexed ([`TextState::NotSearched`]), of accounts with a server. Every
+    /// field of `filter` but `limit` narrows the count as it narrows a
+    /// search. `fts` should hold only terms on the header columns
+    /// (`from_text`, `to_text`, `subject`), which every message has indexed:
+    /// a word that could be in the body would leave out the very messages
+    /// counted here. A message stored in several of the searched folders
+    /// counts once, as a search lists it once, and not at all when the text
+    /// of one of its copies there is searched.
+    pub fn count_unsearched_text(&self, filter: &SearchFilter) -> Result<u64, StoreError> {
+        let mut args: Vec<Value> = Vec::new();
+        let conditions = conditions(filter, &mut args);
+        // Copies share their headers, so the match narrows `m` alone.
+        let matched = match &filter.fts {
+            Some(fts) => {
+                args.push(Value::Text(fts.clone()));
+                format!(
+                    " AND m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{})",
+                    args.len()
+                )
+            }
+            None => String::new(),
+        };
+        // A copy is a row of the same account with the same Message-ID, date
+        // and size, as `one_copy_each` groups them. Of a message's unsearched
+        // copies, the one with the lowest id is counted.
+        let sql = format!(
+            "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id \
+             JOIN accounts a ON a.id = f.account_id \
+             WHERE m.body_state = 'none' AND m.text_state = 0 AND a.local_only = 0 \
+             AND m.hidden = 0 AND m.deleted = 0{outer}{matched} \
+             AND NOT EXISTS (SELECT 1 FROM messages c JOIN folders cf ON cf.id = c.folder_id \
+               WHERE m.message_id_header IS NOT NULL \
+               AND c.message_id_header = m.message_id_header AND cf.account_id = f.account_id \
+               AND c.date = m.date AND c.size = m.size AND c.id <> m.id \
+               AND c.hidden = 0 AND c.deleted = 0{inner} \
+               AND (c.body_state <> 'none' OR c.text_state <> 0 OR c.id < m.id))",
+            outer = on_rows(&conditions, "m", "f"),
+            inner = on_rows(&conditions, "c", "cf"),
+        );
+        let n: i64 = self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))?;
+        narrow(n, "count")
+    }
+
+    /// Up to `limit` messages of `folder` whose text was never searched
+    /// (#2052): no body downloaded, no text indexed, not hidden or flagged
+    /// `\Deleted`, and not of a local-only account (there is no server to
+    /// read the text from). Newest first; each row id with its UID.
+    pub fn text_candidates(
+        &self,
+        folder: FolderId,
+        limit: u32,
+    ) -> Result<Vec<(MessageId, u32)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.uid FROM messages m JOIN folders f ON f.id = m.folder_id \
+             JOIN accounts a ON a.id = f.account_id \
+             WHERE m.folder_id = ?1 AND m.text_state = 0 AND m.body_state = 'none' \
+             AND m.hidden = 0 AND m.deleted = 0 AND a.local_only = 0 \
+             ORDER BY m.internal_date DESC, m.id DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![folder.0, limit])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push((MessageId(r.get(0)?), narrow(r.get(1)?, "uid")?));
+        }
+        Ok(out)
     }
 
     /// The headers of `ids` that belong to `account`, newest first (as
@@ -219,6 +249,96 @@ impl Store {
 
 /// Ids bound per statement, well under SQLite's variable limit.
 const ID_CHUNK: usize = 500;
+
+/// The conditions of `filter` other than its text (`fts`) and `limit`, each
+/// starting with ` AND `, with their values pushed onto `args` (numbered
+/// `?N`), on messages `{M}` and folders `{F}` ([`on_rows`] names them).
+fn conditions(filter: &SearchFilter, args: &mut Vec<Value>) -> String {
+    let mut sql = String::new();
+    let mut bind = |sql: &mut String, clause: &str, value: Value| {
+        args.push(value);
+        sql.push_str(&clause.replace('?', &format!("?{}", args.len())));
+    };
+    if let Some(account) = filter.account {
+        bind(
+            &mut sql,
+            " AND {F}.account_id = ?",
+            Value::Integer(account.0),
+        );
+    }
+    if let Some(name) = &filter.account_name {
+        bind(
+            &mut sql,
+            " AND {F}.account_id IN (SELECT id FROM accounts WHERE \
+             lower(email) LIKE '%' || lower(?) || '%' ESCAPE '\\' OR \
+             lower(display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\')",
+            Value::Text(like_literal(name)),
+        );
+    }
+    if let Some(folder) = filter.folder {
+        bind(&mut sql, " AND {M}.folder_id = ?", Value::Integer(folder.0));
+    }
+    if let Some(name) = &filter.folder_name {
+        bind(
+            &mut sql,
+            " AND (lower({F}.display_name) LIKE '%' || lower(?) || '%' ESCAPE '\\'",
+            Value::Text(like_literal(name)),
+        );
+        if let Some(role) = filter.folder_role {
+            bind(
+                &mut sql,
+                " OR {F}.role = ?",
+                Value::Text(role.as_str().into()),
+            );
+        }
+        sql.push(')');
+    }
+    if filter.unread {
+        sql.push_str(" AND {M}.seen = 0");
+    }
+    if filter.flagged {
+        sql.push_str(" AND {M}.flagged = 1");
+    }
+    if filter.has_attachment {
+        sql.push_str(" AND {M}.has_attachments = 1");
+    }
+    // A colour flag: on the server or kept on this device, read by the same
+    // scanner as the row's dots (`colour_mask`, #1059), so a message matches
+    // `label:N` exactly when its row shows colour N.
+    // A cheap `instr` first (#1117 review): a label the scanner accepts is a plain string, so
+    // its text is in one of the columns; most rows are skipped before the scanner runs.
+    for label in &filter.labels {
+        let keyword = Value::Text(label.keyword().to_ascii_lowercase());
+        bind(
+            &mut sql,
+            " AND (instr(lower({M}.keywords_json), ?) > 0",
+            keyword.clone(),
+        );
+        bind(
+            &mut sql,
+            " OR instr(lower({M}.local_keywords_json), ?) > 0)",
+            keyword,
+        );
+        bind(
+            &mut sql,
+            " AND ((colour_mask({M}.keywords_json) | colour_mask({M}.local_keywords_json)) & ?) <> 0",
+            Value::Integer(i64::from(crate::colour_bit(*label))),
+        );
+    }
+    if let Some(after) = filter.after {
+        bind(&mut sql, " AND {M}.date >= ?", Value::Integer(after));
+    }
+    if let Some(before) = filter.before {
+        bind(&mut sql, " AND {M}.date < ?", Value::Integer(before));
+    }
+    sql
+}
+
+/// [`conditions`] on the messages aliased `messages` and the folders
+/// aliased `folders`.
+fn on_rows(conditions: &str, messages: &str, folders: &str) -> String {
+    conditions.replace("{M}", messages).replace("{F}", folders)
+}
 
 /// `text` for a LIKE with `ESCAPE '\'`, matched as written (#1667): `\`, `%`
 /// and `_` each get a `\` in front, so `in:` and `account:` are a plain
