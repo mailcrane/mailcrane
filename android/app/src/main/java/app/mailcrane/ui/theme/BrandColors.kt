@@ -7,6 +7,12 @@ import androidx.compose.ui.graphics.Color
 
 data class MailcraneExtendedColors(
     val success: Color,
+    /** Good news' container and its text and icon (#529): fixed, never from dynamic colour. */
+    val successContainer: Color,
+    val onSuccessContainer: Color,
+    /** A warning's container and its text and icon (#529): fixed, never from dynamic colour. */
+    val warningContainer: Color,
+    val onWarningContainer: Color,
     /** Colour flags' dots (#262), in ColourFlag order: Important, Work, Personal, To do, Later. */
     val labels: List<Color>,
 )
@@ -14,12 +20,20 @@ data class MailcraneExtendedColors(
 val MailcraneLightExtendedColors =
     MailcraneExtendedColors(
         success = Color(0xFF157A4C),
+        successContainer = Color(0xFFE1F3E8),
+        onSuccessContainer = Color(0xFF0B5132),
+        warningContainer = Color(0xFFFFF1DC),
+        onWarningContainer = Color(0xFF7A3B00),
         labels = listOf(Color(0xFFC62828), Color(0xFFB45309), Color(0xFF2E7D32), Color(0xFF1565C0), Color(0xFF7B1FA2)),
     )
 
 val MailcraneDarkExtendedColors =
     MailcraneExtendedColors(
         success = Color(0xFF3DBE83),
+        successContainer = Color(0xFF10372A),
+        onSuccessContainer = Color(0xFFB7EBCF),
+        warningContainer = Color(0xFF3D2A0C),
+        onWarningContainer = Color(0xFFFFDCA8),
         labels = listOf(Color(0xFFF28B82), Color(0xFFFDBA74), Color(0xFF81C995), Color(0xFF8AB4F8), Color(0xFFD7AEFB)),
     )
 

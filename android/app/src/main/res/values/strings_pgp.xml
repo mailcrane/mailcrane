@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OpenPGP (#529): shown only behind the crypto flag. -->
+<resources>
+    <string name="pgp_banner_encrypted_signed">Encrypted · Signed by %1$s</string>
+    <string name="pgp_banner_signed">Signed by %1$s</string>
+    <string name="pgp_banner_encrypted_unsigned">Encrypted, not signed</string>
+    <string name="pgp_banner_not_on_file">Signed by a key that isn\'t the one on file for %1$s</string>
+    <!-- The same, for a message with no From address. -->
+    <string name="pgp_banner_not_on_file_no_sender">Signed by a key that isn\'t on file for this sender</string>
+    <string name="pgp_banner_unknown_key">Signed by an unknown key</string>
+    <string name="pgp_banner_unknown_key_id">Signed by an unknown key %1$s</string>
+    <string name="pgp_banner_bad">The signature doesn\'t match: the message may have been changed</string>
+    <string name="pgp_banner_key_expired">Signed with a key that had expired</string>
+    <string name="pgp_banner_key_revoked">Signed with a key that was revoked</string>
+    <string name="pgp_banner_signature_expired">The signature has expired</string>
+    <string name="pgp_banner_weak_hash">Signed with a method that\'s no longer safe</string>
+    <string name="pgp_banner_unreadable">The signature couldn\'t be read</string>
+    <string name="pgp_banner_partial">Only part of this message is protected</string>
+    <string name="pgp_banner_was_encrypted">The message was encrypted.</string>
+    <string name="pgp_banner_cannot_decrypt">This encrypted message can\'t be opened</string>
+    <string name="pgp_cannot_decrypt_no_secret_key">It was encrypted for someone else: none of your keys can open it.</string>
+    <string name="pgp_cannot_decrypt_keys_unavailable">Your secret keys can\'t be unlocked on this device.</string>
+    <string name="pgp_cannot_decrypt_authentication_required">Unlock with your screen lock to open it.</string>
+    <string name="pgp_cannot_decrypt_not_integrity_protected">It has no protection against changes, so it isn\'t opened.</string>
+    <string name="pgp_cannot_decrypt_malformed">Its encrypted data is damaged.</string>
+    <string name="pgp_cannot_decrypt_over_limit">It\'s too large or too deeply nested to open safely.</string>
+    <string name="pgp_cannot_decrypt_unsupported">It uses a method this version doesn\'t support.</string>
+    <string name="pgp_cannot_decrypt_key_damaged">One of your keys is damaged, and no other key can open it.</string>
+    <string name="pgp_cannot_decrypt_passphrase_only">It\'s encrypted with a password only, which this version can\'t open.</string>
+    <string name="pgp_fingerprint_spoken">Key %1$s</string>
+    <string name="pgp_tone_positive">Protected</string>
+    <string name="pgp_tone_neutral">Note</string>
+    <string name="pgp_tone_warning">Warning</string>
+    <string name="pgp_tone_error">Problem</string>
+</resources>
