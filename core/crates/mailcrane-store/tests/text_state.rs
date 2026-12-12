@@ -215,13 +215,7 @@ fn text_state_of_a_body_kept_from_a_move_is_whole_body() -> R {
          attachments_json, stashed_at) \
          SELECT account_id, ?1, ?2, ?3, ?4, ?5, 5, 'zanzibar', 0, 'zanzibar', '[]', 5 \
          FROM folders WHERE id = ?1",
-        rusqlite::params![
-            f.inbox.0,
-            h.message_id_header,
-            h.size,
-            h.internal_date,
-            RAW
-        ],
+        rusqlite::params![f.inbox.0, h.message_id_header, h.size, h.internal_date, RAW],
     )?;
     let id = f.store.upsert_message_header(&h)?;
     assert_eq!(f.store.get_body(id)?.as_deref(), Some(RAW), "adopted");

@@ -225,7 +225,9 @@ fn text_state_count_leaves_out_hidden_deleted_searched_and_local_messages() -> R
     f.store.upsert_message_header(&header(other, 9))?;
     let id = |i: usize| ids.get(i).copied().ok_or("no such message");
     assert!(f.parsed(id(0)?)?); // UID 1: whole body
-    assert!(f.store.index_text_part(id(1)?, "words", TextState::TextPart)?);
+    assert!(f
+        .store
+        .index_text_part(id(1)?, "words", TextState::TextPart)?);
     assert!(f.store.index_text_part(id(2)?, "", TextState::NoText)?);
     f.sql(&format!(
         "UPDATE messages SET hidden = 1 WHERE id = {}; \
@@ -368,7 +370,9 @@ fn text_state_count_is_narrowed_as_a_search_is() -> R {
 fn text_state_of_index_text_part_is_text_part_and_its_words_are_found() -> R {
     let f = fixture()?;
     let id = f.store.upsert_message_header(&header(f.inbox, 1))?;
-    assert!(f.store.index_text_part(id, "quokka picnic", TextState::TextPart)?);
+    assert!(f
+        .store
+        .index_text_part(id, "quokka picnic", TextState::TextPart)?);
     assert_eq!(f.text_state(id)?, TEXT_PART);
     assert_eq!(f.found("quokka")?, [id]);
     assert_eq!(f.unsearched(None)?, 0);
@@ -404,7 +408,9 @@ fn text_state_of_a_downloaded_body_is_not_replaced_by_a_text_part() -> R {
         assert!(!f.store.index_text_part(other, "quokka", state)?);
     }
     assert_eq!(f.text_state(other)?, NOT_SEARCHED);
-    assert!(!f.store.index_text_part(MessageId(999_999), "quokka", TextState::TextPart)?);
+    assert!(!f
+        .store
+        .index_text_part(MessageId(999_999), "quokka", TextState::TextPart)?);
     Ok(())
 }
 
@@ -413,9 +419,15 @@ fn text_state_after_forgetting_a_text_part_is_not_searched() -> R {
     let f = fixture()?;
     let part = f.store.upsert_message_header(&header(f.inbox, 1))?;
     let none = f.store.upsert_message_header(&header(f.inbox, 2))?;
-    assert!(f.store.index_text_part(part, "quokka", TextState::TextPart)?);
+    assert!(f
+        .store
+        .index_text_part(part, "quokka", TextState::TextPart)?);
     assert!(f.store.index_text_part(none, "", TextState::NoText)?);
-    assert_eq!(f.store.forget_downloaded_bodies(None)?, 0, "no body forgotten");
+    assert_eq!(
+        f.store.forget_downloaded_bodies(None)?,
+        0,
+        "no body forgotten"
+    );
     assert_eq!(f.text_state(part)?, NOT_SEARCHED);
     assert_eq!(f.text_state(none)?, NOT_SEARCHED);
     assert!(f.found("quokka")?.is_empty());
@@ -433,7 +445,9 @@ fn text_state_candidates_are_the_unsearched_messages_newest_first() -> R {
     }
     let id = |i: usize| ids.get(i).copied().ok_or("no such message");
     assert!(f.parsed(id(0)?)?);
-    assert!(f.store.index_text_part(id(1)?, "words", TextState::TextPart)?);
+    assert!(f
+        .store
+        .index_text_part(id(1)?, "words", TextState::TextPart)?);
     assert!(f.store.index_text_part(id(2)?, "", TextState::NoText)?);
     f.sql(&format!(
         "UPDATE messages SET hidden = 1 WHERE id = {}; \

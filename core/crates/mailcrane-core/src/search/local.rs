@@ -89,7 +89,12 @@ pub fn unsearched_count(
     folder: Option<FolderId>,
     q: &SearchQuery,
 ) -> Result<u64, StoreError> {
-    if !q.words.iter().chain(&q.phrases).any(|t| quoted(t).is_some()) {
+    if !q
+        .words
+        .iter()
+        .chain(&q.phrases)
+        .any(|t| quoted(t).is_some())
+    {
         return Ok(0);
     }
     // The headers of every message are indexed, so `from:`, `to:` and

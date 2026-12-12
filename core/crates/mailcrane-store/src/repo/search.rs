@@ -260,7 +260,11 @@ fn conditions(filter: &SearchFilter, args: &mut Vec<Value>) -> String {
         sql.push_str(&clause.replace('?', &format!("?{}", args.len())));
     };
     if let Some(account) = filter.account {
-        bind(&mut sql, " AND {F}.account_id = ?", Value::Integer(account.0));
+        bind(
+            &mut sql,
+            " AND {F}.account_id = ?",
+            Value::Integer(account.0),
+        );
     }
     if let Some(name) = &filter.account_name {
         bind(
@@ -333,9 +337,7 @@ fn conditions(filter: &SearchFilter, args: &mut Vec<Value>) -> String {
 /// [`conditions`] on the messages aliased `messages` and the folders
 /// aliased `folders`.
 fn on_rows(conditions: &str, messages: &str, folders: &str) -> String {
-    conditions
-        .replace("{M}", messages)
-        .replace("{F}", folders)
+    conditions.replace("{M}", messages).replace("{F}", folders)
 }
 
 /// `text` for a LIKE with `ESCAPE '\'`, matched as written (#1667): `\`, `%`

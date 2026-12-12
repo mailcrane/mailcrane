@@ -521,7 +521,9 @@ mod tests {
         let read = message(ann_work, 1);
         message(ann_work, 2);
         message(ben_inbox, 1);
-        assert!(store.store_body(read, b"Subject: x\r\n\r\nlunch\r\n", 1).expect("body"));
+        assert!(store
+            .store_body(read, b"Subject: x\r\n\r\nlunch\r\n", 1)
+            .expect("body"));
 
         let plain = |sql: &str| -> u32 {
             let conn = rusqlite::Connection::open(&path).expect("open");
@@ -588,7 +590,14 @@ mod tests {
         assert_eq!(count(Some(ann), None, "subject:invoice lunch"), 0);
         assert_eq!(count(Some(ann), None, "to:ann lunch"), 0);
         // No text term: the text plays no part, so nothing is unsearched.
-        for query in ["", "from:bob", "is:unread", "in:work", "subject:hello", "-- !!"] {
+        for query in [
+            "",
+            "from:bob",
+            "is:unread",
+            "in:work",
+            "subject:hello",
+            "-- !!",
+        ] {
             assert_eq!(count(Some(ann), None, query), 0, "{query}");
             assert_eq!(count(None, None, query), 0, "{query}");
         }
