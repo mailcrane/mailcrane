@@ -124,7 +124,8 @@ class ComposeReadReceiptTest {
         assertTrue(vm.state.value.edited)
         vm.requestClose()
         assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
-        assertTrue(core.drafts.values.single().requestReadReceipt)
+        val saved = core.drafts.values.single()
+        assertTrue(saved.requestReadReceipt)
     }
 
     @Test
