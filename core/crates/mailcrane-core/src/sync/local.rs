@@ -2,6 +2,7 @@
 //! fixed order, so the app and the tests run the same thing (#459).
 
 use crate::events::EventListener;
+use crate::outbox::CopiesAppended;
 use mailcrane_imap::Session;
 use mailcrane_store::{AccountId, Store};
 
@@ -18,6 +19,11 @@ use mailcrane_store::{AccountId, Store};
 /// Each step defers or undoes what the server refuses, so none of them
 /// stops the next; a local database failure is reported by the sync that
 /// follows, which reads the same database.
+///
+/// `appended` holds the Sent copies appended whose record failed (#1996),
+/// as the action replay's pass uses it: a copy appended here and not
+/// recorded is marked saved on a later pass, by either path, rather than
+/// appended again.
 pub async fn push_local_changes(
     store: &Store,
     session: &mut Session,
@@ -25,10 +31,14 @@ pub async fn push_local_changes(
     account: AccountId,
     now: i64,
     config: crate::sync::SyncConfig,
+    appended: &dyn CopiesAppended,
 ) {
     let _ = crate::actions::replay(store, session, listener, account, now).await;
     let _ = crate::drafts::upload_drafts(store, session, account, now).await;
-    let _ = crate::outbox::save_sent_copies(store, session, listener, account, now, config).await;
+    let _ = crate::outbox::save_sent_copies_remembering(
+        store, session, listener, account, now, config, appended,
+    )
+    .await;
     // Boxed: the snooze sync's future is large, and it runs on threads with
     // the default 2 MB stack (#459 review).
     let _ = Box::pin(crate::snooze::sync_snoozes(

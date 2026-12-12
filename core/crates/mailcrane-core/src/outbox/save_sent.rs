@@ -52,8 +52,9 @@ pub trait CopiesAppended: Sync {
 }
 
 /// Remembers nothing: a copy whose record failed is appended again on the
-/// next pass, unless the Message-ID search finds it.
-struct Forgetful;
+/// next pass, unless the Message-ID search finds it. For callers that keep
+/// no memory across passes, such as tests.
+pub struct Forgetful;
 
 impl CopiesAppended for Forgetful {
     fn ids(&self) -> Vec<OutboxId> {
@@ -104,6 +105,9 @@ async fn sent_folder(
 /// is skipped after connection trouble in the uploads. Only a local
 /// database failure comes back as the error; the copies are recorded by
 /// then.
+///
+/// It remembers nothing across passes ([`Forgetful`]): the app's passes
+/// use [`save_sent_copies_remembering`] (#1996).
 pub async fn save_sent_copies(
     store: &Store,
     session: &mut Session,

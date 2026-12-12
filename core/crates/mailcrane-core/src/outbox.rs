@@ -36,7 +36,8 @@ mod save_sent;
 mod schedule;
 
 pub use save_sent::{
-    save_sent_copies, save_sent_copies_remembering, CopiesAppended, SaveReport, SENT_FOLDER_NAME,
+    save_sent_copies, save_sent_copies_remembering, CopiesAppended, Forgetful, SaveReport,
+    SENT_FOLDER_NAME,
 };
 pub use schedule::{
     decide_scheduled, decide_scheduled_marking, record_held, reschedule, schedule,
