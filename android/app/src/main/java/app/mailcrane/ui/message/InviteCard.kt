@@ -32,8 +32,8 @@ import app.mailcrane.core.InviteAnswer
 import app.mailcrane.core.InviteCard
 import app.mailcrane.core.InviteMethod
 import app.mailcrane.ui.text.isolate
-import app.mailcrane.ui.theme.outlinedButtonBorder
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
