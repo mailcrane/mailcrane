@@ -40,7 +40,10 @@ async fn setup(imap: FakeImap) -> Setup {
 }
 
 async fn setup_with(imap: FakeImap, smtp: FakeSmtp) -> Setup {
-    let store = Store::open_in_memory().expect("store");
+    setup_in(imap, smtp, Store::open_in_memory().expect("store")).await
+}
+
+async fn setup_in(imap: FakeImap, smtp: FakeSmtp, store: Store) -> Setup {
     let account = store
         .insert_account(&NewAccount {
             display_name: "Ann".into(),
@@ -572,4 +575,162 @@ async fn a_held_message_reaches_sent_only_at_its_time() {
     assert!(String::from_utf8_lossy(&in_sent[0].raw)
         .to_ascii_lowercase()
         .contains(&header.to_ascii_lowercase()));
+}
+
+/// #1996: a file-backed setup, so a second connection can fail writes.
+async fn setup_in_file(imap: FakeImap, dir: &tempfile::TempDir) -> Setup {
+    let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+    setup_in(
+        imap,
+        smtp,
+        Store::open(dir.path().join("m.db")).expect("store"),
+    )
+    .await
+}
+
+/// #1996: makes the write that records a copy as saved fail `times` times,
+/// from a second connection. Each failure uses up one row of `fail_saved`.
+fn fail_saved_writes(dir: &tempfile::TempDir, times: usize) {
+    let db = rusqlite::Connection::open(dir.path().join("m.db")).expect("db");
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fail_saved (n INTEGER);
+         CREATE TRIGGER IF NOT EXISTS fail_saved_write BEFORE UPDATE ON outbox
+         WHEN NEW.sent_copy = 'saved' AND EXISTS (SELECT 1 FROM fail_saved)
+         BEGIN
+           DELETE FROM fail_saved WHERE rowid = (SELECT min(rowid) FROM fail_saved);
+           SELECT RAISE(FAIL, 'test');
+         END;",
+    )
+    .expect("trigger");
+    for _ in 0..times {
+        db.execute("INSERT INTO fail_saved (n) VALUES (1)", [])
+            .expect("armed");
+    }
+}
+
+fn saved_failures_left(dir: &tempfile::TempDir) -> i64 {
+    rusqlite::Connection::open(dir.path().join("m.db"))
+        .expect("db")
+        .query_row("SELECT count(*) FROM fail_saved", [], |r| r.get(0))
+        .expect("count")
+}
+
+/// The APPENDs `imap` received after the first `skip` commands.
+async fn appends_after(imap: &FakeImap, skip: usize) -> usize {
+    imap.received_commands()
+        .await
+        .iter()
+        .skip(skip)
+        .filter(|c| *c == "APPEND")
+        .count()
+}
+
+/// #1996: the copy was appended and the first write recording it failed:
+/// tried again, it is recorded as saved in the same pass, with one copy in
+/// Sent. Before the fix the error ended the pass with the copy still due.
+#[tokio::test]
+async fn a_copy_whose_record_fails_once_is_recorded_on_the_next_try() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = setup_in_file(with_sent().await, &dir).await;
+    let id = send_one_message(&s).await;
+    let skip = s.imap.received_commands().await.len();
+    fail_saved_writes(&dir, 1);
+    let mut session = connect(&s.imap).await;
+    let report = save_sent_copies(
+        &s.store,
+        &mut session,
+        &Recorder::default(),
+        s.account,
+        NOW,
+        SyncConfig::default(),
+    )
+    .await;
+    session.logout().await;
+    assert_eq!(saved_failures_left(&dir), 0, "the first try failed");
+    assert_eq!(report.expect("recorded on the second try").saved, 1);
+    assert_eq!(copy_state(&s, id), SentCopy::Saved);
+    assert_eq!(appends_after(&s.imap, skip).await, 1);
+    assert_eq!(s.imap.mailbox().messages("Sent").await.len(), 1);
+}
+
+/// Remembers appended copies as the FFI does, for one database.
+#[derive(Default)]
+struct Memory(Mutex<Vec<mailcrane_store::OutboxId>>);
+
+impl CopiesAppended for Memory {
+    fn ids(&self) -> Vec<mailcrane_store::OutboxId> {
+        self.0.lock().unwrap().clone()
+    }
+    fn remember(&self, id: mailcrane_store::OutboxId) {
+        self.0.lock().unwrap().push(id);
+    }
+    fn forget(&self, id: mailcrane_store::OutboxId) {
+        self.0.lock().unwrap().retain(|i| *i != id);
+    }
+}
+
+async fn save_remembering(
+    s: &Setup,
+    memory: &Memory,
+) -> Result<SaveReport, mailcrane_core::sync::SyncError> {
+    let mut session = connect(&s.imap).await;
+    let report = save_sent_copies_remembering(
+        &s.store,
+        &mut session,
+        &Recorder::default(),
+        s.account,
+        NOW,
+        SyncConfig::default(),
+        memory,
+    )
+    .await;
+    session.logout().await;
+    report
+}
+
+/// #1996: a copy appended whose record failed on every try is remembered,
+/// and the next pass marks it saved without appending it again, though the
+/// server's search can't tell it's there (every ESEARCH unreadable).
+#[tokio::test]
+async fn a_copy_appended_but_never_recorded_is_marked_saved_not_appended_again() {
+    let dir = tempfile::tempdir().expect("dir");
+    let imap = imap_builder()
+        .folder("Sent", vec![])
+        .special_use("Sent", "\\Sent")
+        .quirk(Quirk::EsearchUnreadable)
+        .start()
+        .await
+        .expect("imap");
+    let s = setup_in_file(imap, &dir).await;
+    let id = send_one_message(&s).await;
+    let skip = s.imap.received_commands().await.len();
+    let memory = Memory::default();
+    fail_saved_writes(&dir, 3);
+
+    assert!(
+        save_remembering(&s, &memory).await.is_err(),
+        "the store error"
+    );
+    assert_eq!(saved_failures_left(&dir), 0, "three tries");
+    assert_eq!(copy_state(&s, id), SentCopy::Pending);
+    assert_eq!(memory.ids(), [id], "remembered");
+
+    let report = save_remembering(&s, &memory).await.expect("next pass");
+    assert_eq!(report.saved, 1);
+    assert_eq!(copy_state(&s, id), SentCopy::Saved);
+    assert_eq!(appends_after(&s.imap, skip).await, 1, "appended once");
+    assert_eq!(s.imap.mailbox().messages("Sent").await.len(), 1);
+    assert!(memory.ids().is_empty(), "forgotten once recorded");
+}
+
+/// #1996: a remembered copy whose message is gone is forgotten, and nothing
+/// is appended for it.
+#[tokio::test]
+async fn a_remembered_copy_of_a_deleted_message_is_forgotten() {
+    let s = setup(with_sent().await).await;
+    let memory = Memory::default();
+    memory.remember(mailcrane_store::OutboxId(9999));
+    let report = save_remembering(&s, &memory).await.expect("pass");
+    assert_eq!(report.saved, 0);
+    assert!(memory.ids().is_empty());
 }
