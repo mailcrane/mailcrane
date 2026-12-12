@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,9 +46,13 @@ internal data class CryptoBannerModel(
 )
 
 /**
- * The banner for [status] (#529's truth table, with ADR 0010's amendment), or null for a message with no protection.
- * [sender] names the From address in the text. Positive only for a decrypted message whose whole content is signed by
- * the key on file for its sender; a signature by any other key is a warning, even one whose user id matches From.
+ * The banner for [status] (#529's truth table and docs/encryption.md's reading rules), or null for a message with no
+ * protection. [sender] names the From address in the text (blank when the message has none). Positive only for a
+ * decrypted message whose whole content is signed by the key on file for its sender, never otherwise.
+ *
+ * A valid signature by a key not on file for the sender is a warning. docs/encryption.md makes an unconfirmed key
+ * neutral and another address's key a warning, but the core's `onFileForSender` can't tell the two apart (#526's
+ * [Binding][app.mailcrane.core.CryptoSignature.Valid]), so the banner takes the stricter one.
  */
 internal fun cryptoBannerOf(
     status: CryptoStatus?,
@@ -60,19 +65,33 @@ internal fun cryptoBannerOf(
             CryptoEncryption.Decrypted -> true
             CryptoEncryption.None -> false
         }
-    val signature = status.signature
-    if (signature is CryptoSignature.Bad) {
-        return CryptoBannerModel(CryptoTone.ERROR, R.string.pgp_banner_bad, fingerprint = signature.fingerprint)
-    }
-    // Partly protected: the signature and the encryption say nothing about what sits beside the protected part.
-    if (status.coverage == CryptoCoverage.PARTIAL) {
+    val signed = signatureBanner(status.signature, sender, encrypted)
+    // Partly protected: the signature and the encryption say nothing about what sits beside the protected part. A
+    // problem with the signature itself (bad, revoked, unknown key and so on) still says what it is.
+    if (status.coverage == CryptoCoverage.PARTIAL && signed?.tone?.isProblem != true) {
         return CryptoBannerModel(CryptoTone.WARNING, R.string.pgp_banner_partial, detail = encryptedDetail(encrypted))
     }
-    return when (signature) {
+    return signed
+}
+
+private fun signatureBanner(
+    signature: CryptoSignature,
+    sender: String,
+    encrypted: Boolean,
+): CryptoBannerModel? =
+    when (signature) {
         CryptoSignature.None ->
             if (encrypted) CryptoBannerModel(CryptoTone.NEUTRAL, R.string.pgp_banner_encrypted_unsigned) else null
         is CryptoSignature.Valid ->
             when {
+                // No From address: nothing to name, and nothing a key could be on file for.
+                !signature.onFileForSender && sender.isBlank() ->
+                    CryptoBannerModel(
+                        CryptoTone.WARNING,
+                        R.string.pgp_banner_not_on_file_no_sender,
+                        detail = encryptedDetail(encrypted),
+                        fingerprint = signature.fingerprint,
+                    )
                 !signature.onFileForSender ->
                     CryptoBannerModel(
                         CryptoTone.WARNING,
@@ -108,9 +127,14 @@ internal fun cryptoBannerOf(
         is CryptoSignature.Expired -> warning(R.string.pgp_banner_signature_expired, signature.fingerprint, encrypted)
         is CryptoSignature.WeakHash -> warning(R.string.pgp_banner_weak_hash, signature.fingerprint, encrypted)
         CryptoSignature.Unreadable -> warning(R.string.pgp_banner_unreadable, null, encrypted)
-        is CryptoSignature.Bad -> error("handled above")
+        is CryptoSignature.Bad ->
+            CryptoBannerModel(
+                CryptoTone.ERROR,
+                R.string.pgp_banner_bad,
+                detail = encryptedDetail(encrypted),
+                fingerprint = signature.fingerprint,
+            )
     }
-}
 
 private fun warning(
     @StringRes title: Int,
@@ -142,12 +166,12 @@ private fun cannotDecrypt(reason: CannotDecryptReason): CryptoBannerModel =
 /** [hex] in groups of 4 characters, upper-case (#529): `ABCD 1234 …`. Anything that isn't hex is left out. */
 internal fun groupedFingerprint(hex: String): String =
     hex
-        .filter { it.isLetterOrDigit() }
+        .filter(::isHex)
         .uppercase()
         .chunked(4)
         .joinToString(" ")
 
-/** The last 16 hex characters of [fingerprint] (its long key id), grouped: what the banner shows. */
+/** [fingerprint]'s long key id (RFC 9580 §5.5.4), grouped: what the banner shows. */
 internal fun shortFingerprint(fingerprint: String): String = groupedFingerprint(shortFingerprintHex(fingerprint))
 
 /**
@@ -200,15 +224,20 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
                 .clearAndSetSemantics { contentDescription = spoken },
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(16.dp)) {
-            Icon(
-                painter =
-                    painterResource(
-                        if (model.tone.isProblem) R.drawable.ic_mc_error else R.drawable.ic_mc_shield,
-                    ),
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-                tint = if (model.tone == CryptoTone.NEUTRAL) scheme.onSurfaceVariant else content,
-            )
+            if (model.tone == CryptoTone.NEUTRAL) {
+                // Not good news, so no shield: an unknown key or an unsigned message is neither safe nor a problem.
+                Spacer(Modifier.size(20.dp))
+            } else {
+                Icon(
+                    painter =
+                        painterResource(
+                            if (model.tone == CryptoTone.POSITIVE) R.drawable.ic_mc_shield else R.drawable.ic_mc_error,
+                        ),
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                    tint = content,
+                )
+            }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 detail?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
@@ -222,7 +251,19 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
 
 private val CryptoTone.isProblem: Boolean get() = this == CryptoTone.WARNING || this == CryptoTone.ERROR
 
-private fun shortFingerprintHex(fingerprint: String): String = fingerprint.filter { it.isLetterOrDigit() }.takeLast(16)
+/**
+ * The long key id: a v4 key's is the last 64 bits of its 160-bit fingerprint (RFC 9580 §5.5.4.2), a v6 key's the
+ * first 64 bits of its 256-bit one (§5.5.4.3). Anything else (a bare key id) is shown as it is, up to 16.
+ */
+private fun shortFingerprintHex(fingerprint: String): String {
+    val hex = fingerprint.filter(::isHex)
+    return if (hex.length == V6_FINGERPRINT_HEX) hex.take(KEY_ID_HEX) else hex.takeLast(KEY_ID_HEX)
+}
+
+private const val KEY_ID_HEX = 16
+private const val V6_FINGERPRINT_HEX = 64
+
+private fun isHex(c: Char): Boolean = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
 
 @StringRes
 private fun toneLabel(tone: CryptoTone): Int =

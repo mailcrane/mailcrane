@@ -5,6 +5,8 @@
     <string name="pgp_banner_signed">Signed by %1$s</string>
     <string name="pgp_banner_encrypted_unsigned">Encrypted, not signed</string>
     <string name="pgp_banner_not_on_file">Signed by a key that isn\'t the one on file for %1$s</string>
+    <!-- The same, for a message with no From address. -->
+    <string name="pgp_banner_not_on_file_no_sender">Signed by a key that isn\'t on file for this sender</string>
     <string name="pgp_banner_unknown_key">Signed by an unknown key</string>
     <string name="pgp_banner_unknown_key_id">Signed by an unknown key %1$s</string>
     <string name="pgp_banner_bad">The signature doesn\'t match: the message may have been changed</string>

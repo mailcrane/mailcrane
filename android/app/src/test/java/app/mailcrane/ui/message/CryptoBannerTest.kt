@@ -11,6 +11,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import app.mailcrane.BuildConfig
+import app.mailcrane.R
 import app.mailcrane.core.CannotDecryptReason
 import app.mailcrane.core.CryptoCoverage
 import app.mailcrane.core.CryptoEncryption
@@ -50,7 +51,7 @@ class CryptoBannerTest {
         coverage: CryptoCoverage = CryptoCoverage.WHOLE,
     ) = CryptoStatus(encryption, signature, coverage)
 
-    /** #529's truth table, with ADR 0010's amendment: one row per state. */
+    /** #529's truth table and docs/encryption.md's reading rules: one row per state. */
     private val rows: List<Row> =
         listOf(
             Row(
@@ -99,6 +100,12 @@ class CryptoBannerTest {
                 status(CryptoSignature.Valid(fpr, true), coverage = CryptoCoverage.PARTIAL),
                 CryptoTone.WARNING,
                 "Only part of this message is protected",
+            ),
+            Row(
+                "partial coverage keeps the signature's own problem",
+                status(CryptoSignature.KeyRevoked(fpr), coverage = CryptoCoverage.PARTIAL),
+                CryptoTone.WARNING,
+                "was revoked",
             ),
             Row(
                 "decrypted, not signed",
@@ -178,6 +185,35 @@ class CryptoBannerTest {
                 .config[SemanticsProperties.ContentDescription]
                 .single()
         assertTrue(spoken, spoken.endsWith("Key 89AB, CDEF, 0123, 4567"))
+    }
+
+    /** #2032 self-review: a v6 key's id is the first 64 bits of its fingerprint (RFC 9580 §5.5.4.3), not the last. */
+    @Test
+    fun aV6KeysIdIsTheStartOfItsFingerprint() {
+        val v6 = "CB186C4F0609A697E4D52DFA6C722B0C1F1E27C18A56708F6525EC27BAD9ACC9"
+        assertEquals("CB18 6C4F 0609 A697", shortFingerprint(v6))
+        assertEquals("non-hex is left out", "0123 4567", groupedFingerprint("01 23-45:67ZZ１"))
+    }
+
+    /** #2032 self-review: no From address, so there's no address to name. */
+    @Test
+    fun aKeyNotOnFileWithNoSenderNamesNoAddress() {
+        val model = cryptoBannerOf(status(CryptoSignature.Valid(fpr, false)), " ")!!
+        assertEquals(CryptoTone.WARNING, model.tone)
+        assertEquals(R.string.pgp_banner_not_on_file_no_sender, model.title)
+        assertNull(model.titleArg)
+    }
+
+    /** #2032 self-review: a changed message that was encrypted still says it was. */
+    @Test
+    fun aBadSignatureOnAnEncryptedMessageSaysItWasEncrypted() {
+        assertEquals(
+            R.string.pgp_banner_was_encrypted,
+            cryptoBannerOf(status(CryptoSignature.Bad(fpr)), sender)!!.detail,
+        )
+        assertNull(
+            cryptoBannerOf(status(CryptoSignature.Bad(fpr), encryption = CryptoEncryption.None), sender)!!.detail,
+        )
     }
 
     @Test
