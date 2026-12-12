@@ -89,6 +89,7 @@ elseif ($all -like 'run list * --branch main *') {
     if ($env:FAKE_MAIN_NONE) { '[]' } else { '[{"databaseId":602,"headSha":"' + ('e' * 40) + '"},{"databaseId":601,"headSha":"' + ('f' * 40) + '"}]' }
 }
 elseif ($all -like 'api repos/*/actions/runs/*/artifacts *') {
+    if ($env:FAKE_ART_FAIL -and $all -match "/runs/$($env:FAKE_ART_FAIL)/") { exit 1 }
     if ($all -match '/runs/(501|601)/' -and -not $env:FAKE_MAIN_NONE) { 'screenshot-diffs'; 'android-debug-apk' } else { 'screenshot-diffs' }
 }
 elseif ($all -like 'pr view 1 *') { 'a' * 40 }
@@ -228,6 +229,14 @@ $env:FAKE_MAIN_NONE = '1'
 $r = Run @('-LatestMain', '-ApkDir', (Join-Path $dir 'apknone'))
 Remove-Item Env:FAKE_MAIN_NONE
 CheckRun $r ($r.Code -ne 0 -and $r.Out -match 'android-debug-apk' -and [string]::IsNullOrWhiteSpace($r.Log)) '-LatestMain with no APK on main refuses and downloads nothing'
+# A failed artifacts call (a 5xx, a rate limit) is not "no APK": it refuses instead of taking an older run.
+$env:FAKE_ART_FAIL = '602'
+$r = Run @('-LatestMain', '-ApkDir', (Join-Path $dir 'apkfail'))
+CheckRun $r ($r.Code -ne 0 -and $r.Out -match "run 602" -and $r.Out -match 'artifacts' -and $r.Log -notmatch 'run download') '-LatestMain refuses when the artifacts call fails, without falling back to an older run'
+$env:FAKE_ART_FAIL = '502'
+$r = Run @('-Pr', '5', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk5fail'))
+CheckRun $r ($r.Code -ne 0 -and $r.Log -notmatch 'run download') '-Pr refuses likewise when a run''s artifacts call fails'
+Remove-Item Env:FAKE_ART_FAIL
 
 # 2c. a local emulator that was already running is not killed
 $cfgLocal = Join-Path $dir 'local.json'

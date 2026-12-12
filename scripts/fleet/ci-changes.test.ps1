@@ -45,6 +45,8 @@ Check ($stepScript -match 'GITHUB_OUTPUT') 'the step script was cut out whole'
 $stepText = ($lines[$start..$run]) -join "`n"
 Check ($stepText -match 'BEFORE: \$\{\{ github\.event\.before \}\}' -and $stepText -match 'FORCED: \$\{\{ github\.event\.forced \}\}') 'before and forced come through env'
 Check ($stepScript -notmatch '\$\{\{') 'the step script inlines no expression'
+# A daily scheduled run checks everything, so the gaps the push classes leave are closed (review finding 2).
+Check (@($lines -match '^  schedule:').Count -eq 1) 'ci.yml has a schedule trigger'
 # Each push run checks only its own commits, so no push run may be dropped as a pending duplicate: every
 # push to main has a concurrency group of its own (#2054).
 $group = @($lines | Where-Object { $_ -match '^  group: ' } | Select-Object -First 1)
@@ -93,6 +95,7 @@ $prelude = @'
 gh() {
   case "$*" in
     "api repos/"*"/actions/runs?event=merge_group"*) cat "$FAKE/queued" ;;
+    "api repos/"*"/actions/runs?event=push"*) [ -f "$FAKE/passfail" ] && return 1; cat "$FAKE/passed" ;;
     *) echo "fake gh: unexpected $*" >&2; return 1 ;;
   esac
 }
@@ -101,9 +104,12 @@ cd "$FAKE/repo"
 [IO.File]::WriteAllText("$dir\step.sh", ($prelude + "`n" + $stepScript + "`n"), $utf8)
 
 # One case: the step's outputs as a hashtable, plus its log and exit code.
-function Invoke-Pick([string] $Event = 'push', [string] $Head, [string] $Before = '', [string] $Forced = 'false', [int] $Queued = 0) {
+function Invoke-Pick([string] $Event = 'push', [string] $Head, [string] $Before = '', [string] $Forced = 'false', [int] $Queued = 0, [int] $Passed = 1, [switch] $LookupFails) {
     Invoke-Git @('checkout', '-q', '--detach', $Head) | Out-Null
     [IO.File]::WriteAllText("$dir\queued", "$Queued`n", $utf8)
+    [IO.File]::WriteAllText("$dir\passed", "$Passed`n", $utf8)
+    Remove-Item -LiteralPath "$dir\passfail" -ErrorAction SilentlyContinue
+    if ($LookupFails) { [IO.File]::WriteAllText("$dir\passfail", "x", $utf8) }
     [IO.File]::WriteAllText("$dir\out", '', $utf8)
     New-Item -ItemType Directory -Force -Path "$dir\tmp" | Out-Null
     $env:FAKE = $unix
@@ -176,6 +182,15 @@ Test-Pick 'a force-push runs everything' $r $all
 Check ($r.Out -match 'force-push') "the log says it was a force-push: $($r.Out)"
 # With no usable before but a queue pass, the APK is still built, as before #2054.
 Test-Pick 'a queued push without a before builds the APK' (Invoke-Pick -Head $fleet -Before ('0' * 40) -Queued 1) $apkOnly
+
+# A previous tip with no successful CI run (failed, cancelled, still running), or a lookup that fails, is not a
+# trusted base: everything runs, so a later docs or fleet push never hides it (review finding 1).
+$r = Invoke-Pick -Head $fleet -Before $c0 -Passed 0
+Test-Pick 'a before whose run did not pass runs everything' $r $all
+Check ($r.Out -match 'no successful CI run') "the log says why: $($r.Out)"
+$r = Invoke-Pick -Head $fleet -Before $c0 -LookupFails
+Test-Pick 'a failing run lookup runs everything' $r $all
+Test-Pick 'a failed before with a queue pass builds the APK only' (Invoke-Pick -Head $fleet -Before $c0 -Passed 0 -Queued 1) $apkOnly
 
 # Hand-started runs check everything, whatever changed.
 Test-Pick 'a hand-started run checks everything' (Invoke-Pick -Event 'workflow_dispatch' -Head $fleet -Before $c0) $all

@@ -127,6 +127,8 @@ function Invoke-GhLines([string[]] $GhArgs) {
 function Find-ApkRun([string[]] $RunIds) {
     foreach ($id in @($RunIds | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^\d+$' })) {
         $names = Invoke-GhLines @('api', "repos/$Repo/actions/runs/$id/artifacts", '--jq', '.artifacts[] | select(.expired | not) | .name')
+        # A failed call is not "no APK": moving on would quietly hand back an older build.
+        if ($null -eq $names) { Exit-Refused "can't list run $id's artifacts (gh failed), so not falling back to an older run." }
         if (@($names | Where-Object { "$_".Trim() -eq 'android-debug-apk' }).Count -gt 0) { return $id }
     }
     return $null

@@ -70,11 +70,14 @@
 # `windows` decides both Windows jobs (windows-lint and windows).
 # It fails closed: windows is skipped only when every changed file is docs,
 # fleet or android/**, and android-apk only when every file is docs or fleet.
-# Every hand-started run and every nightly checks everything, so what a class
-# leaves out (an APK build after a fixtures change) still runs there. A push to
-# main compares against the previous main tip (`before`), never HEAD^1, so a
-# push of several commits counts them all; with no usable `before` (all zeros,
-# missing, unfetchable, or a force-push) it checks everything (#2054).
+# Every hand-started run and the daily scheduled run (below) check everything,
+# so what a class leaves out (a Windows build after an android/** change) still
+# runs there. A push to main compares against the previous main tip (`before`),
+# never HEAD^1, so a push of several commits counts them all. It checks
+# everything when `before` is unusable (all zeros, missing, unfetchable, or a
+# force-push) or has no successful CI push run (it failed, was cancelled or is
+# still running), so a commit whose run failed is never skipped by a later
+# docs or fleet push (#2054).
 # docs/dev-mail.md counts as code: an xtask test reads it. The Linux jobs
 # always run together: checks cross the tree (strings, licences, the release
 # guard, the core's Android-only code, the OAuth redirect), so no finer split
@@ -100,6 +103,10 @@ on:
   # Ready for GitHub's merge queue; does nothing until it is turned on.
   merge_group:
   workflow_dispatch:
+  # Every job, once a day (#2054): a docs or fleet push skips the app jobs, and nightly.yml
+  # covers only Linux and the release build, so this keeps Windows and the rest checked.
+  schedule:
+    - cron: "23 3 * * *"
 
 permissions:
   contents: read
@@ -208,7 +215,15 @@ jobs:
               elif ! [[ "${BEFORE:-}" =~ ^[0-9a-f]{40}$ ]] || [[ "$BEFORE" =~ ^0+$ ]]; then
                 echo "push: no previous commit (before='${BEFORE:-}'), so checking everything"
               elif git fetch --no-tags --depth=1 origin "$BEFORE"; then
-                base="$BEFORE"
+                # Only a previous tip whose CI run passed is a trusted base: a failed, cancelled or
+                # still running one (or a lookup that fails) means its changes weren't fully checked.
+                passed="$(gh api "repos/$REPO/actions/runs?event=push&branch=main&head_sha=$BEFORE&status=success" \
+                  --jq '[.workflow_runs[] | select(.name == "CI")] | length' || echo 0)"
+                if [ "${passed:-0}" -gt 0 ]; then
+                  base="$BEFORE"
+                else
+                  echo "push: the previous commit $BEFORE has no successful CI run, so checking everything"
+                fi
               else
                 echo "push: the previous commit $BEFORE can't be fetched, so checking everything"
               fi
@@ -268,7 +283,7 @@ jobs:
             fi
             # Pull requests, merge groups and pushes to main alike (#729, #2054):
             # the queue builds several entries at once, each a full run.
-            # Hand-started runs and the nightly check everything, so anything a
+            # Hand-started runs and the daily scheduled run check everything, so anything a
             # class leaves out still runs there.
             # Fails closed: a job is skipped only when every changed file is in
             # a class known not to need it; any other path (a new top-level file,

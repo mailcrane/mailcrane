@@ -15,7 +15,7 @@
 # list.
 #
 # A push that changes only docs or fleet files builds no APK (#2054): its run
-# passes with no `android-debug-apk` artifact, and this job says so and
+# passes with no `android-debug-apk` artifact, and its check job says so and
 # publishes nothing, so debug-latest keeps the newest app build.
 #
 # A run publishes only a commit newer than the one the release has: runs queue
@@ -38,14 +38,11 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # One at a time, queued, never cancelled mid-upload; the newer-commit check
-  # below keeps an older run from replacing a newer build (#767).
-  group: debug-latest
-  cancel-in-progress: false
-
 jobs:
-  publish:
+  # A docs- or fleet-only push builds no APK (#2054): nothing to publish then. This runs outside the
+  # publish job's concurrency group on purpose: GitHub keeps one pending run per group, so a run with
+  # no APK entering the group would replace a pending app run, whose APK would then never be published.
+  check:
     # Fields GitHub sets, never text from the run (rule 96).
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
@@ -53,19 +50,17 @@ jobs:
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
-      # The pre-release and its tag.
-      contents: write
-      # That run's artifact.
+      # That run's artifact list.
       actions: read
+    outputs:
+      apk: ${{ steps.has.outputs.apk }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RUN_ID: ${{ github.event.workflow_run.id }}
-      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
-      # A docs- or fleet-only push builds no APK (#2054): nothing to publish then.
       - name: The run has a debug APK
         id: has
         run: |
@@ -79,8 +74,30 @@ jobs:
             echo "apk=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - if: steps.has.outputs.apk == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+  publish:
+    needs: check
+    # Only a run with an APK takes the group below (a skipped job never does).
+    if: needs.check.outputs.apk == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # The pre-release and its tag.
+      contents: write
+      # That run's artifact.
+      actions: read
+    concurrency:
+      # One at a time, queued, never cancelled mid-upload; the newer-commit check
+      # below keeps an older run from replacing a newer build (#767). Only runs
+      # with an APK get here, so a replaced pending run is always an older APK.
+      group: debug-latest
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-debug-apk
           path: dist
@@ -88,7 +105,6 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: One debug APK, and its SHA-256
-        if: steps.has.outputs.apk == 'true'
         run: |
           set -eu
           shopt -s nullglob
@@ -102,7 +118,6 @@ jobs:
           cat dist/SHA256SUMS
 
       - name: Publish debug-latest
-        if: steps.has.outputs.apk == 'true'
         run: |
           set -eu
           tag=debug-latest
