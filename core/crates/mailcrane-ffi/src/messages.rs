@@ -1129,6 +1129,9 @@ pub(crate) fn get_message_with(
         let in_quote = flags(part, quoted);
         keep.extend(in_new.into_iter().zip(in_quote).map(|(a, b)| a && b));
     }
+    // Only when the card is shown: if it couldn't be built, the part stays a file, so the
+    // invite is never lost from view.
+    let card_part = card_part.filter(|_| detail.invite.is_some());
     for (l, keep) in outer.iter().zip(keep.iter_mut()) {
         if card_part.as_deref() == Some(l.info.part_id.as_str()) {
             *keep = false;
