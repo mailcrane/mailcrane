@@ -106,9 +106,13 @@ permissions:
 
 concurrency:
   # The event too, so a hand-started run doesn't cancel main's push run.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # A push to main gets a group of its own (its SHA): in a shared group a
+  # pending run is dropped when a newer push arrives, and since each push run
+  # checks only its own commits (`before`..HEAD, #2054), the dropped merge
+  # would never be checked or get its APK.
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
   # A push to main is never cancelled, so every merge gets its APK (#752);
-  # after a queued merge that run builds only android-apk.
+  # after a queued merge that run builds only android-apk, or nothing.
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:

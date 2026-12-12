@@ -45,6 +45,10 @@ Check ($stepScript -match 'GITHUB_OUTPUT') 'the step script was cut out whole'
 $stepText = ($lines[$start..$run]) -join "`n"
 Check ($stepText -match 'BEFORE: \$\{\{ github\.event\.before \}\}' -and $stepText -match 'FORCED: \$\{\{ github\.event\.forced \}\}') 'before and forced come through env'
 Check ($stepScript -notmatch '\$\{\{') 'the step script inlines no expression'
+# Each push run checks only its own commits, so no push run may be dropped as a pending duplicate: every
+# push to main has a concurrency group of its own (#2054).
+$group = @($lines | Where-Object { $_ -match '^  group: ' } | Select-Object -First 1)
+Check ("$group" -match 'github\.event_name == ''push'' && format\(''-\{0\}'', github\.sha\)') "each push to main has its own concurrency group: $group"
 
 $dir = Join-Path ([IO.Path]::GetTempPath()) "ci-changes-test-$PID"
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
