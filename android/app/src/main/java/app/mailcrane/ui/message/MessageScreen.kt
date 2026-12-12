@@ -133,7 +133,6 @@ import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.MailcraneTopBar
-import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.MailtoResult
 import app.mailcrane.ui.compose.ReplyRequest
@@ -363,33 +362,20 @@ fun MessageScreen(
         )
     }
     val quoteShownFor by viewModel.quoteShownFor.collectAsStateWithLifecycle()
-    // A calendar invite's answer (#263): its own view model, which holds the answer given until the card is read
-    // again, and Undo send's offer.
+    // A calendar invite's answer (#263): its own view model. MailHome offers its Undo; the card shows the core's
+    // answer, read again once the answer is queued or undone.
     val invites: InviteViewModel = hiltViewModel()
-    val inviteAnswers by invites.answers.collectAsStateWithLifecycle()
-    val inviteSending by invites.sending.collectAsStateWithLifecycle()
-    CollectPending(invites.effects) { effect ->
-        when (effect) {
-            is InviteEffect.Undoable ->
-                if (snackbar.showUndo(
-                        message = resources.getString(inviteAnswerText(effect.answer)),
-                        actionLabel = resources.getString(R.string.invite_undo),
-                        timeLeftMs = invites.undoTimeLeft(effect),
-                        offer = effect,
-                    )
-                ) {
-                    invites.undo(effect)
-                }
-            is InviteEffect.Refused -> snackbar.showSnackbar(resources.getString(inviteRefusalText(effect.reason)))
-            InviteEffect.TooLateToUndo -> snackbar.showSnackbar(resources.getString(R.string.invite_undo_too_late))
-        }
+    val inviteWaiting by invites.replies.waiting.collectAsStateWithLifecycle()
+    val inviteShownId by rememberUpdatedState(open?.message?.id)
+    LaunchedEffect(invites) {
+        invites.replies.changes.collect { if (it == inviteShownId) viewModel.reread() }
     }
+    LaunchedEffect(open?.message) { open?.message?.let { invites.replies.cardRead(it.id) } }
     // Answered from the message's own account, never the screen's (#1785): without one, the card has no buttons.
     val inviteAnswering =
         open?.message?.takeIf { it.invite != null && it.accountId > 0 }?.let { m ->
             InviteAnswering(
-                given = inviteAnswers[m.id],
-                sending = m.id in inviteSending,
+                waiting = m.id in inviteWaiting,
                 onAnswer = { answer, text -> invites.answer(m.id, m.accountId, answer, text) },
             )
         }
@@ -659,7 +645,7 @@ internal fun MessageBodyContent(
     val message = state.message
     Headers(message, headerExpanded) { onToggleHeader(message.id) }
     DisplayNameBanner(message.senderCheck?.displayNameWarning)
-    message.invite?.let { InviteCardView(it, invite?.given, invite?.sending == true, invite?.onAnswer) }
+    message.invite?.let { InviteCardView(it, invite?.waiting == true, invite?.onAnswer) }
     state.unsubscribe?.let {
         UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
     }

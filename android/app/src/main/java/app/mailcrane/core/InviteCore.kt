@@ -24,8 +24,20 @@ interface InviteCore {
         delaySecs: Int,
     ): Long
 
-    /** Takes reply [outboxId] back out of the outbox; false when it's too late (it started sending). */
-    suspend fun undo(outboxId: Long): Boolean
+    /** Takes reply [outboxId] back out of the outbox. */
+    suspend fun undo(outboxId: Long): InviteUndoOutcome
+}
+
+/** What became of an invite reply's Undo. */
+enum class InviteUndoOutcome {
+    /** Taken out of the outbox: nothing goes to the organiser. */
+    UNDONE,
+
+    /** It had started sending. */
+    TOO_LATE,
+
+    /** The store failed, so nothing changed: the reply is still queued and will be sent. */
+    FAILED,
 }
 
 class UniffiInviteCore(
@@ -49,10 +61,18 @@ class UniffiInviteCore(
         return id
     }
 
-    override suspend fun undo(outboxId: Long): Boolean =
+    override suspend fun undo(outboxId: Long): InviteUndoOutcome =
         try {
-            withContext(io) { undoInviteReply(dbPath, outboxId) }
+            if (withContext(
+                    io,
+                ) { undoInviteReply(dbPath, outboxId) }
+            ) {
+                InviteUndoOutcome.UNDONE
+            } else {
+                InviteUndoOutcome.TOO_LATE
+            }
         } catch (_: InviteFailure) {
-            false
+            // Only Storage comes from here: the row is untouched (#2039 self-review).
+            InviteUndoOutcome.FAILED
         }
 }

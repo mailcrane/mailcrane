@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
+import app.mailcrane.core.InviteUndoOutcome
 import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
@@ -51,7 +52,10 @@ import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.compose.shareTextCutNote
 import app.mailcrane.ui.compose.shareToOpen
 import app.mailcrane.ui.folders.MailboxScreen
+import app.mailcrane.ui.message.InviteOutcome
+import app.mailcrane.ui.message.InviteRepliesViewModel
 import app.mailcrane.ui.message.UnsubscribeResultsViewModel
+import app.mailcrane.ui.message.inviteRefusalText
 import app.mailcrane.ui.text.ltrIsolate
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -124,7 +128,7 @@ fun MailHome(
         notes = undoNotes,
         message = resources.getString(R.string.undo_send_sending),
         actionLabel = resources.getString(R.string.undo_send_undo),
-        onUndo = { undoer.undo(it.outboxId, accountId) },
+        onUndo = { undoer.undo(it.outboxId, accountId, it.inviteMessageId) },
     )
     // Applied to this composition's state, even for an Undo tapped before a rotation (#1135).
     UndoSendResults(
@@ -141,6 +145,14 @@ fun MailHome(
         },
         onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
         onFailed = { undoNotes.value += resources.getString(R.string.undo_send_failed) },
+        onInvite = { outcome ->
+            when (outcome) {
+                // The card's buttons come back by themselves.
+                InviteUndoOutcome.UNDONE -> {}
+                InviteUndoOutcome.TOO_LATE -> undoNotes.value += resources.getString(R.string.invite_undo_too_late)
+                InviteUndoOutcome.FAILED -> undoNotes.value += resources.getString(R.string.invite_undo_failed)
+            }
+        },
     )
     // A share or mail link opens Compose (#1341), from the account shown. One that comes while Compose is open waits
     // until it closes: it never replaces what the user is typing.
@@ -187,6 +199,26 @@ fun MailHome(
         val result = outcome.result
         if (result != null) showResult(result) else notice = resources.getString(R.string.unsubscribe_send_failed)
         unsubscribes.results.shown(outcome)
+    }
+    // A calendar invite's answer (#263): offered for Undo with the sends' own snackbar, which outlives the message
+    // screen, so leaving the message or moving to the next one keeps the Undo, and a tap is never lost (#1135).
+    val inviteReplies: InviteRepliesViewModel = hiltViewModel()
+    val inviteOutcome by inviteReplies.replies.latest.collectAsStateWithLifecycle()
+    LaunchedEffect(inviteOutcome) {
+        val outcome = inviteOutcome ?: return@LaunchedEffect
+        when (outcome) {
+            is InviteOutcome.Undoable ->
+                undoable.value =
+                    PendingSend(
+                        outcome.outboxId,
+                        outcome.seconds,
+                        outcome.sentAt,
+                        text = outcome.text,
+                        inviteMessageId = outcome.messageId,
+                    )
+            is InviteOutcome.Refused -> notice = resources.getString(inviteRefusalText(outcome.reason))
+        }
+        inviteReplies.replies.shown(outcome)
     }
     Box(Modifier.fillMaxSize()) {
         ComposeOrMailbox(
@@ -245,7 +277,7 @@ fun MailHome(
         UndoSendSnackbarHost(
             snackbar = undoSnackbar,
             offer = undoable,
-            onUndo = { undoer.undo(it.outboxId, accountId) },
+            onUndo = { undoer.undo(it.outboxId, accountId, it.inviteMessageId) },
             modifier =
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -325,7 +357,13 @@ internal fun UndoSendOffers(
         followUndoOffers(
             offers = snapshotFlow { holder.value },
             timeLeft = { it.timeLeft(clock()) },
-            show = { pending, timeLeft -> snackbar.showUndo(texts.first, texts.second, timeLeft, pending) },
+            // An invite answer says which (#263), a message just "Sending…".
+            show = {
+                pending,
+                timeLeft,
+                ->
+                snackbar.showUndo(pending.text ?: texts.first, texts.second, timeLeft, pending)
+            },
             // Nothing when the tap's click already undid it (UndoSendSnackbarHost, #1135).
             onUndo = { undo(it) },
             // Only that very offer: a newer send that replaced it keeps its own.
@@ -385,7 +423,9 @@ internal fun UndoSendResults(
     onDraft: (Long) -> Unit,
     onTooLate: () -> Unit,
     onFailed: () -> Unit,
+    onInvite: (InviteUndoOutcome) -> Unit = {},
 ) {
+    val invite by rememberUpdatedState(onInvite)
     val draft by rememberUpdatedState(onDraft)
     val tooLate by rememberUpdatedState(onTooLate)
     val failed by rememberUpdatedState(onFailed)
@@ -398,6 +438,7 @@ internal fun UndoSendResults(
                     is UndoResult.Draft -> draft(next.draftId)
                     is UndoResult.TooLate -> tooLate()
                     is UndoResult.Failed -> failed()
+                    is UndoResult.Invite -> invite(next.outcome)
                 }
             }
             undoer.resultShown()
@@ -413,6 +454,10 @@ internal data class PendingSend(
     val outboxId: Long,
     val seconds: Int,
     val sentAt: Long,
+    /** What the Undo snackbar says instead of "Sending…": a calendar invite's answer names itself (#263). */
+    val text: String? = null,
+    /** For a calendar invite's answer, the invite's message: Undo takes the answer back, no draft (#263). */
+    val inviteMessageId: Long? = null,
 ) : Serializable {
     /** What is left at [now] of the wait; 0 once the message is on its way (#656). */
     fun timeLeft(now: Long): Long = undoTimeLeft(sentAt, now, seconds * 1_000L)

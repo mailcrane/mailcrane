@@ -5,6 +5,7 @@ import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ComposeDraft
 import app.mailcrane.core.DraftKind
 import app.mailcrane.core.DraftSummary
+import app.mailcrane.core.InviteUndoOutcome
 import app.mailcrane.core.OutboxEntry
 import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.Priority
@@ -12,6 +13,8 @@ import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendResult
 import app.mailcrane.core.UndoSendOutcome
+import app.mailcrane.ui.message.FakeInviteCore
+import app.mailcrane.ui.message.InviteReplies
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -206,5 +209,42 @@ class UndoSendViewModelTest {
             assertEquals("one result only", listOf(UndoResult.Draft(1, 31)), vm.results.value)
             vm.undo(78, 1)
             assertEquals("another send has its own Undo", listOf(77L, 78L), core.cancelled)
+        }
+
+    /** #263: an invite's answer is taken out of the outbox, no draft, and its card is freed and read again. */
+    @Test
+    fun anInviteAnswersUndoTakesItBackWithoutADraft() =
+        runTest {
+            val core = FakeUndoCore(waiting)
+            val invites = FakeInviteCore()
+            val replies = InviteReplies()
+            replies.start(42)
+            replies.queued(42)
+            val vm = UndoSendViewModel(core, invites, replies)
+            vm.undo(901, 1, inviteMessageId = 42)
+            vm.undo(901, 1, inviteMessageId = 42)
+            assertEquals("once", listOf(901L), invites.undone)
+            assertEquals("no message undo", emptyList<Long>(), core.cancelled)
+            assertEquals(listOf(UndoResult.Invite(1, InviteUndoOutcome.UNDONE)), vm.results.value)
+            assertEquals(emptyMap<Long, Boolean>(), replies.waiting.value)
+        }
+
+    @Test
+    fun anInviteAnswersUndoTooLateOrFailedSaysWhichAndKeepsTheAnswer() =
+        runTest {
+            val invites = FakeInviteCore()
+            val replies = InviteReplies()
+            val vm = UndoSendViewModel(FakeUndoCore(waiting), invites, replies)
+            invites.undoOutcome = InviteUndoOutcome.TOO_LATE
+            vm.undo(901, 1, inviteMessageId = 42)
+            invites.undoOutcome = InviteUndoOutcome.FAILED
+            vm.undo(902, 1, inviteMessageId = 43)
+            assertEquals(
+                listOf(
+                    UndoResult.Invite(1, InviteUndoOutcome.TOO_LATE),
+                    UndoResult.Invite(1, InviteUndoOutcome.FAILED),
+                ),
+                vm.results.value,
+            )
         }
 }

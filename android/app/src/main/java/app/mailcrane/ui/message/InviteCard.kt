@@ -47,12 +47,11 @@ const val INVITE_ANSWER = "invite-answer"
 const val INVITE_ADD_TO_CALENDAR = "invite-add-to-calendar"
 
 /**
- * Answering from the full reader (#263): [given] is an answer sent from this screen, [sending] holds the buttons
- * while one is queued, and [onAnswer] sends one with the reply's text.
+ * Answering from the full reader (#263): [waiting] holds the buttons while an answer is being queued and the card
+ * not yet read again with it, and [onAnswer] sends one with the reply's text.
  */
 class InviteAnswering(
-    val given: InviteAnswer?,
-    val sending: Boolean,
+    val waiting: Boolean,
     val onAnswer: (InviteAnswer, String) -> Unit,
 )
 
@@ -109,6 +108,8 @@ internal class InviteWhenWords(
     val allDay: (String) -> String,
     val range: (String, String) -> String,
     val original: (String, String) -> String,
+    /** A time and its zone's name, "3:00 PM Central European Standard Time". */
+    val zoned: (String, String) -> String,
 )
 
 /**
@@ -147,7 +148,7 @@ internal fun inviteWhen(
             val endText = if (toLocal.toLocalDate() == fromLocal.toLocalDate()) time else dateTime
             words.range(dateTime.format(fromLocal), endText.format(toLocal))
         }
-    val original = originalTime(from, here, locale, time) ?: return startText
+    val original = originalTime(from, here, locale, time, words) ?: return startText
     return words.original(startText, original)
 }
 
@@ -168,26 +169,31 @@ private fun originalTime(
     here: ZoneId,
     locale: Locale,
     time: DateTimeFormatter,
+    words: InviteWhenWords,
 ): String? =
     when (p) {
         is EventPoint.At -> {
             val zone = p.zone ?: return null
             if (zone.rules.getOffset(p.instant) == here.rules.getOffset(p.instant)) return null
             val name = p.label?.takeIf { it.isNotBlank() } ?: zone.getDisplayName(TextStyle.FULL, locale)
-            "${time.format(LocalDateTime.ofInstant(p.instant, zone))} $name"
+            words.zoned(time.format(LocalDateTime.ofInstant(p.instant, zone)), name)
         }
         // A zone the phone doesn't know: the time is shown as given, so only its zone's name is added.
-        is EventPoint.Clock -> p.label?.takeIf { it.isNotBlank() }?.let { "${time.format(p.time)} $it" }
+        is EventPoint.Clock -> p.label?.takeIf { it.isNotBlank() }?.let { words.zoned(time.format(p.time), it) }
         is EventPoint.Day -> null
     }
 
-/** "Add to calendar" (#263): the event for the phone's calendar app to add, which asks first. No permission. */
+/**
+ * "Add to calendar" (#263): the event for the phone's calendar app to add, which asks first. No permission. Null
+ * without a start, or when the start is in a zone the phone doesn't know: its moment can't be placed, and guessing
+ * the phone's own zone would save it at the wrong time (#2039 self-review).
+ */
 internal fun addToCalendarIntent(
     card: InviteCard,
     here: ZoneId,
 ): Intent? {
-    val start = card.start?.let(::eventPoint) ?: return null
-    val end = card.end?.let(::eventPoint)
+    val start = card.start?.let(::eventPoint)?.takeUnless { it.unplaced() } ?: return null
+    val end = card.end?.let(::eventPoint)?.takeUnless { it.unplaced() }
     val intent =
         Intent(Intent.ACTION_INSERT)
             .setData(CalendarContract.Events.CONTENT_URI)
@@ -197,7 +203,8 @@ internal fun addToCalendarIntent(
         // Calendar's all-day events run from midnight UTC.
         intent.putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
         intent.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start.date.atStartOfDay(ZoneOffset.UTC).toEpochMilli())
-        val last = (end as? EventPoint.Day)?.date ?: start.date.plusDays(1)
+        // Exclusive, and at least a day: an end on or before the start (a broken invite) gives one day.
+        val last = (end as? EventPoint.Day)?.date?.takeIf { it.isAfter(start.date) } ?: start.date.plusDays(1)
         intent.putExtra(CalendarContract.EXTRA_EVENT_END_TIME, last.atStartOfDay(ZoneOffset.UTC).toEpochMilli())
     } else {
         epochMillis(start, here)?.let { intent.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, it) }
@@ -207,6 +214,9 @@ internal fun addToCalendarIntent(
 }
 
 private fun java.time.ZonedDateTime.toEpochMilli(): Long = toInstant().toEpochMilli()
+
+/** A clock time in a named zone the phone doesn't know; a floating one (no name) is meant in the phone's zone. */
+private fun EventPoint.unplaced(): Boolean = this is EventPoint.Clock && !label.isNullOrBlank()
 
 private fun epochMillis(
     p: EventPoint,
@@ -271,14 +281,13 @@ internal fun inviteRepeats(freq: String): Int =
 
 /**
  * The invite card at the top of a message (#263): the event's title, time, place and organiser, and Accept, Maybe
- * and Decline when the account can answer. [given] is an answer sent from this screen, shown before the message is
- * read again. Without [onAnswer] (a conversation's card) the buttons are left out: answering is the full reader's.
+ * and Decline when the account can answer, disabled while [waiting]; the answer shown is always the core's. Without
+ * [onAnswer] (a conversation's card) the buttons are left out: answering is the full reader's.
  */
 @Composable
 internal fun InviteCardView(
     card: InviteCard,
-    given: InviteAnswer? = null,
-    sending: Boolean = false,
+    waiting: Boolean = false,
     onAnswer: ((InviteAnswer, String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -288,11 +297,13 @@ internal fun InviteCardView(
     val allDay = stringResource(R.string.invite_all_day)
     val range = stringResource(R.string.invite_range)
     val original = stringResource(R.string.invite_original_time)
+    val zoned = stringResource(R.string.invite_time_in_zone)
     val words =
         InviteWhenWords(
             allDay = { String.format(locale, allDay, it) },
             range = { a, b -> String.format(locale, range, a, b) },
             original = { a, b -> String.format(locale, original, a, b) },
+            zoned = { a, b -> String.format(locale, zoned, a, b) },
         )
     val here = ZoneId.systemDefault()
     Surface(
@@ -329,11 +340,16 @@ internal fun InviteCardView(
                 )
             }
             card.organizer?.let { o ->
-                val who = if (o.name.isBlank()) ltrIsolate(o.email) else "${isolate(o.name)} (${ltrIsolate(o.email)})"
+                val who =
+                    if (o.name.isBlank()) {
+                        ltrIsolate(o.email)
+                    } else {
+                        stringResource(R.string.invite_person, isolate(o.name), ltrIsolate(o.email))
+                    }
                 Text(stringResource(R.string.invite_organizer, who), style = MaterialTheme.typography.bodyMedium)
             }
-            InviteAnswerPart(card, given, sending, title, onAnswer)
-            if (!card.cancelled && card.start != null && card.method in CALENDAR_METHODS) {
+            InviteAnswerPart(card, waiting, title, onAnswer)
+            if (!card.cancelled && card.method in CALENDAR_METHODS && addToCalendarIntent(card, here) != null) {
                 TextButton(
                     onClick = { addToCalendar(context, card, here) },
                     modifier = Modifier.testTag(INVITE_ADD_TO_CALENDAR),
@@ -351,17 +367,16 @@ private val CALENDAR_METHODS = setOf(InviteMethod.REQUEST, InviteMethod.PUBLISH)
 @Composable
 private fun InviteAnswerPart(
     card: InviteCard,
-    given: InviteAnswer?,
-    sending: Boolean,
+    waiting: Boolean,
     title: String,
     onAnswer: ((InviteAnswer, String) -> Unit)?,
 ) {
     if (card.cancelled) return
-    val answer = given ?: card.myAnswer
+    // Always the core's: an answer given here shows once the card is read again, right after it's queued.
+    val answer = card.myAnswer
     if (answer != null) {
         val said = stringResource(inviteAnswerText(answer))
-        // Read with the message: still in the outbox. Given here: Undo's snackbar says what happens to it.
-        val text = if (given == null && !card.answerSent) stringResource(R.string.invite_answer_queued, said) else said
+        val text = if (!card.answerSent) stringResource(R.string.invite_answer_queued, said) else said
         Text(text, style = MaterialTheme.typography.titleSmall, modifier = Modifier.testTag(INVITE_ANSWER))
         return
     }
@@ -380,7 +395,7 @@ private fun InviteAnswerPart(
         ).forEach { (a, label) ->
             OutlinedButton(
                 onClick = { onAnswer(a, replies.getValue(a)) },
-                enabled = !sending,
+                enabled = !waiting,
                 modifier = Modifier.testTag(inviteButtonTag(a)),
             ) { Text(stringResource(label)) }
         }

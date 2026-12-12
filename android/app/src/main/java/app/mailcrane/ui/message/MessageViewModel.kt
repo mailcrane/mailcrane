@@ -554,6 +554,9 @@ class MessageViewModel
                 }
         }
 
+        /** Reads the shown message again, without the loading state: its calendar invite's answer changed (#263). */
+        fun reread() = refresh()
+
         /** Retry after a failure: loads the message, with the loading state as Retry's feedback (#1133 review). */
         fun load() = loadFrom(savedFailure = null)
 

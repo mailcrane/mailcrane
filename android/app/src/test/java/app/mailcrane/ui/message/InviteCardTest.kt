@@ -39,6 +39,7 @@ class InviteCardTest {
             allDay = { "$it, all day" },
             range = { a, b -> "$a – $b" },
             original = { a, b -> "$a ($b)" },
+            zoned = { a, b -> "$a $b" },
         )
 
     private fun card(
@@ -68,10 +69,9 @@ class InviteCardTest {
 
     private fun show(
         card: InviteCard,
-        given: InviteAnswer? = null,
-        sending: Boolean = false,
+        waiting: Boolean = false,
         onAnswer: ((InviteAnswer, String) -> Unit)? = { _, _ -> },
-    ) = compose.setContent { MailcraneTheme { InviteCardView(card, given, sending, onAnswer) } }
+    ) = compose.setContent { MailcraneTheme { InviteCardView(card, waiting, onAnswer) } }
 
     private fun shown(tag: String) =
         compose
@@ -97,7 +97,7 @@ class InviteCardTest {
 
     @Test
     fun theButtonsWaitWhileAnAnswerIsQueued() {
-        show(card(), sending = true)
+        show(card(), waiting = true)
         compose.onNodeWithTag(inviteButtonTag(InviteAnswer.ACCEPTED)).assertIsNotEnabled()
     }
 
@@ -118,8 +118,9 @@ class InviteCardTest {
     }
 
     @Test
-    fun anAnswerGivenHereShowsAtOnceInPlaceOfTheButtons() {
-        show(card(), given = InviteAnswer.ACCEPTED)
+    fun theCoresAnswerShowsInPlaceOfTheButtonsEvenWhereTheyWouldBeOffered() {
+        // canReply left on: the answer the core has wins, so a stale flag can't bring the buttons back.
+        show(card(myAnswer = InviteAnswer.ACCEPTED, answerSent = true))
         compose.onNodeWithTag(INVITE_ANSWER).assertExists()
         compose.onNodeWithText("You accepted").assertExists()
         InviteAnswer.entries.forEach { assertFalse(shown(inviteButtonTag(it))) }
@@ -235,5 +236,37 @@ class InviteCardTest {
         assertEquals(1_796_947_200_000L, day.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, 0))
 
         assertNull(addToCalendarIntent(card(start = null), newYork))
+    }
+
+    @Test
+    fun aWholeDayEndingOnItsStartStillLastsADay() {
+        val day =
+            addToCalendarIntent(
+                card(start = EventTime.AllDay("2026-12-10"), end = EventTime.AllDay("2026-12-10")),
+                newYork,
+            )!!
+        assertEquals(1_796_947_200_000L, day.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, 0))
+    }
+
+    @Test
+    fun aTimeInAZoneThePhoneDoesntKnowIsntGuessedIntoTheCalendar() {
+        val unknown = card(start = EventTime.Zoned("2026-12-10T15:00:00", "Mars/Base"), end = null)
+        assertNull(addToCalendarIntent(unknown, newYork))
+        show(unknown)
+        assertFalse(shown(INVITE_ADD_TO_CALENDAR))
+        // A floating time is meant in the phone's own zone, so it can be added.
+        val floating =
+            addToCalendarIntent(
+                card(start = EventTime.Floating("2026-12-10T15:00:00"), end = null),
+                newYork,
+            )!!
+        assertEquals(
+            java.time.LocalDateTime
+                .parse("2026-12-10T15:00:00")
+                .atZone(newYork)
+                .toInstant()
+                .toEpochMilli(),
+            floating.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, 0),
+        )
     }
 }

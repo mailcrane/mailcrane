@@ -3,8 +3,11 @@ package app.mailcrane.ui.compose
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ComposeCore
+import app.mailcrane.core.InviteCore
+import app.mailcrane.core.InviteUndoOutcome
 import app.mailcrane.core.UndoSendOutcome
 import app.mailcrane.ui.components.RecentKeys
+import app.mailcrane.ui.message.InviteReplies
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,14 +36,25 @@ sealed interface UndoResult {
     data class Failed(
         override val accountId: Long,
     ) : UndoResult
+
+    /** A calendar invite's answer (#263): [outcome] says whether it was taken back. */
+    data class Invite(
+        override val accountId: Long,
+        val outcome: InviteUndoOutcome,
+    ) : UndoResult
 }
 
-/** Undo send: takes a waiting message back and saves it as a draft to reopen. */
+/**
+ * Undo send: takes a waiting message back and saves it as a draft to reopen, or takes a calendar invite's answer
+ * back out of the outbox (#263).
+ */
 @HiltViewModel
 class UndoSendViewModel
     @Inject
     constructor(
         private val core: ComposeCore,
+        private val invites: InviteCore? = null,
+        private val inviteReplies: InviteReplies? = null,
     ) : ViewModel() {
         // Held here, not called back: a result that comes after a rotation reaches the new screen, not the one
         // that asked (#1135). Not a channel either: one handed to the old screen's collector in the rotation's
@@ -63,8 +77,10 @@ class UndoSendViewModel
         fun undo(
             outboxId: Long,
             accountId: Long,
+            inviteMessageId: Long? = null,
         ) {
             if (!undone.add(outboxId)) return
+            if (inviteMessageId != null) return undoInvite(outboxId, accountId, inviteMessageId)
             viewModelScope.launch {
                 // One core call: the outbox row and the draft change together or not at all (#1151).
                 val result =
@@ -82,6 +98,20 @@ class UndoSendViewModel
                         UndoResult.Failed(accountId)
                     }
                 _results.update { it + result }
+            }
+        }
+
+        /** [undo] for message [messageId]'s invite answer, waiting as [outboxId]: no draft, the card's buttons return. */
+        private fun undoInvite(
+            outboxId: Long,
+            accountId: Long,
+            messageId: Long,
+        ) {
+            val core = invites ?: return
+            viewModelScope.launch {
+                val outcome = core.undo(outboxId)
+                if (outcome == InviteUndoOutcome.UNDONE) inviteReplies?.undone(messageId)
+                _results.update { it + UndoResult.Invite(accountId, outcome) }
             }
         }
     }
