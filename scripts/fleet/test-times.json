@@ -48,5 +48,5 @@
   "spec-lint.test.ps1": 12,
   "start-fleet.test.ps1": 18,
   "test-heavy.ps1": 91,
-  "wake-gate.test.ps1": 300
+  "wake-gate.test.ps1": 15
 }
