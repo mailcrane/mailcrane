@@ -252,8 +252,26 @@ async fn record_one(
     id: OutboxId,
     attempt: core::SendAttempt,
 ) -> Result<SendOutcome, NotWritten> {
-    let store = Store::open(db_path).map_err(|_| NotWritten::Failed)?;
     let scope = Store::scope_of(db_path);
+    let Ok(store) = Store::open(db_path) else {
+        // No store to try: a send the server accepted is kept to record on
+        // the next pass all the same (#1996 self-review), or recovery would
+        // send it again.
+        return Err(match attempt.result {
+            Ok(report) => {
+                let sent = outbox::AcceptedSend {
+                    id,
+                    rejected: report.rejected,
+                    filed_in_sent: report.filed_in_sent,
+                    at: now(),
+                };
+                let rejected = sent.rejected.clone();
+                unrecorded_set().insert((scope, id.0), Unrecorded::Sent(sent));
+                NotWritten::Accepted { rejected }
+            }
+            Err(_) => NotWritten::Failed,
+        });
+    };
     let kept = std::cell::RefCell::new(None);
     let unrecorded = |sent: &outbox::AcceptedSend| {
         unrecorded_set().insert((scope.clone(), sent.id.0), Unrecorded::Sent(sent.clone()));
