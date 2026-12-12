@@ -1494,6 +1494,12 @@ class ComposeViewModel
             filesRead(picked)
         }
 
+        /**
+         * The wait a close started is over (#2025 review): a "Saving the draft once the files are added" the screen
+         * hasn't shown yet no longer applies, and would show beside the left-out file's notice, or on the next message.
+         */
+        private fun dropCloseNotices() = notices.drop { it == ComposeNotice.CLOSE_AFTER_FILES }
+
         private fun filesRead(picked: PickedFiles) {
             val leftOut = addAttachments(picked, keepNotice = readsOverlapped)
             readsOverlapped = _state.value.readsPending
@@ -1505,6 +1511,7 @@ class ComposeViewModel
             if (!s.closeWhenRead) return
             if (leftOut.isNotEmpty()) {
                 _state.update { it.copy(closeWhenRead = false) }
+                dropCloseNotices()
             } else if (!s.readsPending) {
                 _state.update { it.copy(closeWhenRead = false) }
                 requestClose()
@@ -1962,6 +1969,7 @@ class ComposeViewModel
             signatureGeneration++
             signatureToAdd = false
             readsOverlapped = false
+            dropCloseNotices()
             _state.update {
                 // New revisions, so the body and subject fields drop whatever they still show (#419, #429).
                 rememberBody(it.bodyRevision, it.body)

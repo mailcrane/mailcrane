@@ -148,6 +148,8 @@ fun ComposeScreen(
     val scope = rememberCoroutineScope()
     val closeNotice = remember { arrayOfNulls<Job>(1) }
     CollectPending(viewModel.notices) { notice ->
+        // The wait may have ended between the press and this (#2025 review): then there is nothing left to wait for.
+        if (notice == ComposeNotice.CLOSE_AFTER_FILES && !viewModel.state.value.closeWhenRead) return@CollectPending
         val text =
             when (notice) {
                 ComposeNotice.CLOSE_AFTER_FILES -> resources.getString(R.string.compose_close_after_files)
@@ -261,7 +263,8 @@ fun ComposeContent(
 ) {
     Scaffold(
         modifier = modifier,
-        snackbarHost = { SnackbarHost(snackbar) },
+        // Above the keyboard (#2025 review): edge-to-edge, the window doesn't shrink for it.
+        snackbarHost = { SnackbarHost(snackbar, Modifier.imePadding()) },
         topBar = {
             Column {
                 MailcraneTopBar(

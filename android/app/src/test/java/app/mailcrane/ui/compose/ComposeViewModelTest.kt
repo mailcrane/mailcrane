@@ -3777,6 +3777,36 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aCloseNoticeNotShownYetGoesWhenTheWaitEndsWithAFileLeftOut() {
+        // #2025 review: the read ended with a file left out before the screen took the notice, which then said
+        // "Saving the draft once the files are added" beside the refusal, and nothing closed.
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        vm.sharedFilesRead(
+            vm.state.value.sharedFiles!!,
+            PickedFiles(listOf(sharedFile()), listOf(RefusedFile("b.pdf", RefusedReason.UNREADABLE))),
+        )
+        assertTrue(
+            vm.notices.items.value
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun aCloseNoticeNotShownYetIsntCarriedToTheNextMessage() {
+        // #2025 review: reset() kept it, so the next Compose opened with it.
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        vm.reset()
+        assertTrue(
+            vm.notices.items.value
+                .isEmpty(),
+        )
+    }
+
+    @Test
     fun aClosedShareIsADraftWithItsCcBccAndFiles() {
         // Path 5: closed, saved to Drafts, reopened.
         val core = identityCore()
