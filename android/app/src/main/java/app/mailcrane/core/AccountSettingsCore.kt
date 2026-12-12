@@ -67,6 +67,16 @@ interface AccountSettingsCore {
         kind: TrustKind,
         value: String,
     ): Unit = throw TrustedImagesFailure.Storage()
+
+    /**
+     * Trusts [value] again for account [accountId] (#2024): only Undo of a removal calls it, with the entry the list
+     * just showed. Trusting an entry that is already there does nothing. @throws TrustedImagesFailure
+     */
+    suspend fun trustImageSender(
+        accountId: Long,
+        kind: TrustKind,
+        value: String,
+    ): Unit = throw TrustedImagesFailure.Storage()
 }
 
 /** Calls the core through the generated UniFFI bindings. [dbPath] is the app's database file. */
@@ -124,4 +134,10 @@ class UniffiAccountSettingsCore(
         kind: TrustKind,
         value: String,
     ) = withContext(io) { untrustImageSender(dbPath, accountId, kind, value) }
+
+    override suspend fun trustImageSender(
+        accountId: Long,
+        kind: TrustKind,
+        value: String,
+    ) = withContext(io) { trustImageSender(dbPath, accountId, kind, value) }
 }

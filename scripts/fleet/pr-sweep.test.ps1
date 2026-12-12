@@ -280,6 +280,42 @@ try {
     $sinceOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Edition daily -Since '2026-11-29T00:00:00Z' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
     Check ($sinceOut -match '00:00-15:40 UTC') "-Since sets the window's start"
 
+    # #1271: -ReportDir writes the Discord messages (each at most 2,000 characters) and the data comment on its own.
+    $manyMerged = @(1..70 | ForEach-Object { @{ number = 3000 + $_; title = "fix(core): a long merged change title number $_ that takes up room in the report"; createdAt = '2026-11-29T14:00:00Z'; mergedAt = '2026-11-29T15:10:00Z'; labels = @(@{ name = 'fleet' }) } })
+    Write-ReportFixture $manyMerged
+    $repDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-report-dir-$PID"
+    Remove-Item -Recurse -Force $repDir -ErrorAction SilentlyContinue
+    $dirOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -ReportDir $repDir -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
+    $dirCode = $LASTEXITCODE
+    $discordPath = Join-Path $repDir 'owner-report-discord.txt'; $dataPath = Join-Path $repDir 'owner-report-data.txt'
+    Check ($dirCode -eq 0 -and (Test-Path $discordPath) -and (Test-Path $dataPath)) "-ReportDir writes both files (exit $dirCode): $($dirOut -join ' ')"
+    if ((Test-Path $discordPath) -and (Test-Path $dataPath)) {
+        $discordText = [IO.File]::ReadAllText($discordPath, [Text.Encoding]::UTF8)
+        $dataText = [IO.File]::ReadAllText($dataPath, [Text.Encoding]::UTF8)
+        $msgs = @($discordText -split "`n<!-- next message -->`n")
+        Check ($msgs.Count -ge 2) "a long report needs more than one Discord message (got $($msgs.Count))"
+        Check (@($msgs | Where-Object { $_.Length -gt 2000 }).Count -eq 0) "every Discord message is at most 2,000 characters ($(@($msgs | ForEach-Object { $_.Length }) -join ', '))"
+        Check ($discordText -notmatch 'report-data' -and $discordText -match 'Changes merged: \*\*70\*\*') 'the Discord text has the report and no data comment'
+        Check ($dataText -match '^<!-- report-data: \{.*\} -->$' -and $dataText -notmatch "`n" -and $dataText -match '"merged":70') 'the data file holds only the report-data comment'
+        Check (-not ($dirOut -join "`n").Contains('Changes merged')) '-ReportDir prints the file sizes, not the report'
+        Check ($discordText -notmatch '<details|</details|<summary|<!-- LEAD' -and (@($msgs | Where-Object { $_ -match '<!--' }).Count -eq 0)) 'the Discord messages hold no HTML: no details, summary, comment or LEAD placeholder'
+        Check ($discordText -match '\[LEAD: headline' -and $discordText -notmatch 'a long merged change title number 5 ') 'the placeholders are [LEAD: ...] fill-ins and the merged list is not in the Discord text'
+        Check ((Test-Path (Join-Path $repDir 'owner-report-merged.txt')) -and ([IO.File]::ReadAllText((Join-Path $repDir 'owner-report-merged.txt')) -match '#3070 ')) 'the merged list is in its own file for the lead'
+        # Each fill-in filled up to its stated budget keeps the message at most 2,000 characters.
+        $filled = @($msgs | ForEach-Object { [regex]::Replace($_, '\[LEAD: [^\]]*?at most (\d+) characters\]', { param($m) 'x' * [int]$m.Groups[1].Value }) })
+        Check (@($filled | Where-Object { $_.Length -gt 2000 }).Count -eq 0) "filled to their budgets, every message is at most 2,000 characters ($(@($filled | ForEach-Object { $_.Length }) -join ', '))"
+    }
+    # A relative -ReportDir lands under PowerShell's location, even when .NET's current directory is elsewhere.
+    $relRoot = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-rel-$PID"
+    $null = New-Item -ItemType Directory -Force -Path $relRoot
+    $relOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -Command "Set-Location '$relRoot'; & '$(Join-Path $PSScriptRoot 'pr-sweep.ps1')' -Json '$repFixture' -Report -ReportDir 'out' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'; exit `$LASTEXITCODE"
+    Check ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $relRoot 'out/owner-report-discord.txt')) -and (Test-Path (Join-Path $relRoot 'out/owner-report-data.txt'))) "a relative -ReportDir is written under PowerShell's location ($($relOut -join ' '))"
+    # Nothing new (exit 3): the folder's old files are removed.
+    Write-ReportFixture @()
+    $null = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -Command "Set-Location '$relRoot'; & '$(Join-Path $PSScriptRoot 'pr-sweep.ps1')' -Json '$repFixture' -Report -ReportDir 'out' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'; exit `$LASTEXITCODE"
+    Check ($LASTEXITCODE -eq 3 -and -not (Test-Path (Join-Path $relRoot 'out/owner-report-discord.txt')) -and -not (Test-Path (Join-Path $relRoot 'out/owner-report-data.txt'))) 'on exit 3 the last run''s files are removed'
+    Remove-Item -Recurse -Force $relRoot, $repDir -ErrorAction SilentlyContinue
+
     Write-ReportFixture @()
     $emptyOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
     $emptyCode = $LASTEXITCODE

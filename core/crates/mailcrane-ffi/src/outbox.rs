@@ -502,9 +502,17 @@ pub struct OutboxStatus {
     /// of what went out rather than wait for the held ones.
     pub held: u32,
     /// When to look again (Unix seconds), if anything is left: when the
-    /// next queued message is due, or a few minutes from now when one left
-    /// `sending` is to be checked again, whichever comes first.
+    /// next queued message is due, a few minutes from now when one left
+    /// `sending` is to be checked again, or when the server is to be asked
+    /// again to hold scheduled messages a try couldn't decide (#1973: 5
+    /// minutes, doubling to an hour, never past their time), whichever
+    /// comes first.
     pub next_attempt_at: Option<i64>,
+    /// When the next Sent copy comes due after now (Unix seconds, #1974):
+    /// a message the server holds has its copy saved at its time, a
+    /// deferred copy at its retry. The app wakes then to save it
+    /// (`sent_copy_accounts`), as nothing is left to send.
+    pub next_copy_at: Option<i64>,
 }
 
 /// Forgets deleted messages whose Undo hold has ended (#1364). A failure
@@ -641,6 +649,7 @@ fn status(db_path: &str, account: AccountId) -> Result<OutboxStatus, SyncFailure
         remaining: u32::try_from(pending.remaining).unwrap_or(u32::MAX),
         held: u32::try_from(pending.held).unwrap_or(u32::MAX),
         next_attempt_at: pending.next_attempt_at,
+        next_copy_at: pending.next_copy_at,
     })
 }
 
@@ -785,6 +794,28 @@ pub fn outbox_accounts(db_path: String) -> Result<Vec<i64>, OutboxFailure> {
         .into_iter()
         .map(|a| a.0)
         .collect())
+}
+
+/// Accounts with a Sent copy due now (#1974), for the background sender
+/// woken at a `next_copy_at` to save them.
+#[uniffi::export]
+pub fn sent_copy_accounts(db_path: String) -> Result<Vec<i64>, OutboxFailure> {
+    Ok(open(&db_path)?
+        .sent_copy_accounts(now())
+        .map_err(|_| OutboxFailure::Storage)?
+        .into_iter()
+        .map(|a| a.0)
+        .collect())
+}
+
+/// When the next Sent copy of any account comes due (#1974), for the
+/// background sender to wake then after its saves: a copy whose save
+/// failed waits for its retry. `None` when none waits for a later time.
+#[uniffi::export]
+pub fn next_sent_copy_at(db_path: String) -> Result<Option<i64>, OutboxFailure> {
+    open(&db_path)?
+        .next_sent_copy_wake(now())
+        .map_err(|_| OutboxFailure::Storage)
 }
 
 /// The device's connection came back (#1307): makes every message

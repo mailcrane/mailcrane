@@ -9,6 +9,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -67,8 +68,11 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.contacts.RecipientSuggestion
+import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.settings.ChoiceDialog
+import app.mailcrane.settings.ChoiceOption
 import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.readableWidth
@@ -189,6 +193,7 @@ fun ComposeScreen(
                 onRemoveAttachment = viewModel::removeAttachment,
                 onDismissAttachNotice = viewModel::dismissAttachNotice,
                 onRemoveForwarded = viewModel::removeForwarded,
+                onPriority = viewModel::setPriority,
             ),
         modifier = modifier,
     )
@@ -225,6 +230,8 @@ data class ComposeActions(
     val onRemoveForwarded: (UInt) -> Unit = {},
     val onAllowContacts: () -> Unit = {},
     val onDeclineContacts: () -> Unit = {},
+    /** The priority picked in More options (#264). */
+    val onPriority: (Priority) -> Unit = {},
 )
 
 /**
@@ -445,7 +452,10 @@ private fun SendButton(
     }
 }
 
-/** "More options": schedule send (needs a valid recipient, as Send does) and discard. */
+/**
+ * "More options": schedule send (needs a valid recipient, as Send does), the priority (#264), with the current one
+ * beside it, and discard.
+ */
 @Composable
 private fun ComposeMoreMenu(
     state: ComposeUiState,
@@ -453,6 +463,7 @@ private fun ComposeMoreMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     var scheduling by rememberSaveable { mutableStateOf(false) }
+    var choosingPriority by rememberSaveable { mutableStateOf(false) }
     IconButton(onClick = { open = true }, enabled = !state.sending) {
         Icon(painterResource(R.drawable.ic_mc_more), contentDescription = stringResource(R.string.message_more))
     }
@@ -464,6 +475,24 @@ private fun ComposeMoreMenu(
             onClick = {
                 open = false
                 scheduling = true
+            },
+        )
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.compose_priority)) },
+            // The exclamation mark means High, as on list rows, so it shows only when High is picked.
+            leadingIcon = {
+                if (state.priority == Priority.HIGH) {
+                    Icon(painterResource(R.drawable.ic_mc_priority_high), contentDescription = null)
+                } else {
+                    Spacer(Modifier.size(24.dp))
+                }
+            },
+            trailingIcon = { Text(stringResource(priorityLabel(state.priority))) },
+            // A draft or reply still loading overwrites the whole form (#435), its priority too.
+            enabled = !state.loadingContent,
+            onClick = {
+                open = false
+                choosingPriority = true
             },
         )
         DropdownMenuItem(
@@ -484,7 +513,31 @@ private fun ComposeMoreMenu(
             onDismiss = { scheduling = false },
         )
     }
+    if (choosingPriority) {
+        ChoiceDialog(
+            title = stringResource(R.string.compose_priority),
+            options = PRIORITIES.map { ChoiceOption(it, stringResource(priorityLabel(it))) },
+            selected = state.priority,
+            onSelect = {
+                choosingPriority = false
+                actions.onPriority(it)
+            },
+            onDismiss = { choosingPriority = false },
+        )
+    }
 }
+
+/** The priorities Compose offers, most urgent first (#264). */
+private val PRIORITIES = listOf(Priority.HIGH, Priority.NORMAL, Priority.LOW)
+
+/** A priority's name in Compose (#264). */
+@StringRes
+internal fun priorityLabel(priority: Priority): Int =
+    when (priority) {
+        Priority.HIGH -> R.string.compose_priority_high
+        Priority.NORMAL -> R.string.compose_priority_normal
+        Priority.LOW -> R.string.compose_priority_low
+    }
 
 @Composable
 private fun Recipient(

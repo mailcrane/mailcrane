@@ -618,7 +618,7 @@ jobs:
           # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           # Same version as rust-toolchain.toml.
           toolchain: "1.100.0"
@@ -653,7 +653,7 @@ jobs:
           # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.0"
 
@@ -792,7 +792,7 @@ jobs:
           # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           # Same version as rust-toolchain.toml.
           toolchain: "1.100.0"
@@ -832,7 +832,7 @@ jobs:
           # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           # Same version as rust-toolchain.toml.
           toolchain: "1.100.0"
@@ -861,18 +861,21 @@ jobs:
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
   # sleeps, no real build, a test-only mutex) keep them honest (#649, #729).
   # Every scripts/fleet/*.test.ps1 and test-*.ps1 runs, so a new one needs no
-  # change here. Two shards, every other test each (#1351): the whole suite took
-  # 695 s of one job's 780 s deadline, so a slow runner failed ci-ok with every
-  # test passing. needs.fleet.result is failure if either shard failed. Not
-  # fail-fast: a cancelled shard would hide its own failures (#681).
+  # change here. Three shards, split by the measured seconds in
+  # scripts/fleet/test-times.json (#1351, #2040): two shards dealt by name left one at
+  # 771 s of its 780 s deadline, and a merge-queue run cut it off with every test
+  # passing. Each shard takes about 450 s. The 780 s deadline stays as the backstop
+  # for a hang. needs.fleet.result is failure if any shard failed, so ci-ok needs
+  # the job, not shard names. Not fail-fast: a cancelled shard would hide its own
+  # failures (#681).
   fleet:
-    name: fleet (${{ matrix.shard }}/2)
+    name: fleet (${{ matrix.shard }}/3)
     needs: changes
     if: needs.changes.outputs.fleet == 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
@@ -892,7 +895,7 @@ jobs:
         shell: powershell
         env:
           SHARD: ${{ matrix.shard }}
-        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 2
+        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 3
 
   # Workflow files are checked before review reads them (#1201): #1193's toLower(), not an
   # expression function, would have stopped qa-gate.yml on every trigger, and a workflow run by a

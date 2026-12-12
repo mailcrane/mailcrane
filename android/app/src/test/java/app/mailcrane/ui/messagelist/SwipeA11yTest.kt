@@ -274,7 +274,6 @@ class SwipeA11yTest {
                     title = "Lunch?",
                     messages = listOf(message(1), message(2, seen = false)),
                     onBack = {},
-                    onOpenMessage = {},
                     swipe = handlers(SwipeAction.ARCHIVE, SwipeAction.READ_UNREAD),
                 )
             }

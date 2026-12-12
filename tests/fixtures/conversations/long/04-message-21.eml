@@ -1,0 +1,20 @@
+From: Ann Example <ann@example.org>
+To: Test <test@example.org>
+Subject: Re: Long thread for scrolling back
+Date: Tue, 01 Dec 2026 13:15:00 +0000
+Message-ID: <thread-long-21@example.org>
+In-Reply-To: <thread-long-20@example.org>
+References: <thread-long-1@example.org> <thread-long-2@example.org> <thread-long-3@example.org> <thread-long-4@example.org> <thread-long-5@example.org> <thread-long-6@example.org> <thread-long-7@example.org> <thread-long-8@example.org> <thread-long-9@example.org> <thread-long-10@example.org> <thread-long-11@example.org> <thread-long-12@example.org> <thread-long-13@example.org> <thread-long-14@example.org> <thread-long-15@example.org> <thread-long-16@example.org> <thread-long-17@example.org> <thread-long-18@example.org> <thread-long-19@example.org> <thread-long-20@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body><h2>Equal height</h2>
+<p>Line 1 of a message that is exactly as tall as its twin.</p>
+<p>Line 2 of a message that is exactly as tall as its twin.</p>
+<p>Line 3 of a message that is exactly as tall as its twin.</p>
+<p>Line 4 of a message that is exactly as tall as its twin.</p>
+<p>Line 5 of a message that is exactly as tall as its twin.</p>
+<p>Line 6 of a message that is exactly as tall as its twin.</p>
+<p>Line 7 of a message that is exactly as tall as its twin.</p>
+<p>Line 8 of a message that is exactly as tall as its twin.</p>
+<p>Expected: messages 20 and 21 have cards of the same height.</p></body></html>

@@ -1,0 +1,1 @@
+Mail the sender marked High priority now shows an exclamation mark in the message list, in conversations and in the message header, and TalkBack reads it as "High priority". In Compose, More options › Priority sends a message as High, Normal or Low.

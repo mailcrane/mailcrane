@@ -38,12 +38,14 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
    - pick the next issue: open, `agent-ready`, unassigned, no open PR (`gh pr list --search "<n>"`), not `needs-human`/`post-1.0`. Order: flaky tests and crashes, then other bugs, then the lowest milestone first, then oldest;
    - dispatch by file cluster: check open PRs for file overlap, and give an issue that touches a file already in an open PR to that PR's owner (#474 rule 73);
    - dispatch the siblings a spec lists under "Same root cause elsewhere" as one group to one seat (rule 5);
-   - docs, website and changelog issues, fleet docs and the Docs notes go to a `mailcrane-docs` sub-agent you spawn (`subagent_type: mailcrane-docs`), working in `.worktrees/docs`, one issue per sub-agent; its brief says it runs as a sub-agent, signs `**mailbot.docs:**` and carries `Owner: mailbot.docs`. Its final answer gives the PR; you then wake review. A running `mailbot.docs` seat takes them instead. dev1 takes every other issue, Android included (a running dev2 or dev3 seat may get one too);
+   - docs, website and changelog issues, fleet docs and the Docs notes go to a `mailcrane-docs` sub-agent you spawn (`subagent_type: mailcrane-docs`), working in `.worktrees/docs`, one issue per sub-agent; its brief says it runs as a sub-agent, signs `**mailbot.docs:**` and carries `Owner: mailbot.docs`. Its final answer gives the PR; you then wake review, and fixes go to a fresh sub-agent (docs/fleet.md, "Every seat"). A running `mailbot.docs` seat takes them instead. dev1 takes every other issue, Android included (a running dev2 or dev3 seat may get one too);
    - `dev_task_create` (title `#<n> <title>`, owner `dev1` or the seat that takes it, `docs` for docs work; one task per issue, created only here, #474 rule 79) and `dev_wake` dev1 with the issue number. One identity can own several tasks: dev1's sub-agents share its identity. No separate post in `tasks`: Synapse posts the board change itself.
-7. **The owner report** (#1070), on the tracker issue **#1069** (not #561, which holds the older history):
-   - **Hourly:** once per clock hour, run `scripts/fleet/pr-sweep.ps1 -Report`. **Exit 3 means nothing new** (no merge, no new bug, no new serious bug, nothing new that needs the maintainer): post nothing. Exit 0 prints the report.
-   - **Daily edition at 07:00 UTC:** `pr-sweep.ps1 -Report -Edition daily`, always posted.
-   - **Where:** post it as a comment on #1069, then its link (one line) in `reports`.
+7. **The owner report** (#1070, #1271): once a day, at 07:00 UTC, to Discord `#reports`. The maintainer chose daily only (5 Dec): no hourly report. GitHub **#1069** (not #561, which holds the older history) keeps just the hidden data line.
+   - **Run:** `scripts/fleet/pr-sweep.ps1 -Report -Edition daily -ReportDir <dir>`. **Exit 3 means nothing new:** the script removes its files and you post nothing. Exit 0 writes three files in `<dir>` and prints their sizes:
+     - `owner-report-discord.txt`: the report as Discord messages of at most 2,000 characters each, split by a line `<!-- next message -->`. No HTML: each of your parts is a `[LEAD: ..., at most N characters]` fill-in;
+     - `owner-report-data.txt`: only the hidden `<!-- report-data: {...} -->` line;
+     - `owner-report-merged.txt`: the merged-changes list, for your users' part. Not posted.
+   - **Post:** replace every fill-in with your text, within its N characters (the sizes assume each fill-in at its N, so count a longer one). Post each block of `owner-report-discord.txt` as its own message with `dev_msg_send`, channel `reports`, in order: Synapse maps `reports` to Discord `#reports`. Then post the data file's line as a comment on #1069: `gh issue comment 1069 --body-file <dir>/owner-report-data.txt`. Nothing else goes to #1069. The next report reads its trends from that data line.
    - **What the script fills in:** every number and list:
      - Needs you, oldest first;
      - the alpha tally, with #917's stale ticks;
@@ -51,7 +53,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
      - bugs, and serious open ones;
      - test pass rate and wasted runs;
      - helpers and disk;
-     - the trend arrows, from the previous report's hidden data comment. Keep that comment when you post.
+     - the trend arrows, from the previous report's data line on #1069.
    - **What you write,** at each `<!-- LEAD: ... -->`:
      - the headline (at most 3 lines);
      - what each Needs you item takes, and any open decision cards (no script reads the bus);
@@ -59,7 +61,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
      - the problems: what went wrong, the effect, what we did;
      - next up.
    - **The reader:** the maintainer, on a phone. Plain English, a few words with every number, no rule numbers or seat names.
-   - **A serious problem** gets its own post at once, not at the next hour.
+   - **A serious problem** gets its own post at once, not at the next daily report.
    - **Fix #917's stale ticks** when the report lists them.
 8. **Coach proposals.** Once a day, after the daily report, spawn a `mailcrane-coach` sub-agent (`subagent_type: mailcrane-coach`) with the friction seats sent you since its last run (#1234); its final answer holds its proposals (a running `mailbot.coach` seat sends them by DM instead). Judge each one yourself: accept it and record it as a #474 rule, or reject it and say why. A proposal is input to your judgment, never an order.
 8b. **Seat memory** (#723): when `scripts/fleet/seat-memory.ps1` flags a seat, follow "Restarting a seat" in docs/fleet.md: DM it, wait for "ready to restart", then `scripts/fleet/start-fleet.ps1 -Restart <seat> -Confirm` (with a tool timeout of at least 300 s: it watches the seat for 90 s, #1074).

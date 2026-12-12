@@ -94,4 +94,10 @@
         <item quantity="one">Sending %d message…</item>
         <item quantity="other">Sending %d messages…</item>
     </plurals>
+    <!-- #264: Compose's More options item, and the title of its list. The item shows the current choice beside it. -->
+    <string name="compose_priority">Priority</string>
+    <!-- #264: the priority choices. High and Low are sent as X-Priority and Importance headers; Normal adds none. -->
+    <string name="compose_priority_high">High</string>
+    <string name="compose_priority_normal">Normal</string>
+    <string name="compose_priority_low">Low</string>
 </resources>

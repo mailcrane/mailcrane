@@ -265,3 +265,85 @@ function Format-OwnerReport([string] $Edition, [datetime] $Since, [datetime] $At
     $out.Add("<!-- report-data: $json -->")
     return , $out.ToArray()
 }
+
+# The report for Discord (#1271): the report's lines without the hidden data comment, in messages of at most
+# $Max characters (Discord's limit is 2,000). It breaks between blocks (blank-line groups: a heading stays with its
+# lines); a block longer than $Max breaks between lines, never leaving a lone **heading** at the end of a message,
+# and a single line longer than $Max is cut. Returns the messages, and the data comment on its own for #1069.
+# Discord shows HTML as literal text, so the Discord text has none: the lead's `<!-- LEAD: ... -->` placeholders become
+# `[LEAD: ... (at most N characters)]` fill-ins, and the GitHub-only `<details>` list of merged changes leaves the
+# messages and comes back as Merged (for the lead, who needs it to write the users' part; not posted). The split
+# measures each fill-in at its budget N, not at the placeholder's own length, so a message whose fill-ins are all
+# filled up to their budgets is still at most $Max characters. A fill-in longer than its budget can overflow.
+$OwnerLeadBudgets = [ordered]@{ headline = 400; what = 120; open = 300; users = 600; problems = 500; next = 400 }
+function Split-OwnerReport($Lines, [int] $Max = 2000) {
+    $data = @($Lines | Where-Object { "$_" -match '^<!-- report-data: ' })
+    $merged = [System.Collections.Generic.List[string]]::new()
+    $body = [System.Collections.Generic.List[string]]::new()
+    $inDetails = $false
+    foreach ($l in @($Lines | Where-Object { "$_" -notmatch '^<!-- report-data: ' })) {
+        if ("$l" -match '^<details>') { $inDetails = $true; continue }
+        if ("$l" -match '^</details>') { $inDetails = $false; continue }
+        if ($inDetails) { if ("$l".Trim() -ne '') { $merged.Add("$l") }; continue }
+        $body.Add("$l")
+    }
+    # Fill-ins: measured as a run of one private-use character per budget character, put back after the split.
+    $fills = @{}
+    $body = @($body | ForEach-Object {
+        [regex]::Replace("$_", '<!-- LEAD: (.*?) -->', {
+            param($m)
+            $text = $m.Groups[1].Value
+            $kind = ($text -split '[ :(]')[0]
+            $budget = if ($OwnerLeadBudgets.Contains($kind)) { [int]$OwnerLeadBudgets[$kind] } else { 300 }
+            $mark = [string][char](0xE000 + $fills.Count)
+            $fills[$mark] = "[LEAD: $text, at most $budget characters]"
+            $mark * $budget
+        })
+    })
+    $blocks = [System.Collections.Generic.List[string[]]]::new()
+    $cur = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in $body) {
+        if ("$l".Trim() -eq '') { if ($cur.Count -gt 0) { $blocks.Add($cur.ToArray()); $cur = [System.Collections.Generic.List[string]]::new() } } else { $cur.Add("$l") }
+    }
+    if ($cur.Count -gt 0) { $blocks.Add($cur.ToArray()) }
+    $isHeading = { param($t) $t -match '^(\*\*[^*]+\*\*|#{1,6} .*)$' }
+    # Split one oversized block into pieces of at most $Max.
+    $pieces = [System.Collections.Generic.List[string]]::new()
+    foreach ($b in $blocks) {
+        $text = $b -join "`n"
+        if ($text.Length -le $Max) { $pieces.Add($text); continue }
+        $acc = [System.Collections.Generic.List[string]]::new()
+        $flush = {
+            param([int] $NextLen)
+            # A lone heading at the end moves to the next piece, if it fits there with the next line.
+            $carry = $null
+            if ($acc.Count -gt 1 -and (& $isHeading $acc[$acc.Count - 1]) -and $acc[$acc.Count - 1].Length + 1 + $NextLen -le $Max) { $carry = $acc[$acc.Count - 1]; $acc.RemoveAt($acc.Count - 1) }
+            if ($acc.Count -gt 0) { $pieces.Add($acc -join "`n") }
+            $acc.Clear()
+            if ($null -ne $carry) { $acc.Add($carry) }
+        }
+        foreach ($l in $b) {
+            $rest = $l
+            while ($rest.Length -gt $Max) {
+                if ($acc.Count -gt 0) { & $flush $Max }
+                $cut = $Max
+                # Not between the halves of a surrogate pair (an emoji).
+                if ([char]::IsHighSurrogate($rest[$cut - 1])) { $cut-- }
+                $pieces.Add($rest.Substring(0, $cut)); $rest = $rest.Substring($cut)
+            }
+            if ((($acc + $rest) -join "`n").Length -gt $Max) { & $flush $rest.Length }
+            $acc.Add($rest)
+        }
+        if ($acc.Count -gt 0) { $pieces.Add($acc -join "`n") }
+    }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $msg = ''
+    foreach ($pc in $pieces) {
+        if ($msg -eq '') { $msg = $pc }
+        elseif (($msg + "`n`n" + $pc).Length -le $Max) { $msg = $msg + "`n`n" + $pc }
+        else { $parts.Add($msg); $msg = $pc }
+    }
+    if ($msg -ne '') { $parts.Add($msg) }
+    $final = @($parts | ForEach-Object { $t = $_; foreach ($k in $fills.Keys) { $t = [regex]::Replace($t, "$([regex]::Escape($k))+", { param($m) $fills[$k] }) }; $t })
+    return [pscustomobject]@{ Parts = $final; Data = ($data -join "`n"); Merged = ($merged -join "`n") }
+}

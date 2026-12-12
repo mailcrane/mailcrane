@@ -158,10 +158,13 @@ data class GroupSections(
     val appLock: @Composable () -> Unit = {},
     val advanced: @Composable () -> Unit = {},
     val debugTools: @Composable () -> Unit = {},
+    /** The trusted picture senders' page for every account (#2024), with its Back. */
+    val trustedImages: @Composable (onBack: () -> Unit) -> Unit = {},
 )
 
 /**
- * The screen of group [screen], or of a screen a group opens (Push wake-ups, through [onOpen]); Top, About and
+ * The screen of group [screen], or of a screen a group opens (Push wake-ups, the trusted picture senders, through
+ * [onOpen]); Top, About and
  * Account aren't groups and show nothing here.
  */
 @Composable
@@ -184,9 +187,10 @@ fun SettingsGroupScreen(
             )
         SettingsScreenId.Notifications -> NotificationsScreen(sections, onBack)
         SettingsScreenId.Appearance -> AppearanceScreen(settings.appearance, onBack)
-        SettingsScreenId.PrivacyAndSecurity -> PrivacyAndSecurityScreen(settings, sections, onBack)
+        SettingsScreenId.PrivacyAndSecurity -> PrivacyAndSecurityScreen(settings, sections, onOpen, onBack)
         SettingsScreenId.Advanced -> AdvancedScreen(sections, onOpen, onBack)
         SettingsScreenId.PushWakeUps -> PushWakeUpsScreen(sections, onBack)
+        SettingsScreenId.TrustedImages -> sections.trustedImages(onBack)
         SettingsScreenId.Encryption,
         SettingsScreenId.Top,
         SettingsScreenId.About,

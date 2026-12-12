@@ -50,7 +50,7 @@ class PageViewModelsTest {
     @Composable
     private fun Page() {
         if (open) {
-            PageViewModels(accountId = 5) {
+            PageViewModels(key = 5L) {
                 val probe: PageProbe = viewModel()
                 if (seen.lastOrNull() !== probe) seen += probe
             }

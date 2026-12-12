@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.SenderAvatar
@@ -203,6 +204,8 @@ fun MessageRow(
 
     // The flagged star, drawn and given to tests from one value (#1370); none for an unflagged row.
     val star = ROW_FLAG_ICON.takeIf { message.isFlagged }
+    // The sender's High priority (#264), likewise from one value; Normal and Low draw nothing.
+    val priorityMark = rowPriorityIcon(message.priority)
     Row(
         modifier =
             modifier
@@ -225,6 +228,7 @@ fun MessageRow(
                         }
                     rowLines = listOfNotNull(subjectLine.text, subjectAccount, previewLine?.text)
                     star?.let { drawnIcon = it }
+                    priorityMark?.let { rowPriority = it }
                 }.then(
                     when {
                         selected -> Modifier.background(colors.secondaryContainer)
@@ -324,6 +328,15 @@ fun MessageRow(
                         color = colors.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.MiddleEllipsis,
+                    )
+                }
+                if (priorityMark != null) {
+                    // Named in the row's description (P8); a shape, not a colour, tells it apart.
+                    Icon(
+                        painter = painterResource(priorityMark),
+                        contentDescription = null,
+                        modifier = Modifier.padding(start = 6.dp).size(iconSize),
+                        tint = colors.error,
                     )
                 }
                 if (message.hasAttachments) {
@@ -471,6 +484,20 @@ enum class RowDateStyle { LIST, CONVERSATION }
 /** A flagged row's star: filled, as the reader shows a flagged message (#1370). An unflagged row shows none. */
 internal val ROW_FLAG_ICON = flagIcon(flagged = true)
 
+/**
+ * The icon a row draws for the sender's [priority] (#264): High only. Low isn't worth a mark, and the sender sets
+ * it, so the marker stays modest: it never sorts or notifies differently.
+ */
+internal fun rowPriorityIcon(priority: Priority): Int? =
+    R.drawable.ic_mc_priority_high.takeIf {
+        priority ==
+            Priority.HIGH
+    }
+
+/** The priority icon a row draws (#264); for tests only, since TalkBack reads it in the row's description. */
+internal val RowPriorityKey = SemanticsPropertyKey<Int>("RowPriority")
+internal var SemanticsPropertyReceiver.rowPriority by RowPriorityKey
+
 /** What leads a message row (M4-24); for tests only, since TalkBack reads the row as one item. */
 enum class RowLeading { PICTURE, CHECK_MARK, CHECKBOX, UNREAD_DOT }
 
@@ -490,7 +517,7 @@ internal var SemanticsPropertyReceiver.rowLines by RowLinesKey
 internal val CurrentBarWidth = 4.dp
 
 /** The bar on the start edge, full height: the right edge in a right-to-left layout. */
-private fun Modifier.currentBar(color: Color): Modifier =
+internal fun Modifier.currentBar(color: Color): Modifier =
     drawBehind {
         val width = CurrentBarWidth.toPx()
         val x = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
@@ -541,6 +568,7 @@ internal fun rowDescription(
     buildList {
         if (selected) add(resources.getString(R.string.message_a11y_selected))
         if (!message.isSeen) add(resources.getString(R.string.message_a11y_unread))
+        if (message.priority == Priority.HIGH) add(resources.getString(R.string.message_a11y_high_priority))
         if (message.isFlagged) add(resources.getString(R.string.message_a11y_flagged))
         if (message.colourFlags.isNotEmpty()) {
             val names = colourFlagNames(message.colourFlags, resources)

@@ -14,6 +14,12 @@ Each folder is one conversation, linked by `Message-ID`, `In-Reply-To` and
   `fixtures@example.org`, it shows as from another sender.
 - `trip/`: 3 messages over two folders: 2 in the Inbox and the reply sent from
   `test@example.org` in Sent.
+- `long/`: 24 messages in the Inbox, for scrolling back through a long
+  conversation (#1612): six tall HTML messages, two with two pictures of the
+  same height each, and two with one inline picture each (120 and 260 pixels
+  tall). Every picture is a `cid:` part of its message (RFC 2392), never
+  remote. Files are numbered with two digits (`01-…` is the latest) so path
+  order stays newest first.
 
 Rules for files here:
 
