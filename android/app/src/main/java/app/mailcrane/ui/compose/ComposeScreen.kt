@@ -35,6 +35,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,12 +47,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -69,10 +73,13 @@ import app.mailcrane.core.RecipientField
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.settings.ChoiceDialog
 import app.mailcrane.settings.ChoiceOption
+import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.readableWidth
 import app.mailcrane.ui.text.StripBidiOnCopy
 import app.mailcrane.ui.text.ltrIsolate
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /**
  * Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. [session] is new for
@@ -134,8 +141,26 @@ fun ComposeScreen(
         val picked = readPickedFiles(context, pickedFiles.map(Uri::parse), MAX_ATTACHMENT_BYTES - attached)
         viewModel.pickedFilesRead(pickedFiles, picked)
     }
+    // A close pressed while files are still read is answered each time (#1959), in a snackbar, which shows wherever the
+    // form is scrolled. A press replaces the one still showing, so TalkBack reads it again; it goes once the wait ends.
+    val snackbar = remember { SnackbarHostState() }
+    val resources = LocalResources.current
+    val scope = rememberCoroutineScope()
+    val closeNotice = remember { arrayOfNulls<Job>(1) }
+    CollectPending(viewModel.notices) { notice ->
+        val text =
+            when (notice) {
+                ComposeNotice.CLOSE_AFTER_FILES -> resources.getString(R.string.compose_close_after_files)
+            }
+        closeNotice[0]?.cancel()
+        closeNotice[0] = scope.launch { snackbar.showSnackbar(text) }
+    }
+    LaunchedEffect(state.closeWhenRead) {
+        if (!state.closeWhenRead) closeNotice[0]?.cancel()
+    }
     ComposeContent(
         state = state,
+        snackbar = snackbar,
         actions =
             ComposeActions(
                 onFromChoice = viewModel::onFromChoice,
@@ -232,9 +257,11 @@ fun ComposeContent(
     state: ComposeUiState,
     actions: ComposeActions,
     modifier: Modifier = Modifier,
+    snackbar: SnackbarHostState = remember { SnackbarHostState() },
 ) {
     Scaffold(
         modifier = modifier,
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             Column {
                 MailcraneTopBar(

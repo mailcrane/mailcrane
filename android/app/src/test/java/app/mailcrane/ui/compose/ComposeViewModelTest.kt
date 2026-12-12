@@ -3730,6 +3730,33 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun eachCloseWhileFilesAreReadIsAnsweredWithANotice() {
+        // #1959: Back during the read looked ignored, and a second press changed no state the screen could show.
+        val core = identityCore()
+        val vm = ComposeViewModel(core, FakeAppSettings())
+        vm.start(1, prefill = shared)
+        vm.requestClose()
+        val notices = vm.notices.items.value
+        assertEquals(listOf(ComposeNotice.CLOSE_AFTER_FILES), notices.map { it.value })
+        vm.requestClose()
+        assertEquals(2, vm.notices.items.value.size)
+        assertNull("still waits for the read", vm.state.value.result)
+        vm.sharedFilesRead(vm.state.value.sharedFiles!!, picked(sharedFile()))
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals("saved once", 1, core.drafts.size)
+    }
+
+    @Test
+    fun closingWithNoFilesBeingReadPostsNoNotice() {
+        // #1959: Back with nothing being read is unchanged.
+        val vm = ComposeViewModel(identityCore(), FakeAppSettings())
+        vm.start(1, prefill = ComposePrefill(to = "to@example.net"))
+        vm.requestClose()
+        val notices = vm.notices.items.value
+        assertTrue(notices.isEmpty())
+    }
+
+    @Test
     fun closingWhileTheSharedFilesAreReadStaysOpenWhenOneIsLeftOut() {
         // #1341 review (self-review): closing at once would hide the notice that a file wasn't attached.
         val core = identityCore()
