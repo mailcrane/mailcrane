@@ -192,6 +192,13 @@ try {
     $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1
     Check ((Invoke-Gate).Out -match '^CHANGED: PR #7') 'a change between the check and the commit is seen next time'
 
+    # A stale pending file is not promoted after an unreadable run.
+    Reset-State; Set-Prs; $null = Invoke-Gate
+    Set-Prs $head2; $null = Invoke-Gate -NoCommit
+    $env:FAKE_GH_FAIL = '1'; $null = Invoke-Gate -NoCommit; Remove-Item Env:FAKE_GH_FAIL
+    $c = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1) -join ''
+    Check ($c -eq 'NOTHING PENDING') "-Commit after an unreadable run has no stale pending to promote (got '$c')"
+
     # Finding 1: the key goes only to a process that proves it is the bus (a real HTTP server on loopback).
     $home1 = Join-Path $dir 'synhome'
     New-Item -ItemType Directory -Force (Join-Path $home1 'data') | Out-Null

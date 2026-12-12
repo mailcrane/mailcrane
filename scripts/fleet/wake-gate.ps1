@@ -146,6 +146,8 @@ function Out-Line([string] $Text) {
     Write-Output $Text
 }
 
+# An older pending observation must not be promoted by a -Commit that follows an unreadable run.
+Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
 $why = [Collections.Generic.List[string]]::new()
 $unreadable = $false
 
