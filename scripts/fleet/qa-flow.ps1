@@ -13,7 +13,7 @@ The flow file has one step per line; blank lines and lines starting with # are i
   key <name>                   BACK, HOME, ENTER, TAB or DEL (or a KEYCODE_ name)
   sleep <seconds>              at most 60
   wait-text "<text>" [seconds] polls the screen (uiautomator dump) inside the script, once a second
-                               (QA_FLOW_POLL_MS for tests), until the text is on screen; default 20 s.
+                               (QA_FLOW_POLL_MS for tests; ASCII text only), until the text is on screen; default 20 s.
                                The match is the WHOLE text or content description of one node, case-sensitive:
                                "Reply" does not match "noreply@example.com" or "reply". A timeout fails the
                                step (and says so when uiautomator never got an idle screen). It never costs a turn.
@@ -66,7 +66,7 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
         'tap' { if ($rest -notmatch '^\d+ \d+$') { $bad = 'tap needs <x> <y>' } else { $arg = $rest -split ' ' } }
         'swipe' { if ($rest -notmatch '^\d+ \d+ \d+ \d+( \d+)?$') { $bad = 'swipe needs <x1> <y1> <x2> <y2> [ms]' } else { $arg = $rest -split ' ' } }
         'text' { if ($rest -notmatch '^[A-Za-z0-9 @._-]+$') { $bad = 'text takes only letters, digits, space and @ . _ -' } else { $arg = $rest } }
-        'key' { if ($rest -notmatch '^[A-Za-z_]+$') { $bad = 'key needs a name such as BACK' } else { $arg = $rest } }
+        'key' { if ($rest -notmatch '^[A-Za-z0-9_]+$') { $bad = 'key needs a name such as BACK' } else { $arg = $rest } }
         'sleep' { if ($rest -notmatch '^\d{1,2}(\.\d+)?$' -or [double]$rest -gt 60) { $bad = 'sleep needs seconds, at most 60' } else { $arg = [double]$rest } }
         'wait-text' {
             if ($rest -notmatch '^"([^"]+)"(?: (\d{1,3}))?$') { $bad = 'wait-text needs "<text>" [seconds]' }
@@ -83,7 +83,7 @@ if ($steps.Count -eq 0) { Exit-Refused "the flow has no steps." }
 # ---- the device: an emulator, checked before any other adb call
 if (-not $Serial) {
     $cfg = if ($Config) { $Config } else { Join-Path $PSScriptRoot 'qa-emulators.json' }
-    $emus = @(Read-EmulatorConfig $cfg)
+    try { $emus = @(Read-EmulatorConfig $cfg) } catch { Exit-Refused "cannot read $cfg ($($_.Exception.Message))" }
     if ($emus.Count -eq 0) { Exit-Refused "no enabled emulator in $cfg." }
     $Serial = Get-Serial $emus[0]
 }
@@ -126,7 +126,7 @@ function Wait-Text([string] $Text, [int] $Seconds) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     $idleError = $false
     do {
-        $dump = (Invoke-Adb $Serial @('shell', 'uiautomator', 'dump', '/dev/tty')).Out
+        $dump = (Invoke-Adb $Serial @('shell', 'uiautomator', 'dump', '/dev/tty') -KeepErr).Out
         if ($dump -match 'could not get idle state') { $idleError = $true }
         foreach ($needle in $needles) { if ($dump -cmatch ('(?:^|\s)(?:text|content-desc)="' + [regex]::Escape($needle) + '"')) { return } }
         Start-Sleep -Milliseconds $pollMs
