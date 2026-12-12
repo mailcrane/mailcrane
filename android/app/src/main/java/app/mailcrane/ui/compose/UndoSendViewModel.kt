@@ -10,11 +10,13 @@ import app.mailcrane.ui.components.RecentKeys
 import app.mailcrane.ui.message.InviteReplies
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /** What became of an Undo send asked for on [accountId]'s screen. */
@@ -109,17 +111,18 @@ class UndoSendViewModel
         ) {
             val core = invites ?: return
             viewModelScope.launch {
-                val outcome =
-                    try {
-                        core.undo(outboxId)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Never crash (AGENTS.md §3): nothing changed, so the answer is still on its way.
-                        InviteUndoOutcome.FAILED
-                    }
-                if (outcome == InviteUndoOutcome.UNDONE) inviteReplies?.undone(messageId)
-                _results.update { it + UndoResult.Invite(accountId, outcome) }
+                // Not cancellable: once the core takes the reply back, the card must hear of it (#2039 self-review).
+                withContext(NonCancellable) {
+                    val outcome =
+                        try {
+                            core.undo(outboxId)
+                        } catch (_: Exception) {
+                            // Never crash (AGENTS.md §3): nothing changed, so the answer is still on its way.
+                            InviteUndoOutcome.FAILED
+                        }
+                    if (outcome == InviteUndoOutcome.UNDONE) inviteReplies?.undone(messageId)
+                    _results.update { it + UndoResult.Invite(accountId, outcome) }
+                }
             }
         }
     }

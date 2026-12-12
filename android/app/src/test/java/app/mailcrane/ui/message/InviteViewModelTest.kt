@@ -6,6 +6,7 @@ import app.mailcrane.core.InviteCore
 import app.mailcrane.core.InviteFailure
 import app.mailcrane.core.InviteUndoOutcome
 import app.mailcrane.settings.FakeAppSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -170,6 +171,15 @@ class InviteViewModelTest {
             core.gate!!.complete(Unit)
             assertEquals(InviteOutcome.Undoable(42, 901, "Accepted: Team sync", 10, 5_000, 1), replies.latest.value)
             assertEquals("waits for the card's read, not freed", mapOf(42L to true), replies.waiting.value)
+        }
+
+    /** #2039 self-review: a cancellation from inside the core (not the screen's) still frees the buttons. */
+    @Test
+    fun aCancellationFromTheCoreFreesTheButtons() =
+        runTest {
+            core.failure = CancellationException("timed out")
+            viewModel().answer(42, 7, InviteAnswer.ACCEPTED, "Accepted: Team sync")
+            assertEquals(emptyMap<Long, Boolean>(), replies.waiting.value)
         }
 
     @Test

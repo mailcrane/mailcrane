@@ -186,24 +186,24 @@ class InviteViewModel
         ) {
             if (!replies.start(messageId)) return
             viewModelScope.launch {
-                var asked = false
+                var queued = false
                 try {
                     val delay = settings.undoSendSeconds.first()
                     // Before the call: the outbox's wait starts inside it, as for compose's send (#679 review).
                     val sentAt = clock.now()
-                    asked = true
                     // Once asked, finished even if the screen goes: a reply the core queued still gets its Undo
                     // (InviteReplies outlives this view model) and the card is read again (#2039 review).
                     withContext(NonCancellable) {
                         val outboxId = core.reply(accountId, messageId, answer, text, delay)
                         replies.queued(messageId)
+                        queued = true
                         if (delay > 0) replies.offer(messageId, outboxId, text, delay, sentAt)
                     }
                 } catch (e: InviteFailure) {
                     replies.refused(messageId, inviteRefusalOf(e))
                 } catch (e: CancellationException) {
-                    // Gone before the core was asked: nothing was queued, so the buttons are free again.
-                    if (!asked) replies.undone(messageId)
+                    // Not queued here: the buttons are free again, and the card is read again in case the core did queue it.
+                    if (!queued) replies.undone(messageId)
                     throw e
                 } catch (_: Exception) {
                     // Never crash (AGENTS.md §3): anything else, such as a UniFFI internal error, is a refusal.
@@ -226,5 +226,10 @@ internal fun RereadOnInviteChange(
 ) {
     val id by rememberUpdatedState(shownId)
     val onChange by rememberUpdatedState(reread)
-    LaunchedEffect(replies) { replies.changes.collect { if (it == id) onChange() } }
+    LaunchedEffect(replies) {
+        // A change while no screen collected (a rotation mid-answer) isn't replayed: an answer still waiting for its
+        // card's read is read now, before the card's read frees its buttons (#2039 self-review).
+        if (replies.waiting.value[id] == true) onChange()
+        replies.changes.collect { if (it == id) onChange() }
+    }
 }

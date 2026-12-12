@@ -287,4 +287,15 @@ class InviteCardTest {
         compose.runOnIdle { replies.queued(1) }
         compose.runOnIdle { assertEquals("a message no longer shown isn't read", listOf("second"), reads) }
     }
+
+    /** #2039 self-review: an answer queued while no screen listened (a rotation) is read when the card comes back. */
+    @Test
+    fun anAnswerQueuedWhileNoScreenListenedIsReadWhenTheCardComesBack() {
+        val replies = InviteReplies()
+        replies.start(42)
+        replies.queued(42)
+        var reads = 0
+        compose.setContent { RereadOnInviteChange(replies, 42) { reads++ } }
+        compose.runOnIdle { assertEquals(1, reads) }
+    }
 }
