@@ -8,19 +8,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.CannotDecryptReason
@@ -29,6 +33,8 @@ import app.mailcrane.core.CryptoEncryption
 import app.mailcrane.core.CryptoSignature
 import app.mailcrane.core.CryptoStatus
 import app.mailcrane.ui.text.ltrIsolate
+import app.mailcrane.ui.theme.LocalMailcraneExtendedColors
+import app.mailcrane.ui.theme.MailcraneExtendedColors
 
 /** How a [CryptoBanner] looks (#529). Only [POSITIVE] is ever drawn as good news. */
 internal enum class CryptoTone { POSITIVE, NEUTRAL, WARNING, ERROR }
@@ -187,14 +193,8 @@ internal fun spokenFingerprint(hex: String): String = groupedFingerprint(hex).sp
 @Composable
 internal fun CryptoBanner(model: CryptoBannerModel?) {
     if (model == null) return
-    val scheme = MaterialTheme.colorScheme
     val (container, content) =
-        when (model.tone) {
-            CryptoTone.POSITIVE -> scheme.primaryContainer to scheme.onPrimaryContainer
-            CryptoTone.NEUTRAL -> scheme.surfaceContainerHigh to scheme.onSurface
-            CryptoTone.WARNING -> scheme.tertiaryContainer to scheme.onTertiaryContainer
-            CryptoTone.ERROR -> scheme.errorContainer to scheme.onErrorContainer
-        }
+        cryptoToneColors(model.tone, MaterialTheme.colorScheme, LocalMailcraneExtendedColors.current)
     val title =
         if (model.titleArg != null) {
             stringResource(model.title, ltrIsolate(model.titleArg))
@@ -202,15 +202,25 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
             stringResource(model.title)
         }
     val detail = model.detail?.let { stringResource(it) }
-    val fingerprint = model.fingerprint?.let(::shortFingerprint)
+    // A problem is checked against Contacts' keys, so it gets the whole fingerprint: a 64-bit key id is easy to
+    // forge (RFC 9580 §5.5.4). Good news keeps the short form (#2032 review).
+    val fingerprintHex =
+        model.fingerprint?.let {
+            if (model.tone ==
+                CryptoTone.POSITIVE
+            ) {
+                shortFingerprintHex(it)
+            } else {
+                it
+            }
+        }
+    val fingerprint = fingerprintHex?.let(::groupedFingerprint)
     val spoken =
         listOfNotNull(
             stringResource(toneLabel(model.tone)),
             title,
             detail,
-            model.fingerprint?.let {
-                stringResource(R.string.pgp_fingerprint_spoken, spokenFingerprint(shortFingerprintHex(it)))
-            },
+            fingerprintHex?.let { stringResource(R.string.pgp_fingerprint_spoken, spokenFingerprint(it)) },
         ).joinToString(". ")
     Surface(
         color = container,
@@ -242,12 +252,35 @@ internal fun CryptoBanner(model: CryptoBannerModel?) {
                 Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 detail?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                 fingerprint?.let {
-                    Text(it, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                    // Left to right always: an all-digit key id has no strong character, so in an RTL locale its
+                    // groups would read in reverse (#2032 review).
+                    Text(it, style = fingerprintTextStyle(MaterialTheme.typography.bodyMedium))
                 }
             }
         }
     }
 }
+
+/** [tone]'s container and content colours. */
+internal fun cryptoToneColors(
+    tone: CryptoTone,
+    scheme: ColorScheme,
+    brand: MailcraneExtendedColors,
+): Pair<Color, Color> =
+    when (tone) {
+        CryptoTone.POSITIVE -> scheme.primaryContainer to scheme.onPrimaryContainer
+        CryptoTone.NEUTRAL -> scheme.surfaceContainerHigh to scheme.onSurface
+        // Fixed, not a scheme role: dynamic colour could make a warning look like good news (#2032 review).
+        CryptoTone.WARNING -> brand.warningContainer to brand.onWarningContainer
+        CryptoTone.ERROR -> scheme.errorContainer to scheme.onErrorContainer
+    }
+
+/**
+ * A fingerprint's text: monospace, and left to right always. An all-digit key id has no strong character, so in an
+ * RTL locale its groups would otherwise read in reverse (#2032 review).
+ */
+internal fun fingerprintTextStyle(base: TextStyle): TextStyle =
+    base.copy(fontFamily = FontFamily.Monospace, textDirection = TextDirection.Ltr)
 
 private val CryptoTone.isProblem: Boolean get() = this == CryptoTone.WARNING || this == CryptoTone.ERROR
 

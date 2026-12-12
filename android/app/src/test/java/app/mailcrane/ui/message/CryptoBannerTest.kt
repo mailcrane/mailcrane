@@ -3,13 +3,17 @@ package app.mailcrane.ui.message
 import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextDirection
 import app.mailcrane.BuildConfig
 import app.mailcrane.R
 import app.mailcrane.core.CannotDecryptReason
@@ -17,6 +21,7 @@ import app.mailcrane.core.CryptoCoverage
 import app.mailcrane.core.CryptoEncryption
 import app.mailcrane.core.CryptoSignature
 import app.mailcrane.core.CryptoStatus
+import app.mailcrane.ui.theme.MailcraneLightExtendedColors
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -219,5 +224,55 @@ class CryptoBannerTest {
     @Test
     fun theFlagIsOffInEveryBuild() {
         assertFalse(BuildConfig.CRYPTO_UI)
+    }
+
+    /** #2032 review: a key not on file, or a bad signature, is compared in full; good news keeps the key id. */
+    @Test
+    fun aProblemShowsTheWholeFingerprintAndGoodNewsTheKeyId() {
+        val shown =
+            listOf(
+                status(CryptoSignature.Valid(fpr, true)),
+                status(CryptoSignature.Valid(fpr, false)),
+                status(CryptoSignature.Bad(fpr)),
+            )
+        compose.setContent {
+            MailcraneTheme {
+                Column {
+                    shown.forEachIndexed { i, s ->
+                        Box(Modifier.testTag("row-$i")) { CryptoBanner(cryptoBannerOf(s, sender)) }
+                    }
+                }
+            }
+        }
+        val spoken =
+            listOf(CryptoTone.POSITIVE, CryptoTone.WARNING, CryptoTone.ERROR).mapIndexed { i, tone ->
+                compose
+                    .onAllNodes(hasTestTag(cryptoBannerTag(tone)) and hasAnyAncestor(hasTestTag("row-$i")))
+                    .fetchSemanticsNodes()
+                    .first()
+                    .config[SemanticsProperties.ContentDescription]
+                    .single()
+            }
+        assertTrue(spoken[0], spoken[0].contains(spokenFingerprint("89ABCDEF01234567")))
+        assertFalse(spoken[0], spoken[0].contains(spokenFingerprint(fpr)))
+        assertTrue(spoken[1], spoken[1].contains(spokenFingerprint(fpr)))
+        assertTrue(spoken[2], spoken[2].contains(spokenFingerprint(fpr)))
+    }
+
+    /** #2032 review: a warning's colours are the brand's, whatever the (dynamic) scheme's tertiary is. */
+    @Test
+    fun aWarningKeepsTheBrandsColoursWhateverTheScheme() {
+        val green = Color(0xFF00C853)
+        val scheme = lightColorScheme(tertiaryContainer = green, onTertiaryContainer = green)
+        assertEquals(
+            MailcraneLightExtendedColors.warningContainer to MailcraneLightExtendedColors.onWarningContainer,
+            cryptoToneColors(CryptoTone.WARNING, scheme, MailcraneLightExtendedColors),
+        )
+    }
+
+    /** #2032 review: an all-digit key id keeps its order in a right-to-left locale. */
+    @Test
+    fun aFingerprintIsAlwaysLeftToRight() {
+        assertEquals(TextDirection.Ltr, fingerprintTextStyle(TextStyle()).textDirection)
     }
 }

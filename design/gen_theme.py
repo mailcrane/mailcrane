@@ -32,6 +32,9 @@ ROLES = [
     ("Error", "error", "error"),
     ("OnError", "fixed-white", "dark.surface"),
     ("Success", "success", "success"),
+    # A warning's banner (#529): fixed, so dynamic colour can't make it look like good news.
+    ("WarningContainer", "warningContainer", "warningContainer"),
+    ("OnWarningContainer", "onWarningContainer", "onWarningContainer"),
 ]
 
 
@@ -95,6 +98,7 @@ def check_contrast(data):
         ("OnPrimary", "Primary"),
         ("OnPrimaryContainer", "PrimaryContainer"),
         ("OnError", "Error"),
+        ("OnWarningContainer", "WarningContainer"),
     ] + [
         (foreground, background)
         for background in ("Surface", "SurfaceDim", "SurfaceHigh")
@@ -170,6 +174,9 @@ def android_source(mapped, data):
     lines.extend([
         "data class MailcraneExtendedColors(",
         "    val success: Color,",
+        "    /** A warning's container and its text and icon (#529): fixed, never from dynamic colour. */",
+        "    val warningContainer: Color,",
+        "    val onWarningContainer: Color,",
         "    /** Colour flags' dots (#262), in ColourFlag order: Important, Work, Personal, To do, Later. */",
         "    val labels: List<Color>,",
         ")",
@@ -177,12 +184,16 @@ def android_source(mapped, data):
         "val MailcraneLightExtendedColors =",
         "    MailcraneExtendedColors(",
         f"        success = Color({kotlin_hex(light['Success'])}),",
+        f"        warningContainer = Color({kotlin_hex(light['WarningContainer'])}),",
+        f"        onWarningContainer = Color({kotlin_hex(light['OnWarningContainer'])}),",
         f"        labels = listOf({label_list(data['light']['labels'])}),",
         "    )",
         "",
         "val MailcraneDarkExtendedColors =",
         "    MailcraneExtendedColors(",
         f"        success = Color({kotlin_hex(dark['Success'])}),",
+        f"        warningContainer = Color({kotlin_hex(dark['WarningContainer'])}),",
+        f"        onWarningContainer = Color({kotlin_hex(dark['OnWarningContainer'])}),",
         f"        labels = listOf({label_list(data['dark']['labels'])}),",
         "    )",
         "",
