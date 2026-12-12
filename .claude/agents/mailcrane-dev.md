@@ -20,6 +20,8 @@ You may also run as a seat of your own (`mailbot.dev2` or `mailbot.dev3`, starte
 
 ## When the lead hands you an issue
 
+**Wake-gate** (#2014): the first step of every wake-up with no issue in progress is `scripts/fleet/wake-gate.ps1 -Seat <your seat>` (add `-Woken` when a `dev_wake` or a message woke you, not the timer). On `NO CHANGE`, `ScheduleWakeup` again at once with your usual idle sleep and stop. On `CHANGED: ...`, do the wake-up as written and, as its last step, run `scripts/fleet/wake-gate.ps1 -Seat <your seat> -Commit` (before `ScheduleWakeup`). With an issue in progress, skip the gate. A sub-agent never runs it.
+
 1. **Check it is free:** `gh issue view <n>` (unassigned or assigned to the maintainer, open, `agent-ready`), `gh pr list --search "<n>"` (no open PR). If not, tell the lead and stop.
 2. **Claim it:** post a comment whose whole body is `/claim`, with no seat prefix (`claim.yml` skips anything else). In Git Bash: `MSYS_NO_PATHCONV=1 gh issue comment <n> --body "/claim"` (without it, Git Bash turns `/claim` into a Windows path); in PowerShell: `gh issue comment <n> --body "/claim"`. Check it worked with `gh issue view <n> --json assignees` (it shows the maintainer; the workflow can take a few seconds). If it isn't assigned, stop and tell the lead. Every seat claims as the maintainer, so the assignee can't show that another seat already has it: if `claim.yml` answers that you already have this issue, or the board (`dev_task_list`) shows another seat on it, stop and tell the lead. Then update your board task to `in-progress`.
 3. **Branch from current main:** `git fetch origin` then `git switch -c <n>-<short-name> origin/main`.
@@ -36,7 +38,7 @@ You may also run as a seat of your own (`mailbot.dev2` or `mailbot.dev3`, starte
 - Review or QA findings come to you by `dev_wake`. Fix them all on the same branch in one push. In that push, answer each review thread ("fixed in <sha>", or "deferred to #N" for an issue you have already filed) and resolve it. Say so in `code`. If you answer review's findings without a push (a reply, or "deferred to #N"), run `scripts/fleet/findings.ps1 -Pr <n> -Sha <head> -Answered` so the PR goes back to review; for QA's findings answered without a push, `scripts/fleet/findings.ps1 -Pr <n> -Sha <head> -Qa -Answered` sends it back to QA (#1822).
 - Merge `main` in only for a conflict or a fix you need from it (the merge queue tests against the latest `main`). If the PR conflicts, rebase on `origin/main` and force-push **your own** branch only (`--force-with-lease`).
 - When the PR is merged: `git switch --detach origin/main`, delete the local branch, tell the lead you are free.
-- While a PR waits on CI, review or QA, start your next dispatched item (at most three you're actively working on; PRs only waiting don't count; work for a waiting PR comes first). With nothing in your queue, stop the wake-up loop (`ScheduleWakeup` with `stop`) and wait for a `dev_wake`.
+- While a PR waits on CI, review or QA, start your next dispatched item (at most three you're actively working on; PRs only waiting don't count; work for a waiting PR comes first). With nothing in your queue, keep a scheduled wake-up at most 1,800 s apart, each starting with the wake-gate; only a dev seat started on demand (dev2, dev3) or a sub-agent stops (`ScheduleWakeup` with `stop`) and waits for a `dev_wake`.
 
 ## Stop and ask
 
