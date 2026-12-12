@@ -20,7 +20,8 @@ function Check([bool] $ok, [string] $what) {
 $fakeGh = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
 if ($env:FAKE_GH_FAIL) { $global:LASTEXITCODE = 1; exit 1 }
-Get-Content -Raw -LiteralPath (Join-Path $env:FAKE_DIR 'prs.json')
+$file = switch ($args[0]) { 'issue' { 'issues.json' } 'run' { 'runs.json' } default { 'prs.json' } }
+Get-Content -Raw -LiteralPath (Join-Path $env:FAKE_DIR $file)
 exit 0
 '@
 # Fake bus: tasks.json or messages.json; FAKE_BUS_FAIL makes it fail.
@@ -47,12 +48,23 @@ function Set-Messages([long[]] $Ids = @()) {
     $m = @($Ids | ForEach-Object { @{ id = "msg-$_"; channel = 'direct'; sender = 'mailbot.lead'; to = 'mailbot.review'; content = 'hi' } })
     Set-Content -LiteralPath (Join-Path $dir 'messages.json') -Encoding utf8 -Value (ConvertTo-Json @{ messages = $m } -Depth 5)
 }
-function Invoke-Gate([string] $Seat = 'review', [switch] $Woken) {
+function Set-Issues([string] $Updated = '2026-12-01T00:00:00Z', [string] $Label = 'agent-ready', [int] $Extra = 0) {
+    $i = @(@{ number = 3; labels = @(@{ name = $Label }); updatedAt = $Updated })
+    if ($Extra) { $i += @{ number = 4; labels = @(); updatedAt = $Updated } }
+    Set-Content -LiteralPath (Join-Path $dir 'issues.json') -Encoding utf8 -Value (ConvertTo-Json @($i) -Depth 5)
+}
+function Set-Ci([string] $Conclusion = 'success') {
+    Set-Content -LiteralPath (Join-Path $dir 'runs.json') -Encoding utf8 -Value (ConvertTo-Json @(@{ databaseId = 55; status = 'completed'; conclusion = $Conclusion }) -Depth 5)
+}
+# Runs the gate, then (unless -NoCommit) the wake-up's -Commit, the way a seat that finishes its wake-up does.
+function Invoke-Gate([string] $Seat = 'review', [switch] $Woken, [switch] $NoCommit) {
     $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:WAKE_GATE_BUS = $fakeBus; $env:FAKE_DIR = $dir
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Seat', $Seat)
     if ($Woken) { $a += '-Woken' }
     $out = (& powershell.exe @a 2>&1) -join "`n"
-    [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out.Trim() }
+    $code = $LASTEXITCODE
+    if (-not $NoCommit) { $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat $Seat -Commit 2>&1 }
+    [pscustomobject]@{ Code = $code; Out = $out.Trim() }
 }
 function Reset-State { Remove-Item -Force (Join-Path $dir 'wake-gate-*.json') -ErrorAction SilentlyContinue; Remove-Item Env:FAKE_GH_FAIL, Env:FAKE_BUS_FAIL -ErrorAction SilentlyContinue }
 
@@ -122,6 +134,114 @@ try {
     Remove-Item Env:FAKE_BUS_FAIL
     Check ((Invoke-Gate).Out -eq 'NO CHANGE') 'the last good state survived the failures'
 
+    # #2014 review 1, finding 3: broadcasts and base-name DMs are not this seat's new DMs.
+    Reset-State; Set-Prs; Set-Tasks; Set-Messages @(5); $null = Invoke-Gate
+    $msgs = @(
+        @{ id = 'msg-5'; channel = 'direct'; sender = 'mailbot.lead'; to = 'mailbot.review'; content = 'hi' },
+        @{ id = 'msg-6'; channel = 'all'; sender = 'mailbot.lead'; to = 'all'; content = 'broadcast' },
+        @{ id = 'msg-7'; channel = 'direct'; sender = 'mailbot.lead'; to = 'mailbot'; content = 'base name' },
+        @{ id = 'msg-8'; channel = 'direct'; sender = 'mailbot.lead'; to = 'mailbot.qa'; content = 'for qa' })
+    Set-Content -LiteralPath (Join-Path $dir 'messages.json') -Encoding utf8 -Value (ConvertTo-Json @{ messages = $msgs } -Depth 5)
+    Check ((Invoke-Gate).Out -eq 'NO CHANGE') 'a broadcast, a base-name DM and a DM for another seat are not new DMs'
+    $msgs += @{ id = 'msg-9'; channel = 'direct'; sender = 'mailbot.lead'; to = 'mailbot.review'; content = 'yours' }
+    Set-Content -LiteralPath (Join-Path $dir 'messages.json') -Encoding utf8 -Value (ConvertTo-Json @{ messages = $msgs } -Depth 5)
+    Check ((Invoke-Gate).Out -eq 'CHANGED: 1 new DM') 'a DM to this seat still counts'
+    Set-Messages @(5)
+
+    # Finding 2: the lead and coach also watch open issues and main's CI; other seats don't.
+    Reset-State; Set-Prs; Set-Tasks; Set-Messages @(5); Set-Issues; Set-Ci
+    Check ((Invoke-Gate 'lead').Out -match 'no saved state') 'lead: first run'
+    Check ((Invoke-Gate 'lead').Out -eq 'NO CHANGE') 'lead: settled'
+    Set-Issues -Extra 1
+    Check ((Invoke-Gate 'lead').Out -eq 'CHANGED: issues') 'lead: a new issue is CHANGED'
+    Set-Issues -Extra 1 -Label 'agent-ready,bug'
+    Check ((Invoke-Gate 'lead').Out -eq 'CHANGED: issues') 'lead: a relabelled issue is CHANGED'
+    Set-Issues -Extra 1 -Label 'agent-ready,bug' -Updated '2026-12-02T00:00:00Z'
+    Check ((Invoke-Gate 'lead').Out -eq 'CHANGED: issues') 'lead: a comment (updatedAt) on an issue is CHANGED'
+    Check ((Invoke-Gate 'lead').Out -eq 'NO CHANGE') 'lead: settled again'
+    Set-Ci 'failure'
+    Check ((Invoke-Gate 'lead').Out -eq 'CHANGED: main CI') 'lead: a red main run is CHANGED'
+    Check ((Invoke-Gate 'coach').Out -match 'no saved state') 'coach: first run'
+    Set-Ci 'success'
+    Check ((Invoke-Gate 'coach').Out -eq 'CHANGED: main CI') 'coach watches main CI too'
+    Check ((Invoke-Gate 'review').Out -match 'no saved state') 'review: first run'
+    Set-Issues -Extra 0 -Updated '2026-12-09T00:00:00Z'; Set-Ci 'failure'
+    Check ((Invoke-Gate 'review').Out -eq 'NO CHANGE') 'review ignores issues and main CI'
+    $env:FAKE_GH_FAIL = '1'
+    Check ((Invoke-Gate 'lead').Out -eq 'CHANGED: gh unreadable') 'lead: gh failing is CHANGED, once'
+    Remove-Item Env:FAKE_GH_FAIL
+
+    # Finding 4: the state moves only on -Commit, so a wake-up cut short sees the change again.
+    Reset-State; Set-Prs; Set-Tasks; Set-Messages @(5); $null = Invoke-Gate
+    Set-Prs $head2; Set-Messages @(5, 9)
+    $r = Invoke-Gate -NoCommit
+    Check ($r.Out -match '^CHANGED: PR #7, 1 new DM$') "a change is CHANGED (got '$($r.Out)')"
+    $r = Invoke-Gate -NoCommit
+    Check ($r.Out -match '^CHANGED: PR #7, 1 new DM$') "an uncommitted change (a killed wake-up) is reported again (got '$($r.Out)')"
+    $c = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1) -join ''
+    Check ($c -eq 'COMMITTED') "-Commit promotes the pending observation (got '$c')"
+    Check ((Invoke-Gate -NoCommit).Out -eq 'NO CHANGE') 'after the commit it settles'
+    Reset-State
+    $c = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1) -join ''
+    Check ($c -eq 'NOTHING PENDING') "-Commit with nothing observed does nothing (got '$c')"
+    Check (-not (Test-Path (Join-Path $dir 'wake-gate-review.json'))) 'and writes no state'
+    # A change landing between the check and the commit is not lost: the commit saves what was checked.
+    Reset-State; Set-Prs; $null = Invoke-Gate
+    Set-Prs $head2; $null = Invoke-Gate -NoCommit
+    Set-Prs ('c' * 40)
+    $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1
+    Check ((Invoke-Gate).Out -match '^CHANGED: PR #7') 'a change between the check and the commit is seen next time'
+
+    # Finding 1: the key goes only to a process that proves it is the bus (a real HTTP server on loopback).
+    $home1 = Join-Path $dir 'synhome'
+    New-Item -ItemType Directory -Force (Join-Path $home1 'data') | Out-Null
+    $secret = 'ab' * 32
+    Set-Content -LiteralPath (Join-Path $home1 'data\bus-secret') -Value $secret -Encoding ascii
+    $tcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $tcp.Start(); $port = $tcp.LocalEndpoint.Port; $tcp.Stop()
+    Set-Content -LiteralPath (Join-Path $home1 'synapse.config.json') -Encoding utf8 -Value (ConvertTo-Json @{ server = @{ host = '127.0.0.1'; port = $port } })
+    $keyLog = Join-Path $dir 'keys.log'
+    $serverBlock = {
+        param($port, $secret, $honest, $keyLog, $dir)
+        $l = [Net.HttpListener]::new(); $l.Prefixes.Add("http://127.0.0.1:$port/"); $l.Start()
+        while ($true) {
+            $c = $l.GetContext(); $rq = $c.Request; $path = $rq.Url.AbsolutePath
+            if ($rq.Headers['X-Dev-Key']) { Add-Content -LiteralPath $keyLog -Value "$($rq.Headers['X-Dev-Key']) $path" }
+            if ($path -eq '/api/bus-proof') {
+                $nonce = $rq.QueryString['nonce']; $pid1 = 1234; $inst = 'inst-1'
+                $h = New-Object Security.Cryptography.HMACSHA256 (, [Text.Encoding]::UTF8.GetBytes($(if ($honest) { $secret } else { 'cd' * 32 })))
+                $proof = ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes("synapse-bus-proof-v1`n$nonce`n$pid1`n$inst"))) -replace '-', '').ToLowerInvariant()
+                $body = ConvertTo-Json @{ pid = $pid1; instance = $inst; proof = $proof } -Compress
+            } elseif ($path -eq '/api/tasks') { $body = '{"tasks":[]}' }
+            else { $body = '{"messages":[]}' }
+            $bytes = [Text.Encoding]::UTF8.GetBytes($body); $c.Response.ContentType = 'application/json'
+            $c.Response.OutputStream.Write($bytes, 0, $bytes.Length); $c.Response.Close()
+        }
+    }
+    function Invoke-RealBusGate {
+        $env:SYNAPSE_HOME = $home1; $env:SYNAPSE_KEY_MAILCRANE = 'sekrit-key'; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir
+        Remove-Item Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
+        $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review 2>&1) -join "`n"
+        Remove-Item Env:SYNAPSE_HOME, Env:SYNAPSE_KEY_MAILCRANE
+        $out.Trim()
+    }
+    foreach ($honest in $false, $true) {
+        Reset-State; Set-Prs; Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
+        $job = Start-Job -ScriptBlock $serverBlock -ArgumentList $port, $secret, $honest, $keyLog, $dir
+        try {
+            $up = $false
+            for ($i = 0; $i -lt 50 -and -not $up; $i++) { try { $null = Invoke-RestMethod "http://127.0.0.1:$port/api/ping" -TimeoutSec 1; $up = $true } catch { Start-Sleep -Milliseconds 200 } }
+            Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
+            $out = Invoke-RealBusGate
+            if ($honest) {
+                Check ($out -eq 'CHANGED: no saved state') "a bus that proves itself is read (got '$out')"
+                Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match 'sekrit-key /api/tasks') 'and gets the key'
+            } else {
+                Check ($out -match 'bus unreadable') "a process that fails the proof is bus unreadable (got '$out')"
+                Check (-not (Test-Path $keyLog)) 'and never receives the key'
+            }
+        } finally { Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue }
+    }
+
     # The line is one line under 200 bytes, also with many changed PRs.
     $many = 1..30 | ForEach-Object { @{ number = 1000 + $_; isDraft = $false; headRefOid = "$_".PadLeft(40, 'c'); body = ''; labels = @(@{ name = 'fleet' }); statusCheckRollup = @() } }
     Reset-State; Set-Prs; $null = Invoke-Gate
@@ -129,7 +249,7 @@ try {
     $r = Invoke-Gate
     Check ($r.Out -notmatch "`n" -and [Text.Encoding]::UTF8.GetByteCount($r.Out) -lt 200) "output is one line under 200 bytes (got $([Text.Encoding]::UTF8.GetByteCount($r.Out)))"
 } finally {
-    Remove-Item Env:MAILCRANE_WAKE_DIR, Env:WAKE_GATE_GH, Env:WAKE_GATE_BUS, Env:FAKE_DIR, Env:FAKE_GH_FAIL, Env:FAKE_BUS_FAIL -ErrorAction SilentlyContinue
+    Remove-Item Env:SYNAPSE_HOME, Env:SYNAPSE_KEY_MAILCRANE, Env:MAILCRANE_WAKE_DIR, Env:WAKE_GATE_GH, Env:WAKE_GATE_BUS, Env:FAKE_DIR, Env:FAKE_GH_FAIL, Env:FAKE_BUS_FAIL -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
 if ($failed) { Write-Output "$failed failed"; exit 1 }

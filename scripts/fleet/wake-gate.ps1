@@ -13,27 +13,40 @@ Wake-ups that found nothing cost about 4.5M tokens a day (review 29 a day, QA 21
   other seat: all of them);
 - the seat's direct messages (a `dev_wake` is one) with an id above the last one it saw.
 
-It hashes the first two and compares them with the state file left by the previous run, per seat, in
-%LOCALAPPDATA%\mailcrane\wake-gate-<seat>.json. The state it saves is what it observed at that moment, never
-a later re-read, so a change that lands between the check and the sleep differs from the saved state and the
-next wake reports it (the tricky input in #2014).
+For the lead and coach it also reads the open issues (number, labels, updatedAt: a new or relabelled issue, a
+maintainer comment) and the latest `main` ci.yml run (id, status, conclusion: a red main).
 
-CHANGED when: there is no state file (a first run, or a seat that has just restarted), the board hash moved,
-the PR hash moved, a new direct message arrived, -Woken is given (the wake came from a message or a lead
-wake, not the timer: it always counts), or anything can't be read (gh or the bus failing is a wake, never a
-silent sleep). On CHANGED the state is saved; on an unreadable source it is not, so the next run still
-compares with the last good one. The line is under 200 bytes. Exit code 0 either way.
+It hashes these and compares them with the COMMITTED state, per seat, in
+%LOCALAPPDATA%\mailcrane\wake-gate-<seat>.json. Each run writes what it observed at that moment (never a later
+re-read) to wake-gate-<seat>.pending.json; the committed state only moves when the wake-up finishes and calls
+`wake-gate.ps1 -Seat <seat> -Commit`, which promotes the pending observation. A wake-up that is killed or
+rate-limited before its commit therefore sees the same change again on the next run. A change that lands
+between the check and the commit differs from the committed state too and is reported next time (#2014).
+start-fleet deletes both files when it starts a seat, so a restarted seat's first check is CHANGED.
+
+CHANGED when: there is no committed state (a first run, or a seat that has just restarted), the board hash
+moved, the PR hash moved, (lead and coach) the issue or main CI hash moved, a new direct message addressed to
+this seat arrived (broadcasts and messages to the base `mailbot` name are not counted), -Woken is given (the
+wake came from a message or a lead wake, not the timer: it always counts), or anything can't be read (gh or
+the bus failing is a wake, never a silent sleep). On an unreadable source nothing is written, so the next run
+still compares with the last good observation. The line is under 200 bytes. Exit code 0 either way.
 
 Test hooks: MAILCRANE_WAKE_DIR moves the state file; WAKE_GATE_GH is a script that stands in for `gh`;
 WAKE_GATE_BUS is a script called with the bus path (`tasks` or `messages`) and the seat, printing its JSON.
 The bus is read over HTTP with the seat's key from $env:SYNAPSE_KEY_MAILCRANE (X-Dev-Key), as the Synapse
-client does.
+client does, and only after the same proof of bus (shared/bus-proof.cjs in the Synapse install): the process on
+the port must answer a fresh nonce with an HMAC under the install's bus secret. A failed proof is `bus
+unreadable` and the key is never sent.
 
 .PARAMETER Seat
 The seat name: `review`, `qa`, `lead`, `dev1`, `mailbot.dev1`, ... A bare name gets the `mailbot.` prefix on the bus.
 
 .PARAMETER Woken
 The wake was a message or a lead wake, not the timer: print CHANGED whatever the state says.
+
+.PARAMETER Commit
+The wake-up is done: promote the pending observation to the committed state. Prints `COMMITTED` (or
+`NOTHING PENDING`). Call it as the last step of a wake-up.
 
 .EXAMPLE
 scripts/fleet/wake-gate.ps1 -Seat review
@@ -42,7 +55,8 @@ NO CHANGE
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Seat,
-    [switch] $Woken
+    [switch] $Woken,
+    [switch] $Commit
 )
 
 $bare = ($Seat -replace '^mailbot\.', '').ToLowerInvariant()
@@ -50,6 +64,17 @@ if ($bare -notmatch '^[a-z0-9][a-z0-9_-]*$') { Write-Output 'CHANGED: bad seat n
 $full = "mailbot.$bare"
 $dir = if ($env:MAILCRANE_WAKE_DIR) { $env:MAILCRANE_WAKE_DIR } else { Join-Path $env:LOCALAPPDATA 'mailcrane' }
 $statePath = Join-Path $dir "wake-gate-$bare.json"
+$pendingPath = Join-Path $dir "wake-gate-$bare.pending.json"
+
+if ($Commit) {
+    try {
+        if (Test-Path -LiteralPath $pendingPath) {
+            Move-Item -LiteralPath $pendingPath -Destination $statePath -Force -ErrorAction Stop
+            Write-Output 'COMMITTED'
+        } else { Write-Output 'NOTHING PENDING' }
+    } catch { Write-Output 'COMMIT FAILED' }
+    exit 0
+}
 
 function Get-Sha([string] $Text) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -62,6 +87,29 @@ function Get-MsgNumber($Id) {
     $s = "$Id" -replace '^msg-', ''
     if ($s -match '^\d{1,15}$') { return [long]$s }
     return $null
+}
+
+# Proof of bus, as shared/bus-proof.cjs proveBus does it: the process on the port must answer a fresh nonce with
+# HMAC-SHA256(secret, "synapse-bus-proof-v1\n<nonce>\n<pid>\n<instance>"), the secret being the install's
+# <home>/data/bus-secret. No key is sent here.
+function Test-BusProof([string] $BaseUrl, [string] $SynapseHome) {
+    $file = Get-Item -LiteralPath (Join-Path $SynapseHome 'data\bus-secret') -Force -ErrorAction Stop
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    $secret = (Get-Content -Raw -LiteralPath $file.FullName).Trim()
+    if ($secret -notmatch '^[0-9a-f]{64}$') { return $false }
+    $bytes = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $nonce = ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    $r = Invoke-RestMethod -Uri "$BaseUrl/api/bus-proof?nonce=$nonce" -TimeoutSec 5 -ErrorAction Stop
+    if (-not $r -or "$($r.proof)" -notmatch '^[0-9a-f]{64}$' -or "$($r.pid)" -notmatch '^\d{1,10}$' -or -not "$($r.instance)" -or "$($r.instance)".Length -gt 64) { return $false }
+    $h = New-Object Security.Cryptography.HMACSHA256 (, [Text.Encoding]::UTF8.GetBytes($secret))
+    try { $want = ([BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes("synapse-bus-proof-v1`n$nonce`n$($r.pid)`n$($r.instance)"))) -replace '-', '').ToLowerInvariant() }
+    finally { $h.Dispose() }
+    $got = "$($r.proof)"
+    $diff = 0
+    for ($i = 0; $i -lt 64; $i++) { $diff = $diff -bor ([int][char]$want[$i] -bxor [int][char]$got[$i]) }
+    return ($diff -eq 0)
 }
 
 function Read-Bus([string] $What) {
@@ -79,13 +127,14 @@ function Read-Bus([string] $What) {
     } catch { }
     # The key goes in a header over plain http: only to this machine.
     if ($hostName -notin '127.0.0.1', 'localhost', '::1') { throw 'bus host is not loopback' }
+    $synapseHome = if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path $env:USERPROFILE '.synapse' }
+    if (-not (Test-BusProof "http://${hostName}:$port" $synapseHome)) { throw 'bus proof failed' }
     $query = if ($What -eq 'tasks') { 'tasks' } else { "messages?channel=direct&limit=50&developer=$([uri]::EscapeDataString($full))" }
     $headers = @{ 'X-Dev-Key' = "$env:SYNAPSE_KEY_MAILCRANE"; 'X-Dev-Project' = 'mailcrane' }
     return Invoke-RestMethod -Uri "http://${hostName}:$port/api/$query" -Headers $headers -TimeoutSec 5 -ErrorAction Stop
 }
 
-function Read-Gh {
-    $ghArgs = @('pr', 'list', '--label', 'fleet', '--state', 'open', '--limit', '100', '--json', 'number,isDraft,headRefOid,labels,body,statusCheckRollup')
+function Read-Gh([string[]] $ghArgs) {
     if ($env:WAKE_GATE_GH) { $out = & $env:WAKE_GATE_GH @ghArgs } else { $out = & gh @ghArgs 2>$null }
     if ($LASTEXITCODE -ne 0) { return $null }
     return ($out -join "`n") | ConvertFrom-Json
@@ -115,7 +164,7 @@ if (Test-Path -LiteralPath $statePath) { try { $state = Get-Content -Raw -Litera
 if (-not $unreadable) {
     try {
         $m = Read-Bus 'messages'
-        $ids = @($m.messages | Where-Object { "$($_.sender)" -ne $full } | ForEach-Object { Get-MsgNumber $_.id } | Where-Object { $null -ne $_ })
+        $ids = @($m.messages | Where-Object { "$($_.channel)" -eq 'direct' -and "$($_.to)" -eq $full -and "$($_.sender)" -ne $full } | ForEach-Object { Get-MsgNumber $_.id } | Where-Object { $null -ne $_ })
         if ($ids.Count -gt 0) { $maxDm = ($ids | Measure-Object -Maximum).Maximum }
         if ($state -and $null -ne $state.dm -and $null -ne $maxDm) { $newDms = @($ids | Where-Object { $_ -gt [long]$state.dm }).Count }
     } catch { $unreadable = $true; $why.Add('bus unreadable') }
@@ -123,7 +172,7 @@ if (-not $unreadable) {
 
 # PRs.
 $prLines = @()
-$prs = Read-Gh
+$prs = Read-Gh @('pr', 'list', '--label', 'fleet', '--state', 'open', '--limit', '100', '--json', 'number,isDraft,headRefOid,labels,body,statusCheckRollup')
 if ($null -eq $prs) { $unreadable = $true; $why.Add('gh unreadable') }
 else {
     $mineOnly = $bare -match '^dev\d*$'
@@ -142,6 +191,20 @@ else {
     $prLines = @($prLines | Sort-Object)
 }
 
+# Lead and coach: open issues (a new or relabelled one; a maintainer comment bumps updatedAt) and main's latest CI run.
+$issueLines = @(); $ciLines = @()
+if ($bare -in 'lead', 'coach') {
+    $issues = Read-Gh @('issue', 'list', '--state', 'open', '--limit', '200', '--json', 'number,labels,updatedAt')
+    $runs = Read-Gh @('run', 'list', '--workflow', 'ci.yml', '--branch', 'main', '--limit', '1', '--json', 'databaseId,status,conclusion')
+    if ($null -eq $issues -or $null -eq $runs) { $unreadable = $true; if ('gh unreadable' -notin $why) { $why.Add('gh unreadable') } }
+    else {
+        $issueLines = @(@($issues) | ForEach-Object { "#$($_.number)|$((@($_.labels | ForEach-Object { $_.name }) | Sort-Object) -join ',')|$($_.updatedAt)" } | Sort-Object)
+        $ciLines = @(@($runs) | ForEach-Object { "$($_.databaseId)|$($_.status)|$($_.conclusion)" })
+    }
+}
+$issueHash = Get-Sha ($issueLines -join "`n")
+$ciHash = Get-Sha ($ciLines -join "`n")
+
 $boardHash = Get-Sha ($boardLines -join "`n")
 $prHash = Get-Sha ($prLines -join "`n")
 
@@ -156,15 +219,17 @@ if (-not $unreadable) {
             $gone = @($old | ForEach-Object { ($_ -split ':')[0] } | Where-Object { $_ -notin @($now | ForEach-Object { ($_ -split ':')[0] }) })
             $why.Add($(if ($changed.Count -gt 0) { 'PR ' + (($changed | Select-Object -First 5) -join ' ') } elseif ($gone.Count -gt 0) { 'PR closed ' + (($gone | Select-Object -First 5) -join ' ') } else { 'PR checks or labels' }))
         }
+        if ("$($state.issues)" -ne $issueHash) { $why.Add('issues') }
+        if ("$($state.ci)" -ne $ciHash) { $why.Add('main CI') }
         if ($newDms -gt 0) { $why.Add("$newDms new DM") }
     }
     if ($Woken -and $why.Count -eq 0) { $why.Add('woken by a message') }
-    # Save what was observed now (not a later re-read), so a change after this point shows up next time.
+    # Write what was observed now (not a later re-read) as pending; -Commit promotes it when the wake-up is done.
     try {
         New-Item -ItemType Directory -Force $dir | Out-Null
         $heads = @($prLines | ForEach-Object { ($_ -split '\|')[0, 1] -join ':' }) -join ','
-        $obj = [ordered]@{ board = $boardHash; prs = $prHash; prHeads = $heads; dm = $(if ($null -ne $maxDm) { $maxDm } elseif ($state -and $null -ne $state.dm) { $state.dm } else { 0 }); at = [datetime]::UtcNow.ToString('o') }
-        Set-Content -LiteralPath $statePath -Encoding utf8 -Value ($obj | ConvertTo-Json -Compress)
+        $obj = [ordered]@{ board = $boardHash; prs = $prHash; issues = $issueHash; ci = $ciHash; prHeads = $heads; dm = $(if ($null -ne $maxDm) { $maxDm } elseif ($state -and $null -ne $state.dm) { $state.dm } else { 0 }); at = [datetime]::UtcNow.ToString('o') }
+        Set-Content -LiteralPath $pendingPath -Encoding utf8 -Value ($obj | ConvertTo-Json -Compress)
     } catch { }
 }
 
