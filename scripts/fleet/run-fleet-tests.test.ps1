@@ -176,13 +176,17 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
         Check ($one.Out -match "::warning title=Fleet script tests::can't use .*test-times\.json" -and ($all -join ',') -ceq 'a,b,c' -and $one.Code -eq 0 -and $two.Code -eq 0) "a $($case[0]) times file warns and every test still runs once (1: $(& $ran $one); 2: $(& $ran $two)):`n$($one.Out)"
     }
 
-    # The real folder with its real times file: every shard planned at most 500 s, and together exactly the
-    # folder's test files, each once.
+    # The real folder with its real times file: every shard planned inside the run's deadline minus a 180 s margin
+    # (780 - 180 = 600 s, the issue's bar; 780 is ci.yml's -DeadlineSeconds), and together exactly the folder's
+    # test files, each once.
+    $ceiling = 780 - 180
     $plan = 1..3 | ForEach-Object { Invoke-Runner $PSScriptRoot 20 -Shard $_ -Shards 3 -Extra '-PlanOnly' }
     $planned = @([regex]::Matches($plan[0].Out, '(?m)^shard \d of 3: \d+ files, about (\d+) s') | ForEach-Object { [int]$_.Groups[1].Value })
-    Check ($planned.Count -eq 3 -and @($planned | Where-Object { $_ -gt 500 }).Count -eq 0) "each of the real folder's three shards is planned at most 500 s ($($planned -join ', '))"
-    $listed = @([regex]::Matches($plan[0].Out, '(?m)^plan: shard \d (\S+) ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
     $onDisk = @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } | ForEach-Object { $_.Name } | Sort-Object)
+    $timesJson = ConvertFrom-Json -InputObject (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'test-times.json') -Raw)
+    $noEntry = @($onDisk | Where-Object { $null -eq $timesJson.PSObject.Properties[$_] })
+    Check ($planned.Count -eq 3 -and @($planned | Where-Object { $_ -gt $ceiling }).Count -eq 0) "each of the real folder's three shards is planned at most $ceiling s ($($planned -join ', ')); files with no entry in scripts/fleet/test-times.json weigh 60 s each; add their measured seconds (a CI run's '-- <name> <n> s' lines): $($noEntry -join ', ')"
+    $listed = @([regex]::Matches($plan[0].Out, '(?m)^plan: shard \d (\S+) ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
     Check (($listed -join '|') -ceq ($onDisk -join '|') -and @($listed | Select-Object -Unique).Count -eq $listed.Count) "the plan covers the folder's test files, each once ($($listed.Count) planned, $($onDisk.Count) on disk)"
     Check ($plan[0].Out -eq $plan[1].Out) "the plan is the same whichever shard asks"
 } finally {
