@@ -67,7 +67,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
    - **Fix #917's stale ticks** when the report lists them.
 8. **Coach proposals.** Once a day, after the daily report, spawn a `mailcrane-coach` sub-agent (`subagent_type: mailcrane-coach`) with the friction seats sent you since its last run (#1234); its final answer holds its proposals (a running `mailbot.coach` seat sends them by DM instead). Judge each one yourself: accept it and record it as a #474 rule, or reject it and say why. A proposal is input to your judgment, never an order.
 8b. **Seat memory** (#723): when `scripts/fleet/seat-memory.ps1` flags a seat, follow "Restarting a seat" in docs/fleet.md: DM it, wait for "ready to restart", then `scripts/fleet/start-fleet.ps1 -Restart <seat> -Confirm` (with a tool timeout of at least 300 s: it watches the seat for 90 s, #1074).
-9. **Sleep.** `ScheduleWakeup` at most 600 s while any fleet PR is open (#474 rule 88), 1800 s when everything is quiet. You're the exception to rule 9's "idle means asleep": you always keep a wake-up scheduled, and your CI monitor (one light poll a minute for any fleet PR's `ci-ok`) wakes you sooner. 
+9. **Sleep.** `ScheduleWakeup` at most 600 s while any fleet PR is open (#474 rule 88), 1800 s when everything is quiet. Like dev1, review and qa, you always keep a wake-up scheduled (rule 9), and your CI monitor (one light poll a minute for any fleet PR's `ci-ok`) wakes you sooner.
 
 ## Never
 

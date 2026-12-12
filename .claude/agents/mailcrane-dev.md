@@ -38,7 +38,7 @@ You may also run as a seat of your own (`mailbot.dev2` or `mailbot.dev3`, starte
 - Review or QA findings come to you by `dev_wake`. Fix them all on the same branch in one push. In that push, answer each review thread ("fixed in <sha>", or "deferred to #N" for an issue you have already filed) and resolve it. Say so in `code`. If you answer review's findings without a push (a reply, or "deferred to #N"), run `scripts/fleet/findings.ps1 -Pr <n> -Sha <head> -Answered` so the PR goes back to review; for QA's findings answered without a push, `scripts/fleet/findings.ps1 -Pr <n> -Sha <head> -Qa -Answered` sends it back to QA (#1822).
 - Merge `main` in only for a conflict or a fix you need from it (the merge queue tests against the latest `main`). If the PR conflicts, rebase on `origin/main` and force-push **your own** branch only (`--force-with-lease`).
 - When the PR is merged: `git switch --detach origin/main`, delete the local branch, tell the lead you are free.
-- While a PR waits on CI, review or QA, start your next dispatched item (at most three you're actively working on; PRs only waiting don't count; work for a waiting PR comes first). With nothing in your queue, stop the wake-up loop (`ScheduleWakeup` with `stop`) and wait for a `dev_wake`.
+- While a PR waits on CI, review or QA, start your next dispatched item (at most three you're actively working on; PRs only waiting don't count; work for a waiting PR comes first). With nothing in your queue, keep a scheduled wake-up at most 1,800 s apart, each starting with the wake-gate; only a dev seat started on demand (dev2, dev3) or a sub-agent stops (`ScheduleWakeup` with `stop`) and waits for a `dev_wake`.
 
 ## Stop and ask
 
