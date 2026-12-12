@@ -239,6 +239,8 @@ class ComposeContentTest {
         compose.onNodeWithText("Draft").assertIsDisplayed()
     }
 
+    private val resources get() = ApplicationProvider.getApplicationContext<Application>().resources
+
     @Test
     fun filesStillReadShowARowThatSaysWhySendWaits() {
         // #1959: a share of two files and a pick of one, still read: one row with the count, read out by TalkBack,
@@ -256,7 +258,7 @@ class ComposeContentTest {
         compose.onNodeWithTag("compose-reading-files").assertIsDisplayed()
         compose
             .onNode(
-                hasText("Adding 3 files…") and
+                hasText(resources.getQuantityString(R.plurals.compose_reading_files, 3, 3)) and
                     SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite),
             ).assertIsDisplayed()
         compose.onNodeWithContentDescription("Send").assertIsNotEnabled()
@@ -273,7 +275,9 @@ class ComposeContentTest {
                 closeWhenRead = true,
             ),
         )
-        compose.onNodeWithText("Adding 1 file. Saving the draft once it’s in…").assertIsDisplayed()
+        compose
+            .onNodeWithText(resources.getQuantityString(R.plurals.compose_reading_files_closing, 1, 1))
+            .assertIsDisplayed()
     }
 
     @Test

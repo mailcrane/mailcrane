@@ -27,6 +27,7 @@ import app.mailcrane.core.SendFailure
 import app.mailcrane.debug.DebugTools
 import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.UndoClock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -142,6 +143,12 @@ sealed interface ComposeResult {
         /** When it was queued, on [UndoClock]: the wait is counted from here (#679 review). */
         val sentAt: Long,
     ) : ComposeResult
+}
+
+/** A one-off notice for the compose screen to show (#1959). */
+enum class ComposeNotice {
+    /** Closing waits for shared or picked files still being read: the draft is saved with them once they're in. */
+    CLOSE_AFTER_FILES,
 }
 
 /** Everything the compose screen shows. Holds all typed content, so nothing is lost on errors. */
@@ -356,6 +363,9 @@ class ComposeViewModel
         private var forwardedReadFor: Pair<Long, List<ComposeAttachment>>? = null
         private val _state = MutableStateFlow(ComposeUiState())
         val state: StateFlow<ComposeUiState> = _state.asStateFlow()
+
+        /** One-off notices for the screen (#1959): one per close pressed while files are still read. */
+        val notices = PendingEvents<ComposeNotice>()
 
         /**
          * The body as each recent revision left it, newest last, for edits the field typed against an older
@@ -1540,6 +1550,9 @@ class ComposeViewModel
             // them. Each read ends within its timeout, and the last one closes.
             if (s.readsPending) {
                 _state.update { it.copy(closeWhenRead = true) }
+                // Each press is answered (#1959): the row may be scrolled out of sight, and a second press changes
+                // no state for it to announce.
+                notices.post(ComposeNotice.CLOSE_AFTER_FILES)
                 return
             }
             saveJob?.cancel()

@@ -55,6 +55,8 @@
         <item quantity="one">Adding %d file. Saving the draft once it’s in…</item>
         <item quantity="other">Adding %d files. Saving the draft once they’re in…</item>
     </plurals>
+    <!-- A notice each time the person closes Compose while shared or picked files are still read in: it closes, the draft saved with them, once they're in (#1959). -->
+    <string name="compose_close_after_files">Saving the draft once the files are added</string>
     <!-- One refused file: its name, its size, and the most a message's attachments may add up to, both sizes formatted like the attachment chips (#1315). -->
     <string name="compose_attach_refused_size">%1$s (%2$s): attachments can add up to %3$s at most</string>
     <!-- One refused file whose size its app didn't give, or gave wrong: its name and the limit (#1315). -->
