@@ -147,6 +147,12 @@ pub fn send_read_receipt(store: &Store, id: MessageId, now: i64) -> Result<(), R
     let receipt = NewOutboxMessage {
         account_id: ask.account,
         raw: built.raw,
+        // RFC 8098 §3: the MDN's envelope sender SHOULD be null. It is the
+        // account's address here, as for any message: a submission server
+        // (RFC 6409 §6.1) and JMAP's EmailSubmission tie MAIL FROM to the
+        // signed-in identity, and many refuse `<>`, so a null sender would
+        // make the receipt fail where it is wanted. A follow-up can try `<>`
+        // per provider.
         envelope_from: built.envelope.from,
         envelope_to: built.envelope.to,
         message_id_header: built.message_id,

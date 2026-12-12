@@ -127,7 +127,13 @@ fn an_old_database_gets_the_columns_with_their_defaults() -> R {
     let path = dir.path().join("m.db");
     let a = account(&Store::open(&path)?, "ann@example.org")?;
     Connection::open(&path)?.execute_batch(
-        "ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
+        "ALTER TABLE accounts DROP COLUMN read_receipts;
+         ALTER TABLE drafts DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox DROP COLUMN receipt;
+         ALTER TABLE outbox_deleted DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox_deleted DROP COLUMN receipt;
+         ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          PRAGMA user_version = 58;",
     )?;
@@ -157,7 +163,13 @@ fn an_upgrade_keeps_the_quick_look_for_a_failed_hand_over() -> R {
         (ann, bob)
     };
     Connection::open(&path)?.execute_batch(
-        "ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
+        "ALTER TABLE accounts DROP COLUMN read_receipts;
+         ALTER TABLE drafts DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox DROP COLUMN receipt;
+         ALTER TABLE outbox_deleted DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox_deleted DROP COLUMN receipt;
+         ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          PRAGMA user_version = 58;",
     )?;
