@@ -43,6 +43,9 @@ pub struct DraftFields {
     pub references: Vec<String>,
     /// The priority chosen in compose (#949).
     pub priority: crate::Priority,
+    /// Ask for a read receipt (#264): the message is sent with
+    /// `Disposition-Notification-To` naming its sender (RFC 8098 §2.1).
+    pub request_read_receipt: bool,
     /// The formatting (M2-09), as mailcrane-core writes it; `None` for plain
     /// text. `body` holds the plain version either way.
     pub rich_json: Option<String>,
@@ -114,7 +117,7 @@ fn split_lines(text: &str) -> Vec<String> {
 const COLS: &str = "id, account_id, to_list, cc_list, bcc_list, subject, body, in_reply_to, \
     references_list, message_id_header, server_folder_id, server_uid, dirty, attempts, \
     next_attempt_at, version, updated_at, is_conflict, priority, rich_json, forward_of, \
-    pgp_sign, pgp_encrypt, identity_id, identity_email, forward_excluded";
+    pgp_sign, pgp_encrypt, identity_id, identity_email, forward_excluded, request_read_receipt";
 
 fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     let folder: Option<i64> = r.get(10)?;
@@ -136,6 +139,7 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
             in_reply_to: r.get(7)?,
             references: references.split_whitespace().map(str::to_owned).collect(),
             priority: crate::Priority::parse(&r.get::<_, String>(18)?),
+            request_read_receipt: r.get(26)?,
             rich_json: r.get(19)?,
             forward_of,
             forward_excluded,
@@ -249,6 +253,7 @@ fn same_text(stored: &DraftFields, fields: &DraftFields) -> bool {
         in_reply_to,
         references,
         priority,
+        request_read_receipt,
         rich_json,
         forward_of,
         forward_excluded,
@@ -270,6 +275,7 @@ fn same_text(stored: &DraftFields, fields: &DraftFields) -> bool {
             .map(String::as_str)
             .eq(references.split_whitespace())
         && stored.priority == *priority
+        && stored.request_read_receipt == *request_read_receipt
         && stored.rich_json == *rich_json
         && stored.forward_of == *forward_of
         && stored.forward_excluded == *forward_excluded
@@ -362,8 +368,9 @@ pub(crate) fn insert_draft(
         "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
          in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
          priority, rich_json, forward_of, pgp_sign, pgp_encrypt, identity_id, identity_email, \
-         forward_excluded) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+         forward_excluded, request_read_receipt) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
+         ?19)",
         params![
             account.0,
             join_lines(&fields.to),
@@ -382,7 +389,8 @@ pub(crate) fn insert_draft(
             fields.security.encrypt,
             fields.identity_id,
             fields.identity_email,
-            excluded_to_column(&fields.forward_excluded)
+            excluded_to_column(&fields.forward_excluded),
+            fields.request_read_receipt
         ],
     )?;
     let id = DraftId(tx.last_insert_rowid());
@@ -518,8 +526,8 @@ impl Store {
              body = ?6, in_reply_to = ?7, references_list = ?8, dirty = 1, attempts = 0, \
              next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
              rich_json = ?11, forward_of = ?12, pgp_sign = ?13, pgp_encrypt = ?14, \
-             identity_id = ?15, identity_email = ?16, forward_excluded = ?17, retired_by_op = NULL \
-             WHERE id = ?1",
+             identity_id = ?15, identity_email = ?16, forward_excluded = ?17, retired_by_op = NULL, \
+             request_read_receipt = ?18 WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -537,7 +545,8 @@ impl Store {
                 fields.security.encrypt,
                 fields.identity_id,
                 fields.identity_email,
-                excluded_to_column(&fields.forward_excluded)
+                excluded_to_column(&fields.forward_excluded),
+                fields.request_read_receipt
             ],
         )?;
         // The new version's attachments replace the old ones, as many as fit.

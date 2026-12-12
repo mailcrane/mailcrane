@@ -30,6 +30,12 @@ pub enum OpKind {
     AddKeyword(ColourLabel),
     /// Clear a colour flag's keyword (#262).
     RemoveKeyword(ColourLabel),
+    /// Set `$MDNSent` (RFC 3503 §2; RFC 8098 §5): a read receipt was sent
+    /// or declined for the message, so it isn't asked for again (#264). The
+    /// same `keyword_add` op as a colour, with this keyword. Queued with the
+    /// receipt, never by a user action: no Undo, never cleared, and kept on
+    /// this device when the server won't store it.
+    MarkMdnSent,
     /// Clear `\Deleted` on messages a half-done move had flagged, when the
     /// move's destination folder was removed (#1435). Queued by the store
     /// only, never by the user: no Undo, no report.
@@ -48,6 +54,11 @@ pub enum ColourLabel {
     ToDo,
     Later,
 }
+
+/// The IMAP keyword that marks a message whose read receipt was sent or
+/// declined (RFC 3503 §2). JMAP sends it lower case, as `$mdnsent`
+/// (RFC 8621 §4.1.1: keywords are case-insensitive).
+pub const MDN_SENT: &str = "$MDNSent";
 
 impl ColourLabel {
     /// Every label, in Thunderbird's order.
@@ -91,6 +102,7 @@ impl OpKind {
             Self::Expunge => "expunge",
             Self::AddKeyword(_) => "keyword_add",
             Self::RemoveKeyword(_) => "keyword_remove",
+            Self::MarkMdnSent => "keyword_add",
             Self::Undelete => "undelete",
         }
     }
@@ -99,6 +111,7 @@ impl OpKind {
     fn keyword(self) -> Option<&'static str> {
         match self {
             Self::AddKeyword(l) | Self::RemoveKeyword(l) => Some(l.keyword()),
+            Self::MarkMdnSent => Some(MDN_SENT),
             _ => None,
         }
     }
@@ -108,6 +121,7 @@ impl OpKind {
         let corrupt = || StoreError::Corrupt { column: "kind" };
         let label = |keyword: &str| ColourLabel::from_keyword(keyword).ok_or_else(corrupt);
         Ok(match text.split_once(':') {
+            Some(("keyword_add", k)) if k.eq_ignore_ascii_case(MDN_SENT) => Self::MarkMdnSent,
             Some(("keyword_add", k)) => Self::AddKeyword(label(k)?),
             Some(("keyword_remove", k)) => Self::RemoveKeyword(label(k)?),
             Some(_) => return Err(corrupt()),
@@ -133,7 +147,7 @@ impl OpKind {
             Self::Unflag => Some(Self::Flag),
             Self::AddKeyword(l) => Some(Self::RemoveKeyword(l)),
             Self::RemoveKeyword(l) => Some(Self::AddKeyword(l)),
-            Self::Move | Self::Expunge | Self::Undelete => None,
+            Self::Move | Self::Expunge | Self::Undelete | Self::MarkMdnSent => None,
         }
     }
 }
@@ -395,7 +409,14 @@ fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<Folde
     // reused, so an older action may name an id that is another message
     // now (#503). Never an undelete: the store queued it, not the user
     // (#1435), and undoing it would leave `\Deleted` on the server.
-    cancel_matching(tx, message, "o.kind <> 'undelete'", params![message.0])
+    // Nor `$MDNSent` (#264): the receipt it goes with can't be taken back.
+    cancel_matching(
+        tx,
+        message,
+        "o.kind <> 'undelete' AND NOT (o.kind = 'keyword_add' \
+         AND lower(coalesce(o.keyword, '')) = '$mdnsent')",
+        params![message.0],
+    )
 }
 
 /// Cancels the move back a device wake queued on `message`, its row in
@@ -625,6 +646,85 @@ fn local_colour_in(
     on: bool,
 ) -> Result<(), StoreError> {
     local_colour_in_session(tx, folder, m, label, on, None)
+}
+
+/// Keeps `$MDNSent` on this device for `m` (#264), as a colour the server
+/// can't store is kept (#262 part A2): in `local_colours` by its Message-ID,
+/// so it survives a resync, a move or a folder reset, and on every row of the
+/// message in the account; a row without a Message-ID keeps it on itself.
+/// Never dropped again. Returns whether the row still holds `m`.
+fn keep_mdn_sent_in(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+) -> Result<bool, StoreError> {
+    let row: Option<(Option<String>, i64)> = tx
+        .query_row(
+            &format!(
+                "SELECT message_id_header, (SELECT account_id FROM folders WHERE id = ?2) \
+                 FROM messages {SAME_MESSAGE}"
+            ),
+            params![m.message_id.0, folder.0, m.uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((header, account)) = row else {
+        return Ok(false);
+    };
+    match header.filter(|h| !h.is_empty()) {
+        Some(header) => {
+            tx.execute(
+                "INSERT OR IGNORE INTO local_colours (account_id, message_id_header) \
+                 VALUES (?1, ?2)",
+                params![account, header],
+            )?;
+            tx.execute(
+                &format!(
+                    "UPDATE local_colours SET keywords_json = {} \
+                     WHERE account_id = ?1 AND message_id_header = ?2",
+                    json_list_with("keywords_json", true).replace("?4", "?3")
+                ),
+                params![account, header, MDN_SENT],
+            )?;
+            materialize(tx, account, &header)?;
+        }
+        None => {
+            tx.execute(
+                &format!(
+                    "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
+                    json_list_with("local_keywords_json", true)
+                ),
+                params![m.message_id.0, folder.0, m.uid, MDN_SENT],
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `m`'s row has `$MDNSent`, from the server or kept on this device
+/// (#264). `None` when the row no longer holds `m`.
+pub(crate) fn has_mdn_sent(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+) -> Result<Option<bool>, StoreError> {
+    let has = |column: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({column}) THEN {column} \
+             ELSE '[]' END) WHERE lower(value) = lower(?4))"
+        )
+    };
+    Ok(tx
+        .query_row(
+            &format!(
+                "SELECT {} OR {} FROM messages {SAME_MESSAGE}",
+                has("keywords_json"),
+                has("local_keywords_json")
+            ),
+            params![m.message_id.0, folder.0, m.uid, MDN_SENT],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// [`local_colour_in`], recording `session` as the connection that kept the
@@ -1087,6 +1187,22 @@ pub struct KeptCandidate {
 }
 
 impl Store {
+    /// Keeps `$MDNSent` on this device only for `messages` (#264): where the
+    /// server can't store it for good (no `\*` in PERMANENTFLAGS, RFC 9051
+    /// §7.1). It stays: nothing drops it again.
+    pub fn keep_mdn_sent_local(
+        &self,
+        folder: FolderId,
+        messages: &[OpMessage],
+    ) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        for m in messages {
+            keep_mdn_sent_in(&tx, folder, *m)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Keeps (`on`) or drops colour flag `label` on this device only for
     /// `messages` (#262 part A2): where the server can't store it.
     pub fn set_local_colour(
@@ -1293,6 +1409,16 @@ fn apply_local(
         // The server's `\Deleted` goes too once replayed; until then a queued
         // op holds back the server's flags (#632).
         OpKind::Undelete => "deleted = 0",
+        OpKind::MarkMdnSent => {
+            let n = tx.execute(
+                &format!(
+                    "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
+                    keywords_with(true)
+                ),
+                params![m.message_id.0, folder.0, m.uid, MDN_SENT],
+            )?;
+            return Ok(n > 0);
+        }
         OpKind::AddKeyword(label) | OpKind::RemoveKeyword(label) => {
             let add = matches!(kind, OpKind::AddKeyword(_));
             let n = tx.execute(
@@ -1439,6 +1565,12 @@ fn revert_local(
     // Undoing a colour that was set: only the server's keywords go back. A copy kept on the phone
     // from before stays (#944 review); clearing it is for a real removal, not an undo.
     // A folder that hid the kept copy before the set hides it again (#1156).
+    // `$MDNSent` is never taken back (#264): the receipt was sent or declined.
+    // Refused by the server, or dropped, it is kept on this device instead,
+    // so the message doesn't ask again.
+    if kind == OpKind::MarkMdnSent {
+        return keep_mdn_sent_in(tx, folder, m);
+    }
     if let OpKind::AddKeyword(label) = kind {
         let n = tx.execute(
             &format!(

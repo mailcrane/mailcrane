@@ -378,6 +378,7 @@ fn a_plain_draft_has_no_attachments() {
     let draft = ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        request_read_receipt: false,
         account_id: account,
         to: vec!["bob@example.net".into()],
         cc: vec![],

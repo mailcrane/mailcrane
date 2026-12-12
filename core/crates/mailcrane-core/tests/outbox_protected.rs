@@ -123,6 +123,7 @@ impl World {
             forward_excluded: Vec::new(),
             rich: None,
             priority: Default::default(),
+            request_read_receipt: false,
             security,
             identity: None,
         }

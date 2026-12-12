@@ -19,6 +19,7 @@ pub mod folder_admin;
 pub mod folder_match;
 pub mod links;
 pub mod lookalike;
+pub mod mdn;
 pub mod notify;
 pub mod oauth;
 pub mod outbox;

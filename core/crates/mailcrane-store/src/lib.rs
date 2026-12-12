@@ -70,11 +70,11 @@ pub use repo::{
     schedule_recheck_gap, CancelReport, ColourLabel, Correspondent, Draft, DraftAttachment,
     DraftFields, DraftId, DraftOrigin, DraftSecurity, DroppedOp, HalfDoneMessage, HalfDoneOp,
     KeptCandidate, KeptRow, NewOp, NewOutboxMessage, NewRule, OpId, OpKind, OpMessage,
-    OutboxBccCopy, OutboxId, OutboxMessage, OutboxState, PendingOp, QueuedOps, Rule, RuleAction,
-    RuleCondition, RuleId, SaveSentCopy, ScheduleMode, SearchFilter, SentCopy, ServerCopy,
-    SignatureSetting, ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT, COPY_WAKE_ATTEMPTS,
-    MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, ORPHAN_HIDE_MAX_AGE,
-    SCHEDULE_RECHECK_MAX_SECS,
+    OutboxBccCopy, OutboxId, OutboxMessage, OutboxState, PendingOp, QueuedOps, ReadReceiptPolicy,
+    Rule, RuleAction, RuleCondition, RuleId, SaveSentCopy, ScheduleMode, SearchFilter, SentCopy,
+    ServerCopy, SignatureSetting, ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT,
+    COPY_WAKE_ATTEMPTS, MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, MDN_SENT,
+    ORPHAN_HIDE_MAX_AGE, SCHEDULE_RECHECK_MAX_SECS,
 };
 pub use repo::{AutocryptPeer, AutocryptSeen, PeerUpdate, MAX_AUTOCRYPT_KEY_BYTES};
 pub use repo::{

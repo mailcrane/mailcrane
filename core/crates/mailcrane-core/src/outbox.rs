@@ -315,7 +315,8 @@ pub fn prepare(
                 message.raw,
             )
             .with_bcc(bcc, before)
-            .with_identity(message.fields.identity_id),
+            .with_identity(message.fields.identity_id)
+            .kept_out_of_sent(message.receipt),
         )),
         // Recorded as a send that failed this way: a sign-out (#766) keeps it
         // queued with the reason, not as an attempt; a temporary error (no
@@ -894,7 +895,9 @@ fn to_draft(
     // An invite reply (#263) has no draft to go back to: it is taken back
     // with `calendar::undo_reply`, or retried or deleted. A message that
     // only forwards a calendar file is an ordinary message.
-    if store.is_invite_reply(id)? {
+    // Nor a read receipt (#264): it has no Undo, and only Retry or Delete
+    // when it fails.
+    if store.is_invite_reply(id)? || store.is_read_receipt(id)? {
         return Err(OutboxError::NotFound);
     }
     store.outbox_to_draft(id, only_if_queued, now, |message| {

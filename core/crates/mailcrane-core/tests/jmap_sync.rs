@@ -387,6 +387,7 @@ async fn a_refused_upload_fails_that_send_not_the_account() {
     let draft = ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        request_read_receipt: false,
         account_id: s.account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -464,6 +465,7 @@ async fn sending_submits_and_files_the_message_in_sent() {
     let draft = ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        request_read_receipt: false,
         account_id: s.account,
         to: vec!["Bob Example <bob@example.net>".into()],
         cc: vec![],
@@ -539,6 +541,7 @@ async fn a_sender_without_an_identity_is_refused_clearly() {
     let draft = ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        request_read_receipt: false,
         account_id: other,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -701,6 +704,7 @@ impl Sender {
         mailcrane_core::compose::ComposeDraft {
             security: Default::default(),
             priority: Default::default(),
+            request_read_receipt: false,
             account_id: self.account,
             to: vec!["bob@example.net".into()],
             cc: vec![],
@@ -1765,6 +1769,50 @@ async fn a_colour_flag_is_its_keyword_on_jmap() {
     assert_eq!(j.replay_actions(0).await.expect("replay").done, 1);
     let keywords = s.server.email_keywords("m2").expect("m2 on server");
     assert!(!keywords.iter().any(|k| k == "$label2"), "{keywords:?}");
+}
+
+/// #264 on JMAP: `$MDNSent` is `keywords/$mdnsent` set to true (RFC 8621
+/// §4.1.1, RFC 3503 §2), and a sync keeps the message marked, so it never
+/// asks again.
+#[tokio::test]
+async fn mdn_sent_is_its_keyword_on_jmap() {
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2");
+    let message = mailcrane_store::OpMessage {
+        message_id: m2.id,
+        uid: m2.details.uid,
+    };
+    assert!(s
+        .store
+        .answer_read_receipt(s.account, inbox, message, None, 0)
+        .expect("answer"));
+    assert_eq!(j.replay_actions(0).await.expect("replay").done, 1);
+    let keywords = s.server.email_keywords("m2").expect("m2 on server");
+    assert!(keywords.iter().any(|k| k == "$mdnsent"), "{keywords:?}");
+    j.sync_folder(inbox).await.expect("sync again");
+    let header = s
+        .store
+        .get_message_header(m2.id)
+        .expect("read")
+        .expect("there");
+    assert!(
+        header.details.keywords_json.contains("$mdnsent"),
+        "{}",
+        header.details.keywords_json
+    );
 }
 
 #[tokio::test]

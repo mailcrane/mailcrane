@@ -2697,3 +2697,56 @@ async fn a_refusal_in_a_listed_folder_is_not_a_folder_gone() {
         );
     }
 }
+
+/// `$MDNSent` (#264, RFC 3503 §2) reaches the server, or, where the server
+/// can't store it for good (no `\*`, RFC 9051 §7.1), is kept on this device
+/// through a sync; nothing is announced, as for a colour.
+#[tokio::test]
+async fn mdn_sent_reaches_the_server_or_is_kept_here() {
+    for quirks in [vec![], vec![Quirk::NoCustomKeywords]] {
+        let keeps = quirks.is_empty();
+        let mut builder = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .folder("INBOX", vec![with_id(1)]);
+        for quirk in &quirks {
+            builder = builder.quirk(*quirk);
+        }
+        let imap = builder.start().await.expect("fake imap");
+        let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+        let events = Events::default();
+        let m = mailcrane_store::OpMessage {
+            message_id: s.message(1),
+            uid: 1,
+        };
+        assert!(s
+            .store
+            .answer_read_receipt(s.account, s.inbox, m, None, NOW)
+            .expect("answer"));
+        assert_eq!(replay_now(&imap, &s, &events, NOW + 3600).await.done, 1);
+        assert!(s.store.pending_ops(s.account).expect("ops").is_empty());
+        assert_eq!(
+            server_flags(&imap, "INBOX", 1)
+                .await
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("$MDNSent")),
+            keeps,
+            "{quirks:?}"
+        );
+        sync_one(&imap, &s, &events, s.inbox).await;
+        let h = s
+            .store
+            .get_message_header(m.message_id)
+            .expect("read")
+            .expect("there");
+        assert!(
+            [h.details.keywords_json, h.local_keywords_json]
+                .iter()
+                .any(|k| k.to_ascii_lowercase().contains("$mdnsent")),
+            "marked after a sync: {quirks:?}"
+        );
+        assert!(!events
+            .all()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::ColourFlagsLocalOnly { .. })));
+    }
+}

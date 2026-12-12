@@ -50,6 +50,7 @@ fn draft(account: AccountId) -> ComposeDraft {
     ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        request_read_receipt: false,
         account_id: account,
         to: vec!["bob@example.net".into()],
         cc: vec![],

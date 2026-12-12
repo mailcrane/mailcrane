@@ -117,6 +117,8 @@ fn fields_of(raw: &[u8]) -> DraftFields {
     let parsed = parse_message(raw).unwrap_or_default();
     DraftFields {
         priority: crate::convert_priority(parsed.priority),
+        // A copy saved by any client asks for one with the header (#264).
+        request_read_receipt: !parsed.disposition_notification_to.is_empty(),
         to: parsed.to.iter().map(format_entry).collect(),
         cc: parsed.cc.iter().map(format_entry).collect(),
         bcc: parsed.bcc.iter().map(format_entry).collect(),
@@ -448,6 +450,10 @@ fn message_bytes(store: &Store, draft: &Draft, now: i64) -> Result<Vec<u8>, Chan
         calendar: None,
         // A draft isn't sent: the header goes on when it is (#528).
         autocrypt: None,
+        // Kept on the server copy, so another device opens it asking too
+        // (#264).
+        request_read_receipt: f.request_read_receipt,
+        report: None,
     };
     if f.security.encrypt {
         return crate::pgp::encrypt_to_self(store, draft.account_id, &message, now).map_err(|e| {
