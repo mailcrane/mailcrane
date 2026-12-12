@@ -308,6 +308,33 @@ pub enum BodyState {
     Fetched,
 }
 
+/// What search has seen of a message's text (#2052): the
+/// `messages.text_state` column of migration 0060.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextState {
+    /// Not searched: no body downloaded and no text part indexed yet.
+    NotSearched,
+    /// Indexed from the whole downloaded body.
+    WholeBody,
+    /// Indexed from the text part only; the body is not downloaded.
+    TextPart,
+    /// Tried, and there is no text to index (no text part, over the cap,
+    /// undecodable).
+    NoText,
+}
+
+impl TextState {
+    /// The value stored in `messages.text_state`.
+    pub fn code(self) -> i64 {
+        match self {
+            Self::NotSearched => 0,
+            Self::WholeBody => 1,
+            Self::TextPart => 2,
+            Self::NoText => 3,
+        }
+    }
+}
+
 /// A stored message header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageHeader {

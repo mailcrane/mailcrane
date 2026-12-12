@@ -70,6 +70,23 @@ pub fn local_search_all(
     search(store, None, None, q, limit)
 }
 
+/// How many of the messages a search for `q` looks at (those of `account`,
+/// or of one `folder`, or of every account for `None`, narrowed by `q` as
+/// [`local_search`] narrows them) it searches without their text, because
+/// none of it was downloaded or indexed (#2052). 0 when `q` has no text
+/// term (a word or a phrase): the text plays no part in such a search.
+pub fn unsearched_count(
+    store: &Store,
+    account: Option<AccountId>,
+    folder: Option<FolderId>,
+    q: &SearchQuery,
+) -> Result<u64, StoreError> {
+    if !q.words.iter().chain(&q.phrases).any(|t| quoted(t).is_some()) {
+        return Ok(0);
+    }
+    store.count_unsearched_text(&filter(account, folder, q, 0))
+}
+
 fn search(
     store: &Store,
     account: Option<AccountId>,
@@ -80,7 +97,17 @@ fn search(
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    store.search_messages(&SearchFilter {
+    store.search_messages(&filter(account, folder, q, limit))
+}
+
+/// The store's filter for a search for `q`.
+fn filter(
+    account: Option<AccountId>,
+    folder: Option<FolderId>,
+    q: &SearchQuery,
+    limit: u32,
+) -> SearchFilter {
+    SearchFilter {
         account,
         account_name: q.account.clone(),
         folder,
@@ -94,7 +121,7 @@ fn search(
         after: q.after,
         before: q.before,
         limit,
-    })
+    }
 }
 
 /// Most drafts [`search_drafts`] returns.

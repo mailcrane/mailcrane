@@ -65,6 +65,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0057_jmap_bearer.sql"),
     include_str!("../migrations/0058_draft_forward_excluded.sql"),
     include_str!("../migrations/0059_schedule_recheck.sql"),
+    include_str!("../migrations/0061_text_search_state.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -389,9 +390,13 @@ mod tests {
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
         // (#1350), 0045's (#1386), 0047's (#528), 0048's (#527), 0050's (#1347), 0059's
-        // (#1973).
+        // (#1973), 0061's (#2052).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
+            .replace(
+                ", text_state INTEGER NOT NULL DEFAULT 0 CHECK (text_state IN (0, 1, 2, 3))",
+                "",
+            )
             .replace(
                 ", schedule_recheck_at INTEGER, schedule_recheck_failures INTEGER NOT NULL DEFAULT 0",
                 "",
@@ -1477,6 +1482,45 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(named, 10_000);
+        Ok(())
+    }
+
+    #[test]
+    fn the_text_state_upgrade_marks_only_downloaded_bodies_as_searched() -> R {
+        // #2052: the oracle is the Part A table. A message whose body was
+        // downloaded had its text indexed with it (1); one without a body
+        // was never searched (0). The search index is left as it was.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("-- Schema v61")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO folders (id, account_id, remote_name, display_name, role) \
+             VALUES (1, 1, 'INBOX', 'Inbox', 'inbox'); \
+             INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size, \
+             from_addr, body_state) VALUES \
+             (10, 1, 1, 'Fetched', 1, 1, 1, 'bob@example.com', 'fetched'), \
+             (11, 1, 2, 'Headers only', 1, 1, 1, 'bob@example.com', 'none'); \
+             UPDATE messages_fts SET body_text = 'the quarterly numbers' WHERE rowid = 10;",
+        )?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        let states: Vec<(i64, i64)> = conn
+            .prepare("SELECT id, text_state FROM messages ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(states, [(10, 1), (11, 0)]);
+        let body: String = conn.query_row(
+            "SELECT body_text FROM messages_fts WHERE rowid = 10",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(body, "the quarterly numbers", "the index isn't rebuilt");
+        // Only the four states of the table can be stored.
+        assert!(conn
+            .execute("UPDATE messages SET text_state = 4 WHERE id = 11", [])
+            .is_err());
         Ok(())
     }
 }
