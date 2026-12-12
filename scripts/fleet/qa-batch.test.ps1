@@ -74,16 +74,34 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0$tool.
 exit /b %ERRORLEVEL%
 "@
 }
-Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value @'
+# gh: answers PR heads, diffs and CI runs; logs only `run download`, which writes the APK. #5's head and
+# main's newest push run (602) passed without an APK (#2054): the run before each (501, 601) has it.
+Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
 $all = $args -join ' '
-if ($all -like 'pr view 1 *') { 'a' * 40 }
+if ($all -like 'run download *') {
+    Write-FakeLog "gh $all"
+    $to = $args[[array]::IndexOf($args, '-D') + 1]
+    New-Item -ItemType Directory -Force $to | Out-Null
+    Set-Content -LiteralPath (Join-Path $to 'app-debug.apk') -Value "apk of run $($args[2])"
+}
+elseif ($all -like "run list * --commit $('d' * 40) *") { '502'; '501' }
+elseif ($all -like 'run list * --branch main *') {
+    if ($env:FAKE_MAIN_NONE) { '[]' } else { '[{"databaseId":602,"headSha":"' + ('e' * 40) + '"},{"databaseId":601,"headSha":"' + ('f' * 40) + '"}]' }
+}
+elseif ($all -like 'api repos/*/actions/runs/*/artifacts *') {
+    if ($env:FAKE_ART_FAIL -and $all -match "/runs/$($env:FAKE_ART_FAIL)/") { exit 1 }
+    if ($all -match '/runs/(501|601)/' -and -not $env:FAKE_MAIN_NONE) { 'screenshot-diffs'; 'android-debug-apk' } else { 'screenshot-diffs' }
+}
+elseif ($all -like 'pr view 1 *') { 'a' * 40 }
 elseif ($all -like 'pr view 2 *') { 'b' * 40 }
 elseif ($all -like 'pr diff 1 *') { 'android/app/src/main/java/app/mailcrane/ui/message/MessageScreen.kt' }
 elseif ($all -like 'pr diff 2 *') { 'docs/readme.md' }
 elseif ($all -like 'pr view 3 *') { exit 1 }
 elseif ($all -like 'pr view 4 *') { 'c' * 40 }
 elseif ($all -like 'pr diff 4 *') { 'docs/readme.md' }
-'@
+elseif ($all -like 'pr view 5 *') { 'd' * 40 }
+elseif ($all -like 'pr diff 5 *') { 'docs/readme.md' }
+'@)
 Set-Content -LiteralPath (Join-Path $dir 'maestro.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
 Write-FakeLog ("maestro " + ($args -join ' '))
 exit 0
@@ -191,6 +209,34 @@ CheckRun $r ($r.Out -match '#3: SKIPPED, head not readable') 'a PR whose head ca
 Check (-not (Test-Path $staleThree)) 'a PR skipped as unreadable keeps no screenshot from an earlier head'
 CheckRun $r ($r.Out -match '#4 \(ccccccc.*SKIPPED, no CI APK') 'the PR after the bad ones is still handled'
 CheckRun $r ($r.Code -ne 0) 'a run with a problem exits non-zero'
+
+# 2b2. a head whose newest successful run skipped android-apk takes the newest run that has the APK (#2054)
+$apkDir5 = Join-Path $dir 'apk5'
+$r = Run @('-Pr', '5', '-Config', $cfgOne, '-ApkDir', $apkDir5)
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'gh run download 501 ' -and $r.Log -notmatch 'run download 502') 'a head''s APK comes from the newest run that has one, not the newest run'
+CheckRun $r ($r.Log -match "install -r .*$('d' * 40)\.apk") 'that APK is installed'
+
+# 2b3. -LatestMain: main's newest push run without an APK (a fleet-only merge) is skipped (#2054)
+$apkMain = Join-Path $dir 'apkmain'
+$r = Run @('-LatestMain', '-ApkDir', $apkMain)
+$mainApk = Join-Path $apkMain "$('f' * 40).apk"
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'gh run download 601 ' -and $r.Log -notmatch 'run download 602') '-LatestMain downloads from the newest main run that has the APK'
+CheckRun $r ((Test-Path -LiteralPath $mainApk) -and $r.Out.Trim().EndsWith($mainApk) -and $r.Out -match 'skipped 1 newer run') '-LatestMain prints the APK''s path and says it skipped a run'
+CheckRun $r ($r.Log -notmatch '(?m)^(adb|maestro) ') '-LatestMain touches no emulator'
+$r = Run @('-LatestMain', '-ApkDir', (Join-Path $dir 'apkdry'), '-DryRun')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'run 601 \(fffffff' -and [string]::IsNullOrWhiteSpace($r.Log)) '-LatestMain -DryRun names the run and downloads nothing'
+$env:FAKE_MAIN_NONE = '1'
+$r = Run @('-LatestMain', '-ApkDir', (Join-Path $dir 'apknone'))
+Remove-Item Env:FAKE_MAIN_NONE
+CheckRun $r ($r.Code -ne 0 -and $r.Out -match 'android-debug-apk' -and [string]::IsNullOrWhiteSpace($r.Log)) '-LatestMain with no APK on main refuses and downloads nothing'
+# A failed artifacts call (a 5xx, a rate limit) is not "no APK": it refuses instead of taking an older run.
+$env:FAKE_ART_FAIL = '602'
+$r = Run @('-LatestMain', '-ApkDir', (Join-Path $dir 'apkfail'))
+CheckRun $r ($r.Code -ne 0 -and $r.Out -match "run 602" -and $r.Out -match 'artifacts' -and $r.Log -notmatch 'run download') '-LatestMain refuses when the artifacts call fails, without falling back to an older run'
+$env:FAKE_ART_FAIL = '502'
+$r = Run @('-Pr', '5', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk5fail'))
+CheckRun $r ($r.Code -ne 0 -and $r.Log -notmatch 'run download') '-Pr refuses likewise when a run''s artifacts call fails'
+Remove-Item Env:FAKE_ART_FAIL
 
 # 2c. a local emulator that was already running is not killed
 $cfgLocal = Join-Path $dir 'local.json'

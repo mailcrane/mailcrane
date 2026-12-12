@@ -43,7 +43,9 @@
 #
 # A push to main that came through the merge queue builds only android-apk
 # (with its release step): the queue already ran everything else on that exact
-# commit (#752). Push runs on main are never cancelled, so every merge gets an APK.
+# commit (#752). Push runs on main are never cancelled, so every merge that
+# changes app code gets an APK; one that changes only docs or fleet files builds
+# none (#2054), and QA takes the newest main run that has one.
 #
 # The five Linux jobs together are `cargo xtask ci --strict`, split with
 # `--only` so they run side by side (#604): together they run every step (on a pull
@@ -51,8 +53,9 @@
 # A job that fails cancels the rest of the run, so ci-ok fails within minutes
 # instead of waiting for the slowest job.
 #
-# What `changes` picks, from the files a pull request or merge group changes
-# (renames count as both paths); #729 measured fleet-only PRs running every job:
+# What `changes` picks, from the files a pull request, merge group or push to
+# main changes (renames count as both paths); #729 measured fleet-only PRs
+# running every job, #2054 fleet-only pushes to main:
 #   docs only (docs/**, website/**, *.md at the top level)
 #            every job is skipped; ci-ok still runs and passes
 #   fleet (scripts/fleet/**, .claude/**, the PR and issue templates)
@@ -67,8 +70,14 @@
 # `windows` decides both Windows jobs (windows-lint and windows).
 # It fails closed: windows is skipped only when every changed file is docs,
 # fleet or android/**, and android-apk only when every file is docs or fleet.
-# Every push to main and every hand-started run checks everything, so what a
-# class leaves out (an APK build after a fixtures change) still runs there.
+# Every hand-started run and the daily scheduled run (below) check everything,
+# so what a class leaves out (a Windows build after an android/** change) still
+# runs there. A push to main compares against the previous main tip (`before`),
+# never HEAD^1, so a push of several commits counts them all. It checks
+# everything when `before` is unusable (all zeros, missing, unfetchable, or a
+# force-push) or has no successful CI push run (it failed, was cancelled or is
+# still running), so a commit whose run failed is never skipped by a later
+# docs or fleet push (#2054).
 # docs/dev-mail.md counts as code: an xtask test reads it. The Linux jobs
 # always run together: checks cross the tree (strings, licences, the release
 # guard, the core's Android-only code, the OAuth redirect), so no finer split
@@ -94,15 +103,23 @@ on:
   # Ready for GitHub's merge queue; does nothing until it is turned on.
   merge_group:
   workflow_dispatch:
+  # Every job, once a day (#2054): a docs or fleet push skips the app jobs, and nightly.yml
+  # covers only Linux and the release build, so this keeps Windows and the rest checked.
+  schedule:
+    - cron: "23 3 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   # The event too, so a hand-started run doesn't cancel main's push run.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # A push to main gets a group of its own (its SHA): in a shared group a
+  # pending run is dropped when a newer push arrives, and since each push run
+  # checks only its own commits (`before`..HEAD, #2054), the dropped merge
+  # would never be checked or get its APK.
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
   # A push to main is never cancelled, so every merge gets its APK (#752);
-  # after a queued merge that run builds only android-apk.
+  # after a queued merge that run builds only android-apk, or nothing.
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -176,6 +193,9 @@ jobs:
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          # A push's previous tip of main, and whether it was forced (#2054). GitHub sets both.
+          BEFORE: ${{ github.event.before }}
+          FORCED: ${{ github.event.forced }}
         run: |
           set -eu
           : > "$RUNNER_TEMP/changed.txt"
@@ -187,15 +207,37 @@ jobs:
               git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE"
               base="$MERGE_GROUP_BASE"
               ;;
+            # A push to main (#2054): everything since the previous tip, not HEAD^1, so a push of
+            # several commits counts them all. Without a usable previous tip, everything runs.
+            push)
+              if [ "${FORCED:-}" = true ]; then
+                echo "push: a force-push, so checking everything"
+              elif ! [[ "${BEFORE:-}" =~ ^[0-9a-f]{40}$ ]] || [[ "$BEFORE" =~ ^0+$ ]]; then
+                echo "push: no previous commit (before='${BEFORE:-}'), so checking everything"
+              elif git fetch --no-tags --depth=1 origin "$BEFORE"; then
+                # Only a previous tip whose CI run passed is a trusted base: a failed, cancelled or
+                # still running one (or a lookup that fails) means its changes weren't fully checked.
+                passed="$(gh api "repos/$REPO/actions/runs?event=push&branch=main&head_sha=$BEFORE&status=success" \
+                  --jq '[.workflow_runs[] | select(.name == "CI")] | length' || echo 0)"
+                if [ "${passed:-0}" -gt 0 ]; then
+                  base="$BEFORE"
+                else
+                  echo "push: the previous commit $BEFORE has no successful CI run, so checking everything"
+                fi
+              else
+                echo "push: the previous commit $BEFORE can't be fetched, so checking everything"
+              fi
+              ;;
           esac
-          # Pushes to main and hand-started runs check everything.
+          # Hand-started runs, and a push without a usable previous commit, check everything.
           lint=true
           linux=true
           apk=true
           windows=true
           fleet=true
           # Only for a change to a workflow file (#1201): a push to main or a hand-started run doesn't
-          # lint, so a new actionlint or runner shellcheck can never stop main's APK build.
+          # lint (reset for a push below), so a new actionlint or runner shellcheck can never stop
+          # main's APK build.
           actionlint=false
           if [ -n "$base" ]; then
             # --no-renames: a move out of android/ lists its old path too.
@@ -239,9 +281,10 @@ jobs:
             if [ "$android" = true ] || [ "$core" = true ] || [ "$other" = true ]; then
               code=true
             fi
-            # Pull requests and merge groups alike (#729): the queue builds
-            # several entries at once, each a full run. Pushes to main check
-            # everything, so anything a class leaves out still runs there.
+            # Pull requests, merge groups and pushes to main alike (#729, #2054):
+            # the queue builds several entries at once, each a full run.
+            # Hand-started runs and the daily scheduled run check everything, so anything a
+            # class leaves out still runs there.
             # Fails closed: a job is skipped only when every changed file is in
             # a class known not to need it; any other path (a new top-level file,
             # .cargo, .github/actions) runs it.
@@ -259,18 +302,24 @@ jobs:
           fi
           # A push to main that came through the merge queue (#752): the queue ran
           # the full CI on this exact commit (main moves to the group's commit),
-          # so only the APK is built, for QA and debug-latest. Any other push to
-          # main, one that didn't come through the queue, runs everything.
+          # so only the APK is built, for QA and debug-latest, and only when the
+          # push changed app code (#2054): a docs or fleet push builds nothing.
+          # Any other push to main, one that didn't come through the queue, runs
+          # what its files need, as above.
           if [ "$EVENT" = push ]; then
+            actionlint=false
             queued="$(gh api "repos/$REPO/actions/runs?event=merge_group&head_sha=$SHA&status=success" \
               --jq '[.workflow_runs[] | select(.name == "CI")] | length' || echo 0)"
             if [ "${queued:-0}" -gt 0 ]; then
-              echo "this commit passed CI in the merge queue: building the APK only"
+              if [ "$apk" = true ]; then
+                echo "this commit passed CI in the merge queue: building the APK only"
+              else
+                echo "this commit passed CI in the merge queue and changes no app code: building nothing (#2054)"
+              fi
               lint=false
               linux=false
               windows=false
               fleet=false
-              apk=true
             fi
           fi
           echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior actionlint=$actionlint"
