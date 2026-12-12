@@ -1,5 +1,9 @@
 package app.mailcrane.ui.message
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.InviteAnswer
@@ -10,6 +14,7 @@ import app.mailcrane.ui.components.UndoClock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.scopes.ActivityRetainedScoped
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /** Why an invite's answer wasn't sent (#263): each has its own words. */
@@ -180,20 +186,45 @@ class InviteViewModel
         ) {
             if (!replies.start(messageId)) return
             viewModelScope.launch {
+                var asked = false
                 try {
                     val delay = settings.undoSendSeconds.first()
                     // Before the call: the outbox's wait starts inside it, as for compose's send (#679 review).
                     val sentAt = clock.now()
-                    val outboxId = core.reply(accountId, messageId, answer, text, delay)
-                    replies.queued(messageId)
-                    if (delay > 0) replies.offer(messageId, outboxId, text, delay, sentAt)
+                    asked = true
+                    // Once asked, finished even if the screen goes: a reply the core queued still gets its Undo
+                    // (InviteReplies outlives this view model) and the card is read again (#2039 review).
+                    withContext(NonCancellable) {
+                        val outboxId = core.reply(accountId, messageId, answer, text, delay)
+                        replies.queued(messageId)
+                        if (delay > 0) replies.offer(messageId, outboxId, text, delay, sentAt)
+                    }
                 } catch (e: InviteFailure) {
                     replies.refused(messageId, inviteRefusalOf(e))
                 } catch (e: CancellationException) {
-                    // The core call may still have queued it: the next read of the card says.
-                    replies.undone(messageId)
+                    // Gone before the core was asked: nothing was queued, so the buttons are free again.
+                    if (!asked) replies.undone(messageId)
                     throw e
+                } catch (_: Exception) {
+                    // Never crash (AGENTS.md §3): anything else, such as a UniFFI internal error, is a refusal.
+                    replies.refused(messageId, InviteRefusal.OTHER)
                 }
             }
         }
     }
+
+/**
+ * Reads the shown message again when [replies] says its invite's answer changed (#263): queued or undone. [shownId]
+ * and [reread] are always the current ones, so after J/K moves to another message (a new view model in the same
+ * slot) its card is the one read again (#2039 review).
+ */
+@Composable
+internal fun RereadOnInviteChange(
+    replies: InviteReplies,
+    shownId: Long?,
+    reread: () -> Unit,
+) {
+    val id by rememberUpdatedState(shownId)
+    val onChange by rememberUpdatedState(reread)
+    LaunchedEffect(replies) { replies.changes.collect { if (it == id) onChange() } }
+}

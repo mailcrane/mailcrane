@@ -1,8 +1,10 @@
 package app.mailcrane.core
 
 import app.mailcrane.work.OutboxSender
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 /**
@@ -53,12 +55,15 @@ class UniffiInviteCore(
         delaySecs: Int,
     ): Long {
         val delay = delaySecs.coerceAtLeast(0)
-        val id = withContext(io) { replyToInvite(dbPath, messageId, answer, text, delay.toUInt()) }
-        // As compose's send: the account's loop takes it when its delay is up, and a held one also gets a job at
-        // its time, which still runs if the app has gone by then.
-        outbox?.kick(accountId)
-        if (delay > 0) outbox?.sendAt(System.currentTimeMillis() / 1_000 + delay)
-        return id
+        // Not cancellable: once the core has queued the reply, the outbox must hear of it (#2039 review).
+        return withContext(NonCancellable) {
+            val id = withContext(io) { replyToInvite(dbPath, messageId, answer, text, delay.toUInt()) }
+            // As compose's send: the account's loop takes it when its delay is up, and a held one also gets a job
+            // at its time, which still runs if the app has gone by then.
+            outbox?.kick(accountId)
+            if (delay > 0) outbox?.sendAt(System.currentTimeMillis() / 1_000 + delay)
+            id
+        }
     }
 
     override suspend fun undo(outboxId: Long): InviteUndoOutcome =
@@ -71,8 +76,10 @@ class UniffiInviteCore(
             } else {
                 InviteUndoOutcome.TOO_LATE
             }
-        } catch (_: InviteFailure) {
-            // Only Storage comes from here: the row is untouched (#2039 self-review).
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Storage, or a UniFFI internal error: the row is untouched, never a crash (#2039 review).
             InviteUndoOutcome.FAILED
         }
 }

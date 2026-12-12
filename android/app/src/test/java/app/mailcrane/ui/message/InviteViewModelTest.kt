@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.InviteAnswer
 import app.mailcrane.core.InviteCore
 import app.mailcrane.core.InviteFailure
@@ -8,6 +9,7 @@ import app.mailcrane.settings.FakeAppSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -30,7 +32,8 @@ private data class Reply(
 internal class FakeInviteCore : InviteCore {
     val replies = mutableListOf<Any>()
     val undone = mutableListOf<Long>()
-    var failure: InviteFailure? = null
+    var failure: Exception? = null
+    var undoCrash: Exception? = null
     var undoOutcome = InviteUndoOutcome.UNDONE
 
     /** When set, a reply waits for it: the answer is still being queued. */
@@ -51,6 +54,7 @@ internal class FakeInviteCore : InviteCore {
 
     override suspend fun undo(outboxId: Long): InviteUndoOutcome {
         undone += outboxId
+        undoCrash?.let { throw it }
         return undoOutcome
     }
 }
@@ -143,6 +147,29 @@ class InviteViewModelTest {
             assertEquals(listOf(42L, 42L), changed)
             assertEquals(emptyMap<Long, Boolean>(), replies.waiting.value)
             listening.cancel()
+        }
+
+    /** #2039 review: never crash (AGENTS.md §3). Any other error is a refusal, and the buttons come back. */
+    @Test
+    fun anErrorThatIsntARefusalIsOneAndFreesTheButtons() =
+        runTest {
+            core.failure = IllegalStateException("uniffi internal")
+            viewModel().answer(42, 7, InviteAnswer.ACCEPTED, "Accepted: Team sync")
+            assertEquals(InviteRefusal.OTHER, (replies.latest.value as InviteOutcome.Refused).reason)
+            assertEquals(emptyMap<Long, Boolean>(), replies.waiting.value)
+        }
+
+    /** #2039 review: the screen goes while the core queues the answer; it's still queued, with its Undo. */
+    @Test
+    fun anAnswerQueuedAsTheScreenGoesStillOffersUndo() =
+        runTest {
+            core.gate = CompletableDeferred()
+            val vm = viewModel(undoSeconds = 10)
+            vm.answer(42, 7, InviteAnswer.ACCEPTED, "Accepted: Team sync")
+            vm.viewModelScope.cancel()
+            core.gate!!.complete(Unit)
+            assertEquals(InviteOutcome.Undoable(42, 901, "Accepted: Team sync", 10, 5_000, 1), replies.latest.value)
+            assertEquals("waits for the card's read, not freed", mapOf(42L to true), replies.waiting.value)
         }
 
     @Test

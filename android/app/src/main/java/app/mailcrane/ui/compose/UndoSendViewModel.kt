@@ -109,7 +109,15 @@ class UndoSendViewModel
         ) {
             val core = invites ?: return
             viewModelScope.launch {
-                val outcome = core.undo(outboxId)
+                val outcome =
+                    try {
+                        core.undo(outboxId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Never crash (AGENTS.md §3): nothing changed, so the answer is still on its way.
+                        InviteUndoOutcome.FAILED
+                    }
                 if (outcome == InviteUndoOutcome.UNDONE) inviteReplies?.undone(messageId)
                 _results.update { it + UndoResult.Invite(accountId, outcome) }
             }

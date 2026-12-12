@@ -366,10 +366,8 @@ fun MessageScreen(
     // answer, read again once the answer is queued or undone.
     val invites: InviteViewModel = hiltViewModel()
     val inviteWaiting by invites.replies.waiting.collectAsStateWithLifecycle()
-    val inviteShownId by rememberUpdatedState(open?.message?.id)
-    LaunchedEffect(invites) {
-        invites.replies.changes.collect { if (it == inviteShownId) viewModel.reread() }
-    }
+    // J/K swaps the message (and its view model) in this same slot: the re-read goes to the one now shown.
+    RereadOnInviteChange(invites.replies, open?.message?.id) { viewModel.reread() }
     LaunchedEffect(open?.message) { open?.message?.let { invites.replies.cardRead(it.id) } }
     // Answered from the message's own account, never the screen's (#1785): without one, the card has no buttons.
     val inviteAnswering =

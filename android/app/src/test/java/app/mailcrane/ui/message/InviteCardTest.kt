@@ -3,6 +3,9 @@ package app.mailcrane.ui.message
 import android.app.Application
 import android.content.Intent
 import android.provider.CalendarContract
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -268,5 +271,20 @@ class InviteCardTest {
                 .toEpochMilli(),
             floating.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, 0),
         )
+    }
+
+    /** #2039 review: after J/K the next message's view model is the one asked to read its card again. */
+    @Test
+    fun aChangeAfterMovingToAnotherMessageRereadsTheOneNowShown() {
+        val replies = InviteReplies()
+        val reads = mutableListOf<String>()
+        var shown by mutableStateOf(1L to { reads += "first" })
+        // Each message's own reread, as MessageScreen passes its view model's: the old one must not be kept.
+        compose.setContent { RereadOnInviteChange(replies, shown.first, shown.second) }
+        compose.runOnIdle { shown = 2L to { reads += "second" } }
+        compose.runOnIdle { replies.queued(2) }
+        compose.runOnIdle { assertEquals(listOf("second"), reads) }
+        compose.runOnIdle { replies.queued(1) }
+        compose.runOnIdle { assertEquals("a message no longer shown isn't read", listOf("second"), reads) }
     }
 }

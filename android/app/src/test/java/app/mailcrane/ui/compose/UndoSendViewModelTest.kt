@@ -247,4 +247,14 @@ class UndoSendViewModelTest {
                 vm.results.value,
             )
         }
+
+    /** #2039 review: an error from the core's Undo is "failed", never a crash. */
+    @Test
+    fun anInviteUndoThatThrowsSaysItFailed() =
+        runTest {
+            val invites = FakeInviteCore().apply { undoCrash = IllegalStateException("uniffi internal") }
+            val vm = UndoSendViewModel(FakeUndoCore(waiting), invites, InviteReplies())
+            vm.undo(901, 1, inviteMessageId = 42)
+            assertEquals(listOf(UndoResult.Invite(1, InviteUndoOutcome.FAILED)), vm.results.value)
+        }
 }
