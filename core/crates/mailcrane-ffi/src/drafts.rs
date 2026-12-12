@@ -179,6 +179,7 @@ mod tests {
         ComposeDraft {
             security: Default::default(),
             priority: Default::default(),
+            request_read_receipt: false,
             account_id,
             to: vec!["Bob <bob@example.net>".into()],
             cc: vec![],
@@ -209,6 +210,19 @@ mod tests {
             get_draft(path, id).expect("read").priority,
             crate::messages::Priority::Low
         );
+    }
+
+    #[test]
+    fn a_saved_draft_keeps_its_read_receipt_request() {
+        // #264: the request is saved with the draft and comes back with it.
+        let (_dir, path, account) = setup();
+        let mut draft = compose(account, "Please confirm");
+        draft.request_read_receipt = true;
+        let id = save_draft(path.clone(), None, draft.clone()).expect("saved");
+        assert_eq!(get_draft(path.clone(), id).expect("read"), draft);
+        draft.request_read_receipt = false;
+        save_draft(path.clone(), Some(id), draft.clone()).expect("saved again");
+        assert!(!get_draft(path, id).expect("read").request_read_receipt);
     }
 
     /// #975: every compose field, byte for byte. Two attachments (one with every byte value),

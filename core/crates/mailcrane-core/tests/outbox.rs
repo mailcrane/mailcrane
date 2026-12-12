@@ -96,6 +96,7 @@ fn draft(s: &Setup, subject: &str) -> ComposeDraft {
     ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        request_read_receipt: false,
         account_id: s.account,
         to: vec!["Bob <bob@example.net>".into()],
         cc: vec![],
@@ -120,6 +121,38 @@ async fn send_due_at(s: &Setup, now: i64) -> OutboxReport {
 
 fn state(s: &Setup, id: OutboxId) -> OutboxMessage {
     s.store.get_outbox(id).expect("read").expect("there")
+}
+
+/// #264: "Request read receipt" adds one `Disposition-Notification-To`
+/// with the sender's address (RFC 8098 §2.1), and Undo send and Edit bring
+/// it back with the draft.
+#[tokio::test]
+async fn a_read_receipt_request_is_sent_once_and_comes_back_with_undo_and_edit() {
+    let s = setup(&[]).await;
+    let asking = ComposeDraft {
+        request_read_receipt: true,
+        ..draft(&s, "Please confirm")
+    };
+    let id = enqueue(&s.store, &asking, 10, NOW).expect("queued");
+    let raw = String::from_utf8(state(&s, id).raw).expect("ascii");
+    assert_eq!(raw.matches("Disposition-Notification-To:").count(), 1);
+    assert!(
+        raw.contains(&format!("Disposition-Notification-To: <{USER}>"))
+            || raw.contains(&format!("Disposition-Notification-To: {USER}")),
+        "{raw}"
+    );
+    let back = undo(&s, id).expect("in time");
+    assert!(back.request_read_receipt);
+
+    let id = enqueue(&s.store, &asking, 10, NOW).expect("queued again");
+    let edited = edit(&s.store, id, NOW).expect("edited");
+    let saved = s.store.get_draft(edited).expect("read").expect("saved");
+    assert!(saved.fields.request_read_receipt);
+
+    let plain = enqueue(&s.store, &draft(&s, "No receipt"), 10, NOW).expect("queued");
+    let raw = String::from_utf8(state(&s, plain).raw).expect("ascii");
+    assert!(!raw.contains("Disposition-Notification-To"));
+    assert!(!undo(&s, plain).expect("in time").request_read_receipt);
 }
 
 #[tokio::test]

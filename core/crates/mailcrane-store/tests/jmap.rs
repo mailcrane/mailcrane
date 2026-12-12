@@ -411,6 +411,12 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
         db.execute_batch(
             "DROP INDEX idx_messages_text_state;
              ALTER TABLE messages DROP COLUMN text_state;
+             ALTER TABLE accounts DROP COLUMN read_receipts;
+             ALTER TABLE drafts DROP COLUMN request_read_receipt;
+             ALTER TABLE outbox DROP COLUMN request_read_receipt;
+             ALTER TABLE outbox DROP COLUMN receipt;
+             ALTER TABLE outbox_deleted DROP COLUMN request_read_receipt;
+             ALTER TABLE outbox_deleted DROP COLUMN receipt;
              ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
              ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
              ALTER TABLE drafts DROP COLUMN forward_excluded;

@@ -288,8 +288,9 @@ fn plan(
                     !crate::flags::has_colour_flag(&h.details.keywords_json, l)
                 }
                 OpKind::RemoveKeyword(l) => crate::flags::header_has(h, l),
-                // Never a user action: queued by the store only (#1435).
-                OpKind::Undelete => false,
+                // Never a user action: queued by the store only (#1435), or
+                // with a read receipt (#264).
+                OpKind::Undelete | OpKind::MarkMdnSent => false,
             }
         })
         .map(|h| OpMessage {

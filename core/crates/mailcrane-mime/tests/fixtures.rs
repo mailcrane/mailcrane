@@ -978,3 +978,29 @@ fn attachment_filename_flood() -> R {
     assert_eq!(m.attachments[0].filename, None);
     Ok(())
 }
+
+#[test]
+fn read_receipt_requests() -> R {
+    // #264, RFC 8098 §2.1: one field, one address, kept as written.
+    let m = load("mdn-request.eml")?;
+    let dnt: Vec<&str> = m
+        .disposition_notification_to
+        .iter()
+        .map(|a| a.email.as_str())
+        .collect();
+    assert_eq!(dnt, ["Ann@example.org"]);
+    assert_eq!(m.return_path.as_deref(), Some("Ann@Example.ORG"));
+    // Two addresses in one field: both kept, so the app can see it is not one.
+    let two = load("mdn-request-two-addresses.eml")?;
+    assert_eq!(two.disposition_notification_to.len(), 2);
+    assert_eq!(two.return_path.as_deref(), Some("ann@example.org"));
+    // Two fields: no request at all; `<>` is no Return-Path (RFC 5321 §4.5.5).
+    let fields = load("mdn-request-two-fields.eml")?;
+    assert!(fields.disposition_notification_to.is_empty());
+    assert_eq!(fields.return_path, None);
+    // None asked.
+    let plain = load("plain-ascii.eml")?;
+    assert!(plain.disposition_notification_to.is_empty());
+    assert_eq!(plain.return_path, None);
+    Ok(())
+}

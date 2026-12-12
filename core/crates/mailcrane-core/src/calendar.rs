@@ -185,6 +185,7 @@ pub fn reply(
         forward_excluded: Vec::new(),
         rich: None,
         priority: Default::default(),
+        request_read_receipt: false,
         identity: None,
     };
     let built = build_with_calendar(
@@ -252,7 +253,7 @@ fn key(account: AccountId, invite: &Invite) -> InviteKey {
 
 /// `text` on one line, without bidi controls or other control characters,
 /// at most [`MAX_REPLY_TEXT_CHARS`] characters.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let text = mailcrane_mime::strip_bidi(text);
     let words: Vec<&str> = text.split(|c: char| c.is_control()).collect();
     words

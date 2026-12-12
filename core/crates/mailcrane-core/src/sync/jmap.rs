@@ -506,6 +506,12 @@ impl<'a> JmapSyncer<'a> {
                     keyword: label.keyword().into(),
                     on: false,
                 }),
+                // `keywords/$mdnsent` (#264; RFC 8621 §4.1.1 lists it, lower
+                // case, among the IMAP keywords JMAP carries).
+                OpKind::MarkMdnSent => Some(EmailAction::Keyword {
+                    keyword: mailcrane_store::MDN_SENT.to_ascii_lowercase(),
+                    on: true,
+                }),
                 OpKind::Unflag => Some(EmailAction::Keyword {
                     keyword: "$flagged".into(),
                     on: false,

@@ -89,6 +89,23 @@ pub struct OutgoingMessage {
     /// among the outer headers, so a signed or encrypted message carries it too. A value that
     /// isn't a well-formed `Autocrypt` field ([`is_autocrypt_field`]) is left out.
     pub autocrypt: Option<String>,
+    /// Ask for a read receipt (#264): writes `Disposition-Notification-To`
+    /// naming [`Self::from`]'s address (RFC 8098 §2.1). Never written on a
+    /// read receipt itself ([`Self::report`]).
+    pub request_read_receipt: bool,
+    /// Make this a read receipt (#264): the body is `multipart/report` with
+    /// [`Self::body_text`] as its text and the report after it (RFC 8098
+    /// §3, RFC 6522). [`Self::rich`] and [`Self::calendar`] are not written.
+    pub report: Option<DispositionReport>,
+}
+
+/// The `message/disposition-notification` part of a read receipt (RFC 8098
+/// §3.2): the user displayed the message and chose to send the receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DispositionReport {
+    /// The Message-ID of the message read, without angle brackets. Written
+    /// as `Original-Message-ID` (§3.2.5) if it is a valid id.
+    pub original_message_id: Option<String>,
 }
 
 /// Whether `field` is one well-formed `Autocrypt` header field to write as it is: the name, then
@@ -490,6 +507,15 @@ fn build_parts_with(
         }
         crate::Priority::Normal => {}
     }
+    // RFC 8098 §2.1; a receipt never asks for a receipt (§3). From is a valid
+    // addr-spec (check_addresses), so it holds no CR, LF or NUL.
+    if draft.request_read_receipt && draft.report.is_none() {
+        header(
+            &mut out,
+            "Disposition-Notification-To",
+            &[format!("<{}>", draft.from.email)],
+        );
+    }
     if let Some(field) = draft.autocrypt.as_deref().filter(|f| is_autocrypt_field(f)) {
         out.extend_from_slice(field.as_bytes());
     }
@@ -599,11 +625,68 @@ fn param(name: &str, value: &str) -> String {
     format!("{name}*=UTF-8''{encoded}")
 }
 
+/// A read receipt's body (RFC 8098 §3, RFC 6522 §3): `multipart/report`
+/// of the human-readable text, then the `message/disposition-notification`
+/// part. The report is 7-bit ASCII: From, its `rfc822` Final-Recipient
+/// (§3.2.4), is an ASCII addr-spec ([`check_addresses`]), and the
+/// Message-ID is checked by [`is_msg_id`].
+fn write_report(
+    out: &mut Vec<u8>,
+    draft: &OutgoingMessage,
+    report: &DispositionReport,
+    id: &str,
+    encoding: BodyEncoding,
+) {
+    let boundary = format!("=_mcr_{id}");
+    header(
+        out,
+        "Content-Type",
+        &[
+            "multipart/report;".to_owned(),
+            "report-type=disposition-notification;".to_owned(),
+            format!("boundary=\"{boundary}\""),
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    write_text(out, "plain", &draft.body_text, encoding);
+    out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    header(
+        out,
+        "Content-Type",
+        &["message/disposition-notification".to_owned()],
+    );
+    out.extend_from_slice(b"\r\n");
+    // §3.2.1, §3.2.4, §3.2.5 and §3.2.6: sent because the user chose to,
+    // after the message was displayed.
+    let mut fields = vec![
+        "Reporting-UA: Mailcrane".to_owned(),
+        format!("Final-Recipient: rfc822;{}", draft.from.email),
+    ];
+    if let Some(original) = report
+        .original_message_id
+        .as_deref()
+        .filter(|i| is_msg_id(i))
+    {
+        fields.push(format!("Original-Message-ID: <{original}>"));
+    }
+    fields.push("Disposition: manual-action/MDN-sent-manually; displayed".to_owned());
+    for field in fields {
+        out.extend_from_slice(field.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+}
+
 /// The message body: plain text, or with [`OutgoingMessage::rich`] a
 /// `multipart/alternative` of the plain text and then the HTML (RFC 2046
 /// §5.1.4: the preferred, richer version last). An
 /// [`OutgoingMessage::calendar`] goes last of all (RFC 6047 §2.4).
 fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str, encoding: BodyEncoding) {
+    if let Some(report) = &draft.report {
+        write_report(out, draft, report, id, encoding);
+        return;
+    }
     if draft.rich.is_none() && draft.calendar.is_none() {
         write_text(out, "plain", &draft.body_text, encoding);
         return;

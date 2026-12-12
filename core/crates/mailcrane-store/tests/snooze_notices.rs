@@ -731,6 +731,12 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
         db.execute_batch(
             "DROP INDEX idx_messages_text_state;
              ALTER TABLE messages DROP COLUMN text_state;
+             ALTER TABLE accounts DROP COLUMN read_receipts;
+             ALTER TABLE drafts DROP COLUMN request_read_receipt;
+             ALTER TABLE outbox DROP COLUMN request_read_receipt;
+             ALTER TABLE outbox DROP COLUMN receipt;
+             ALTER TABLE outbox_deleted DROP COLUMN request_read_receipt;
+             ALTER TABLE outbox_deleted DROP COLUMN receipt;
              ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
              ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
              ALTER TABLE drafts DROP COLUMN forward_excluded;
@@ -1052,6 +1058,12 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
          ALTER TABLE accounts DROP COLUMN jmap_bearer;
          DROP INDEX idx_messages_text_state;
          ALTER TABLE messages DROP COLUMN text_state;
+         ALTER TABLE accounts DROP COLUMN read_receipts;
+         ALTER TABLE drafts DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox DROP COLUMN receipt;
+         ALTER TABLE outbox_deleted DROP COLUMN request_read_receipt;
+         ALTER TABLE outbox_deleted DROP COLUMN receipt;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_at;
          ALTER TABLE accounts DROP COLUMN schedule_recheck_failures;
          ALTER TABLE drafts DROP COLUMN forward_excluded;

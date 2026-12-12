@@ -269,6 +269,8 @@ fn draft_for(
     ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        // A reply or forward never inherits the request (#264).
+        request_read_receipt: false,
         account_id,
         to,
         cc,

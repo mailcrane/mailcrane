@@ -42,7 +42,8 @@ pub use bidi::{
 pub use build::{
     build_message, build_parts, format_date, is_autocrypt_field, new_message_id,
     pgp_encrypted_message, pgp_signed_message, AddressField, BuildError, CalendarPart,
-    MessageParts, OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
+    DispositionReport, MessageParts, OutgoingAttachment, OutgoingMessage, TransferEncoding,
+    MAX_ATTACHMENT_BYTES,
 };
 pub use filename::is_invisible;
 pub use filename::safe_filename;
@@ -289,6 +290,8 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             raw_header("Importance").as_deref(),
             raw_header("Priority").as_deref(),
         ),
+        disposition_notification_to: disposition_notification_to(hdrs.iter()),
+        return_path: raw_header("Return-Path").and_then(|v| one_address(&v)),
         trace: hdrs
             .iter()
             .filter_map(|h| {
@@ -678,6 +681,35 @@ pub fn delivered_to(raw: &[u8]) -> Result<Vec<String>, MimeError> {
         .collect();
     out.reverse();
     Ok(out)
+}
+
+/// The addresses of `Disposition-Notification-To` (RFC 8098 §2.1): empty
+/// when there is none, more than one such field, or an address in it that
+/// isn't valid. RFC 8098 §2.1 lets a client that can't tell which address is
+/// meant send no receipt, so a doubtful field asks for none.
+fn disposition_notification_to<'x>(
+    hdrs: impl Iterator<Item = mail_parser::Header<'x>>,
+) -> Vec<Address> {
+    let mut fields = hdrs.filter(|h| {
+        h.name()
+            .as_str()
+            .eq_ignore_ascii_case("Disposition-Notification-To")
+    });
+    let (Some(field), None) = (fields.next(), fields.next()) else {
+        return Vec::new();
+    };
+    headers::raw_value(field.raw_value())
+        .and_then(|v| parse_address_list(&v).ok())
+        .unwrap_or_default()
+}
+
+/// The one address in a `Return-Path` value such as `<ann@example.org>`
+/// (RFC 5322 §3.6.7); `None` for `<>` (RFC 5321 §4.5.5) or anything else.
+fn one_address(value: &str) -> Option<String> {
+    match parse_address_list(value).ok()?.as_slice() {
+        [one] => Some(one.email.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

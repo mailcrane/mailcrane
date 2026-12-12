@@ -103,6 +103,7 @@ async fn send_one_message(s: &Setup) -> mailcrane_store::OutboxId {
     let draft = ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        request_read_receipt: false,
         account_id: s.account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -520,6 +521,7 @@ async fn a_held_message_reaches_sent_only_at_its_time() {
     let draft = ComposeDraft {
         security: Default::default(),
         priority: Default::default(),
+        request_read_receipt: false,
         account_id: s.account,
         to: vec!["bob@example.net".into()],
         cc: vec![],

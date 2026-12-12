@@ -75,6 +75,7 @@ mod compose {
         ComposeDraft {
             security: Default::default(),
             priority: Default::default(),
+            request_read_receipt: false,
             account_id: account,
             to: vec!["Bob Example <bob@example.net>".into()],
             cc: vec!["\"Example, Carol\" <carol@example.com>".into()],
