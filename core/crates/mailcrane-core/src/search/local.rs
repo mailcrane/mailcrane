@@ -29,6 +29,18 @@ pub fn fts_expression(q: &SearchQuery) -> Option<String> {
         }
     }
     parts.extend(q.phrases.iter().filter_map(|p| quoted(p)));
+    parts.extend(header_parts(q));
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// The `from:`, `to:` and `subject:` terms of `q` as FTS5 column filters:
+/// the part of [`fts_expression`] that only the headers can match.
+fn header_parts(q: &SearchQuery) -> Vec<String> {
+    let mut parts = Vec::new();
     for (column, values) in [
         ("from_text", &q.from),
         ("to_text", &q.to),
@@ -41,11 +53,7 @@ pub fn fts_expression(q: &SearchQuery) -> Option<String> {
                 .map(|t| format!("{column} : {t}")),
         );
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" "))
-    }
+    parts
 }
 
 /// Searches the stored messages of `account` (or of one `folder`), newest
@@ -84,7 +92,13 @@ pub fn unsearched_count(
     if !q.words.iter().chain(&q.phrases).any(|t| quoted(t).is_some()) {
         return Ok(0);
     }
-    store.count_unsearched_text(&filter(account, folder, q, 0))
+    // The headers of every message are indexed, so `from:`, `to:` and
+    // `subject:` narrow the count; the words and phrases can't.
+    let headers = header_parts(q);
+    store.count_unsearched_text(&SearchFilter {
+        fts: (!headers.is_empty()).then(|| headers.join(" ")),
+        ..filter(account, folder, q, 0)
+    })
 }
 
 fn search(

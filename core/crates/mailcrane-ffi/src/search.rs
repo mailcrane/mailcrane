@@ -581,6 +581,12 @@ mod tests {
         assert_eq!(expected, 1);
         assert_eq!(count(None, None, "account:ben lunch"), expected);
         assert_eq!(store_count(None, None, None, Some("ben")), expected);
+        // `from:`, `to:` and `subject:` narrow it, as they narrow the
+        // search: the headers of every message are indexed.
+        assert_eq!(count(Some(ann), None, "from:bob subject:hello lunch"), 4);
+        assert_eq!(count(Some(ann), None, "from:carol lunch"), 0);
+        assert_eq!(count(Some(ann), None, "subject:invoice lunch"), 0);
+        assert_eq!(count(Some(ann), None, "to:ann lunch"), 0);
         // No text term: the text plays no part, so nothing is unsearched.
         for query in ["", "from:bob", "is:unread", "in:work", "subject:hello", "-- !!"] {
             assert_eq!(count(Some(ann), None, query), 0, "{query}");

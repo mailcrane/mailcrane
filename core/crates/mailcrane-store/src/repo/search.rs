@@ -119,13 +119,27 @@ impl Store {
     /// How many messages [`Store::search_messages`] would search with
     /// `filter` without their text (#2052): no body downloaded and no text
     /// indexed ([`TextState::NotSearched`]), of accounts with a server. Every
-    /// field of `filter` but `fts` and `limit` narrows the count as it
-    /// narrows a search. A message stored in several of the searched folders
+    /// field of `filter` but `limit` narrows the count as it narrows a
+    /// search. `fts` should hold only terms on the header columns
+    /// (`from_text`, `to_text`, `subject`), which every message has indexed:
+    /// a word that could be in the body would leave out the very messages
+    /// counted here. A message stored in several of the searched folders
     /// counts once, as a search lists it once, and not at all when the text
     /// of one of its copies there is searched.
     pub fn count_unsearched_text(&self, filter: &SearchFilter) -> Result<u64, StoreError> {
         let mut args: Vec<Value> = Vec::new();
         let conditions = conditions(filter, &mut args);
+        // Copies share their headers, so the match narrows `m` alone.
+        let matched = match &filter.fts {
+            Some(fts) => {
+                args.push(Value::Text(fts.clone()));
+                format!(
+                    " AND m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{})",
+                    args.len()
+                )
+            }
+            None => String::new(),
+        };
         // A copy is a row of the same account with the same Message-ID, date
         // and size, as `one_copy_each` groups them. Of a message's unsearched
         // copies, the one with the lowest id is counted.
@@ -133,7 +147,7 @@ impl Store {
             "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id \
              JOIN accounts a ON a.id = f.account_id \
              WHERE m.body_state = 'none' AND m.text_state = 0 AND a.local_only = 0 \
-             AND m.hidden = 0 AND m.deleted = 0{outer} \
+             AND m.hidden = 0 AND m.deleted = 0{outer}{matched} \
              AND NOT EXISTS (SELECT 1 FROM messages c JOIN folders cf ON cf.id = c.folder_id \
                WHERE m.message_id_header IS NOT NULL \
                AND c.message_id_header = m.message_id_header AND cf.account_id = f.account_id \

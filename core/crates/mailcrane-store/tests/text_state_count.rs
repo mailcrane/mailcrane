@@ -297,6 +297,7 @@ fn text_state_count_is_narrowed_as_a_search_is() -> R {
     let mut seen = header(f.inbox, 2);
     seen.flags.seen = true;
     seen.date = 200;
+    seen.subject = "Lunch".into();
     f.store.upsert_message_header(&seen)?;
     let count = |filter: SearchFilter| f.store.count_unsearched_text(&filter);
     assert_eq!(
@@ -336,11 +337,26 @@ fn text_state_count_is_narrowed_as_a_search_is() -> R {
         })?,
         0
     );
-    // The text and the limit don't narrow the count.
+    // A header term narrows the count (#2052 review): every message's
+    // headers are indexed. The limit doesn't.
     assert_eq!(
         count(SearchFilter {
-            fts: Some("\"absent\"".into()),
+            fts: Some("subject : \"lunch\"".into()),
             limit: 1,
+            ..scope(None)
+        })?,
+        1
+    );
+    assert_eq!(
+        count(SearchFilter {
+            fts: Some("from_text : \"bob\" subject : \"absent\"".into()),
+            ..scope(None)
+        })?,
+        0
+    );
+    assert_eq!(
+        count(SearchFilter {
+            fts: Some("from_text : \"bob\"".into()),
             ..scope(None)
         })?,
         2
