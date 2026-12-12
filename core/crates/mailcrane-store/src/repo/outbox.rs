@@ -1093,6 +1093,30 @@ impl Store {
         Ok(())
     }
 
+    /// The server accepted message `id` at `at` (#1996): marks it sent as
+    /// [`Self::outbox_sent`] does, in one write, with its Sent copy at
+    /// `copy` (`Pending`: due at once; a JMAP server's filing, `Saved` or
+    /// `Skipped`, needs no upload). Only while it is `sending`, or queued
+    /// again by a recovery that ran meanwhile: a row deleted, or recorded
+    /// sent or failed by then, is left as it is, never brought back.
+    /// Returns whether it was changed.
+    pub fn outbox_sent_as(
+        &self,
+        id: OutboxId,
+        rejected: &[String],
+        at: i64,
+        copy: SentCopy,
+    ) -> Result<bool, StoreError> {
+        let copy_at = if copy == SentCopy::Pending { at } else { 0 };
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = 'sent', rejected = ?2, sent_at = ?3, last_error = NULL, \
+             sent_copy = ?4, copy_next_attempt_at = ?5 \
+             WHERE id = ?1 AND state IN ('sending', 'queued')",
+            params![id.0, lines(rejected), at, copy.as_str(), copy_at],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Start-up recovery found message `id` in the Sent folder: marks it
     /// sent as [`Self::outbox_sent`] does, with no refused recipients, but
     /// only while it is still `sending` (#1947 review): a send that

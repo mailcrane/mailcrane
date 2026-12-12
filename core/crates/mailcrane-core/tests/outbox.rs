@@ -2743,3 +2743,105 @@ async fn copy_at_gone_once_a_held_message_is_deleted() {
     assert!(undo_delete(&s.store, id, NOW + 20).expect("undo"));
     assert_eq!(copy_at(NOW + 20), Some(NOW + 3_600));
 }
+
+/// #1996: makes the write that records a device send the server accepted
+/// fail `times` times, from a second connection. Each failure uses up one
+/// row of `fail_sent`, so the test knows how many tries failed.
+fn fail_sent_writes(dir: &tempfile::TempDir, times: usize) {
+    let db = rusqlite::Connection::open(dir.path().join("m.db")).expect("db");
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fail_sent (n INTEGER);
+         CREATE TRIGGER IF NOT EXISTS fail_sent_write BEFORE UPDATE ON outbox
+         WHEN NEW.state = 'sent' AND OLD.state != 'sent' AND EXISTS (SELECT 1 FROM fail_sent)
+         BEGIN
+           DELETE FROM fail_sent WHERE rowid = (SELECT min(rowid) FROM fail_sent);
+           SELECT RAISE(FAIL, 'test');
+         END;",
+    )
+    .expect("trigger");
+    for _ in 0..times {
+        db.execute("INSERT INTO fail_sent (n) VALUES (1)", [])
+            .expect("armed");
+    }
+}
+
+fn sent_failures_left(dir: &tempfile::TempDir) -> i64 {
+    rusqlite::Connection::open(dir.path().join("m.db"))
+        .expect("db")
+        .query_row("SELECT count(*) FROM fail_sent", [], |r| r.get(0))
+        .expect("count")
+}
+
+/// A file-backed setup whose server refuses carol, the Bcc recipient.
+async fn refusing_carol_in_file(dir: &tempfile::TempDir) -> Setup {
+    setup_with(
+        &[Fault::RejectRecipient("carol@example.com".into())],
+        file_store(dir),
+    )
+    .await
+}
+
+/// #1996: the server accepted the message and the first write recording
+/// it failed: tried again, it lands, once, with the refused recipient
+/// kept. Before the fix the error left it `sending`, and the next recovery
+/// queued it again (not found in a Sent folder the server doesn't file
+/// in), so it went out twice.
+#[tokio::test]
+async fn a_send_whose_record_fails_once_is_recorded_on_the_next_try() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = refusing_carol_in_file(&dir).await;
+    let id = enqueue(&s.store, &draft(&s, "Once"), 0, NOW).expect("queued");
+    fail_sent_writes(&dir, 1);
+    let report = send_due(&s.store, &s.secrets, s.account, &options(&s), NOW).await;
+    assert_eq!(sent_failures_left(&dir), 0, "the first try failed");
+    let report = report.expect("recorded on the second try");
+    assert_eq!((report.sent, report.remaining), (1, 0));
+    let m = state(&s, id);
+    assert_eq!((m.state, m.sent_at), (OutboxState::Sent, Some(NOW)));
+    assert_eq!(m.rejected, ["carol@example.com"]);
+    assert_eq!(m.sent_copy, SentCopy::Pending, "its copy is due");
+    assert_eq!(s.smtp.sent().await.len(), 1, "sent once");
+}
+
+/// #1996: the second try fails too, the third lands.
+#[tokio::test]
+async fn a_send_whose_record_fails_twice_is_recorded_on_the_third_try() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = refusing_carol_in_file(&dir).await;
+    let id = enqueue(&s.store, &draft(&s, "Twice"), 0, NOW).expect("queued");
+    fail_sent_writes(&dir, 2);
+    let report = send_due(&s.store, &s.secrets, s.account, &options(&s), NOW).await;
+    assert_eq!(sent_failures_left(&dir), 0);
+    assert_eq!(report.expect("recorded").sent, 1);
+    assert_eq!(state(&s, id).state, OutboxState::Sent);
+    assert_eq!(s.smtp.sent().await.len(), 1);
+}
+
+/// #1996: a send recorded once isn't recorded again (a later try finds it
+/// sent and writes nothing), and a deleted message isn't brought back.
+#[tokio::test]
+async fn record_sent_writes_once_and_never_brings_a_message_back() {
+    let dir = tempfile::tempdir().expect("dir");
+    let s = setup_with(&[], file_store(&dir)).await;
+    let id = enqueue(&s.store, &draft(&s, "Once"), 0, NOW).expect("queued");
+    let sent = AcceptedSend {
+        id,
+        rejected: vec![],
+        filed_in_sent: false,
+        at: NOW,
+    };
+    assert!(s.store.claim_outbox(id).expect("store"));
+    assert!(record_sent(&s.store, &sent).expect("store"));
+    let later = AcceptedSend {
+        at: NOW + 60,
+        ..sent.clone()
+    };
+    assert!(!record_sent(&s.store, &later).expect("store"));
+    let m = s.store.get_outbox(id).unwrap().unwrap();
+    assert_eq!(m.sent_at, Some(NOW), "kept from the first record");
+    let gone = AcceptedSend {
+        id: OutboxId(9999),
+        ..sent
+    };
+    assert!(!record_sent(&s.store, &gone).expect("store"));
+}

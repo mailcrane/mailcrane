@@ -408,17 +408,30 @@ async fn record_held_retrying(
     rejected: &[String],
     at: i64,
 ) -> Result<bool, StoreError> {
+    retrying("a held message", || {
+        record_held(store, message, rejected, at)
+    })
+    .await
+}
+
+/// Runs `write` once, then again after each of [`RECORD_PAUSES`] while it
+/// fails (#1978, #1996), and returns its last result. `what` names the
+/// record in the log, never a stored value.
+pub(crate) async fn retrying<T>(
+    what: &str,
+    mut write: impl FnMut() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let mut pauses = RECORD_PAUSES.iter();
     loop {
-        match record_held(store, message, rejected, at) {
+        match write() {
             Err(error) => match pauses.next() {
                 Some(pause) => {
-                    tracing::info!("recording a held message failed: trying again");
+                    tracing::info!("recording {what} failed: trying again");
                     tokio::time::sleep(*pause).await;
                 }
                 None => return Err(error),
             },
-            recorded => return recorded,
+            done => return done,
         }
     }
 }
