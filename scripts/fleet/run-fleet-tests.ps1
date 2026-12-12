@@ -17,9 +17,14 @@ not run and counted as failed. So even several hangs end the run itself, with it
 GitHub's job timeout kills it with neither. Before this, a hang ran to the job's timeout, GitHub kept no
 log, and nobody could tell which test hung (#1122's ejection on 30 Nov).
 
--Shard and -Shards split the tests between parallel jobs (#1351): with -Shards 2, shard 1 runs the 1st, 3rd,
-5th... test in name order and shard 2 the 2nd, 4th... So each fleet job has its own deadline for about half
-the tests, and a slow runner no longer fails a run whose tests all pass (the suite took 695 s of its 780).
+-Shard and -Shards split the tests between parallel jobs (#1351, #2040), by measured time: test-times.json
+(in -Dir, or -TimesFile) gives each file's seconds, and the files are dealt longest first, each to the shard
+with the least planned time so far (the lowest shard number on a tie). A file without a usable entry weighs
+-DefaultSeconds (60), so a new test is never assumed free; an entry for a file that isn't there is ignored; a
+missing or malformed times file gives a ::warning and every file the same weight. The split is the same on
+every runner. A shard runs its files in name order. Each file's own elapsed seconds are printed after its
+output ("-- <name> <n> s"), so the times file can be refreshed from any run's log. -PlanOnly prints every
+shard's planned size and files, runs nothing and exits 0.
 
 Exit code: 0 when every test passed, 1 when any failed, timed out or didn't run (or none was found), with
 the final "::error title=Fleet script tests::failed: <names>" line.
@@ -30,7 +35,11 @@ Runs every fleet test with the 5-minute limit and the 13-minute deadline.
 
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1 -Shard 2 -Shards 2
-Runs the second half of the tests (every other one in name order, starting with the 2nd).
+Runs the second of two shards of the tests, split by the times in test-times.json.
+
+.EXAMPLE
+scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 3
+Prints each shard's planned seconds and files.
 #>
 [CmdletBinding()]
 param(
@@ -39,7 +48,12 @@ param(
     [int] $TimeoutSeconds = 300,
     [int] $DeadlineSeconds = 780,
     [int] $Shard = 1,
-    [int] $Shards = 1
+    [int] $Shards = 1,
+    # Measured seconds per file; default <Dir>/test-times.json.
+    [string] $TimesFile = '',
+    # The weight of a file with no usable entry in the times file.
+    [int] $DefaultSeconds = 60,
+    [switch] $PlanOnly
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = $PSScriptRoot }
@@ -59,9 +73,48 @@ if ($all.Count -eq 0) {
     Write-Host "::error title=Fleet script tests::no fleet test scripts found in $Dir"
     exit 1
 }
-# Every other one by name (the invariant culture's order, the same on every runner), so each shard gets a share
-# of every part of the alphabet.
-$tests = @(for ($i = $Shard - 1; $i -lt $all.Count; $i += $Shards) { $all[$i] })
+# Split by measured time (#2040). Weights: seconds from the times file; anything that isn't a positive number
+# (0, negative, a string, null, no entry) weighs -DefaultSeconds. A missing or unreadable file gives every file
+# that weight, with a warning.
+if (-not $TimesFile) { $TimesFile = Join-Path $Dir 'test-times.json' }
+$times = @{}
+try {
+    if (-not (Test-Path -LiteralPath $TimesFile -PathType Leaf)) { throw 'it does not exist' }
+    $json = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $TimesFile -Raw -Encoding UTF8)
+    if ($null -eq $json -or $json -is [array] -or $json -isnot [Management.Automation.PSCustomObject]) { throw 'it is not a JSON object' }
+    foreach ($prop in $json.PSObject.Properties) {
+        $v = $prop.Value
+        if (($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and $v -gt 0 -and -not [double]::IsInfinity([double]$v)) {
+            $times[$prop.Name] = [double]$v
+        }
+    }
+} catch {
+    $times = @{}
+    Write-Host "::warning title=Fleet script tests::can't use $TimesFile ($($_.Exception.Message)): every test weighs the same $DefaultSeconds s"
+}
+$weight = @{}
+foreach ($f in $all) { $weight[$f.Name] = if ($times.ContainsKey($f.Name)) { $times[$f.Name] } else { [double]$DefaultSeconds } }
+# Longest first, ties by name in the invariant culture; each to the shard with the least so far (lowest on a tie).
+$order = @($all | Sort-Object @{ Expression = { $weight[$_.Name] }; Descending = $true }, @{ Expression = { $_.Name } } -Culture '')
+$load = New-Object 'double[]' $Shards
+$count = New-Object 'int[]' $Shards
+$shardOf = @{}
+foreach ($f in $order) {
+    $best = 0
+    for ($i = 1; $i -lt $Shards; $i++) { if ($load[$i] -lt $load[$best]) { $best = $i } }
+    $shardOf[$f.Name] = $best + 1
+    $load[$best] += $weight[$f.Name]
+    $count[$best]++
+}
+for ($i = 0; $i -lt $Shards; $i++) {
+    Write-Host "shard $($i + 1) of ${Shards}: $($count[$i]) files, about $([math]::Round($load[$i])) s by the times file"
+}
+if ($PlanOnly) {
+    foreach ($f in $all) { Write-Host "plan: shard $($shardOf[$f.Name]) $($f.Name) $([math]::Round($weight[$f.Name])) s" }
+    exit 0
+}
+# In name order (the invariant culture's, the same on every runner).
+$tests = @($all | Where-Object { $shardOf[$_.Name] -eq $Shard })
 if ($tests.Count -eq 0) {
     # More shards than tests: a shard that ran nothing must not pass either.
     Write-Host "::error title=Fleet script tests::shard $Shard of $Shards has no tests ($($all.Count) in $Dir)"
@@ -244,6 +297,7 @@ $clock = [Diagnostics.Stopwatch]::StartNew()
 $failed = @()
 foreach ($t in $tests) {
     Write-Host "== $($t.Name)"
+    $watch = $null
     $left = [int]($DeadlineSeconds - $clock.Elapsed.TotalSeconds)
     if ($left -lt 5) {
         Write-Host "::error title=Fleet script tests::$($t.Name) didn't run: the run's $DeadlineSeconds s deadline was reached"
@@ -317,6 +371,7 @@ foreach ($t in $tests) {
         Write-Host "::error title=Fleet script tests::$($t.Name) couldn't be run: $($_.Exception.Message)"
         $failed += $t.Name
     } finally {
+        if ($watch) { Write-Host "-- $($t.Name) $([math]::Round($watch.Elapsed.TotalSeconds)) s" }
         if ($p) { $p.Dispose() }
         if ($output) { $output.Stream.Dispose() }
         Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue

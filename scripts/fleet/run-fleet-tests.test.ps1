@@ -27,10 +27,10 @@ function New-Fakes([string] $Name, [hashtable] $Files) {
     foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $d $k), $Files[$k], $utf8) }
     return $d
 }
-function Invoke-Runner([string] $Dir, [int] $Timeout, [int] $Deadline = 780, [int] $Shard = 1, [int] $Shards = 1) {
+function Invoke-Runner([string] $Dir, [int] $Timeout, [int] $Deadline = 780, [int] $Shard = 1, [int] $Shards = 1, [string[]] $Extra = @()) {
     $ErrorActionPreference = 'Continue'
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -TimeoutSeconds $Timeout -DeadlineSeconds $Deadline -Shard $Shard -Shards $Shards 2>&1 | ForEach-Object { "$_" }
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -TimeoutSeconds $Timeout -DeadlineSeconds $Deadline -Shard $Shard -Shards $Shards @Extra 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
     [pscustomobject]@{ Code = $code; Out = ($out -join "`n"); Seconds = $clock.Elapsed.TotalSeconds }
 }
@@ -44,8 +44,10 @@ try {
     $r = Invoke-Runner $d 20
     Check ($r.Code -eq 0 -and $r.Out -match '== a-pass.test.ps1' -and $r.Out -match '2 fleet test scripts passed') "passing tests pass, and only matching names run (exit $($r.Code)):`n$($r.Out)"
     Check ($r.Out -match '(?s)a step 1.*a warns.*a step 2') "stdout and stderr come out in the order written:`n$($r.Out)"
-    Check ($r.Out -match "a warns?
-?
+    Check ($r.Out -match "a warns
+?
+
+?
 a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
 
     # A failure and a hang (which starts a child process): the hang and its child are ended at the limit, it's
@@ -122,25 +124,69 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $r = Invoke-Runner $d 20
     Check ($r.Code -eq 1 -and $r.Out -match 'no fleet test scripts found') "an empty folder fails (exit $($r.Code)):`n$($r.Out)"
 
-    # Shards (#1351): every other test by name, each test in exactly one shard, and a failure only in its own.
-    $d = New-Fakes 'shards' @{
+    # Shards (#1351, #2040): split by measured time, longest first, each file in exactly one shard and a failure
+    # only in its own. The expected lists are worked out by hand: weights a 10, b 9, c 8, d 3, e 2, f 1.
+    # Two shards: a->1 (10), b->2 (9), c->2 (17), d->1 (13), e->1 (15), f->1 (16): {a,d,e,f} and {b,c}.
+    # Three: a->1, b->2, c->3 (8), d->3 (11), e->2 (11), f->1 (11): {a,f}, {b,e}, {c,d}.
+    $fakes = @{}
+    foreach ($n in 'a', 'b', 'c', 'd', 'e', 'f') { $fakes["$n.test.ps1"] = "Write-Host 'ran $n'`nexit $(if ($n -eq 'c') { 1 } else { 0 })`n" }
+    $fakes['times.json'] = '{ "a.test.ps1": 10, "b.test.ps1": 9, "c.test.ps1": 8, "d.test.ps1": 3, "e.test.ps1": 2, "f.test.ps1": 1, "gone.test.ps1": 500 }'
+    $d = New-Fakes 'shards' $fakes
+    $times = Join-Path $d 'times.json'
+    Move-Item -LiteralPath $times (Join-Path $d 'test-times.json')
+    $ran = { param($r) @([regex]::Matches($r.Out, '(?m)^ran (\w+)') | ForEach-Object { $_.Groups[1].Value }) -join ',' }
+    $s2 = 1..2 | ForEach-Object { Invoke-Runner $d 20 -Shard $_ -Shards 2 }
+    Check ((& $ran $s2[0]) -ceq 'a,d,e,f' -and (& $ran $s2[1]) -ceq 'b,c') "two shards run the hand-worked lists (1: $(& $ran $s2[0]); 2: $(& $ran $s2[1]))"
+    Check ($s2[0].Out -match 'shard 1 of 2: 4 files, about 16 s by the times file' -and $s2[0].Out -match 'shard 2 of 2: 2 files, about 17 s by the times file') "the log prints every shard's planned size:`n$($s2[0].Out)"
+    Check ($s2[0].Out -match '(?m)^-- a\.test\.ps1 \d+ s$') "each file's elapsed seconds are printed:`n$($s2[0].Out)"
+    Check ($s2[0].Code -eq 0 -and $s2[0].Out -match '4 fleet test scripts passed \(shard 1 of 2, 6 in all\)') "a shard passes and says which it was (exit $($s2[0].Code)):`n$($s2[0].Out)"
+    Check ($s2[1].Code -eq 1 -and $s2[1].Out -match 'failed: c\.test\.ps1') "a failing test fails its own shard only (exit $($s2[1].Code)):`n$($s2[1].Out)"
+    $s3 = 1..3 | ForEach-Object { Invoke-Runner $d 20 -Shard $_ -Shards 3 }
+    Check ((& $ran $s3[0]) -ceq 'a,f' -and (& $ran $s3[1]) -ceq 'b,e' -and (& $ran $s3[2]) -ceq 'c,d') "three shards run the hand-worked lists (1: $(& $ran $s3[0]); 2: $(& $ran $s3[1]); 3: $(& $ran $s3[2]))"
+    $r = Invoke-Runner $d 20 -Shard 1 -Shards 2 -Extra '-PlanOnly'
+    Check ($r.Code -eq 0 -and $r.Out -notmatch 'ran ' -and $r.Out -match 'plan: shard 2 c\.test\.ps1 8 s') "-PlanOnly prints the split and runs nothing (exit $($r.Code)):`n$($r.Out)"
+    $r = Invoke-Runner $d 20 -Shard 1 -Shards 1
+    Check ((& $ran $r) -ceq 'a,b,c,d,e,f') "one shard runs everything in name order ($(& $ran $r))"
+    $r = Invoke-Runner $d 20 -Shard 4 -Shards 3
+    Check ($r.Code -eq 1 -and $r.Out -match "-Shard 4 of -Shards 3 isn't a shard") "a shard past the count is refused (exit $($r.Code)):`n$($r.Out)"
+    $r = Invoke-Runner $d 20 -Shard 7 -Shards 7
+    Check ($r.Code -eq 1 -and $r.Out -match 'shard 7 of 7 has no tests') "an empty shard fails rather than passing (exit $($r.Code)):`n$($r.Out)"
+
+    # A new file with no entry weighs -DefaultSeconds (60 here: first, ahead of a's 10); weights of 0, "x", null
+    # and negative weigh the default too (all four land after n, in name order); a stale entry is ignored.
+    $d = New-Fakes 'default' @{
+        'n.test.ps1' = "Write-Host 'ran n'`nexit 0`n"
+        'z.test.ps1' = "Write-Host 'ran z'`nexit 0`n"
         'a.test.ps1' = "Write-Host 'ran a'`nexit 0`n"
         'b.test.ps1' = "Write-Host 'ran b'`nexit 0`n"
-        'test-c.ps1' = "Write-Host 'ran c'`nexit 1`n"
-        'd.test.ps1' = "Write-Host 'ran d'`nexit 0`n"
-        'E.test.ps1' = "Write-Host 'ran E'`nexit 0`n"
+        'c.test.ps1' = "Write-Host 'ran c'`nexit 0`n"
+        'test-times.json' = '{ "z.test.ps1": 1, "a.test.ps1": 0, "b.test.ps1": "x", "c.test.ps1": null, "gone.test.ps1": 999 }'
     }
-    # Sorted: a, b, d, E, test-c (case-blind). Shard 1: a, d, test-c; shard 2: b, E.
-    $one = Invoke-Runner $d 20 -Shard 1 -Shards 2
-    $two = Invoke-Runner $d 20 -Shard 2 -Shards 2
-    $ran = { param($r) @([regex]::Matches($r.Out, '(?m)^ran (\w+)') | ForEach-Object { $_.Groups[1].Value }) -join ',' }
-    Check ((& $ran $one) -ceq 'a,d,c' -and (& $ran $two) -ceq 'b,E') "each shard runs every other test by name (1: $(& $ran $one); 2: $(& $ran $two))"
-    Check ($one.Code -eq 1 -and $one.Out -match 'failed: test-c.ps1') "a failing test fails its own shard (exit $($one.Code)):`n$($one.Out)"
-    Check ($two.Code -eq 0 -and $two.Out -match '2 fleet test scripts passed \(shard 2 of 2, 5 in all\)') "the other shard passes and says which it was (exit $($two.Code)):`n$($two.Out)"
-    $r = Invoke-Runner $d 20 -Shard 3 -Shards 2
-    Check ($r.Code -eq 1 -and $r.Out -match "-Shard 3 of -Shards 2 isn't a shard") "a shard past the count is refused (exit $($r.Code)):`n$($r.Out)"
-    $r = Invoke-Runner $d 20 -Shard 6 -Shards 6
-    Check ($r.Code -eq 1 -and $r.Out -match 'shard 6 of 6 has no tests') "an empty shard fails rather than passing (exit $($r.Code)):`n$($r.Out)"
+    $r = Invoke-Runner $d 20 -Shards 2 -Shard 1
+    $r2 = Invoke-Runner $d 20 -Shards 2 -Shard 2
+    # Weights: n 60 (no entry), a 60, b 60, c 60, z 1. Order a,b,c,n then z: a->1, b->2, c->1, n->2, z->1 (121 vs 120).
+    Check ((& $ran $r) -ceq 'a,c,z' -and (& $ran $r2) -ceq 'b,n' -and $r.Code -eq 0 -and $r2.Code -eq 0) "missing, zero, string and null weights take the default; a stale entry is ignored (1: $(& $ran $r); 2: $(& $ran $r2))"
+
+    # A malformed, empty or absent times file warns, weighs every file the same, and drops no file.
+    foreach ($case in @(@('malformed', '{ not json'), @('empty', ''), @('array', '[1,2]'), @('absent', $null))) {
+        $files = @{ 'a.test.ps1' = "Write-Host 'ran a'`nexit 0`n"; 'b.test.ps1' = "Write-Host 'ran b'`nexit 0`n"; 'c.test.ps1' = "Write-Host 'ran c'`nexit 0`n" }
+        if ($null -ne $case[1]) { $files['test-times.json'] = $case[1] }
+        $d = New-Fakes "times-$($case[0])" $files
+        $one = Invoke-Runner $d 20 -Shard 1 -Shards 2
+        $two = Invoke-Runner $d 20 -Shard 2 -Shards 2
+        $all = (@((& $ran $one), (& $ran $two)) -join ',') -split ',' | Sort-Object
+        Check ($one.Out -match "::warning title=Fleet script tests::can't use .*test-times\.json" -and ($all -join ',') -ceq 'a,b,c' -and $one.Code -eq 0 -and $two.Code -eq 0) "a $($case[0]) times file warns and every test still runs once (1: $(& $ran $one); 2: $(& $ran $two)):`n$($one.Out)"
+    }
+
+    # The real folder with its real times file: every shard planned at most 500 s, and together exactly the
+    # folder's test files, each once.
+    $plan = 1..3 | ForEach-Object { Invoke-Runner $PSScriptRoot 20 -Shard $_ -Shards 3 -Extra '-PlanOnly' }
+    $planned = @([regex]::Matches($plan[0].Out, '(?m)^shard \d of 3: \d+ files, about (\d+) s') | ForEach-Object { [int]$_.Groups[1].Value })
+    Check ($planned.Count -eq 3 -and @($planned | Where-Object { $_ -gt 500 }).Count -eq 0) "each of the real folder's three shards is planned at most 500 s ($($planned -join ', '))"
+    $listed = @([regex]::Matches($plan[0].Out, '(?m)^plan: shard \d (\S+) ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+    $onDisk = @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } | ForEach-Object { $_.Name } | Sort-Object)
+    Check (($listed -join '|') -ceq ($onDisk -join '|') -and @($listed | Select-Object -Unique).Count -eq $listed.Count) "the plan covers the folder's test files, each once ($($listed.Count) planned, $($onDisk.Count) on disk)"
+    Check ($plan[0].Out -eq $plan[1].Out) "the plan is the same whichever shard asks"
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
 }
