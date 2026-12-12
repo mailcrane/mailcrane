@@ -57,6 +57,8 @@ foreach ($raw in (Get-Content -LiteralPath $Flow -Encoding UTF8)) {
     $bad = $null
     $name = ($line -split '\s+', 2)[0]
     $rest = if ($line.Length -gt $name.Length) { $line.Substring($name.Length).Trim() } else { '' }
+    # Doubled spaces and tabs outside quotes are one space (so aligned columns still parse).
+    if ($name -ne 'wait-text') { $rest = $rest -replace '\s+', ' ' }
     $arg = $null
     switch ($name) {
         'tap' { if ($rest -notmatch '^\d+ \d+$') { $bad = 'tap needs <x> <y>' } else { $arg = $rest -split ' ' } }
@@ -88,7 +90,8 @@ if (-not (Test-DeviceState $Serial)) { Exit-Refused "$Serial is offline or not c
 if (-not (Test-IsEmulator $Serial)) { Exit-Refused "$Serial is not an emulator (ro.kernel.qemu / ro.boot.qemu isn't 1). Nothing was done." }
 
 if (-not $OutDir) {
-    $common = (git rev-parse --path-format=absolute --git-common-dir).Trim()
+    $common = "$(git rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $common) { Exit-Refused 'not inside the repository: pass -OutDir.' }
     $OutDir = Join-Path (Split-Path $common -Parent) ('.worktrees/qa-artifacts/flow-' + [IO.Path]::GetFileNameWithoutExtension($Flow))
 }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
@@ -98,6 +101,8 @@ function Invoke-Step([string[]] $AdbArgs) {
     $r = Invoke-Adb $Serial $AdbArgs
     if ($r.Code -ne 0) { throw "adb $($AdbArgs[0]) failed (exit $($r.Code))" }
 }
+# A look change (night mode, font scale) recreates the foreground activity asynchronously: give it time.
+function Wait-Settled { Start-Sleep -Milliseconds ([Math]::Max(200, 2 * $pollMs)) }
 function Save-Shot([string] $Name) {
     $file = Join-Path $OutDir "$Name.png"
     Invoke-Step @('shell', 'screencap', '-p', '/sdcard/qa-flow.png')
@@ -109,11 +114,12 @@ function Save-Shot([string] $Name) {
 }
 function Wait-Text([string] $Text, [int] $Seconds) {
     # XML-escaped, as uiautomator writes it.
-    $needle = [Security.SecurityElement]::Escape($Text)
+    # Both the XML-escaped and the plain form are tried (apostrophe and quote encodings vary by API level).
+    $needles = @([Security.SecurityElement]::Escape($Text), $Text, ($Text -replace "'", '&apos;')) | Select-Object -Unique
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
         $dump = (Invoke-Adb $Serial @('shell', 'uiautomator', 'dump', '/dev/tty')).Out
-        if ($dump -match ('(text|content-desc)="[^"]*' + [regex]::Escape($needle))) { return }
+        foreach ($needle in $needles) { if ($dump -match ('(text|content-desc)="[^"]*' + [regex]::Escape($needle))) { return } }
         Start-Sleep -Milliseconds $pollMs
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "timeout after $Seconds s waiting for text '$Text'"
@@ -136,10 +142,13 @@ try {
                 'shots' {
                     $touchedLook = $true
                     Invoke-Step @('shell', 'cmd', 'uimode', 'night', 'no'); Invoke-Step @('shell', 'settings', 'put', 'system', 'font_scale', '1.0')
+                    Wait-Settled
                     Save-Shot "$($s.Arg)-light"
                     Invoke-Step @('shell', 'cmd', 'uimode', 'night', 'yes')
+                    Wait-Settled
                     Save-Shot "$($s.Arg)-dark"
                     Invoke-Step @('shell', 'cmd', 'uimode', 'night', 'no'); Invoke-Step @('shell', 'settings', 'put', 'system', 'font_scale', '1.3')
+                    Wait-Settled
                     Save-Shot "$($s.Arg)-large"
                     Invoke-Step @('shell', 'settings', 'put', 'system', 'font_scale', '1.0')
                 }
@@ -154,8 +163,9 @@ try {
 }
 finally {
     if ($touchedLook) {
-        Invoke-Adb $Serial @('shell', 'cmd', 'uimode', 'night', 'no') | Out-Null
-        Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0') | Out-Null
+        $a = Invoke-Adb $Serial @('shell', 'cmd', 'uimode', 'night', 'no')
+        $b = Invoke-Adb $Serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0')
+        if ($a.Code -ne 0 -or $b.Code -ne 0) { Write-Output "qa-flow: WARNING: could not put light and 1.0 back on $Serial; do it by hand." }
     }
 }
 Write-Output "qa-flow: ok, $done steps, $($script:shotCount) shots"

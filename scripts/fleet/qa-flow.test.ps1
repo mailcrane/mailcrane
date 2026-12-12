@@ -123,6 +123,10 @@ foreach ($bad in @('jump 1', 'tap 1', 'text rm -rf; ls', 'sleep 90', 'wait-text 
 $r = Run '# only comments'
 Check ($r.Code -eq 2 -and $r.Out -match 'no steps') 'an empty flow is refused'
 
+# 5b. aligned columns still parse
+$r = Run "tap 540  520"
+Check ($r.Code -eq 0) 'a doubled space in a step is fine'
+
 # 6. the device config: no -Serial uses the first enabled emulator of -Config
 $cfg = Join-Path $dir 'emus.json'
 Set-Content -LiteralPath $cfg '{"emulators":[{"name":"off","port":5560,"enabled":false},{"name":"vm1","port":5557}]}'
