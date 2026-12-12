@@ -159,6 +159,8 @@ data class FilledContent(
     val forwardExcluded: List<UInt> = emptyList(),
     val bodyStyles: List<CharStyle> = emptyList(),
     val plainTextOnly: Boolean = false,
+    /** The priority it was filled with (#264): picking another is the user's change, as formatting is. */
+    val priority: Priority = Priority.NORMAL,
 )
 
 /**
@@ -364,6 +366,7 @@ data class ComposeUiState(
                 forwardExcluded = forwardExcluded,
                 bodyStyles = formattingOf(body, bodyStyles),
                 plainTextOnly = plainTextOnly,
+                priority = priority,
             )
 
     /** Who the message is from now, in [FilledSender]'s terms (#1986 review). */
@@ -548,6 +551,8 @@ class ComposeViewModel
                             showCcBcc = it.showCcBcc || prefill.cc.isNotEmpty() || prefill.bcc.isNotEmpty(),
                             subject = prefill.subject,
                             subjectRevision = it.subjectRevision + 1,
+                            // Never the priority of a message picked before (#264).
+                            priority = Priority.NORMAL,
                             // No signature in a message to a machine; a share or a mail link gets one (#1341), below.
                             signatureAdded = !prefill.signature,
                             sharedFiles = prefill.attachments.ifEmpty { null },
@@ -1263,6 +1268,7 @@ class ComposeViewModel
                         subject = draft.subject,
                         subjectRevision = it.subjectRevision + 1,
                         signature = signature,
+                        priority = draft.priority,
                         inReplyTo = draft.inReplyTo,
                         references = draft.references,
                         forwardAttachmentsOf = draft.forwardAttachmentsOf,
@@ -1641,6 +1647,15 @@ class ComposeViewModel
         }
 
         fun setPlainTextOnly(plain: Boolean) = _state.update { it.copy(plainTextOnly = plain) }
+
+        /** Sends the message with [priority] (#264); kept with its draft (#949), so a change is saved like an edit. */
+        fun setPriority(priority: Priority) {
+            val s = _state.value
+            // Nothing is edited while sending, or while a draft or reply loads: the load overwrites the form (#435).
+            if (s.priority == priority || s.loadingContent || s.sending) return
+            _state.update { it.copy(priority = priority) }
+            scheduleSave()
+        }
 
         fun dismissError() {
             bannerHadMarks = false
