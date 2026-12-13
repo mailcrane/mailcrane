@@ -111,6 +111,11 @@ table sweep on this machine (never with -NoBoard or in GitHub Actions), or with 
 .PARAMETER ProcessFile
 For the tests: a Win32_Process-shaped JSON list, as seat-memory.ps1 takes (and -SeatStateFile its state).
 
+.PARAMETER SessionRoot
+The folder of the seats' Claude Code transcripts (#1090). A CONTEXT row names each running seat whose last turn read
+over -ContextTokens (300k; input plus cache-creation plus cache-read): the lead restarts it at its next merge boundary. A table sweep reads
+~/.claude/projects; with -ProcessFile, only a given -SessionRoot is read.
+
 .PARAMETER NoBus
 Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine checks the Synapse bus, restarts
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
@@ -196,6 +201,10 @@ param(
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'review', 'qa'),
     [string] $ProcessFile,
     [string] $SeatStateFile,
+    # Where the seats' Claude Code transcripts are (#1090); the default is ~/.claude/projects, and none with -ProcessFile.
+    [string] $SessionRoot,
+    # The context size that gets a CONTEXT row; the same default as seat-memory.ps1's -ContextTokens.
+    [double] $ContextTokens = 300000,
     # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
     [string] $FlakyStateFile
 )
@@ -1182,13 +1191,15 @@ $issues = @(@($issueRows) + @($lifecycleRows) | Where-Object { $_ })
 # variables ($Now, $ProcessFile) to its defaults. It also gives the seats that are running (#1234), so a
 # non-default seat is judged in the idle table only while it runs ($null when the list wasn't read).
 $offline = @()
+$bigContext = @()
 $runningSeats = $null
 if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTIONS)) {
     $ExpectedSeats = @($ExpectedSeats | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $stateFile = if ($SeatStateFile) { $SeatStateFile } else { Get-SeatStateFile (Get-GitCommonDir) }
+    $contextRoot = if ($SessionRoot) { $SessionRoot } elseif (-not $ProcessFile) { Join-Path $HOME '.claude\projects' } else { $null }
     $procResult = & {
         # Names that seat-memory.ps1's own param() block doesn't use, which the dot-source would reset.
-        param($SeatLib, $SeatProcs, $WantSeats, $SeatState)
+        param($SeatLib, $SeatProcs, $WantSeats, $SeatState, $SeatRoot, $SeatCtxLimit)
         $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
         try { . $SeatLib } finally { Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB -ErrorAction SilentlyContinue }
         $procList = Get-FleetProcessList $SeatProcs
@@ -1196,10 +1207,20 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
                 $seen = Get-SeatLastSeen $SeatState $m
                 [pscustomobject]@{ Seat = $m; LastSeen = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory' } }
             })
-        [pscustomobject]@{ Offline = $missing; Running = @(Get-SeatProcesses $procList | ForEach-Object { "$($_.seat)" } | Sort-Object -Unique) }
-    } (Join-Path $PSScriptRoot 'seat-memory.ps1') $ProcessFile $ExpectedSeats $stateFile
+        # Over -ContextTokens of context (#1090), from each running seat's newest transcript. The limit comes in as
+        # $SeatCtxLimit: the dot-source above reset $ContextTokens here to seat-memory.ps1's own 300k default.
+        $bigOnes = @()
+        if ($SeatRoot) {
+            foreach ($seat in @(Get-SeatProcesses $procList | ForEach-Object { "$($_.seat)" } | Sort-Object -Unique)) {
+                $tokens = Get-SeatContextTokens $SeatRoot $seat
+                if ($null -ne $tokens -and $tokens -gt $SeatCtxLimit) { $bigOnes += [pscustomobject]@{ Seat = $seat; Tokens = $tokens } }
+            }
+        }
+        [pscustomobject]@{ Offline = $missing; Running = @(Get-SeatProcesses $procList | ForEach-Object { "$($_.seat)" } | Sort-Object -Unique); Context = $bigOnes }
+    } (Join-Path $PSScriptRoot 'seat-memory.ps1') $ProcessFile $ExpectedSeats $stateFile $contextRoot $ContextTokens
     $offline = @($procResult.Offline)
     $runningSeats = @($procResult.Running)
+    $bigContext = @($procResult.Context)
 }
 $extraSeats = @(if ($null -ne $runningSeats) { $OptionalSeats | Where-Object { $_ -in $runningSeats } })
 $staleTasks = if ($NoBoard -or $null -eq $runningSeats) { @() } else { Get-StaleSeatTasks $data $ExpectedSeats $runningSeats }
@@ -1494,6 +1515,9 @@ if ($clashes.Count -gt 0) {
 if ($offline.Count -gt 0) {
     # Before idle seats: a seat that isn't running can't take anything (rule 119).
     Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; '). The lead restarts a seat listed on 2 sweeps in a row with start-fleet.ps1 -Restart <seat> -Unattended, at most once an hour (docs/fleet.md, a seat that crashed or vanished)."
+}
+if ($bigContext.Count -gt 0) {
+    Write-Output "CONTEXT (last turn over $([math]::Round($ContextTokens / 1000, 0))k tokens: every turn rereads it; #1090): $(@($bigContext | ForEach-Object { '{0} ({1:n0}k)' -f $_.Seat, [math]::Round($_.Tokens / 1000, 0) }) -join '; '). The lead restarts it at its next merge boundary (docs/fleet.md, Restarting a seat)."
 }
 if ($staleTasks.Count -gt 0) {
     # Not expected and not running, with work still on the board (#1234): fix the item, or start the seat

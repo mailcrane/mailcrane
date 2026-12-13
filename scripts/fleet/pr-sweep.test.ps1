@@ -678,6 +678,18 @@ try {
     $offJson = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $noSpecProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec' -Out json) -join "`n" | ConvertFrom-Json
     Check ((@($offJson.seatsOffline) | ForEach-Object { $_.Seat }) -join ',' -eq 'spec') '-Out json carries seatsOffline'
 
+    # #1090: CONTEXT names a running seat whose last turn read over 300k tokens.
+    $ctxRoot = Join-Path $offDir 'projects\x-mailcrane'
+    New-Item -ItemType Directory -Force $ctxRoot | Out-Null
+    [IO.File]::WriteAllLines((Join-Path $ctxRoot 'a.jsonl'), @('{"customTitle":"mailbot.dev1"}', '{"usage":{"input_tokens":3,"cache_creation_input_tokens":1,"cache_read_input_tokens":412000,"output_tokens":9}}'))
+    [IO.File]::WriteAllLines((Join-Path $ctxRoot 'b.jsonl'), @('{"customTitle":"mailbot.docs"}', '{"usage":{"input_tokens":3,"cache_creation_input_tokens":1,"cache_read_input_tokens":90000,"output_tokens":9}}'))
+    $big = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $allProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec' -SessionRoot (Join-Path $offDir 'projects')) -join "`n"
+    Check ($big -match 'CONTEXT \(last turn over 300k tokens[^)]*\): dev1 \(412k\)\.' -and $big -notmatch 'docs \(\d+k\)') "a seat over 300k tokens of context gets a CONTEXT row, one under doesn't:`n$big"
+    # A non-default -ContextTokens reaches the filter (the dot-sourced seat-memory.ps1 must not reset it to 300k).
+    $low = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $allProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec' -SessionRoot (Join-Path $offDir 'projects') -ContextTokens 80000) -join "`n"
+    Check ($low -match 'CONTEXT \(last turn over 80k tokens[^)]*\): [^\r\n]*docs \(90k\)' -and $low -match 'dev1 \(412k\)') "-ContextTokens 80000 also names docs (90k), between the two limits:`n$low"
+    Check ($on -notmatch 'CONTEXT') 'without -SessionRoot (and with -ProcessFile) no transcript is read, so no CONTEXT row'
+
     # #1234: the default expected seats are lead, dev1, review and qa; the other roles run as sub-agents.
     $sweep = { param($Procs, $Fixture = $offFixture) (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $Fixture -Now '2026-11-29T12:00:00Z' -ProcessFile $Procs -SeatStateFile $offState) -join "`n" }
     $fourProcs = Join-Path $offDir 'four.json'

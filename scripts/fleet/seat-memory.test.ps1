@@ -116,6 +116,57 @@ $keepState = Join-Path $dir 'keep.json'
 $null = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $keepState -Now '2026-11-29T12:00:00Z' 2>&1)
 $kept = Get-Content -Raw $keepState | ConvertFrom-Json
 Check ($kept.coach.time -match '^2026-11-29T09:00' -and $kept.dev3.time -match '^2026-11-29T08:00') 'a plain run keeps the last-seen entries of seats that are not expected'
+# #1090: a seat whose latest transcript says its context passed 300k tokens (input + cache read) is flagged.
+# Fake transcripts: <root>/<project>/<session>.jsonl, named by a custom-title record, the usage on assistant lines.
+$sessRoot = Join-Path $dir 'projects'
+$sessDir = Join-Path $sessRoot 'C--fake-mailcrane'
+New-Item -ItemType Directory -Force $sessDir | Out-Null
+function New-Session([string] $Id, [string] $Seat, [int] $Fresh, [int] $CacheRead, [string] $Written) {
+    $f = Join-Path $sessDir "$Id.jsonl"
+    $lines = @(
+        ('{"type":"custom-title","customTitle":"mailbot.' + $Seat + '","sessionId":"' + $Id + '"}'),
+        ('{"type":"assistant","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":1000,"output_tokens":1}}}'),
+        ('{"type":"assistant","message":{"usage":{"input_tokens":' + $Fresh + ',"cache_creation_input_tokens":10,"cache_read_input_tokens":' + $CacheRead + ',"output_tokens":9}}}'),
+        '{"type":"user","message":"no usage here"}')
+    [IO.File]::WriteAllLines($f, $lines)
+    (Get-Item $f).LastWriteTimeUtc = [datetime]::Parse($Written).ToUniversalTime()
+}
+New-Session 'old-dev1' 'dev1' 5 900000 '2026-11-28T10:00:00Z'      # an earlier launch of dev1: not the current one
+New-Session 'cur-dev1' 'dev1' 3 412000 '2026-11-28T21:00:00Z'
+New-Session 'cur-qa' 'qa' 2 100000 '2026-11-28T21:00:00Z'
+New-Session 'cur-docs' 'docs' 9 299000 '2026-11-28T21:00:00Z'
+# A newer transcript in another project folder wins, and a sub-agent (sidechain) or all-zero last line is not the seat's turn.
+$wt = Join-Path $sessRoot 'C--fake-mailcrane--claude-worktrees-x'
+New-Item -ItemType Directory -Force $wt | Out-Null
+$wf = Join-Path $wt 'wt-review.jsonl'
+[IO.File]::WriteAllLines($wf, @(
+    '{"type":"custom-title","customTitle":"mailbot.review"}',
+    '{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":350000,"output_tokens":9}}}',
+    '{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":4,"cache_read_input_tokens":20000,"output_tokens":9}}}',
+    '{"type":"assistant","message":{"usage":{"input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}'))
+$rv = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T22:00:00Z' -SessionRoot $sessRoot 2>&1) -join "`n"
+Check ($rv -match 'mailbot\.review[^\n]*350k tokens[^\n]*context 350k tokens') "a seat's transcript in another project folder is read, skipping sidechain and zero-usage lines:`n$rv"
+Remove-Item -Force $wf
+# A turn right after a cache rebuild: most of the prompt is cache creation, little is cache read.
+$cf = Join-Path $sessDir 'cur-creation.jsonl'
+[IO.File]::WriteAllLines($cf, @(
+    '{"type":"custom-title","customTitle":"mailbot.review"}',
+    '{"type":"assistant","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":320000,"cache_read_input_tokens":4000,"output_tokens":9}}}'))
+$cr = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T22:00:00Z' -SessionRoot $sessRoot 2>&1) -join "`n"
+Check ($cr -match 'mailbot\.review[^\n]*324k tokens[^\n]*context 324k tokens') "cache-creation tokens count toward the context:`n$cr"
+Remove-Item -Force $cf
+Remove-Item -Force $state -ErrorAction SilentlyContinue
+$ctx = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T22:00:00Z' -SessionRoot $sessRoot 2>&1) -join "`n"
+Check ($ctx -match 'mailbot\.dev1\s.*412k tokens.*RESTART \(over 600 MB, context 412k tokens, over 300k\)') "a seat over 300k tokens of context is flagged, from its newest transcript:`n$ctx"
+Check ($ctx -match 'mailbot\.qa\s.*100k tokens' -and $ctx -notmatch 'mailbot\.qa[^\n]*RESTART') 'a seat under the limit shows its context and is not flagged'
+Check ($ctx -match 'mailbot\.docs\s.*299k tokens' -and $ctx -notmatch 'mailbot\.docs[^\n]*context') 'just under 300k tokens is not flagged'
+$ctx2 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T22:30:00Z' -SessionRoot $sessRoot -ThresholdMB 5000 -GrowthMBPerHour 5000 2>&1) -join "`n"
+Check ($ctx2 -match 'dev1[^\n]*RESTART \(context 412k tokens, over 300k\)') 'context alone flags a seat for restart'
+$ctx3 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T23:00:00Z' -SessionRoot (Join-Path $dir 'none') 2>&1) -join "`n"
+Check ($ctx3 -notmatch 'tokens' -and $ctx3 -match 'dev1') 'with no transcripts the report shows no context and still works'
+$ctx4 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T23:30:00Z' -SessionRoot $sessRoot -ContextTokens 50000 2>&1) -join "`n"
+Check ($ctx4 -match 'qa[^\n]*context 100k tokens, over 50k') '-ContextTokens changes the limit'
+
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
