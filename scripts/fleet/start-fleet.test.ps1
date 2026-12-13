@@ -431,6 +431,13 @@ Remove-Item -LiteralPath $envFile
 $msgs = @()
 try { Get-BusOnline $cfg 'mailcrane' 1 | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
 Check ($msgs.Count -eq 1 -and $msgs[0] -match "couldn't tell") "no key in the environment or .env throws couldn't tell (got '$($msgs -join ' / ')')"
+# With no config file given, the home is $env:SYNAPSE_HOME when set, as the client and Invoke-Bus use it.
+$realHome = $env:SYNAPSE_HOME
+$env:SYNAPSE_HOME = $busHome
+$msgs = @()
+try { Get-BusOnline | Out-Null } catch { $msgs += "$($_.Exception.Message)" }
+if ($realHome) { $env:SYNAPSE_HOME = $realHome } else { Remove-Item Env:SYNAPSE_HOME }
+Check ($msgs.Count -eq 1 -and $msgs[0].Contains((Join-Path $busHome '.env'))) "the default home is SYNAPSE_HOME when set (got '$($msgs -join ' / ')')"
 # A .env without the variable is the same.
 [IO.File]::WriteAllText($envFile, "OTHER_KEY=$fileKey`n", $utf8)
 $msgs = @()

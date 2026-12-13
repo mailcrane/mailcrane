@@ -13,7 +13,8 @@ refusal with nothing started; 4 is a failure after some windows opened (it names
 2 minutes, so call it with a tool timeout of at least 300 s. A seat counts as up only when the local bus
 lists it online within the watch (#1164): GET /api/status on the port in ~/.synapse/synapse.config.json,
 with the key found where the Synapse client finds it (#2159): the variable the registry binds (default
-SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env, read at run time. It is
+SYNAPSE_KEY_MAILCRANE) from the environment, else from that line of ~/.synapse/.env (or $env:SYNAPSE_HOME's
+.env), read at run time, and only after the process on the port passes the proof of bus. It is
 sent only as the X-Dev-Key header, never printed, logged, copied or put on a command line. The one script
 allowed to read the bus's secret (#952's exception). A running seat the bus never lists exits 3; with no key
 in either place, or no answer from the bus, the process check alone decides, and says why.
@@ -561,12 +562,13 @@ function Get-SeatWaitSeconds([string] $Value) {
 # The names the local bus lists online (#1164): GET http://127.0.0.1:<port>/api/status with X-Dev-Project and
 # X-Dev-Key. The key is found as the Synapse client finds it (#2159, bus-client.ps1 Get-BusKey): the variable
 # the registry binds (default SYNAPSE_KEY_MAILCRANE) from the environment, else from <home>/.env, <home> being
-# the folder that holds $ConfigFile. The client fills that variable from the same file, so no shell sets it and
+# the folder that holds $ConfigFile (by default $env:SYNAPSE_HOME, else ~/.synapse, as Invoke-Bus and the
+# client use). The client fills that variable from the same file, so no shell sets it and
 # there is no other copy. The key goes only into that header, in this process: never an argument, never
 # output, and no message below holds it or the exception's text (which could echo a request). Throws a reason
 # when the key, the bus or its answer is unusable.
 . (Join-Path $PSScriptRoot 'bus-client.ps1')
-function Get-BusOnline([string] $ConfigFile = (Join-Path ([Environment]::GetFolderPath('UserProfile')) '.synapse\synapse.config.json'),
+function Get-BusOnline([string] $ConfigFile = (Join-Path $(if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.synapse' }) 'synapse.config.json'),
     [string] $Project = 'mailcrane', [double] $TimeoutSeconds = 3) {
     $key = Get-BusKey (Split-Path -Parent $ConfigFile) 'mailbot.lead'
     if (-not $key) { throw "couldn't tell: no bus key in the environment or in $(Join-Path (Split-Path -Parent $ConfigFile) '.env')" }
@@ -577,6 +579,8 @@ function Get-BusOnline([string] $ConfigFile = (Join-Path ([Environment]::GetFold
     } catch { }
     # Now that the key is always at hand, it goes only to a process that proves it is this install's bus
     # (bus-client.ps1 Test-BusProof: an HMAC under <home>/data/bus-secret; no key is sent for the proof).
+    # The status call follows at once; a process that takes the port between the two calls is the same
+    # remaining gap Invoke-Bus has.
     $proved = $false
     try { $proved = Test-BusProof "http://127.0.0.1:$port" (Split-Path -Parent $ConfigFile) } catch { throw "the bus on port $port could not be proved (no answer, or no bus secret in data\bus-secret)" }
     if (-not $proved) { throw "the process on port $port failed the proof of bus" }
