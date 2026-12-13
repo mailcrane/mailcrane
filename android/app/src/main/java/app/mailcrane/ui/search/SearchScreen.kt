@@ -298,7 +298,7 @@ class SearchViewModel
                     if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
                 }
             }
-            // The background download ended (#2052): the line under the results stops saying it is still indexing.
+            // The background download ended (#2052): the line under the results stops saying it is getting their text.
             // Each batch it indexed already sent MessagesChanged, which searched again above.
             viewModelScope.launch {
                 core.events
@@ -346,6 +346,8 @@ class SearchViewModel
                     canSearchServer = false,
                     searchingServer = false,
                     serverSearched = false,
+                    // The search key may ask the new folder's server about the same query (#2052 review).
+                    serverAutoAsked = false,
                     serverIds = emptyList(),
                     results = it.results?.filter { r -> r.id !in it.serverIds },
                 )
@@ -383,7 +385,10 @@ class SearchViewModel
             val query = _state.value.query.trim()
             if (query.isEmpty()) return
             typing?.cancel()
+            // A server search cancelled here never says it ended: no progress bar left on for it, whether this one
+            // asks the server or not (#2052 review).
             searching?.cancel()
+            _state.update { it.copy(searchingServer = false) }
             searching =
                 viewModelScope.launch {
                     settings.addRecentSearch(query)
@@ -400,7 +405,9 @@ class SearchViewModel
                     if (everyAccount || !_state.value.canSearchServer) return@launch
                     if (!fromButton && !asksUnasked(query, folder)) return@launch
                     _state.update {
-                        it.copy(searchingServer = true, serverAutoAsked = it.serverAutoAsked || !fromButton)
+                        // Asked for this query only: one typed meanwhile is still unasked (#2052 review).
+                        val auto = !fromButton && it.query.trim() == query
+                        it.copy(searchingServer = true, serverAutoAsked = it.serverAutoAsked || auto)
                     }
                     val found =
                         try {
@@ -466,15 +473,18 @@ class SearchViewModel
          * phone found no message for it, some messages of that folder, the one the server is asked about, have text
          * never downloaded, and the network is one the "Download messages in the background" setting allows (the
          * core decides). Otherwise the line under the results offers Search the server. Once the search key asked
-         * for the query, or the server answered it, the key doesn't ask again; the button still does.
+         * for the query, or the server answered it, the key doesn't ask again; the button still does. When the search
+         * on this phone failed, nothing says what it couldn't find, so the server is asked on that network alone, as
+         * before #2052 (#2052 review).
          */
         private suspend fun asksUnasked(
             query: String,
             folder: Long,
         ): Boolean {
             val now = _state.value
-            if (now.query.trim() != query || now.resultsQuery != query) return false
-            if (now.serverSearched || now.serverAutoAsked) return false
+            if (now.query.trim() != query || now.serverSearched || now.serverAutoAsked) return false
+            if (now.failed && now.results == null) return core.searchMayAskServer()
+            if (now.resultsQuery != query) return false
             if (now.results?.isEmpty() != true || now.unsearched <= 0) return false
             if (core.unsearchedTextCount(accountId, query, folder) <= 0) return false
             return core.searchMayAskServer()
@@ -920,7 +930,20 @@ fun SearchContent(
             val badDates = if (forTheseResults) state.filters.unreadableDates else emptyList()
             when {
                 state.query.isBlank() -> RecentSearches(recent, onRecent, onClearRecent)
-                state.failed && results.isNullOrEmpty() && state.drafts.isEmpty() -> SearchFailed(onRetry)
+                state.failed && results.isNullOrEmpty() && state.drafts.isEmpty() -> {
+                    SearchFailed(onRetry)
+                    // The server may still find it when this phone couldn't be searched (#2052 review).
+                    if (state.canSearchServer && !state.serverSearched && !state.searchingServer) {
+                        Button(
+                            onClick = {
+                                onSearchServer()
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                            },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) { Text(stringResource(R.string.search_the_server)) }
+                    }
+                }
                 results == null -> Unit
                 // Nothing found because a date wasn't read: say that, not "No results" (#1406).
                 // The server can still be asked about the rest of the query.
@@ -1009,7 +1032,7 @@ fun SearchContent(
 }
 
 /**
- * "Text of N messages hasn't been searched on this phone yet." for the results shown (#2052), with "Still indexing."
+ * "Text of N messages hasn't been searched on this phone yet." for the results shown (#2052), with "Getting their text now."
  * while the background download is getting it; null when every message found was searched by its text.
  */
 @Composable

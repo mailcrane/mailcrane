@@ -212,12 +212,16 @@ private class FakeSearch : MailboxCore {
     /** The background download is indexing text now (#2052). */
     var indexing = false
 
+    /** When set, the count for one folder (asked before the search key asks the server) waits for it (#2052 review). */
+    var folderCountGate: CompletableDeferred<Unit>? = null
+
     override suspend fun unsearchedTextCount(
         accountId: Long?,
         query: String,
         folderId: Long?,
     ): Int {
         unsearchedAsked += accountId
+        if (folderId != null) folderCountGate?.await()
         if (folderId != null) unsearchedInFolder?.let { return it }
         return unsearched[query] ?: unsearchedOtherwise
     }
@@ -1158,6 +1162,98 @@ class SearchViewModelTest {
         vm.submit()
         scheduler.runCurrent()
         assertEquals(2, core.serverAsked)
+    }
+
+    @Test
+    fun aSecondSearchKeyWhileTheServerIsAskedLeavesNoProgressBar() {
+        // #2052 review: the second press cancels the first server search and doesn't ask again for the query; nothing
+        // may stay "searching the server", which hid the empty state and Search the server.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to emptyList())
+                serverGate = CompletableDeferred()
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(1, core.serverAsked)
+        assertTrue(vm.state.value.searchingServer)
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(1, core.serverAsked)
+        assertFalse(vm.state.value.searchingServer)
+        // The button still asks.
+        core.serverGate = null
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(2, core.serverAsked)
+        assertFalse(vm.state.value.searchingServer)
+    }
+
+    @Test
+    fun theSearchKeyAsksAnotherFolderAboutTheSameQuery() {
+        // #2052 review: asked once per query and folder; another folder shown is a new one to ask.
+        val core = FakeSearch().apply { local = mapOf("okapi" to emptyList()) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        vm.submit()
+        scheduler.runCurrent()
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(listOf(7L), core.foldersAsked)
+        vm.showFolder(8)
+        scheduler.runCurrent()
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(listOf(7L, 8L), core.foldersAsked)
+    }
+
+    @Test
+    fun aQueryTypedWhileTheSearchKeyDecidesIsStillUnasked() {
+        // #2052 review: the query changed between deciding to ask and asking; the new query isn't marked as asked.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to emptyList(), "lunch" to emptyList())
+                folderCountGate = CompletableDeferred()
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(0, core.serverAsked)
+        vm.onQueryChange("lunch")
+        core.folderCountGate?.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(1, core.serverAsked)
+        assertFalse(vm.state.value.serverAutoAsked)
+        assertFalse(vm.state.value.searchingServer)
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(2, core.serverAsked)
+    }
+
+    @Test
+    fun aFailedSearchOnThisPhoneStillLetsTheSearchKeyAskTheServer() {
+        // #2052 review: nothing says what this phone couldn't find, so the key asks, as before #2052, on a network the
+        // setting allows; on another, Search the server is offered under the failure (SearchUnsearchedLineTest).
+        for (mayAsk in listOf(true, false)) {
+            val core =
+                FakeSearch().apply {
+                    localFailure = SyncErrorKind.BUSY
+                    server = mapOf("okapi" to listOf(summary(9)))
+                    mayAskServer = mayAsk
+                }
+            val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+            vm.onQueryChange("okapi")
+            vm.submit()
+            scheduler.runCurrent()
+            assertEquals("may ask: $mayAsk", if (mayAsk) 1 else 0, core.serverAsked)
+            assertTrue(vm.state.value.failed)
+            if (mayAsk) assertEquals(listOf(9L), ids(vm))
+        }
     }
 
     @Test

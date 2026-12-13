@@ -730,3 +730,27 @@ fn the_end_of_a_background_run_is_said_and_its_text_is_no_longer_unsearched() {
         .count();
     assert_eq!(ended, 1);
 }
+
+#[test]
+fn a_background_run_that_panics_still_says_it_ended() {
+    // #2052 review: search's "Getting their text now." line must not stay
+    // on after a run that unwound.
+    let events = Arc::new(Collect::default());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = super::prefetch::RunEnded {
+        done: done.clone(),
+        listener: events.clone(),
+        account: 4,
+    };
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ended = guard;
+        panic!("a download that panics");
+    }));
+    assert!(unwound.is_err());
+    assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    let events = events.0.lock().expect("events");
+    assert!(matches!(
+        events.as_slice(),
+        [CoreEvent::BackgroundDownloadEnded { account_id: 4 }]
+    ));
+}

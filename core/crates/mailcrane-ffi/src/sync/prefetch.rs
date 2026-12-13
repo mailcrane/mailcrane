@@ -252,6 +252,24 @@ pub(crate) struct Prefetcher {
     stopped: AtomicBool,
 }
 
+/// Says a background run ended (#2052): marks it ended and sends
+/// [`CoreEvent::BackgroundDownloadEnded`] when dropped, so a run that panics
+/// says it too (#2052 review).
+pub(super) struct RunEnded {
+    pub(super) done: Arc<AtomicBool>,
+    pub(super) listener: Arc<dyn CoreEventListener>,
+    pub(super) account: i64,
+}
+
+impl Drop for RunEnded {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.listener.on_event(CoreEvent::BackgroundDownloadEnded {
+            account_id: self.account,
+        });
+    }
+}
+
 /// What a download thread needs; it owns all of it.
 pub(crate) struct PrefetchJob {
     pub(crate) db_path: String,
@@ -372,12 +390,14 @@ impl Prefetcher {
         let done = ended.clone();
         let spawned =
             crate::worker::job_thread(format!("mailcrane-prefetch-{account}"), move || {
+                // Search's "Getting their text now." ends when this is dropped (#2052),
+                // even if the download panics (#2052 review).
+                let _ended = RunEnded {
+                    done,
+                    listener: job.listener.clone(),
+                    account,
+                };
                 download(&prefetcher, &job, &cancelled);
-                // Search's "still indexing" ends here (#2052).
-                done.store(true, Ordering::SeqCst);
-                job.listener.on_event(CoreEvent::BackgroundDownloadEnded {
-                    account_id: account,
-                });
             });
         if let Ok(thread) = spawned {
             // The run replaced, if any, stays tracked until it finishes.

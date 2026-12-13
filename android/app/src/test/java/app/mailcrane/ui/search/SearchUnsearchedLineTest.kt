@@ -114,7 +114,7 @@ class SearchUnsearchedLineTest {
     }
 
     @Test
-    fun whileTheBackgroundDownloadRunsItSaysStillIndexing() {
+    fun whileTheBackgroundDownloadRunsItSaysItIsGettingTheirText() {
         show(found.copy(unsearched = 1, indexing = true))
         compose.onNodeWithText(line(1, indexing = true)).assertIsDisplayed()
     }
@@ -149,6 +149,25 @@ class SearchUnsearchedLineTest {
         compose.onNodeWithText(line(3)).assertIsDisplayed()
         compose.onNodeWithText(string(R.string.search_only_downloaded)).assertDoesNotExist()
         compose.onNodeWithText(string(R.string.search_the_server)).assertIsDisplayed()
+    }
+
+    @Test
+    fun aFailedSearchOnThisPhoneStillOffersTheServer() {
+        // #2052 review: the search key doesn't ask the server on a network the setting doesn't allow, so the button
+        // stays under the failure; not once the server was asked.
+        var serverSearches = 0
+        val failed = found.copy(results = null, resultsQuery = "", unsearched = 0, failed = true)
+        show(failed, onSearchServer = { serverSearches++ })
+        compose.onNodeWithText(string(R.string.search_failed)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).performClick()
+        compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun aFailedSearchOnThisPhoneOffersNoServerOnceAsked() {
+        show(found.copy(results = null, resultsQuery = "", failed = true, serverSearched = true))
+        compose.onNodeWithText(string(R.string.search_failed)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
     }
 
     @Test
