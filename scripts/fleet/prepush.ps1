@@ -131,10 +131,10 @@ if ($workflow.Count -gt 0) {
 
 # When the branch changes a fleet test or a time file in test-times.d, the shard plan must fit CI's limit (#2092): CI's
 # fleet job fails otherwise. Only the plan runs, no test. A test with no time file only warns, with the file to add
-# (#2127). -Shards is the one ci.yml gives run-fleet-tests.ps1 (4 if it can't be read).
+# (#2127). -Shards is the one ci.yml gives run-fleet-tests.ps1 (5 if it can't be read).
 $fleetTests = @($changed | Where-Object { $_ -match '^scripts/fleet/(([^/]+\.test|test-[^/]+)\.ps1|test-times\.d/[^/]+\.json)$' })
 if ($fleetTests.Count -gt 0) {
-    $shards = 4
+    $shards = 5
     $ciYml = Join-Path $root '.github/workflows/ci.yml'
     if (Test-Path -LiteralPath $ciYml) {
         $m = [regex]::Match((Get-Content -Raw -LiteralPath $ciYml), 'run-fleet-tests\.ps1[^\r\n]*-Shards (\d+)')
