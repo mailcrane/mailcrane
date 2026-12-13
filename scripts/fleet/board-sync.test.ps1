@@ -117,6 +117,8 @@ $i121 = Issue 121                  # In review for 72 h: back to Backlog
 $i122 = Issue 122 @('agent-ready')   # In progress for 2 h: left alone
 $i123 = Issue 123 @('agent-ready')   # QA for 72 h, but an open PR closes it: follows the PR
 $i124 = Issue 124 @('agent-ready')   # In progress for 72 h, an open PR says Part of #124: left alone
+$i125 = Issue 125 @('agent-ready')   # In progress for 72 h; a maintainer's PR with no fleet label closes it: left alone
+$i126 = Issue 126 @('agent-ready')   # same, the non-fleet PR says Part of #126
 $other102 = @{ id = 'OTHER102'; number = 102; state = 'CLOSED'; body = ''; repository = @{ nameWithOwner = 'mailcrane/other' }; labels = (Labels @()) }
 $repo = @{
     pullRequests = @{ nodes = @(
@@ -132,7 +134,9 @@ $repo = @{
             (Pr 20 -Body 'Owner: mailbot.docs' -F @('scripts/fleet/merge.ps1', 'docs/changelog.d/20.internal.md')),  # pipeline only: fleet board
             (Pr 21 -Body "Closes #108`nOwner: mailbot.dev3" -F @('.github/workflows/ci.yml')),  # closes an alpha item: app board
             (Pr 23 -Draft $true -Body "Closes #123`nOwner: mailbot.dev1"),        # closes #123 (stuck by age, but followed)
-            (Pr 24 -Draft $true -Body "Part of #124`nOwner: mailbot.dev1")) }  # names #124: not stuck  # closes an alpha item: app board
+            (Pr 24 -Draft $true -Body "Part of #124`nOwner: mailbot.dev1"),  # names #124: not stuck
+            (Pr 25 -L @() -Body 'Closes #125' -Author 'a-person'),            # no fleet label: still keeps #125 from being stuck
+            (Pr 26 -L @() -Body 'Part of #126' -Author 'a-person')) }
     alphaChecklist = @{ body = "- [ ] #108 signing in CI`n- [ ] #905 drawer" }
     issues = @{ nodes = @(
             (Issue 101),                         # follows #1
@@ -144,7 +148,7 @@ $repo = @{
             $i107,                               # open, marked Done: back to Backlog
             $i108,                               # area:ci but on the alpha checklist: stays on the app board
             $i109,                              # half moved: on both boards, the new item empty
-            $i120, $i121, $i122, $i123, $i124) }   # #1064 gap C, see above
+            $i120, $i121, $i122, $i123, $i124, $i125, $i126) }   # #1064 gap C, see above
 }
 $appItems = @(
     (Item 'APP' $pr2 'In review' 'dev3'),
@@ -165,6 +169,8 @@ $appItems = @(
     (Item 'APP' $i122 'In progress' 'dev2' $recent),
     (Item 'APP' $i123 'QA' '' $old),
     (Item 'APP' $i124 'In progress' 'dev1' $old),
+    (Item 'APP' $i125 'In progress' 'dev1' $old),
+    (Item 'APP' $i126 'In progress' 'dev1' $old),
     (Item 'APP' $other102 'Ready' ''))        # another repository's #102: never touched
 function Write-Data([bool] $WithFleet) {
     # The app board by number; the fleet board from a title search, which can return look-alikes.
@@ -285,11 +291,11 @@ try {
     $out = Invoke-Sync
     Check ($out -match '#120 -> Status Ready on the app board \(issue: stuck in In progress with no open PR, agent-ready\)' -and $out -match '#120 not written: un-sticking is opt-in' -and $out -match '#121 -> Status Backlog') "a stuck item is reported without -Unstick:`n$out"
     Check (-not ($w -match 'APP-ITEM120 ') -and -not ($w -match 'APP-ITEM121 ')) 'without -Unstick, nothing stuck is written'
-    Check (-not ($out -match '#122 ') -and -not ($out -match '#124 ') -and -not ($out -match '#103 ')) 'under 48 h, or with no timestamp, a hand-set Status stays'
+    Check (-not ($out -match '#122 ') -and -not ($out -match '#124 ') -and -not ($out -match '#125 ') -and -not ($out -match '#126 ') -and -not ($out -match '#103 ')) 'under 48 h, or with no timestamp, a hand-set Status stays'
     Check ($w -match 'i=APP-ITEM123 ' -and $out -match '#123 -> Status In progress' -and -not ($out -match '#123 not written')) 'an item an open PR closes follows that PR, not the 48 h rule'
     $out = Invoke-Sync @('-Unstick')
     Check ((Wrote 'APP' 'APP-ITEM120' 'Status' 'Ready') -and (Wrote 'APP' 'APP-ITEM121' 'Status' 'Backlog')) 'with -Unstick, a Status stuck over 48 h goes back to Ready or Backlog'
-    Check (-not ($w -match 'APP-ITEM122 ') -and -not ($w -match 'APP-ITEM124 ') -and -not ($w -match 'APP-ITEM120 f=APP-F-Seat')) 'with -Unstick, a recent Status and the Seat are left alone'
+    Check (-not ($w -match 'APP-ITEM122 ') -and -not ($w -match 'APP-ITEM124 ') -and -not ($w -match 'APP-ITEM12[56] ') -and -not ($w -match 'APP-ITEM120 f=APP-F-Seat')) 'with -Unstick, a recent Status and the Seat are left alone'
 
     $out = Invoke-Sync @('-DryRun','-Unstick')
     Check (-not (Test-Path $writes) -and $out -match '#120 -> Status Ready') 'a dry run with -Unstick writes nothing'

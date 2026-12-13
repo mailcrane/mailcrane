@@ -147,7 +147,12 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
     $repo = $Data.data.repository
     $want = [ordered]@{}
     $fromPr = @{}
-    $partOf = @{}   # numbers an open fleet PR names with Part of / Refs: it has a PR, so it isn't stuck
+    # Numbers any open PR closes or names (Closes, Part of, Refs), whatever its labels: they have a PR, so aren't stuck.
+    $partOf = @{}
+    foreach ($pr in $repo.pullRequests.nodes) {
+        foreach ($m in [regex]::Matches("$($pr.body)", '(?im)\b(?:part of|refs?|related to)\s+#(\d+)')) { $partOf[[int]$m.Groups[1].Value] = $true }
+        foreach ($n in (Get-ClosedRefs "$($pr.body)")) { $partOf[[int]$n] = $true }
+    }
     foreach ($pr in $repo.pullRequests.nodes) {
         $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
         if ($labels -notcontains 'fleet') { continue }
@@ -156,7 +161,6 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
         # String keys: an ordered dictionary takes an integer index as a position.
         $want["$($pr.number)"] = @{ Number = [int]$pr.number; NodeId = $pr.id; Status = $status; Seat = $seat.Seat
             Why = "PR: $status; seat: $($seat.Note)" }
-        foreach ($m in [regex]::Matches("$($pr.body)", '(?im)\b(?:part of|refs?|related to)\s+#(\d+)')) { $partOf[[int]$m.Groups[1].Value] = $true }
         foreach ($n in (Get-ClosedRefs "$($pr.body)")) {
             if (-not $fromPr.ContainsKey($n)) { $fromPr[$n] = @{ Status = $status; Seat = $seat.Seat; Pr = [int]$pr.number } }
         }
