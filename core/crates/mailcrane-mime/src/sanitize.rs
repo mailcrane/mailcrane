@@ -2244,12 +2244,6 @@ mod tests {
         }
     }
 
-    /// #2162 step 0: times each stage of one call for the shapes of the
-    /// issue, at 0, 100, 500 and 1,000 levels, each with the most tags the
-    /// budgets let through (at most 1,000,000). Run by hand, in a release
-    /// build: `cargo test -p mailcrane-mime --release -- --ignored
-    /// profile_2162 --nocapture`. Ammonia's time is the whole call with no
-    /// budget, less the passes after it, each timed on the output.
     /// #2162: one sanitiser call within `limits`, with a 10 s backstop
     /// against a hang (a debug build; the times are measured in release in
     /// the PR).
@@ -2473,8 +2467,11 @@ mod tests {
     /// [`cap_sized_inputs_in_release`].
     #[test]
     fn large_real_mail_stays_html() {
-        for html in [paragraphs_at_twenty(30_000), twenty_attributes(30_000)] {
-            assert!(!nesting::over_budget(&html, &LIMITS.budget));
+        for (label, html) in [
+            ("30,000 paragraphs", paragraphs_at_twenty(30_000)),
+            ("20 attributes", twenty_attributes(30_000)),
+        ] {
+            assert!(!nesting::over_budget(&html, &LIMITS.budget), "{label}");
         }
         stays_html("3,000 paragraphs", &paragraphs_at_twenty(3_000));
         stays_html("20 attributes", &twenty_attributes(3_000));
@@ -2524,6 +2521,12 @@ mod tests {
         }
     }
 
+    /// #2162 step 0: times each stage of one call for the shapes of the
+    /// issue, at 0, 100, 500 and 1,000 levels, each with the most tags the
+    /// budgets let through (at most 1,000,000). Run by hand, in a release
+    /// build: `cargo test -p mailcrane-mime --release -- --ignored
+    /// profile_2162 --nocapture`. Ammonia's time is the whole call with no
+    /// budget, less the passes after it, each timed on the output.
     #[test]
     #[ignore = "timing table for #2162, run by hand in a release build"]
     fn profile_2162() {
