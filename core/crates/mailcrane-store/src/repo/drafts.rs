@@ -97,6 +97,32 @@ pub struct Draft {
     pub is_conflict: bool,
 }
 
+/// Where a draft's unfinished uploads began (#2205): an APPEND whose OK was
+/// lost may have stored its copy, so a copy with the draft's Message-ID at or
+/// above `first_uidnext` (same folder, same UIDVALIDITY) is this install's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftUploadFloor {
+    pub folder: FolderId,
+    pub uidvalidity: u32,
+    /// UIDNEXT before the first try since the last upload that finished.
+    pub first_uidnext: u32,
+    /// UIDNEXT before the newest try, which sent `version`.
+    pub uidnext: u32,
+    pub version: i64,
+}
+
+/// The floor of a draft deleted with an upload unfinished (#2205): its copies
+/// in `folder` at or above `first_uidnext` are leftovers of lost OKs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftUploadLeftover {
+    pub id: i64,
+    pub folder: FolderId,
+    pub uidvalidity: u32,
+    pub first_uidnext: u32,
+    /// Without angle brackets.
+    pub message_id_header: String,
+}
+
 /// Recipient entries one per line; CR and LF inside an entry become spaces.
 fn join_lines(entries: &[String]) -> String {
     entries
@@ -878,8 +904,100 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3, attempts = 0, \
-             dirty = CASE WHEN version = ?4 THEN 0 ELSE dirty END WHERE id = ?1",
+             dirty = CASE WHEN version = ?4 THEN 0 ELSE dirty END, \
+             upload_folder_id = NULL, upload_uidvalidity = NULL, upload_first_uidnext = NULL, \
+             upload_uidnext = NULL, upload_version = NULL WHERE id = ?1",
             params![id.0, folder.0, uid, version],
+        )?;
+        Ok(())
+    }
+
+    /// Where the draft's unfinished uploads began, or `None` when none is
+    /// unfinished (#2205).
+    pub fn draft_upload_floor(&self, id: DraftId) -> Result<Option<DraftUploadFloor>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT upload_folder_id, upload_uidvalidity, upload_first_uidnext, \
+                 upload_uidnext, upload_version FROM drafts WHERE id = ?1",
+                params![id.0],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((Some(folder), Some(validity), Some(first), Some(next), Some(version))) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(DraftUploadFloor {
+            folder: FolderId(folder),
+            uidvalidity: narrow(validity, "upload_uidvalidity")?,
+            first_uidnext: narrow(first, "upload_first_uidnext")?,
+            uidnext: narrow(next, "upload_uidnext")?,
+            version,
+        }))
+    }
+
+    /// Floors of the account's drafts deleted with an upload unfinished
+    /// (#2205), oldest first: their copies at or above the floor are still to
+    /// remove.
+    pub fn draft_upload_leftovers(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<DraftUploadLeftover>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, folder_id, uidvalidity, first_uidnext, message_id_header \
+             FROM draft_upload_leftovers WHERE account_id = ?1 ORDER BY id",
+        )?;
+        let mut rows = stmt.query(params![account.0])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(DraftUploadLeftover {
+                id: r.get(0)?,
+                folder: FolderId(r.get(1)?),
+                uidvalidity: narrow(r.get(2)?, "uidvalidity")?,
+                first_uidnext: narrow(r.get(3)?, "first_uidnext")?,
+                message_id_header: r.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The leftovers of [`Store::draft_upload_leftovers`] entry `id` are gone,
+    /// or can no longer be told apart.
+    pub fn forget_draft_upload_leftover(&self, id: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM draft_upload_leftovers WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Records where an upload try begins, before its APPEND (#2205).
+    /// [`Store::draft_uploaded`] clears it.
+    pub fn set_draft_upload_floor(
+        &self,
+        id: DraftId,
+        floor: &DraftUploadFloor,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE drafts SET upload_folder_id = ?2, upload_uidvalidity = ?3, \
+             upload_first_uidnext = ?4, upload_uidnext = ?5, upload_version = ?6 WHERE id = ?1",
+            params![
+                id.0,
+                floor.folder.0,
+                floor.uidvalidity,
+                floor.first_uidnext,
+                floor.uidnext,
+                floor.version
+            ],
         )?;
         Ok(())
     }

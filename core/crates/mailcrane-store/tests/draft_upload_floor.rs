@@ -1,0 +1,118 @@
+//! #2205: where a draft's unfinished uploads began. Written before each
+//! APPEND, kept across edits, cleared by a finished upload; a draft deleted
+//! with one unfinished leaves it for the next upload to clean up.
+
+use mailcrane_store::{
+    AccountId, DraftFields, DraftUploadFloor, FolderId, FolderRole, NewAccount, NewFolder,
+    Security, Store,
+};
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+const NOW: i64 = 1_800_000_000;
+
+fn fixture() -> Result<(Store, AccountId, FolderId), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&NewAccount {
+        display_name: "Ann".into(),
+        email: "ann@example.org".into(),
+        imap_host: "localhost".into(),
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "localhost".into(),
+        smtp_port: 465,
+        smtp_security: Security::Tls,
+        username: "ann@example.org".into(),
+    })?;
+    let drafts = store.upsert_folder(&NewFolder {
+        account_id: account,
+        remote_name: "Drafts".into(),
+        display_name: "Drafts".into(),
+        delimiter: Some("/".into()),
+        role: Some(FolderRole::Drafts),
+        uidvalidity: Some(1),
+        uidnext: Some(100),
+        highestmodseq: None,
+        is_subscribed: true,
+        selectable: true,
+        virtual_role: None,
+    })?;
+    Ok((store, account, drafts))
+}
+
+fn fields(body: &str) -> DraftFields {
+    DraftFields {
+        subject: "Plans".into(),
+        body: body.into(),
+        ..Default::default()
+    }
+}
+
+fn floor(folder: FolderId, version: i64) -> DraftUploadFloor {
+    DraftUploadFloor {
+        folder,
+        uidvalidity: u32::MAX,
+        first_uidnext: 40,
+        uidnext: u32::MAX,
+        version,
+    }
+}
+
+#[test]
+fn the_floor_round_trips_survives_an_edit_and_an_upload_clears_it() -> R {
+    let (store, account, drafts) = fixture()?;
+    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    assert_eq!(store.draft_upload_floor(id)?, None, "none on a new draft");
+    let written = floor(drafts, 1);
+    store.set_draft_upload_floor(id, &written)?;
+    assert_eq!(store.draft_upload_floor(id)?, Some(written));
+
+    store.update_draft(id, &fields("Two"), NOW + 1)?;
+    assert_eq!(
+        store.draft_upload_floor(id)?,
+        Some(written),
+        "an edit keeps it: the older version's leftover is still ours"
+    );
+
+    store.draft_uploaded(id, 2, drafts, Some(50))?;
+    assert_eq!(store.draft_upload_floor(id)?, None);
+    assert!(store.draft_upload_leftovers(account)?.is_empty());
+    store.delete_draft(id)?;
+    assert!(
+        store.draft_upload_leftovers(account)?.is_empty(),
+        "nothing left to clean up"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_draft_deleted_with_an_upload_unfinished_leaves_its_floor() -> R {
+    let (store, account, drafts) = fixture()?;
+    let id = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    store.set_draft_upload_floor(id, &floor(drafts, 1))?;
+    store.delete_draft(id)?;
+
+    let left = store.draft_upload_leftovers(account)?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].folder, drafts);
+    assert_eq!(left[0].uidvalidity, u32::MAX);
+    assert_eq!(left[0].first_uidnext, 40);
+    assert_eq!(left[0].message_id_header, "a@example.org");
+    store.forget_draft_upload_leftover(left[0].id)?;
+    assert!(store.draft_upload_leftovers(account)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn removing_the_account_leaves_nothing_behind() -> R {
+    let (store, account, drafts) = fixture()?;
+    let kept = store.create_draft(account, &fields("One"), "a@example.org", NOW)?;
+    store.set_draft_upload_floor(kept, &floor(drafts, 1))?;
+    let deleted = store.create_draft(account, &fields("Two"), "b@example.org", NOW)?;
+    store.set_draft_upload_floor(deleted, &floor(drafts, 1))?;
+    store.delete_draft(deleted)?;
+
+    assert!(store.delete_account(account)?);
+    assert!(store.draft_upload_leftovers(account)?.is_empty());
+    Ok(())
+}

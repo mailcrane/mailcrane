@@ -16,8 +16,8 @@ use mailcrane_mime::{
     TransferEncoding,
 };
 use mailcrane_store::{
-    AccountId, Draft, DraftFields, DraftId, FolderId, FolderRole, MessageId, OpKind, OpMessage,
-    ServerCopy, Store, StoreError,
+    AccountId, Draft, DraftFields, DraftId, DraftUploadFloor, DraftUploadLeftover, FolderId,
+    FolderRole, MessageId, OpKind, OpMessage, ServerCopy, Store, StoreError,
 };
 
 mod fields;
@@ -490,7 +490,8 @@ pub async fn upload_drafts(
         .into_iter()
         .filter(|d| d.dirty && !held.contains(&d.id))
         .collect();
-    if pending.is_empty() {
+    let leftovers = store.draft_upload_leftovers(account)?;
+    if pending.is_empty() && leftovers.is_empty() {
         return Ok(report);
     }
     let Some(folder) = drafts_folder(store, account)? else {
@@ -502,6 +503,19 @@ pub async fn upload_drafts(
         .get_folder(folder)?
         .map(|f| f.details.remote_name)
         .ok_or(SyncError::UnknownFolder)?;
+    if !leftovers.is_empty() {
+        match remove_leftovers(store, session, account, &leftovers, folder, &raw_name).await {
+            Ok(()) => {}
+            Err(ChangeError::Imap(ImapError::Store(e))) => return Err(SyncError::Store(e)),
+            // Kept for the next upload; the drafts wait with them, as after
+            // any failed upload, without counting it against one of them.
+            Err(error) => {
+                tracing::info!(%error, "draft leftovers not removed yet");
+                report.remaining = pending.len();
+                return Ok(report);
+            }
+        }
+    }
     for (index, draft) in pending.iter().enumerate() {
         if draft.next_attempt_at > now {
             report.remaining = report.remaining.saturating_add(1);
@@ -546,6 +560,66 @@ pub async fn upload_drafts(
     Ok(report)
 }
 
+/// Removes the copies lost OKs left for drafts deleted since (#2205): with
+/// the draft gone, nothing else would know them as ours.
+async fn remove_leftovers(
+    store: &Store,
+    session: &mut Session,
+    account: AccountId,
+    leftovers: &[DraftUploadLeftover],
+    folder: FolderId,
+    raw_name: &str,
+) -> Result<(), ChangeError> {
+    let store_error = |e| ChangeError::Imap(ImapError::Store(e));
+    let info = session.select(raw_name).await?;
+    // Copies of drafts kept on this device are never leftovers. Draft ids
+    // start at 1, so no draft is left out.
+    let kept: BTreeSet<u32> = store
+        .draft_uids_in(folder, DraftId(0))
+        .map_err(store_error)?
+        .into_iter()
+        .collect();
+    for leftover in leftovers {
+        // Another Drafts folder, or this one renumbered: they can't be told
+        // from other copies now. A draft of the account with the same id (an
+        // undone send, #1042) takes over its copies, which its own upload
+        // replaces.
+        let void = leftover.folder != folder
+            || info.uidvalidity == 0
+            || leftover.uidvalidity != info.uidvalidity
+            || store
+                .find_draft(&leftover.message_id_header)
+                .map_err(store_error)?
+                .is_some_and(|d| d.account_id == account);
+        if !void {
+            // No answer (#1924): tried again next time.
+            let Some(hits) = session
+                .uid_search_message_id(&leftover.message_id_header)
+                .await?
+                .hits()
+            else {
+                continue;
+            };
+            let gone: Vec<u32> = hits
+                .into_iter()
+                .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid))
+                .collect();
+            if !gone.is_empty() {
+                session
+                    .uid_store_flag(&gone, SystemFlag::Deleted, true)
+                    .await?;
+                if session.supports_uid_expunge() {
+                    session.uid_expunge(&gone).await?;
+                }
+            }
+        }
+        store
+            .forget_draft_upload_leftover(leftover.id)
+            .map_err(store_error)?;
+    }
+    Ok(())
+}
+
 /// Puts off `draft`'s next upload after `error`. A draft is never dropped:
 /// a permanent refusal waits as long as possible and tries again, in case
 /// the folder comes back (or, for an encrypted draft, an own key is added).
@@ -576,7 +650,15 @@ async fn upload_one(
     now: i64,
 ) -> Result<usize, ChangeError> {
     let store_error = |e| ChangeError::Imap(ImapError::Store(e));
-    session.select(raw_name).await?;
+    let info = session.select(raw_name).await?;
+    // Where this draft's unfinished uploads began (#2205), void once the
+    // folder is renumbered or the server names no UIDVALIDITY.
+    let floor = store
+        .draft_upload_floor(draft.id)
+        .map_err(store_error)?
+        .filter(|f| {
+            f.folder == folder && info.uidvalidity != 0 && f.uidvalidity == info.uidvalidity
+        });
     let ours = draft
         .server_uid
         .filter(|_| draft.server_folder_id == Some(folder));
@@ -597,13 +679,24 @@ async fn upload_one(
         .filter(|uid| !others.contains(uid))
         .collect();
 
+    // Copies left by our own interrupted uploads (#2205): an APPEND whose OK
+    // was lost may still have stored its copy. They are at or above the floor;
+    // one from the version sent now, at or above that try's UIDNEXT, is taken
+    // as this upload, and the rest go with the old copy below.
+    let leftovers: BTreeSet<u32> = floor
+        .map(|f| before.range(f.first_uidnext..).copied().collect())
+        .unwrap_or_default();
+    let adopted = floor
+        .filter(|f| f.version == draft.version)
+        .and_then(|f| leftovers.range(f.uidnext..).next_back().copied());
+
     // Copies with our id that we didn't upload. A draft that was never on
     // the server can only find leftovers of its own interrupted uploads.
     let foreign: Vec<u32> = if draft.server_uid.is_some() {
         before
             .iter()
             .copied()
-            .filter(|uid| Some(*uid) != ours)
+            .filter(|uid| Some(*uid) != ours && !leftovers.contains(uid))
             .collect()
     } else {
         Vec::new()
@@ -639,21 +732,45 @@ async fn upload_one(
         kept += 1;
     }
 
-    let appended = session
-        .append(raw_name, AppendFlags::Draft, message)
-        .await?;
-    let new_uid = match appended {
+    let new_uid = match adopted {
         Some(uid) => Some(uid),
-        // Without UIDPLUS: the new copy is the one that wasn't there before.
-        // No answer is no new UID, as an empty one is (#1924).
-        None => session
-            .uid_search_message_id(&draft.message_id_header)
-            .await?
-            .hits()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|uid| !before.contains(uid) && !others.contains(uid))
-            .max(),
+        None => {
+            // Recorded before the APPEND, so a lost OK leaves a copy the next
+            // try knows as its own. The first floor since the last finished
+            // upload stays, so an older version's leftover is still ours.
+            if info.uidvalidity != 0 && info.uidnext != 0 {
+                let first_uidnext =
+                    floor.map_or(info.uidnext, |f| f.first_uidnext.min(info.uidnext));
+                store
+                    .set_draft_upload_floor(
+                        draft.id,
+                        &DraftUploadFloor {
+                            folder,
+                            uidvalidity: info.uidvalidity,
+                            first_uidnext,
+                            uidnext: info.uidnext,
+                            version: draft.version,
+                        },
+                    )
+                    .map_err(store_error)?;
+            }
+            let appended = session
+                .append(raw_name, AppendFlags::Draft, message)
+                .await?;
+            match appended {
+                Some(uid) => Some(uid),
+                // Without UIDPLUS: the new copy is the one that wasn't there
+                // before. No answer is no new UID, as an empty one is (#1924).
+                None => session
+                    .uid_search_message_id(&draft.message_id_header)
+                    .await?
+                    .hits()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|uid| !before.contains(uid) && !others.contains(uid))
+                    .max(),
+            }
+        }
     };
 
     // Its copy deleted or moved away while this ran (#1476): the copy just
@@ -666,12 +783,19 @@ async fn upload_one(
         .map_err(store_error)?
         .contains(&draft.id)
     {
-        if let Some(uid) = new_uid {
+        // Our own leftovers go too, not only the copy just added (#2205).
+        let ours_now: Vec<u32> = new_uid
+            .into_iter()
+            .chain(leftovers.iter().copied())
+            .collect::<BTreeSet<u32>>()
+            .into_iter()
+            .collect();
+        if !ours_now.is_empty() {
             session
-                .uid_store_flag(&[uid], SystemFlag::Deleted, true)
+                .uid_store_flag(&ours_now, SystemFlag::Deleted, true)
                 .await?;
             if session.supports_uid_expunge() {
-                session.uid_expunge(&[uid]).await?;
+                session.uid_expunge(&ours_now).await?;
             }
         }
         return Ok(kept);

@@ -226,7 +226,14 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
     {
         let conn = rusqlite::Connection::open(&path).expect("open");
         conn.execute_batch(
-            "ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
+            "DROP TRIGGER drafts_upload_leftover;
+             DROP TABLE draft_upload_leftovers;
+             ALTER TABLE drafts DROP COLUMN upload_folder_id;
+             ALTER TABLE drafts DROP COLUMN upload_uidvalidity;
+             ALTER TABLE drafts DROP COLUMN upload_first_uidnext;
+             ALTER TABLE drafts DROP COLUMN upload_uidnext;
+             ALTER TABLE drafts DROP COLUMN upload_version;
+             ALTER TABLE autocrypt_peers DROP COLUMN previous_fingerprint;
              ALTER TABLE autocrypt_peers DROP COLUMN key_changed_at;
              ALTER TABLE accounts DROP COLUMN pgp_require_screen_lock;
              DROP INDEX idx_messages_text_state;
