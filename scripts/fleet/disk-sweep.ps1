@@ -561,20 +561,31 @@ $busy = Get-BusyInfo $(if ($scanProcesses) { Get-ProcessTable } else { @() })
 $tierWhy = $null
 $tierHours = $KeepHours
 if ($freeNow -lt $CriticalSpaceGB) { $tierWhy = ('under {0} GB free ({1:n1} GB)' -f $CriticalSpaceGB, $freeNow); $tierHours = $CriticalSpaceKeepHours }
-elseif ($freeNow -le $LowSpaceGB) { $tierWhy = ('under {0} GB free ({1:n1} GB)' -f $LowSpaceGB, $freeNow); $tierHours = $LowSpaceKeepHours }
-else {
+elseif ($freeNow -le $LowSpaceGB) { $tierWhy = ('at most {0} GB free ({1:n1} GB)' -f $LowSpaceGB, $freeNow); $tierHours = $LowSpaceKeepHours }
+elseif (-not $PSBoundParameters.ContainsKey('KeepHours')) {
     $targetsNow = $TargetsGB
+    $partial = $false
     if ($targetsNow -lt 0) {
-        # Measured only when free space doesn't already decide; stops counting once past the line.
+        # Measured only when free space and -KeepHours don't already decide. At most 60 s in all; past that, or
+        # past the line, it stops: a walk cut short counts as over (the 6-h cutoff is the safe side).
         $targetsNow = 0.0
-        foreach ($root in @($worktrees, $agentRoot) | Where-Object { $_ }) {
-            foreach ($t in (Get-ChildItem -LiteralPath $root -Directory -Filter 'target-*' -ErrorAction SilentlyContinue | Where-Object { -not (Test-Reparse $_) })) {
-                if ($targetsNow -gt $TargetsLowGB) { break }
-                $targetsNow += (Measure-Tree $t.FullName 60).bytes / 1GB
-            }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $dirs = @(@($worktrees, $agentRoot) | Where-Object { $_ } | ForEach-Object {
+                Get-ChildItem -LiteralPath $_ -Directory -Filter 'target-*' -ErrorAction SilentlyContinue | Where-Object { -not (Test-Reparse $_) } })
+        foreach ($t in $dirs) {
+            if ($targetsNow -gt $TargetsLowGB) { break }
+            $left = 60 - $clock.Elapsed.TotalSeconds
+            if ($left -le 1) { $partial = $true; break }
+            $m = Measure-Tree $t.FullName $left
+            $targetsNow += $m.bytes / 1GB
+            if (-not $m.complete) { $partial = $true; break }
         }
     }
-    if ($targetsNow -gt $TargetsLowGB) { $tierWhy = ('the target folders hold {0:n1} GB, over {1} GB ({2:n1} GB free)' -f $targetsNow, $TargetsLowGB, $freeNow); $tierHours = $LowSpaceKeepHours }
+    if ($targetsNow -gt $TargetsLowGB -or $partial) {
+        $tierWhy = if ($partial -and $targetsNow -le $TargetsLowGB) { ('the target folders could not be measured in 60 s ({0:n1} GB counted, {1:n1} GB free)' -f $targetsNow, $freeNow) }
+        else { ('the target folders hold {0:n1} GB, over {1} GB ({2:n1} GB free)' -f $targetsNow, $TargetsLowGB, $freeNow) }
+        $tierHours = $LowSpaceKeepHours
+    }
 }
 if ($null -ne $tierWhy -and -not $PSBoundParameters.ContainsKey('KeepHours')) { $KeepHours = $tierHours }
 if ($null -ne $tierWhy) { Write-Output ('disk-sweep: {0}, so the cutoff is {1} h.' -f $tierWhy, $KeepHours) }

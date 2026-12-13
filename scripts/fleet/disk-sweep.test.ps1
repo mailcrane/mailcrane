@@ -95,7 +95,7 @@ try {
     # Under 50 GB free (#761) the cutoff is 6 h: of 12 units 1 to 12 h old, the 8 newest stay (1-8 h)
     # and the 4 older than 6 h beyond them go. -KeepHours given by hand still wins.
     $low = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 40
-    Assert-Equal $true (($low -join "`n") -match 'under 55 GB free .*cutoff is 6 h') 'low space says the cutoff is 6 h'
+    Assert-Equal $true (($low -join "`n") -match 'at most 55 GB free .*cutoff is 6 h') 'low space says the cutoff is 6 h'
     & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -FreeGB 40 -KeepHours 24 | Out-Null
     Assert-Equal 12 (Get-Count (Join-Path $build 'mailcrane-z')) 'an explicit -KeepHours overrides the low-space cutoff'
     & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -FreeGB 40 | Out-Null
@@ -103,7 +103,7 @@ try {
 
     # #872: no knife-edge at 50 GB. 50.4 GB free is the 6-h tier (it used to be 24 h), and so is exactly 55 GB;
     # 55.1 GB is not, unless the target folders hold over 50 GB, and the output says why.
-    foreach ($case in @(@(50.4, 6, 'under 55 GB free'), @(55, 6, 'under 55 GB free'))) {
+    foreach ($case in @(@(50.4, 6, 'at most 55 GB free'), @(55, 6, 'at most 55 GB free'))) {
         $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB $case[0] -TargetsGB 1) -join "`n"
         Assert-Equal $true ($o -match ($case[2] + '.*cutoff is ' + $case[1] + ' h')) "$($case[0]) GB free: the 6-h tier"
     }
@@ -111,6 +111,12 @@ try {
     Assert-Equal $false ($o -match 'cutoff is') '55.1 GB free, targets 49 GB: the 24-h cutoff, no tier line'
     $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 80 -TargetsGB 52) -join "`n"
     Assert-Equal $true ($o -match 'target folders hold 52\.0 GB, over 50 GB .*cutoff is 6 h') 'target folders over 50 GB: the 6-h tier, with the reason'
+    # The real measurement: the fixture's target-seat folder holds files, so a tiny -TargetsLowGB is passed; an
+    # explicit -KeepHours skips it.
+    $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 80 -TargetsLowGB 0.0000001) -join "`n"
+    Assert-Equal $true ($o -match 'target folders hold .* GB, over 1E-07 GB .*cutoff is 6 h|target folders hold .* GB, over 0\.0000001 GB .*cutoff is 6 h') 'measured target folders over the line: the 6-h tier'
+    $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 80 -TargetsLowGB 0.0000001 -KeepHours 24) -join "`n"
+    Assert-Equal $false ($o -match 'cutoff is') 'an explicit -KeepHours skips the measuring'
     $o = (& powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 30 -TargetsGB 99) -join "`n"
     Assert-Equal $true ($o -match 'under 40 GB free .*cutoff is 2 h') 'under 40 GB stays the 2-h tier whatever the targets hold'
 
