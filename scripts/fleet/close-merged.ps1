@@ -20,6 +20,12 @@ issue's body, counted over its `- [ ]` lines outside comments and code, and one 
 what's left (the text after "remaining:", mentions defused) and what was ticked. Once per PR and issue:
 a run that finds that comment does nothing.
 
+-Pr <n> (#727) handles a PR merged into a stacked parent branch (any base but main and website, which the
+push run covers): it closes nothing, since the fix has not reached main and may never (the parent can be
+abandoned). For a fleet PR it posts one comment on each open issue the PR names with a closing keyword,
+saying where the fix went; once the parent merges into main, the push run closes the issue as usual. Once
+per PR and issue (the comment is the marker). Run by close-merged.yml on `pull_request_target: closed`.
+
 A refusal is printed and isn't an error. Exit code: 0, or 1 when GitHub couldn't be read or
 close-issue.ps1 hit an error (#871: one item's refusal doesn't fail the run).
 
@@ -32,7 +38,9 @@ scripts/fleet/close-merged.ps1 -Sha '3f2c1d0 9a8b7c6' -DryRun
 [CmdletBinding()]
 param(
     # The pushed commits, separated by spaces or commas (powershell -File passes one string).
-    [Parameter(Mandatory)] [string] $Sha,
+    [string] $Sha,
+    # A merged PR's number: the stacked-merge comment (#727) instead of closing, see above.
+    [Alias("Pr")] [int] $PrNumber,
     [string] $Repo = 'mailcrane/mailcrane',
     [switch] $DryRun
 )
@@ -125,6 +133,48 @@ function Update-PartOf($Pr) {
         }
     }
 }
+
+# A merged PR into a stacked parent branch (#727): comments where the fix went, closes nothing.
+function Update-Stacked([int] $Number) {
+    $tag = "close-merged: #$Number |"
+    $raw = Invoke-Gh @('api', "repos/$Repo/pulls/$Number")
+    if ($null -eq $raw) { Write-Host "$tag can't read the PR."; return 1 }
+    $pr = $raw | ConvertFrom-Json
+    $base = "$($pr.base.ref)"
+    if (-not $pr.merged_at) { Write-Host "$tag not merged: nothing to say."; return 0 }
+    if ($base -in @('main', 'website')) { Write-Host "$tag went into ${base}: the push run closes its issues."; return 0 }
+    # Rule 96: the closing line is the PR author's text; only the fleet account's PRs count.
+    $fleet = "$env:CLOSE_ISSUE_FLEET_ACCOUNT"
+    if (-not $fleet -or "$($pr.user.login)" -ne $fleet) { Write-Host "$tag isn't the fleet account's PR: skipped (rule 96)."; return 0 }
+    $issues = Get-ClosedIssues "$($pr.body)" $Repo
+    if ($issues.Count -eq 0) { Write-Host "$tag closes no issue."; return 0 }
+    $where = "branch ``$base``"
+    $owner = ($Repo -split '/')[0]
+    $parent = Invoke-Gh @('api', "repos/$Repo/pulls?state=all&head=${owner}:$base")
+    if ($parent) {
+        # An open PR first, then the newest: a branch can be the head of an abandoned PR and a live one.
+        $p = ($parent | ConvertFrom-Json) | ForEach-Object { $_ } | Sort-Object @{ Expression = { if ("$($_.state)" -eq 'open') { 0 } else { 1 } } }, @{ Expression = { [int]$_.number }; Descending = $true } | Select-Object -First 1
+        if ($p -and $p.number) { $where = "#$($p.number)'s branch ``$base``" }
+    }
+    $errs = 0
+    $marker = "**auto-close:** #$Number merged into a stacked branch."
+    foreach ($n in $issues) {
+        $state = Invoke-Gh @('issue', 'view', "$n", '--repo', $Repo, '--json', 'state')
+        if ($null -eq $state) { Write-Host "$tag can't read #$n."; $errs++; continue }
+        if (($state | ConvertFrom-Json).state -ne 'OPEN') { Write-Host "$tag #$n is closed already."; continue }
+        $found = Invoke-Gh @('api', '--paginate', "repos/$Repo/issues/$n/comments", '--jq', ".[] | select(.body | startswith(`"$marker`")) | .id")
+        if ($null -eq $found) { Write-Host "$tag can't read #$n's comments."; $errs++; continue }
+        if ("$found".Trim()) { Write-Host "$tag done on #$n already"; continue }
+        $note = "$marker Fixed in #$Number, merged into $where; the issue closes when this PR's commits reach main with it. If the parent is squashed, or never merges, close it by hand with close-issue.ps1 once the fix is on main."
+        if ($DryRun) { Write-Host "$tag would post on #$n" }
+        elseif ($null -eq (Invoke-Gh @('issue', 'comment', "$n", '--repo', $Repo, '--body', $note))) { Write-Host "$tag can't post on #$n."; $errs++ }
+        else { Write-Host "$tag posted on #$n" }
+    }
+    if ($errs -gt 0) { return 1 }
+    return 0
+}
+if ($PrNumber -gt 0) { exit (Update-Stacked $PrNumber) }
+if (-not $Sha) { Write-Output 'close-merged: give -Sha (the pushed commits) or -Pr (a merged PR number).'; exit 1 }
 
 $errors = 0
 # Set when GitHub's rate limit stops close-issue.ps1 (exit 3): the loops stop (#1019).

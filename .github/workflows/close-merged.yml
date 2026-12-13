@@ -11,6 +11,12 @@
 # closes). Nothing here comes from a PR branch: a push to main or website is
 # code that already passed review and the merge guards.
 #
+# A PR merged into a stacked parent branch (any base but main and website, #727) closes nothing: the fix
+# hasn't reached main and may never. On `pull_request_target: closed` (the workflow file is main's, never the stack branch's; no PR code is checked out) the `stacked` job runs
+# close-merged.ps1 -Pr <n>, which comments on each issue the fleet's PR closes, saying where the fix
+# went. When the parent merges into main, the push run above closes the issue. Only the PR's number
+# (GitHub's, a number) reaches the script; main's code is checked out, never the PR's.
+#
 # Token: the built-in one, with issues write (to comment and close) and read
 # on the rest. The fleet's account (whose PR bodies close-issue.ps1 trusts,
 # rule 96) comes from the repository variable FLEET_ACCOUNT, since this token
@@ -20,19 +26,22 @@ name: Close merged
 on:
   push:
     branches: [main, website]
+  pull_request_target: # zizmor: ignore[dangerous-triggers] main's script only; nothing from the PR is checked out or run (only its number reaches the script)
+    types: [closed]
+    branches-ignore: [main, website]
 
 permissions:
   contents: read
 
-concurrency:
-  group: close-merged
-  cancel-in-progress: false
-
 jobs:
   close:
-    if: github.repository == 'mailcrane/mailcrane' && vars.FLEET_ACCOUNT != ''
+    if: github.event_name == 'push' && github.repository == 'mailcrane/mailcrane' && vars.FLEET_ACCOUNT != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Push runs only: a PR event must never displace a queued push run (one pending run per group).
+    concurrency:
+      group: close-merged
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
@@ -54,3 +63,31 @@ jobs:
           CLOSE_ISSUE_FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
           DEV_SYNC_SEAT: auto-close
         run: scripts/fleet/close-merged.ps1 -Repo $env:REPO -Sha "$env:SHAS $env:AFTER"
+
+  stacked:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true && github.repository == 'mailcrane/mailcrane' && vars.FLEET_ACCOUNT != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: close-merged-stacked-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: scripts/fleet
+          persist-credentials: false
+
+      - name: Say where a stacked fix went
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CLOSE_ISSUE_FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+          DEV_SYNC_SEAT: auto-close
+        run: scripts/fleet/close-merged.ps1 -Repo $env:REPO -Pr ([int]$env:PR_NUMBER)

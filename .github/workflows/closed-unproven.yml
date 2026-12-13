@@ -1,0 +1,49 @@
+# Comments once on an issue the fleet closed as completed with no merged fix and no closing evidence (#727).
+# It never reopens (a person may have closed it on purpose) and never touches an issue a maintainer closed:
+# see scripts/fleet/closed-unproven.ps1. pr-sweep.ps1's ISSUE-CLOSED-WITHOUT-FIX row is the lead's flag.
+# Main's code only; the fleet's account comes from the repository variable FLEET_ACCOUNT (rule 96).
+name: Closed unproven
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Say what it would do, comment on nothing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: closed-unproven
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'mailcrane/mailcrane' && vars.FLEET_ACCOUNT != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: scripts/fleet
+          persist-credentials: false
+
+      - name: Comment on issues closed without a fix
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          CLOSE_ISSUE_FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+          CLOSED_UNPROVEN_ACTORS: ${{ vars.ROADMAP_APP_ACTOR }}
+        run: |
+          $extra = if ($env:DRY_RUN -eq 'true') { @('-DryRun') } else { @() }
+          scripts/fleet/closed-unproven.ps1 -Repo $env:REPO @extra
