@@ -94,6 +94,27 @@ Check ($null -eq (Find-FleetStatus $list 'mailbot-review/cleared' 'success' ''))
 $script:statuses = '[' + (Status 'mailbot-review/cleared' 'fleet-account' 'failure') + ',' + (Status 'mailbot-review/cleared' 'fleet-account') + ']'
 Check ($null -eq (Find-FleetStatus (Read-HeadStatuses 'o/r' 'abc') 'mailbot-review/cleared' 'success' 'fleet-account')) 'the newest status decides (a revoked clearance)'
 
+# #1838: with -Statuses the helpers decide from the list given and make no API call; a failed read ($null)
+# is not cleared, no pass and no findings, and an empty list is the same.
+$script:calls = 0
+function Invoke-Gh([string[]] $Arguments) { $script:calls++; return '[]' }
+$all = Read-HeadStatuses 'o/r' 'abc'
+$script:calls = 0
+$given = @(
+    ([pscustomobject]@{ context = 'mailbot-review/findings'; state = 'failure'; description = '2 findings, 1 blocking'; created_at = '2026-11-29T01:00:00Z'; creator = [pscustomobject]@{ login = 'fleet-account' } }),
+    ([pscustomobject]@{ context = 'mailbot-qa/findings'; state = 'failure'; description = 'x'; created_at = '2026-11-29T01:00:00Z'; creator = [pscustomobject]@{ login = 'fleet-account' } }),
+    ([pscustomobject]@{ context = 'mailbot-qa/passed'; state = 'success'; description = 'verified'; created_at = '2026-11-29T00:00:00Z'; creator = [pscustomobject]@{ login = 'fleet-account' } })
+)
+Check ($null -ne (Get-ReviewFindings 'o/r' 'abc' 'fleet-account' $given)) '-Statuses: review findings found in the given list'
+Check ($null -ne (Get-QaPass 'o/r' 'abc' 'fleet-account' $given)) '-Statuses: the QA pass found in the given list'
+Check ($null -eq (Get-ReviewClearance 'o/r' 'abc' 'fleet-account' $given)) '-Statuses: no clearance in the given list'
+Check ($null -ne (Get-QaFindingsState 'o/r' 'abc' 'fleet-account' $given)) '-Statuses: QA findings state from the given list (the pass is older, so it does not settle them)'
+Check ($script:calls -eq 0) "-Statuses: no API call made (got $($script:calls))"
+foreach ($none in @($null, @())) {
+    Check ($null -eq (Get-ReviewClearance 'o/r' 'abc' 'fleet-account' $none) -and $null -eq (Get-QaPass 'o/r' 'abc' 'fleet-account' $none) -and $null -eq (Get-ReviewFindings 'o/r' 'abc' 'fleet-account' $none) -and $null -eq (Get-QaFindingsState 'o/r' 'abc' 'fleet-account' $none)) "-Statuses: a failed or empty read gives nothing ('$none')"
+}
+Check ($script:calls -eq 0) '-Statuses: a failed read is not retried by the helpers'
+
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0
