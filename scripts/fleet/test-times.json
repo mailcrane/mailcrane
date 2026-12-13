@@ -46,6 +46,7 @@
   "project-sync.test.ps1": 9,
   "qa-batch.test.ps1": 150,
   "qa-flow.test.ps1": 40,
+  "qa-helpers.test.ps1": 75,
   "qa-pass.test.ps1": 21,
   "qa-shots.test.ps1": 15,
   "queue-gate.test.ps1": 8,

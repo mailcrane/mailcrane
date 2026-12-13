@@ -1,0 +1,49 @@
+<#
+.SYNOPSIS
+What the QA helpers in this folder share (#722): the emulator-only device check and the foreground check.
+Dot-sourced, never run.
+
+.DESCRIPTION
+The caller sets $QaName (its name, for messages) first. This file defines $adbExe and $ghExe (QA_ADB and
+QA_GH swap them for fakes in the tests), Exit-Refused, Resolve-QaDevice and Assert-Foreground, and pulls in
+the emulator guard of qa-batch.ps1 (emu-guard.ps1). Every helper calls Resolve-QaDevice before any other adb
+call, and every adb call carries the serial it returned. The only package a helper names is $QaPackage.
+#>
+$adbExe = if ($env:QA_ADB) { $env:QA_ADB } else { 'adb' }
+$ghExe = if ($env:QA_GH) { $env:QA_GH } else { 'gh' }
+$QaPackage = 'app.mailcrane.debug'
+$QaRepo = 'mailcrane/mailcrane'
+function Exit-Refused([string] $Why) { [Console]::Out.WriteLine("${QaName}: refused: $Why"); exit 2 }
+. (Join-Path $PSScriptRoot '..\emu-guard.ps1')
+
+# The target device, or the run stops (exit 2) before anything else touches it: the given -Serial, or the
+# first enabled emulator of qa-emulators.json; it must be up, and ro.kernel.qemu or ro.boot.qemu must be 1.
+# Never the serial's look: a remote emulator is 127.0.0.1:5557 (#575).
+function Resolve-QaDevice([string] $Serial, [string] $Config) {
+    if (-not $Serial) {
+        $cfg = if ($Config) { $Config } else { Join-Path $PSScriptRoot '..\qa-emulators.json' }
+        try { $emus = @(Read-EmulatorConfig $cfg) } catch { Exit-Refused "cannot read $cfg ($($_.Exception.Message))" }
+        if ($emus.Count -eq 0) { Exit-Refused "no enabled emulator in $cfg." }
+        $Serial = Get-Serial $emus[0]
+    }
+    if ($Serial -notmatch '^[A-Za-z0-9.:_-]+$') { Exit-Refused 'odd serial.' }
+    if (-not (Test-DeviceState $Serial)) { Exit-Refused "$Serial is offline or not connected." }
+    if (-not (Test-IsEmulator $Serial)) { Exit-Refused "$Serial is not an emulator (ro.kernel.qemu / ro.boot.qemu isn't 1). Nothing was done." }
+    return $Serial
+}
+
+# Whether the debug app has the focus: dumpsys window's mCurrentFocus names app.mailcrane.debug.
+function Test-Foreground([string] $Serial) {
+    $r = Invoke-Adb $Serial @('shell', 'dumpsys', 'window')
+    if ($r.Code -ne 0) { return $false }
+    $focus = @($r.Out -split "`n" | Where-Object { $_ -match 'mCurrentFocus=' }) | Select-Object -First 1
+    return ("$focus" -match "[ /{]$([regex]::Escape($QaPackage))[/}]")
+}
+
+# The repository's .worktrees/qa-artifacts folder, from any worktree.
+function Get-QaArtifactRoot {
+    $g = Invoke-Native 'git' @('rev-parse', '--path-format=absolute', '--git-common-dir')
+    $common = $g.Out.Trim()
+    if ($g.Code -ne 0 -or -not $common) { Exit-Refused 'not inside the repository: pass -OutDir.' }
+    return (Join-Path (Split-Path $common -Parent) '.worktrees/qa-artifacts')
+}
