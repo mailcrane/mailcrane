@@ -207,6 +207,10 @@ class ConversationViewModel
         // Set when the screen really closed (#815): what completes after that goes to the list.
         private var closed = false
 
+        // Counts the closes (#2006): a delete started before one belongs to a screen that is gone, even when the
+        // conversation was opened again (which resets [closed]) before the core answered.
+        private var closes = 0
+
         private val _moveTargets = MutableStateFlow<Pair<Long, List<FolderSummary>>?>(null)
 
         /** While a Move swipe's dialog is open: the message, and the folders of its account to offer. */
@@ -318,6 +322,7 @@ class ConversationViewModel
          */
         fun close() {
             closed = true
+            closes++
             // The question goes with the screen: it never pops up at a later open (#1383, as #1088 in the reader).
             cancelDeleteForGood()
             val left = _undo.value
@@ -507,6 +512,7 @@ class ConversationViewModel
             hold(message.id)
             _undo.update { it.copy(inFlight = it.inFlight + 1) }
             var asked = false
+            val openAt = closes
             viewModelScope
                 .launch {
                     val forGood = deletesForGood(message)
@@ -516,8 +522,9 @@ class ConversationViewModel
                             notApplied(message)
                             letGo(message.id, applied = false)
                         }
-                        // Closed while the core was asked: nothing deleted, and no question at a later open (#1088).
-                        forGood && closed -> letGo(message.id, applied = false)
+                        // Closed while the core was asked, even if opened again since: nothing deleted, and no
+                        // question at a later open (#1088, #2006).
+                        forGood && closes != openAt -> letGo(message.id, applied = false)
                         // Still acting and held: the question and then the confirmed delete let go (#1383 review).
                         forGood -> {
                             asked = true
@@ -1177,14 +1184,12 @@ private fun ExpandedMessageBody(
     DisposableEffect(viewModel) {
         back = conversation.cardOn(message.id)
         onDispose {
-            // Scrolled away, collapsed or closed: a link or file still waiting never opens by itself later, when the
-            // card shows again (#696, #1547). A rotation keeps it.
-            val leaving = activity?.isChangingConfigurations != true
-            viewModel.onHidden(leftForGood = leaving)
-            if (leaving) {
-                viewModel.closeDecryptedAttachments()
-                conversation.cardOff(message.id)
-            }
+            cardLeft(
+                leaving = activity?.isChangingConfigurations != true,
+                hidden = { viewModel.onHidden(leftForGood = it) },
+                closeFiles = { viewModel.closeDecryptedAttachments(keepOpened = it) },
+                cardOff = { conversation.cardOff(message.id) },
+            )
         }
     }
     LaunchedEffect(back, shown) {
@@ -1298,6 +1303,23 @@ class ExpandedCardScope(
      */
     val shown: Boolean,
 )
+
+/**
+ * A card left the composition. Scrolled away, collapsed or closed ([leaving]): a link or file still waiting never
+ * opens by itself later, when the card shows again (#696, #1547), and the card is off. A rotation keeps the message
+ * open and the card on, but still drops its decrypted files and a waiting "Open this file?", as the reader does
+ * (#1547 review, #2009): no plaintext copy stays on disk until the card leaves the screen.
+ */
+internal fun cardLeft(
+    leaving: Boolean,
+    hidden: (leftForGood: Boolean) -> Unit,
+    closeFiles: (keepOpened: Boolean) -> Unit,
+    cardOff: () -> Unit,
+) {
+    hidden(leaving)
+    closeFiles(!leaving)
+    if (leaving) cardOff()
+}
 
 /**
  * Whether an item at [offset] of [size] shows enough between [viewportStart] and [viewportEnd] to count as seen

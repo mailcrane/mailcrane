@@ -587,6 +587,9 @@ class MessageViewModel
                             // drops the stale rows from lists and search (#1026). The core decides which; the open path
                             // never deletes a row.
                             followed.staleFolders.forEach(folderRefresher::refreshSoon)
+                            // A page kept through a failure is this message's own: one that moved shows the failure,
+                            // as its actions and close now go to the copy (#2007 self-review).
+                            val stillShown = followed.messageId == messageId
                             // The copy, even when its body failed: Retry loads it, not the gone original (#986).
                             messageId = followed.messageId
                             saved[copyKey] = followed.messageId
@@ -596,7 +599,9 @@ class MessageViewModel
                             val kind = followed.failure
                             if (kind != null && movedTo != null) keepWhereItWent(kind, movedTo) else forgetWhereItWent()
                             if (kind != null) {
-                                _state.value = MessageState.Failed(kind, movedTo)
+                                if (!stillShown || !keepsPageOn(kind, keepShown)) {
+                                    _state.value = MessageState.Failed(kind, movedTo)
+                                }
                                 return@launch
                             }
                             message = core.getMessage(messageId, remoteAllowed)
@@ -620,10 +625,22 @@ class MessageViewModel
                         // Any other failure replaces it, as on the follow's own path.
                         val kept = if (e.kind == SyncErrorKind.MESSAGE_GONE) savedFailure() else null
                         if (kept == null) forgetWhereItWent()
-                        _state.value = kept ?: MessageState.Failed(e.kind)
+                        if (kept != null || !keepsPageOn(e.kind, keepShown)) {
+                            _state.value = kept ?: MessageState.Failed(e.kind)
+                        }
                     }
                 }
         }
+
+        /**
+         * Whether a read again with the page kept shown ([keepShown], a conversation card back on screen) keeps that
+         * page after failing with [kind] (#2007): a passing failure does, so the card doesn't shrink to an error row
+         * under the finger and the list doesn't jump. A message that's gone or moved says so.
+         */
+        private fun keepsPageOn(
+            kind: SyncErrorKind,
+            keepShown: Boolean,
+        ): Boolean = keepShown && kind !in GONE_KINDS && _state.value is MessageState.Ready
 
         /**
          * Share (#1407): the core's subject and plain text, for the share sheet. Nothing when the body isn't there
@@ -1157,7 +1174,13 @@ class MessageViewModel
             val generation = openGeneration.get()
             viewModelScope.launch {
                 try {
-                    val file = attachmentFile(attachment.partId, dir)
+                    val folder = decryptedFolderName
+                    var file = attachmentFile(attachment.partId, dir)
+                    // A rotation moved the decrypted files to a new folder while this one saved, deleting its copy:
+                    // the screen is still there, so it saves again into the new one (#2009 self-review).
+                    if (file == null && folder != decryptedFolderName && generation == openGeneration.get()) {
+                        file = attachmentFile(attachment.partId, dir)
+                    }
                     // The screen was left for good while the (uncancellable) save ran: nothing opens on a later
                     // visit without a new tap, and the copy goes (#1547 review).
                     if (generation != openGeneration.get() || !isActive) {
