@@ -522,6 +522,14 @@ private fun Messages(
     LaunchedEffect(nearEnd, state.messages.size) {
         if (nearEnd) loadMore()
     }
+    // And once a read ends, as loadMore drops an ask made while one runs: a page that arrives before its load ends
+    // (the load's own reload) or a reload after new mail that keeps the number of rows left the end with no ask
+    // (#2172). Not after a failed load, which scrolling back to the end asks again, nor at the folder's end.
+    val idle = !state.isLoading && !state.isLoadingOlder
+    val askAfterRead by rememberUpdatedState(nearEnd && !state.olderFailed && !state.endReached)
+    LaunchedEffect(idle) {
+        if (idle && askAfterRead) loadMore()
+    }
     val byId = remember(state.messages) { state.messages.associateBy { it.id } }
     val today = now.toLocalDate()
     val showThreads = state.grouped && state.threads.isNotEmpty()

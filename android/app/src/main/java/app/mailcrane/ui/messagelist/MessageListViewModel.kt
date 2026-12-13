@@ -50,6 +50,11 @@ data class MessageListState(
     val isRefreshing: Boolean = false,
     /** Older messages are being loaded. */
     val isLoadingOlder: Boolean = false,
+    /**
+     * The last load of older messages failed: the end of the list asks again only when scrolled to anew, not by
+     * itself as each load ends (#2172), so an offline list doesn't ask over and over.
+     */
+    val olderFailed: Boolean = false,
     /** The server has no older messages. */
     val endReached: Boolean = false,
     /** Reading the database failed and nothing could be shown. */
@@ -915,8 +920,9 @@ class MessageListViewModel
         fun loadMore() {
             val current = _state.value
             if (current.isLoading || current.isLoadingOlder || current.endReached) return
-            _state.update { it.copy(isLoadingOlder = true) }
+            _state.update { it.copy(isLoadingOlder = true, olderFailed = false) }
             viewModelScope.launch {
+                var failed = false
                 try {
                     val shown = _state.value.messages.size
                     val moreStored = shown >= window
@@ -931,9 +937,11 @@ class MessageListViewModel
                         }
                     }
                 } catch (e: SyncFailure.Failed) {
+                    failed = true
                     postSyncFailure(e.kind)
                 } finally {
-                    _state.update { it.copy(isLoadingOlder = false) }
+                    // In one update: the list's end reads both as the load ends (#2172).
+                    _state.update { it.copy(isLoadingOlder = false, olderFailed = failed) }
                 }
             }
         }
