@@ -945,9 +945,7 @@ impl<'a> UidScan<'a> {
                 b'(' => open.push(b')'),
                 b'[' => open.push(b']'),
                 close @ (b')' | b']') => {
-                    if open.pop()? != close {
-                        return None;
-                    }
+                    open.pop().filter(|want| *want == close)?;
                 }
                 _ => {}
             }
