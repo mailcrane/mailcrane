@@ -135,7 +135,8 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The API steps can be slow on a busy runner (#1465).
+    timeout-minutes: 10
     permissions:
       contents: read
       # On a push to main: whether the merge queue's CI already passed on this
