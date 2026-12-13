@@ -530,6 +530,26 @@ class MessageListViewModelTest {
     }
 
     @Test
+    fun olderMailBusyWhileReadsWorkStopsAskingAfterAFewLoads() {
+        // Self-review: loadOlder meets BUSY each time while reads work. Each read clears the mark and the list asks
+        // again, but the waits keep growing and the fourth busy load counts as failed, not one fetch a second.
+        val core = FakeMailbox(stored = 10, onServer = 100)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+        core.loadOlderFailure = SyncErrorKind.BUSY
+        for (wait in MessageListViewModel.BUSY_RETRY_MS) {
+            vm.loadMore()
+            assertTrue(vm.state.value.olderBusy)
+            main.scheduler.advanceTimeBy(wait + 1)
+            assertFalse(vm.state.value.olderBusy)
+            assertFalse(vm.state.value.olderFailed)
+        }
+        vm.loadMore()
+        main.scheduler.advanceTimeBy(1)
+        assertFalse(vm.state.value.olderBusy)
+        assertTrue(vm.state.value.olderFailed)
+    }
+
+    @Test
     fun aDatabaseBusyForLongCountsAsAFailedLoad() {
         // #2172 review: a few tries, then it's left as a failed load, which scrolling back to the end asks again.
         val core = FakeMailbox(stored = 10, onServer = 100)

@@ -968,6 +968,7 @@ class MessageListViewModel
                             olderLoadsEnded = it.olderLoadsEnded + 1,
                         )
                     }
+                    busyStreak = if (busy) busyStreak + 1 else 0
                     if (busy) retryAfterBusy()
                 }
             }
@@ -977,21 +978,29 @@ class MessageListViewModel
         private var busyRetry: Job? = null
 
         /**
+         * BUSY answers in a row, loads and the reads after them, reset by a load that ends otherwise. It picks the
+         * wait in [BUSY_RETRY_MS], so a `loadOlder` busy while reads work doesn't restart the backoff on every load.
+         */
+        private var busyStreak = 0
+
+        /**
          * After a load met BUSY, reads the list again after [BUSY_RETRY_MS], each wait doubled, until a read works,
          * which clears [MessageListState.olderBusy] so the list's end asks again (#2172 review). Not only a change to
          * this folder ends BUSY: another folder's sync or a body download holds the database too, and says nothing
-         * here. After the last try, or a read failing otherwise, the load counts as failed: scrolling back asks.
+         * here. After the last try ([busyStreak] past the list, loads included), or a read failing otherwise, the load
+         * counts as failed: scrolling back asks.
          */
         private fun retryAfterBusy() {
             busyRetry?.cancel()
             busyRetry =
                 viewModelScope.launch {
-                    for (wait in BUSY_RETRY_MS) {
-                        delay(wait)
+                    while (busyStreak <= BUSY_RETRY_MS.size) {
+                        delay(BUSY_RETRY_MS[busyStreak - 1])
                         if (!_state.value.olderBusy) return@launch
                         val read = reload()
                         if (read == null) return@launch
                         if (read != SyncErrorKind.BUSY) break
+                        busyStreak++
                     }
                     _state.update { if (it.olderBusy) it.copy(olderBusy = false, olderFailed = true) else it }
                 }
