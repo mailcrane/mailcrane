@@ -15,7 +15,7 @@ use mailcrane_pgp::{
     format_autocrypt, minimal_key, parse_autocrypt, AutocryptHeader, HeaderKind, PreferEncrypt,
 };
 use mailcrane_store::{
-    AccountId, AutocryptPeer, AutocryptPeerKey, AutocryptSeen, FolderRole, Store,
+    AccountId, AutocryptPeer, AutocryptPeerKey, AutocryptSeen, FolderRole, PeerKeySource, Store,
     MAX_PEER_KEYS_PAGE,
 };
 
@@ -479,14 +479,15 @@ impl std::fmt::Debug for PeerKey {
 }
 
 /// One page of the keys `account` holds for its correspondents (#2030): each peer's own Autocrypt
-/// key, then the gossiped one when it's another key, ordered by address. `offset` entries are
-/// skipped and at most `limit` returned (1 to [`MAX_PEER_KEYS_PAGE`]; 0 counts as 1, so a caller
-/// can't loop on empty pages); a page shorter than asked is the last. `NotFound` for an unknown
-/// account. Keys are read at `now`.
+/// key, then the gossiped one when it's another key, ordered by address. `after` is the last
+/// entry of the page before, as its address and source (`None` for the first page); at most
+/// `limit` are returned (1 to [`MAX_PEER_KEYS_PAGE`]; 0 counts as 1, so a caller can't loop on
+/// empty pages); a page shorter than asked is the last. `NotFound` for an unknown account. Keys
+/// are read at `now`.
 pub fn peer_keys(
     store: &Store,
     account: AccountId,
-    offset: u32,
+    after: Option<(&str, PeerKeySource)>,
     limit: u32,
     now: i64,
 ) -> Result<Vec<PeerKey>, PgpError> {
@@ -495,7 +496,7 @@ pub fn peer_keys(
     }
     let limit = limit.clamp(1, MAX_PEER_KEYS_PAGE);
     Ok(store
-        .autocrypt_peer_keys_page(account, offset, limit)?
+        .autocrypt_peer_keys_page(account, after, limit)?
         .into_iter()
         .map(|entry| {
             let info = mailcrane_pgp::public_key_info_at(&entry.key, now).ok();
@@ -505,32 +506,43 @@ pub fn peer_keys(
 }
 
 /// Clears the key-change mark on `addr` in `account`, once the user has seen the change (#2030).
-/// `fingerprint` is the key the user was shown: if `addr`'s key has changed again since, nothing
-/// is cleared, so a newer change is never acknowledged unseen. Safe to repeat: no peer, no mark
-/// or another key is `Ok(false)`. `NotFound` for an unknown account.
+/// `fingerprint` and `key_changed_at` are what the user was shown: the key's fingerprint (empty
+/// for a key that no longer parses, as the list shows it) and the mark's date. If `addr`'s key
+/// has changed again since, even back to the same key, the date moved and nothing is cleared, so
+/// a newer change is never acknowledged unseen. Safe to repeat: no peer, no mark or another
+/// change is `Ok(false)`. `NotFound` for an unknown account.
 pub fn acknowledge_key_change(
     store: &Store,
     account: AccountId,
     addr: &str,
     fingerprint: &str,
+    key_changed_at: i64,
     now: i64,
 ) -> Result<bool, PgpError> {
     if own_address(store, account)?.is_none() {
         return Err(PgpError::NotFound);
     }
     let addr = addr.trim().to_ascii_lowercase();
-    let Some(key) = store
-        .autocrypt_peer(account, &addr)?
-        .and_then(|p| p.public_key)
-    else {
+    let Some(peer) = store.autocrypt_peer(account, &addr)? else {
         return Ok(false);
     };
-    let shown = self::fingerprint(&key, now)
-        .is_some_and(|current| current.eq_ignore_ascii_case(fingerprint.trim()));
-    if !shown {
+    let (Some(key), Some(changed_at)) = (peer.public_key, peer.key_changed_at) else {
+        return Ok(false);
+    };
+    if changed_at != key_changed_at {
         return Ok(false);
     }
-    Ok(store.clear_peer_key_change(account, &addr, &key)?)
+    let shown = fingerprint.trim();
+    let current = self::fingerprint(&key, now);
+    let same = match current {
+        Some(current) => current.eq_ignore_ascii_case(shown),
+        // A key that no longer parses is listed with no fingerprint (#2030 review).
+        None => shown.is_empty(),
+    };
+    if !same {
+        return Ok(false);
+    }
+    Ok(store.clear_peer_key_change(account, &addr, &key, key_changed_at)?)
 }
 
 #[cfg(test)]

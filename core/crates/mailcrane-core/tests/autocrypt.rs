@@ -18,7 +18,7 @@ use mailcrane_pgp::{
     base64_encode, format_autocrypt, parse_autocrypt, HeaderKind, PreferEncrypt, MAX_KEYDATA_BYTES,
 };
 use mailcrane_store::{
-    AccountId, FolderRole, NewAccount, PeerKeySource, Security as TlsSecurity, Store,
+    AccountId, AutocryptSeen, FolderRole, NewAccount, PeerKeySource, Security as TlsSecurity, Store,
 };
 use mailcrane_testkit::MemoryKeyWrap;
 use proptest::prelude::*;
@@ -468,19 +468,32 @@ fn a_key_change_is_marked_until_acknowledged() {
     assert_eq!(bob(&s, a).key_changed_at, Some(t1 + 2 * DAY));
 
     // The user was shown k2, but k3 has arrived since: that change stays marked.
-    assert!(!acknowledge_key_change(&s, a, "bob@example.org", &fingerprint(k2), now()).unwrap());
+    let ack = |fp: &str, at: i64| acknowledge_key_change(&s, a, "bob@example.org", fp, at, now());
+    assert!(!ack(&fingerprint(k2), t1 + DAY).unwrap());
+    assert!(
+        !ack(&fingerprint(k3), t1 + DAY).unwrap(),
+        "the key, but not the change shown"
+    );
     assert_eq!(bob(&s, a).key_changed_at, Some(t1 + 2 * DAY));
     let shown = fingerprint(k3).to_ascii_lowercase();
-    assert!(acknowledge_key_change(&s, a, " Bob@Example.org ", &shown, now()).unwrap());
+    assert!(
+        acknowledge_key_change(&s, a, " Bob@Example.org ", &shown, t1 + 2 * DAY, now()).unwrap()
+    );
     let p = bob(&s, a);
     assert_eq!((p.key_changed_at, p.previous_fingerprint), (None, None));
+    assert!(!ack(&shown, t1 + 2 * DAY).unwrap(), "safe to repeat");
     assert!(
-        !acknowledge_key_change(&s, a, "bob@example.org", &shown, now()).unwrap(),
-        "safe to repeat"
+        !acknowledge_key_change(&s, a, "nobody@example.org", &shown, t1 + 2 * DAY, now()).unwrap()
     );
-    assert!(!acknowledge_key_change(&s, a, "nobody@example.org", &shown, now()).unwrap());
     assert!(matches!(
-        acknowledge_key_change(&s, AccountId(a.0 + 1000), "bob@example.org", &shown, now()),
+        acknowledge_key_change(
+            &s,
+            AccountId(a.0 + 1000),
+            "bob@example.org",
+            &shown,
+            t1 + 2 * DAY,
+            now()
+        ),
         Err(PgpError::NotFound)
     ));
 
@@ -489,9 +502,11 @@ fn a_key_change_is_marked_until_acknowledged() {
     assert_eq!(bob(&s, a).previous_fingerprint, Some(fingerprint(k3)));
 }
 
-/// #2030: a change back to the key the user last knew, before they looked, clears the mark.
+/// #2030 (lead's decision on review): a change back to the key the user last knew, before they
+/// looked, keeps the mark: mail sent in between went to the other key, and a mark never vanishes
+/// unseen. Only acknowledging that change, by its date, clears it.
 #[test]
-fn a_change_back_to_the_known_key_clears_the_mark() {
+fn a_change_back_to_the_known_key_keeps_the_mark() {
     let (k1, k2) = (&keys()[0], &keys()[1]);
     let t1 = now() - 5 * DAY;
     let (s, a) = ann();
@@ -505,7 +520,81 @@ fn a_change_back_to_the_known_key_clears_the_mark() {
     }
     let p = bob(&s, a);
     assert_eq!(p.public_key.as_deref(), Some(k1.as_slice()));
-    assert_eq!((p.key_changed_at, p.previous_fingerprint), (None, None));
+    assert_eq!(
+        (p.key_changed_at, p.previous_fingerprint),
+        (Some(t1 + 2 * DAY), Some(fingerprint(k1)))
+    );
+    let ack = |at: i64| {
+        acknowledge_key_change(&s, a, "bob@example.org", &fingerprint(k1), at, now()).unwrap()
+    };
+    assert!(!ack(t1 + DAY), "the change to k2 isn't the newest one");
+    assert!(ack(t1 + 2 * DAY));
+    assert_eq!(bob(&s, a).key_changed_at, None);
+}
+
+/// #2030 review: k1 -> k2, the user is shown k2; then k3 and back to k2 arrive. The screen's
+/// acknowledge, with the k2 and the date it showed, clears nothing: the change through k3 was
+/// never seen.
+#[test]
+fn acknowledging_a_key_seen_before_it_changed_and_back_clears_nothing() {
+    let (k1, k2, k3) = (&keys()[0], &keys()[1], &keys()[2]);
+    let t1 = now() - 5 * DAY;
+    let (s, a) = ann();
+    let from = |at: i64, key: &[u8]| {
+        let raw = message(
+            "bob@example.org",
+            Some(at),
+            &[header("bob@example.org", key, false)],
+        );
+        intake(&s, a, None, &raw, now()).unwrap();
+    };
+    from(t1, k1);
+    from(t1 + DAY, k2);
+    let shown = bob(&s, a).key_changed_at.unwrap();
+    from(t1 + 2 * DAY, k3);
+    from(t1 + 3 * DAY, k2);
+    assert!(
+        !acknowledge_key_change(&s, a, "bob@example.org", &fingerprint(k2), shown, now()).unwrap()
+    );
+    let p = bob(&s, a);
+    assert_eq!(
+        (p.key_changed_at, p.previous_fingerprint),
+        (Some(t1 + 3 * DAY), Some(fingerprint(k1)))
+    );
+}
+
+/// #2030 review: a marked key that no longer parses is listed with no fingerprint; the screen
+/// acknowledges it with that empty fingerprint and the date it showed.
+#[test]
+fn an_unreadable_marked_key_is_acknowledged_by_its_date() {
+    let (s, a) = ann();
+    let bob_addr = "bob@example.org";
+    s.update_autocrypt_peer(
+        a,
+        bob_addr,
+        100,
+        Some(AutocryptSeen {
+            key: b"not a key",
+            prefer_encrypt: false,
+        }),
+    )
+    .unwrap();
+    s.record_peer_key_change(
+        a,
+        bob_addr,
+        b"not a key",
+        &"A".repeat(40),
+        &"B".repeat(40),
+        100,
+    )
+    .unwrap();
+    let listed = peer_keys(&s, a, None, 10, now()).unwrap();
+    assert!(listed[0].info.is_none());
+    let k1 = fingerprint(&keys()[0]);
+    assert!(!acknowledge_key_change(&s, a, bob_addr, &k1, 100, now()).unwrap());
+    assert!(!acknowledge_key_change(&s, a, bob_addr, "", 99, now()).unwrap());
+    assert!(acknowledge_key_change(&s, a, bob_addr, "", 100, now()).unwrap());
+    assert_eq!(bob(&s, a).key_changed_at, None);
 }
 
 /// #2030: gossip never marks a change: it isn't the peer's own key.
@@ -548,7 +637,7 @@ fn the_peer_keys_list() {
     s.update_autocrypt_gossip(a, "carol@example.org", t1, k1)
         .unwrap();
 
-    let all = peer_keys(&s, a, 0, 10, now()).unwrap();
+    let all = peer_keys(&s, a, None, 10, now()).unwrap();
     let summary: Vec<_> = all
         .iter()
         .map(|k| {
@@ -592,12 +681,17 @@ fn the_peer_keys_list() {
         "{debug}"
     );
 
-    // Pages: 0 counts as 1, past the end is empty.
-    assert_eq!(peer_keys(&s, a, 0, 0, now()).unwrap().len(), 1);
-    assert_eq!(peer_keys(&s, a, 2, u32::MAX, now()).unwrap().len(), 1);
-    assert!(peer_keys(&s, a, 3, 10, now()).unwrap().is_empty());
+    // Pages: 0 counts as 1, the page after an entry starts with the next, past the end is empty.
+    assert_eq!(peer_keys(&s, a, None, 0, now()).unwrap().len(), 1);
+    let bob_own = Some(("bob@example.org", PeerKeySource::Autocrypt));
+    let rest = peer_keys(&s, a, bob_own, u32::MAX, now()).unwrap();
+    assert_eq!(rest, all[1..]);
+    let bob_gossip = Some(("bob@example.org", PeerKeySource::Gossip));
+    assert_eq!(peer_keys(&s, a, bob_gossip, 10, now()).unwrap(), all[2..]);
+    let last = Some(("carol@example.org", PeerKeySource::Gossip));
+    assert!(peer_keys(&s, a, last, 10, now()).unwrap().is_empty());
     assert!(matches!(
-        peer_keys(&s, AccountId(a.0 + 1000), 0, 10, now()),
+        peer_keys(&s, AccountId(a.0 + 1000), None, 10, now()),
         Err(PgpError::NotFound)
     ));
 }

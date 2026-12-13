@@ -789,33 +789,45 @@ fn set_screen_lock(
 }
 
 /// One page of the account's contacts' keys (#2030): each correspondent's own Autocrypt key, then
-/// the gossiped one when it's another key, ordered by address. Skips `offset` entries and returns
-/// at most `limit` (1 to 200; 0 counts as 1); a page shorter than asked is the last. Read-only:
-/// needs no key wrap. `NotFound` for an unknown account.
+/// the gossiped one when it's another key, ordered by address. `after_addr` and `after_gossip`
+/// are the last entry of the page before: its `addr`, and whether its `source` is `Gossip`
+/// (`after_addr` `None` for the first page; `after_gossip` is then ignored). Returns at most
+/// `limit` (1 to 200; 0 counts as 1); a page shorter than asked is the last. A contact added by
+/// sync between two pages is never listed twice nor makes another skipped. Read-only: needs no
+/// key wrap. `NotFound` for an unknown account.
 #[uniffi::export]
 pub fn pgp_list_peer_keys(
     db_path: String,
     account_id: i64,
-    offset: u32,
+    after_addr: Option<String>,
+    after_gossip: bool,
     limit: u32,
 ) -> Result<Vec<PgpPeerKey>, PgpFailure> {
     const CALL: &str = "pgp_list_peer_keys";
     let store = open(CALL, &db_path)?;
-    let keys = autocrypt::peer_keys(&store, AccountId(account_id), offset, limit, unix_now())
+    let source = if after_gossip {
+        PeerKeySource::Gossip
+    } else {
+        PeerKeySource::Autocrypt
+    };
+    let after = after_addr.as_deref().map(|addr| (addr, source));
+    let keys = autocrypt::peer_keys(&store, AccountId(account_id), after, limit, unix_now())
         .map_err(|e| logged(CALL, (&e).into()))?;
     Ok(keys.iter().map(PgpPeerKey::from).collect())
 }
 
-/// Clears the key-change mark on `addr`'s key once the user has seen the change. `fingerprint` is
-/// the [`PgpPeerKey::fingerprint`] the user was shown: if the key changed again since, the mark
-/// stays and this is `false`, so list again. `false` too when there was no mark (safe to repeat).
-/// Needs no key wrap. `NotFound` for an unknown account.
+/// Clears the key-change mark on `addr`'s key once the user has seen the change. `fingerprint` and
+/// `key_changed_at` are the [`PgpPeerKey::fingerprint`] (empty for an unreadable key) and
+/// [`PgpPeerKey::key_changed_at`] the user was shown: if the key changed again since, even back
+/// to the same key, the mark stays and this is `false`, so list again. `false` too when there was
+/// no mark (safe to repeat). Needs no key wrap. `NotFound` for an unknown account.
 #[uniffi::export]
 pub fn pgp_acknowledge_peer_key_change(
     db_path: String,
     account_id: i64,
     addr: String,
     fingerprint: String,
+    key_changed_at: i64,
 ) -> Result<bool, PgpFailure> {
     const CALL: &str = "pgp_acknowledge_peer_key_change";
     let store = open(CALL, &db_path)?;
@@ -824,6 +836,7 @@ pub fn pgp_acknowledge_peer_key_change(
         AccountId(account_id),
         &addr,
         &fingerprint,
+        key_changed_at,
         unix_now(),
     )
     .map_err(|e| logged(CALL, (&e).into()))

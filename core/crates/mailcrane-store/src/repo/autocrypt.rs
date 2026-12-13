@@ -123,7 +123,7 @@ pub struct PeerUpdate {
     /// The key it replaced, when that was a different one: for the core to log the change by
     /// fingerprint.
     pub replaced: Option<Vec<u8>>,
-    /// Whether the replacement set, moved or cleared the peer's key-change mark (#2030), in the
+    /// Whether the replacement set or moved the peer's key-change mark (#2030), in the
     /// same transaction ([`Store::update_autocrypt_peer_marking`]).
     pub marked: bool,
 }
@@ -207,7 +207,10 @@ fn peer_in(
         .optional()?)
 }
 
-/// [`Store::record_peer_key_change`] on `conn`, which may be a transaction.
+/// [`Store::record_peer_key_change`] on `conn`, which may be a transaction. A change made while
+/// another is unacknowledged keeps that one's previous fingerprint, and a change back to it keeps
+/// the mark too (lead's decision on #2030): a switch back and forth is at least as suspicious as
+/// one change, and mail sent in between went to the other key. Only the user clears a mark.
 fn mark_change(
     conn: &rusqlite::Connection,
     account: AccountId,
@@ -219,25 +222,22 @@ fn mark_change(
 ) -> Result<bool, StoreError> {
     check_fingerprint(previous_fingerprint)?;
     check_fingerprint(new_fingerprint)?;
-    // SET expressions read the row as it was, so both see the old previous_fingerprint.
+    if previous_fingerprint == new_fingerprint {
+        // The same key re-armored isn't a change.
+        return Ok(false);
+    }
     let n = conn.execute(
-        "UPDATE autocrypt_peers SET \
-         key_changed_at = CASE WHEN COALESCE(previous_fingerprint, ?4) = ?5 \
-             THEN NULL ELSE ?6 END, \
-         previous_fingerprint = CASE WHEN COALESCE(previous_fingerprint, ?4) = ?5 \
-             THEN NULL ELSE COALESCE(previous_fingerprint, ?4) END \
+        "UPDATE autocrypt_peers SET key_changed_at = ?5, \
+         previous_fingerprint = COALESCE(previous_fingerprint, ?4) \
          WHERE account_id = ?1 AND addr = ?2 AND public_key = ?3",
-        params![
-            account.0,
-            addr,
-            key,
-            previous_fingerprint,
-            new_fingerprint,
-            at
-        ],
+        params![account.0, addr, key, previous_fingerprint, at],
     )?;
     Ok(n > 0)
 }
+
+/// How many times [`Store::update_autocrypt_peer_marking`] reads the stored key again when
+/// another writer replaced it between the fingerprinting and the write.
+const MARK_ATTEMPTS: usize = 3;
 
 impl Store {
     /// The state kept for `addr` (lower-cased) in `account`, if any.
@@ -268,6 +268,12 @@ impl Store {
     /// (#2030), so a key is never replaced without its mark: when the header's key replaces one
     /// of another fingerprint, as `fingerprint` reads both, the mark is set as
     /// [`Self::record_peer_key_change`] sets it. A key `fingerprint` can't read sets no mark.
+    ///
+    /// Key parsing never holds up other writers (the rule `sync::initial` keeps by running
+    /// intake after the urgent mark): both fingerprints are read before the write transaction,
+    /// which only checks that the stored key is still the one fingerprinted. When another writer
+    /// replaced it in between, this reads it again, [`MARK_ATTEMPTS`] times in all, then fails
+    /// with `SQLITE_BUSY` and changes nothing.
     pub fn update_autocrypt_peer_marking(
         &self,
         account: AccountId,
@@ -277,17 +283,53 @@ impl Store {
         fingerprint: &dyn Fn(&[u8]) -> Option<String>,
     ) -> Result<PeerUpdate, StoreError> {
         check(addr, header.map(|h| h.key))?;
+        let new_fp = header.and_then(|h| fingerprint(h.key));
+        for _ in 0..MARK_ATTEMPTS {
+            let before = peer_in(&self.conn, account, addr)?.and_then(|p| p.public_key);
+            let fps = match (header, before.as_deref(), new_fp.as_deref()) {
+                (Some(h), Some(k), Some(new)) if k != h.key => {
+                    fingerprint(k).map(|old| (old, new.to_owned()))
+                }
+                _ => None,
+            };
+            if let Some(update) =
+                self.update_peer_seen(account, addr, effective, header, before.as_deref(), fps)?
+            {
+                return Ok(update);
+            }
+        }
+        Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("the peer's key kept changing while it was read".to_owned()),
+        )))
+    }
+
+    /// One try of [`Self::update_autocrypt_peer_marking`]: `before` is the stored key the
+    /// fingerprints `fps` (old, new) were read for. `None` when the stored key isn't `before` any
+    /// more, so the caller reads again; nothing is written then.
+    fn update_peer_seen(
+        &self,
+        account: AccountId,
+        addr: &str,
+        effective: i64,
+        header: Option<AutocryptSeen<'_>>,
+        before: Option<&[u8]>,
+        fps: Option<(String, String)>,
+    ) -> Result<Option<PeerUpdate>, StoreError> {
         let tx = self.write_tx()?;
         let old = peer_in(&tx, account, addr)?;
+        let old_key = old.as_ref().and_then(|p| p.public_key.as_deref());
+        if header.is_some() && old_key != before {
+            return Ok(None);
+        }
         let stored_at = old.as_ref().and_then(|p| p.autocrypt_timestamp);
         if stored_at.is_some_and(|at| effective < at) {
-            return Ok(PeerUpdate::default());
+            return Ok(Some(PeerUpdate::default()));
         }
         let last_seen = old
             .as_ref()
             .and_then(|p| p.last_seen)
             .map_or(effective, |seen| seen.max(effective));
-        let old_key = old.as_ref().and_then(|p| p.public_key.as_deref());
         let old_prefer = old.as_ref().is_some_and(|p| p.prefer_encrypt);
         // The tie rule (module docs): at the same date, the larger (key, preference) wins.
         let take = header.filter(|h| {
@@ -313,8 +355,8 @@ impl Store {
                     ],
                 )?;
                 let replaced = old_key.filter(|k| *k != h.key);
-                let marked = match replaced.map(|k| (fingerprint(k), fingerprint(h.key))) {
-                    Some((Some(old), Some(new))) if old != new => {
+                let marked = match (replaced, fps) {
+                    (Some(_), Some((old, new))) => {
                         mark_change(&tx, account, addr, h.key, &old, &new, effective)?
                     }
                     _ => false,
@@ -336,7 +378,7 @@ impl Store {
             }
         };
         tx.commit()?;
-        Ok(update)
+        Ok(Some(update))
     }
 
     /// Level 1 "Key Gossip" for one `Autocrypt-Gossip` header naming `addr` (lower-cased) in a
@@ -382,8 +424,9 @@ impl Store {
     /// effective date `at`, the key before it having had `previous_fingerprint` (#2030). Nothing
     /// changes unless `key` is still the stored `public_key`, so a newer header processed in the
     /// meantime wins. An earlier unacknowledged change keeps its previous fingerprint: the mark
-    /// shows the key the user last knew. A change back to that key clears the mark. Returns
-    /// whether the row was updated.
+    /// shows the key the user last knew. A change back to that key keeps the mark, with this
+    /// date: only the user clears it ([`Self::clear_peer_key_change`]). The same fingerprint
+    /// twice isn't a change and marks nothing. Returns whether the row was updated.
     pub fn record_peer_key_change(
         &self,
         account: AccountId,
@@ -406,31 +449,36 @@ impl Store {
     }
 
     /// Clears the key-change mark on `addr` (lower-cased), once the user has seen it, while `key`
-    /// is still the stored `public_key`: a change that arrived after the user looked stays
-    /// marked. Returns whether a mark was cleared.
+    /// is still the stored `public_key` and `changed_at` its `key_changed_at`: the change the
+    /// user was shown. A change that arrived after the user looked, even one back to the same
+    /// key, moved the date and stays marked. Returns whether a mark was cleared.
     pub fn clear_peer_key_change(
         &self,
         account: AccountId,
         addr: &str,
         key: &[u8],
+        changed_at: i64,
     ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE autocrypt_peers SET previous_fingerprint = NULL, key_changed_at = NULL \
              WHERE account_id = ?1 AND addr = ?2 AND public_key = ?3 \
-             AND key_changed_at IS NOT NULL",
-            params![account.0, addr, key],
+             AND key_changed_at = ?4",
+            params![account.0, addr, key, changed_at],
         )?;
         Ok(n > 0)
     }
 
     /// One page of the keys `account` holds for its correspondents (#2030), ordered by address,
-    /// then the peer's own key before a gossiped one: `offset` entries skipped, at most `limit`
-    /// (capped at [`MAX_PEER_KEYS_PAGE`]) returned. A gossiped key identical to the peer's own
-    /// isn't listed twice. A page shorter than `limit` is the last.
+    /// then the peer's own key before a gossiped one: the entries after `after` (the last entry
+    /// of the page before, as its address and source; `None` for the first page), at most
+    /// `limit` (capped at [`MAX_PEER_KEYS_PAGE`]). A gossiped key identical to the peer's own
+    /// isn't listed twice. A page shorter than `limit` is the last. Paging by the last entry
+    /// rather than a count means a peer added by sync between two pages is never listed twice
+    /// nor makes another skipped.
     pub fn autocrypt_peer_keys_page(
         &self,
         account: AccountId,
-        offset: u32,
+        after: Option<(&str, PeerKeySource)>,
         limit: u32,
     ) -> Result<Vec<AutocryptPeerKey>, StoreError> {
         let limit = limit.min(MAX_PEER_KEYS_PAGE);
@@ -447,7 +495,9 @@ impl Store {
                  SELECT addr, 1 FROM autocrypt_peers \
                  WHERE account_id = ?1 AND gossip_key IS NOT NULL \
                  AND gossip_key IS NOT public_key), \
-             page AS (SELECT addr, gossip FROM entries ORDER BY addr, gossip LIMIT ?2 OFFSET ?3) \
+             page AS (SELECT addr, gossip FROM entries \
+                 WHERE ?3 IS NULL OR (addr, gossip) > (?3, ?4) \
+                 ORDER BY addr, gossip LIMIT ?2) \
              SELECT p.addr, page.gossip, \
                  CASE page.gossip WHEN 0 THEN p.public_key ELSE p.gossip_key END, \
                  CASE page.gossip WHEN 0 THEN p.autocrypt_timestamp ELSE p.gossip_timestamp END, \
@@ -458,7 +508,14 @@ impl Store {
              FROM page JOIN autocrypt_peers p ON p.account_id = ?1 AND p.addr = page.addr \
              ORDER BY page.addr, page.gossip",
         )?;
-        let rows = stmt.query_map(params![account.0, limit, offset], peer_key)?;
+        let (after_addr, after_gossip) = match after {
+            Some((addr, source)) => (Some(addr), source == PeerKeySource::Gossip),
+            None => (None, false),
+        };
+        let rows = stmt.query_map(
+            params![account.0, limit, after_addr, after_gossip],
+            peer_key,
+        )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

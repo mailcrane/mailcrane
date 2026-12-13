@@ -132,7 +132,8 @@ const FP3: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
 #[test]
 fn a_key_change_mark_keeps_the_known_key_and_needs_the_current_one() -> R {
     // #2030: the mark is set only while the given key is still the stored one, keeps the
-    // fingerprint from before the first unacknowledged change, and clears on a change back.
+    // fingerprint from before the first unacknowledged change, and stays on a change back
+    // (lead's decision on review: a mark never vanishes unseen).
     let (s, a) = store()?;
     s.update_autocrypt_peer(a, BOB, 100, seen(b"k2", false))?;
     assert!(
@@ -155,10 +156,19 @@ fn a_key_change_mark_keeps_the_known_key_and_needs_the_current_one() -> R {
     assert!(s.record_peer_key_change(a, BOB, b"k1", FP3, FP1, 300)?);
     let peer = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
     assert_eq!(
-        (peer.key_changed_at, peer.previous_fingerprint),
-        (None, None)
+        (peer.key_changed_at, peer.previous_fingerprint.as_deref()),
+        (Some(300), Some(FP1)),
+        "a change back stays marked"
     );
 
+    assert!(
+        !s.record_peer_key_change(a, BOB, b"k1", FP1, FP1, 400)?,
+        "the same fingerprint isn't a change"
+    );
+    assert_eq!(
+        s.autocrypt_peer(a, BOB)?.ok_or("row")?.key_changed_at,
+        Some(300)
+    );
     assert!(s
         .record_peer_key_change(a, BOB, b"k1", FP3, FP1, 300)
         .is_ok());
@@ -175,19 +185,23 @@ fn a_key_change_mark_keeps_the_known_key_and_needs_the_current_one() -> R {
 fn clearing_the_mark_says_whether_there_was_one() -> R {
     let (s, a) = store()?;
     s.update_autocrypt_peer(a, BOB, 100, seen(b"k2", false))?;
-    assert!(!s.clear_peer_key_change(a, BOB, b"k2")?);
+    assert!(!s.clear_peer_key_change(a, BOB, b"k2", 100)?);
     s.record_peer_key_change(a, BOB, b"k2", FP1, FP2, 100)?;
     assert!(
-        !s.clear_peer_key_change(a, BOB, b"k1")?,
+        !s.clear_peer_key_change(a, BOB, b"k1", 100)?,
         "a key the user wasn't shown clears nothing"
+    );
+    assert!(
+        !s.clear_peer_key_change(a, BOB, b"k2", 99)?,
+        "a change the user wasn't shown clears nothing"
     );
     assert!(s
         .autocrypt_peer(a, BOB)?
         .ok_or("row")?
         .key_changed_at
         .is_some());
-    assert!(s.clear_peer_key_change(a, BOB, b"k2")?);
-    assert!(!s.clear_peer_key_change(a, BOB, b"k2")?);
+    assert!(s.clear_peer_key_change(a, BOB, b"k2", 100)?);
+    assert!(!s.clear_peer_key_change(a, BOB, b"k2", 100)?);
     let peer = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
     assert_eq!(
         (peer.key_changed_at, peer.previous_fingerprint),
@@ -218,7 +232,7 @@ fn the_peer_keys_page_lists_own_then_gossip_by_address() -> R {
     s.update_autocrypt_gossip(a, "dave@example.org", 75, b"dave")?;
     s.update_autocrypt_peer(a, "eve@example.org", 60, None)?;
     s.record_peer_key_change(a, BOB, b"bob-own", FP1, FP2, 100)?;
-    let page = s.autocrypt_peer_keys_page(a, 0, 50)?;
+    let page = s.autocrypt_peer_keys_page(a, None, 50)?;
     assert_eq!(
         keys_of(&page),
         vec![
@@ -263,31 +277,44 @@ fn the_peer_keys_page_lists_own_then_gossip_by_address() -> R {
         smtp_security: Security::Tls,
         username: "zed".into(),
     })?;
-    assert!(s.autocrypt_peer_keys_page(other, 0, 50)?.is_empty());
+    assert!(s.autocrypt_peer_keys_page(other, None, 50)?.is_empty());
     Ok(())
 }
 
 #[test]
 fn the_peer_keys_page_pages_without_gaps_or_repeats() -> R {
     // #2030: 10,000 peers, each with an own and a gossiped key, read page by page: every entry
-    // once, in order; limits past the cap are capped, 0 gives nothing, past the end is empty.
+    // once, in order, even with peers added before the current page between reads (review:
+    // paging by the last entry, not a count); limits past the cap are capped, 0 gives
+    // nothing, past the end is empty.
     let (s, a) = store()?;
     let n = 10_000u32;
     for i in 0..n {
-        let addr = format!("p{i:05}@example.org");
+        let addr = format!("p{:05}@example.org", 2 * i + 1);
         s.update_autocrypt_peer(a, &addr, 100, seen(b"own", false))?;
         s.update_autocrypt_gossip(a, &addr, 100, b"gossip")?;
     }
-    let mut seen_keys = Vec::new();
-    let mut offset = 0u32;
+    let mut seen_keys: Vec<(String, PeerKeySource)> = Vec::new();
+    let mut added = 0u32;
     loop {
-        let page = s.autocrypt_peer_keys_page(a, offset, u32::MAX)?;
+        let after = seen_keys
+            .last()
+            .map(|(addr, source)| (addr.as_str(), *source));
+        let page = s.autocrypt_peer_keys_page(a, after, u32::MAX)?;
         assert!(page.len() <= MAX_PEER_KEYS_PAGE as usize);
         if page.is_empty() {
             break;
         }
-        offset += u32::try_from(page.len())?;
         seen_keys.extend(keys_of(&page));
+        // Sync adds a peer that sorts before the page just read: an offset would now repeat
+        // an entry.
+        s.update_autocrypt_peer(
+            a,
+            &format!("p{:05}@example.org", 2 * added),
+            100,
+            seen(b"own", false),
+        )?;
+        added += 1;
     }
     assert_eq!(seen_keys.len(), 2 * n as usize);
     let mut sorted = seen_keys.clone();
@@ -297,9 +324,15 @@ fn the_peer_keys_page_pages_without_gaps_or_repeats() -> R {
     });
     sorted.dedup();
     assert_eq!(sorted, seen_keys, "in order, none twice");
-    assert!(s.autocrypt_peer_keys_page(a, 0, 0)?.is_empty());
-    assert_eq!(s.autocrypt_peer_keys_page(a, 2 * n - 1, 10)?.len(), 1);
-    assert!(s.autocrypt_peer_keys_page(a, u32::MAX, 10)?.is_empty());
+    assert!(s.autocrypt_peer_keys_page(a, None, 0)?.is_empty());
+    let last_own = format!("p{:05}@example.org", 2 * n - 1);
+    let after_own = Some((last_own.as_str(), PeerKeySource::Autocrypt));
+    assert_eq!(
+        keys_of(&s.autocrypt_peer_keys_page(a, after_own, 10)?),
+        vec![(last_own.clone(), PeerKeySource::Gossip)]
+    );
+    let after_all = Some((last_own.as_str(), PeerKeySource::Gossip));
+    assert!(s.autocrypt_peer_keys_page(a, after_all, 10)?.is_empty());
     Ok(())
 }
 
@@ -335,7 +368,10 @@ fn a_marked_update_replaces_the_key_and_marks_it_together() -> R {
     // Unreadable keys set no mark; the same fingerprint re-armored neither.
     let unread = s.update_autocrypt_peer_marking(a, BOB, 400, seen(b"k9", false), &fp)?;
     assert!(unread.replaced.is_some() && !unread.marked);
-    s.clear_peer_key_change(a, BOB, b"k9")?;
+    assert!(
+        s.clear_peer_key_change(a, BOB, b"k9", 200)?,
+        "the mark stayed"
+    );
     s.update_autocrypt_peer_marking(a, BOB, 500, seen(b"k1", false), &fp)?;
     let same = s.update_autocrypt_peer_marking(a, BOB, 600, seen(b"k4", false), &fp)?;
     assert!(same.replaced.is_some() && !same.marked);
@@ -345,5 +381,61 @@ fn a_marked_update_replaces_the_key_and_marks_it_together() -> R {
     let plain = s.update_autocrypt_peer(a, BOB, 700, seen(b"k2", false))?;
     assert!(plain.replaced.is_some() && !plain.marked);
     assert_eq!(s.autocrypt_peer(a, BOB)?.ok_or("row")?.key_changed_at, None);
+    Ok(())
+}
+
+/// #2030 review: the fingerprints are read before the write transaction (key parsing never holds
+/// the write lock), and a key replaced by another writer in between is read again, so the mark
+/// names the key that was really replaced.
+#[test]
+fn a_marked_update_reads_fingerprints_outside_the_transaction_and_again_after_a_race() -> R {
+    let (s, a) = store()?;
+    s.update_autocrypt_peer(a, BOB, 100, seen(b"k1", false))?;
+    let raced = std::cell::Cell::new(false);
+    let fp = |key: &[u8]| {
+        if key == b"k1" && !raced.replace(true) {
+            // Another writer, while this one parses: a write here would fail inside a
+            // transaction on the same connection.
+            assert!(
+                s.update_autocrypt_peer(a, BOB, 150, seen(b"k3", false))
+                    .is_ok(),
+                "no transaction is open while keys are parsed"
+            );
+        }
+        match key {
+            b"k1" => Some(FP1.to_owned()),
+            b"k2" => Some(FP2.to_owned()),
+            b"k3" => Some(FP3.to_owned()),
+            _ => None,
+        }
+    };
+    let update = s.update_autocrypt_peer_marking(a, BOB, 200, seen(b"k2", false), &fp)?;
+    assert!(update.marked);
+    assert_eq!(update.replaced.as_deref(), Some(&b"k3"[..]));
+    let peer = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
+    assert_eq!(peer.public_key.as_deref(), Some(&b"k2"[..]));
+    assert_eq!(
+        (peer.key_changed_at, peer.previous_fingerprint.as_deref()),
+        (Some(200), Some(FP3))
+    );
+
+    // A key that keeps changing under it fails, changing nothing.
+    let busy = |key: &[u8]| {
+        let next: &[u8] = if key == b"k1" { b"k3" } else { b"k1" };
+        let at = s.autocrypt_peer(a, BOB).ok()??.autocrypt_timestamp? + 1;
+        s.update_autocrypt_peer(a, BOB, at, seen(next, false))
+            .ok()?;
+        Some(FP1.to_owned())
+    };
+    let before = s.autocrypt_peer(a, BOB)?.ok_or("row")?.public_key;
+    assert!(s
+        .update_autocrypt_peer_marking(a, BOB, 10_000, seen(b"k9", false), &busy)
+        .is_err());
+    let after = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
+    assert_ne!(after.public_key.as_deref(), Some(&b"k9"[..]));
+    assert_ne!(
+        after.public_key, before,
+        "only the racing writer changed it"
+    );
     Ok(())
 }

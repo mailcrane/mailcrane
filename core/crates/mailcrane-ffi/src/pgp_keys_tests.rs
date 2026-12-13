@@ -860,10 +860,10 @@ fn peer_keys_list_and_a_change_is_acknowledged() {
 
     let log = Everything::default();
     let listed = tracing::subscriber::with_default(log.clone(), || {
-        pgp_list_peer_keys(path.clone(), id, 0, 0).unwrap()
+        pgp_list_peer_keys(path.clone(), id, None, false, 0).unwrap()
     });
     assert_eq!(listed.len(), 1, "0 counts as 1");
-    let all = pgp_list_peer_keys(path.clone(), id, 0, 50).unwrap();
+    let all = pgp_list_peer_keys(path.clone(), id, None, false, 50).unwrap();
     assert_eq!(all.len(), 2);
     let first = &all[0];
     assert_eq!(first.addr, "alice@example.org");
@@ -874,16 +874,21 @@ fn peer_keys_list_and_a_change_is_acknowledged() {
     assert_eq!(first.previous_fingerprint, Some("E".repeat(40)));
     let zed = &all[1];
     assert_eq!((zed.source, zed.readable), (PgpKeySource::Gossip, false));
-    assert!(pgp_list_peer_keys(path.clone(), id, 2, 50)
-        .unwrap()
-        .is_empty());
+    let rest = pgp_list_peer_keys(path.clone(), id, Some(first.addr.clone()), false, 50).unwrap();
+    assert_eq!(rest, all[1..], "the page after alice's own key");
+    assert!(
+        pgp_list_peer_keys(path.clone(), id, Some(zed.addr.clone()), true, 50)
+            .unwrap()
+            .is_empty()
+    );
 
     assert_eq!(
         pgp_acknowledge_peer_key_change(
             path.clone(),
             id,
             "alice@example.org".into(),
-            "E".repeat(40)
+            "E".repeat(40),
+            100
         ),
         Ok(false),
         "not the key the user was shown"
@@ -892,8 +897,20 @@ fn peer_keys_list_and_a_change_is_acknowledged() {
         pgp_acknowledge_peer_key_change(
             path.clone(),
             id,
+            "alice@example.org".into(),
+            alice_fp.clone(),
+            99
+        ),
+        Ok(false),
+        "not the change the user was shown"
+    );
+    assert_eq!(
+        pgp_acknowledge_peer_key_change(
+            path.clone(),
+            id,
             "Alice@Example.org".into(),
-            alice_fp.clone()
+            alice_fp.clone(),
+            100
         ),
         Ok(true)
     );
@@ -902,11 +919,12 @@ fn peer_keys_list_and_a_change_is_acknowledged() {
             path.clone(),
             id,
             "alice@example.org".into(),
-            alice_fp.clone()
+            alice_fp.clone(),
+            100
         ),
         Ok(false)
     );
-    let again = pgp_list_peer_keys(path.clone(), id, 0, 1).unwrap();
+    let again = pgp_list_peer_keys(path.clone(), id, None, false, 1).unwrap();
     assert_eq!(
         (
             again[0].key_changed_at,
@@ -917,12 +935,13 @@ fn peer_keys_list_and_a_change_is_acknowledged() {
 
     let failures = tracing::subscriber::with_default(log.clone(), || {
         (
-            pgp_list_peer_keys(path.clone(), id + 1000, 0, 10),
+            pgp_list_peer_keys(path.clone(), id + 1000, None, false, 10),
             pgp_acknowledge_peer_key_change(
                 path.clone(),
                 id + 1000,
                 "alice@example.org".into(),
                 alice_fp.clone(),
+                100,
             ),
         )
     });
