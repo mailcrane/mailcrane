@@ -29,7 +29,7 @@ class UniffiReceiptCore(
     private val dbPath: String,
     private val outbox: OutboxSender? = null,
     private val io: CoroutineDispatcher = Dispatchers.IO,
-    // Pushes the account's local changes soon: Don't send's $MDNSent flag (#2069 review), as UniffiComposeCore does.
+    // Pushes the account's local changes soon: either answer's $MDNSent flag (#2069 review), as UniffiComposeCore does.
     private val pushLocalChanges: (accountId: Long) -> Unit = {},
     // Seams for tests: the FFI calls, and waking the outbox.
     private val queue: (String, Long) -> Unit = ::sendReadReceipt,
@@ -48,6 +48,13 @@ class UniffiReceiptCore(
                 wake(accountId)
             } catch (_: Exception) {
                 // It's queued, so not a refusal: the outbox sends it on its next run.
+            }
+            // The message's $MDNSent flag too (#2069 review): a receipt has no Sent copy, so the outbox run's copy
+            // pass, which used to push it, doesn't run for it.
+            try {
+                pushLocalChanges(accountId)
+            } catch (_: Exception) {
+                // Queued: the next sync pushes it.
             }
         }
     }

@@ -272,6 +272,39 @@ fn a_sent_receipt_is_not_kept_in_sent() {
     assert_eq!(sent.sent_copy, SentCopy::Skipped);
 }
 
+/// #2113: a receipt an older build recorded with its copy `pending` is
+/// never uploaded to Sent, nor counted, nor wakes the copy run.
+#[test]
+fn a_receipt_left_pending_by_an_older_build_is_not_copied() {
+    let s = Setup::new(None);
+    let m = s.deliver(&fixture("mdn-request.eml"));
+    send_read_receipt(&s.store, m, NOW).expect("sent");
+    let id = s.store.list_outbox(s.account).expect("outbox")[0].id;
+    assert!(s.store.claim_due_outbox(id, NOW).expect("claim"));
+    assert!(s
+        .store
+        .outbox_sent_as(id, &[], NOW, SentCopy::Pending)
+        .expect("recorded"));
+    let later = NOW + 3600;
+    assert!(s
+        .store
+        .pending_sent_copies(s.account, later)
+        .expect("store")
+        .is_empty());
+    assert_eq!(
+        s.store.count_pending_sent_copies(s.account).expect("store"),
+        0
+    );
+    assert!(s.store.sent_copy_accounts(later).expect("store").is_empty());
+    assert_eq!(
+        s.store
+            .next_sent_copy_at(s.account, NOW - 1)
+            .expect("store"),
+        None
+    );
+    assert_eq!(s.store.next_sent_copy_wake(NOW - 1).expect("store"), None);
+}
+
 #[test]
 fn decline_sends_nothing_and_marks_the_message() {
     let s = Setup::new(None);

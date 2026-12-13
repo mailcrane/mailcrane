@@ -16,11 +16,12 @@ class UniffiReceiptCoreTest {
                 UniffiReceiptCore(
                     dbPath = "db",
                     io = StandardTestDispatcher(testScheduler),
+                    pushLocalChanges = { calls += "push $it" },
                     queue = { db, id -> calls += "queue $db $id" },
                     wake = { calls += "wake $it" },
                 )
             core.send(accountId = 7, messageId = 42)
-            assertEquals(listOf("queue db 42", "wake 7"), calls)
+            assertEquals(listOf("queue db 42", "wake 7", "push 7"), calls)
         }
 
     @Test
@@ -45,6 +46,7 @@ class UniffiReceiptCoreTest {
                 UniffiReceiptCore(
                     dbPath = "db",
                     io = StandardTestDispatcher(testScheduler),
+                    pushLocalChanges = { woken += it },
                     queue = { _, _ -> throw ReceiptFailure.NotAsked() },
                     wake = { woken += it },
                 )

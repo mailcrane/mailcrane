@@ -795,14 +795,16 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Sent messages of the account whose copy is due to be uploaded.
+    /// Sent messages of the account whose copy is due to be uploaded. A
+    /// read receipt never is (#264), even one an older build recorded
+    /// `pending` (#2113): the copy queries below skip receipts too.
     pub fn pending_sent_copies(
         &self,
         account: AccountId,
         now: i64,
     ) -> Result<Vec<OutboxMessage>, StoreError> {
         self.outbox_where(
-            "account_id = ?1 AND state = 'sent' AND sent_copy = 'pending' AND copy_next_attempt_at <= ?2",
+            "account_id = ?1 AND state = 'sent' AND sent_copy = 'pending' AND receipt = 0 AND copy_next_attempt_at <= ?2",
             &[&account.0, &now],
         )
     }
@@ -811,7 +813,7 @@ impl Store {
     pub fn count_pending_sent_copies(&self, account: AccountId) -> Result<u64, StoreError> {
         let n: i64 = self.conn.query_row(
             "SELECT count(*) FROM outbox WHERE account_id = ?1 AND state = 'sent' \
-             AND sent_copy = 'pending'",
+             AND sent_copy = 'pending' AND receipt = 0",
             params![account.0],
             |r| r.get(0),
         )?;
@@ -832,7 +834,7 @@ impl Store {
     ) -> Result<Option<i64>, StoreError> {
         Ok(self.conn.query_row(
             "SELECT MIN(copy_next_attempt_at) FROM outbox WHERE account_id = ?1 \
-             AND state = 'sent' AND sent_copy = 'pending' AND copy_next_attempt_at > ?2 \
+             AND state = 'sent' AND sent_copy = 'pending' AND receipt = 0 AND copy_next_attempt_at > ?2 \
              AND copy_attempts < ?3",
             params![account.0, now, COPY_WAKE_ATTEMPTS],
             |r| r.get(0),
@@ -847,7 +849,7 @@ impl Store {
     pub fn next_sent_copy_wake(&self, now: i64) -> Result<Option<i64>, StoreError> {
         Ok(self.conn.query_row(
             "SELECT MIN(copy_next_attempt_at) FROM outbox WHERE state = 'sent' \
-             AND sent_copy = 'pending' AND copy_next_attempt_at > ?1 AND copy_attempts < ?2",
+             AND sent_copy = 'pending' AND receipt = 0 AND copy_next_attempt_at > ?1 AND copy_attempts < ?2",
             params![now, COPY_WAKE_ATTEMPTS],
             |r| r.get(0),
         )?)
@@ -859,7 +861,7 @@ impl Store {
     pub fn sent_copy_accounts(&self, now: i64) -> Result<Vec<AccountId>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT account_id FROM outbox WHERE state = 'sent' \
-             AND sent_copy = 'pending' AND copy_next_attempt_at <= ?1 ORDER BY account_id",
+             AND sent_copy = 'pending' AND receipt = 0 AND copy_next_attempt_at <= ?1 ORDER BY account_id",
         )?;
         let mut rows = stmt.query(params![now])?;
         let mut out = Vec::new();
