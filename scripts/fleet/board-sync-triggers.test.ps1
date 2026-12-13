@@ -64,6 +64,17 @@ $runs = foreach ($m in [regex]::Matches($code, '(?m)^( +)run:.*$')) {
 }
 Check (@($runs | Where-Object { $_ -match '\$\{\{\s*github\.event' }).Count -eq 0) 'no github.event field is expanded inside a run: block'
 
+# #1064: the three write switches (-Unstick, -Archive, -Fields) are on in the cron's and the dispatch's runs, where
+# the cap is 60 writes, and off in an event run, which stops at 5 and writes its own item. Otherwise the code
+# merged behind those switches only ever says what it would do.
+$sync = @($runs | Where-Object { $_ -match 'board-sync\.ps1' })
+Check ($sync.Count -eq 1) "exactly one run: block starts board-sync.ps1 (got $($sync.Count))"
+$syncText = ($sync -join "`n")
+foreach ($sw in '-Unstick', '-Archive', '-Fields') {
+    Check ($syncText -match [regex]::Escape($sw)) "the scheduled run passes $sw"
+}
+Check ($syncText -match '\$switches = if \(\$env:GITHUB_EVENT_NAME -in @\(.pull_request_target., .issues.\)\) \{ @\(\) \} else \{[^}]*-Unstick[^}]*\}' -and $syncText -match 'board-sync\.ps1 -MaxWrites \$max @switches') 'an event run passes no switch: they are chosen by the event name and splatted'
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
