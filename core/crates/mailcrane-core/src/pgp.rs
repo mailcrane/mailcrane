@@ -465,12 +465,14 @@ pub fn secret_key(
 /// policy's platform key can be made again (ADR 0010). Returns how many were cleared.
 ///
 /// It asks the platform once per policy whether its key is missing or invalidated, and unwraps
-/// nothing: no key is decrypted, and no screen-lock prompt is raised (#857 review).
+/// nothing: no key is decrypted, and no screen-lock prompt is raised (#857 review). Every verdict
+/// is reached before anything is cleared, and the clears run in one transaction, each only while
+/// the row still holds the blob that was judged: a secret stored again meanwhile is kept.
 pub fn remove_unusable_secret_keys(store: &Store, kw: &dyn KeyWrap) -> Result<usize, PgpError> {
     let mut gone: BTreeMap<i64, bool> = BTreeMap::new();
-    let mut cleared = 0;
+    let mut doomed = Vec::new();
     for row in store.pgp_keys()? {
-        let Some(wrapped) = &row.wrapped else {
+        let Some(wrapped) = row.wrapped else {
             continue;
         };
         // An unknown policy code is damage: no platform key can unwrap it, so it is as unusable
@@ -484,11 +486,22 @@ pub fn remove_unusable_secret_keys(store: &Store, kw: &dyn KeyWrap) -> Result<us
             }),
             None => true,
         };
-        if unusable && store.clear_pgp_wrapped_private(&row.fingerprint)? {
-            cleared += 1;
+        if unusable {
+            doomed.push((row.fingerprint, wrapped));
         }
     }
-    Ok(cleared)
+    Ok(store.in_transaction(|tx| {
+        let mut cleared = 0;
+        for (fingerprint, judged) in &doomed {
+            let still = tx
+                .pgp_key(fingerprint)?
+                .is_some_and(|row| row.wrapped.as_ref() == Some(judged));
+            if still && tx.clear_pgp_wrapped_private(fingerprint)? {
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    })?)
 }
 
 /// In debug builds, every address in every user id must be on an RFC 2606 domain.

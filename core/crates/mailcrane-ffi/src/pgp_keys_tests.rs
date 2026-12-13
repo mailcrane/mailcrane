@@ -370,6 +370,32 @@ fn removing_unusable_keys_leaves_them_imported_and_generate_works_again() {
 }
 
 #[test]
+fn removing_with_no_key_wrap_installed_clears_nothing_not_even_a_damaged_row() {
+    let (_dir, path) = database();
+    let id = account(&path);
+    let kw = MemoryKeyWrap::new();
+    let damaged = generate_key(Some(&kw), &path, id, "ann@example.org", "Ann").unwrap();
+    generate_key(Some(&kw), &path, id, "ann@example.org", "Ann").unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .unwrap();
+    raw.execute(
+        "UPDATE pgp_keys SET wrap_policy = 5 WHERE fingerprint = ?1",
+        [&damaged],
+    )
+    .unwrap();
+    drop(raw);
+    assert_eq!(
+        remove_unusable_secret_keys(None, &path),
+        Err(PgpFailure::KeyWrapNotInstalled)
+    );
+    // The call failed, so nothing changed (AGENTS.md section 3).
+    let store = Store::open(&path).unwrap();
+    let row = store.pgp_key(&damaged).unwrap().unwrap();
+    assert!(row.wrapped.is_some());
+}
+
+#[test]
 fn the_screen_lock_switch_asks_for_the_unlock_then_succeeds() {
     let (_dir, path) = database();
     let id = account(&path);

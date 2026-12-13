@@ -445,7 +445,8 @@ pub fn pgp_test_keys_only() -> bool {
 /// sees what an import adds. Needs no passphrase and no key wrap.
 #[uniffi::export]
 pub fn pgp_preview_keys(data: Vec<u8>) -> Result<Vec<PgpKeyPreview>, PgpFailure> {
-    // The file may hold an unprotected secret key: zeroed when dropped, like the passphrase.
+    // The file may hold an unprotected secret key: this copy is zeroed when dropped. UniFFI's
+    // buffer and the parser's copies are not (see "Memory, honestly" above).
     let data = Zeroizing::new(data);
     let keys = pgp::preview(&data).map_err(|e| logged("pgp_preview_keys", (&e).into()))?;
     Ok(keys
@@ -467,7 +468,8 @@ pub fn pgp_import_keys(
     data: Vec<u8>,
     passphrase: Option<Vec<u8>>,
 ) -> Result<Vec<ImportedKey>, PgpFailure> {
-    // The file may hold an unprotected secret key: zeroed when dropped, like the passphrase.
+    // The file may hold an unprotected secret key: this copy is zeroed when dropped. UniFFI's
+    // buffer and the parser's copies are not (see "Memory, honestly" above).
     let data = Zeroizing::new(data);
     let passphrase = passphrase.map(Zeroizing::new);
     import_keys(
@@ -659,6 +661,11 @@ pub fn pgp_remove_unusable_secret_keys(db_path: String) -> Result<u32, PgpFailur
 
 fn remove_unusable_secret_keys(kw: Option<&dyn KeyWrap>, db_path: &str) -> Result<u32, PgpFailure> {
     const CALL: &str = "pgp_remove_unusable_secret_keys";
+    // Refused before anything is read: without the platform's verdict the call would fail after
+    // clearing the damaged rows it needs no verdict for (#2077 self-review).
+    if kw.is_none() {
+        return Err(logged(CALL, PgpFailure::KeyWrapNotInstalled));
+    }
     let store = open(CALL, db_path)?;
     with_key_wrap(CALL, kw, |kw| pgp::remove_unusable_secret_keys(&store, kw)).map(count)
 }

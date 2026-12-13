@@ -1131,3 +1131,63 @@ fn a_secret_whose_importing_account_is_removed_meanwhile_is_not_stored_for_anoth
     assert_eq!(row.account, Some(a));
     assert_eq!(row.wrapped, None);
 }
+
+/// `MemoryKeyWrap` that runs `hook` once, on its first `key_state`: a write landing while the
+/// removal judges the rows.
+#[derive(Default)]
+struct RacingState {
+    memory: MemoryKeyWrap,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl KeyWrap for RacingState {
+    fn key_state(&self, policy: WrapPolicy) -> Result<KeyState, WrapError> {
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.memory.key_state(policy)
+    }
+    fn create_key(&self, policy: WrapPolicy) -> Result<(), WrapError> {
+        self.memory.create_key(policy)
+    }
+    fn delete_key(&self, policy: WrapPolicy) -> Result<(), WrapError> {
+        self.memory.delete_key(policy)
+    }
+    fn wrap(&self, policy: WrapPolicy, aad: &[u8], plaintext: &[u8]) -> Result<Wrapped, WrapError> {
+        self.memory.wrap(policy, aad, plaintext)
+    }
+    fn unwrap(
+        &self,
+        policy: WrapPolicy,
+        aad: &[u8],
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+        self.memory.unwrap(policy, aad, nonce, ciphertext)
+    }
+}
+
+#[test]
+fn a_secret_stored_again_while_the_removal_judges_it_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).unwrap();
+    let kw = RacingState::default();
+    let a = new_account(&store, "ann@example.org");
+    let key = generate_keys(&store, &kw, a, 1).remove(0);
+    kw.memory.remove_key(WrapPolicy::Plain);
+    // Another connection stores a fresh blob under the screen lock after the rows were read.
+    let fresh = WrappedPrivate {
+        ciphertext: vec![7; 48],
+        nonce: vec![9; 12],
+        policy: WrapPolicy::ScreenLock.code(),
+    };
+    let (other, blob, fp) = (path.clone(), fresh.clone(), key.clone());
+    *kw.hook.lock().unwrap() = Some(Box::new(move || {
+        let other = Store::open(&other).unwrap();
+        assert!(other.set_pgp_wrapped_private(&fp, &blob).unwrap());
+    }));
+    assert_eq!(pgp::remove_unusable_secret_keys(&store, &kw).unwrap(), 0);
+    assert_eq!(store.pgp_key(&key).unwrap().unwrap().wrapped, Some(fresh));
+}
