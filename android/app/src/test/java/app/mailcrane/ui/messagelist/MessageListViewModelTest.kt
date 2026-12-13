@@ -126,6 +126,9 @@ private class FakeMailbox(
 
     var threadReads = 0
 
+    /** The limit of each conversation read, in order (#2134). */
+    val threadLimits = mutableListOf<Int>()
+
     /** Runs as the conversations are read, after the messages (#1198). */
     var onListThreads: () -> Unit = {}
 
@@ -140,7 +143,9 @@ private class FakeMailbox(
         offset: Int,
         limit: Int,
     ): List<ThreadSummary> {
+        assertTrue("the core caps a page at 500", limit <= 500)
         threadReads++
+        threadLimits += limit
         onListThreads()
         val listed = threads
         threadGate?.let {
@@ -868,6 +873,92 @@ class MessageListViewModelTest {
     /** A conversation of message [id] alone, as the core lists it. */
     private fun oneMessageThread(id: Long) =
         ThreadSummary(id, "Message $id", listOf("Ana"), 1u, 1u, id, false, false, id)
+
+    /** #2134: a grouped folder of more than 500 conversations scrolls to its oldest one. */
+    @Test
+    fun aGroupedFolderScrollsPast500Conversations() =
+        runTest {
+            val n = 1_200
+            val core = FakeMailbox(stored = n).apply { threads = (n.toLong() downTo 1L).map { oneMessageThread(it) } }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            repeat(n / MessageListViewModel.PAGE_SIZE + 1) { vm.loadMore() }
+            assertTrue(vm.state.value.endReached)
+            assertEquals(
+                (n.toLong() downTo 1L).toList(),
+                vm.state.value.threads
+                    .map { it.threadId },
+            )
+            assertTrue("every read within the core's cap: ${core.threadLimits}", core.threadLimits.all { it <= 500 })
+        }
+
+    /** #2134: the rows at the chunk edges (250, 500) show once each, in order, with no gap. */
+    @Test
+    fun conversationsAtTheChunkEdgesShowOnceInOrder() =
+        runTest {
+            for (n in listOf(500, 501, 750, 1_000)) {
+                val core =
+                    FakeMailbox(stored = n).apply { threads = (n.toLong() downTo 1L).map { oneMessageThread(it) } }
+                val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+                repeat(n / MessageListViewModel.PAGE_SIZE + 1) { vm.loadMore() }
+                assertEquals(
+                    "$n conversations",
+                    (n.toLong() downTo 1L).toList(),
+                    vm.state.value.threads
+                        .map { it.threadId },
+                )
+            }
+        }
+
+    /** #2134: far fewer conversations than messages: a short chunk ends the read. */
+    @Test
+    fun aShortConversationChunkEndsTheRead() =
+        runTest {
+            val core = FakeMailbox(stored = 600).apply { threads = (100L downTo 1L).map { thread(it, 6u) } }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            repeat(600 / MessageListViewModel.PAGE_SIZE) { vm.loadMore() }
+            core.threadLimits.clear()
+            vm.refresh()
+            assertEquals("one read, stopped by its short chunk", 1, core.threadLimits.size)
+            assertEquals(100, vm.state.value.threads.size)
+        }
+
+    /** #2134: new mail between two chunks repeats a conversation; it shows once. */
+    @Test
+    fun aConversationRepeatedBetweenChunksShowsOnce() =
+        runTest {
+            val n = 600
+            val core = FakeMailbox(stored = n).apply { threads = (n.toLong() downTo 1L).map { oneMessageThread(it) } }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            repeat(n / MessageListViewModel.PAGE_SIZE) { vm.loadMore() }
+            // A new conversation arrives once the first chunk is read: the second starts one row early.
+            var reads = 0
+            core.onListThreads = {
+                if (++reads == 2) core.threads = listOf(oneMessageThread(n + 1L)) + core.threads
+            }
+            vm.refresh()
+            val ids =
+                vm.state.value.threads
+                    .map { it.threadId }
+            assertEquals("no duplicate: $ids", ids.distinct(), ids)
+            assertTrue((1L..n.toLong()).all { it in ids })
+        }
+
+    /** #2134: a failure on the second chunk keeps the conversations shown and posts the error. */
+    @Test
+    fun aFailedSecondChunkKeepsTheConversationsShown() =
+        runTest {
+            val n = 600
+            val core = FakeMailbox(stored = n).apply { threads = (n.toLong() downTo 1L).map { oneMessageThread(it) } }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            repeat(n / MessageListViewModel.PAGE_SIZE) { vm.loadMore() }
+            val shown = vm.state.value.threads
+            assertEquals(n, shown.size)
+            var reads = 0
+            core.onListThreads = { if (++reads == 2) throw SyncFailure.Failed(SyncErrorKind.STORAGE) }
+            vm.refresh()
+            assertEquals(shown, vm.state.value.threads)
+            assertEquals(SyncErrorKind.STORAGE, vm.errors.first())
+        }
 
     @Test
     fun conversationsFollowTheSetting() =
