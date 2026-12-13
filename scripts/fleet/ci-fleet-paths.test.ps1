@@ -39,7 +39,7 @@ Check ($rules.Count -ge 10) "the pick step's case has its rules (got $($rules.Co
 function Test-TurnsFleetOn([string] $File) {
     foreach ($rule in $rules) {
         foreach ($p in $rule.Patterns) {
-            if ($File -like $p) { return $rule.On }
+            if ($File -clike $p) { return $rule.On }
         }
     }
     return $false

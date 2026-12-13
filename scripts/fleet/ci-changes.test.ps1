@@ -94,7 +94,7 @@ $agentMd = New-Commit 'a role file' @{ '.claude/agents/mailcrane-dev.md' = "b`n"
 $boardSync = New-Commit 'board-sync.yml' @{ '.github/workflows/board-sync.yml' = "b`n" }
 $agentsMd = New-Commit 'AGENTS.md' @{ 'AGENTS.md' = "b`n" }
 $readme = New-Commit 'README.md' @{ 'README.md' = "b`n" }
-$changelog = New-Commit 'a changelog fragment' @{ 'docs/changelog.d/1234.fix.md' = "Fixed a thing.`n" }
+$changelog = New-Commit 'a changelog fragment' @{ 'docs/changelog.d/1234.fix.md' = "Mentions fleet.md#rules in prose.`n" }
 $arch = New-Commit 'docs/architecture.md' @{ 'docs/architecture.md' = "No link to the fleet doc here.`n" }
 $linked = New-Commit 'a doc that links to fleet.md#' @{ 'docs/guide.md' = "See [rules](fleet.md#rules-for-every-seat).`n" }
 $linkedSh = New-Commit 'a script that links to fleet.md#' @{ 'scripts/helper.sh' = "# see docs/fleet.md#rules-for-every-seat`n" }

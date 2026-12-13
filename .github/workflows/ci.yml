@@ -265,8 +265,10 @@ jobs:
             while IFS= read -r f; do
               case "$f" in
                 "") ;;
-                docs/dev-mail.md) other=true ;;
+                docs/dev-mail.md) other=true; if links_fleet "$f"; then fleet_reads=true; fi ;;
                 docs/fleet.md) fleet_reads=true ;;
+                # A fragment may mention fleet.md# in prose: it is never checked.
+                docs/changelog.d/*) ;;
                 # Other docs run the fleet tests only when they link to fleet.md#<anchor>, so the
                 # changelog fragments and ordinary docs still skip them (#1990).
                 docs/*) if links_fleet "$f"; then fleet_reads=true; fi ;;
