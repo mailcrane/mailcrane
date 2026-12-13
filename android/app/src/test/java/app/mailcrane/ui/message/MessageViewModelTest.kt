@@ -2905,6 +2905,14 @@ class MessageViewModelTest {
                 vm.closeDecryptedAttachments(keepOpened = true, release = {}) { it.deleteRecursively() }
             }
             vm.openAttachment(attachment(partId = "pgp/2"), cache)
+            // The old folder is deleted on the IO dispatcher, so the second save ends on another thread.
+            val deadline = System.nanoTime() + 10_000_000_000
+            while (vm.effects.items.value
+                    .isEmpty()
+            ) {
+                assertTrue("the open never ended", System.nanoTime() < deadline)
+                Thread.sleep(1)
+            }
             val opened = openedFiles(vm)
             assertEquals(1, opened.size)
             assertTrue(opened.single().exists())
