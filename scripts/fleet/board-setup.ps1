@@ -125,10 +125,14 @@ function Update-Views([bool] $Write) {
     $boards = @(@{ Label = 'the app board'; Number = $AppProject; Views = $app.views })
     if ($fleet -and $fleet.number) { $boards += @{ Label = "'$FleetBoardTitle'"; Number = [int]$fleet.number; Views = $fleet.views } }
     foreach ($b in $boards) {
-        $lines = & $gh api -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/fields" --paginate --jq '.[] | "\(.id)\t\(.name)"' 2>$null
+        $lines = & $gh api -H "X-GitHub-Api-Version: $ViewsApiVersion" "orgs/$Owner/projectsV2/$($b.Number)/fields" --paginate --jq '.[] | "\(.id)\t\(.name)"' 2>&1
+        $code = $LASTEXITCODE
+        # gh's own message (stderr) on a failure; it carries no token, only the HTTP status and text.
+        $errText = (@($lines | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() }) -join ' ').Trim()
+        $lines = @($lines | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
         $ids = @{}
-        if ($LASTEXITCODE -eq 0) { foreach ($l in @($lines)) { $id, $name = "$l" -split "`t", 2; if ($name -and $id -match '^\d+$') { $ids[$name] = [int]$id } } }
-        else { Write-Output "board-setup: couldn't read the fields of $($b.Label), so no views were planned for it."; $script:viewFailures++; continue }
+        if ($code -eq 0) { foreach ($l in @($lines)) { $id, $name = "$l" -split "`t", 2; if ($name -and $id -match '^\d+$') { $ids[$name] = [int]$id } } }
+        else { Write-Output "board-setup: couldn't read the fields of $($b.Label): $errText. No views were planned for it."; $script:viewFailures++; continue }
         $vplan = Get-ViewPlan @($b.Views.nodes | ForEach-Object { $_.name }) $ids
         if ($vplan.Count -eq 0) { Write-Output "board-setup: $($b.Label) has its views."; continue }
         foreach ($v in $vplan) {

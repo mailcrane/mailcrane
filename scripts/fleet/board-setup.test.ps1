@@ -71,6 +71,7 @@ if ($a[0] -eq 'api' -and $a[1] -eq 'graphql') {
     exit 0
 }
 if ($a -contains '--jq') {   # the REST fields list
+    if ($mode -eq 'nofields') { Write-Error 'gh: Resource not accessible by integration (HTTP 403)'; exit 1 }
     "11`tStatus"; "12`tSeat"; "13`tMilestone"; exit 0
 }
 if ($a -contains '--input') {   # a view POST
@@ -102,6 +103,8 @@ try {
     # The review of #1063: a setup step (here the link) must not blank the views already read, or they'd be made twice.
     $r = Invoke-Setup 'unlinked'
     Check ($r.Code -eq 0 -and $r.Out -match 'link:' -and $r.Posts.Count -eq 0) "an unlinked fleet board that has its views: linked, no view POSTed (got $($r.Posts.Count): $($r.Out))"
+    $r = Invoke-Setup 'nofields'
+    Check ($r.Code -eq 1 -and $r.Posts.Count -eq 0 -and $r.Out -match "couldn't read the fields of the app board: .*Resource not accessible by integration \(HTTP 403\)") "a failed fields read: gh's message printed, no POST, exit 1 (code $($r.Code): $($r.Out))"
     $r = Invoke-Setup 'refuse'
     Check ($r.Code -eq 1 -and $r.Out -match "couldn't create view") "a refused POST: said, exit 1 (code $($r.Code): $($r.Out))"
 } finally { Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue }
