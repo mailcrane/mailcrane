@@ -784,7 +784,7 @@ Write-Host "Fleet will act on GitHub as $login."
 $sccacheDir = Join-Path $root '.worktrees\sccache'
 $useSccache = [bool] (Get-Command sccache -ErrorAction SilentlyContinue)
 if ($useSccache) {
-    Write-Host "Seats will share sccache in $sccacheDir (up to 10G)."
+    Write-Host "Seats will share sccache in $sccacheDir (up to 8G)."
 } else {
     Write-Host 'sccache is not installed, so each seat builds its own dependencies. To share them: cargo install sccache --locked'
 }
@@ -1032,7 +1032,7 @@ foreach ($seat in $Seats) {
     $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $seatMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $cacheText = if ($useSccache) {
-        "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '10G'"
+        "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '8G'"
     } else { '' }
     $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))

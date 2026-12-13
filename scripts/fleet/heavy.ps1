@@ -907,7 +907,7 @@ if ($isCargo -and -not $noSccache -and -not $env:RUSTC_WRAPPER -and (Get-Command
     if ($gitOk -and $common) {
         $env:RUSTC_WRAPPER = 'sccache'
         $env:SCCACHE_DIR = Join-Path (Split-Path -Parent $common) '.worktrees\sccache'
-        $env:SCCACHE_CACHE_SIZE = '10G'
+        $env:SCCACHE_CACHE_SIZE = '8G'
     }
 }
 
