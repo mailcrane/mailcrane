@@ -672,7 +672,7 @@ $allProcs = Join-Path $offDir 'all.json'
 @((Proc 1 'dev1'), (Proc 2 'docs'), (Proc 3 'spec')) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $allProcs -Encoding utf8
 try {
     $off = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $noSpecProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec') -join "`n"
-    Check ($off -match 'SEATS OFFLINE \(no running process; rule 119\): spec \(last seen 11:20 UTC 2026-11-29\)' -and $off -match '1 seat\(s\) offline') "with spec's process absent, SEATS OFFLINE names it:`n$off"
+    Check ($off -match 'SEATS OFFLINE \(no running process; rule 119\): spec \(last seen 11:20 UTC 2026-11-29\)' -and $off -match 'start-fleet\.ps1 -Restart <seat> -Unattended' -and $off -match '1 seat\(s\) offline') "with spec's process absent, SEATS OFFLINE names it and says what to do:`n$off"
     $on = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $allProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec') -join "`n"
     Check ($on -notmatch 'SEATS OFFLINE' -and $on -match '0 seat\(s\) offline') "with every seat present there's no row:`n$on"
     $offJson = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $noSpecProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec' -Out json) -join "`n" | ConvertFrom-Json
@@ -1045,9 +1045,18 @@ try {
     $named = if ($row.Count -eq 1) { @(($row[0] -replace '^.*using the most: ', '' -replace '\. Claude Code.*$', '') -split '; ' | Where-Object { $_ -match '^.+ \d+ \d+ MB$' }).Count } else { 0 }
     Check ($row.Count -eq 1 -and $row[0] -match '^MEMORY LOW: 1500 MB available' -and $named -eq 5) "pr-sweep prints MEMORY LOW under 2 GB with 5 processes (name pid MB): $memOut"
     Check ($memOut -match 'memory is low') "MEMORY LOW is in the summary"
-    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 2048 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    Check ($memOut -notmatch 'MEMORY LOW' -and $memOut -notmatch 'memory is low') "no MEMORY LOW at 2 GB available: $memOut"
-    # The fixture flags an issue either way (exit 1); the row must not change the exit code.
+    # #2066: under 2.5 GB the row suggests `gradlew --stop`; at 2.5 GB there is no row. A process list with two daemons fixes the count.
+    $gradleProcs = Join-Path $memDir 'procs.json'
+    @(@{ ProcessId = 11; ParentProcessId = 1; Name = 'java.exe'; CommandLine = 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9'; WorkingSetSize = 600MB },
+      @{ ProcessId = 12; ParentProcessId = 1; Name = 'java.exe'; CommandLine = 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9'; WorkingSetSize = 400MB },
+      @{ ProcessId = 13; ParentProcessId = 1; Name = 'java.exe'; CommandLine = 'java -jar something.jar'; WorkingSetSize = 900MB }) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $gradleProcs -Encoding utf8
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 2300 -ProcessFile $gradleProcs 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($memOut -match 'MEMORY LOW: 2300 MB available \(under 2560\)' -and $memOut -match '2 Gradle daemon\(s\) hold 1000 MB: run `gradlew --stop`' -and $memOut -notmatch 'hold heavy jobs') "2.3 GB suggests gradlew --stop with the daemons, no hold: $memOut"
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 1500 -ProcessFile $gradleProcs 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $code = $LASTEXITCODE
+    Check ($memOut -match 'gradlew --stop' -and $memOut -match 'hold heavy jobs') "1.5 GB suggests gradlew --stop and holding heavy jobs: $memOut"
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 2560 -ProcessFile $gradleProcs 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($memOut -notmatch 'MEMORY LOW' -and $memOut -notmatch 'memory is low') "no MEMORY LOW at 2.5 GB available: $memOut"
     Check ($LASTEXITCODE -eq $code) "MEMORY LOW doesn't change the sweep's exit code ($code with it, $LASTEXITCODE without)"
     $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 1500 -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
     Check ($memOut -notmatch 'MEMORY LOW') "-NoMemory skips the memory check: $memOut"
@@ -1123,6 +1132,21 @@ Check (@(Get-TunnelRows $qaRows @{ Down = $true; Since = [datetime]'2026-12-12T1
 Check (@(Get-TunnelRows $qaRows @{ Down = $false; Since = $null } $aNow).Count -eq 0) 'TUNNEL-DOWN is absent when the tunnel is up'
 Check (@(Get-TunnelRows $qaRows $null $aNow).Count -eq 0) 'TUNNEL-DOWN is skipped quietly with no status command'
 Check (@(Get-TunnelRows @([pscustomobject]@{ PR = 651; Waiting = 'review' }) @{ Down = $true; Since = [datetime]'2026-12-12T10:00:00Z' } $aNow).Count -eq 0) 'TUNNEL-DOWN is absent with no PR waiting on QA'
+
+# #2066: the MEMORY LOW row's daemon count and advice.
+$gp = @([pscustomobject]@{ ProcessId = 1; CommandLine = 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9'; WorkingSetSize = 512MB },
+    [pscustomobject]@{ ProcessId = 2; CommandLine = 'java -jar other.jar'; WorkingSetSize = 900MB })
+$gd = @(Get-GradleDaemons $gp)
+Check ($gd.Count -eq 1 -and $gd[0].Id -eq 1 -and $gd[0].MB -eq 512) 'Get-GradleDaemons keeps only GradleDaemon processes, with their MB'
+Check ($null -eq (Get-GradleDaemons $null)) 'Get-GradleDaemons gives $null when the list was not read'
+Check (@(Get-GradleDaemons @()).Count -eq 0) 'Get-GradleDaemons gives none for an empty list'
+Check ($null -eq (Get-GradleDaemons @([pscustomobject]@{ ProcessId = 3; CommandLine = $null; WorkingSetSize = 1MB }))) 'Get-GradleDaemons gives unknown when a process command line could not be read'
+Check ($null -eq (Get-MemoryRow 3000 2048 2560 @('a 1 10 MB') @())) 'Get-MemoryRow gives no row above 2.5 GB'
+$mr = Get-MemoryRow 2400 2048 2560 @('a 1 10 MB') @()
+Check ($mr -match 'under 2560' -and $mr -match 'no Gradle daemon is running' -and $mr -notmatch 'gradlew --stop' -and $mr -match 'a 1 10 MB') 'Get-MemoryRow with no daemon does not suggest gradlew --stop'
+$mr = Get-MemoryRow 2400 2048 2560 @('a 1 10 MB') $null
+Check ($mr -match 'gradlew --stop' -and $mr -match 'could not be counted') 'Get-MemoryRow with unreadable daemons still suggests gradlew --stop'
+Check ((Get-MemoryRow 1000 2048 2560 @() $gd) -match 'under 2048.*gradlew --stop.*hold heavy jobs') 'Get-MemoryRow under 2 GB says both'
 $tState = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-tunnel-$PID.json"
 try {
     $first = Update-TunnelState $tState $true $aNow

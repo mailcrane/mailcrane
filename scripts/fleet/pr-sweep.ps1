@@ -1432,12 +1432,12 @@ if ($clashes.Count -gt 0) {
 }
 if ($offline.Count -gt 0) {
     # Before idle seats: a seat that isn't running can't take anything (rule 119).
-    Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; ')"
+    Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; '). The lead restarts a seat listed on 2 sweeps in a row with start-fleet.ps1 -Restart <seat> -Unattended, at most once an hour (docs/fleet.md, a seat that crashed or vanished)."
 }
 if ($staleTasks.Count -gt 0) {
     # Not expected and not running, with work still on the board (#1234): fix the item, or start the seat
     # (start-fleet.ps1 -Seats <seat>), rather than treat the seat as missing.
-    Write-Output "STALE SEAT TASKS (not an expected seat, not running): $(@($staleTasks | ForEach-Object { "$($_.Seat) $($_.Item) $($_.Status)" }) -join '; ')"
+    Write-Output "STALE SEAT TASKS (not an expected seat, not running): $(@($staleTasks | ForEach-Object { "$($_.Seat) $($_.Item) $($_.Status)" }) -join '; '). Fix the item's Seat field or move it to a running seat; don't restart the seat for it."
 }
 if ($seatRows.Count -gt 0) {
     Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
@@ -1480,7 +1480,7 @@ if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -
     if ($diskCode -eq 10) { $diskLow = $true }
     elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
 }
-# Memory (#1971): MEMORY LOW under 2 GB available, with what uses the most. -MemoryFreeMB (the tests) runs it
+# Memory (#1971, #2066): MEMORY LOW under 2.5 GB available, with what uses the most. -MemoryFreeMB (the tests) runs it
 # anywhere; otherwise only a table sweep on this machine. No reading, no row.
 $memoryLow = $false
 if (-not $NoMemory -and ($MemoryFreeMB -ge 0 -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
@@ -1491,14 +1491,21 @@ if (-not $NoMemory -and ($MemoryFreeMB -ge 0 -or (-not $Json -and $Out -eq 'tabl
             if ([int]$perf.AvailableMBytes -gt 0) { $availMB = [int]$perf.AvailableMBytes }
         } catch {}
     }
-    # heavy.ps1's floor, which MAILCRANE_HEAVY_MIN_FREE_MB_OTHER changes there too (#1977 review).
+    # The hold-heavy-jobs floor is heavy.ps1's, which MAILCRANE_HEAVY_MIN_FREE_MB_OTHER changes there too (#1977 review).
     $lowUnder = 2048
     if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { $lowUnder = [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER }
-    if ($null -ne $availMB -and $availMB -lt $lowUnder) {
+    # Below 2.5 GB the row also suggests `gradlew --stop` (#2066).
+    $stopUnder = 2560
+    if ($null -ne $availMB -and $availMB -lt [Math]::Max($lowUnder, $stopUnder)) {
         $memoryLow = $true
         $top = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 |
             ForEach-Object { '{0} {1} {2} MB' -f $_.ProcessName, $_.Id, [int]($_.WorkingSet64 / 1MB) })
-        Write-Output "MEMORY LOW: $availMB MB available (under $lowUnder); using the most: $($top -join '; '). Claude Code stops background processes when memory runs out: hold heavy jobs (#1971)."
+        $daemons = $null
+        try {
+            $procs = if ($ProcessFile) { Get-Content -Raw -LiteralPath $ProcessFile | ConvertFrom-Json } else { Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" -ErrorAction Stop }
+            $daemons = Get-GradleDaemons @($procs)
+        } catch {}
+        Write-Output (Get-MemoryRow $availMB $lowUnder $stopUnder $top $daemons)
     }
 }
 # The heavy slot (#1210): its holder and age; HEAVY-STUCK, with the pid and seat, over 15 minutes.
@@ -1549,7 +1556,7 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     # 1 = it printed a FAILING, STUCK or MISSED row; 3 = GitHub's rate limit (rule 128): stop the sweep too.
     if ($kickCode -eq 3) { Write-Output 'SCHEDULE-KICK: rate-limited by GitHub; stopping.'; exit 3 }
     if ($kickCode -eq 1) { $kickFlag = $true }
-    elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep."; $kickFlag = $true }
+    elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep; run schedule-kick.ps1 by hand to see why."; $kickFlag = $true }
 }
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
 if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $kickFlag) { exit 1 }
