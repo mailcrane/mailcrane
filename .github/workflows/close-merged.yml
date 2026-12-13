@@ -12,7 +12,7 @@
 # code that already passed review and the merge guards.
 #
 # A PR merged into a stacked parent branch (any base but main and website, #727) closes nothing: the fix
-# hasn't reached main and may never. On `pull_request: closed` the `stacked` job runs
+# hasn't reached main and may never. On `pull_request_target: closed` (the workflow file is main's, never the stack branch's; no PR code is checked out) the `stacked` job runs
 # close-merged.ps1 -Pr <n>, which comments on each issue the fleet's PR closes, saying where the fix
 # went. When the parent merges into main, the push run above closes the issue. Only the PR's number
 # (GitHub's, a number) reaches the script; main's code is checked out, never the PR's.
@@ -26,22 +26,22 @@ name: Close merged
 on:
   push:
     branches: [main, website]
-  pull_request:
+  pull_request_target:
     types: [closed]
     branches-ignore: [main, website]
 
 permissions:
   contents: read
 
-concurrency:
-  group: close-merged
-  cancel-in-progress: false
-
 jobs:
   close:
     if: github.event_name == 'push' && github.repository == 'mailcrane/mailcrane' && vars.FLEET_ACCOUNT != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Push runs only: a PR event must never displace a queued push run (one pending run per group).
+    concurrency:
+      group: close-merged
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
@@ -65,9 +65,12 @@ jobs:
         run: scripts/fleet/close-merged.ps1 -Repo $env:REPO -Sha "$env:SHAS $env:AFTER"
 
   stacked:
-    if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && github.repository == 'mailcrane/mailcrane' && vars.FLEET_ACCOUNT != ''
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true && github.repository == 'mailcrane/mailcrane' && vars.FLEET_ACCOUNT != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: close-merged-stacked-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write

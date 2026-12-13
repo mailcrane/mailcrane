@@ -184,11 +184,11 @@ try {
     @{ number = 20; merged_at = '2026-11-29T13:00:00Z'; base = @{ ref = 'stack-parent' }; user = @{ login = 'fleet-account' }
         body = "Closes #80`nCloses #81`nPart of #82" } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'pull-20.json')
     New-Item -ItemType File (Join-Path $dir 'closed-81') | Out-Null
-    '[{"number":19}]' | Set-Content -Encoding utf8 (Join-Path $dir 'parent.json')
+    '[{"number":12,"state":"closed"},{"number":19,"state":"open"}]' | Set-Content -Encoding utf8 (Join-Path $dir 'parent.json')
     Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Pr 20) -join "`n"
     $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
-    Check ($LASTEXITCODE -eq 0 -and $rawCalls -match "comment 80 .*#20 merged into a stacked branch\. Fixed in #20, merged into #19's branch" -and $rawCalls -match 'closes when that reaches main') "a stacked merge comments on #80 with the parent:`n$out`n$rawCalls"
+    Check ($LASTEXITCODE -eq 0 -and $rawCalls -match "comment 80 .*#20 merged into a stacked branch\. Fixed in #20, merged into #19's branch" -and $rawCalls -match 'reach main with it') "a stacked merge comments on #80 with the parent:`n$out`n$rawCalls"
     Check (-not ($rawCalls -match 'PATCH|comment 81|comment 82') -and $out -match '#81 is closed already') "it closes nothing, skips a closed issue and 'Part of':`n$out`n$rawCalls"
     '["**auto-close:** #20 merged into a stacked branch. Fixed in #20."]' | Set-Content -Encoding utf8 (Join-Path $dir 'comments-80.json')
     Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue

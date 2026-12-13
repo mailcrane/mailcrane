@@ -52,6 +52,9 @@ foreach ($line in @($raw -split "`n" | Where-Object { $_.Trim() })) {
     $n = [int]$i.number
     if ($i.pr -or "$($i.reason)" -ne 'completed' -or -not $i.closedAt) { continue }
     if (([datetime]$i.closedAt).ToUniversalTime() -lt $since) { continue }
+    # GitHub's search lags a merge by minutes: an issue closed a moment ago may have a fix not indexed yet.
+    if (([datetime]$i.closedAt).ToUniversalTime() -gt $at.AddMinutes(-10)) { continue }
+    if (-not "$($i.by)") { Write-Output "closed-unproven: #$n has no closed_by in the list: left alone."; continue }
     if ("$($i.by)" -notin $actors) { Write-Output "closed-unproven: #$n closed by $($i.by), not the fleet: left alone."; continue }
 
     # The fleet's own comments: the closing evidence and our marker.

@@ -152,19 +152,20 @@ function Update-Stacked([int] $Number) {
     $owner = ($Repo -split '/')[0]
     $parent = Invoke-Gh @('api', "repos/$Repo/pulls?state=all&head=${owner}:$base")
     if ($parent) {
-        $p = @($parent | ConvertFrom-Json) | Select-Object -First 1
+        # An open PR first, then the newest: a branch can be the head of an abandoned PR and a live one.
+        $p = ($parent | ConvertFrom-Json) | ForEach-Object { $_ } | Sort-Object @{ Expression = { if ("$($_.state)" -eq 'open') { 0 } else { 1 } } }, @{ Expression = { [int]$_.number }; Descending = $true } | Select-Object -First 1
         if ($p -and $p.number) { $where = "#$($p.number)'s branch ``$base``" }
     }
     $errs = 0
+    $marker = "**auto-close:** #$Number merged into a stacked branch."
     foreach ($n in $issues) {
-        $marker = "**auto-close:** #$Number merged into a stacked branch."
         $state = Invoke-Gh @('issue', 'view', "$n", '--repo', $Repo, '--json', 'state')
         if ($null -eq $state) { Write-Host "$tag can't read #$n."; $errs++; continue }
         if (($state | ConvertFrom-Json).state -ne 'OPEN') { Write-Host "$tag #$n is closed already."; continue }
         $found = Invoke-Gh @('api', '--paginate', "repos/$Repo/issues/$n/comments", '--jq', ".[] | select(.body | startswith(`"$marker`")) | .id")
         if ($null -eq $found) { Write-Host "$tag can't read #$n's comments."; $errs++; continue }
         if ("$found".Trim()) { Write-Host "$tag done on #$n already"; continue }
-        $note = "$marker Fixed in #$Number, merged into $where; the issue closes when that reaches main."
+        $note = "$marker Fixed in #$Number, merged into $where; the issue closes when this PR's commits reach main with it. If the parent is squashed, or never merges, close it by hand with close-issue.ps1 once the fix is on main."
         if ($DryRun) { Write-Host "$tag would post on #$n" }
         elseif ($null -eq (Invoke-Gh @('issue', 'comment', "$n", '--repo', $Repo, '--body', $note))) { Write-Host "$tag can't post on #$n."; $errs++ }
         else { Write-Host "$tag posted on #$n" }
