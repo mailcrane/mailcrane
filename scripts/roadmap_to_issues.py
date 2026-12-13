@@ -229,6 +229,10 @@ def main():
             continue
         title = f"{tag} {task['title']}"
         print(f"issue  {title}  ({', '.join(task['labels'])})  milestone {task['milestone']}")
+        if apply and task["milestone"] != "pre-launch" and task["milestone"] not in milestones:
+            # No mN label to fall back on (#1079): an issue without its milestone would lose its stage.
+            print(f"skip   {tag}: milestone {task['milestone']} doesn't exist; create it, then run again")
+            continue
         if apply:
             args = ["issue", "create", "--title", title, "--body", body_for(task)]
             for lab in task["labels"]:
@@ -236,8 +240,6 @@ def main():
             # The milestones are named m0, m1, … (#1079: no mN labels any more).
             if task["milestone"] in milestones:
                 args += ["--milestone", task["milestone"]]
-            elif task["milestone"] != "pre-launch":
-                print(f"warn   milestone {task['milestone']} doesn't exist: {tag} is created without one")
             gh(*args)
 
     print(f"\n{len(tasks)} open tasks found." + ("" if apply else " Dry run: add --apply to create them."))

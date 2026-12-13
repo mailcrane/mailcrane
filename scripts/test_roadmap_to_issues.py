@@ -38,6 +38,7 @@ class HoldTest(unittest.TestCase):
         """run_main, with `list_issues` answering each read of the issues."""
         created = []
         self.create_args = []
+        self.milestones = getattr(self, "milestones", "m3\n")
 
         def gh(*args, capture=False):
             if args[:2] == ("issue", "create"):
@@ -45,7 +46,7 @@ class HoldTest(unittest.TestCase):
                 self.create_args.append(args)
             if args[:2] == ("label", "list"):
                 return '[{"name": "%s"}]' % '"}, {"name": "'.join(roadmap_to_issues.LABELS)
-            return "m3\n" if capture else None
+            return self.milestones if capture else None
 
         def permission(login):
             return {"maintainer": "admin", "former": "read"}.get(login, "none")
@@ -81,6 +82,13 @@ class HoldTest(unittest.TestCase):
         self.assertIn("post-1.0", tasks[0]["labels"])
         self.assertNotIn("m8", tasks[0]["labels"])
         self.assertEqual(tasks[1]["labels"], ["pre-launch"])
+
+    def test_apply_skips_a_task_whose_milestone_is_missing(self):
+        """No mN label to fall back on: an issue without its milestone would lose its stage."""
+        self.milestones = "m4\n"
+        out, created = self.run_main([])
+        self.assertEqual(created, [])
+        self.assertIn("skip   [M3-01]: milestone m3 doesn't exist", out)
 
     def test_an_open_issue_whose_author_lost_access_holds_the_task(self):
         out, created = self.run_main([issue(40, "[M3-02] Swipe actions", "former")])

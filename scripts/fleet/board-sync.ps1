@@ -314,10 +314,10 @@ $query = @'
 query($o: String!, $n: String!, $p: Int!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100) {
-      nodes { id number state isDraft body author { login } editor { login } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
+      nodes { id number state isDraft milestone { title } body author { login } editor { login } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
     }
     issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { id number state body labels(first: 30) { nodes { name } } }
+      nodes { id number state milestone { title } body labels(first: 30) { nodes { name } } }
     }
     alphaChecklist: issue(number: 917) { body }
   }
