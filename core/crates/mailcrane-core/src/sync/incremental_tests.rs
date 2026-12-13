@@ -3028,9 +3028,11 @@ async fn a_zero_uidvalidity_that_changes_is_a_renumbering() {
 }
 
 /// #1993, same root cause: `UIDNEXT 0` is also an `nz-number` (RFC 9051
-/// §9). A server that reports it still syncs, first and incremental.
+/// §9). A server that reports it gets no error, first sync or incremental:
+/// the UIDNEXT arithmetic saturates. That such a folder downloads nothing
+/// new is a separate bug (#2065).
 #[tokio::test]
-async fn a_zero_uidnext_still_syncs() {
+async fn a_zero_uidnext_does_not_fail_the_sync() {
     for (quirk, _) in STRATEGIES {
         let imap = fake(5, quirk, &[]).await;
         imap.mailbox().report_uidnext(Some(0)).await;
