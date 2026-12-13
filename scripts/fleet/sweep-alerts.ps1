@@ -22,7 +22,8 @@ Each function returns rows of { Flag, Ref, Detail }. Detail ends with what to do
   the head; owner mailbot.review), queue (cleared
   60 min and not queued; the owner from Waiting: the dev seat, ci, or lead (auto-queue)) and push (review's
   or QA's findings on the head 120 min with no push; owner the dev seat). A PR that UNQUEUED or QUEUE
-  BLOCKED already names gets no queue row, and one FINDINGS-STALE names gets no review or push row.
+  BLOCKED already names gets no queue row, and one FINDINGS-STALE names gets no push row, nor a review
+  row unless its findings were answered without a push.
 - TUNNEL-DOWN: a cleared android/ PR is waiting on QA (the sweep row's Waiting is 'QA') while QA's emulator
   tunnel has been down for over 10 minutes. $Status is $null when emu.ps1 has no status command (skipped,
   quietly), else @{ Down = <bool>; Since = <datetime or $null> }.
@@ -201,8 +202,9 @@ function Get-StageWaitRows($Data, $SweepRows, [datetime] $At, [hashtable] $PrSea
         $dev = Get-AlertOwner $n $PrSeat
         if ($waiting -eq 'review') {
             # FINDINGS-STALE names the owner for unresolved threads newer than the push: one row, not a second
-            # naming review.
-            if ($named.ContainsKey("FINDINGS-STALE|$n")) { continue }
+            # naming review. Findings answered without a push (findings.ps1 -Answered) are review's turn even
+            # with the threads still open, so that row stays.
+            if ($named.ContainsKey("FINDINGS-STALE|$n") -and -not $r.ReviewAnsweredAt) { continue }
             # Review's turn from the latest of turning ready, the head's green ci-ok and findings answered without
             # a push (a push resets the first two).
             $since = & $latest @($r.ReadyAt, $r.GreenAt, $r.PushedAt, $r.ReviewAnsweredAt)

@@ -1267,6 +1267,7 @@ Check ((& $sw @((Sw-Row 2217 'owner (findings)' -FindingsAt (& $minAgo 130) -Pus
 $fsExisting = @([pscustomobject]@{ Flag = 'FINDINGS-STALE'; Ref = '#2217'; Detail = 'x' })
 $fsReview = @([pscustomobject]@{ Flag = 'FINDINGS-STALE'; Ref = '#2211'; Detail = 'x' })
 Check ((& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 300))) $fsReview).Count -eq 0) 'STAGE-WAIT review: none where FINDINGS-STALE already names the PR'
+Check (@(& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 300) -ReviewAnsweredAt (& $minAgo 95))) $fsReview).Count -eq 1) 'STAGE-WAIT review: kept beside FINDINGS-STALE when the findings were answered without a push'
 Check ((& $sw @((Sw-Row 2217 'owner (findings)' -FindingsAt (& $minAgo 300))) $fsExisting).Count -eq 0) 'STAGE-WAIT push: none where FINDINGS-STALE already names the PR'
 
 # Parked, forks and non-fleet PRs have none; a time in the future has none.
