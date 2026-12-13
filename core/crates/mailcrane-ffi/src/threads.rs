@@ -92,11 +92,15 @@ pub fn list_threads(
 }
 
 /// Every message of a conversation across folders (Sent included, Trash and
-/// Spam left out), oldest first.
+/// Spam left out), oldest first. Opened from a conversation row of a Trash or
+/// Spam folder (`origin_folder_id`, #2150), that folder's messages of it
+/// instead, as the row counted them. No origin (the Unified Inbox, search), or
+/// one that isn't the thread account's Trash or Spam, reads as before.
 #[uniffi::export]
 pub fn list_thread_messages(
     db_path: String,
     thread_id: i64,
+    origin_folder_id: Option<i64>,
 ) -> Result<Vec<MessageSummary>, SyncFailure> {
     let storage = store_failure;
     let store = Store::open(&db_path).map_err(storage)?;
@@ -108,7 +112,7 @@ pub fn list_thread_messages(
         tracing::warn!(error = %e, "threading before reading a conversation failed");
     }
     let rows = store
-        .thread_messages(ThreadId(thread_id))
+        .thread_messages(ThreadId(thread_id), origin_folder_id.map(FolderId))
         .map_err(storage)?;
     // Each message's account, from its folder (#571): a conversation's actions (move's folder
     // picker) need it. One lookup per folder.
@@ -221,7 +225,7 @@ mod tests {
         assert_eq!(threads[0].subject, "Other");
         assert_eq!(threads[1].message_count, 2);
         assert_eq!(threads[1].participants, ["P2", "P1"]);
-        let messages = list_thread_messages(path, threads[1].thread_id).expect("messages");
+        let messages = list_thread_messages(path, threads[1].thread_id, None).expect("messages");
         assert_eq!(messages.len(), 2);
         // #571: each message carries its real account and folder, for the conversation's actions.
         for message in &messages {
@@ -284,13 +288,76 @@ mod tests {
             .upsert_message_header(&header(archive, 7, "b@x", "[\"a@x\"]", "Re: Plan"))
             .expect("m");
         drop(store);
-        let messages = list_thread_messages(path, thread.0).expect("messages");
+        let messages = list_thread_messages(path, thread.0, None).expect("messages");
         assert_eq!(
             messages.len(),
             2,
             "the archived reply is in the conversation"
         );
         assert!(messages.iter().any(|m| m.folder_id == archive.0));
+    }
+
+    /// #2150: a conversation held only in Trash opens from its Trash row with
+    /// the messages the row counts; with no origin (the Unified Inbox, search)
+    /// it reads as before, and an origin that is no folder reads as none.
+    #[test]
+    fn a_trash_conversation_reads_from_its_trash_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let trash = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "Trash".into(),
+                display_name: "Trash".into(),
+                delimiter: None,
+                role: Some(mailcrane_store::FolderRole::Trash),
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        let ids: Vec<i64> = [
+            header(trash, 1, "a@x", "[]", "Plan"),
+            header(trash, 2, "b@x", "[\"a@x\"]", "Re: Plan"),
+            header(trash, 3, "c@x", "[\"a@x\", \"b@x\"]", "Re: Plan"),
+        ]
+        .iter()
+        .map(|h| store.upsert_message_header(h).expect("m").0)
+        .collect();
+        drop(store);
+        let threads = list_threads(path.clone(), trash.0, 0, 50).expect("threads");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].message_count, 3);
+        let thread = threads[0].thread_id;
+        let shown: Vec<i64> = list_thread_messages(path.clone(), thread, Some(trash.0))
+            .expect("messages")
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(shown, ids, "oldest first, the three the row counts");
+        assert!(list_thread_messages(path.clone(), thread, None)
+            .expect("messages")
+            .is_empty());
+        assert!(list_thread_messages(path, thread, Some(987_654))
+            .expect("a stale origin never fails the read")
+            .is_empty());
     }
 
     /// #1466: a sender whose name claims another organisation's address is

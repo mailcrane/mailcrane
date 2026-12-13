@@ -214,8 +214,33 @@ fn a_woken_message_is_listed_unread_in_the_inbox_before_its_move_back() -> R {
         f.store.thread_message_ids_in_folder(f.inbox, thread)?,
         [woken]
     );
-    assert_eq!(ids(&f.store.thread_messages(thread)?), [woken]);
+    assert_eq!(ids(&f.store.thread_messages(thread, None)?), [woken]);
     assert!(f.store.list_threads(f.snoozed, 0, 10)?.is_empty());
+    Ok(())
+}
+
+/// #2150: a woken message whose destination is Spam (snoozed from there) is
+/// left out of the conversation read with no origin, as Spam's own rows are,
+/// and is in it read from Spam, where its row lists and counts it.
+#[test]
+fn a_woken_message_bound_for_spam_is_in_the_spam_conversation_only() -> R {
+    let f = fixture()?;
+    let spam = folder(&f.store, f.account, "Spam", Some(FolderRole::Spam))?;
+    let thread = f.store.create_thread(f.account, "Lunch", WAKE - 3600)?;
+    let woken = snoozed_on_server(
+        &f,
+        (f.account, spam, f.snoozed),
+        HEADER,
+        7,
+        WAKE - 3600,
+        Some(thread),
+    )?;
+    let due = f.store.take_due_snoozes(WAKE + 60)?;
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].back_in, Some(spam), "Spam lists it now");
+    assert_eq!(f.store.thread_message_ids_in_folder(spam, thread)?, [woken]);
+    assert!(f.store.thread_messages(thread, None)?.is_empty());
+    assert_eq!(ids(&f.store.thread_messages(thread, Some(spam))?), [woken]);
     Ok(())
 }
 
