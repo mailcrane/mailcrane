@@ -41,7 +41,7 @@ function Get-NightlyRows($Runs, $FailedJobs) {
 }
 
 # $Issues: open issues (number, title, labels as names or {name}, createdAt), or $null when the read failed.
-function Get-FlakyRows($Issues, [datetime] $At, [string[]] $Held = @()) {
+function Get-FlakyRows($Issues, [datetime] $At, [string[]] $Held = @(), [bool] $Truncated = $false) {
     if ($null -eq $Issues) {
         return @(New-AlertRow 'FLAKY-UNSPECCED' 'issues' 'unknown: gh could not list the open issues, so no flaky one was checked.')
     }
@@ -56,29 +56,43 @@ function Get-FlakyRows($Issues, [datetime] $At, [string[]] $Held = @()) {
         if ($age -le $AlertFlakyMinutes) { continue }
         $rows += New-AlertRow 'FLAKY-UNSPECCED' "#$($i.number)" "flaky issue open $age min without agent-ready: send it to the spec seat, then label-ready.ps1 $($i.number)."
     }
+    if ($Truncated) { $rows += New-AlertRow 'FLAKY-UNSPECCED' 'issues' 'unknown: a search hit its limit, so older flaky issues may be missed; run `gh issue list --search "flaky in:title"` by hand.' }
     return $rows
 }
 
-# $Data: the sweep's GraphQL answer. Each PR's reviewThreads (isResolved, comments' createdAt) and its head
-# commit's date. A newest thread comment dated after $At (clock skew) is never stale.
-function Get-FindingsStaleRows($Data, [datetime] $At) {
+# $Data: the sweep's GraphQL answer. Each PR's reviewThreads (isResolved, comments' createdAt, body) and its
+# head's push time. A thread is timed from the reviewer's newest comment (a body opening `**mailbot.review:**`
+# or `**mailbot.qa:**`; the fleet shares one account, so the prefix is the only author), not from the owner's
+# "Fixed in <sha>" reply; a thread whose last word is the owner's, at or after the head's push, is answered.
+# A reviewer comment dated after $At (clock skew) is never stale. Drafts and PRs wip, held or in $Held are parked.
+function Get-FindingsStaleRows($Data, [datetime] $At, [string[]] $Held = @()) {
     $rows = @()
     foreach ($pr in @($Data.data.repository.pullRequests.nodes)) {
         $labels = @($pr.labels.nodes | ForEach-Object { "$($_.name)" })
-        if ($labels -notcontains 'fleet' -or $labels -contains 'wip' -or $labels -contains 'hold') { continue }
+        if ($labels -notcontains 'fleet' -or $pr.isDraft) { continue }
+        if (@($labels | Where-Object { $_ -in @('wip', 'hold') + $Held }).Count -gt 0) { continue }
         # When the head was pushed (a commit's own date is when it was made, not when it reached GitHub).
         $push = Get-PushTime $pr
         if (-not $push) { continue }
         $headAt = $push.At
-        $times = @(@($pr.reviewThreads.nodes) | Where-Object { $_ -and -not $_.isResolved } | ForEach-Object {
-                @($_.comments.nodes) | ForEach-Object { if ($_.createdAt) { ([datetime]$_.createdAt).ToUniversalTime() } } })
+        $times = @()
+        foreach ($t in @($pr.reviewThreads.nodes)) {
+            if (-not $t -or $t.isResolved) { continue }
+            $cs = @(@($t.comments.nodes) | Where-Object { $_ -and $_.createdAt } | Sort-Object { [datetime]$_.createdAt })
+            $isReviewer = { param($c) "$($c.body)" -match '^\s*\*\*mailbot\.(review|qa):\*\*' }
+            $theirs = @($cs | Where-Object { & $isReviewer $_ })
+            if ($theirs.Count -eq 0) { continue }
+            $last = $cs[-1]
+            if (-not (& $isReviewer $last) -and ([datetime]$last.createdAt).ToUniversalTime() -ge $headAt) { continue }
+            $times += ([datetime]$theirs[-1].createdAt).ToUniversalTime()
+        }
         if ($times.Count -eq 0) { continue }
         $newest = $times | Sort-Object | Select-Object -Last 1
         if ($newest -le $headAt) { continue }
         $age = [int]($At - $newest).TotalMinutes
         if ($age -le $AlertFindingsMinutes) { continue }
         $what = if ($age -gt $AlertFindingsRedispatchMinutes) { "re-dispatch the owner (dev_wake) with the open threads" } else { 'wake the owner if it is not on it' }
-        $rows += New-AlertRow 'FINDINGS-STALE' "#$($pr.number)" "an unresolved review thread has sat $age min with no push since: $what."
+        $rows += New-AlertRow 'FINDINGS-STALE' "#$($pr.number)" "an unanswered review thread has sat $age min with no push since: $what."
     }
     return $rows
 }

@@ -1085,10 +1085,10 @@ $fl = (@(Get-FlakyRows $iss $aNow @('needs-human')) | ForEach-Object { $_.Ref })
 Check ($fl -eq '#1,#2,#7') "FLAKY-UNSPECCED: title or label, over 30 min, not agent-ready, not held (got '$fl')"
 Check (@(Get-FlakyRows $null $aNow @())[0].Detail -match '^unknown') 'FLAKY-UNSPECCED is an unknown row when gh failed'
 
-function New-ThreadPr([string] $Head, [string[]] $Threads, [string[]] $Resolved = @(), [string[]] $Labels = @('fleet')) {
-    @{ number = 77; labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
+function New-ThreadPr([string] $Head, [string[]] $Threads, [string[]] $Resolved = @(), [string[]] $Labels = @('fleet'), [string[]] $Replies = @(), [bool] $Draft = $false) {
+    @{ number = 77; isDraft = $Draft; labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
         commits = @{ nodes = @(@{ commit = @{ committedDate = $Head } }) }
-        reviewThreads = @{ nodes = @(@($Threads | ForEach-Object { @{ isResolved = $false; comments = @{ nodes = @(@{ createdAt = $_ }) } } }) +
+        reviewThreads = @{ nodes = @(@($Threads | ForEach-Object { @{ isResolved = $false; comments = @{ nodes = (@(@{ createdAt = $_; body = '**mailbot.review:** finding' }) + @($Replies | ForEach-Object { @{ createdAt = $_; body = '**mailbot.dev1:** Fixed in abc1234' } })) } } }) +
                 @($Resolved | ForEach-Object { @{ isResolved = $true; comments = @{ nodes = @(@{ createdAt = $_ }) } } })) } }
 }
 function Stale-Data($Pr) { @{ data = @{ repository = @{ pullRequests = @{ nodes = @($Pr) } } } } }
@@ -1103,6 +1103,14 @@ Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' 
 Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T13:00:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE: a thread dated in the future (clock skew) is never stale'
 Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T14:00:00Z' @('2026-12-12T10:00:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE: a head commit dated in the future (clock skew) is no stale finding'
 
+# Review's thread, then the owner's "Fixed in" reply after the fixing push: answered, whatever the reply's age.
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T10:30:00Z' @('2026-12-12T10:00:00Z') -Replies @('2026-12-12T10:40:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE: an owner reply after the push answers the thread'
+# The finding comes after the push and the owner's reply is from before it: still waiting on the owner.
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z') -Replies @('2026-12-12T08:00:00Z'))) $aNow).Count -eq 1) 'FINDINGS-STALE: an owner reply from before the push does not answer it'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z') -Draft $true)) $aNow).Count -eq 0) 'FINDINGS-STALE skips a draft'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z') -Labels @('fleet', 'needs-human'))) $aNow @('needs-human')).Count -eq 0) 'FINDINGS-STALE skips a PR with a held label'
+$trunc = @(Get-FlakyRows @() $aNow @() $true)
+Check ($trunc.Count -eq 1 -and $trunc[0].Detail -match '^unknown: a search hit its limit') 'FLAKY-UNSPECCED says unknown when a search hit its limit'
 # A head committed before the thread but pushed after it (its CI run starts then) has had a push since.
 $pushedPr = New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z')
 $pushedPr.commits.nodes[0].commit.checkSuites = @{ nodes = @(@{ workflowRun = @{ createdAt = '2026-12-12T10:50:00Z'; event = 'pull_request'; workflow = @{ name = 'CI' } } }) }
@@ -1131,6 +1139,13 @@ try {
     Set-Content -LiteralPath $fakeEmu -Value "param(`n    [Parameter(Mandatory, Position = 0)] [ValidateSet('install', 'status')] [string] `$Verb`n)"
     Check (Test-EmuHasStatus $fakeEmu) 'an emu.ps1 whose verbs include status is detected'
 } finally { Remove-Item -Force -LiteralPath $fakeEmu -ErrorAction SilentlyContinue }
+
+# The alert reads: no variable named like a parameter (PowerShell names ignore case: $since is -Since), and each
+# read in its own try, so one failing never clears another's result (#2061 review).
+$sweepText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'pr-sweep.ps1')
+$alertBlock = $sweepText.Substring($sweepText.IndexOf('$alerts = @()'), $sweepText.IndexOf('$alerts += @(Get-NightlyRows') - $sweepText.IndexOf('$alerts = @()'))
+Check ($alertBlock -notmatch '(?i)\$since\b') 'the alert reads use no variable named since (it is the -Since parameter)'
+Check ([regex]::Matches($alertBlock, '\btry \{').Count -ge 4) 'each alert read has its own try'
 
 # End to end through the script: the rows print under ALERTS and fail the sweep; a clean fixture prints none.
 $alDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-alerts-$PID"
