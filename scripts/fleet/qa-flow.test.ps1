@@ -32,8 +32,9 @@ $j = $rest -join ' '
 if ($rest[0] -eq 'get-state') { 'device' }
 elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
 elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
+elseif ($j -eq 'shell dumpsys input_method') { if ($env:FAKE_IME) { '  mInputShown=true' } else { '  mInputShown=false' } }
 elseif ($j -like 'shell input tap*') { if ($env:FAKE_TAP_FAIL) { exit 1 } }
-elseif ($j -like 'shell uiautomator dump*') {
+elseif ($j -like 'exec-out uiautomator dump*') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'dumps.txt'
     $n = 1 + $(if (Test-Path $c) { [int](Get-Content $c) } else { 0 })
     Set-Content $c $n
@@ -54,6 +55,7 @@ exit /b %ERRORLEVEL%
 "@
 $env:QA_FLOW_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_FLOW_POLL_MS = '20'
+$env:QA_FLOW_CLEAR_MS = '20'
 
 $runCount = 0
 function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra = @('-Serial', '127.0.0.1:5557'), [string[]] $OutArgs = $null, [string] $Cwd = $null) {
@@ -65,7 +67,7 @@ function Run([string] $FlowText, [hashtable] $EnvVars = @{}, [string[]] $Extra =
     Set-Content -LiteralPath $flow -Encoding utf8 -Value $FlowText
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_PHONE', 'FAKE_TAP_FAIL', 'FAKE_REPLY_AFTER', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_IME') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
     if ($null -eq $OutArgs) { $OutArgs = @('-OutDir', (Join-Path $work 'out')) }
     if ($Cwd) { Push-Location $Cwd }
@@ -199,7 +201,15 @@ CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'tap-text needs') 'tap-text withou
 $r = Run "tap-text `"Server`" 2" @{ FAKE_PHONE = '1' }
 CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'not an emulator' -and $r.Log -notmatch 'uiautomator|input') 'tap-text never runs on a phone'
 $r = Run "clear`ntext-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'sEcr3t.pw' }
-CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input text sEcr3t.pw' -and $r.Log -match 'keyevent KEYCODE_MOVE_END (KEYCODE_DEL ){63}KEYCODE_DEL') 'clear presses End and 64 Delete, text-env types the variable'
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input text sEcr3t.pw' -and $r.Log -match 'keyevent KEYCODE_MOVE_END\r?\n' -and $r.Log -match 'keyevent (KEYCODE_DEL ){63}KEYCODE_DEL') 'clear presses End in a call of its own, then 64 Delete; text-env types the variable'
+$tt = @(Get-Content (Join-Path $r.Work 'times.txt') | Where-Object { $_ -match 'keyevent' } | ForEach-Object { [long]($_ -split '\|')[0] })
+Check ($tt.Count -eq 2 -and (($tt[1] - $tt[0]) / 10000) -ge 15) "clear waits between End and the Deletes (QA_FLOW_CLEAR_MS=20)"
+$r = Run "hide-keyboard`ntap 1 2" @{ FAKE_IME = '1' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input keyevent KEYCODE_BACK') 'hide-keyboard presses BACK while the keyboard shows'
+$r = Run "hide-keyboard`ntap 1 2"
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'KEYCODE_BACK' -and $r.Log -match 'dumpsys input_method') 'hide-keyboard sends nothing when no keyboard shows'
+$r = Run "hide-keyboard now"
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'hide-keyboard takes no argument') 'hide-keyboard takes no argument'
 Check ($r.Out -notmatch 'sEcr3t') 'a text-env value is never printed'
 $r = Run "text-env QA_TEST_UNSET`nshot never" @{}
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'FAIL step 1 \(text-env QA_TEST_UNSET\): environment variable QA_TEST_UNSET is unset') 'an unset text-env variable fails by name'
@@ -207,6 +217,56 @@ $r = Run "text-env QA_TEST_SECRET" @{ QA_TEST_SECRET = 'bad;value' }
 CheckRun $r ($r.Code -eq 1 -and $r.Out -notmatch 'bad;value') 'a value text cannot type fails without printing it'
 $r = Run "text-env lower" @{}
 CheckRun $r ($r.Code -eq 2) 'a lower-case variable name is refused'
+
+# 14. the dump comes from `exec-out`, and a dump with no node is an error naming its bytes (#2211)
+$r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = $dump }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb -s 127.0.0.1:5557 exec-out uiautomator dump /dev/tty' -and $r.Log -notmatch 'shell uiautomator') 'the screen is read with exec-out uiautomator dump, not shell'
+$r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = 'UI hierarchy dumped to: /dev/tty' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'uiautomator gave no screen XML \(\d+ bytes' -and $r.Log -notmatch 'input tap') 'a status-line-only dump fails, naming its byte count'
+$r = Run "wait-text `"Inbox`" 1" @{ FAKE_DUMP = ' ' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no screen XML \(\d+ bytes') 'an empty dump is reported with its bytes by wait-text too'
+$r = Run "tap-text `"Server`" 1" @{ FAKE_DUMP = ('UI hierarchy dumped to: /dev/tty' + $dump + 'UI hierarchy dumped to: /dev/tty') }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input tap 300 440') 'the status line before the XML is dropped; the saved XML gives the text its bounds'
+
+# 15. tap-text-if: taps a dialog that shows, goes on when it doesn't (#2211); key takes a number
+$r = Run "tap-text-if `"I understand`" 1`ntap 1 2" @{ FAKE_DUMP = '<node text="I understand" bounds="[10,10][30,30]" />' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input tap 20 20') 'tap-text-if taps the dialog when it shows'
+$r = Run "tap-text-if `"I understand`" 1`ntap 1 2" @{ FAKE_DUMP = $dump }
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'ok, 2 steps' -and $r.Log -match 'input tap 1 2') 'tap-text-if goes on when the dialog never shows'
+$r = Run "tap-text-if `"Server`" 1" @{ FAKE_DUMP = '<node text="Server" />' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no bounds') 'tap-text-if still fails for a node it cannot tap'
+$r = Run "tap-text-if `"I understand`" 1" @{ FAKE_DUMP = 'UI hierarchy dumped to: /dev/tty' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'no screen XML') 'tap-text-if does not skip when uiautomator gave no screen at all'
+$r = Run "key 111`nkey back"
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'keyevent 111' -and $r.Log -match 'keyevent KEYCODE_BACK') 'key 111 is sent as the number'
+
+# 16. adb is found from ANDROID_HOME or ANDROID_SDK_ROOT when PATH has none (#2211)
+$sdk = Join-Path $dir 'sdk'
+$pt = Join-Path $sdk 'platform-tools'
+New-Item -ItemType Directory -Force $pt, (Join-Path $dir 'emptypath') | Out-Null
+Copy-Item (Join-Path $dir 'adb.ps1') (Join-Path $pt 'adb.ps1')
+Set-Content -LiteralPath (Join-Path $pt 'adb.cmd') -Encoding ascii -Value "@echo off`r`n`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"%~dp0adb.ps1`" %*`r`nexit /b %ERRORLEVEL%"
+$ps = Join-Path $PSHOME 'powershell.exe'
+function Run-NoPath([hashtable] $EnvVars) {
+    $flow = Join-Path $dir 'nopath.flow'
+    Set-Content -LiteralPath $flow -Value 'tap 1 2'
+    $env:FAKE_LOG = Join-Path $dir 'nopath.log'
+    Set-Content -LiteralPath $env:FAKE_LOG -Value ''
+    foreach ($k in 'FAKE_PHONE', 'FAKE_DUMP', 'FAKE_IDLE_ERR', 'FAKE_TAP_FAIL') { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    $saved = @{}
+    foreach ($k in 'PATH', 'QA_FLOW_ADB', 'ANDROID_HOME', 'ANDROID_SDK_ROOT') { $saved[$k] = [Environment]::GetEnvironmentVariable($k); Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+    $env:PATH = Join-Path $dir 'emptypath'
+    foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
+    try { $out = & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Flow $flow -Serial '127.0.0.1:5557' -OutDir (Join-Path $dir 'nopath-out') 2>&1 }
+    finally { foreach ($k in $saved.Keys) { if ($null -eq $saved[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:$k" $saved[$k] } } }
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = "$($out -join "`n")"; Log = "$(Get-Content -LiteralPath (Join-Path $dir 'nopath.log') -Raw)" }
+}
+$r = Run-NoPath @{ ANDROID_HOME = $sdk }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input tap 1 2') 'with no adb on PATH, platform-tools of ANDROID_HOME is used'
+$r = Run-NoPath @{ ANDROID_SDK_ROOT = $sdk }
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'input tap 1 2') 'platform-tools of ANDROID_SDK_ROOT is used too'
+$r = Run-NoPath @{}
+CheckRun $r ($r.Code -eq 2 -and $r.Out -match 'ANDROID_HOME' -and $r.Out -match 'ANDROID_SDK_ROOT') 'with neither, the refusal names both variables'
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
