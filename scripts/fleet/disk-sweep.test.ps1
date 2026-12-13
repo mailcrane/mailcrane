@@ -332,6 +332,9 @@ exit 0
     }
     New-AgentWorktree 'agent-locked' 3 'claude agent agent-locked (pid 999999)'
     New-AgentWorktree 'agent-dirty' 3
+    New-AgentWorktree 'agent-half' 3
+    New-AgentWorktree 'agent-deldirty' 3
+    New-AgentWorktree 'agent-deluntracked' 3
     New-AgentWorktree 'agent-merged' 3
     New-AgentWorktree 'agent-open' 3
     New-AgentWorktree 'agent-young' 1
@@ -347,6 +350,9 @@ exit 0
         wt = [ordered]@{
             'agent-locked' = @{ head = 'a0'; branch = 'locked-br' }
             'agent-dirty' = @{ status = @(' M src/a.rs', '?? b.txt'); head = 'a1'; branch = 'dirty-br' }
+            'agent-half' = @{ status = @(' D src/a.rs', 'D  src/b.rs'); head = 'b1'; branch = 'half-br' }
+            'agent-deldirty' = @{ status = @(' D src/a.rs', ' M src/b.rs'); head = 'b2'; branch = 'deldirty-br' }
+            'agent-deluntracked' = @{ status = @(' D src/a.rs', ' D src/b.rs', '?? c.txt'); head = 'b3'; branch = 'deluntracked-br' }
             'agent-merged' = @{ head = 'a2'; branch = $merged }
             'agent-open' = @{ head = 'a3'; branch = 'open-br' }
             'agent-young' = @{ head = 'a4'; branch = 'young-br' }
@@ -371,7 +377,7 @@ exit 0
     $env:DISK_SWEEP_FAKE_LOG = $gitLog
     $p3 = Join-Path $r3.base 'procs.json'
     Save-Procs $p3 @()
-    $all = 'agent-locked', 'agent-dirty', 'agent-merged', 'agent-open', 'agent-young', 'agent-detached', 'agent-after', 'agent-gone', 'agent-reachable', 'agent-remote', 'agent-stale'
+    $all = 'agent-locked', 'agent-dirty', 'agent-half', 'agent-deldirty', 'agent-deluntracked', 'agent-merged', 'agent-open', 'agent-young', 'agent-detached', 'agent-after', 'agent-gone', 'agent-reachable', 'agent-remote', 'agent-stale'
 
     # gh failing: every agent worktree kept, "PR state unknown"; the targets are still swept.
     $env:DISK_SWEEP_FAKE_GH_FAIL = '1'
@@ -394,7 +400,23 @@ exit 0
     $o = Invoke-Reach $r3 $p3 -Dry
     Assert-Equal $true ($o.text -match 'would remove \.claude/worktrees/agent-merged \([\d.,]+ GB\)') "case 3, dry run: agent-merged listed with its size (got: $($o.text))"
     Assert-Equal $true (Test-Path -LiteralPath (Join-Path $r3.cw 'agent-merged')) 'case 3, dry run: nothing removed'
+    # (#1968) The output opens with the sweep's own start and free space, in invariant format.
+    Assert-Equal $true ($o.text -match '^disk-sweep: started \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\ndisk-sweep: free before 100\.0 GB\n') "case 3: the first two lines (got: $($o.text))"
     Assert-Equal 1 @(Get-Content -LiteralPath $gitLog -Encoding utf8 | Where-Object { $_ -like "gh *--head|$merged|*" }).Count 'case 3: one gh call per branch, the name as one argument'
+    Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
+
+    # (#1968) The caller's console encoding is back after the run, also after a Stop-Sweep exit.
+    $encScript = Join-Path $r3.base 'enc.ps1'
+    Set-Content -LiteralPath $encScript -Encoding utf8 -Value @'
+param($Sweep, $Wt, $Cw, $Procs, $Lock)
+[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437)
+& $Sweep -WorktreesDir $Wt -AgentWorktreesDir $Cw -Crates x -Targets none -CargoOnly -FreeGB 100 -ProcessesFile $Procs -HeavyLockFile $Lock *> $null
+[Console]::OutputEncoding.CodePage
+& $Sweep -WorktreesDir "$Wt-nope" *> $null
+[Console]::OutputEncoding.CodePage
+'@
+    $enc = @(& powershell -NoProfile -File $encScript $sweep $r3.wt $r3.cw $p3 (Join-Path $r3.base 'none.lock'))
+    Assert-Equal '437 437' ($enc -join ' ') 'case 3: the console encoding is restored after a normal run and after Stop-Sweep'
     Remove-Item -LiteralPath $gitLog -ErrorAction SilentlyContinue
 
     # A java naming no folder keeps every agent worktree.
@@ -452,6 +474,9 @@ exit 0
     $reasons = [ordered]@{
         'agent-locked' = 'locked: claude agent agent-locked \(pid 999999\), pid 999999 not running'
         'agent-dirty' = 'dirty \(2 files\)'
+        'agent-half' = 'half-removed: 2 tracked files already deleted \(a git worktree remove stopped part-way; finish with git worktree remove --force after checking\)'
+        'agent-deldirty' = 'dirty \(2 files\)'
+        'agent-deluntracked' = 'dirty \(3 files\)'
         'agent-open' = 'PR #12 is open'
         'agent-young' = 'active 1\.0 h ago'
         'agent-detached' = 'unreachable commits'

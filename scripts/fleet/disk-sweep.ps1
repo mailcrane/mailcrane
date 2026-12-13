@@ -107,7 +107,12 @@ function Stop-Sweep([string] $Message) {
 }
 
 # git prints UTF-8; a branch name that isn't ASCII must come back as it is, to be passed on to gh.
+# The caller's encoding comes back in the finally at the end of the script, so a run by hand doesn't leave the
+# console on UTF-8 (#1968); an exit inside the try, from Stop-Sweep, runs that finally too.
+$script:savedEncoding = $null
+try { $script:savedEncoding = [Console]::OutputEncoding } catch {}
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
+try {
 
 # git status may rewrite a worktree's index to refresh it, which would make the sweep's own check read as
 # activity in the idle test below; no git call here takes an optional lock.
@@ -325,6 +330,19 @@ if ($agentRoot -and -not (Test-Path -LiteralPath $agentRoot -PathType Container)
 $worktrees = Get-Normal $worktrees
 if ($agentRoot) { $agentRoot = Get-Normal $agentRoot }
 $script:roots = @(@($worktrees, $agentRoot) | Where-Object { $_ })
+# The sweep's own start and free space, as the first lines of its output, for disk-watch's log row (#1968):
+# disk-watch queues its row before heavy.ps1 waits for the slot, which can take an hour.
+# Under -LowSpaceGB free, today's build output is fair game too (#761): a 24-h cutoff freed only 2.7 GB
+# while the drive sat near 49 GB. The newest -KeepNewest of each crate or target always stay.
+$freeNow = $FreeGB
+if ($freeNow -lt 0) {
+    $letter = ([IO.Path]::GetPathRoot($worktrees)).Substring(0, 1)
+    $d = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
+    $freeNow = if ($d) { $d.Free / 1GB } else { [double]::MaxValue }
+}
+Write-Output ('disk-sweep: started ' + [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture))
+# Not when the drive couldn't be read (MaxValue below): disk-watch then keeps its own figure.
+if ($freeNow -lt [double]::MaxValue) { Write-Output ('disk-sweep: free before ' + ([double]$freeNow).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) + ' GB') }
 # Where git and gh run for the repository-wide calls (worktree remove and prune, pr list).
 $repoDir = if ($root) { $root } elseif ($agentRoot) { Split-Path $agentRoot -Parent } else { $worktrees }
 
@@ -532,14 +550,6 @@ $busy = Get-BusyInfo $(if ($scanProcesses) { Get-ProcessTable } else { @() })
 
 # --- Cutoff ----------------------------------------------------------------------
 
-# Under -LowSpaceGB free, today's build output is fair game too (#761): a 24-h cutoff freed only 2.7 GB
-# while the drive sat near 49 GB. The newest -KeepNewest of each crate or target always stay.
-$freeNow = $FreeGB
-if ($freeNow -lt 0) {
-    $letter = ([IO.Path]::GetPathRoot($worktrees)).Substring(0, 1)
-    $d = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
-    $freeNow = if ($d) { $d.Free / 1GB } else { [double]::MaxValue }
-}
 # Two tiers: under -CriticalSpaceGB, 2 h (#795: active seats write about 6.5 GB of test builds an hour).
 $tierGB = $null
 if ($freeNow -lt $CriticalSpaceGB) { $tierGB = $CriticalSpaceGB; $tierHours = $CriticalSpaceKeepHours }
@@ -724,7 +734,15 @@ function Get-AgentKeepReason([string] $Path) {
     $status = @(Invoke-Git @('-C', $Path, 'status', '--porcelain'))
     if ($LASTEXITCODE -ne 0) { return "git status failed: $(@($status)[0])" }
     $dirty = @($status | Where-Object { $_.Trim() }).Count
-    if ($dirty -gt 0) { return "dirty ($dirty files)" }
+    if ($dirty -gt 0) {
+        # Only pure tracked deletions: a git worktree remove that stopped part-way (a locked file). Never removed
+        # here, the sweep doesn't use --force (#1968). A rename, AD, untracked or modified file stays "dirty".
+        $lines = @($status | Where-Object { $_.Trim() })
+        if (@($lines | Where-Object { $_ -notmatch '^( D|D )\s' }).Count -eq 0) {
+            return "half-removed: $dirty tracked files already deleted (a git worktree remove stopped part-way; finish with git worktree remove --force after checking)"
+        }
+        return "dirty ($dirty files)"
+    }
     # 3. Its work is safe elsewhere.
     $head = "$(@(Invoke-Git @('-C', $Path, 'rev-parse', 'HEAD'))[0])".Trim()
     if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-fA-F]+$') { return "HEAD unreadable: $head" }
@@ -842,4 +860,7 @@ if (-not $CargoOnly) {
     }
     $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($worktrees).Substring(0, 1)) -ErrorAction SilentlyContinue
     if ($drive) { Write-Output ('  free on {0}:{1,23}' -f $drive.Name, (Format-GB $drive.Free)) }
+}
+} finally {
+    if ($null -ne $script:savedEncoding) { try { [Console]::OutputEncoding = $script:savedEncoding } catch {} }
 }
