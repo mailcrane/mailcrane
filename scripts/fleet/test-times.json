@@ -23,6 +23,7 @@
   "heavy-sccache.test.ps1": 69,
   "heavy-server.test.ps1": 39,
   "heavy-slots.test.ps1": 139,
+  "heavy-stress.test.ps1": 45,
   "heavy-threads.test.ps1": 47,
   "issue-refs.test.ps1": 1,
   "merge-check.test.ps1": 33,
@@ -47,7 +48,7 @@
   "schedule-kick.test.ps1": 17,
   "seat-memory.test.ps1": 4,
   "spec-lint.test.ps1": 12,
-  "start-fleet.test.ps1": 18,
+  "start-fleet.test.ps1": 40,
   "test-heavy.ps1": 91,
   "wake-gate.test.ps1": 15
 }
