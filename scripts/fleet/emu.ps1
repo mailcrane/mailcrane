@@ -153,6 +153,7 @@ $pathOverrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_S
 # so a caller could move the root to C:\ along with the override (#2072). No part of an override below the root may
 # be a link (junction or symlink): GetFullPath doesn't resolve them, so one pointing elsewhere would pass.
 if ($testMode) {
+    if (-not [IO.Path]::IsPathRooted([Environment]::GetFolderPath('LocalApplicationData'))) { Exit-Refused "this account has no profile Temp folder (LocalApplicationData), so the test overrides are refused. Nothing was run." }
     $tempRoot = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp')).TrimEnd('\', '/') + '\'
     foreach ($n in $pathOverrideNames) {
         $v = [Environment]::GetEnvironmentVariable($n)
@@ -165,8 +166,12 @@ if ($testMode) {
         $walk = $tempRoot.TrimEnd('\')
         foreach ($part in $full.Substring($tempRoot.Length).Split('\') | Where-Object { $_ }) {
             $walk = Join-Path $walk $part
-            $item = Get-Item -LiteralPath $walk -Force -ErrorAction SilentlyContinue
-            if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            # Fails closed: a component that exists but can't be read is refused, only a missing one ends the walk.
+            $attr = $null
+            try { $attr = [IO.File]::GetAttributes($walk) }
+            catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { break }
+            catch { Exit-Refused "$n ($v): can't read $walk ($($_.Exception.Message)), so the test overrides are refused. Nothing was run." }
+            if ($attr -band [IO.FileAttributes]::ReparsePoint) {
                 Exit-Refused "$n ($v) goes through a link ($walk) under the temp folder, so the test overrides are refused. Nothing was run."
             }
         }
@@ -215,7 +220,7 @@ function Test-AdbRunnable {
 }
 # A verb that needs adb refuses without it, naming where it looked (#2083).
 function Assert-AdbRunnable {
-    if (-not (Test-AdbRunnable)) { Exit-Refused "adb not found or not runnable ($adbExe). Looked in: $(Get-AdbLooked). Set ANDROID_HOME or put platform-tools on PATH. Nothing was started." }
+    if (-not (Test-AdbRunnable)) { Exit-Refused "adb not found or not runnable ($adbExe). Looked in: $(Get-AdbLooked). Set ANDROID_HOME or put platform-tools on PATH." }
 }
 $heavyScript = Get-Override 'EMU_HEAVY'
 if (-not $heavyScript) { $heavyScript = Join-Path $PSScriptRoot 'heavy.ps1' }
@@ -638,7 +643,7 @@ function Wait-PortClosed([int] $Seconds) {
 function Disconnect-Recorded($St) {
     if ($St -and $St.connectedByUs -eq $true -and "$($St.serial)" -match ':') {
         # Only tidying up (#2083): without adb it warns and stop carries on.
-        if (-not (Test-AdbRunnable)) { Write-Output "emu: WARNING: adb not found or not runnable ($adbExe), so the link to $($St.serial) was not disconnected. Looked in: $(Get-AdbLooked). Run adb disconnect yourself."; return }
+        if (-not (Test-AdbRunnable)) { Write-Output "emu: WARNING: adb not found or not runnable ($adbExe), so the link to $($St.serial) was not disconnected and is no longer tracked. Looked in: $(Get-AdbLooked). Run adb disconnect yourself."; return }
         Invoke-Native $adbExe @('disconnect', "$($St.serial)") | Out-Null
     }
 }

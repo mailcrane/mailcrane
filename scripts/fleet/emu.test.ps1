@@ -299,7 +299,7 @@ $outside = Join-Path ([IO.Path]::GetPathRoot($dir)) 'emu-outside\adb.cmd'
 $env:EMU_ADB = $outside
 $r = Run @('install', '-Apk', $apk)
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'EMU_ADB' -and $r.Out -match 'temp folder' -and -not $r.Log) 'an EMU_ADB outside the temp folder is refused, and no fake runs'
-$tempParent = [IO.Path]::GetTempPath().TrimEnd('\', '/')
+$tempParent = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp').TrimEnd('\', '/')
 $env:EMU_ADB = "$tempParent-sibling\adb.cmd"
 $r = Run @('install', '-Apk', $apk)
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'temp folder' -and -not $r.Log) 'a folder that only starts with the temp path is outside it'
