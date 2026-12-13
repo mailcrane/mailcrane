@@ -149,7 +149,8 @@ $ErrorActionPreference = 'Stop'
 # 3. A killed run leaves no stale lock: the next run gets the mutex at once.
 $holder = Start-Heavy 'killed' @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
 # Wait for the run's child to exist (a fixed sleep raced a slow start), then kill the wrapper.
-$null = Wait-Until { @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($holder.Id)").Count -gt 0 }
+$childUp = Wait-Until { @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($holder.Id)").Count -gt 0 }
+Check $childUp 'the killed run started its child before the wrapper was killed'
 # Kill the wrapper first, as a crash or a closed window would, so it never releases the mutex; then its
 # child.
 $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($holder.Id)")
@@ -330,10 +331,11 @@ $parent = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentLi
 # The watchdog polls every second, but each poll reads the caller's start time over CIM and the stop
 # enumerates Win32_Process, so on a loaded runner the stop lands several round trips after the parent's
 # death, and the lock file and mutex follow it. The case waits on each state, not on a delay (#2151).
-$lockSeen = Wait-Until { Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE }
+# The file can show before its JSON is whole, so wait for a parsable pid, not just for the file.
 $runPid = 0
-if ($lockSeen) {
-    $runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid)
+$lockSeen = Wait-Until {
+    try { $script:runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid) } catch { $script:runPid = 0 }
+    $script:runPid -gt 0
 }
 Check $lockSeen 'an orphan test run takes the lock' (Format-Runs @() @($env:MAILCRANE_HEAVY_LOCK_FILE))
 if ($lockSeen -and $runPid) {
@@ -346,9 +348,11 @@ if ($lockSeen -and $runPid) {
         (Format-Runs @() @($env:MAILCRANE_HEAVY_LOCK_FILE))
     ) -join "`n"
     Check $gone 'a run whose parent died is stopped' $detail
-    $lockGone = Wait-Until { -not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) }
+    # When the run never stopped, the later waits would only repeat the failure for minutes.
+    $rest = if ($gone) { $slow } else { 1 }
+    $lockGone = Wait-Until { -not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) } $rest
     Check $lockGone "the orphan's lock file is cleared"
-    $mutexFree = Wait-Until { Test-MutexFree }
+    $mutexFree = Wait-Until { Test-MutexFree } $rest
     Check $mutexFree "an orphan's mutex is free at once"
 } else {
     Stop-Process -Id $parent.Id -Force -ErrorAction SilentlyContinue

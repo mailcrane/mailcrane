@@ -152,7 +152,7 @@ if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force -ErrorAction Si
 
 # 6b. A run whose row a stopper wrote already doesn't log itself again, if it reaches its end anyway.
 Reset-Log
-$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 4')
+$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 15')
 Wait-Holder
 Start-Sleep -Seconds 1
 $rec = Wait-LiveRecord
@@ -167,7 +167,7 @@ Check ($rec -and $rows.Count -eq 1 -and $rows[0].outcome -eq 'cancelled') "a run
 # 6c. A run that -Cancel marked cancelled but failed to stop (its record says cancelled, no row written) still
 # logs its own end (#737 review): without the fix, it wrote no row at all.
 Reset-Log
-$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 4')
+$ghost = Start-Heavy @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 15')
 Wait-Holder
 Start-Sleep -Seconds 1
 $rec = Wait-LiveRecord
