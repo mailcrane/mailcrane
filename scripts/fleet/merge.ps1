@@ -327,7 +327,7 @@ if ($LASTEXITCODE -ne 0) {
     $why = (@($mergeOut | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ') -replace '\p{Cc}', ''
     if ($why.Length -gt 300) { $why = $why.Substring(0, 300) + '...' }
     if (-not $why) { $why = 'gh printed nothing.' }
-    if (-not $website -and $why -match '(?i)auto merge is already enabled') { $alreadyOn = $true }
+    if (-not $website -and $why -match '(?i)auto[- ]?merge is already enabled') { $alreadyOn = $true }
     else { Exit-Error "gh pr merge failed for #${Pr}: $why" }
 }
 

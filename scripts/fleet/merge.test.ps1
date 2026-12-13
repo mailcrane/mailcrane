@@ -310,11 +310,14 @@ try {
     Test-Merge 'gh pr merge fails' (New-Pr) 1 'error: gh pr merge failed for #7: GraphQL: refusing to allow a GitHub App .* without workflows permission'
     # #2199: auto-queue armed the PR first, so gh says auto-merge is already on: report the queue state, but only on this head.
     $env:FAKE_MERGE_FAIL = 'GraphQL: Pull request Auto merge is already enabled (enablePullRequestAutoMerge)'
-    $head = 'abcdef1234567890abcdef1234567890abcdef12'
-    Test-Merge 'already enabled, queued on this head' (New-Pr) 0 'merge: #7 is in the merge queue: queued, position 1\.' -State ('{"state":"OPEN","headRefOid":"' + $head + '","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}')
-    Test-Merge 'already enabled, error text in another case' (New-Pr) 0 'has auto-merge on' -State ('{"state":"OPEN","headRefOid":"' + $head.ToUpperInvariant() + '","mergeQueueEntry":null,"autoMergeRequest":{"enabledAt":"2026-12-13T10:00:00Z"}}')
+    $fakeHead = 'abcdef1234567890abcdef1234567890abcdef12'
+    Test-Merge 'already enabled, queued on this head' (New-Pr) 0 'merge: #7 is in the merge queue: queued, position 1\.' -State ('{"state":"OPEN","headRefOid":"' + $fakeHead + '","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}')
+    Test-Merge 'already enabled, a head in another case' (New-Pr) 0 'has auto-merge on' -State ('{"state":"OPEN","headRefOid":"' + $fakeHead.ToUpperInvariant() + '","mergeQueueEntry":null,"autoMergeRequest":{"enabledAt":"2026-12-13T10:00:00Z"}}')
+    $env:FAKE_MERGE_FAIL = 'GraphQL: pull request AUTO-MERGE is already enabled'
+    Test-Merge 'already enabled, error text in another case' (New-Pr) 0 'in the merge queue' -State ('{"state":"OPEN","headRefOid":"' + $fakeHead + '","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}')
+    $env:FAKE_MERGE_FAIL = 'GraphQL: Pull request Auto merge is already enabled (enablePullRequestAutoMerge)'
     Test-Merge 'already enabled, the head moved' (New-Pr) 2 'the head moved' -State '{"state":"OPEN","headRefOid":"1111111234567890abcdef1234567890abcdef12","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}'
-    Test-Merge 'already enabled, the request did not take' (New-Pr) 1 "didn't take" -State ('{"state":"OPEN","headRefOid":"' + $head + '","mergeQueueEntry":null,"autoMergeRequest":null}')
+    Test-Merge 'already enabled, the request did not take' (New-Pr) 1 "didn't take" -State ('{"state":"OPEN","headRefOid":"' + $fakeHead + '","mergeQueueEntry":null,"autoMergeRequest":null}')
     Remove-Item Env:\FAKE_MERGE_FAIL
     # -ReviewedHead is required: without it, nothing stops a merge of a head review never saw.
     $env:MERGE_PS1_GH = $fake
