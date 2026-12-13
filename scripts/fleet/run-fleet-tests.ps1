@@ -37,6 +37,14 @@ Runs every fleet test with the 5-minute limit and the 13-minute deadline.
 scripts/fleet/run-fleet-tests.ps1 -Shard 2 -Shards 2
 Runs the second of two shards of the tests, split by the times in test-times.json.
 
+-CheckTimes (#2092) is prepush's check: it runs nothing, prints one "fleet-times:" line per missing entry (with the
+line to add) and per shard planned over -LimitSeconds (600), and exits 1 on any. -Files (comma-separated names)
+limits the missing-entry check to the files a branch adds.
+
+.EXAMPLE
+scripts/fleet/run-fleet-tests.ps1 -CheckTimes -Shards 3 -Files new.test.ps1
+Fails when new.test.ps1 has no entry in test-times.json, or the 3-shard plan is over 600 s.
+
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1 -PlanOnly -Shards 4
 Prints each shard's planned seconds and files.
@@ -53,7 +61,12 @@ param(
     [string] $TimesFile = '',
     # The weight of a file with no usable entry in the times file.
     [int] $DefaultSeconds = 60,
-    [switch] $PlanOnly
+    [switch] $PlanOnly,
+    # Prepush's check (#2092): run nothing; exit 1 when a file in -Files (default: every file) has no usable entry in
+    # the times file, or a shard's planned seconds are over -LimitSeconds, printing the lines to add.
+    [switch] $CheckTimes,
+    [string] $Files = '',
+    [int] $LimitSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = $PSScriptRoot }
@@ -108,6 +121,25 @@ foreach ($f in $order) {
 }
 for ($i = 0; $i -lt $Shards; $i++) {
     Write-Host "shard $($i + 1) of ${Shards}: $($count[$i]) files, about $([math]::Round($load[$i])) s by the times file"
+}
+if ($CheckTimes) {
+    $wanted = @($Files -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $missing = @($all | Where-Object { -not $times.ContainsKey($_.Name) -and ($wanted.Count -eq 0 -or $wanted -contains $_.Name) })
+    $problems = 0
+    foreach ($m in $missing) {
+        $problems++
+        Write-Host "fleet-times: $($m.Name) has no entry in $(Split-Path -Leaf $TimesFile), so it is planned at $DefaultSeconds s. Add this line in name order, with the seconds the file prints when run (`"-- $($m.Name) <n> s`"):"
+        Write-Host "  `"$($m.Name)`": <seconds>,"
+    }
+    for ($i = 0; $i -lt $Shards; $i++) {
+        if ($load[$i] -gt $LimitSeconds) {
+            $problems++
+            Write-Host "fleet-times: shard $($i + 1) is planned at $([math]::Round($load[$i])) s, over the $LimitSeconds s limit: CI's fleet job would fail. Shorten a test or fix an entry."
+        }
+    }
+    if ($problems -gt 0) { exit 1 }
+    Write-Host "fleet-times: ok ($($all.Count) files, $Shards shard(s), at most $([math]::Round(($load | Measure-Object -Maximum).Maximum)) s)"
+    exit 0
 }
 if ($PlanOnly) {
     foreach ($f in $all) { Write-Host "plan: shard $($shardOf[$f.Name]) $($f.Name) $([math]::Round($weight[$f.Name])) s" }
