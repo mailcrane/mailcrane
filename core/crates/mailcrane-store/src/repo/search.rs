@@ -4,8 +4,8 @@
 use super::messages::{from_row, one_copy_each, COLS};
 use super::narrow;
 use crate::{
-    AccountId, ColourLabel, FolderId, FolderRole, MessageHeader, MessageId, Store, StoreError,
-    TextState,
+    AccountId, ColourLabel, FolderId, FolderRole, MessageHeader, MessageId, RowIdentity, Store,
+    StoreError, TextState,
 };
 use rusqlite::{params, types::Value};
 
@@ -105,6 +105,64 @@ impl Store {
             "UPDATE messages SET text_state = ?2 WHERE id = ?1 AND body_state = 'none'",
             params![id.0, state.code()],
         )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE messages_fts SET body_text = ?2 WHERE rowid = ?1",
+            params![id.0, text],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// [`Store::index_text_part`] from a background download (#2052), only
+    /// while row `id` still holds the message `identity` names (#503: a
+    /// row id or a UID reused meanwhile gets nothing), and with `snippet`
+    /// as the list row's preview if it has none yet: IMAP headers give
+    /// none. A [`TextState::NoText`] row keeps its snippet. `false`
+    /// (nothing written) as for [`Store::index_text_part`], or if the row
+    /// holds another message now.
+    pub fn index_text_part_for(
+        &self,
+        id: MessageId,
+        identity: RowIdentity<'_>,
+        text: &str,
+        snippet: &str,
+        state: TextState,
+    ) -> Result<bool, StoreError> {
+        let (text, snippet) = match state {
+            TextState::TextPart => (text, snippet),
+            TextState::NoText => ("", ""),
+            TextState::NotSearched | TextState::WholeBody => return Ok(false),
+        };
+        let tx = self.write_tx()?;
+        // The snippet only where there is none: never over a preview the
+        // server or a downloaded body gave.
+        const SET: &str = "UPDATE messages SET text_state = ?2, \
+             snippet = CASE WHEN snippet = '' THEN ?3 ELSE snippet END \
+             WHERE id = ?1 AND body_state = 'none'";
+        let n = match identity {
+            RowIdentity::Imap {
+                folder,
+                uidvalidity,
+                uid,
+            } => tx.execute(
+                &format!(
+                    "{SET} AND folder_id = ?4 AND uid = ?5 AND EXISTS (SELECT 1 FROM folders f \
+                     WHERE f.id = ?4 AND f.uidvalidity = ?6)"
+                ),
+                params![id.0, state.code(), snippet, folder.0, uid, uidvalidity],
+            )?,
+            RowIdentity::Jmap { account, email_id } => tx.execute(
+                &format!(
+                    "{SET} AND EXISTS (SELECT 1 FROM jmap_emails j \
+                     JOIN folders f ON f.id = messages.folder_id \
+                     WHERE j.message_id = ?1 AND j.email_id = ?4 AND f.account_id = ?5)"
+                ),
+                params![id.0, state.code(), snippet, email_id, account.0],
+            )?,
+        };
         if n == 0 {
             return Ok(false);
         }

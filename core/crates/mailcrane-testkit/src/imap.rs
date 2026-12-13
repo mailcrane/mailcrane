@@ -33,6 +33,8 @@ struct Shared {
     /// one, the delimiter is `/`.
     namespace: Option<(String, char)>,
     received: Arc<Mutex<Vec<String>>>,
+    /// The items of every FETCH and UID FETCH, upper case (#2052).
+    fetch_items: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
     /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`, `BeforeClosedOnce`,
@@ -75,6 +77,7 @@ pub struct FakeImap {
     /// Every user's name with their mailbox, the first user first.
     accounts: Vec<(String, Mailbox)>,
     received: Arc<Mutex<Vec<String>>>,
+    fetch_items: Arc<Mutex<Vec<String>>>,
     selected: Arc<Mutex<Vec<String>>>,
     shutdown: Arc<RwLock<Option<JoinHandle<()>>>>,
     connections: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
@@ -257,6 +260,7 @@ impl FakeImapBuilder {
             .map(|a| (a.user.clone(), a.mailbox.clone()))
             .collect();
         let received = Arc::new(Mutex::new(Vec::new()));
+        let fetch_items = Arc::new(Mutex::new(Vec::new()));
         let selected = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new(Shared {
             accounts,
@@ -267,6 +271,7 @@ impl FakeImapBuilder {
             noselect: self.noselect,
             namespace: self.namespace,
             received: received.clone(),
+            fetch_items: fetch_items.clone(),
             selected: selected.clone(),
             fired: std::sync::Mutex::new(Vec::new()),
         });
@@ -301,6 +306,7 @@ impl FakeImapBuilder {
             mailbox,
             accounts: named_accounts,
             received,
+            fetch_items,
             selected,
             shutdown: Arc::new(RwLock::new(Some(handle))),
             connections,
@@ -356,6 +362,14 @@ impl FakeImap {
     /// commands include their subcommand, e.g. `UID FETCH`.
     pub async fn received_commands(&self) -> Vec<String> {
         self.received.lock().await.clone()
+    }
+
+    /// The items (upper case, after the message set) of every `FETCH` and
+    /// `UID FETCH` the server has received, in order, such as
+    /// `(UID BODY.PEEK[1]<0.262144>)` (#2052). Only FETCH commands are kept,
+    /// never a LOGIN's arguments.
+    pub async fn received_fetch_items(&self) -> Vec<String> {
+        self.fetch_items.lock().await.clone()
     }
 
     /// The folder names SELECT and EXAMINE asked for, in order, unquoted.
@@ -445,6 +459,18 @@ async fn record(shared: &Shared, parts: &[&str]) {
             command.push(' ');
             command.push_str(&sub.to_ascii_uppercase());
         }
+    }
+    let items = match command.as_str() {
+        "FETCH" => parts.get(3..),
+        "UID FETCH" => parts.get(4..),
+        _ => None,
+    };
+    if let Some(items) = items {
+        shared
+            .fetch_items
+            .lock()
+            .await
+            .push(items.join(" ").to_ascii_uppercase());
     }
     shared.received.lock().await.push(command);
 }
@@ -1940,6 +1966,10 @@ fn body_structure(raw: &[u8]) -> String {
             "BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 4 1)(\"APPLICATION\" \"PDF\" (\"NAME\" \"{0}\") NIL NIL \"BASE64\" 8 NIL (\"ATTACHMENT\" (\"FILENAME\" \"{0}\")) NIL) \"MIXED\")",
             quoted(name)
         )
+    } else if content_type(raw).0 == "MULTIPART" {
+        // Its real tree, part by part, so a text-only download (#2052) asks
+        // for the part numbers a real server gives.
+        format!("BODYSTRUCTURE {}", mime_structure(raw, 0))
     } else {
         // The message's own charset and transfer encoding, as a real server
         // reports them (#902): 8-bit Latin-1 mail is `ISO-8859-1`, `8BIT`.
@@ -1956,13 +1986,205 @@ fn body_structure(raw: &[u8]) -> String {
         let encoding = header_value(raw, "Content-Transfer-Encoding")
             .map(|e| e.trim().to_ascii_uppercase())
             .unwrap_or_else(|| "7BIT".into());
+        let (kind, subtype, _) = content_type(raw);
+        let lines = if kind == "TEXT" { " 1" } else { "" };
         format!(
-            "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"{}\") NIL NIL \"{}\" {} 1)",
+            "BODYSTRUCTURE (\"{}\" \"{}\" (\"CHARSET\" \"{}\") NIL NIL \"{}\" {}{lines})",
+            quoted(&kind),
+            quoted(&subtype),
             quoted(&charset),
             quoted(&encoding),
             raw.len()
         )
     }
+}
+
+/// An entity's header block and body: split at the first blank line.
+fn split_entity(raw: &[u8]) -> (&[u8], &[u8]) {
+    for (gap, len) in [(&b"\r\n\r\n"[..], 4), (&b"\n\n"[..], 2)] {
+        if let Some(at) = raw.windows(len).position(|w| w == gap) {
+            return (
+                raw.get(..at).unwrap_or_default(),
+                raw.get(at + len..).unwrap_or_default(),
+            );
+        }
+    }
+    if raw.starts_with(b"\r\n") || raw.starts_with(b"\n") {
+        let skip = if raw.starts_with(b"\r\n") { 2 } else { 1 };
+        return (&[], raw.get(skip..).unwrap_or_default());
+    }
+    (raw, &[])
+}
+
+/// An entity's `Content-Type`: type and subtype upper-cased (`TEXT`,
+/// `PLAIN` when it has none, RFC 2045 §5.2) and its parameters, keys
+/// lower-cased, values unquoted. A test's fixtures only: `;` inside a
+/// quoted value isn't handled.
+fn content_type(raw: &[u8]) -> (String, String, Vec<(String, String)>) {
+    let (header, _) = split_entity(raw);
+    let Some(value) = header_value(header, "Content-Type") else {
+        return ("TEXT".into(), "PLAIN".into(), Vec::new());
+    };
+    let mut pieces = value.split(';');
+    let (kind, subtype) = pieces
+        .next()
+        .and_then(|t| t.trim().split_once('/'))
+        .map_or(("TEXT".into(), "PLAIN".into()), |(k, s)| {
+            (k.trim().to_ascii_uppercase(), s.trim().to_ascii_uppercase())
+        });
+    (kind, subtype, params(pieces))
+}
+
+/// `k=v` pieces as parameters, keys lower-cased, values unquoted.
+fn params<'a>(pieces: impl Iterator<Item = &'a str>) -> Vec<(String, String)> {
+    pieces
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            Some((
+                k.trim().to_ascii_lowercase(),
+                v.trim().trim_matches('"').to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// A BODYSTRUCTURE parameter list (RFC 9051 §9 `body-fld-param`).
+fn param_list(params: &[(String, String)]) -> String {
+    if params.is_empty() {
+        return "NIL".into();
+    }
+    let pairs: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("\"{}\" \"{}\"", quoted(&k.to_ascii_uppercase()), quoted(v)))
+        .collect();
+    format!("({})", pairs.join(" "))
+}
+
+/// The parts of a multipart body (RFC 2046 §5.1.1): what lies between its
+/// `--boundary` lines, the line break before each one belonging to it.
+fn mime_children<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    let open = format!("--{boundary}");
+    let close = format!("--{boundary}--");
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let rest = body.get(pos..).unwrap_or_default();
+        let end = rest
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(body.len(), |i| pos + i);
+        let line = body.get(pos..end).unwrap_or_default();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let is_close = line == close.as_bytes();
+        if is_close || line == open.as_bytes() {
+            if let Some(from) = start {
+                let before = body.get(..pos).unwrap_or_default();
+                let before = before.strip_suffix(b"\n").unwrap_or(before);
+                let before = before.strip_suffix(b"\r").unwrap_or(before);
+                out.push(body.get(from..before.len().max(from)).unwrap_or_default());
+            }
+            if is_close {
+                return out;
+            }
+            start = Some((end + 1).min(body.len()));
+        }
+        pos = end + 1;
+    }
+    if let Some(from) = start {
+        out.push(body.get(from..).unwrap_or_default());
+    }
+    out
+}
+
+/// A multipart's parts, if `raw` is a multipart with a boundary.
+fn multipart_children(raw: &[u8]) -> Option<(String, Vec<&[u8]>)> {
+    let (kind, subtype, params) = content_type(raw);
+    if kind != "MULTIPART" {
+        return None;
+    }
+    let boundary = params.iter().find(|(k, _)| k == "boundary")?.1.clone();
+    let parts = mime_children(split_entity(raw).1, &boundary);
+    (!parts.is_empty()).then_some((subtype, parts))
+}
+
+/// The BODYSTRUCTURE of one entity, with its parts (RFC 9051 §7.5.2): a
+/// multipart's parts then its subtype and parameters; a single part's
+/// type, parameters, encoding, size, lines for text, and disposition.
+fn mime_structure(raw: &[u8], depth: usize) -> String {
+    if depth < 16 {
+        if let Some((subtype, parts)) = multipart_children(raw) {
+            let inner: String = parts.iter().map(|p| mime_structure(p, depth + 1)).collect();
+            let (_, _, params) = content_type(raw);
+            return format!(
+                "({inner} \"{}\" {} NIL NIL NIL)",
+                quoted(&subtype),
+                param_list(&params)
+            );
+        }
+    }
+    let (header, body) = split_entity(raw);
+    let (kind, subtype, type_params) = content_type(raw);
+    let encoding = header_value(header, "Content-Transfer-Encoding")
+        .map_or_else(|| "7BIT".into(), |e| e.trim().to_ascii_uppercase());
+    let disposition = header_value(header, "Content-Disposition").map_or_else(
+        || "NIL".to_string(),
+        |d| {
+            let mut pieces = d.split(';');
+            let kind = pieces
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            format!("(\"{}\" {})", quoted(&kind), param_list(&params(pieces)))
+        },
+    );
+    let lines = if kind == "TEXT" {
+        format!(" {}", body.iter().filter(|b| **b == b'\n').count())
+    } else {
+        String::new()
+    };
+    format!(
+        "(\"{}\" \"{}\" {} NIL NIL \"{}\" {}{lines} NIL {disposition} NIL)",
+        quoted(&kind),
+        quoted(&subtype),
+        param_list(&type_params),
+        quoted(&encoding),
+        body.len()
+    )
+}
+
+/// The body of part `section` of `raw` (RFC 9051 §6.4.5), as stored (still
+/// in its transfer encoding): part 1 of a message of one part is its body.
+fn mime_part<'a>(raw: &'a [u8], section: &str) -> Option<&'a [u8]> {
+    let mut entity = raw;
+    for number in section.split('.') {
+        let number: usize = number.parse().ok()?;
+        match multipart_children(entity) {
+            Some((_, parts)) => entity = parts.get(number.checked_sub(1)?)?,
+            None if number == 1 => return Some(split_entity(entity).1),
+            None => return None,
+        }
+    }
+    Some(split_entity(entity).1)
+}
+
+/// The part number and `<start.length>` of a `BODY[<part>]` or
+/// `BODY.PEEK[<part>]` fetch in the (upper-cased) items, if there is one.
+fn section_fetch(items: &str) -> Option<(String, Option<(usize, usize)>)> {
+    let (_, rest) = items
+        .split_once("BODY.PEEK[")
+        .or_else(|| items.split_once("BODY["))?;
+    let (section, after) = rest.split_once(']')?;
+    if section.is_empty() || !section.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let range = after.strip_prefix('<').and_then(|r| {
+        let (range, _) = r.split_once('>')?;
+        let (start, length) = range.split_once('.')?;
+        Some((start.parse().ok()?, length.parse().ok()?))
+    });
+    Some((section.to_string(), range))
 }
 
 async fn max_uid(mailbox: &Mailbox, folder: &str) -> u32 {
@@ -2026,7 +2248,8 @@ async fn handle_uid_text(
                 }
                 let mut line: Vec<u8> =
                     format!("* {} FETCH (UID {}", index + 1, message.uid).into_bytes();
-                let marks_seen = items.contains("BODY[]") || items.contains("RFC822 ");
+                // `BODY[...]` without `.PEEK` sets `\Seen` (RFC 9051 §6.4.5).
+                let marks_seen = items.contains("BODY[") || items.contains("RFC822 ");
                 if marks_seen {
                     mailbox.add_flag(folder, message.uid, "\\Seen").await;
                 }
@@ -2104,6 +2327,31 @@ async fn handle_uid_text(
                             );
                             out.extend_from_slice(&message.raw);
                         }
+                    }
+                }
+                if let Some((section, range)) = section_fetch(&items) {
+                    // One part, `BODY[1.2]<0.n>`, answered as `BODY[1.2]<0>`.
+                    let whole = mime_part(&message.raw, &section);
+                    let part = match (whole, range) {
+                        (Some(whole), Some((start, length))) => {
+                            let from = start.min(whole.len());
+                            let to = from.saturating_add(length).min(whole.len());
+                            Some(whole.get(from..to).unwrap_or_default())
+                        }
+                        (whole, _) => whole,
+                    };
+                    let origin = range
+                        .map(|(start, _)| format!("<{start}>"))
+                        .unwrap_or_default();
+                    match part {
+                        Some(part) => {
+                            out.extend_from_slice(
+                                format!(" BODY[{section}]{origin} {{{}}}\r\n", part.len())
+                                    .as_bytes(),
+                            );
+                            out.extend_from_slice(part);
+                        }
+                        None => out.extend_from_slice(format!(" BODY[{section}] NIL").as_bytes()),
                     }
                 }
                 out.extend_from_slice(b")\r\n");

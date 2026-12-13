@@ -1,0 +1,9 @@
+From: Bob <bob@example.org>
+To: alice@example.org
+Message-ID: <html@example.org>
+Date: Mon, 1 Jan 2024 10:00:00 +0000
+Subject: Html only
+MIME-Version: 1.0
+Content-Type: text/html; charset="utf-8"
+
+<html><head><style>.zebracolumn{color:red}</style></head><body><div class="zebracolumn"><a href="https://example.org/hrefword">visible quokka</a></div></body></html>

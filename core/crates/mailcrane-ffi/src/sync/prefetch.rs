@@ -8,6 +8,12 @@
 //! it gives way to any call waiting for that lock, such as opening a
 //! message: that call waits for at most the batch in progress.
 //!
+//! Once no body is left to download, an IMAP account's thread goes on to
+//! index the text part alone of the inbox's other messages, newest first and
+//! at most [`text_index::MAX_PER_RUN`] a run (#2052), under the same
+//! conditions, lock and give-way: a search then finds words in mail that was
+//! never downloaded.
+//!
 //! When it runs comes from what the app reports
 //! ([`SyncEngine::set_device_conditions`]); until then nothing is
 //! downloaded. Failures are logged with the safe fields of `log_failure`
@@ -18,6 +24,7 @@ use super::*;
 use mailcrane_core::sync::prefetch::{
     self, Candidate, PrefetchConditions, PrefetchLimits, PrefetchMode,
 };
+use mailcrane_core::sync::text_index;
 use mailcrane_core::sync::{JmapSyncer, WriteLock};
 use mailcrane_store::Protocol;
 use std::collections::HashSet;
@@ -264,17 +271,22 @@ impl Prefetcher {
             return;
         }
         // Don't open a connection for nothing.
-        let todo = Store::open(&job.db_path).ok().and_then(|store| {
-            prefetch::candidates(
+        let has_work = Store::open(&job.db_path).ok().is_some_and(|store| {
+            let bodies = prefetch::candidates(
                 &store,
                 job.folder,
                 unix_now(),
                 &self.limits(),
                 &HashSet::new(),
-            )
-            .ok()
+            );
+            let texts = || {
+                indexes_text(&store, job.account)
+                    && text_index::candidates(&store, job.folder, 1, &HashSet::new())
+                        .is_ok_and(|t| !t.is_empty())
+            };
+            bodies.is_ok_and(|b| !b.is_empty()) || texts()
         });
-        if todo.is_none_or(|t| t.is_empty()) {
+        if !has_work {
             return;
         }
         let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
@@ -421,6 +433,52 @@ impl Link<'_> {
             Link::Jmap(syncer, _) => runtime.block_on(syncer.prefetch_batch(batch, max_size)),
         }
     }
+
+    /// Indexes one batch's text parts (#2052). IMAP only: a JMAP link
+    /// indexes nothing.
+    fn text_batch(
+        &mut self,
+        job: &PrefetchJob,
+        store: &Store,
+        batch: &[Candidate],
+    ) -> Result<prefetch::BatchOutcome, CoreSyncError> {
+        let Link::Imap {
+            remote_name,
+            uidvalidity,
+        } = self
+        else {
+            return Ok(prefetch::BatchOutcome::default());
+        };
+        let login = || imap_login(store, job.account, job.extra_root_cert.as_deref());
+        let ctx = (store, remote_name.as_str(), *uidvalidity, job.folder, batch);
+        job.pool
+            .run(
+                job.account,
+                login,
+                Retry::Idempotent,
+                &ctx,
+                |session, &(store, remote_name, uidvalidity, folder, batch)| {
+                    Box::pin(async move {
+                        let info = session.select_reusing(remote_name).await?;
+                        if uidvalidity != Some(i64::from(info.uidvalidity)) {
+                            return Err(CoreSyncError::FolderReset);
+                        }
+                        text_index::imap_text_batch(store, session, folder, info.uidvalidity, batch)
+                            .await
+                    })
+                },
+            )
+            .map_err(|e| match e {
+                PoolError::Job(e) => e,
+                PoolError::Connect(_) => CoreSyncError::Imap(ImapError::CannotConnect),
+            })
+    }
+}
+
+/// Whether the background thread indexes `account`'s text parts (#2052):
+/// IMAP accounts only, for now.
+fn indexes_text(store: &Store, account: AccountId) -> bool {
+    matches!(store.account_protocol(account), Ok(Some(Protocol::Imap)))
 }
 
 /// Records a JMAP server's rejection of the password (#1814) and, for a
@@ -512,6 +570,11 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
     // Messages already tried in this run: one the server didn't return is
     // not asked for again until the next run.
     let mut tried: HashSet<MessageId> = HashSet::new();
+    // The same for the text pass (#2052), which starts once no body is
+    // left and stops after `text_index::MAX_PER_RUN` messages.
+    let mut texts_tried: HashSet<MessageId> = HashSet::new();
+    let index_text = indexes_text(&store, job.account);
+    let mut bodies_done = false;
     let mut link: Option<Link<'_>> = None;
     loop {
         if cancel.load(Ordering::SeqCst) || !prefetcher.allows() {
@@ -529,7 +592,23 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             drop(guard);
             continue;
         }
-        let todo = match prefetch::candidates(&store, job.folder, unix_now(), &limits, &tried) {
+        let mut todo = if bodies_done {
+            Ok(Vec::new())
+        } else {
+            prefetch::candidates(&store, job.folder, unix_now(), &limits, &tried)
+        };
+        let text = matches!(&todo, Ok(t) if t.is_empty());
+        if text {
+            bodies_done = true;
+            let left = text_index::MAX_PER_RUN
+                .saturating_sub(u32::try_from(texts_tried.len()).unwrap_or(u32::MAX));
+            if !index_text || left == 0 {
+                break;
+            }
+            let wanted = u32::try_from(batch_size).unwrap_or(u32::MAX).min(left);
+            todo = text_index::candidates(&store, job.folder, wanted, &texts_tried);
+        }
+        let todo = match todo {
             Ok(todo) => todo,
             Err(e) => {
                 log_failure("prefetch", &e, None);
@@ -550,7 +629,11 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             Link::Jmap(_, epoch) => Some(*epoch),
             Link::Imap { .. } => None,
         };
-        let result = open.batch(&runtime, job, &store, batch, limits.max_size);
+        let result = if text {
+            open.text_batch(job, &store, batch)
+        } else {
+            open.batch(&runtime, job, &store, batch, limits.max_size)
+        };
         drop(guard);
         // Some bodies may be saved even when a later one failed.
         let changed = !matches!(&result, Ok(o) if o.saved == 0);
@@ -560,6 +643,7 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
             });
         }
         match result {
+            Ok(outcome) if text => texts_tried.extend(outcome.tried),
             Ok(outcome) => tried.extend(outcome.tried),
             Err(e) => {
                 // A password rejected mid-download (#1814 review); an IMAP

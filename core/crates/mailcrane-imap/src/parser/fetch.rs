@@ -71,6 +71,12 @@ pub struct FetchData {
     pub header_fields: Option<Vec<u8>>,
     /// `BODY[]`: the whole raw message.
     pub body: Option<Vec<u8>>,
+    /// Where the text a reader shows is, from `BODYSTRUCTURE` (#2052).
+    /// `Some` with `BODYSTRUCTURE`, even when there is none.
+    pub text_part: Option<TextLocation>,
+    /// `BODY[<part>]`: one numbered part's body, as sent (still in its
+    /// transfer encoding), with its part number (#2052).
+    pub part_body: Option<(String, Vec<u8>)>,
     /// `MODSEQ` (RFC 7162 §3.1.4.1): the message's mod-sequence. When header sync
     /// merges copies, the last copy with FLAGS brings its own (none if it had
     /// none) and a later copy with only MODSEQ updates it (`fetch::next_modseq`).
@@ -138,6 +144,54 @@ fn named_params(list: Option<&Value>, key: &str, limit: usize) -> Vec<(String, V
         .collect()
 }
 
+/// One single part a reader shows as the message's text (#2052): what a
+/// text-only download needs to ask for it and decode it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextPart {
+    /// Its part number (RFC 9051 §6.4.5): `1` for a message of one part,
+    /// `1.2` for the second part of the first part, and so on. Only digits
+    /// and dots.
+    pub section: String,
+    /// `text/html` rather than `text/plain`.
+    pub html: bool,
+    /// Its `charset` parameter, if it has one that reads as a charset name
+    /// (letters, digits and `-_.:+`, at most [`MAX_LABEL`] bytes).
+    pub charset: Option<String>,
+    /// Its `Content-Transfer-Encoding`, under the same rule as `charset`.
+    pub encoding: Option<String>,
+    /// The size `BODYSTRUCTURE` gives for it, in octets: only the server's
+    /// word, never trusted for a limit.
+    pub size: u64,
+}
+
+/// Where a message's readable text is, as its `BODYSTRUCTURE` says (#2052).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextLocation {
+    /// The first `text/plain` part a reader shows, else the first
+    /// `text/html` one.
+    Part(TextPart),
+    /// The message is encrypted (`multipart/encrypted`,
+    /// `application/pkcs7-mime`): nothing in it is readable text.
+    Encrypted,
+    /// No part a reader shows as text: images only, a calendar, an
+    /// attached message, text only in attachments.
+    NoText,
+}
+
+/// The longest `charset` or transfer encoding name a [`TextPart`] keeps.
+pub const MAX_LABEL: usize = 40;
+
+/// `value` as a charset or encoding name, if it reads as one.
+fn label(value: Option<&[u8]>) -> Option<String> {
+    let value = value?.trim_ascii();
+    let fits = !value.is_empty()
+        && value.len() <= MAX_LABEL
+        && value
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:+".contains(b));
+    fits.then(|| String::from_utf8_lossy(value).into_owned())
+}
+
 /// What [`structure`] finds.
 #[derive(Default)]
 struct Found {
@@ -145,6 +199,96 @@ struct Found {
     names: Vec<RawAttachmentName>,
     /// The parameters `names` holds, for [`MAX_ATTACHMENT_PARAMS`].
     params: usize,
+    /// The first `text/plain` part a reader shows.
+    plain: Option<TextPart>,
+    /// The first `text/html` part a reader shows.
+    html: Option<TextPart>,
+    /// Whether any part is encrypted content.
+    encrypted: bool,
+}
+
+impl Found {
+    /// Where the text is, once the whole structure is walked.
+    fn text_location(&mut self) -> TextLocation {
+        if self.encrypted {
+            TextLocation::Encrypted
+        } else if let Some(part) = self.plain.take().or_else(|| self.html.take()) {
+            TextLocation::Part(part)
+        } else {
+            TextLocation::NoText
+        }
+    }
+
+    /// Notes a single part as the text if it is the first `text/plain` or
+    /// `text/html` part the full parse shows as a body, never filed
+    /// ([`filed`]) and never a protocol part.
+    fn note_text(
+        &mut self,
+        items: &[Value],
+        disposition: Option<&[Value]>,
+        place: Place,
+        section: &str,
+    ) {
+        let is = |i: usize, k: &str| items.get(i).is_some_and(|v| v.text_is(k));
+        if is(0, "APPLICATION")
+            && (is(1, "PKCS7-MIME") || is(1, "X-PKCS7-MIME") || is(1, "PGP-ENCRYPTED"))
+        {
+            self.encrypted = true;
+        }
+        let html = is(1, "HTML");
+        if place.protocol || !is(0, "TEXT") || !(is(1, "PLAIN") || html) {
+            return;
+        }
+        let slot = if html { &self.html } else { &self.plain };
+        if slot.is_some() {
+            return;
+        }
+        let kind = Disposition::of(disposition);
+        if filed(items, kind, place, has_file_name(items, disposition)) {
+            return;
+        }
+        let text = |i: usize| match items.get(i) {
+            Some(Value::Text(t)) => Some(t.as_slice()),
+            _ => None,
+        };
+        let charset = match items.get(2) {
+            Some(Value::List(pairs)) => pairs.as_chunks::<2>().0.iter().find_map(|kv| match kv {
+                [Value::Text(k), Value::Text(v)] if k.eq_ignore_ascii_case(b"charset") => {
+                    Some(v.as_slice())
+                }
+                _ => None,
+            }),
+            _ => None,
+        };
+        let size = text(6)
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let part = TextPart {
+            section: section.to_owned(),
+            html,
+            charset: label(charset),
+            encoding: label(text(5)),
+            size,
+        };
+        if html {
+            self.html = Some(part);
+        } else {
+            self.plain = Some(part);
+        }
+    }
+}
+
+/// Whether a part has a non-empty file name, as the full parse reads it:
+/// the disposition's `filename` when it has one, else the type's `name`.
+fn has_file_name(items: &[Value], disposition: Option<&[Value]>) -> bool {
+    let limit = MAX_ATTACHMENT_NAME_PARAMS.saturating_add(1);
+    let filename = named_params(disposition.and_then(|d| d.get(1)), "filename", limit);
+    if filename.is_empty() {
+        has_value(&named_params(items.get(2), "name", limit))
+    } else {
+        has_value(&filename)
+    }
 }
 
 /// The multipart a part sits in, as far as the full parse's attachment rule
@@ -319,6 +463,17 @@ impl Found {
     }
 }
 
+/// The part number of a `BODY[<part>]` key, such as `1.2`: digits and
+/// dots only, no `HEADER`, `TEXT` or `MIME` (RFC 9051 §6.4.5).
+fn part_number(key: &str) -> Option<String> {
+    let inner = key.strip_prefix("BODY[")?.strip_suffix(']')?;
+    let valid = !inner.is_empty()
+        && inner
+            .split('.')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    valid.then(|| inner.to_owned())
+}
+
 /// A generic parenthesised value.
 enum Value {
     Nil,
@@ -381,7 +536,18 @@ fn envelope(value: &Value) -> Result<Envelope, ()> {
 /// is marked `ATTACHMENT`, and collects the attachments' file names. That
 /// is only header sync's guess at the paperclip: once the body is downloaded,
 /// the flag becomes what the reader lists (#1405).
-fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Result<(), ()> {
+///
+/// `section` is the part's number (RFC 9051 §6.4.5), empty for the
+/// message itself; its readable text part is noted too (#2052). An
+/// attached message (`message/rfc822`) isn't walked into: its text is
+/// that message's, not this one's.
+fn structure(
+    value: &Value,
+    depth: usize,
+    place: Place,
+    section: &str,
+    found: &mut Found,
+) -> Result<(), ()> {
     if depth > MAX_DEPTH {
         return Err(());
     }
@@ -405,6 +571,9 @@ fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Re
         } else {
             Parent::Other
         };
+        // RFC 1847 §2.2: whatever its protocol, its parts are ciphertext
+        // and the key exchange, never text to index.
+        found.encrypted |= subtype.text_is("ENCRYPTED");
         let protocol = protocol_parts(items, bodies);
         for (i, item) in items.iter().take(bodies).enumerate() {
             let place = Place {
@@ -412,7 +581,13 @@ fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Re
                 first: i == 0,
                 protocol: protocol.contains(&i),
             };
-            structure(item, depth + 1, place, found)?;
+            let number = i.saturating_add(1);
+            let child = if section.is_empty() {
+                number.to_string()
+            } else {
+                format!("{section}.{number}")
+            };
+            structure(item, depth + 1, place, &child, found)?;
         }
         Ok(())
     } else {
@@ -454,6 +629,13 @@ fn structure(value: &Value, depth: usize, place: Place, found: &mut Found) -> Re
         // the full parse files.
         found.attached |= Disposition::of(disposition) == Disposition::Attachment;
         found.keep_name(items, disposition, place);
+        // A message of one part has only part 1 (RFC 9051 §6.4.5).
+        found.note_text(
+            items,
+            disposition,
+            place,
+            if section.is_empty() { "1" } else { section },
+        );
         Ok(())
     }
 }
@@ -606,8 +788,9 @@ impl Cursor<'_> {
                         first: true,
                         protocol: false,
                     };
-                    structure(&value, 0, root, &mut found).map_err(|()| self.err())?;
+                    structure(&value, 0, root, "", &mut found).map_err(|()| self.err())?;
                     data.has_attachment = Some(found.attached);
+                    data.text_part = Some(found.text_location());
                     data.attachment_names = Some(found.names);
                 }
                 "BODY[]" => data.body = self.nstring_value()?,
@@ -619,6 +802,11 @@ impl Cursor<'_> {
                 }
                 k if k.starts_with("BODY[HEADER.FIELDS") => {
                     data.header_fields = self.nstring_value()?;
+                }
+                // `BODY[1.2]`: one numbered part (#2052).
+                k if part_number(k).is_some() => {
+                    let body = self.nstring_value()?;
+                    data.part_body = part_number(k).zip(body);
                 }
                 // Anything else: read past it as one value.
                 _ => {

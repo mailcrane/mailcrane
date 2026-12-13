@@ -1,0 +1,10 @@
+From: Bob <bob@example.org>
+To: alice@example.org
+Message-ID: <smime@example.org>
+Date: Mon, 1 Jan 2024 10:00:00 +0000
+Subject: Secret
+MIME-Version: 1.0
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIAGCSpzZWNyZXRjaXBoZXI=

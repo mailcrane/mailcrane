@@ -2343,3 +2343,134 @@ async fn an_esearch_for_another_tag_with_billions_of_uids_is_one_item() {
         .expect("not ResponseTooLarge");
     assert_eq!((scan.uids, scan.unanswered), (Vec::new(), true));
 }
+
+// ---- #2052: text parts of messages never downloaded ---------------------
+
+/// A scripted server whose answers are `answers`, one per command, each
+/// ending with its tagged line; the session and what it writes.
+fn text_script(answers: &[String]) -> (Session, Arc<Mutex<Vec<u8>>>) {
+    let mut script = Script::new();
+    for answer in answers {
+        script = script.text(answer);
+    }
+    script.session_as(&["IMAP4rev1"], Duration::from_secs(60))
+}
+
+fn text(bytes: &[u8], cut: bool) -> crate::PartText {
+    crate::PartText::Text {
+        bytes: bytes.to_vec(),
+        cut,
+    }
+}
+
+/// RFC 9051 §6.4.5: one partial `BODY.PEEK[<part>]<0.262144>` per part
+/// number, never `BODY[]` (which sets `\Seen` and brings every part) and
+/// never the other parts; an answer for another part or another message
+/// is not taken.
+#[tokio::test]
+async fn text_parts_are_asked_for_by_number_and_peeked() {
+    let (mut session, written) = text_script(&[
+        "* 1 FETCH (UID 7 BODY[1]<0> {5}\r\nhello)\r\n\
+         * 2 FETCH (UID 8 BODY[2]<0> {5}\r\nwrong)\r\n\
+         * 3 FETCH (UID 99 BODY[1]<0> {5}\r\nother)\r\n\
+         * 2 FETCH (UID 8 BODY[1] {5}\r\nworld)\r\n\
+         A0001 OK done\r\n"
+            .into(),
+        "* 3 FETCH (UID 9 BODY[1.1]<0> {3}\r\nabc)\r\nA0002 OK done\r\n".into(),
+    ]);
+    let got = session
+        .uid_fetch_text_parts(&[(7, "1".into()), (9, "1.1".into()), (8, "1".into())])
+        .await
+        .expect("fetched");
+    assert_eq!(
+        got,
+        [
+            (7, text(b"hello", false)),
+            (8, text(b"world", false)),
+            (9, text(b"abc", false)),
+        ]
+    );
+    let sent = sent(&written);
+    assert!(
+        sent.contains("A0001 UID FETCH 7,8 (UID BODY.PEEK[1]<0.262144>)\r\n"),
+        "{sent}"
+    );
+    assert!(
+        sent.contains("A0002 UID FETCH 9 (UID BODY.PEEK[1.1]<0.262144>)\r\n"),
+        "{sent}"
+    );
+    assert!(
+        !sent.contains("BODY[]") && !sent.contains("BODY.PEEK[]"),
+        "{sent}"
+    );
+}
+
+/// A refused command is asked again one message at a time: the message
+/// the server refuses alone is `Refused` (so it isn't asked for again),
+/// the others are read, and one it doesn't answer for is left out.
+#[tokio::test]
+async fn a_refused_text_part_is_singled_out() {
+    let (mut session, written) = text_script(&[
+        "A0001 NO [SERVERBUG] try again\r\n".into(),
+        "* 1 FETCH (UID 7 BODY[1]<0> {2}\r\nok)\r\nA0002 OK done\r\n".into(),
+        "A0003 NO cannot\r\n".into(),
+        "A0004 OK nothing\r\n".into(),
+    ]);
+    let got = session
+        .uid_fetch_text_parts(&[(7, "1".into()), (8, "1".into()), (6, "1".into())])
+        .await
+        .expect("fetched");
+    assert_eq!(
+        got,
+        [(7, text(b"ok", false)), (8, crate::PartText::Refused)]
+    );
+    let sent = sent(&written);
+    assert!(sent.contains("A0004 UID FETCH 6 "), "{sent}");
+}
+
+/// A server that ignores the partial and sends more: only the first
+/// 256 KiB is kept, marked cut; one past the literal cap is read past and
+/// that message is refused, and the session goes on.
+#[tokio::test]
+async fn a_text_part_over_the_cap_is_cut_or_refused() {
+    let cap = crate::TEXT_PART_MAX_OCTETS as usize;
+    let script = Script::new()
+        .literal(7, "BODY[1]", cap + 10)
+        .text("A0001 OK done\r\n")
+        .literal(8, "BODY[1]", cap + 128 * 1024)
+        .text("A0002 OK done\r\n")
+        .text("* 1 FETCH (UID 9 BODY[1] {2}\r\nok)\r\nA0003 OK done\r\n");
+    let (mut session, _) = script.session_as(&["IMAP4rev1"], Duration::from_secs(60));
+    let got = session
+        .uid_fetch_text_parts(&[(7, "1".into())])
+        .await
+        .expect("fetched");
+    assert_eq!(got.len(), 1);
+    match &got[0] {
+        (7, crate::PartText::Text { bytes, cut: true }) => assert_eq!(bytes.len(), cap),
+        other => panic!("not cut: {other:?}"),
+    }
+    let got = session
+        .uid_fetch_text_parts(&[(8, "1".into())])
+        .await
+        .expect("read past");
+    assert_eq!(got, [(8, crate::PartText::Refused)]);
+    let got = session
+        .uid_fetch_text_parts(&[(9, "1".into())])
+        .await
+        .expect("the session goes on");
+    assert_eq!(got, [(9, text(b"ok", false))]);
+}
+
+/// A part number that isn't digits and dots is never sent.
+#[tokio::test]
+async fn a_bad_part_number_is_not_sent() {
+    let (mut session, written) = text_script(&[]);
+    for bad in ["", "1.", "1]<0.1> BODY[]", "HEADER", "1.TEXT"] {
+        assert!(matches!(
+            session.uid_fetch_text_parts(&[(7, bad.into())]).await,
+            Err(ImapError::InvalidInput)
+        ));
+    }
+    assert!(sent(&written).is_empty());
+}

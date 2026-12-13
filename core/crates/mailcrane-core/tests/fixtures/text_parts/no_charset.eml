@@ -1,0 +1,17 @@
+From: Bob <bob@example.org>
+To: alice@example.org
+Message-ID: <nc@example.org>
+Date: Mon, 1 Jan 2024 10:00:00 +0000
+Subject: No charset
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b2"
+
+--b2
+Content-Type: text/plain
+
+Plain bilby
+--b2
+Content-Type: text/html
+
+<p>Html bilby</p>
+--b2--

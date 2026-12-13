@@ -470,3 +470,124 @@ fn text_state_candidates_are_the_unsearched_messages_newest_first() -> R {
     assert!(f.store.text_candidates(local_inbox, 10)?.is_empty());
     Ok(())
 }
+
+/// The identity of `uid` in the fixture's INBOX (UIDVALIDITY 1).
+fn imap(f: &Fixture, uid: u32) -> RowIdentity<'static> {
+    RowIdentity::Imap {
+        folder: f.inbox,
+        uidvalidity: 1,
+        uid,
+    }
+}
+
+fn snippet(f: &Fixture, id: MessageId) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(f.conn()?
+        .query_row("SELECT snippet FROM messages WHERE id = ?1", [id.0], |r| {
+            r.get(0)
+        })?)
+}
+
+/// #2052 part B: a background text part fills the search text, the state
+/// and, for a row that has none, the list preview, in one write.
+#[test]
+fn text_state_of_index_text_part_for_fills_the_text_and_an_empty_snippet() -> R {
+    let f = fixture()?;
+    let id = f.store.upsert_message_header(&header(f.inbox, 1))?;
+    assert!(f.store.index_text_part_for(
+        id,
+        imap(&f, 1),
+        "quokka picnic",
+        "quokka picnic",
+        TextState::TextPart
+    )?);
+    assert_eq!(f.text_state(id)?, TEXT_PART);
+    assert_eq!(f.found("quokka")?, [id]);
+    assert_eq!(snippet(&f, id)?, "quokka picnic");
+    // A preview it already has stays.
+    let other = f.store.upsert_message_header(&NewMessageHeader {
+        snippet: "from the server".into(),
+        ..header(f.inbox, 2)
+    })?;
+    assert!(f.store.index_text_part_for(
+        other,
+        imap(&f, 2),
+        "wombat",
+        "wombat",
+        TextState::TextPart
+    )?);
+    assert_eq!(snippet(&f, other)?, "from the server");
+    assert_eq!(f.found("wombat")?, [other]);
+    Ok(())
+}
+
+/// Nothing to index (an encrypted message): state 3, no text and no
+/// preview, whatever was passed.
+#[test]
+fn text_state_of_index_text_part_for_with_no_text_leaves_no_snippet() -> R {
+    let f = fixture()?;
+    let id = f.store.upsert_message_header(&header(f.inbox, 1))?;
+    assert!(f.store.index_text_part_for(
+        id,
+        imap(&f, 1),
+        "-----BEGIN PGP MESSAGE-----",
+        "-----BEGIN PGP MESSAGE-----",
+        TextState::NoText
+    )?);
+    assert_eq!(f.text_state(id)?, NO_TEXT);
+    assert_eq!(f.body_text(id)?, "");
+    assert_eq!(snippet(&f, id)?, "");
+    Ok(())
+}
+
+/// #503: text fetched for one message is never written into a row that
+/// holds another one now: another UID, another UIDVALIDITY, another
+/// folder, or a downloaded body.
+#[test]
+fn text_state_of_index_text_part_for_keeps_to_the_row_s_identity() -> R {
+    let f = fixture()?;
+    let id = f.store.upsert_message_header(&header(f.inbox, 1))?;
+    let archive = f.store.upsert_folder(&folder(f.account, "Archive"))?;
+    for identity in [
+        imap(&f, 2),
+        RowIdentity::Imap {
+            folder: f.inbox,
+            uidvalidity: 2,
+            uid: 1,
+        },
+        RowIdentity::Imap {
+            folder: archive,
+            uidvalidity: 1,
+            uid: 1,
+        },
+        RowIdentity::Jmap {
+            account: f.account,
+            email_id: "M1",
+        },
+    ] {
+        assert!(!f.store.index_text_part_for(
+            id,
+            identity,
+            "quokka",
+            "quokka",
+            TextState::TextPart
+        )?);
+    }
+    assert_eq!(f.text_state(id)?, NOT_SEARCHED);
+    assert!(f.found("quokka")?.is_empty());
+    assert_eq!(snippet(&f, id)?, "");
+    // A full body wins: once downloaded, a late text part writes nothing.
+    assert!(f.parsed(id)?);
+    for state in [
+        TextState::TextPart,
+        TextState::NoText,
+        TextState::NotSearched,
+    ] {
+        assert!(!f
+            .store
+            .index_text_part_for(id, imap(&f, 1), "quokka", "quokka", state)?);
+    }
+    assert_eq!(f.text_state(id)?, WHOLE_BODY);
+    assert_eq!(f.body_text(id)?, "zanzibar");
+    assert_eq!(snippet(&f, id)?, "zanzibar");
+    Ok(())
+}

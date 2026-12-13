@@ -918,6 +918,152 @@ const PREFETCH_MAX_LITERAL: usize = PREFETCH_MAX_OCTETS as usize + 1 + 64 * 1024
 /// is `PREFETCH_MAX_OCTETS + 1` (an `Arg::Raw` has to be a fixed string).
 const PREFETCH_ITEMS: &str = "(UID RFC822.SIZE BODY.PEEK[]<0.1048577>)";
 
+/// The most of one text part [`Session::uid_fetch_text_parts`] asks for:
+/// 256 KiB of it as sent, still in its transfer encoding (#2052).
+pub const TEXT_PART_MAX_OCTETS: u32 = 262_144;
+
+/// The largest literal [`Session::uid_fetch_text_parts`] reads: the
+/// partial fetch's [`TEXT_PART_MAX_OCTETS`] and 64 KiB more, for a server
+/// that sends a little over what it was asked for. One far over that is
+/// refused at the framer, before the literal is buffered.
+const TEXT_PART_MAX_LITERAL: usize = TEXT_PART_MAX_OCTETS as usize + 64 * 1024;
+
+/// What [`Session::uid_fetch_text_parts`] got for one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartText {
+    /// The part's first octets, at most [`TEXT_PART_MAX_OCTETS`], still in
+    /// its transfer encoding. `cut` when the part may go on past them.
+    Text {
+        /// The octets.
+        bytes: Vec<u8>,
+        /// Whether the part may be longer than `bytes`.
+        cut: bool,
+    },
+    /// The server refused this message alone (`NO`), or answered with
+    /// more than the limit: asking again won't help.
+    Refused,
+}
+
+impl Session {
+    /// `UID FETCH <uids> (UID BODY.PEEK[<part>]<0.262144>)` (RFC 9051
+    /// §6.4.5) for indexing the text of messages never downloaded (#2052):
+    /// the first [`TEXT_PART_MAX_OCTETS`] of each one's text part, without
+    /// setting `\Seen` and without its other parts. `wanted` holds each
+    /// message's UID and part number ([`crate::TextPart::section`]); one
+    /// command is sent per part number.
+    ///
+    /// A message the server didn't answer for (it's gone) is left out, so
+    /// it is asked for again next time. A command the server refuses, or
+    /// whose answer is over a limit, is asked again one message at a time,
+    /// and a message refused alone is [`PartText::Refused`]. Any other
+    /// error ends the call.
+    pub async fn uid_fetch_text_parts(
+        &mut self,
+        wanted: &[(u32, String)],
+    ) -> Result<Vec<(u32, PartText)>, ImapError> {
+        let mut groups: std::collections::BTreeMap<&str, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for (uid, section) in wanted {
+            groups.entry(section.as_str()).or_default().push(*uid);
+        }
+        let mut out: Vec<(u32, PartText)> = Vec::new();
+        let mut taken: HashSet<u32> = HashSet::new();
+        for (section, mut uids) in groups {
+            let got = match self.uid_fetch_text_batch(&uids, section).await {
+                Ok(got) => got,
+                // Refused or over a limit together: one at a time, so
+                // one bad message doesn't keep the others from being read.
+                Err(e) if refused_alone(&e) && !self.is_poisoned() => {
+                    let mut got = Vec::new();
+                    if let [uid] = uids.as_slice() {
+                        tracing::warn!(uid, "text part refused or over the limit");
+                        got.push((*uid, PartText::Refused));
+                        uids.clear();
+                    }
+                    for uid in uids {
+                        match self.uid_fetch_text_batch(&[uid], section).await {
+                            Ok(one) => got.extend(one),
+                            Err(e) if refused_alone(&e) && !self.is_poisoned() => {
+                                tracing::warn!(uid, "text part refused or over the limit");
+                                got.push((uid, PartText::Refused));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    got
+                }
+                Err(e) => return Err(e),
+            };
+            for (uid, text) in got {
+                if taken.insert(uid) {
+                    out.push((uid, text));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// One `UID FETCH` of [`Session::uid_fetch_text_parts`]: part `section`
+    /// of each of `uids`.
+    async fn uid_fetch_text_batch(
+        &mut self,
+        uids: &[u32],
+        section: &str,
+    ) -> Result<Vec<(u32, PartText)>, ImapError> {
+        let valid = !section.is_empty()
+            && section
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if uids.is_empty() || !valid {
+            return Err(ImapError::InvalidInput);
+        }
+        let set = uid_set(uids);
+        let items = format!("(UID BODY.PEEK[{section}]<0.{TEXT_PART_MAX_OCTETS}>)");
+        let done = self
+            .run_capped(
+                "UID",
+                &[
+                    Arg::Raw("FETCH"),
+                    Arg::Str(set.as_bytes()),
+                    Arg::Built(&items),
+                ],
+                TEXT_PART_MAX_LITERAL,
+            )
+            .await?;
+        expect_ok(&done)?;
+        let limit = usize::try_from(TEXT_PART_MAX_OCTETS).unwrap_or(usize::MAX);
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let mut taken: HashSet<u32> = HashSet::new();
+        let mut out = Vec::new();
+        for response in done.untagged {
+            let Untagged::Fetch(data) = response else {
+                continue;
+            };
+            let (Some(uid), Some((number, mut bytes))) = (data.uid, data.part_body) else {
+                continue;
+            };
+            if number != section || !wanted.contains(&uid) || !taken.insert(uid) {
+                continue;
+            }
+            // A server that ignored the partial: only what was asked for.
+            let cut = bytes.len() >= limit;
+            bytes.truncate(limit);
+            out.push((uid, PartText::Text { bytes, cut }));
+        }
+        Ok(out)
+    }
+}
+
+/// Whether a text part command failed in a way that asking for one
+/// message at a time can single out: refused (`NO`, `BAD`), or an answer
+/// over a limit that was read past.
+fn refused_alone(e: &ImapError) -> bool {
+    matches!(
+        e,
+        ImapError::CommandFailed | ImapError::ResponseTooLarge | ImapError::LineTooLong
+    )
+}
+
 /// `text` as a number if it is `min` to `max` ASCII digits, with no sign.
 fn digits(text: &str, min: usize, max: usize) -> Option<i64> {
     if !(min..=max).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -1116,6 +1262,8 @@ pub(crate) fn merge_fetch(kept: &mut FetchData, later: FetchData) {
         attachment_names,
         header_fields,
         body,
+        text_part,
+        part_body,
         modseq,
     } = later;
     kept.modseq = next_modseq(kept.modseq, flags.is_some(), modseq);
@@ -1129,6 +1277,8 @@ pub(crate) fn merge_fetch(kept: &mut FetchData, later: FetchData) {
     kept.attachment_names = kept.attachment_names.take().or(attachment_names);
     kept.header_fields = kept.header_fields.take().or(header_fields);
     kept.body = kept.body.take().or(body);
+    kept.text_part = kept.text_part.take().or(text_part);
+    kept.part_body = kept.part_body.take().or(part_body);
 }
 
 #[cfg(test)]
