@@ -11,6 +11,7 @@ import app.mailcrane.security.AppLock
 import app.mailcrane.security.GuardedKeyWrap
 import app.mailcrane.security.KeystoreSecretStore
 import app.mailcrane.security.KeystoreWrapKeys
+import app.mailcrane.ui.LazyListSetup
 import app.mailcrane.work.OutboxSender
 import app.mailcrane.work.SnoozeWaker
 import dagger.hilt.android.HiltAndroidApp
@@ -48,6 +49,8 @@ class MailcraneApplication : Application() {
         TlsSetup.init(this)
         // The core's warnings (a failed sync and which step failed) go to logcat as "mailcrane".
         CoreLog.install()
+        // Before any screen shows: lazy lists prefetch as in Compose 1.12, so long flings can't freeze (#2171).
+        LazyListSetup.init()
         // Before any screen shows: with the app lock on, the app starts locked (M5-03).
         appLock.start()
         // The core reads and writes credentials only through this store.
