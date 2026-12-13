@@ -349,7 +349,7 @@ try {
     $r = & $runReport @('-DiskFreeGB', '60', '-DiskStateFile', (Join-Path $dwDir 's60.json'))
     Check ($r.Code -eq 0 -and $r.Text -notmatch 'DISK' -and $r.Text -notmatch 'disk watch skipped') "-Report -DiskFreeGB 60: no DISK row, nothing about skipping (exit $($r.Code)): $($r.Text)"
     $r = & $runReport @('-NoDisk')
-    Check ($r.Code -eq 0 -and $r.Lines[-1] -eq 'disk watch skipped (-NoDisk)') "-Report -NoDisk: the last line says the disk watch was skipped (-NoDisk): $($r.Text)"
+    Check ($r.Code -eq 0 -and $r.Lines[-1] -eq 'disk watch skipped (-NoDisk)' -and $r.Lines[-2] -eq 'bus watch skipped (-NoBus)') "-Report -NoDisk: the last line says the disk watch was skipped (-NoDisk): $($r.Text)"
     $r = & $runReport @()
     Check ($r.Code -eq 0 -and $r.Lines[-1] -eq 'disk watch skipped (-Json)') "-Report with a -Json fixture and no -DiskFreeGB: skipped (-Json): $($r.Text)"
     $r = & $runReport @('-DiskFreeGB', '25', '-DiskStateFile', (Join-Path $dwDir 's25.json'))
@@ -365,10 +365,9 @@ try {
     Write-ReportFixture @(@{ number = 978; title = 'feat(core): remote images for trusted senders (#555 part A)'; createdAt = '2026-11-29T14:00:00Z'; mergedAt = '2026-11-29T15:10:00Z'; labels = @(@{ name = 'fleet' }) })
     $r = & $runReport @('-DiskFreeGB', '45', '-DiskStateFile', (Join-Path $dwDir 's45c.json'), '-ReportDir', (Join-Path $dwDir 'out'))
     Check ($r.Code -eq 0 -and $r.Text -match 'owner report written' -and $r.Text -match 'DISK LOW: 45\.0 GB free') "-Report -ReportDir: the disk row is printed beside the file sizes (exit $($r.Code)): $($r.Text)"
-    Remove-Item Env:DISK_WATCH_SWEEP, Env:DISK_WATCH_HEAVY -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force -LiteralPath $dwDir -ErrorAction SilentlyContinue
 } finally {
-    Remove-Item Env:MERGE_FLEET_ACCOUNT, $repFixture -ErrorAction SilentlyContinue
+    Remove-Item Env:MERGE_FLEET_ACCOUNT, Env:DISK_WATCH_SWEEP, Env:DISK_WATCH_HEAVY, $repFixture -ErrorAction SilentlyContinue
+    if ($dwDir) { Start-Sleep -Seconds 1; Remove-Item -Recurse -Force -LiteralPath $dwDir -ErrorAction SilentlyContinue }
 }
 
 # #1015: the fleet board's items join the app board's, every page; no fleet board, nothing added.

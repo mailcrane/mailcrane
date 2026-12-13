@@ -190,8 +190,8 @@ param(
     # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoDisk,
     [double] $DiskFreeGB = -1,
-# For the tests: disk-watch.ps1's state file (-StateFile), so a test never touches the real one in .worktrees.
-[string] $DiskStateFile = '',
+    # For the tests: disk-watch.ps1's state file (-StateFile), so a test never touches the real one in .worktrees.
+    [string] $DiskStateFile = '',
     # Skip the memory check (#1971). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoMemory,
     [double] $MemoryFreeMB = -1,
@@ -1333,8 +1333,10 @@ $flakyFlagged = @($flaky | Where-Object { $_.flagged })
 $busDown = $false
 $diskLow = $false
 # Up, restarted (post the alert line it prints), or down.
-function Invoke-BusWatch {
-    if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
+function Invoke-BusWatch([switch] $SayWhenSkipped) {
+    if ($NoBus -or $Json -or $env:GITHUB_ACTIONS) {
+        if ($SayWhenSkipped) { Write-Output ('bus watch skipped (' + $(if ($NoBus) { '-NoBus' } elseif ($env:GITHUB_ACTIONS) { 'CI' } else { '-Json' }) + ')') }
+    } else {
         $busOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'bus-watchdog.ps1')
         $busCode = $LASTEXITCODE
         $busOut | ForEach-Object { Write-Output $_ }
@@ -1499,8 +1501,8 @@ if ($Report) {
     # A relative -ReportDir is resolved against PowerShell's location, not .NET's current directory (they differ after cd).
     if ($ReportDir) { $ReportDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportDir) }
     # The bus and the disk (#1525): checked on every report run too, so hours of report-only sweeps can't let the disk fill up. Their lines
-    # come after the report, so the report's own format (#1069) is unchanged at the top; a failing check never hides the report.
-    $hostLines = @(Invoke-BusWatch; Invoke-DiskWatch -SayWhenSkipped)
+    # come after the report, so the report's own format (#1069) is unchanged at the top; a check that throws becomes one ERROR line, and the exit code stays the report's (0, or 3 for nothing new): the lines are the signal.
+    $hostLines = @(try { Invoke-BusWatch -SayWhenSkipped } catch { "BUS CHECK ERROR: $($_.Exception.Message)" }; try { Invoke-DiskWatch -SayWhenSkipped } catch { "DISK CHECK ERROR: $($_.Exception.Message)" })
     # News is anything since the last report of either edition, so an hourly doesn't repeat the daily's.
     if ($Edition -eq 'hourly' -and -not (Test-OwnerNews $figures $previousAny)) {
         # Remove the last run's files, so nothing that reads the folder posts them again.
