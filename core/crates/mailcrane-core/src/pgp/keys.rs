@@ -210,7 +210,7 @@ fn account_address(
     own: &str,
     address: &str,
 ) -> Result<String, PgpError> {
-    let address = address.trim();
+    // Exact: no trimming, so stray whitespace or a newline from the app is refused, not mended.
     if address.is_empty()
         || address
             .chars()

@@ -182,7 +182,7 @@ fn an_old_database_asks_and_requests_nothing() -> R {
          PRAGMA user_version = 59;",
     )?;
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 61);
+    assert_eq!(store.schema_version()?, 62);
     assert_eq!(store.read_receipt_policy(a)?, Some(ReadReceiptPolicy::Ask));
     let fields = store.get_draft(draft)?.ok_or("draft")?.fields;
     assert!(!fields.request_read_receipt);

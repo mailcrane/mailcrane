@@ -122,7 +122,9 @@ impl std::fmt::Debug for StoredKey {
 }
 
 /// Makes a new key for `user_id` and stores it, its secret part wrapped under `policy`. Returns its
-/// fingerprint.
+/// fingerprint. With an `account`, that account's screen-lock setting decides in the end: `policy`
+/// should be [`policy_for`] it, and if the setting changes meanwhile the key is wrapped again under
+/// the new one.
 pub fn generate(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -174,7 +176,9 @@ fn current_policy(
 /// public; a secret key is unlocked with `passphrase` and stored wrapped under `policy`. Nothing is
 /// stored unless every key is accepted: a wrong passphrase or a GnuPG stub refuses the whole
 /// import. A key already stored is merged with the new copy, never replaced, so a stale or
-/// stripped copy can't erase a revocation (#824 review). Returns the fingerprints.
+/// stripped copy can't erase a revocation (#824 review). Returns the fingerprints. A secret key
+/// belongs to its first account, else to `account`, and that account's screen-lock setting decides
+/// its policy in the end, as in [`generate`]; `policy` is used as given for a key with no account.
 pub fn import(
     store: &Store,
     kw: &dyn KeyWrap,

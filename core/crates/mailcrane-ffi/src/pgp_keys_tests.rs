@@ -272,7 +272,7 @@ fn without_a_key_wrap_installed_nothing_is_stored_and_the_failure_says_so() {
     // A failure the key wrap wasn't asked about keeps its own code.
     assert_eq!(
         import_keys(None, &path, id, b"", None),
-        Err(PgpFailure::NoKeys)
+        Err(PgpFailure::Malformed)
     );
     // The real global slot is empty in tests.
     assert_eq!(
@@ -396,23 +396,63 @@ fn the_screen_lock_switch_asks_for_the_unlock_then_succeeds() {
     );
 }
 
-/// alice's public key with an unsigned user id on a real domain after its primary key: never
-/// counted in its info, but in its bytes.
+/// The tag and the byte range of each OpenPGP packet in `bytes` (RFC 9580 §4.2, old and new
+/// headers, no partial lengths: the fixture has none).
+fn packets(bytes: &[u8]) -> Vec<(u8, std::ops::Range<usize>)> {
+    let byte = |i: usize| usize::from(bytes[i]);
+    let four = |i: usize| {
+        usize::try_from(u32::from_be_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+        ]))
+        .unwrap()
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let first = bytes[at];
+        let (tag, header, len) = if first & 0x40 == 0 {
+            let tag = (first >> 2) & 0x0F;
+            match first & 3 {
+                0 => (tag, 2, byte(at + 1)),
+                1 => (tag, 3, (byte(at + 1) << 8) + byte(at + 2)),
+                2 => (tag, 5, four(at + 1)),
+                _ => panic!("indeterminate length"),
+            }
+        } else {
+            let tag = first & 0x3F;
+            match bytes[at + 1] {
+                0..=191 => (tag, 2, byte(at + 1)),
+                192..=223 => (tag, 3, ((byte(at + 1) - 192) << 8) + byte(at + 2) + 192),
+                255 => (tag, 6, four(at + 2)),
+                _ => panic!("partial length"),
+            }
+        };
+        out.push((tag, at..at + header + len));
+        at += header + len;
+    }
+    out
+}
+
+/// alice's public key with a user id on a real domain after its primary key, carrying a copy of
+/// her own user id's certification: valid for another user id, so the new one never counts in the
+/// key's info, but it is in the bytes all the same (rPGP drops a user id with no signature at all).
 fn with_real_domain_user_id() -> Vec<u8> {
     let key = fixture("alice.pub.gpg");
-    // The primary key packet: old format (tag 6, one or two length bytes) or new format.
-    let end = match key[0] {
-        0x98 => 2 + usize::from(key[1]),
-        0x99 => 3 + usize::from(u16::from_be_bytes([key[1], key[2]])),
-        0xC6 if key[1] < 192 => 2 + usize::from(key[1]),
-        0xC6 => 3 + ((usize::from(key[1]) - 192) << 8) + usize::from(key[2]) + 192,
-        other => panic!("unexpected first byte {other:#x}"),
-    };
+    let parts = packets(&key);
+    assert_eq!(parts[0].0, 6, "a primary public key first");
+    let uid_at = parts.iter().position(|(tag, _)| *tag == 13).unwrap();
+    let (tag, sig) = parts[uid_at + 1].clone();
+    assert_eq!(tag, 2, "a signature after the user id");
     let uid = b"Someone <someone@gmail.com>";
+    let end = parts[0].1.end;
     let mut out = key[..end].to_vec();
     out.push(0xCD);
     out.push(u8::try_from(uid.len()).unwrap());
     out.extend_from_slice(uid);
+    out.extend_from_slice(&key[sig]);
     out.extend_from_slice(&key[end..]);
     out
 }

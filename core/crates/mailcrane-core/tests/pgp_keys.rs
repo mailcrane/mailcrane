@@ -500,6 +500,7 @@ fn the_dry_run_counts_what_removal_clears_and_never_unwraps() {
     let b = new_account(&store, "bea@example.org");
     generate_keys(&store, &kw, a, 2);
     // b's key under the screen lock, then that platform key lost: b's only.
+    store.set_pgp_require_screen_lock(b, true).unwrap();
     pgp::generate(
         &store,
         &kw,
@@ -610,6 +611,7 @@ fn a_secret_export_of_a_public_key_or_under_a_locked_policy_fails_typed() {
         ),
         Err(PgpError::NotFound)
     ));
+    store.set_pgp_require_screen_lock(a, true).unwrap();
     let fp = pgp::generate(
         &store,
         &kw,

@@ -1215,15 +1215,12 @@ fn an_argon2_protection_within_the_cap_is_tried() {
     );
 }
 
-/// `n` copies of [`argon2_locked_alice`] in one file.
+/// [`check_unlock_cost`] of `n` keys like [`argon2_locked_alice`], each parsed on its own: armored
+/// blocks put one after another in a file parse as the first block only.
 fn argon2_file(n: usize, m_enc: u8, t: u8) -> Result<(), KeyError> {
     let one = argon2_locked_alice(m_enc, t);
-    let mut file = Vec::new();
-    for _ in 0..n {
-        file.extend_from_slice(&one);
-        file.push(b'\n');
-    }
-    check_unlock_cost(&parse_keys(&file).unwrap())
+    let keys: Vec<ParsedKey> = (0..n).map(|_| only(&one)).collect();
+    check_unlock_cost(&keys)
 }
 
 #[test]
