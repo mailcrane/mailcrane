@@ -19,12 +19,15 @@ use thiserror::Error;
 pub const MAX_BER_ELEMENTS: usize = 200_000;
 
 /// The most direct members of one SET or SET OF, or of one constructed context-specific element
-/// (an IMPLICIT SET such as signedAttrs). `der` sorts a SET OF when decoding it, in time
+/// (an IMPLICIT SET such as signedAttrs) other than an IMPLICIT constructed OCTET STRING. `der` sorts a SET OF when decoding it, in time
 /// that grows with the square of its length, so a hostile message must not hold a huge one.
 pub const MAX_SET_ELEMENTS: usize = 1024;
 
 /// Universal tag of a constructed SET (X.690 §8.12).
 const SET_CONSTRUCTED: u8 = 0x31;
+
+/// Universal tag of a primitive OCTET STRING (X.690 §8.7).
+const OCTET_STRING: u8 = 0x04;
 
 /// The caps one call works under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,9 +266,14 @@ impl State<'_> {
             return Ok(Element { tag, contents });
         }
         // `der` sorts IMPLICIT SETs too (signedAttrs [0], certificates [0], unprotectedAttrs
-        // [1]), so the cap covers every constructed context-specific element as well.
+        // [1]), so the cap covers every constructed context-specific element as well, except
+        // one made only of OCTET STRING pieces: that is an IMPLICIT constructed OCTET STRING,
+        // such as a streamed EnvelopedData `encryptedContent [0]` (RFC 5652 §6.1), which
+        // nothing sorts and which can hold any number of pieces (#2146 review).
         let context_specific = first & 0xc0 == 0x80;
-        if (first == SET_CONSTRUCTED || context_specific) && children.len() > MAX_SET_ELEMENTS {
+        let string_pieces = children.iter().all(|c| c.tag.as_slice() == [OCTET_STRING]);
+        let sorted = first == SET_CONSTRUCTED || (context_specific && !string_pieces);
+        if sorted && children.len() > MAX_SET_ELEMENTS {
             return Err(BerError::TooManyElements);
         }
         let mut contents = Vec::new();
@@ -482,6 +490,28 @@ mod tests {
         }
         sequence.extend_from_slice(&[0x00, 0x00]);
         assert!(der(&sequence).is_ok());
+    }
+
+    /// #2146 review: a streamed EnvelopedData `encryptedContent [0] IMPLICIT OCTET STRING`
+    /// comes in many OCTET STRING pieces; it isn't a SET, so the SET cap doesn't apply.
+    #[test]
+    fn a_streamed_implicit_octet_string_may_have_many_pieces() -> Result<(), BerError> {
+        let pieces = 4 * MAX_SET_ELEMENTS;
+        let mut streamed = vec![0xa0, 0x80];
+        for i in 0..pieces {
+            streamed.extend_from_slice(&[0x04, 0x02, (i >> 8) as u8, i as u8]);
+        }
+        streamed.extend_from_slice(&[0x00, 0x00]);
+        let out = der(&streamed)?;
+        // Each piece is kept, so `implicit_octets` can join them.
+        assert_eq!(out.len(), 4 + 4 * pieces);
+        assert_eq!(&out[..4], &[0xa0, 0x82, 0x40, 0x00]);
+        // One piece of another type makes it a set-like element again.
+        let mut mixed = streamed.clone();
+        let end = mixed.len() - 2;
+        mixed.splice(end..end, [0x05, 0x00]);
+        assert_eq!(der(&mixed), Err(BerError::TooManyElements));
+        Ok(())
     }
 
     #[test]

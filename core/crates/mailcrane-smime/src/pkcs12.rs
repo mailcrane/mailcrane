@@ -440,7 +440,8 @@ fn read_bags(
     if depth > MAX_BAG_DEPTH {
         return Err(Pkcs12Error::OverLimit);
     }
-    // Decrypted SafeContents can hold a plain keyBag, so every copy of it is zeroised on drop.
+    // Decrypted SafeContents can hold a plain keyBag. The normalised copy is zeroised on drop;
+    // the normaliser's own intermediate buffers aren't yet (#2147).
     let data = Zeroizing::new(normalise(data)?);
     let bags = SafeBags(Vec::<SafeBag>::from_der(&data).map_err(|_| Pkcs12Error::Malformed)?);
     for bag in &bags.0 {
