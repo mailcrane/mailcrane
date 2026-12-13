@@ -25,8 +25,9 @@ It posts no comment: review's round summary is the comment.
 success on -Sha ("answered without a push: back to review"), and pr-sweep shows the PR as waiting on
 review again. -Qa -Answered does the same for QA's findings (`qa-pass.ps1 -Fail`'s `mailbot-qa/findings`,
 "answered without a push: back to QA"), and pr-sweep shows the PR as waiting on QA again. QA itself records
-findings with qa-pass.ps1 -Fail, so -Qa goes only with -Answered. -Answered reads no clearance: it only
-hands the PR back.
+findings with qa-pass.ps1 -Fail, so -Qa goes only with -Answered. -Answered refuses unless the newest status of its context on -Sha is a failure by the fleet account
+("no findings recorded on <short>"), or
+if a clearance (QA's pass for -Qa) already settled them, so a mistyped -Pr or -Sha sets nothing (#1838).
 
 The red status this leaves on the PR page means "review has findings", not a CI failure. No gate reads it:
 ci-ok, qa-gate, auto-queue and merge.ps1 read CheckRuns or their own named contexts only (rule 107).
@@ -112,17 +113,24 @@ if (-not $head.StartsWith($Sha)) {
 }
 $short = $head.Substring(0, 7)
 
-# Findings on a head review has cleared would be read by nothing, and it could still merge (review of #1837).
-# Fails closed: without the fleet account, or the head's statuses, a clearance can't be ruled out.
-if (-not $Answered) {
-    . (Join-Path $PSScriptRoot 'review-clearance.ps1')
-    $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
-    if (-not $account) { Exit-Error "the fleet account couldn't be read (MERGE_FLEET_ACCOUNT unset and gh api user failed), so $short can't be checked for a clearance; nothing is set" }
-    $statuses = Read-HeadStatuses $Repo $head
-    if ($null -eq $statuses) { Exit-Error "the statuses of $short couldn't be read, so it can't be checked for a clearance; nothing is set" }
-    if (Find-FleetStatus $statuses $ReviewStatusContext 'success' $account) {
-        Exit-Refused "review has cleared $short, so findings on it would be read by nothing. Take the clearance back first (clear.ps1 -Pr $Pr -Sha $short -Revoke -Reason ""...""), then record them."
+# Both guards read the fleet account and the head's statuses, and fail closed: without them nothing is set.
+. (Join-Path $PSScriptRoot 'review-clearance.ps1')
+$account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
+if (-not $account) { Exit-Error "the fleet account couldn't be read (MERGE_FLEET_ACCOUNT unset and gh api user failed), so $short can't be checked; nothing is set" }
+# per_page=100, newest first, so the newest status of each context is there; not paged (#1838).
+$statuses = Read-HeadStatuses $Repo $head
+if ($null -eq $statuses) { Exit-Error "the statuses of $short couldn't be read, so it can't be checked; nothing is set" }
+if ($Answered) {
+    # -Answered ends a round of findings: with none open on this head (a mistyped -Pr or -Sha, already
+    # answered, or set by another account) it would leave a green "answered" where there was nothing (#1838).
+    # Findings a clearance (or QA's pass) already settled count as closed, as in pr-sweep.
+    $settledBy = if ($Qa) { $QaStatusContext } else { $ReviewStatusContext }
+    if (-not (Get-FindingsStatus $Repo $head $account $context $settledBy $statuses)) {
+        Exit-Refused "no $(if ($Qa) { 'QA ' })findings recorded on $short (no open $context failure by the fleet account), so there is nothing to answer"
     }
+} elseif (Find-FleetStatus $statuses $ReviewStatusContext 'success' $account) {
+    # Findings on a head review has cleared would be read by nothing, and it could still merge (review of #1837).
+    Exit-Refused "review has cleared $short, so findings on it would be read by nothing. Take the clearance back first (clear.ps1 -Pr $Pr -Sha $short -Revoke -Reason ""...""), then record them."
 }
 
 # The status goes on the reviewed commit by its full SHA, never on whatever the head is by then.

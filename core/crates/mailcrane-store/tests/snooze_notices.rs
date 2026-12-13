@@ -729,7 +729,9 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
         // Back to schema 44: 0045's columns go, and 0046's table and triggers (#1364), and 0047's table and column (#528), and 0051's table (#1246), and 0052's (#1457), and 0053's column (#1476).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE accounts DROP COLUMN read_receipts;
+            "DROP INDEX idx_messages_text_state;
+             ALTER TABLE messages DROP COLUMN text_state;
+             ALTER TABLE accounts DROP COLUMN read_receipts;
              ALTER TABLE drafts DROP COLUMN request_read_receipt;
              ALTER TABLE outbox DROP COLUMN request_read_receipt;
              ALTER TABLE outbox DROP COLUMN receipt;
@@ -1054,6 +1056,8 @@ fn at_v55(path: &std::path::Path, rows: &str) -> Result<(), rusqlite::Error> {
          CREATE INDEX idx_snooze_notices_woken ON snooze_notices (woken_at);
          ALTER TABLE snooze_notices ADD COLUMN destination_folder_id INTEGER;
          ALTER TABLE accounts DROP COLUMN jmap_bearer;
+         DROP INDEX idx_messages_text_state;
+         ALTER TABLE messages DROP COLUMN text_state;
          ALTER TABLE accounts DROP COLUMN read_receipts;
          ALTER TABLE drafts DROP COLUMN request_read_receipt;
          ALTER TABLE outbox DROP COLUMN request_read_receipt;
@@ -1123,7 +1127,7 @@ fn migration_0056_keeps_every_notice_and_starts_new_ids_after_1000() -> R {
     let before = notice_rows(&path)?;
     assert_eq!(before.len(), 2);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 60);
+    assert_eq!(store.schema_version()?, 61);
     assert_eq!(notice_rows(&path)?, before, "every row kept, with its id");
     let index: i64 = rusqlite::Connection::open(&path)?.query_row(
         "SELECT count(*) FROM sqlite_master \

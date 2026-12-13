@@ -10,7 +10,8 @@ use crate::messages::{marker_color, marker_colors, MessageSummary};
 use crate::sync::{failed, SyncEngine, SyncFailure};
 use mailcrane_core::events;
 use mailcrane_core::search::{
-    format_day, label_key, local_search, local_search_all, parse_query, with_filter, Filter,
+    format_day, label_key, local_search, local_search_all, parse_query, unsearched_count,
+    with_filter, Filter,
 };
 use mailcrane_core::sync::{drop_other_copies, server_match_keeps};
 use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store, StoreError};
@@ -48,6 +49,34 @@ pub fn search_messages(
     )
     .map_err(storage)?;
     Ok(found.into_iter().map(MessageSummary::from).collect())
+}
+
+/// How many messages a search for `query` looks at without their text
+/// (#2052): neither the body nor its text part was downloaded, so a word
+/// only in their text can't find them yet. The messages are those
+/// `search_messages` searches (`account_id`, or one folder), or with
+/// `account_id` `None` those `search_all_accounts` searches, narrowed by
+/// `in:`, `account:` and the query's other filters as the search narrows
+/// them; a message stored in several of those folders counts once. 0 when
+/// the query has no word or phrase, and 0 if the database can't be read
+/// (the count is a hint, never an error). Reads only the database.
+#[uniffi::export]
+pub fn search_unsearched_count(
+    db_path: String,
+    account_id: Option<i64>,
+    folder_id: Option<i64>,
+    query: String,
+) -> u32 {
+    let Ok(store) = Store::open(&db_path) else {
+        return 0;
+    };
+    unsearched_count(
+        &store,
+        account_id.map(AccountId),
+        folder_id.map(FolderId),
+        &parse_query(&query),
+    )
+    .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 #[uniffi::export]
@@ -411,6 +440,179 @@ pub fn search_with_label(query: String, label: Option<crate::actions::ColourFlag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2052: the count is that of the store, for the same scope as a
+    /// search: an account, a folder, `in:` and `account:`, every account;
+    /// a query without a word or phrase counts nothing. The oracle is a
+    /// plain `SELECT count(*)` written here.
+    #[test]
+    fn search_unsearched_count_matches_the_store_for_every_scope() {
+        use mailcrane_store::{
+            Flags, FolderRole, NewAccount, NewFolder, NewMessageHeader, SearchFilter, Security,
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = |name: &str, email: &str| {
+            store
+                .insert_account(&NewAccount {
+                    display_name: name.into(),
+                    email: email.into(),
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 465,
+                    smtp_security: Security::Tls,
+                    username: email.into(),
+                })
+                .expect("account")
+        };
+        let folder = |account_id, name: &str, role| {
+            store
+                .upsert_folder(&NewFolder {
+                    account_id,
+                    remote_name: name.into(),
+                    display_name: name.into(),
+                    delimiter: Some("/".into()),
+                    role,
+                    uidvalidity: Some(1),
+                    uidnext: Some(10),
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+        };
+        let message = |folder_id, uid: u32| {
+            store
+                .upsert_message_header(&NewMessageHeader {
+                    folder_id,
+                    uid,
+                    message_id_header: Some(format!("<{}-{uid}@example.org>", folder_id.0)),
+                    in_reply_to: None,
+                    references_json: "[]".into(),
+                    thread_id: None,
+                    subject: "Hello".into(),
+                    from_name: None,
+                    from_addr: Some("bob@example.net".into()),
+                    to_json: "[]".into(),
+                    cc_json: "[]".into(),
+                    date: 1_700_000_000,
+                    internal_date: 1_700_000_000,
+                    size: 10,
+                    flags: Flags::default(),
+                    keywords_json: "[]".into(),
+                    has_attachments: false,
+                    snippet: String::new(),
+                    attachment_names: None,
+                })
+                .expect("message")
+        };
+        let ann = account("Ann", "ann@example.org");
+        let ben = account("Ben", "ben@example.com");
+        let ann_inbox = folder(ann, "INBOX", Some(FolderRole::Inbox));
+        let ann_work = folder(ann, "Work", None);
+        let ben_inbox = folder(ben, "INBOX", Some(FolderRole::Inbox));
+        for uid in 1..=3 {
+            message(ann_inbox, uid);
+        }
+        let read = message(ann_work, 1);
+        message(ann_work, 2);
+        message(ben_inbox, 1);
+        assert!(store
+            .store_body(read, b"Subject: x\r\n\r\nlunch\r\n", 1)
+            .expect("body"));
+
+        let plain = |sql: &str| -> u32 {
+            let conn = rusqlite::Connection::open(&path).expect("open");
+            let n: i64 = conn.query_row(sql, [], |r| r.get(0)).expect("count");
+            u32::try_from(n).expect("u32")
+        };
+        let unsearched = "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id \
+                          WHERE m.text_state = 0 AND m.body_state = 'none'";
+        let store_count = |account, folder, name: Option<&str>, account_name: Option<&str>| {
+            let n = store
+                .count_unsearched_text(&SearchFilter {
+                    account,
+                    account_name: account_name.map(Into::into),
+                    folder,
+                    folder_name: name.map(Into::into),
+                    folder_role: None,
+                    fts: None,
+                    unread: false,
+                    flagged: false,
+                    has_attachment: false,
+                    labels: Vec::new(),
+                    after: None,
+                    before: None,
+                    limit: 0,
+                })
+                .expect("count");
+            u32::try_from(n).expect("u32")
+        };
+        let count = |account: Option<AccountId>, folder: Option<FolderId>, query: &str| {
+            search_unsearched_count(
+                path.clone(),
+                account.map(|a| a.0),
+                folder.map(|f| f.0),
+                query.into(),
+            )
+        };
+
+        // One account.
+        let expected = plain(&format!("{unsearched} AND f.account_id = {}", ann.0));
+        assert_eq!(expected, 4);
+        assert_eq!(count(Some(ann), None, "lunch"), expected);
+        assert_eq!(store_count(Some(ann), None, None, None), expected);
+        // One folder.
+        let expected = plain(&format!("{unsearched} AND m.folder_id = {}", ann_work.0));
+        assert_eq!(expected, 1);
+        assert_eq!(count(Some(ann), Some(ann_work), "lunch"), expected);
+        assert_eq!(store_count(Some(ann), Some(ann_work), None, None), expected);
+        // `in:`
+        assert_eq!(count(Some(ann), None, "in:work lunch"), expected);
+        assert_eq!(store_count(Some(ann), None, Some("work"), None), expected);
+        // Every account, and `account:`.
+        let expected = plain(unsearched);
+        assert_eq!(expected, 5);
+        assert_eq!(count(None, None, "\"team lunch\""), expected);
+        assert_eq!(store_count(None, None, None, None), expected);
+        let expected = plain(&format!("{unsearched} AND f.account_id = {}", ben.0));
+        assert_eq!(expected, 1);
+        assert_eq!(count(None, None, "account:ben lunch"), expected);
+        assert_eq!(store_count(None, None, None, Some("ben")), expected);
+        // `from:`, `to:` and `subject:` narrow it, as they narrow the
+        // search: the headers of every message are indexed.
+        assert_eq!(count(Some(ann), None, "from:bob subject:hello lunch"), 4);
+        assert_eq!(count(Some(ann), None, "from:carol lunch"), 0);
+        assert_eq!(count(Some(ann), None, "subject:invoice lunch"), 0);
+        assert_eq!(count(Some(ann), None, "to:ann lunch"), 0);
+        // No text term: the text plays no part, so nothing is unsearched.
+        for query in [
+            "",
+            "from:bob",
+            "is:unread",
+            "in:work",
+            "subject:hello",
+            "-- !!",
+        ] {
+            assert_eq!(count(Some(ann), None, query), 0, "{query}");
+            assert_eq!(count(None, None, query), 0, "{query}");
+        }
+        // A database that can't be opened counts nothing.
+        let missing = dir.path().join("no").join("such.db");
+        assert_eq!(
+            search_unsearched_count(
+                missing.to_string_lossy().into_owned(),
+                None,
+                None,
+                "lunch".into()
+            ),
+            0
+        );
+    }
 
     #[test]
     fn chips_read_and_edit_the_query_text() {

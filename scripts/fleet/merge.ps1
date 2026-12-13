@@ -77,6 +77,11 @@ function Exit-Refused([string] $Why) {
     exit 2
 }
 
+# -ReviewedHead is a commit prefix: 7 to 40 hex characters. A shorter or non-hex value would match almost any head (#1289).
+if ($ReviewedHead -notmatch '^[0-9a-fA-F]{7,40}$') {
+    Exit-Refused "-ReviewedHead must be 7 to 40 hex characters (the head review cleared, from its message), not '$ReviewedHead'."
+}
+
 function Exit-Error([string] $Why) {
     Write-Output "merge: error: $Why"
     exit 1
@@ -197,8 +202,7 @@ if (-not $renovate) {
     $byKeyword = @((Get-ClosedIssues "$($info.body)" $Repo) | ForEach-Object { "#$_" })
     $closing = @(@($byGitHub) + @($byKeyword) | Select-Object -Unique)
     Write-Output "merge: closes $(if ($closing.Count) { $closing -join ', ' } else { 'no issue' })."
-    $named = @((Get-ClosingLineIssues "$($info.body)" $Repo))
-    $stray = @($closing | Where-Object { $named -notcontains $_ })
+    $stray = @((Get-StrayClosing $closing "$($info.body)" $Repo))
     if ($stray.Count -gt 0) {
         $list = if ($stray.Count -eq 1) { $stray[0] } else { "$(($stray | Select-Object -SkipLast 1) -join ', ') and $($stray[-1])" }
         $why = if (@($stray | Where-Object { $byKeyword -notcontains $_ }).Count -gt 0) {

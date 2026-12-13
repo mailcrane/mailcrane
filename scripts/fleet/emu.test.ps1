@@ -21,12 +21,14 @@ CheckRun $r ($lines[0] -like 'aapt2 dump packagename *') "aapt2 reads the packag
 CheckRun $r (Test-PrivateCopy $r 'my app.apk') 'aapt2 and adb install read the same private copy, deleted afterwards'
 # 7. order: connect, get-state, the qemu check, then install
 $adb = @($lines | Where-Object { $_ -like 'adb *' })
+CheckRun $r ($adb[-1] -ceq 'adb disconnect 127.0.0.1:5557') 'the connection install made is dropped last (#1962)'
+$adb = @($adb | Select-Object -SkipLast 1)
 $copy = @((Get-ReadPaths $r).Install)[0]
 $expected = @('adb connect 127.0.0.1:5557', 'adb -s 127.0.0.1:5557 get-state', 'adb -s 127.0.0.1:5557 shell getprop ro.kernel.qemu', 'adb -s 127.0.0.1:5557 shell getprop ro.boot.qemu', "$installPrefix$copy")
 CheckRun $r (($adb -join '|') -ceq ($expected -join '|')) "adb: connect, get-state, the qemu check, then install (got $($adb -join ' | '))"
 # 8. exactly -r and the path, as one argument with its space; every call but connect is -s <serial>
 CheckRun $r (@($adb | Where-Object { $_ -like '*install*' }).Count -eq 1 -and $adb[-1] -ceq "$installPrefix$copy" -and $r.Log -match 'adb-content apk') 'install gets exactly -r and the path, and installs the checked content'
-CheckRun $r (@($adb | Where-Object { $_ -ne 'adb connect 127.0.0.1:5557' -and $_ -notlike 'adb -s 127.0.0.1:5557 *' }).Count -eq 0) 'every other adb call is -s <serial>'
+CheckRun $r (@($adb | Where-Object { $_ -ne 'adb connect 127.0.0.1:5557' -and $_ -ne 'adb disconnect 127.0.0.1:5557' -and $_ -notlike 'adb -s 127.0.0.1:5557 *' }).Count -eq 0) 'every other adb call is -s <serial>'
 # The path as given on the command line: relative works too.
 Push-Location $dir
 $r = Run @('install', 'my app.apk')
@@ -173,7 +175,7 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'IMAP 1993/1143, SMTP 1465/1587, J
 $st = Read-StateFile
 Check ($st -and $st.pid -and $st.start -and -not $st.token -and -not $st.tokenHash) "the keeper recorded its pid and start time and cleared the token (got $($st | ConvertTo-Json -Compress))"
 $hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy -Priority cargo*' })
-Check ($hl.Count -eq 1 -and $hl[0] -like 'heavy -Priority cargo xtask dev-mail --new-mail-every 30 in *') "the keeper runs heavy.ps1 -Priority cargo xtask dev-mail --new-mail-every 30 (got $($hl -join ' | '))"
+Check ($hl.Count -eq 1 -and $hl[0] -like 'heavy -Priority cargo xtask dev-mail --new-mail-every 30 --serial 127.0.0.1:5557 in *') "the keeper runs heavy.ps1 -Priority cargo xtask dev-mail --new-mail-every 30 --serial 127.0.0.1:5557 (got $($hl -join ' | '))"
 $r = Run @('dev-mail', 'start')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match "dev-mail is already running \(pid $($st.pid)") 'a second start says already running'
 $hl = @((Get-Content -LiteralPath $heavyLog) | Where-Object { $_ -like 'heavy -Priority cargo*' })
@@ -289,5 +291,105 @@ foreach ($v in '0', '86401', '5; calc', 'x') {
 # No pass-through parameter.
 $r = Run @('install', '-Apk', $apk, '-Serial', 'R58M123')
 CheckRun $r ($r.Code -ne 0 -and -not $r.Log) 'there is no -Serial parameter'
+
+# ---- #1962: the override paths, and who disconnects
+Set-TestEnv
+# An override outside the temp folder is refused when EMU_TEST=1 is on (without it the overrides are ignored, test 12), and nothing runs.
+$outside = Join-Path ([IO.Path]::GetPathRoot($dir)) 'emu-outside\adb.cmd'
+$env:EMU_ADB = $outside
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'EMU_ADB' -and $r.Out -match 'temp folder' -and -not $r.Log) 'an EMU_ADB outside the temp folder is refused, and no fake runs'
+$tempParent = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp').TrimEnd('\', '/')
+$env:EMU_ADB = "$tempParent-sibling\adb.cmd"
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'temp folder' -and -not $r.Log) 'a folder that only starts with the temp path is outside it'
+$env:EMU_ADB = Join-Path $dir '..\..\adb.cmd'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'temp folder' -and -not $r.Log) 'a .. that climbs out of the temp folder is refused'
+Set-TestEnv
+# #2072: the temp folder comes from the profile, not from TMP/TEMP, and a link under it doesn't count as under it.
+$savedTmp = @{ TMP = $env:TMP; TEMP = $env:TEMP }
+$env:TMP = [IO.Path]::GetPathRoot($dir); $env:TEMP = $env:TMP
+$env:EMU_ADB = Join-Path ([IO.Path]::GetPathRoot($dir)) 'emu-any\prog.exe'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'EMU_ADB' -and $r.Out -match 'temp folder' -and -not $r.Log) 'TMP and TEMP set to the drive root do not make an EMU_ADB there pass (#2072)'
+$env:TMP = $savedTmp.TMP; $env:TEMP = $savedTmp.TEMP
+Set-TestEnv
+$linkTarget = Join-Path $env:LOCALAPPDATA "emu-link-target-$PID"
+$linkDir = Join-Path $dir 'link'
+New-Item -ItemType Directory -Force -Path $linkTarget | Out-Null
+Copy-Item -LiteralPath $env:EMU_ADB -Destination (Join-Path $linkTarget 'adb.cmd')
+New-Item -ItemType Junction -Path $linkDir -Target $linkTarget | Out-Null
+try {
+    $env:EMU_ADB = Join-Path $linkDir 'adb.cmd'
+    $r = Run @('install', '-Apk', $apk)
+    CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'EMU_ADB' -and $r.Out -match 'link' -and -not $r.Log) 'an EMU_ADB through a junction under the temp folder is refused (#2072)'
+} finally {
+    (Get-Item -LiteralPath $linkDir).Delete()
+    Remove-Item -Recurse -Force -LiteralPath $linkTarget -ErrorAction SilentlyContinue
+}
+Set-TestEnv
+
+# install: it disconnects the link it made, on success and on failure; an existing link is left alone.
+$r = Run @('install', '-Apk', $apk)
+$adb = @(Get-LogLines $r | Where-Object { $_ -like 'adb *' })
+CheckRun $r ($r.Code -eq 0 -and $adb[-1] -ceq 'adb disconnect 127.0.0.1:5557') "install drops the connection it made (got $($adb[-1]))"
+$env:FAKE_INSTALL = 'Failure [INSTALL_FAILED_X]'
+$r = Run @('install', '-Apk', $apk)
+$adb = @(Get-LogLines $r | Where-Object { $_ -like 'adb *' })
+CheckRun $r ($r.Code -eq 1 -and $adb[-1] -ceq 'adb disconnect 127.0.0.1:5557') 'a failed install drops it too'
+Set-TestEnv
+$env:FAKE_CONNECT = 'already'
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'adb disconnect') 'an already-connected link is not dropped'
+Set-TestEnv
+$cfgLocal = Join-Path $dir 'local.json'
+Set-Content -LiteralPath $cfgLocal -Value '{"emulators":[{"name":"loc","port":5554,"local":true}]}'
+$env:EMU_CONFIG = $cfgLocal
+$r = Run @('install', '-Apk', $apk)
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'adb connect' -and $r.Log -notmatch 'adb disconnect') 'a local entry makes no connect and no disconnect'
+Set-TestEnv
+
+# dev-mail: start records that it connected, stop disconnects; an existing link is not dropped.
+$r = Run @('dev-mail', 'start')
+$st = Read-StateFile
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'adb disconnect' -and $st.connectedByUs -eq $true) "dev-mail start keeps the link and records connectedByUs (got $($st | ConvertTo-Json -Compress))"
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Log -match 'adb disconnect 127\.0\.0\.1:5557') 'dev-mail stop drops the link start made'
+Set-TestEnv
+$env:FAKE_CONNECT = 'already'
+$r = Run @('dev-mail', 'start')
+$st = Read-StateFile
+CheckRun $r ($r.Code -eq 0 -and $st.connectedByUs -ne $true) 'an already-connected start records no connectedByUs'
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Log -notmatch 'adb disconnect') 'and stop then leaves the link alone'
+Set-TestEnv
+# #2083: stop only tidies the link up: without adb it warns, carries on and still clears the record.
+$r = Run @('dev-mail', 'start')
+$goodAdb = $env:EMU_ADB
+$env:EMU_ADB = Join-Path $dir 'no-such-adb.exe'
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'WARNING: adb not found' -and $r.Out -match 'Looked in: EMU_ADB \(.*no-such-adb' -and $r.Out -match 'dev-mail stopped' -and -not (Read-StateFile)) 'dev-mail stop without adb warns, names where it looked, and still stops (#2083)'
+$env:EMU_ADB = $goodAdb
+Set-TestEnv
+
+# Two seats at once (#1962 review): a start that connected (`connected to`) finds a keeper another start launched
+# on an `already connected` link. It must not drop that link, and it records nothing of it.
+$env:FAKE_CONNECT = 'already'
+$r = Run @('dev-mail', 'start')
+Remove-Item Env:\FAKE_CONNECT
+$r = Run @('dev-mail', 'start')
+CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'already running' -and $r.Log -notmatch 'adb disconnect') 'a start that connected leaves the link a live keeper uses (no adb disconnect)'
+
+# A keeper serves one emulator: a start for another one is refused, non-zero, with a message; the keeper stays.
+$cfgTwo = Join-Path $dir 'two.json'
+Set-Content -LiteralPath $cfgTwo -Value '{"emulators":[{"name":"vm1","port":5557},{"name":"vm2","port":5558,"host":"10.0.0.2"}]}'
+$env:EMU_CONFIG = $cfgTwo
+$before = (Read-StateFile).pid
+$r = Run @('dev-mail', 'start', '-Emulator', 'vm2')
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'serves 127\.0\.0\.1:5557, not 10\.0\.0\.2:5558' -and (Read-StateFile).pid -eq $before -and @(Get-Keepers).Count -eq 1) 'a start for another emulator is refused while the keeper serves the first'
+Set-TestEnv
+$r = Run @('dev-mail', 'stop')
+CheckRun $r ($r.Code -eq 0) 'and stop stops it'
 
 Complete-EmuTest

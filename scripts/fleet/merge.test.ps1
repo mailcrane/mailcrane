@@ -286,6 +286,12 @@ try {
         $failed++
     }
 
+    # #1289: -ReviewedHead must be 7 to 40 hex characters, so a truncated value never matches any head.
+    foreach ($bad in 'a', 'abcdef', 'xyz1234', 'abcdef1234567890abcdef1234567890abcdef123') {
+        Test-Merge "ReviewedHead '$bad' refused" (New-Pr) 2 'ReviewedHead must be 7 to 40 hex characters' -Extra @('-ReviewedHead', $bad, '-DryRun')
+    }
+    Test-Merge 'ReviewedHead of 7 hex accepted' (New-Pr) 0 'passes every check \(dry run' -Extra @('-ReviewedHead', 'abcdef1', '-DryRun')
+    Test-Merge 'ReviewedHead of 40 hex accepted' (New-Pr) 0 'passes every check \(dry run' -Extra @('-ReviewedHead', 'ABCDEF1234567890abcdef1234567890abcdef12', '-DryRun')
     # android/ with QA, the reviewed head given by its start: queued, and the real queue state is printed.
     Test-Merge 'queued' (New-Pr -Files @('android/app/src/main/A.kt') -Labels @('fleet', 'qa-verified')) 0 'in the merge queue: queued, position 2' -Extra @('-ReviewedHead', 'abcdef1') -Statuses $clearedAndQa
     $call = Get-Content -LiteralPath (Join-Path $dir 'merged.txt') -ErrorAction SilentlyContinue

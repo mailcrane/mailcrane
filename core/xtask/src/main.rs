@@ -147,10 +147,12 @@ Commands:
             a nightly build's versionName (<next pre-release>-nightly.<date>) and versionCode
             (one below that release's), from the newest v* tag (#1072); --apply writes them
             into the working copy's build.gradle.kts. For nightly.yml. Not part of ci.
-  dev-mail [--new-mail-every <seconds>]
+  dev-mail [--new-mail-every <seconds>] [--no-build]
             run a fake IMAP and SMTP server for the Android emulator, seeded with tests/fixtures;
             copy its CA certificate to running emulators and forward its ports with adb reverse,
-            so the app reaches it at 127.0.0.1 (docs/dev-mail.md). Not part of ci.
+            so the app reaches it at 127.0.0.1 (docs/dev-mail.md). --no-build runs the already built
+            dev-mail binary (CARGO_TARGET_DIR or core/target, debug/) and never starts cargo, even if
+            it is older than the sources; without it, a missing binary is an error. Not part of ci.
   ispdb <checkout>
             import the ISPDB snapshot from a thunderbird/autoconfig checkout into
             mailcrane-core/data/ispdb/ and regenerate its index (ADR 0003). Not part of ci.

@@ -113,6 +113,11 @@ $code = Invoke-Source "-Pr 7 -Sha $old -Note 'light pass; ``x`` says ""ok""'"
 $r = [pscustomobject]@{ Code = $code; Calls = (Get-Content (Join-Path $dir 'calls.txt') -Raw) }
 Check ($r.Code -eq 0 -and $r.Calls.Contains('#7 aaaaaaa: light pass; `x` says "ok"')) 'a note with quotes and a backtick arrives whole (#811)'
 
+# #1838: a clearance ends a round of findings and leaves their status alone (a clearance settles them, and
+# nothing reads them on a cleared head), so it sets only its own context.
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+Check ($r.Code -eq 0 -and $r.Calls -match 'context=mailbot-review/cleared' -and $r.Calls -notmatch 'context=mailbot-\w+/findings') 'a clearance touches no findings status'
+
 # 6. -Revoke: failure on the SHA, label off, reason in the comment; an older SHA needs the full SHA.
 $r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa', '-Revoke')
 Check ($r.Code -eq 2 -and -not $r.Calls) '-Revoke needs -Reason'

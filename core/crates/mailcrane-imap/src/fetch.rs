@@ -206,6 +206,10 @@ pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError
         })
         .flatten();
     let exists = count.unwrap_or(0);
+    // RFC 9051 §9 makes both an `nz-number`, but 0 is accepted on purpose
+    // (#1993): refusing it would fail the folder at every SELECT. The sync
+    // never uses a zero UIDVALIDITY for QRESYNC, and its UIDNEXT arithmetic
+    // saturates.
     let uidvalidity = code_number(untagged, "UIDVALIDITY").ok_or(ImapError::Protocol)?;
     let uidnext = code_number(untagged, "UIDNEXT").ok_or(ImapError::Protocol)?;
     // RFC 7162 §3.1.2.2: NOMODSEQ wins over anything else; §7 limits a
@@ -1315,6 +1319,20 @@ mod tests {
                     * OK [UIDNEXT 9] x\r\n";
         let info = select_info(&untagged_of(raw)).expect("info");
         assert_eq!((info.exists, info.exists_known), (0, false));
+    }
+
+    /// #1993: `UIDVALIDITY 0` and `UIDNEXT 0` break RFC 9051 §9 (both are
+    /// `nz-number`), but they are read, not refused: refusing them would
+    /// fail the folder at every SELECT. The sync never takes QRESYNC with a
+    /// zero UIDVALIDITY instead.
+    #[test]
+    fn select_info_accepts_a_zero_uidvalidity_and_uidnext() {
+        let raw = b"* 3 EXISTS\r\n* OK [UIDVALIDITY 0] x\r\n* OK [UIDNEXT 5] x\r\n";
+        let info = select_info(&untagged_of(raw)).expect("info");
+        assert_eq!((info.uidvalidity, info.uidnext), (0, 5));
+        let raw = b"* 3 EXISTS\r\n* OK [UIDVALIDITY 7] x\r\n* OK [UIDNEXT 0] x\r\n";
+        let info = select_info(&untagged_of(raw)).expect("info");
+        assert_eq!((info.uidvalidity, info.uidnext), (7, 0));
     }
 
     /// #1624 tricky inputs: two `[CLOSED]` (the last one counts), any case,

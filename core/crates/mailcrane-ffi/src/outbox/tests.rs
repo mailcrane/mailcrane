@@ -1127,3 +1127,127 @@ async fn an_unrecorded_hold_whose_message_is_gone_is_forgotten() {
         .is_none());
     assert_eq!(s.smtp.sent().await.len(), 1);
 }
+
+/// #1996: makes the write that records a device send the server accepted
+/// fail `times` times, from a second connection; each failure uses up one
+/// row of `fail_sent`.
+fn fail_sent_writes(s: &Setup, times: usize) {
+    let db = rusqlite::Connection::open(&s.db_path).expect("db");
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fail_sent (n INTEGER);
+         CREATE TRIGGER IF NOT EXISTS fail_sent_write BEFORE UPDATE ON outbox
+         WHEN NEW.state = 'sent' AND OLD.state != 'sent' AND EXISTS (SELECT 1 FROM fail_sent)
+         BEGIN
+           DELETE FROM fail_sent WHERE rowid = (SELECT min(rowid) FROM fail_sent);
+           SELECT RAISE(FAIL, 'test');
+         END;",
+    )
+    .expect("trigger");
+    for _ in 0..times {
+        db.execute("INSERT INTO fail_sent (n) VALUES (1)", [])
+            .expect("armed");
+    }
+}
+
+/// #1996: a send the server accepted whose record failed on every try is
+/// kept from recovery (which would queue it again, and it would go out
+/// twice), counted as held so the sender comes back soon, and recorded on
+/// the next pass with the refused recipients and the time it went. Before
+/// the fix recovery queued it again.
+#[test]
+fn an_unrecorded_send_is_kept_from_recovery_and_recorded_next_pass() {
+    struct Quiet;
+    impl crate::sync::CoreEventListener for Quiet {
+        fn on_event(&self, _: crate::sync::CoreEvent) {}
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let s = runtime.block_on(setup(&[Fault::RejectRecipient("carol@example.com".into())]));
+    let mut message = draft(&s, "Accepted");
+    message.cc = vec!["carol@example.com".into()];
+    let id = enqueue_draft(&s.db_path, message).expect("queued");
+    fail_sent_writes(&s, 3);
+    let before = now();
+    let first = runtime.block_on(send_outbox_with(
+        &s.db_path,
+        &s.secrets,
+        AccountId(s.account),
+        &options(&s),
+    ));
+    let after = now();
+    assert!(first.is_err(), "the store error");
+    assert_eq!(runtime.block_on(s.smtp.sent()).len(), 1, "sent");
+    assert_eq!(stored(&s, id.0).state, OutboxState::Sending);
+    let status = status_of(&s);
+    assert_eq!((status.remaining, status.held), (1, 1), "counted as held");
+
+    let engine = SyncEngine::new(s.db_path.clone(), std::sync::Arc::new(Quiet));
+    assert_eq!(engine.recover_outbox(s.account), Ok(0));
+    assert_eq!(
+        stored(&s, id.0).state,
+        OutboxState::Sending,
+        "not queued again"
+    );
+
+    // The database works again: the next pass records it, once.
+    let status = runtime
+        .block_on(send_outbox_with(
+            &s.db_path,
+            &s.secrets,
+            AccountId(s.account),
+            &options(&s),
+        ))
+        .expect("pass");
+    let m = stored(&s, id.0);
+    assert_eq!(m.state, OutboxState::Sent);
+    assert_eq!(m.rejected, ["carol@example.com"], "kept from the send");
+    let at = m.sent_at.expect("sent at");
+    assert!((before..=after).contains(&at), "the time it went");
+    assert_eq!((status.remaining, status.held), (0, 0));
+    assert_eq!(runtime.block_on(s.smtp.sent()).len(), 1, "never twice");
+    assert!(nothing_in_flight(&s), "forgotten once recorded");
+}
+
+/// #1996: Send from compose that the server accepted but the store couldn't
+/// record says sent, not an error, so compose doesn't keep the draft to
+/// send again; the background pass records it, once.
+#[tokio::test]
+async fn compose_send_accepted_but_unrecorded_says_sent() {
+    let s = setup(&[]).await;
+    fail_sent_writes(&s, 3);
+    let result = send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, "Now"), &options(&s))
+        .await
+        .expect("sent");
+    assert_eq!(
+        result,
+        SendResult {
+            rejected: vec![],
+            queued: false,
+            partly_failed: false
+        }
+    );
+    assert!(!nothing_in_flight(&s), "kept to record");
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("pass");
+    assert!(nothing_in_flight(&s), "recorded");
+    assert_eq!(s.smtp.sent().await.len(), 1, "never twice");
+}
+
+/// #1996: the appended copies are kept per database.
+#[test]
+fn appended_copies_are_kept_per_database() {
+    use outbox::CopiesAppended;
+    let one = Appended {
+        scope: "test-1996-a",
+    };
+    let other = Appended {
+        scope: "test-1996-b",
+    };
+    one.remember(OutboxId(7));
+    assert_eq!(one.ids(), [OutboxId(7)]);
+    assert!(other.ids().is_empty());
+    other.forget(OutboxId(7));
+    assert_eq!(one.ids(), [OutboxId(7)]);
+    one.forget(OutboxId(7));
+    assert!(one.ids().is_empty());
+}

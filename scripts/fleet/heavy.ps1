@@ -117,7 +117,10 @@ In a fleet seat, a PreToolUse hook (scripts/fleet/heavy-guard.ps1) refuses heavy
 through this wrapper; it's best-effort, so the rule, not the hook, is what binds. scripts/fleet/heavy.sh
 is the Git Bash twin and shares the same mutex.
 
-Exit codes: the command's own; 2 for usage; 3 when it waited too long. A run stopped by its watchdog or
+Stress runs (#2013): a command with -Repeat or a loop with an explicit repeat count is refused with exit 4 while another job that isn't
+a stress run waits for a slot.
+
+Exit codes: the command's own; 2 for usage; 3 when it waited too long; 4 for a refused stress run. A run stopped by its watchdog or
 by -Cancel ends with a forced exit code.
 
 .EXAMPLE
@@ -670,6 +673,33 @@ if ($priorityAsked) {
     else { Write-Host "heavy: -Priority is only for the dev-mail build that emu.ps1 starts; running this as a normal request." }
 }
 
+# Stress runs (#2013): a 10-run stress job held the slot for 25 minutes while merge-path work waited. A
+# command is a stress run when it has a -Repeat or --repeat argument, or a loop with an explicit repeat
+# count: PowerShell `for (...; $i -lt N; ...)` or `1..N`, bash `$(seq N)`, `{1..N}` or `while true`, cmd
+# `for /L`. A loop over names (`for p in core store`) is one pass, not stress. It is refused with exit 4
+# while another heavy job that isn't a stress run waits for a slot (its job record says `waiting`, and
+# `stress` is false: both are written by that run itself, from its whole command line, which the record's
+# `command` cuts at 120 characters). Only a run starting while one waits is refused: one already running
+# isn't stopped. Every other job counts as merge-path work: the command line can't tell a merge-path job
+# from any other.
+function Test-StressCommand([string[]] $Words) {
+    $text = $Words -join ' '
+    foreach ($w in @($Words | ForEach-Object { "$_" -split '\s+' })) { if ($w -match '^--?repeat([=:]|$)') { return $true } }
+    return [bool]($text -match '\bfor\s*\([^)]*(-lt|-le|<=?)\s*\d+' -or $text -match '\b\d+\s*\.\.\s*\d+\b' -or
+        $text -match '\bseq\s+(-\S+\s+)*\d+' -or $text -match '\bfor\s+/L\b' -or $text -match '\bwhile\s+(true|:|\$true|1)\b')
+}
+$isStress = Test-StressCommand $Command
+if (-not $isSweep -and $isStress) {
+    $queued = @(Get-HeavyJobRecords $lockPath | Where-Object {
+        [int]$_.pid -ne $PID -and $null -eq $_.endedTicks -and $_.waiting -eq $true -and $_.stress -ne $true -and
+        (Test-HeavyJobAlive ([int]$_.pid) ([long]$_.pidStart))
+    })
+    if ($queued.Count -gt 0) {
+        Write-Host "heavy: stress run refused: $($queued[0].seat) has a job waiting for a slot ($($queued[0].command)); try again when it has run."
+        exit 4
+    }
+}
+
 # Available memory in MB: free plus the standby cache Windows reclaims at once (#763). Tests point
 # MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
 # A reading of 0, or none, is unknown ($null), wherever it comes from (#1636): a perf counter can read 0
@@ -728,8 +758,12 @@ function Write-Refusal($Available) {
         $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { 'unknown' }
         # No reading is written as "unknown", never as an empty field the coach could take for 0 (#1636).
         $shownAvailable = if ($null -eq $Available) { 'unknown' } else { $Available }
-        "$([DateTime]::UtcNow.ToString('o')),$seat,$kind,$shownAvailable,$minFree" | Add-Content -LiteralPath $file
-    } catch {}
+        # UTF-8 without a byte order mark, whatever the seat's name (Add-Content writes the ANSI code page in 5.1; -Encoding utf8 adds a BOM there; #1289).
+        [IO.File]::AppendAllText($file, "$([DateTime]::UtcNow.ToString('o')),$seat,$kind,$shownAvailable,$minFree`r`n", (New-Object Text.UTF8Encoding $false))
+    } catch {
+        # A lost refusal record never changes the refusal itself, but one line says it wasn't kept (#1289).
+        [Console]::Error.WriteLine("heavy: couldn't record the refusal in $file ($($_.Exception.Message))")
+    }
 }
 
 function Wait-ForMemory {
@@ -996,10 +1030,14 @@ function Write-JobRecord($EndedTicks = $null, $ExitCode = $null) {
         [pscustomobject]@{
             pid = $PID; pidStart = $myStart; seat = Get-Seat; dir = Get-WorkDir; command = $jobCommand
             target = $jobTarget; sinceTicks = $script:jobSince; endedTicks = $EndedTicks; exit = $ExitCode
+            # Whether this run waits for a slot (false once it holds one, and at its end, a server's too) and
+            # whether it is a stress run, from its whole command line (#2013).
+            stress = [bool]$script:isStress; waiting = ($null -eq $EndedTicks -and $script:jobWaiting)
         } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $jobRecordPath -ErrorAction Stop
     } catch {}
 }
 $jobSince = [DateTime]::UtcNow.Ticks
+$jobWaiting = $true
 # Records of runs that started over 24 hours ago and have ended are of no use to anyone any more. A
 # server's (#1210) runs on all day, and keeps its target folder safe from disk-sweep while it does.
 foreach ($old in @(Get-HeavyJobRecords $lockPath)) {
@@ -1199,11 +1237,15 @@ try {
             Write-Records
         }
         $held = $true
+        $jobWaiting = $false
+        Write-JobRecord
         # Checked again while holding the slot: another job may have taken the memory meanwhile. Not for
         # disk-sweep, which never waits for memory.
         $freeNow = Get-FreeMB
         if (-not $isSweep -and ($null -eq $freeNow -or $freeNow -lt $needMB)) {
             Release-Slots
+            $jobWaiting = $true
+            Write-JobRecord
             $why = if ($null -eq $freeNow) { 'no reading of available memory' } else { "it dropped again under $needMB MB" }
             if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($why)" }
             Write-Host "heavy: memory before starting: $why; letting go and waiting again."

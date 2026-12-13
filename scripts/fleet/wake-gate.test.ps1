@@ -56,14 +56,16 @@ function Set-Issues([string] $Updated = '2026-12-01T00:00:00Z', [string] $Label 
 function Set-Ci([string] $Conclusion = 'success') {
     Set-Content -LiteralPath (Join-Path $dir 'runs.json') -Encoding utf8 -Value (ConvertTo-Json @(@{ databaseId = 55; status = 'completed'; conclusion = $Conclusion }) -Depth 5)
 }
+# The gate runs in this process (a child scope, `exit` only ends the script), not in a fresh powershell.exe each time: that start-up
+# was most of the test's time (#2051).
 # Runs the gate, then (unless -NoCommit) the wake-up's -Commit, the way a seat that finishes its wake-up does.
 function Invoke-Gate([string] $Seat = 'review', [switch] $Woken, [switch] $NoCommit) {
     $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:WAKE_GATE_BUS = $fakeBus; $env:FAKE_DIR = $dir
-    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Seat', $Seat)
-    if ($Woken) { $a += '-Woken' }
-    $out = (& powershell.exe @a 2>&1) -join "`n"
+    $a = @{ Seat = $Seat }
+    if ($Woken) { $a.Woken = $true }
+    $out = (& $script @a 2>&1) -join "`n"
     $code = $LASTEXITCODE
-    if (-not $NoCommit) { $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat $Seat -Commit 2>&1 }
+    if (-not $NoCommit) { $null = & $script -Seat $Seat -Commit 2>&1 }
     [pscustomobject]@{ Code = $code; Out = $out.Trim() }
 }
 function Reset-State { Remove-Item -Force (Join-Path $dir 'wake-gate-*.json') -ErrorAction SilentlyContinue; Remove-Item Env:FAKE_GH_FAIL, Env:FAKE_BUS_FAIL -ErrorAction SilentlyContinue }
@@ -178,25 +180,25 @@ try {
     Check ($r.Out -match '^CHANGED: PR #7, 1 new DM$') "a change is CHANGED (got '$($r.Out)')"
     $r = Invoke-Gate -NoCommit
     Check ($r.Out -match '^CHANGED: PR #7, 1 new DM$') "an uncommitted change (a killed wake-up) is reported again (got '$($r.Out)')"
-    $c = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1) -join ''
+    $c = (& $script -Seat review -Commit 2>&1) -join ''
     Check ($c -eq 'COMMITTED') "-Commit promotes the pending observation (got '$c')"
     Check ((Invoke-Gate -NoCommit).Out -eq 'NO CHANGE') 'after the commit it settles'
     Reset-State
-    $c = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1) -join ''
+    $c = (& $script -Seat review -Commit 2>&1) -join ''
     Check ($c -eq 'NOTHING PENDING') "-Commit with nothing observed does nothing (got '$c')"
     Check (-not (Test-Path (Join-Path $dir 'wake-gate-review.json'))) 'and writes no state'
     # A change landing between the check and the commit is not lost: the commit saves what was checked.
     Reset-State; Set-Prs; $null = Invoke-Gate
     Set-Prs $head2; $null = Invoke-Gate -NoCommit
     Set-Prs ('c' * 40)
-    $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1
+    $null = & $script -Seat review -Commit 2>&1
     Check ((Invoke-Gate).Out -match '^CHANGED: PR #7') 'a change between the check and the commit is seen next time'
 
     # A stale pending file is not promoted after an unreadable run.
     Reset-State; Set-Prs; $null = Invoke-Gate
     Set-Prs $head2; $null = Invoke-Gate -NoCommit
     $env:FAKE_GH_FAIL = '1'; $null = Invoke-Gate -NoCommit; Remove-Item Env:FAKE_GH_FAIL
-    $c = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review -Commit 2>&1) -join ''
+    $c = (& $script -Seat review -Commit 2>&1) -join ''
     Check ($c -eq 'NOTHING PENDING') "-Commit after an unreadable run has no stale pending to promote (got '$c')"
 
     # Finding 1: the key goes only to a process that proves it is the bus (a real HTTP server on loopback).
@@ -211,7 +213,10 @@ try {
         param($port, $secret, $honest, $keyLog, $dir)
         $l = [Net.HttpListener]::new(); $l.Prefixes.Add("http://127.0.0.1:$port/"); $l.Start()
         while ($true) {
-            $c = $l.GetContext(); $rq = $c.Request; $path = $rq.Url.AbsolutePath
+            # A blocking GetContext() can't be interrupted: Stop-Job then waits about two minutes. Poll instead (#2051).
+            $pending = $l.GetContextAsync()
+            while (-not $pending.Wait(100)) { }
+            $c = $pending.Result; $rq = $c.Request; $path = $rq.Url.AbsolutePath
             if ($rq.Headers['X-Dev-Key']) { Add-Content -LiteralPath $keyLog -Value "$($rq.Headers['X-Dev-Key']) $path" }
             if ($path -eq '/api/bus-proof') {
                 $nonce = $rq.QueryString['nonce']; $pid1 = 1234; $inst = 'inst-1'
@@ -227,9 +232,58 @@ try {
     function Invoke-RealBusGate {
         $env:SYNAPSE_HOME = $home1; $env:SYNAPSE_KEY_MAILCRANE = 'sekrit-key'; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir
         Remove-Item Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
-        $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Seat review 2>&1) -join "`n"
+        $out = (& $script -Seat review 2>&1) -join "`n"
         Remove-Item Env:SYNAPSE_HOME, Env:SYNAPSE_KEY_MAILCRANE
         $out.Trim()
+    }
+
+    # #2051: with no key in the environment, the key comes from <SYNAPSE_HOME>/.env as the Synapse client reads it.
+    function Invoke-EnvFileGate([string] $EnvFileBytesText, [string] $EnvValue) {
+        Reset-State; Set-Prs; Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
+        $envPath = Join-Path $home1 '.env'
+        Remove-Item -Force $envPath -ErrorAction SilentlyContinue
+        if ($null -ne $EnvFileBytesText) { [IO.File]::WriteAllText($envPath, $EnvFileBytesText, [Text.UTF8Encoding]::new($false)) }
+        $env:SYNAPSE_HOME = $home1; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir
+        Remove-Item Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
+        if ($EnvValue) { $env:SYNAPSE_KEY_MAILCRANE = $EnvValue } else { Remove-Item Env:SYNAPSE_KEY_MAILCRANE -ErrorAction SilentlyContinue }
+        $o = (& $script -Seat review 2>&1) -join "`n"
+        Remove-Item Env:SYNAPSE_HOME, Env:SYNAPSE_KEY_MAILCRANE -ErrorAction SilentlyContinue
+        $o.Trim()
+    }
+    $envFileCases = {
+        $cases = @(
+            @('plain line', "SYNAPSE_KEY_MAILCRANE=file-key-1`n", 'file-key-1'),
+            @('single quotes', "SYNAPSE_KEY_MAILCRANE='file-key-3'", 'file-key-3'),
+            @('CRLF, BOM, comment, blank, export, double quotes', "$([char]0xFEFF)# c`r`n`r`nOTHER=x`r`nexport SYNAPSE_KEY_MAILCRANE = `"file-key-2`"`r`n", 'file-key-2')
+        )
+        foreach ($c in $cases) {
+            $out = Invoke-EnvFileGate $c[1] $null
+            Check ($out -eq 'CHANGED: no saved state') ".env ($($c[0])) is read (got '$out')"
+            Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match "$([regex]::Escape($c[2])) /api/tasks") ".env ($($c[0])) key reaches the proven bus"
+            Check ("$out" -notmatch [regex]::Escape($c[2]) -and -not (Get-ChildItem $dir -Filter 'wake-gate-*.json' | Where-Object { (Get-Content -Raw $_.FullName) -match [regex]::Escape($c[2]) })) 'the key is not in the output or the state files'
+        }
+        $out = Invoke-EnvFileGate "SYNAPSE_KEY_MAILCRANE=file-key-4`n" 'env-key-5'
+        Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match 'env-key-5 /api/tasks' -and "$(Get-Content -Raw $keyLog)" -notmatch 'file-key-4') 'an environment value wins over the file'
+        foreach ($c in @(@('.env without the key', "OTHER=1`n"), @('an empty value', "SYNAPSE_KEY_MAILCRANE=`n"), @('an empty quoted value', "SYNAPSE_KEY_MAILCRANE=''`r`n"))) {
+            $out = Invoke-EnvFileGate $c[1] $null
+            Check ($out -match 'bus unreadable') "$($c[0]) is bus unreadable (got '$out')"
+            Check (-not (Test-Path $keyLog)) "$($c[0]): no key is sent"
+        }
+        # An unreadable .env (a directory in its place) is bus unreadable too.
+        Reset-State; Set-Prs; Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
+        Remove-Item -Force (Join-Path $home1 '.env') -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory (Join-Path $home1 '.env') | Out-Null
+        $env:SYNAPSE_HOME = $home1; $env:MAILCRANE_WAKE_DIR = $dir; $env:WAKE_GATE_GH = $fakeGh; $env:FAKE_DIR = $dir; Remove-Item Env:SYNAPSE_KEY_MAILCRANE, Env:WAKE_GATE_BUS -ErrorAction SilentlyContinue
+        $out = ((& $script -Seat review 2>&1) -join "`n").Trim()
+        Remove-Item Env:SYNAPSE_HOME -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force (Join-Path $home1 '.env')
+        Check ($out -match 'bus unreadable' -and -not (Test-Path $keyLog)) "an unreadable .env is bus unreadable (got '$out')"
+        # The registry's keyEnv names the variable.
+        Reset-State; Set-Prs
+        Set-Content -LiteralPath (Join-Path $home1 'projects.json') -Encoding utf8 -Value (ConvertTo-Json @{ version = 1; projects = @{ mailcrane = @{ root = 'x'; keyEnv = 'SYNAPSE_KEY_OTHER' } } } -Depth 5)
+        $out = Invoke-EnvFileGate "SYNAPSE_KEY_MAILCRANE=wrong-key`nSYNAPSE_KEY_OTHER=bound-key`n" $null
+        Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match 'bound-key /api/tasks') 'the key name comes from the registry binding'
+        Remove-Item -Force (Join-Path $home1 'projects.json'), (Join-Path $home1 '.env') -ErrorAction SilentlyContinue
     }
     foreach ($honest in $false, $true) {
         Reset-State; Set-Prs; Remove-Item -Force $keyLog -ErrorAction SilentlyContinue
@@ -242,6 +296,7 @@ try {
             if ($honest) {
                 Check ($out -eq 'CHANGED: no saved state') "a bus that proves itself is read (got '$out')"
                 Check ((Test-Path $keyLog) -and "$(Get-Content -Raw $keyLog)" -match 'sekrit-key /api/tasks') 'and gets the key'
+                & $envFileCases
             } else {
                 Check ($out -match 'bus unreadable') "a process that fails the proof is bus unreadable (got '$out')"
                 Check (-not (Test-Path $keyLog)) 'and never receives the key'

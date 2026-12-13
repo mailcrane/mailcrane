@@ -15,11 +15,30 @@
 //! checked again next time, for up to [`GIVE_UP_AFTER_SECS`] after it was
 //! due. After that it is sent again as for "not found", by the same
 //! trade-off.
+//!
+//! A send the server accepted is recorded with [`record_sent`], tried again
+//! after each of [`RECORD_PAUSES`] while the store fails (#1996): left
+//! `sending`, recovery would take it for one a stopped app cut off and,
+//! where Sent has no copy yet, send it a second time. When every try fails,
+//! [`record_attempt`] hands the send to its `unrecorded` callback: the FFI
+//! keeps it in memory, keeps recovery off it, and records it on the next
+//! pass. That memory is lost with the process, so the restart window
+//! remains: a send accepted, never recorded, and the app stopped before a
+//! later try could write it is left `sending`, and recovery after the
+//! restart sends it again unless its Message-ID is found in Sent. Likewise
+//! a Sent copy appended whose record failed on every try: the FFI
+//! remembers it ([`CopiesAppended`]) so the next pass marks it saved
+//! instead of appending it again; after a restart the copy is still due,
+//! and the Message-ID search before an APPEND (M2-07) finds it, except on a
+//! server whose search gives no answer.
 
 mod save_sent;
 mod schedule;
 
-pub use save_sent::{save_sent_copies, SaveReport, SENT_FOLDER_NAME};
+pub use save_sent::{
+    save_sent_copies, save_sent_copies_remembering, CopiesAppended, Forgetful, SaveReport,
+    SENT_FOLDER_NAME,
+};
 pub use schedule::{
     decide_scheduled, decide_scheduled_marking, record_held, reschedule, schedule,
     schedule_protected, RECORD_PAUSES,
@@ -329,23 +348,119 @@ pub fn prepare(
     }
 }
 
+/// A send the server accepted (#1996): what [`record_sent`] needs to
+/// record it, now or on a later pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedSend {
+    pub id: OutboxId,
+    /// The recipients the server refused.
+    pub rejected: Vec<String>,
+    /// A JMAP server filed it in Sent itself ([`crate::compose::SendReport`]).
+    pub filed_in_sent: bool,
+    /// When it went, kept from the send.
+    pub at: i64,
+}
+
 /// [`record`] for a [`SendAttempt`]: first marks the Bcc copies the server
 /// accepted or refused (#527), so a retry sends only the rest. The sender
 /// marks each one as it goes ([`mark_copy_done`]); this catches any it
 /// couldn't.
-pub fn record_attempt(
+///
+/// A send the server accepted is recorded with [`record_sent`], tried again
+/// after each of [`RECORD_PAUSES`] (#1996), and its Bcc marks never stop
+/// that: nothing is sent again once it is recorded sent. When every try
+/// fails, `unrecorded` is given the send to record later (the FFI keeps it
+/// from recovery meanwhile) and the error is returned.
+pub async fn record_attempt(
     store: &Store,
     id: OutboxId,
     attempt: SendAttempt,
     now: i64,
+    unrecorded: &dyn Fn(&AcceptedSend),
 ) -> Result<SendOutcome, StoreError> {
+    let marked = mark_bcc(store, id, &attempt);
+    let report = match attempt.result {
+        Ok(report) => report,
+        Err(error) => {
+            marked?;
+            return record(store, id, Err(error), now);
+        }
+    };
+    if marked.is_err() {
+        tracing::warn!("couldn't mark the Bcc copies of a sent message");
+    }
+    let sent = AcceptedSend {
+        id,
+        rejected: report.rejected,
+        filed_in_sent: report.filed_in_sent,
+        at: now,
+    };
+    match record_sent_retrying(store, &sent).await {
+        Ok(true) => {}
+        Ok(false) => tracing::info!("a sent message moved on before it was recorded"),
+        Err(error) => {
+            unrecorded(&sent);
+            return Err(error);
+        }
+    }
+    Ok(SendOutcome::Sent {
+        rejected: sent.rejected,
+    })
+}
+
+fn mark_bcc(store: &Store, id: OutboxId, attempt: &SendAttempt) -> Result<(), StoreError> {
     if !attempt.bcc_sent.is_empty() {
         store.outbox_bcc_sent(id, &attempt.bcc_sent)?;
     }
     if !attempt.bcc_refused.is_empty() {
         store.outbox_bcc_refused(id, &attempt.bcc_refused)?;
     }
-    record(store, id, attempt.result, now)
+    Ok(())
+}
+
+/// Records that the server accepted `sent` (#1996), in one write: sent at
+/// its time with the recipients it refused, and its Sent copy due at once,
+/// or, for a JMAP account, as the server filed it (RFC 8621 §7.5
+/// onSuccessUpdateEmail: there is no copy to append; without a Sent mailbox
+/// there is nowhere to keep one, #276, so none is kept rather than one
+/// claimed to be saved). Then counts its recipients for suggestions. Only a
+/// message still `sending`, or queued again by a recovery that ran
+/// meanwhile: false, with nothing written, for one deleted or recorded
+/// already. One try; [`record_attempt`] tries again itself.
+pub fn record_sent(store: &Store, sent: &AcceptedSend) -> Result<bool, StoreError> {
+    let Some(message) = store.get_outbox(sent.id)? else {
+        return Ok(false);
+    };
+    let copy = if matches!(
+        store.account_protocol(message.account_id)?,
+        Some(mailcrane_store::Protocol::Jmap { .. })
+    ) {
+        if sent.filed_in_sent {
+            mailcrane_store::SentCopy::Saved
+        } else {
+            mailcrane_store::SentCopy::Skipped
+        }
+    } else {
+        mailcrane_store::SentCopy::Pending
+    };
+    if !store.outbox_sent_as(sent.id, &sent.rejected, sent.at, copy)? {
+        return Ok(false);
+    }
+    // Suggestions only: a failed count must not report the pass as
+    // failed and stop the account's other mail (#1940).
+    if crate::contacts::record_sent(store, &message, sent.at).is_err() {
+        tracing::warn!(
+            account = message.account_id.0,
+            "couldn't count the recipients of a sent message"
+        );
+    }
+    Ok(true)
+}
+
+/// [`record_sent`], tried again after each of [`RECORD_PAUSES`] while it
+/// fails (#1996). False if the message moved on meanwhile.
+pub async fn record_sent_retrying(store: &Store, sent: &AcceptedSend) -> Result<bool, StoreError> {
+    schedule::retrying("a sent message", || record_sent(store, sent)).await
 }
 
 /// Marks Bcc copy `position` of message `id` done the moment the server
@@ -389,32 +504,15 @@ pub fn record(
     let attempts = message.attempts.saturating_add(1);
     Ok(match result {
         Ok(report) => {
-            store.outbox_sent(id, &report.rejected, now)?;
-            // A JMAP server files the message in Sent itself (RFC 8621 §7.5
-            // onSuccessUpdateEmail): there is no copy to append. Without a
-            // Sent mailbox there is nowhere to keep one (#276), so none is
-            // kept rather than one claimed to be saved.
-            if matches!(
-                store.account_protocol(message.account_id)?,
-                Some(mailcrane_store::Protocol::Jmap { .. })
-            ) {
-                let copy = if report.filed_in_sent {
-                    mailcrane_store::SentCopy::Saved
-                } else {
-                    mailcrane_store::SentCopy::Skipped
-                };
-                store.set_sent_copy(id, copy)?;
-            }
-            // Suggestions only: a failed count must not report the pass as
-            // failed and stop the account's other mail (#1940).
-            if crate::contacts::record_sent(store, &message, now).is_err() {
-                tracing::warn!(
-                    account = message.account_id.0,
-                    "couldn't count the recipients of a sent message"
-                );
-            }
-            SendOutcome::Sent {
+            let sent = AcceptedSend {
+                id,
                 rejected: report.rejected,
+                filed_in_sent: report.filed_in_sent,
+                at: now,
+            };
+            record_sent(store, &sent)?;
+            SendOutcome::Sent {
+                rejected: sent.rejected,
             }
         }
         // Signed out for sending (#766): record it and keep the message queued
@@ -474,7 +572,9 @@ pub async fn send_one(
         mark_copy_done(store, id, position, delivered)
     })
     .await;
-    record_attempt(store, id, attempt, now).map(Some)
+    record_attempt(store, id, attempt, now, &|_| ())
+        .await
+        .map(Some)
 }
 
 /// What one [`send_due`] did.

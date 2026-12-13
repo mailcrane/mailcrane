@@ -62,12 +62,18 @@ Set-Direct; Set-Fresh
 $r = Run @('dev-mail', 'start', '-NewMailEvery', '7')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail is up') 'current binaries: dev-mail start comes up'
 $calls = @(Get-Content -LiteralPath $heavyLog | Where-Object { $_ })
-Check ((Get-HeavyCalls).Count -eq 0 -and $calls.Count -eq 1 -and $calls[0] -like 'xtask dev-mail --new-mail-every 7*') "current binaries: xtask runs directly with no heavy.ps1 call (got $($calls -join ' | '))"
+Check ((Get-HeavyCalls).Count -eq 0 -and $calls.Count -eq 1 -and $calls[0] -like 'xtask dev-mail --no-build --new-mail-every 7*') "current binaries: xtask runs directly with no heavy.ps1 call (got $($calls -join ' | '))"
 $st = Read-StateFile
 Check ($st.mode -eq 'direct' -and $st.runPid) "the record names the direct run (got $($st | ConvertTo-Json -Compress))"
 $r = Run @('dev-mail', 'status')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'direct run' -and $r.Out -match 'listening') 'status works for a direct run (exit 0)'
 $runPid = [int]$st.runPid
+$r = Run @('dev-mail', 'stop')
+Set-Direct; Set-Fresh
+[IO.File]::WriteAllText($heavyLog, '')
+$r = Run @('dev-mail', 'start')
+$calls = @(Get-Content -LiteralPath $heavyLog | Where-Object { $_ })
+Check ($calls.Count -eq 1 -and $calls[0] -like 'xtask dev-mail --no-build*' -and $calls[0] -notmatch 'dev-mail.*dev-mail.*dev-mail') "no extra arguments: the direct run is exactly 'dev-mail --no-build' (got $($calls -join ' | '))"
 $r = Run @('dev-mail', 'stop')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'stop works for a direct run'
 Check (-not (Test-TestPort) -and -not (Get-Process -Id $runPid -ErrorAction SilentlyContinue)) 'and the direct run is gone, the port closed'

@@ -38,26 +38,33 @@ fn in_flight_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), usi
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A hold the server accepted whose record failed on every try (#1978):
-/// what [`outbox::record_held`] needs to record it later.
+/// A send the server accepted whose record failed on every try: what is
+/// needed to record it later.
 #[derive(Debug, Clone)]
-struct Unrecorded {
-    /// As the hand-over read it, shared so a pass doesn't copy its raw
-    /// MIME (#1999 self-review).
-    message: std::sync::Arc<OutboxMessage>,
-    rejected: Vec<String>,
-    /// The hand-over time, kept from the first attempt.
-    at: i64,
+enum Unrecorded {
+    /// A hold (#1978), for [`outbox::record_held`].
+    Held {
+        /// As the hand-over read it, shared so a pass doesn't copy its raw
+        /// MIME (#1999 self-review).
+        message: std::sync::Arc<OutboxMessage>,
+        rejected: Vec<String>,
+        /// The hand-over time, kept from the first attempt.
+        at: i64,
+    },
+    /// A send from this device (#1996), for [`outbox::record_sent`].
+    Sent(outbox::AcceptedSend),
 }
 
-/// The holds this process couldn't record (#1978), by database and id, as
-/// [`IN_FLIGHT`]. Left `sending` and undecided, they look like a hand-over
-/// a stopped app cut off, which recovery gives to the device: it would send
-/// the message on top of the server's copy. So they count as in flight for
-/// recovery, [`decide_scheduled`] tries to record them on every pass, and
-/// [`status`] counts them as held so the sender comes back for that within
-/// [`outbox::HOLD_RECHECK_SECS`]. Lost with the process: a new one's
-/// recovery gives them to the device, at most one extra copy (#1940).
+/// The sends this process couldn't record, holds (#1978) and the device's
+/// own (#1996), by database and id, as [`IN_FLIGHT`]. Left `sending` and
+/// undecided, they look like a send a stopped app cut off, which recovery
+/// queues again or gives to the device: it would send the message a second
+/// time. So they count as in flight for recovery, [`decide_scheduled`]
+/// tries to record them on every pass, and [`status`] counts them as held
+/// so the sender comes back for that within [`outbox::HOLD_RECHECK_SECS`].
+/// Lost with the process: a new one's recovery looks for them in Sent, and
+/// sends again those it doesn't find, at most one extra copy (#1940; the
+/// restart window in core's outbox docs).
 static UNRECORDED: Mutex<BTreeMap<(String, i64), Unrecorded>> = Mutex::new(BTreeMap::new());
 
 fn unrecorded_set() -> std::sync::MutexGuard<'static, BTreeMap<(String, i64), Unrecorded>> {
@@ -227,13 +234,56 @@ fn prepare_one(
     outbox::prepare(&store, secrets, id, options, now())
 }
 
-fn record_one(
+/// Why [`record_one`] couldn't record a send.
+#[derive(Debug)]
+enum NotWritten {
+    /// The store failed; nothing is known to have gone.
+    Failed,
+    /// The server accepted it, refusing `rejected`, but every try to record
+    /// it failed (#1996): kept in [`UNRECORDED`] for the next pass.
+    Accepted { rejected: Vec<String> },
+}
+
+/// Records a send, as core's [`outbox::record_attempt`] (tried again while
+/// the store fails); one the server accepted that couldn't be recorded is
+/// kept in [`UNRECORDED`].
+async fn record_one(
     db_path: &str,
     id: OutboxId,
     attempt: core::SendAttempt,
-) -> Result<SendOutcome, core::SendError> {
-    let store = Store::open(db_path).map_err(|_| core::SendError::Storage)?;
-    outbox::record_attempt(&store, id, attempt, now()).map_err(|_| core::SendError::Storage)
+) -> Result<SendOutcome, NotWritten> {
+    let scope = Store::scope_of(db_path);
+    let Ok(store) = Store::open(db_path) else {
+        // No store to try: a send the server accepted is kept to record on
+        // the next pass all the same (#1996 self-review), or recovery would
+        // send it again.
+        return Err(match attempt.result {
+            Ok(report) => {
+                let sent = outbox::AcceptedSend {
+                    id,
+                    rejected: report.rejected,
+                    filed_in_sent: report.filed_in_sent,
+                    at: now(),
+                };
+                let rejected = sent.rejected.clone();
+                unrecorded_set().insert((scope, id.0), Unrecorded::Sent(sent));
+                NotWritten::Accepted { rejected }
+            }
+            Err(_) => NotWritten::Failed,
+        });
+    };
+    let kept = std::cell::RefCell::new(None);
+    let unrecorded = |sent: &outbox::AcceptedSend| {
+        unrecorded_set().insert((scope.clone(), sent.id.0), Unrecorded::Sent(sent.clone()));
+        *kept.borrow_mut() = Some(sent.rejected.clone());
+    };
+    match outbox::record_attempt(&store, id, attempt, now(), &unrecorded).await {
+        Ok(outcome) => Ok(outcome),
+        Err(_) => Err(match kept.into_inner() {
+            Some(rejected) => NotWritten::Accepted { rejected },
+            None => NotWritten::Failed,
+        }),
+    }
 }
 
 /// Takes a message the send refused for good back out at once, with no
@@ -317,7 +367,13 @@ pub(crate) async fn send_via_outbox_with(
                 mark_copy_done(db_path, id, position, delivered)
             })
             .await;
-            record_one(db_path, id, result)?
+            match record_one(db_path, id, result).await {
+                Ok(outcome) => outcome,
+                // It went (#1996): compose mustn't keep a copy to send
+                // again. The next pass records it.
+                Err(NotWritten::Accepted { rejected }) => SendOutcome::Sent { rejected },
+                Err(NotWritten::Failed) => return Err(core::SendError::Storage.into()),
+            }
         }
         Ok(None) => {
             return Ok(SendResult {
@@ -553,7 +609,7 @@ async fn decide_scheduled(
         &|message, rejected, at| {
             unrecorded_set().insert(
                 (scope.clone(), message.id.0),
-                Unrecorded {
+                Unrecorded::Held {
                     message: std::sync::Arc::new(message.clone()),
                     rejected: rejected.to_vec(),
                     at,
@@ -564,13 +620,14 @@ async fn decide_scheduled(
     .await
 }
 
-/// Tries again to record the holds this process couldn't record, for every
-/// account in `scope` (#1978). Each is forgotten once recorded, or once its
-/// message has moved on (deleted, or changed meanwhile: nothing is written
-/// then, and that is logged). At the first that fails again, it and the
-/// rest are kept for the next pass. Not capped: forgetting one would let
-/// recovery send it a second time, so it is tried on each pass for the life
-/// of the process, and each failure is logged with its kind (#1999 review).
+/// Tries again to record the sends this process couldn't record, holds
+/// (#1978) and the device's own (#1996), for every account in `scope`.
+/// Each is forgotten once recorded, or once its message has moved on
+/// (deleted, or changed meanwhile: nothing is written then, and that is
+/// logged). At the first that fails again, it and the rest are kept for the
+/// next pass. Not capped: forgetting one would let recovery send it a
+/// second time, so it is tried on each pass for the life of the process,
+/// and each failure is logged with its kind (#1999 review).
 fn record_unrecorded(store: &Store, scope: &str) {
     let waiting: Vec<(i64, Unrecorded)> = unrecorded_set()
         .iter()
@@ -579,28 +636,75 @@ fn record_unrecorded(store: &Store, scope: &str) {
         .filter(|((s, _), _)| s == scope)
         .map(|((_, id), u)| (*id, u.clone()))
         .collect();
-    for (id, hold) in waiting {
-        match outbox::record_held(store, &hold.message, &hold.rejected, hold.at) {
+    for (id, waiting) in waiting {
+        let recorded = match &waiting {
+            Unrecorded::Held {
+                message,
+                rejected,
+                at,
+            } => outbox::record_held(store, message, rejected, *at),
+            Unrecorded::Sent(sent) => outbox::record_sent(store, sent),
+        };
+        match recorded {
             Ok(recorded) => {
                 if !recorded {
                     tracing::warn!(
-                        account = hold.message.account_id.0,
-                        "a hold the server accepted found its message moved on"
+                        outbox = id,
+                        "a send the server accepted found its message moved on"
                     );
                 }
                 unrecorded_set().remove(&(scope.to_owned(), id));
             }
             Err(error) => {
                 tracing::warn!(
-                    account = hold.message.account_id.0,
+                    outbox = id,
                     kind = store_error_kind(&error),
-                    "still couldn't record a hold the server accepted"
+                    "still couldn't record a send the server accepted"
                 );
                 // The store is failing: the rest would wait out the same
                 // error (#1999 self-review). Tried on the next pass.
                 break;
             }
         }
+    }
+}
+
+/// The Sent copies this process appended but couldn't record saved
+/// (#1996), by database and id, as [`IN_FLIGHT`]: the next pass marks
+/// them saved rather than appending them again. Lost with the process; a
+/// new one's pass finds the copy by its Message-ID first (M2-07).
+static APPENDED: Mutex<std::collections::BTreeSet<(String, i64)>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// [`APPENDED`] for one database, for core's
+/// [`outbox::save_sent_copies_remembering`].
+pub(crate) struct Appended<'a> {
+    pub(crate) scope: &'a str,
+}
+
+impl Appended<'_> {
+    fn set() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<(String, i64)>> {
+        APPENDED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl outbox::CopiesAppended for Appended<'_> {
+    fn ids(&self) -> Vec<OutboxId> {
+        Self::set()
+            .iter()
+            .filter(|(s, _)| s == self.scope)
+            .map(|(_, id)| OutboxId(*id))
+            .collect()
+    }
+
+    fn remember(&self, id: OutboxId) {
+        Self::set().insert((self.scope.to_owned(), id.0));
+    }
+
+    fn forget(&self, id: OutboxId) {
+        Self::set().remove(&(self.scope.to_owned(), id.0));
     }
 }
 
@@ -714,7 +818,8 @@ pub(crate) async fn send_outbox_with(
             mark_copy_done(db_path, id, position, delivered)
         })
         .await;
-        if let SendOutcome::Queued { .. } = record_one(db_path, id, result).map_err(storage)? {
+        let recorded = record_one(db_path, id, result).await;
+        if let SendOutcome::Queued { .. } = recorded.map_err(storage)? {
             break;
         }
     }

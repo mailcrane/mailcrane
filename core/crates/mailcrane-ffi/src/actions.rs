@@ -536,13 +536,19 @@ impl SyncEngine {
                 };
                 // Syncs Sent after a copy is saved, so an open Sent list is
                 // told (#1417). Boxed, as the folder sync's future is large.
-                let copies = Box::pin(mailcrane_core::outbox::save_sent_copies(
+                // A copy appended whose record failed is marked saved next
+                // time, not appended again (#1996).
+                let appended = crate::outbox::Appended {
+                    scope: store.cache_scope(),
+                };
+                let copies = Box::pin(mailcrane_core::outbox::save_sent_copies_remembering(
                     store,
                     session,
                     listener,
                     account,
                     clock.now(),
                     config,
+                    &appended,
                 ))
                 .await?;
                 // Boxed: the snooze sync's future is large (#459 review).

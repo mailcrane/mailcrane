@@ -33,8 +33,11 @@ $count = Join-Path $env:FAKE_DIR 'views.txt'
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { $env:FAKE_USER; exit 0 }
 if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/[0-9a-f]+/statuses') {
     if ($env:FAKE_FAIL_STATUSES) { exit 1 }
-    if ($env:FAKE_CLEARED) { '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-12-10T10:00:00Z","creator":{"login":"' + $env:FAKE_CLEARED + '"}}]' }
-    else { '[]' }
+    # FAKE_FINDINGS: "context|state|login" of an older status (newest first, so after the clearance).
+    $list = @()
+    if ($env:FAKE_CLEARED) { $list += '{"context":"mailbot-review/cleared","state":"success","created_at":"2026-12-10T10:00:00Z","creator":{"login":"' + $env:FAKE_CLEARED + '"}}' }
+    if ($env:FAKE_FINDINGS) { $f = $env:FAKE_FINDINGS -split '\|'; $list += '{"context":"' + $f[0] + '","state":"' + $f[1] + '","created_at":"2026-12-10T09:00:00Z","creator":{"login":"' + $f[2] + '"}}' }
+    '[' + ($list -join ',') + ']'
     exit 0
 }
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
@@ -52,10 +55,15 @@ exit 0
 '@
 
 function Invoke-Findings([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN',
-        [string] $User = 'fleet-bot', [string] $Cleared = '') {
+        [string] $User = 'fleet-bot', [string] $Cleared = '', [string] $Findings = 'auto') {
     $env:FINDINGS_GH = $fake
     $env:FAKE_USER = $User
     $env:FAKE_CLEARED = $Cleared
+    # -Answered needs findings to answer: by default the fleet account's failure in the context it answers.
+    if ($Findings -eq 'auto') {
+        $Findings = if ($Arguments -notcontains '-Answered') { '' } elseif ($Arguments -contains '-Qa') { 'mailbot-qa/findings|failure|fleet-bot' } else { 'mailbot-review/findings|failure|fleet-bot' }
+    }
+    $env:FAKE_FINDINGS = $Findings
     Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAD = $Head
@@ -134,10 +142,30 @@ Check ($r.Code -eq 1 -and $r.Calls.Count -eq 0) "no fleet account: nothing set (
 $env:FAKE_FAIL_STATUSES = '1'
 $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Count', '2', '-Blocking', '1')
 Check ($r.Code -eq 1 -and $r.Calls.Count -eq 0) "a failed statuses read: nothing set (exit $($r.Code), $($r.Calls.Count) call(s)): $($r.Out)"
-# -Answered needs neither: it only hands the PR back to review.
-$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered') -User ''
+# -Answered checks the same way (#1838).
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered')
+Check ($r.Code -eq 1 -and $r.Calls.Count -eq 0) "-Answered with unreadable statuses: nothing set (exit $($r.Code))"
 Remove-Item Env:FAKE_FAIL_STATUSES
-Check ($r.Code -eq 0 -and $r.Calls.Count -eq 1) "-Answered reads no account or statuses (exit $($r.Code)): $($r.Out)"
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered') -User ''
+Check ($r.Code -eq 1 -and $r.Calls.Count -eq 0) "-Answered with no fleet account: nothing set (exit $($r.Code))"
+
+# 9b. #1838: -Answered needs open findings by the fleet account on the head.
+$noOpen = @(
+    @{ What = 'no findings status at all'; F = '' },
+    @{ What = 'findings already answered (newest is success)'; F = 'mailbot-review/findings|success|fleet-bot' },
+    @{ What = 'findings set by another account'; F = 'mailbot-review/findings|failure|outsider' },
+    @{ What = 'only QA findings, answering review'; F = 'mailbot-qa/findings|failure|fleet-bot' }
+)
+foreach ($c in $noOpen) {
+    $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered') -Findings $c.F
+    Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0 -and $r.Out -match 'no findings recorded on aaaaaaa') "-Answered refused with $($c.What) (exit $($r.Code), $($r.Calls.Count) call(s)): $($r.Out)"
+}
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Answered') -Findings 'mailbot-review/findings|failure|fleet-bot'
+Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0) "-Qa -Answered refused with only review's findings (exit $($r.Code))"
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered') -Cleared 'fleet-bot' -Findings 'mailbot-review/findings|failure|fleet-bot'
+Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0) "-Answered refused when a clearance settled the findings (exit $($r.Code))"
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Answered') -Findings ''
+Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0 -and $r.Out -match 'QA findings') "-Qa -Answered refused with none (exit $($r.Code)): $($r.Out)"
 
 # 9. -Qa -Answered (review of #1837): the owner answers QA's findings without a push, so the PR goes back to QA.
 $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Answered')
@@ -149,7 +177,7 @@ Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0 -and $r.Out -match 'qa-pass.ps1 -
 $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Answered') -Head $new
 Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0) "-Qa -Answered refuses another head (exit $($r.Code))"
 
-Remove-Item Env:FINDINGS_GH, Env:FAKE_DIR, Env:FAKE_HEAD, Env:FAKE_HEAD2, Env:FAKE_STATE, Env:FAKE_USER, Env:FAKE_CLEARED -ErrorAction SilentlyContinue
+Remove-Item Env:FINDINGS_GH, Env:FAKE_DIR, Env:FAKE_HEAD, Env:FAKE_HEAD2, Env:FAKE_STATE, Env:FAKE_USER, Env:FAKE_CLEARED, Env:FAKE_FINDINGS -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($savedFleetAccount) { $env:MERGE_FLEET_ACCOUNT = $savedFleetAccount } else { Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }

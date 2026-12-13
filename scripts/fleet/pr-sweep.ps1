@@ -190,9 +190,13 @@ param(
     [string] $SeatStatusFile = '',
     # Skip the schedule kick (schedule-kick.ps1, #1166). It's skipped anyway with -Json, -Out json, -Report and in CI.
     [switch] $NoBoardSync,
+    # Skip the live reads for the ALERTS rows (#2012): the nightly, the flaky issues and QA's tunnel.
+    [switch] $NoAlerts,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'review', 'qa'),
     [string] $ProcessFile,
-    [string] $SeatStateFile
+    [string] $SeatStateFile,
+    # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
+    [string] $FlakyStateFile
 )
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:PR_SWEEP_GH) { $env:PR_SWEEP_GH } else { 'gh' }
@@ -220,6 +224,8 @@ query($o: String!, $n: String!, $sq: String!) {
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path changeType } }
         mergeQueueEntry { state position }
+        # Unresolved threads' newest comment, for FINDINGS-STALE (#2012).
+        reviewThreads(first: 50) { nodes { isResolved comments(last: 10) { nodes { createdAt body } } } }
         timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT]) {
           nodes {
             __typename
@@ -637,6 +643,14 @@ function Get-SeatSignals($Data, $PrRows, [datetime] $At, [string] $Fleet = '') {
         if ("$($r.Waiting)" -like 'owner*' -and $r.Waiting -ne 'owner (wip)') { & $add $seat "#$($r.PR) waits on it ($($r.Waiting))" }
     }
     return @{ Busy = $busy; LastPush = $lastPush; Unattributed = $unattributed; PrSeat = $prSeat }
+}
+
+# The git common dir, or '' outside a repository. `2>$null` under Stop is an error in Windows PowerShell 5.1 (#1289).
+function Get-GitCommonDir {
+    $ErrorActionPreference = 'Continue'
+    $dir = & git rev-parse --path-format=absolute --git-common-dir 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $dir) { return '' }
+    return "$dir"
 }
 
 # seat-memory.ps1's state file, from git's common directory (forward slashes, as git prints it): the main
@@ -1057,6 +1071,8 @@ function Get-MigrationClashes($Data) {
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'board-route.ps1')
+. (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
+. (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012)
 
 if ($env:PR_SWEEP_LIB) { return }
 
@@ -1107,13 +1123,24 @@ $clearedOf = if ($Json) {
     $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
     # Without it no clearance can be checked (#830): stop rather than show every PR as uncleared.
     if (-not "$account".Trim()) { Write-Output "pr-sweep: can't tell the fleet's account (set MERGE_FLEET_ACCOUNT or sign gh in)."; exit 2 }
-    { param($pr) Get-ReviewClearance $Repo $pr.headRefOid $account }.GetNewClosure()
+    # One statuses read per head per run (#2073): the four questions share it, a failed read ($null) too.
+    # Read-HeadStatuses asks for per_page=100, newest first, and doesn't page: past 100 statuses the oldest
+    # fall off, as for every other caller. A failed read is cached on purpose
+    # (#2073): the PR shows as not cleared for this run; the next sweep reads again.
+    $statusCache = @{}
+    $statusesOf = {
+        param($head)
+        if (-not "$head") { return $null }
+        if (-not $statusCache.ContainsKey($head)) { $statusCache[$head] = Read-HeadStatuses $Repo $head }
+        , $statusCache[$head]
+    }.GetNewClosure()
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-ReviewClearance $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 $qaOf = if ($Json) {
     # A fixture's QA pass: qaPassedAtHead, or (older fixtures) the qa-verified or qa-light label.
     { param($pr) if ($pr.qaPassedAt) { [datetime]$pr.qaPassedAt } else { [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 } }
 } else {
-    { param($pr) Get-QaPass $Repo $pr.headRefOid $account }.GetNewClosure()
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-QaPass $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 # Review's and QA's findings on the head (#1822): a fixture's findingsAt / findingsAtHead (qaFindingsAt /
 # qaFindingsAtHead, or qaFindingsAnsweredAt for QA's answered without a push), or the fleet account's
@@ -1121,13 +1148,13 @@ $qaOf = if ($Json) {
 $findingsOf = if ($Json) {
     { param($pr) if ($pr.findingsAt) { @{ At = [datetime]$pr.findingsAt; Description = "$($pr.findingsDescription)" } } else { [bool]$pr.findingsAtHead } }
 } else {
-    { param($pr) Get-ReviewFindings $Repo $pr.headRefOid $account }.GetNewClosure()
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-ReviewFindings $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 $qaFindingsOf = if ($Json) {
     { param($pr) if ($pr.qaFindingsAt) { @{ At = [datetime]$pr.qaFindingsAt; Description = "$($pr.qaFindingsDescription)" } }
         elseif ($pr.qaFindingsAnsweredAt) { @{ AnsweredAt = [datetime]$pr.qaFindingsAnsweredAt } } else { [bool]$pr.qaFindingsAtHead } }
 } else {
-    { param($pr) Get-QaFindingsState $Repo $pr.headRefOid $account }.GetNewClosure()
+    { param($pr) $list = & $statusesOf $pr.headRefOid; Get-QaFindingsState $Repo $pr.headRefOid $account -Statuses $list }.GetNewClosure()
 }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf $findingsOf $qaFindingsOf
 $flagged = @($rows | Where-Object { $_.Flags })
@@ -1144,7 +1171,11 @@ $stateOf = if ($Json) {
     }
 }
 $fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
-$issues = @(Get-IssueRows $data $Now.ToUniversalTime() $stateOf) + @(Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin)
+# Plain assignment: Get-IssueRows ends with `return , $rows`, so @(Get-IssueRows ...) would wrap the whole array
+# as one element (an empty list counted as one issue, #1979). Get-LifecycleRows emits its rows plainly.
+$issueRows = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
+$lifecycleRows = Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin
+$issues = @(@($issueRows) + @($lifecycleRows) | Where-Object { $_ })
 # Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
 # a child scope: dot-sourcing it here would run its param() block in this scope and reset same-named
 # variables ($Now, $ProcessFile) to its defaults. It also gives the seats that are running (#1234), so a
@@ -1153,7 +1184,7 @@ $offline = @()
 $runningSeats = $null
 if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTIONS)) {
     $ExpectedSeats = @($ExpectedSeats | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $stateFile = if ($SeatStateFile) { $SeatStateFile } else { Get-SeatStateFile "$(& git rev-parse --path-format=absolute --git-common-dir 2>$null)" }
+    $stateFile = if ($SeatStateFile) { $SeatStateFile } else { Get-SeatStateFile (Get-GitCommonDir) }
     $procResult = & {
         # Names that seat-memory.ps1's own param() block doesn't use, which the dot-source would reset.
         param($SeatLib, $SeatProcs, $WantSeats, $SeatState)
@@ -1179,6 +1210,96 @@ $gaps = if ($NoBoard) { @() } else { Get-BoardGaps $data }
 $decisions = Get-DecisionRows $data $Now.ToUniversalTime()
 $clashes = Get-MigrationClashes $data
 $stale = @($decisions | Where-Object { $_.Flag })
+
+# The #2012 rows. A fixture (-Json) supplies its own inputs in `alertInputs` (nightlyRuns, nightlyFailedJobs,
+# openIssues, tunnel); a table sweep on this machine reads them live. Anything else gets no such row. A failed
+# read is an "unknown" row, never an error.
+$alerts = @()
+$alertNow = $Now.ToUniversalTime()
+$alertIn = if ($Json) { $data.alertInputs } else { $null }
+if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)) {
+    $nightlyRuns = $null; $nightlyJobs = $null; $openIssues = $null; $tunnel = $null; $flakyTruncated = $false
+    if ($alertIn) {
+        if ($alertIn.PSObject.Properties['nightlyRuns']) { $nightlyRuns = @($alertIn.nightlyRuns) }
+        if ($alertIn.PSObject.Properties['nightlyFailedJobs']) { $nightlyJobs = @($alertIn.nightlyFailedJobs) }
+        if ($alertIn.PSObject.Properties['openIssues']) { $openIssues = @($alertIn.openIssues) }
+        if ($alertIn.tunnel) { $tunnel = @{ Down = [bool]$alertIn.tunnel.down; Since = $(if ($alertIn.tunnel.since) { [datetime]$alertIn.tunnel.since } else { $null }) } }
+    } else {
+        # Each read has its own try: one failing never wipes another's result. gh reads go through Invoke-Gh
+        # (stdout and exit code only); emu.ps1 runs under 'Continue', since a stderr line is an error in 5.1.
+        try {
+            $nr = Invoke-Gh @('run', 'list', '--repo', $Repo, '--workflow', 'nightly.yml', '--event', 'schedule', '--limit', '5', '--json', 'databaseId,status,conclusion,url,createdAt')
+            if ($null -ne $nr) { $nightlyRuns = ConvertFrom-JsonList $nr }
+            $latest = @($nightlyRuns | Where-Object { $_ -and "$($_.status)" -eq 'completed' } | Sort-Object { [datetime]$_.createdAt } -Descending | Select-Object -First 1)
+            if ($latest.Count -gt 0 -and "$($latest[0].conclusion)" -in 'failure', 'timed_out', 'startup_failure', 'cancelled') {
+                try {
+                    $jr = Invoke-Gh @('run', 'view', "$($latest[0].databaseId)", '--repo', $Repo, '--json', 'jobs')
+                    if ($jr) { $nightlyJobs = @(($jr | ConvertFrom-Json).jobs | Where-Object { "$($_.conclusion)" -eq 'failure' } | ForEach-Object { "$($_.name)" }) }
+                } catch { $nightlyJobs = $null }
+            }
+        } catch { Write-Warning "pr-sweep: nightly read failed: $($_.Exception.Message)"; $nightlyRuns = $null }
+        # Flaky candidates by search (a plain list is newest-first and cut at its limit, and the repo has more
+        # open issues than that): two title searches and the label, merged. A search at its limit is flagged.
+        try {
+            $found = @{}
+            $flakyTruncated = $false
+            $flakyReads = @(@('--search', 'flaky in:title'), @('--search', 'flake in:title'), @('--label', 'flaky'))
+            $flakyGh = { param($ghArgs) Invoke-Gh $ghArgs }
+            $flakyRead = Read-FlakyIssueCandidates $flakyGh $Repo $flakyReads
+            if ($flakyRead) { $openIssues = @($flakyRead.Issues); $flakyTruncated = $flakyRead.Truncated }
+        } catch { Write-Warning "pr-sweep: flaky issue read failed: $($_.Exception.Message)"; $openIssues = $null }
+        # QA's tunnel: only once emu.ps1 has a status command (#2011); exit 0 is up. How long it has been down
+        # is remembered between sweeps, next to the heavy lock.
+        try {
+            $emu = Join-Path $PSScriptRoot 'emu.ps1'
+            if (Test-EmuHasStatus $emu) {
+                $ErrorActionPreference = 'Continue'
+                $null = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $emu status 2>$null
+                $isDown = $LASTEXITCODE -ne 0
+                $ErrorActionPreference = 'Stop'
+                $tunnelSince = Update-TunnelState (Join-Path $env:LOCALAPPDATA 'mailcrane\pr-sweep-tunnel.json') $isDown $alertNow
+                $tunnel = @{ Down = $isDown; Since = $tunnelSince }
+            }
+        } catch { $ErrorActionPreference = 'Stop'; Write-Warning "pr-sweep: tunnel check failed: $($_.Exception.Message)"; $tunnel = $null }
+    }
+    $alerts += @(Get-NightlyRows $nightlyRuns $nightlyJobs)
+    $alerts += @(Get-FlakyRows $openIssues $alertNow $NotNow $flakyTruncated)
+    $alerts += @(Get-TunnelRows $rows $tunnel $alertNow)
+}
+$alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
+
+# FLAKY rows (#1951): a failed test that passed on a re-run of the same head. A fixture supplies flakyRuns,
+# flakyJobs, flakyLogs and flakyIssues and makes no call; a table sweep on this machine reads
+# them live (one listing, cached 10 minutes in .worktrees\pr-sweep-flaky.json). Skipped under 500 API calls left.
+$flaky = @()
+$flakyNotes = @()
+$flakyFixture = [bool]($Json -and $data.PSObject.Properties['flakyRuns'])
+$flakyLive = (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)
+if ($flakyFixture -or $flakyLive) {
+    try {
+        $flakyIo = $null
+        if ($flakyFixture) { $flakyIo = New-FlakyFixtureIo $data }
+        else {
+            $remaining = Invoke-Gh @('api', 'rate_limit', '--jq', '.resources.core.remaining')
+            if ($remaining -and [int]$remaining -lt $FlakyMinRateRemaining) { $flakyNotes += "flaky: skipped, only $remaining GitHub API calls left." }
+            else { $flakyIo = New-FlakyLiveIo { param($ghArgs) Invoke-Gh $ghArgs } $Repo $Now }
+        }
+        if ($flakyIo) {
+            $flakyFile = if ($FlakyStateFile) { $FlakyStateFile } elseif ($flakyLive) {
+                $sf = Get-SeatStateFile (Get-GitCommonDir)
+                if ($sf) { Join-Path (Split-Path $sf -Parent) 'pr-sweep-flaky.json' } else { '' }
+            } else { '' }
+            $flakyState = Read-FlakyState $flakyFile
+            $flakyNow = $Now.ToUniversalTime()
+            $flakyRes = Get-FlakeTestRows $flakyIo $flakyState $flakyNow
+            Optimize-FlakyState $flakyState $flakyNow
+            Save-FlakyState $flakyFile $flakyState
+            $flaky = @($flakyRes.Rows)
+            $flakyNotes += @($flakyRes.Notes)
+        }
+    } catch { Write-Warning "pr-sweep: flaky check failed: $($_.Exception.Message)"; $flakyNotes += 'flaky: the check failed, see the warning.' }
+}
+$flakyFlagged = @($flaky | Where-Object { $_.flagged })
 
 if ($Report) {
     # UTF-8 out: the arrows and marks would reach gh garbled in the console's code page.
@@ -1345,6 +1466,9 @@ if ($Out -eq 'json') {
         seatsOffline = @($offline)
         staleSeatTasks = @($staleTasks)
         migrationClashes = @($clashes)
+        alerts = @($alerts)
+        flaky = @($flaky | ForEach-Object { $_ | Select-Object test, job, step, pr, runId, attempt, event, headSha, issue, issueState })
+        flakyNotes = @($flakyNotes)
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
 }
@@ -1353,18 +1477,27 @@ $rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle,
 if ($issues.Count -gt 0) {
     $issues | Format-Table -AutoSize Issue, Flag, Detail | Out-String -Width 220 | Write-Output
 }
+if ($flaky.Count -gt 0) {
+    Write-Output 'FLAKY (#1951; a test failed and passed on a re-run of the same code; file a Flaky: issue for UNFILED):'
+    $flaky | ForEach-Object { Write-Output $_.text }
+}
+foreach ($n in $flakyNotes) { Write-Output "pr-sweep: $n" }
+if ($alerts.Count -gt 0) {
+    Write-Output 'ALERTS (#2012; each row says what to do):'
+    $alerts | Format-Table -AutoSize -Wrap Flag, Ref, Detail | Out-String -Width 240 | Write-Output
+}
 if ($clashes.Count -gt 0) {
     Write-Output 'MIGRATION CLASH (store migrations apply in order; rule 126):'
     $clashes | Format-Table -AutoSize -Wrap Number, PRs, Detail | Out-String -Width 220 | Write-Output
 }
 if ($offline.Count -gt 0) {
     # Before idle seats: a seat that isn't running can't take anything (rule 119).
-    Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; ')"
+    Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; '). The lead restarts a seat listed on 2 sweeps in a row with start-fleet.ps1 -Restart <seat> -Unattended, at most once an hour (docs/fleet.md, a seat that crashed or vanished)."
 }
 if ($staleTasks.Count -gt 0) {
     # Not expected and not running, with work still on the board (#1234): fix the item, or start the seat
     # (start-fleet.ps1 -Seats <seat>), rather than treat the seat as missing.
-    Write-Output "STALE SEAT TASKS (not an expected seat, not running): $(@($staleTasks | ForEach-Object { "$($_.Seat) $($_.Item) $($_.Status)" }) -join '; ')"
+    Write-Output "STALE SEAT TASKS (not an expected seat, not running): $(@($staleTasks | ForEach-Object { "$($_.Seat) $($_.Item) $($_.Status)" }) -join '; '). Fix the item's Seat field or move it to a running seat; don't restart the seat for it."
 }
 if ($seatRows.Count -gt 0) {
     Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
@@ -1407,7 +1540,7 @@ if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -
     if ($diskCode -eq 10) { $diskLow = $true }
     elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
 }
-# Memory (#1971): MEMORY LOW under 2 GB available, with what uses the most. -MemoryFreeMB (the tests) runs it
+# Memory (#1971, #2066): MEMORY LOW under 2.5 GB available, with what uses the most. -MemoryFreeMB (the tests) runs it
 # anywhere; otherwise only a table sweep on this machine. No reading, no row.
 $memoryLow = $false
 if (-not $NoMemory -and ($MemoryFreeMB -ge 0 -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
@@ -1418,14 +1551,21 @@ if (-not $NoMemory -and ($MemoryFreeMB -ge 0 -or (-not $Json -and $Out -eq 'tabl
             if ([int]$perf.AvailableMBytes -gt 0) { $availMB = [int]$perf.AvailableMBytes }
         } catch {}
     }
-    # heavy.ps1's floor, which MAILCRANE_HEAVY_MIN_FREE_MB_OTHER changes there too (#1977 review).
+    # The hold-heavy-jobs floor is heavy.ps1's, which MAILCRANE_HEAVY_MIN_FREE_MB_OTHER changes there too (#1977 review).
     $lowUnder = 2048
     if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { $lowUnder = [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER }
-    if ($null -ne $availMB -and $availMB -lt $lowUnder) {
+    # Below 2.5 GB the row also suggests `gradlew --stop` (#2066).
+    $stopUnder = 2560
+    if ($null -ne $availMB -and $availMB -lt [Math]::Max($lowUnder, $stopUnder)) {
         $memoryLow = $true
         $top = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 |
             ForEach-Object { '{0} {1} {2} MB' -f $_.ProcessName, $_.Id, [int]($_.WorkingSet64 / 1MB) })
-        Write-Output "MEMORY LOW: $availMB MB available (under $lowUnder); using the most: $($top -join '; '). Claude Code stops background processes when memory runs out: hold heavy jobs (#1971)."
+        $daemons = $null
+        try {
+            $procs = if ($ProcessFile) { Get-Content -Raw -LiteralPath $ProcessFile | ConvertFrom-Json } else { Get-CimInstance Win32_Process -Filter "Name = 'java.exe'" -ErrorAction Stop }
+            $daemons = Get-GradleDaemons @($procs)
+        } catch {}
+        Write-Output (Get-MemoryRow $availMB $lowUnder $stopUnder $top $daemons)
     }
 }
 # The heavy slot (#1210): its holder and age; HEAVY-STUCK, with the pid and seat, over 15 minutes.
@@ -1476,8 +1616,8 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     # 1 = it printed a FAILING, STUCK or MISSED row; 3 = GitHub's rate limit (rule 128): stop the sweep too.
     if ($kickCode -eq 3) { Write-Output 'SCHEDULE-KICK: rate-limited by GitHub; stopping.'; exit 3 }
     if ($kickCode -eq 1) { $kickFlag = $true }
-    elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep."; $kickFlag = $true }
+    elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep; run schedule-kick.ps1 by hand to see why."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0

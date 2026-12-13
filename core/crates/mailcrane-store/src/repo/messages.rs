@@ -654,7 +654,9 @@ impl Store {
     /// fetch them from. The body's words leave the search index; the snippet and
     /// attachment list stay, and so do the attachment names in the index
     /// (#1438): they describe the message, not the text that was dropped.
-    /// Returns how many bodies were forgotten.
+    /// Every such message's text counts as not searched again (#2052),
+    /// including text indexed from a text part alone, whose words leave the
+    /// index too. Returns how many bodies were forgotten.
     pub fn forget_downloaded_bodies(&self, folder: Option<FolderId>) -> Result<usize, StoreError> {
         let tx = self.write_tx()?;
         let chosen = "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id              JOIN accounts a ON a.id = f.account_id              WHERE m.body_state = 'fetched' AND a.local_only = 0              AND (?1 IS NULL OR m.folder_id = ?1)";
@@ -670,7 +672,23 @@ impl Store {
             params![folder],
         )?;
         let n = tx.execute(
-            &format!("UPDATE messages SET body_state = 'none' WHERE id IN ({chosen})"),
+            &format!(
+                "UPDATE messages SET body_state = 'none', text_state = 0 WHERE id IN ({chosen})"
+            ),
+            params![folder],
+        )?;
+        // Text indexed from a text part alone, or found missing (#2052), is
+        // forgotten too, so its text is searched again from scratch.
+        let parts = "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id \
+             JOIN accounts a ON a.id = f.account_id \
+             WHERE m.body_state = 'none' AND m.text_state <> 0 AND a.local_only = 0 \
+             AND (?1 IS NULL OR m.folder_id = ?1)";
+        tx.execute(
+            &format!("UPDATE messages_fts SET body_text = '' WHERE rowid IN ({parts})"),
+            params![folder],
+        )?;
+        tx.execute(
+            &format!("UPDATE messages SET text_state = 0 WHERE id IN ({parts})"),
             params![folder],
         )?;
         // Bodies kept for moved messages go too (#1457), or a later sync would
@@ -693,7 +711,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
         let n = tx.execute(
-            "UPDATE messages SET body_state = 'fetched' WHERE id = ?1",
+            "UPDATE messages SET body_state = 'fetched', text_state = 1 WHERE id = ?1",
             params![id.0],
         )?;
         if n == 0 {
@@ -726,7 +744,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
         let n = tx.execute(
-            "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+            "UPDATE messages SET body_state = 'fetched', text_state = 1, snippet = ?2, \
              has_attachments = coalesce(?3, has_attachments) WHERE id = ?1",
             params![id.0, snippet, attachments.map(|a| a.listed)],
         )?;
@@ -758,7 +776,7 @@ impl Store {
                 uidvalidity,
                 uid,
             } => tx.execute(
-                "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+                "UPDATE messages SET body_state = 'fetched', text_state = 1, snippet = ?2, \
                  has_attachments = coalesce(?3, has_attachments) WHERE id = ?1 AND folder_id = ?4 AND uid = ?5 AND EXISTS (SELECT 1 FROM folders f \
                  WHERE f.id = ?4 AND f.uidvalidity = ?6)",
                 params![
@@ -771,7 +789,7 @@ impl Store {
                 ],
             )?,
             RowIdentity::Jmap { account, email_id } => tx.execute(
-                "UPDATE messages SET body_state = 'fetched', snippet = ?2, \
+                "UPDATE messages SET body_state = 'fetched', text_state = 1, snippet = ?2, \
                  has_attachments = coalesce(?3, has_attachments) WHERE id = ?1 \
                  AND EXISTS (SELECT 1 FROM jmap_emails j \
                  JOIN folders f ON f.id = messages.folder_id \
@@ -921,7 +939,7 @@ fn copy_moved_body(
     stash: i64,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE messages SET body_state = 'fetched', \
+        "UPDATE messages SET body_state = 'fetched', text_state = 1, \
          snippet = (SELECT snippet FROM moved_bodies WHERE id = ?2), \
          has_attachments = (SELECT has_attachments FROM moved_bodies WHERE id = ?2) \
          WHERE id = ?1",

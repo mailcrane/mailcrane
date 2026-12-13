@@ -1321,6 +1321,12 @@ impl SyncEngine {
                 // order the snooze tests drive (#459). What the server
                 // refuses is deferred or undone; only a local database
                 // failure is an error, and the sync below reports that.
+                // A Sent copy appended whose record failed is remembered
+                // as the action replay's are, so neither path appends it
+                // again (#1996).
+                let appended = crate::outbox::Appended {
+                    scope: store.cache_scope(),
+                };
                 mailcrane_core::sync::push_local_changes(
                     &store,
                     &mut session,
@@ -1328,6 +1334,7 @@ impl SyncEngine {
                     account,
                     self.now(),
                     self.config,
+                    &appended,
                 )
                 .await;
             }
@@ -1700,6 +1707,8 @@ mod refresh_tests;
 mod remove_tests;
 #[cfg(test)]
 mod search_names_tests;
+#[cfg(test)]
+mod sent_copy_tests;
 #[cfg(test)]
 mod servers_changed_tests;
 #[cfg(test)]

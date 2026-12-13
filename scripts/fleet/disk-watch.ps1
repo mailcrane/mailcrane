@@ -17,8 +17,9 @@ check, so the check no longer depends on anyone remembering it.
   because heavy.ps1 refused it or its process was lost, is reported on the next run with its reason, and
   another one is started.
 - Each sweep it runs (-RunSweep) appends one row to .worktrees\disk-sweep-log.csv (#1952): started and
-  ended (ISO UTC), trigger (auto when this script started it, else manual), freeBeforeGB, freeAfterGB,
-  exit, reclaimedGB (from disk-sweep's total line, empty without one) and reason (the last non-empty
+  ended (ISO UTC; started and freeBeforeGB are the sweep's own when it printed them, else the values
+  queued; a `lost` row has only the queued ones), trigger (auto when this script started it, else manual),
+  freeAfterGB, exit, reclaimedGB (from disk-sweep's total line, empty without one) and reason (the last non-empty
   line before disk-sweep's report-only block). A sweep whose process ended without a result gets a row with exit `lost`. Past 5 MB the file is
   renamed to disk-sweep-log.1.csv, replacing the old one. A row that can't be written (the file is open
   elsewhere) is a warning, never a failure.
@@ -129,9 +130,23 @@ if ($RunSweep) {
     # The sweep: heavy.ps1 waits for the slot, disk-sweep -Apply deletes; its result goes to the state and the log.
     $startedAt = Get-UtcStamp
     $freeBefore = Get-FreeGB
-    $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $heavyScript $ps -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Apply 2>&1 |
-        ForEach-Object { "$_" }
-    $code = $LASTEXITCODE
+    # The sweep writes UTF-8 (a branch name in a "kept" line); decode it as that, then put the console back (#1968).
+    $savedEncoding = $null
+    try { $savedEncoding = [Console]::OutputEncoding } catch {}
+    try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
+    try {
+        $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $heavyScript $ps -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Apply 2>&1 |
+            ForEach-Object { "$_" }
+        $code = $LASTEXITCODE
+    } finally {
+        if ($null -ne $savedEncoding) { try { [Console]::OutputEncoding = $savedEncoding } catch {} }
+    }
+    # The sweep's own start and free space, when it prints them: the lines above were queued before heavy.ps1
+    # waited for the slot, which can take an hour. An older sweep or a fake without them keeps the queued values.
+    foreach ($line in @($out)) {
+        if ("$line" -match '^disk-sweep: started (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\s*$') { $startedAt = $Matches[1] }
+        elseif ("$line" -match '^disk-sweep: free before (\d+(?:\.\d+)?) GB\s*$') { $freeBefore = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+    }
     # The reason: the last non-empty line of the sweep's own report, before its report-only block.
     $body = @($out)
     $cut = [array]::IndexOf($body, 'Not touched (report only):')
@@ -157,8 +172,17 @@ $FreeGB = $measured
 if (Test-Path -LiteralPath $StateFile) {
     $state = Read-State
     if ($state.pid -and $state.started -and "$($state.lastExit)" -eq '') {
+        # For the tests, only beside the fake sweep and heavy scripts: a script that runs between the first read and the check below, as the real sweep could.
+        if ($env:DISK_WATCH_TEST_AFTER_FIRST_READ -and $env:DISK_WATCH_SWEEP -and $env:DISK_WATCH_HEAVY) { & $env:DISK_WATCH_TEST_AFTER_FIRST_READ }
         $ticks = Get-StartTicks ([int]$state.pid)
         $alive = $ticks -ne 0 -and ((-not $state.startTicks) -or ([math]::Abs($ticks - [long]$state.startTicks) -lt [TimeSpan]::TicksPerSecond * 5))
+        # Read again right before writing: the sweep may have saved its result and exited since the first read (#1968).
+        if (-not $alive) {
+            $again = Read-State
+            if ("$($again.lastExit)" -ne '') { $alive = $true }
+            elseif ("$($again.pid)" -ne "$($state.pid)") { $alive = $true }   # another run owns the state now: its row isn't ours to write
+            elseif ($again.started) { $state = $again }
+        }
         if (-not $alive) {
             $reason = 'the sweep process ended without a result'
             $endedAt = Get-UtcStamp

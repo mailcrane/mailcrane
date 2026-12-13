@@ -83,6 +83,8 @@ param(
     # Restart one running seat (#723): close its window and open it again. Needs -Confirm.
     [string] $Restart,
     [switch] $Confirm,
+    # Start even when under 4 GB of memory is free (#2013).
+    [switch] $Force,
     # With -Restart: bring back a seat that isn't running, with no prompts (#984). See the example above.
     [switch] $Unattended,
     # With -Restart -Unattended: a seat that is running but doesn't answer (#1821). See the example above.
@@ -477,14 +479,67 @@ function Find-LeftoverWindows($Processes, [string] $Seat) {
         } | ForEach-Object { [int]$_.ProcessId })
 }
 
-# When a seat was last restarted unattended, from the state file, as UTC, or $null.
-function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
-    if (-not (Test-Path -LiteralPath $StateFile)) { return $null }
+# The unattended-restart state file as a table of seat -> time, an empty table when there is no file, and
+# $null when it can't be read (invalid JSON, empty, locked) after a warning (#1289). The caller decides what
+# an unreadable file means; it must not mean "no restarts yet".
+function Read-UnattendedState([string] $StateFile) {
+    if (-not (Test-Path -LiteralPath $StateFile)) { return @{} }
     try {
-        $v = (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).$Seat
-        if ($v) { return ([datetime]$v).ToUniversalTime() }
-    } catch { }
-    return $null
+        $raw = Get-Content -Raw -LiteralPath $StateFile
+        if (-not "$raw".Trim()) { throw 'the file is empty' }
+        $state = @{}
+        foreach ($property in ($raw | ConvertFrom-Json).PSObject.Properties) { $state[$property.Name] = $property.Value }
+        return $state
+    } catch {
+        if ($script:unattendedWarned) { return $null }
+        $script:unattendedWarned = $true
+        Write-Warning "start-fleet: the unattended-restart state file $StateFile can't be read ($($_.Exception.Message)); counting each seat as restarted when the file was last written, so no unattended restart happens until an hour after that; the next restart then replaces the file."
+        return $null
+    }
+}
+
+# When a seat was last restarted unattended, from the state file, as UTC, or $null. A file that can't be
+# read counts as a restart when the file was last written: the one-restart-an-hour limit (#984) is kept, not reset,
+# and it ends an hour later, when the restart's write replaces the file (#1289).
+function Get-StateFileTime([string] $StateFile) {
+    try { return (Get-Item -LiteralPath $StateFile -ErrorAction Stop).LastWriteTimeUtc } catch { return [datetime]::UtcNow }
+}
+
+function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
+    $state = Read-UnattendedState $StateFile
+    if ($null -eq $state) { return Get-StateFileTime $StateFile }
+    $v = $state[$Seat]
+    if (-not $v) { return $null }
+    try { return ([datetime]$v).ToUniversalTime() } catch {
+        Write-Warning "start-fleet: $Seat's time in $StateFile isn't a date ('$v'); counting it as a restart when the file was last written."
+        return Get-StateFileTime $StateFile
+    }
+}
+
+# Closes a window and everything in it with taskkill /T. Under Windows PowerShell 5.1 a native command's
+# stderr (2>&1) is an error under Stop, so a window that's already closed would end -Restart half-way (#1289):
+# the call runs under Continue, its output isn't read (it's localised) and its exit code doesn't matter. The
+# caller checks the claude process itself.
+function Stop-WindowTree([int] $ProcessId, [string] $Taskkill = 'taskkill.exe') {
+    $ErrorActionPreference = 'Continue'
+    $null = & $Taskkill /PID $ProcessId /T /F 2>&1
+}
+
+# The repository's top folder from the current folder, or $null outside one. `2>$null` under Stop is an
+# error in 5.1, so the friendly "run this from inside the repository" never showed (#1289).
+function Get-RepoTopLevel {
+    $ErrorActionPreference = 'Continue'
+    $top = & git rev-parse --show-toplevel 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $top) { return $null }
+    return "$top"
+}
+
+# The GitHub login gh is signed in as, or $null (same 5.1 reason as Get-RepoTopLevel).
+function Get-GhLogin([string] $Gh = 'gh') {
+    $ErrorActionPreference = 'Continue'
+    $login = & $Gh api user --jq .login 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $login) { return $null }
+    return "$login".Trim()
 }
 
 # The seconds start-fleet watches a started seat (#1074): MAILCRANE_CONNECT_WAIT_SECONDS when it's a
@@ -602,11 +657,29 @@ function Get-SeatMcpConfig([string] $Seat, [string] $ProjectMcp) {
     return ConvertTo-Json -InputObject ([ordered]@{ mcpServers = [ordered]@{ synapse = $copy } }) -Depth 10
 }
 
+# Memory gate (#2013): a seat started with under 4 GB of memory free is killed by the low-memory guard (QA's
+# tunnel and the lead's watchers went down 4 times on 11 Dec). Returns the refusal text, or $null when the
+# start may go ahead: -Force, or no reading. The free memory in MB is -FreeMB, or (tests) the number in
+# MAILCRANE_START_FREE_MB, or what the OS reports.
+$MinStartFreeMB = 4096
+function Get-MemoryRefusal([double] $FreeMB = -1, [bool] $ForceStart = $false) {
+    if ($ForceStart) { return $null }
+    if ($FreeMB -lt 0 -and $env:MAILCRANE_START_FREE_MB) { $FreeMB = [double]$env:MAILCRANE_START_FREE_MB }
+    if ($FreeMB -lt 0) {
+        # Available memory (free plus the standby cache Windows reclaims at once, as heavy.ps1 counts it, #763);
+        # a reading of 0 or none is unknown, never a refusal (#1636).
+        try { $FreeMB = [double](Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes } catch { return $null }
+        if ($FreeMB -le 0) { return $null }
+    }
+    if ($FreeMB -ge $MinStartFreeMB) { return $null }
+    return ('only {0:n0} MB of memory free, under {1:n0} MB: a seat started now is likely to be killed. Free memory (stop idle Gradle daemons, close apps) or add -Force.' -f $FreeMB, $MinStartFreeMB)
+}
+
 if ($env:START_FLEET_LIB -eq '1') { return }
 
 # --- Checks ------------------------------------------------------------------
 
-$root = (& git rev-parse --show-toplevel 2>$null)
+$root = Get-RepoTopLevel
 if (-not $root) { Stop-Fleet 'run this from inside the mailcrane repository.' }
 $root = $root -replace '/', '\'
 $common = (& git -C $root rev-parse --path-format=absolute --git-common-dir) -replace '/', '\'
@@ -622,6 +695,10 @@ if ($Seats.Count -eq 0) { Stop-Fleet "no seats given. Seats: $($roles.Keys -join
 foreach ($s in $Seats) {
     if (-not $roles.ContainsKey($s)) { Stop-Fleet "unknown seat '$s'. Seats: $($roles.Keys -join ', ')." }
 }
+
+# Not for -Restart: bringing a dead seat back must work when memory is short (it can't pass -Force unattended).
+$memoryRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
+if ($memoryRefusal) { Stop-Fleet $memoryRefusal }
 
 $wiring = @('.mcp.json', '.synapse\config.json', '.claude\settings.local.json')
 foreach ($f in $wiring) {
@@ -698,7 +775,7 @@ foreach ($tool in @('claude', 'gh', 'git')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Stop-Fleet "'$tool' is not on PATH." }
 }
 
-$login = (& gh api user --jq .login 2>$null)
+$login = Get-GhLogin
 if (-not $login) { Stop-Fleet "gh isn't signed in. Run 'gh auth login' first." }
 Write-Host "Fleet will act on GitHub as $login."
 
@@ -909,7 +986,7 @@ if ($restartWindow) {
         if ($again.At -and $again.At -gt $firstWake) { Stop-Fleet "mailbot.$Restart pushed meanwhile ($($again.What) on #$($again.Pr) at $($again.At.ToString('HH:mm')) UTC); nothing was closed." }
     }
     if (@(Get-HeavyHolder | Where-Object { $_ -in @($Restart, "mailbot.$Restart") }).Count -gt 0) { Stop-Fleet "mailbot.$Restart took the heavy-job mutex meanwhile; nothing was closed." }
-    & taskkill.exe /PID $restartWindow.window /T /F 2>&1 | Out-Null
+    Stop-WindowTree $restartWindow.window
     $deadline = (Get-Date).AddSeconds(15)
     while ((Get-Process -Id $restartWindow.claude -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     if (Get-Process -Id $restartWindow.claude -ErrorAction SilentlyContinue) { Stop-Fleet "mailbot.$Restart's claude process (pid $($restartWindow.claude)) didn't stop; nothing was started." }
@@ -919,7 +996,7 @@ if ($restartWindow) {
 foreach ($w in $leftover) {
     # The crashed seat's window stays open (-NoExit) with its title: closed, so there aren't two
     # mailbot.<seat> windows and nobody closes the live one by mistake.
-    & taskkill.exe /PID $w /T /F 2>&1 | Out-Null
+    Stop-WindowTree $w
     Write-Host "  closed mailbot.$Restart's leftover window (PowerShell pid $w)"
 }
 
@@ -936,6 +1013,9 @@ foreach ($try in 1, 2) {
 
 try {
 foreach ($seat in $Seats) {
+    # Memory again before each seat, not once for the whole start: each seat costs about 0.6 GB (#2013).
+    $seatRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
+    if ($seatRefusal) { Stop-Fleet "before mailbot.${seat}: $seatRefusal" }
     $dir = if ($seat -eq 'lead') { $root } else { Initialize-Worktree $seat }
     $target = Join-Path $root ".worktrees\target-$seat"
     # Per seat, every start (#1098 B; #984 for the synapse pre-approval): the maintainer's own settings
@@ -966,9 +1046,12 @@ foreach ($sub in (Get-SubAgentWorktrees $Seats $Restart)) {
 
 if ($isUnattended) {
     # One unattended restart an hour per seat (#984).
-    $state = @{}
-    if (Test-Path -LiteralPath $unattendedState) {
-        try { (Get-Content -Raw -LiteralPath $unattendedState | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $state[$_.Name] = $_.Value } } catch { }
+    # An unreadable file was warned about by Read-UnattendedState, and by the check before the restart (#1289).
+    $state = Read-UnattendedState $unattendedState
+    if ($null -eq $state) {
+        # The other seats' times can't be kept; the unreadable file is set aside, not lost.
+        $state = @{}
+        try { Copy-Item -LiteralPath $unattendedState -Destination "$unattendedState.corrupt" -Force } catch { }
     }
     $state[$Restart] = [datetime]::UtcNow.ToString('o')
     # Written before the watch below, so a run stopped during it still counts against the hour.

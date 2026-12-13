@@ -265,6 +265,7 @@ async fn push(imap: &FakeImap, store: &Store, account: AccountId, now: i64) {
         account,
         now,
         SyncConfig::default(),
+        &crate::outbox::Forgetful,
     ))
     .await;
     session.logout().await;

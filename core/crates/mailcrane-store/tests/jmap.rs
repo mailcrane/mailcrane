@@ -409,7 +409,9 @@ fn migration_0050_clears_the_synced_mark_of_jmap_folders_only() -> R {
     {
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE accounts DROP COLUMN read_receipts;
+            "DROP INDEX idx_messages_text_state;
+             ALTER TABLE messages DROP COLUMN text_state;
+             ALTER TABLE accounts DROP COLUMN read_receipts;
              ALTER TABLE drafts DROP COLUMN request_read_receipt;
              ALTER TABLE outbox DROP COLUMN request_read_receipt;
              ALTER TABLE outbox DROP COLUMN receipt;

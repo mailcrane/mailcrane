@@ -22,7 +22,7 @@ Order of work:
    and run one after another. An emulator with "fallback": true joins the default run only when it is already
    reachable; with -Emulator, exactly the named ones are used. -Emulator limits the run to the named ones.
 3. For each PR: its head SHA (gh pr view), its APK (<ApkDir>/<sha>.apk, or the android-debug-apk artifact
-   of that commit's CI run, downloaded once), then `adb install -r`.
+   of the newest successful CI run of that commit that has one, downloaded once), then `adb install -r`.
 4. The files the PR changes (gh pr diff --name-only) go through android/maestro/screens.json: each
    "paths" rule whose glob matches adds its screens and flows. With no match, the PR only gets the
    "inbox" screen as a smoke test.
@@ -56,17 +56,29 @@ Where head APKs are found and downloaded to. Default: qa-artifacts/apk.
 .PARAMETER KeepRunning
 Don't kill the emulators at the end. Only for a person debugging; the fleet never uses it (rule 12).
 
+.PARAMETER LatestMain
+Instead of a batch: download main's newest debug APK to <ApkDir>/<sha>.apk and print its path, for the
+phone or an emulator (`adb install -r <path>`). It takes the newest successful push run of ci.yml on
+main that has the android-debug-apk artifact: a push that changes only docs or fleet files builds no APK
+(#2054), so the newest run often has none. No emulator is touched. With -DryRun it only names the run.
+
 .EXAMPLE
 scripts/fleet/qa-batch.ps1 -Pr 1101 -DryRun
 Prints what it would do for #1101, in order, and runs nothing.
+
+.EXAMPLE
+scripts/fleet/qa-batch.ps1 -LatestMain
+Downloads main's newest debug APK and prints its path.
 
 .NOTES
 For the tests: QA_BATCH_ADB, QA_BATCH_MAESTRO, QA_BATCH_GH and QA_BATCH_EMULATOR swap adb, maestro, gh
 and the emulator binary for fake scripts; QA_BATCH_ROOT moves qa-artifacts; QA_BATCH_MAP moves
 screens.json.
 #>
+[CmdletBinding(DefaultParameterSetName = 'Batch')]
 param(
-    [Parameter(Mandatory)] [string[]] $Pr,
+    [Parameter(Mandatory, ParameterSetName = 'Batch')] [string[]] $Pr,
+    [Parameter(Mandatory, ParameterSetName = 'Main')] [switch] $LatestMain,
     [string[]] $Emulator,
     [string] $Config,
     [string] $ApkDir,
@@ -107,6 +119,61 @@ function Invoke-GhLines([string[]] $GhArgs) {
     $r = Invoke-Native $ghExe $GhArgs
     if ($r.Code -ne 0) { return $null }
     return @($r.Out -split "`n")
+}
+
+# The first of these CI runs (newest first) that still has the android-debug-apk artifact, or $null. A run
+# can pass without one: a push of only docs or fleet files skips android-apk (#2054). The jq filter has no
+# double quotes: Windows PowerShell 5.1 passes them to a native program unescaped.
+function Find-ApkRun([string[]] $RunIds) {
+    foreach ($id in @($RunIds | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^\d+$' })) {
+        $names = Invoke-GhLines @('api', "repos/$Repo/actions/runs/$id/artifacts", '--jq', '.artifacts[] | select(.expired | not) | .name')
+        # A failed call is not "no APK": moving on would quietly hand back an older build.
+        if ($null -eq $names) { Exit-Refused "can't list run $id's artifacts (gh failed), so not falling back to an older run." }
+        if (@($names | Where-Object { "$_".Trim() -eq 'android-debug-apk' }).Count -gt 0) { return $id }
+    }
+    return $null
+}
+
+# Downloads run $RunId's debug APK to <ApkDir>/<sha>.apk; its path, or $null.
+function Save-RunApk([string] $RunId, [string] $Sha) {
+    $path = Join-Path $ApkDir "$Sha.apk"
+    $tmp = Join-Path $ApkDir "dl-$Sha"
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        Invoke-GhLines @('run', 'download', $RunId, '--repo', $Repo, '-n', 'android-debug-apk', '-D', $tmp) | Out-Null
+        $apk = Get-ChildItem -LiteralPath $tmp -Filter *.apk -Recurse | Select-Object -First 1
+        if (-not $apk) { return $null }
+        Move-Item -LiteralPath $apk.FullName -Destination $path -Force
+        return $path
+    }
+    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# -LatestMain: main's newest debug APK, from the newest successful push run that has one (#2054).
+if ($LatestMain) {
+    $rows = Invoke-GhLines @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--branch', 'main', '--event', 'push',
+        '--status', 'success', '--limit', '20', '--json', 'databaseId,headSha')
+    $runs = $null
+    # Windows PowerShell's ConvertFrom-Json emits a JSON list as one object: the ForEach-Object unrolls it.
+    if ($null -ne $rows) { try { $runs = @((($rows -join "`n") | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { $runs = $null } }
+    if ($null -eq $runs) { Exit-Refused "can't read main's CI runs." }
+    $shas = @{}
+    $ids = foreach ($run in $runs) {
+        if ("$($run.databaseId)" -match '^\d+$' -and "$($run.headSha)" -match '^[0-9a-f]{40}$') { $shas["$($run.databaseId)"] = "$($run.headSha)"; "$($run.databaseId)" }
+    }
+    $runId = Find-ApkRun @($ids)
+    if (-not $runId) { Exit-Refused "none of main's newest $(@($ids).Count) successful push runs has an android-debug-apk artifact." }
+    $sha = $shas[$runId]
+    $skipped = [array]::IndexOf(@($ids), $runId)
+    $note = if ($skipped -gt 0) { "; skipped $skipped newer run(s) without one" } else { '' }
+    if ($DryRun) { Write-Output "qa-batch: main's newest APK is in run $runId ($($sha.Substring(0, 7))$note); dry run, not downloaded"; exit 0 }
+    New-Item -ItemType Directory -Force $ApkDir | Out-Null
+    $path = Join-Path $ApkDir "$sha.apk"
+    if (-not (Test-Path -LiteralPath $path)) { $path = Save-RunApk $runId $sha }
+    if (-not $path) { Exit-Refused "run $runId's android-debug-apk couldn't be downloaded." }
+    Write-Output "qa-batch: main's newest APK, run $runId ($($sha.Substring(0, 7))$note):"
+    Write-Output $path
+    exit 0
 }
 
 # A glob with ** (any depth) and * (inside one folder) as a regex.
@@ -184,18 +251,11 @@ function Get-Plan([int] $Number) {
 function Get-Apk([string] $Sha) {
     $path = Join-Path $ApkDir "$Sha.apk"
     if (Test-Path -LiteralPath $path) { return $path }
-    $runId = "$(Invoke-GhLines @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--commit', $Sha, '--status', 'success', '--json', 'databaseId', '--jq', '.[0].databaseId'))".Trim()
+    # The newest successful run of the commit that has the APK, not simply the newest (#2054).
+    $ids = Invoke-GhLines @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--commit', $Sha, '--status', 'success', '--limit', '10', '--json', 'databaseId', '--jq', '.[].databaseId')
+    $runId = Find-ApkRun @($ids)
     if (-not $runId) { return $null }
-    $tmp = Join-Path $ApkDir "dl-$Sha"
-    New-Item -ItemType Directory -Force $tmp | Out-Null
-    try {
-        Invoke-GhLines @('run', 'download', $runId, '--repo', $Repo, '-n', 'android-debug-apk', '-D', $tmp) | Out-Null
-        $apk = Get-ChildItem -LiteralPath $tmp -Filter *.apk -Recurse | Select-Object -First 1
-        if (-not $apk) { return $null }
-        Move-Item -LiteralPath $apk.FullName -Destination $path -Force
-        return $path
-    }
-    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    return Save-RunApk $runId $Sha
 }
 
 if ($DryRun) {

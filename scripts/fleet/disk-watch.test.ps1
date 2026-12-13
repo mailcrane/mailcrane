@@ -43,6 +43,13 @@ if ((Test-Path -LiteralPath '$heavyMode') -and (Get-Content -Raw -LiteralPath '$
     'disk-sweep: a build may be writing: java (1234). Run again when it has finished.'
     exit 1
 }
+if ((Test-Path -LiteralPath '$heavyMode') -and (Get-Content -Raw -LiteralPath '$heavyMode').Trim() -eq 'utf8') {
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding `$false
+    'disk-sweep: started 2026-12-11T10:00:00Z'
+    'disk-sweep: free before 12.5 GB'
+    "kept: branch-`$([char]0xE9)"
+    exit 0
+}
 if ((Test-Path -LiteralPath '$heavyMode') -and (Get-Content -Raw -LiteralPath '$heavyMode').Trim() -eq 'report') {
     'disk-sweep: Deleted (keeping the 8 newest of each, and anything under 24 h):'
     '  cargo build/                4.5 GB  (12 items)'
@@ -140,6 +147,35 @@ try {
     Check ($rows.Count -eq 1 -and $rows[0].exit -eq 'lost' -and $rows[0].reason -eq 'the sweep process ended without a result' -and $rows[0].started -eq '2026-11-29T00:00:00Z' -and $rows[0].trigger -eq 'auto' -and $rows[0].freeBeforeGB -eq '21.0' -and $rows[0].freeAfterGB -eq '45.0') "a lost sweep gets a 'lost' row: $(($rows | ConvertTo-Json -Compress))"
     $r = Invoke-Watch 45 $sLost
     Check (@(Import-Csv -LiteralPath "$sLost.csv").Count -eq 1) 'a lost sweep is logged once'
+
+    # (#1968) The sweep saves its result between the lost check's first read and its write: no 'lost' row.
+    $sRace = Join-Path $dir 'race.json'
+    Set-Content -LiteralPath $sRace -Encoding utf8 -Value ('{"pid":' + $dead.Id + ',"startTicks":1,"started":"2026-11-29T00:00:00Z","freeBeforeGB":"21.0","lastExit":""}')
+    $hook = Join-Path $dir 'race-hook.ps1'
+    Set-Content -LiteralPath $hook -Encoding utf8 -Value ('Set-Content -LiteralPath ''' + $sRace + ''' -Encoding utf8 -Value ''{"pid":' + $dead.Id + ',"startTicks":1,"started":"2026-11-29T00:00:00Z","lastExit":0}''')
+    $env:DISK_WATCH_TEST_AFTER_FIRST_READ = $hook
+    try { $r = Invoke-Watch 45 $sRace } finally { Remove-Item Env:DISK_WATCH_TEST_AFTER_FIRST_READ -ErrorAction SilentlyContinue }
+    $j = Read-Json $sRace
+    Check (-not (Test-Path -LiteralPath "$sRace.csv") -and "$($j.lastExit)" -eq '0') "no false 'lost' row when the result lands between the reads; lastExit stays 0 (got '$($j.lastExit)'): $($r.Out)"
+
+    # (#1968 review) A different run took over the state (another pid, still running): no 'lost' row, its state kept.
+    $sOther = Join-Path $dir 'other.json'
+    Set-Content -LiteralPath $sOther -Encoding utf8 -Value ('{"pid":' + $dead.Id + ',"startTicks":1,"started":"2026-11-29T00:00:00Z","freeBeforeGB":"21.0","lastExit":""}')
+    $hook2 = Join-Path $dir 'other-hook.ps1'
+    Set-Content -LiteralPath $hook2 -Encoding utf8 -Value ('Set-Content -LiteralPath ''' + $sOther + ''' -Encoding utf8 -Value ''{"pid":' + $PID + ',"started":"2026-12-13T00:00:00Z"}''')
+    $env:DISK_WATCH_TEST_AFTER_FIRST_READ = $hook2
+    try { $r = Invoke-Watch 45 $sOther } finally { Remove-Item Env:DISK_WATCH_TEST_AFTER_FIRST_READ -ErrorAction SilentlyContinue }
+    $j = Read-Json $sOther
+    Check (-not (Test-Path -LiteralPath "$sOther.csv") -and "$($j.pid)" -eq "$PID" -and "$($j.lastExit)" -eq '') "a state taken over by another pid gets no 'lost' row and is left as it is (got pid '$($j.pid)', lastExit '$($j.lastExit)'): $($r.Out)"
+
+    # (#1968) The sweep's own start and free space, and UTF-8 output, reach the row.
+    'utf8' | Set-Content -LiteralPath $heavyMode
+    $sUtf = Join-Path $dir 'utf8.json'
+    $r = Invoke-Watch 20 $sUtf @('-RunSweep')
+    $rows = @(Import-Csv -LiteralPath "$sUtf.csv" -Encoding UTF8)
+    Check ($rows.Count -eq 1 -and $rows[0].started -eq '2026-12-11T10:00:00Z' -and $rows[0].freeBeforeGB -eq '12.5') "the sweep's own started and free-before reach the row: $(($rows | ConvertTo-Json -Compress))"
+    Check ($rows.Count -eq 1 -and $rows[0].reason -ceq "kept: branch-$([char]0xE9)") "a non-ASCII reason is read as UTF-8: [$($rows[0].reason)]"
+    Remove-Item -LiteralPath $heavyMode
 
     $reused = Join-Path $dir 'reused.json'
     Set-Content -LiteralPath $reused -Encoding utf8 -Value ('{"pid":' + $PID + ',"startTicks":1,"started":"2026-11-29T00:00:00Z"}')

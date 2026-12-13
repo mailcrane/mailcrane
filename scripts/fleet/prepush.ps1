@@ -43,7 +43,17 @@ Set-Location $root
 
 # The branch's changes against the base, plus anything not committed yet:
 # changed files and new files git doesn't track yet (#596).
-$changed = @(git diff --name-only --diff-filter=ACMR "$Base...HEAD") + @(git diff --name-only --diff-filter=ACMR HEAD) +
+# An empty list from a failed diff would pass the push unchecked, so a missing merge base stops it (#1289). Under
+# Stop, Windows PowerShell 5.1 turns git's stderr into an error, so the diff runs under Continue.
+$ErrorActionPreference = 'Continue'
+$sinceBase = @(git diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null)
+$diffCode = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($diffCode -ne 0) {
+    Write-Host "prepush: no merge base with $Base; fetch it (git fetch origin main) and run again"
+    exit 2
+}
+$changed = $sinceBase + @(git diff --name-only --diff-filter=ACMR HEAD) +
     @(git ls-files --others --exclude-standard) |
     Where-Object { $_ } | Sort-Object -Unique
 $kotlin = @($changed | Where-Object { $_ -match '^android/.*\.kts?$' -and $_ -notmatch '/build/' })
@@ -64,7 +74,8 @@ if ($kotlin.Count -gt 0) {
         Invoke-WebRequest -UseBasicParsing -Uri $KtlintUrl -OutFile $part
         if ((Get-Sha256 $part) -ne $KtlintSha256) {
             Remove-Item -Force $part
-            Write-Error "prepush: the downloaded ktlint doesn't match its pinned SHA-256; not running it."
+            # Not Write-Error: under Stop it throws and the exit after it never runs (#1289).
+            [Console]::Error.WriteLine("prepush: the downloaded ktlint doesn't match its pinned SHA-256; not running it.")
             exit 2
         }
         Move-Item -Force $part $jar
@@ -114,6 +125,23 @@ if ($workflow.Count -gt 0) {
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 
+# A fleet test the branch adds needs its entry in test-times.json, and the shard plan must fit CI's limit (#2092): CI's
+# fleet job fails otherwise. Only the plan runs, no test. -Shards is the one ci.yml gives run-fleet-tests.ps1 (4 if it
+# can't be read).
+$fleetTests = @($changed | Where-Object { $_ -match '^scripts/fleet/([^/]+\.test|test-[^/]+)\.ps1$' -or $_ -eq 'scripts/fleet/test-times.json' })
+if ($fleetTests.Count -gt 0) {
+    $shards = 4
+    $ciYml = Join-Path $root '.github/workflows/ci.yml'
+    if (Test-Path -LiteralPath $ciYml) {
+        $m = [regex]::Match((Get-Content -Raw -LiteralPath $ciYml), 'run-fleet-tests\.ps1[^\r\n]*-Shards (\d+)')
+        if ($m.Success) { $shards = [int]$m.Groups[1].Value }
+    }
+    $newTests = @($fleetTests | Where-Object { $_ -like '*.ps1' } | ForEach-Object { Split-Path -Leaf $_ })
+    # An empty -Files value would be dropped by PowerShell 5.1 on the way to the child, so pass it only when set.
+    $filesArg = @(); if ($newTests.Count -gt 0) { $filesArg = @('-Files', ($newTests -join ',')) }
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-fleet-tests.ps1') -CheckTimes -Dir (Join-Path $root 'scripts/fleet') -Shards $shards @filesArg
+    if ($LASTEXITCODE -ne 0) { $failed = $true }
+}
 if ($kotlin.Count -eq 0 -and $rust.Count -eq 0) {
     Write-Host "prepush: no Kotlin or Rust changes against $Base"
 }

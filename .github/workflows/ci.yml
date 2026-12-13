@@ -6,7 +6,7 @@
 #   changes       which of the jobs below this change needs (#530), and the
 #                 changelog fragments' names and types (scripts/release_notes.py)
 #   lint          design, fmt, clippy and xtask's lints, cargo deny
-#   test          the core's tests
+#   test          the core's tests, in three parallel shards (#2045)
 #   android-lint  ktlint, then Android lint
 #   android-test  the app's unit tests
 #   android-apk   the debug build and its checks; uploads the debug APK
@@ -43,7 +43,9 @@
 #
 # A push to main that came through the merge queue builds only android-apk
 # (with its release step): the queue already ran everything else on that exact
-# commit (#752). Push runs on main are never cancelled, so every merge gets an APK.
+# commit (#752). Push runs on main are never cancelled, so every merge that
+# changes app code gets an APK; one that changes only docs or fleet files builds
+# none (#2054), and QA takes the newest main run that has one.
 #
 # The five Linux jobs together are `cargo xtask ci --strict`, split with
 # `--only` so they run side by side (#604): together they run every step (on a pull
@@ -51,12 +53,18 @@
 # A job that fails cancels the rest of the run, so ci-ok fails within minutes
 # instead of waiting for the slowest job.
 #
-# What `changes` picks, from the files a pull request or merge group changes
-# (renames count as both paths); #729 measured fleet-only PRs running every job:
-#   docs only (docs/**, website/**, *.md at the top level)
+# What `changes` picks, from the files a pull request, merge group or push to
+# main changes (renames count as both paths); #729 measured fleet-only PRs
+# running every job, #2054 fleet-only pushes to main:
+#   docs only (docs/**, website/**, *.md at the top level, but see the fleet-read files below)
 #            every job is skipped; ci-ok still runs and passes
 #   fleet (scripts/fleet/**, .claude/**, the PR and issue templates)
 #            lint, and fleet when scripts/fleet changed
+#   files a fleet test reads (#1990): docs/fleet.md, .claude/**, every .github/workflows/**
+#            file, AGENTS.md, CONTRIBUTING.md, README.md, android/maestro/**, a file deleted or
+#            renamed under android/app/src/main, and any other docs/** (changelog fragments too)
+#            or scripts/** .md/.ps1/.sh/.yml file that links to fleet.md#<anchor> also run
+#            fleet; other docs don't
 #   android/**   lint, test, android-lint, android-test, android-apk
 #   .github/workflows/ci.yml, .github/actions/**   every job, and actionlint
 #   another .github/workflows/** file, .github/actionlint.yaml
@@ -67,8 +75,14 @@
 # `windows` decides both Windows jobs (windows-lint and windows).
 # It fails closed: windows is skipped only when every changed file is docs,
 # fleet or android/**, and android-apk only when every file is docs or fleet.
-# Every push to main and every hand-started run checks everything, so what a
-# class leaves out (an APK build after a fixtures change) still runs there.
+# Every hand-started run and the daily scheduled run (below) check everything,
+# so what a class leaves out (a Windows build after an android/** change) still
+# runs there. A push to main compares against the previous main tip (`before`),
+# never HEAD^1, so a push of several commits counts them all. It checks
+# everything when `before` is unusable (all zeros, missing, unfetchable, or a
+# force-push) or has no successful CI push run (it failed, was cancelled or is
+# still running), so a commit whose run failed is never skipped by a later
+# docs or fleet push (#2054).
 # docs/dev-mail.md counts as code: an xtask test reads it. The Linux jobs
 # always run together: checks cross the tree (strings, licences, the release
 # guard, the core's Android-only code, the OAuth redirect), so no finer split
@@ -94,15 +108,23 @@ on:
   # Ready for GitHub's merge queue; does nothing until it is turned on.
   merge_group:
   workflow_dispatch:
+  # Every job, once a day (#2054): a docs or fleet push skips the app jobs, and nightly.yml
+  # covers only Linux and the release build, so this keeps Windows and the rest checked.
+  schedule:
+    - cron: "23 3 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   # The event too, so a hand-started run doesn't cancel main's push run.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # A push to main gets a group of its own (its SHA): in a shared group a
+  # pending run is dropped when a newer push arrives, and since each push run
+  # checks only its own commits (`before`..HEAD, #2054), the dropped merge
+  # would never be checked or get its APK.
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
   # A push to main is never cancelled, so every merge gets its APK (#752);
-  # after a queued merge that run builds only android-apk.
+  # after a queued merge that run builds only android-apk, or nothing.
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -113,7 +135,8 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The API steps can be slow on a busy runner (#1465).
+    timeout-minutes: 10
     permissions:
       contents: read
       # On a push to main: whether the merge queue's CI already passed on this
@@ -176,6 +199,9 @@ jobs:
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          # A push's previous tip of main, and whether it was forced (#2054). GitHub sets both.
+          BEFORE: ${{ github.event.before }}
+          FORCED: ${{ github.event.forced }}
         run: |
           set -eu
           : > "$RUNNER_TEMP/changed.txt"
@@ -187,15 +213,37 @@ jobs:
               git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE"
               base="$MERGE_GROUP_BASE"
               ;;
+            # A push to main (#2054): everything since the previous tip, not HEAD^1, so a push of
+            # several commits counts them all. Without a usable previous tip, everything runs.
+            push)
+              if [ "${FORCED:-}" = true ]; then
+                echo "push: a force-push, so checking everything"
+              elif ! [[ "${BEFORE:-}" =~ ^[0-9a-f]{40}$ ]] || [[ "$BEFORE" =~ ^0+$ ]]; then
+                echo "push: no previous commit (before='${BEFORE:-}'), so checking everything"
+              elif git fetch --no-tags --depth=1 origin "$BEFORE"; then
+                # Only a previous tip whose CI run passed is a trusted base: a failed, cancelled or
+                # still running one (or a lookup that fails) means its changes weren't fully checked.
+                passed="$(gh api "repos/$REPO/actions/runs?event=push&branch=main&head_sha=$BEFORE&status=success" \
+                  --jq '[.workflow_runs[] | select(.name == "CI")] | length' || echo 0)"
+                if [ "${passed:-0}" -gt 0 ]; then
+                  base="$BEFORE"
+                else
+                  echo "push: the previous commit $BEFORE has no successful CI run, so checking everything"
+                fi
+              else
+                echo "push: the previous commit $BEFORE can't be fetched, so checking everything"
+              fi
+              ;;
           esac
-          # Pushes to main and hand-started runs check everything.
+          # Hand-started runs, and a push without a usable previous commit, check everything.
           lint=true
           linux=true
           apk=true
           windows=true
           fleet=true
           # Only for a change to a workflow file (#1201): a push to main or a hand-started run doesn't
-          # lint, so a new actionlint or runner shellcheck can never stop main's APK build.
+          # lint (reset for a push below), so a new actionlint or runner shellcheck can never stop
+          # main's APK build.
           actionlint=false
           if [ -n "$base" ]; then
             # --no-renames: a move out of android/ lists its old path too.
@@ -208,11 +256,31 @@ jobs:
             fleet_scripts=false
             workflows=false
             other=false
+            # Files a fleet test reads without being under scripts/fleet (#1990): fleet-sections.test.ps1
+            # reads docs, .claude and scripts and checks their fleet.md# links, board-sync-triggers.test.ps1
+            # reads board-sync.yml, qa-batch.test.ps1 reads android/maestro/screens.json.
+            # scripts/fleet/ci-fleet-paths.test.ps1 keeps this list honest.
+            fleet_reads=false
+            # Does the file, as it is at HEAD, link to a fleet.md anchor? A file deleted or renamed
+            # away isn't at HEAD, has no links left to check, and must not fail the step.
+            links_fleet() { git show "HEAD:$1" 2>/dev/null | grep -q 'fleet\.md#' || return 1; }
             while IFS= read -r f; do
               case "$f" in
                 "") ;;
-                docs/dev-mail.md) other=true ;;
-                docs/* | website/*) ;;
+                docs/dev-mail.md) other=true; if links_fleet "$f"; then fleet_reads=true; fi ;;
+                docs/fleet.md) fleet_reads=true ;;
+                # Other docs, changelog fragments too (fleet-sections.test.ps1 reads every .md under
+                # docs), run the fleet tests only when they link to fleet.md#<anchor> (#1990).
+                docs/*) if links_fleet "$f"; then fleet_reads=true; fi ;;
+                website/*) ;;
+                # qa-batch.test.ps1 reads screens.json and each flow file it names.
+                android/maestro/*) android=true; fleet_reads=true ;;
+                # It also lists the tracked files here (git ls-files) to check screens.json's path
+                # rules: a file deleted or renamed away (not at HEAD) can break a rule.
+                android/app/src/main/*)
+                  android=true
+                  if ! git cat-file -e "HEAD:$f" 2>/dev/null; then fleet_reads=true; fi
+                  ;;
                 android/*) android=true ;;
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
@@ -220,17 +288,23 @@ jobs:
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
                 # actionlint's configuration, fleet work like the workflows it reads (#1201).
                 .github/actionlint.yaml) fleet_files=true; actionlint=true ;;
-                .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
+                .claude/*) fleet_files=true; fleet_reads=true ;;
+                .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
                 # Only ci.yml and its actions mean every job (#1031): another workflow file is
                 # fleet work, linted here and checked by zizmor in security.yml.
                 .github/workflows/ci.yml) workflows=true; other=true; actionlint=true ;;
                 .github/actions/*) workflows=true; other=true; actionlint=true ;;
-                .github/workflows/*) fleet_files=true; actionlint=true ;;
+                .github/workflows/*) fleet_files=true; actionlint=true; fleet_reads=true ;;
                 # CI's own helper scripts; their tests run in lint. pr_checks.py's
                 # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
                 scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
                 scripts/*.py) fleet_files=true ;;
+                scripts/*.md | scripts/*.ps1 | scripts/*.sh | scripts/*.yml)
+                  other=true
+                  if links_fleet "$f"; then fleet_reads=true; fi
+                  ;;
                 */*) other=true ;;
+                AGENTS.md | CONTRIBUTING.md | README.md) fleet_reads=true ;;
                 *.md) ;;
                 *) other=true ;;
               esac
@@ -239,9 +313,10 @@ jobs:
             if [ "$android" = true ] || [ "$core" = true ] || [ "$other" = true ]; then
               code=true
             fi
-            # Pull requests and merge groups alike (#729): the queue builds
-            # several entries at once, each a full run. Pushes to main check
-            # everything, so anything a class leaves out still runs there.
+            # Pull requests, merge groups and pushes to main alike (#729, #2054):
+            # the queue builds several entries at once, each a full run.
+            # Hand-started runs and the daily scheduled run check everything, so anything a
+            # class leaves out still runs there.
             # Fails closed: a job is skipped only when every changed file is in
             # a class known not to need it; any other path (a new top-level file,
             # .cargo, .github/actions) runs it.
@@ -253,24 +328,31 @@ jobs:
             # Skipped only for docs, fleet files and android/**.
             windows=false
             if [ "$core" = true ] || [ "$other" = true ]; then windows=true; fi
-            # Its tests cover scripts/fleet (and pr_checks.py's queue gate).
+            # Its tests cover scripts/fleet (and pr_checks.py's queue gate), and read the files
+            # fleet_reads names above.
             fleet="$fleet_scripts"
-            if [ "$workflows" = true ]; then fleet=true; fi
+            if [ "$workflows" = true ] || [ "$fleet_reads" = true ]; then fleet=true; fi
           fi
           # A push to main that came through the merge queue (#752): the queue ran
           # the full CI on this exact commit (main moves to the group's commit),
-          # so only the APK is built, for QA and debug-latest. Any other push to
-          # main, one that didn't come through the queue, runs everything.
+          # so only the APK is built, for QA and debug-latest, and only when the
+          # push changed app code (#2054): a docs or fleet push builds nothing.
+          # Any other push to main, one that didn't come through the queue, runs
+          # what its files need, as above.
           if [ "$EVENT" = push ]; then
+            actionlint=false
             queued="$(gh api "repos/$REPO/actions/runs?event=merge_group&head_sha=$SHA&status=success" \
               --jq '[.workflow_runs[] | select(.name == "CI")] | length' || echo 0)"
             if [ "${queued:-0}" -gt 0 ]; then
-              echo "this commit passed CI in the merge queue: building the APK only"
+              if [ "$apk" = true ]; then
+                echo "this commit passed CI in the merge queue: building the APK only"
+              else
+                echo "this commit passed CI in the merge queue and changes no app code: building nothing (#2054)"
+              fi
               lint=false
               linux=false
               windows=false
               fleet=false
-              apk=true
             fi
           fi
           echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior actionlint=$actionlint"
@@ -640,9 +722,22 @@ jobs:
       - run: cargo xtask ci --strict --only design,fmt,lint,deny,advisories
 
 
+  # The core's tests, in three parallel shards (#2045); needs.test.result is failure if any
+  # failed, so ci-ok and ready-gate need the job, not shard names. Fail fast, as windows and
+  # unlike fleet: cancel-on-test waits for the whole matrix, so a failed shard cancels its
+  # siblings at once. The job keeps its id, so its cache key is the one main already saved.
+  # One runner took 701 s of a 12 min job and set the PR run's length. Hash partitioning
+  # (nextest's --partition hash:m/3, no list to maintain) puts every test in exactly one shard;
+  # each shard still compiles the test binaries itself, as a shared nextest archive would
+  # serialise before the shards start.
   test:
+    name: test (${{ matrix.shard }}/3)
     needs: changes
     if: needs.changes.outputs.linux == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -657,11 +752,14 @@ jobs:
         with:
           toolchain: "1.100.0"
 
+      # All shards build the same workspace tests, so they share the key; only shard 3 saves it, as
+      # it also builds the doctests and the fixture builds (so its cache covers all), and three
+      # shards saving one key on main would race.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
           key: test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 3 }}
 
       # The test step runs cargo-nextest when it's installed: a process per test, binaries side by
       # side (#1541). The ci profile is in core/.config/nextest.toml. release.yml and nightly.yml's
@@ -672,6 +770,7 @@ jobs:
       - run: cargo xtask ci --strict --only test
         env:
           NEXTEST_PROFILE: ci
+          MAILCRANE_TEST_PARTITION: ${{ matrix.shard }}/3
 
 
   android-lint:
@@ -861,21 +960,22 @@ jobs:
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
   # sleeps, no real build, a test-only mutex) keep them honest (#649, #729).
   # Every scripts/fleet/*.test.ps1 and test-*.ps1 runs, so a new one needs no
-  # change here. Three shards, split by the measured seconds in
+  # change here. Four shards (#2100: three were full at 600 s each, so every new test
+  # failed the plan check; run-fleet-tests.test.ps1 checks that -Shards, the matrix and the job name agree), split by the measured seconds in
   # scripts/fleet/test-times.json (#1351, #2040): two shards dealt by name left one at
   # 771 s of its 780 s deadline, and a merge-queue run cut it off with every test
-  # passing. Each shard takes about 450 s. The 780 s deadline stays as the backstop
+  # passing. Each shard is planned at about 450 s. The 780 s deadline stays as the backstop
   # for a hang. needs.fleet.result is failure if any shard failed, so ci-ok needs
   # the job, not shard names. Not fail-fast: a cancelled shard would hide its own
   # failures (#681).
   fleet:
-    name: fleet (${{ matrix.shard }}/3)
+    name: fleet (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.fleet == 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
@@ -895,7 +995,7 @@ jobs:
         shell: powershell
         env:
           SHARD: ${{ matrix.shard }}
-        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 3
+        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780 -Shard $env:SHARD -Shards 4
 
   # Workflow files are checked before review reads them (#1201): #1193's toLower(), not an
   # expression function, would have stopped qa-gate.yml on every trigger, and a workflow run by a
@@ -1544,6 +1644,40 @@ jobs:
               echo "The body names no issue (Closes #n, Part of #n with what's left, or No issue: <reason>): stays a draft (#1075)."
               exit 0
             fi
+          fi
+          # The body lint (#2091): scripts/fleet/pr-body-lint.ps1 on main, fetched as data with what it
+          # reads (issue-refs.ps1, self-review.pattern), so a PR can't loosen it. A bad body stays a draft
+          # with one comment per distinct problem text (the Self-review line is checked above, so the lint skips it); if the script isn't on main yet (or can't be
+          # fetched), the lint is skipped rather than stranding the PR that adds it.
+          lintdir="$RUNNER_TEMP/pr-body-lint"
+          mkdir -p "$lintdir"
+          fetched=true
+          for name in pr-body-lint.ps1 issue-refs.ps1 self-review.pattern; do
+            gh api "repos/$REPO/contents/scripts/fleet/$name?ref=main" -H 'Accept: application/vnd.github.raw' > "$lintdir/$name" 2> /dev/null || fetched=false
+          done
+          if [ "$fetched" = true ] && command -v pwsh > /dev/null; then
+            lintrc=0
+            lintout=$(cd "$lintdir" && GH_TOKEN="$GH_TOKEN" pwsh -NoProfile -File "$lintdir/pr-body-lint.ps1" -Pr "$PR" -Repo "$REPO" -SelfReviewExempt) || lintrc=$?
+            if [ "$lintrc" -eq 1 ]; then
+              echo "$lintout"
+              echo "The body lint found problems: stays a draft (#2091)."
+              marker="<!-- auto-ready:body-lint $(printf '%s' "$lintout" | sha256sum | cut -c1-12) -->"
+              if ! gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[].body' | grep -F -e "$marker" > /dev/null; then
+                gh pr comment "$PR" --repo "$REPO" --body "$marker
+          Every check but Windows passed, but this draft stays a draft: \`scripts/fleet/pr-body-lint.ps1 -Pr $PR\` found a problem in the body. Fix it (a body edit starts no CI run, so then run \`gh pr ready $PR\` or push):
+
+          \`\`\`
+          $lintout
+          \`\`\`" || echo "Couldn't post the comment."
+              fi
+              exit 0
+            fi
+            if [ "$lintrc" -ne 0 ]; then
+              echo "The body lint failed to run (exit $lintrc): stays a draft (#2091)."
+              exit 0
+            fi
+          else
+            echo "Body lint skipped: not on main yet, or pwsh missing."
           fi
           gh pr ready "$PR" --repo "$REPO"
           echo "Marked #$PR ready: every check but windows passed on $TESTED; ci-ok still gates the merge."

@@ -20,8 +20,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 enum Part {
     /// These bytes, read from the offset.
     Bytes(Vec<u8>, usize),
-    /// This many filler bytes.
-    Fill(usize),
+    /// This many copies of this filler byte.
+    Fill(u8, usize),
 }
 
 /// The server's whole output, then end of stream. What the client writes is
@@ -47,8 +47,13 @@ impl Script {
         self
     }
 
-    fn fill(mut self, len: usize) -> Self {
-        self.parts.push_back(Part::Fill(len));
+    fn fill(self, len: usize) -> Self {
+        self.fill_with(b'x', len)
+    }
+
+    /// `len` copies of `byte`, generated as they are read.
+    fn fill_with(mut self, byte: u8, len: usize) -> Self {
+        self.parts.push_back(Part::Fill(byte, len));
         self
     }
 
@@ -86,7 +91,7 @@ impl Script {
     }
 }
 
-const FILLER: [u8; 8192] = [b'x'; 8192];
+const FILLER_LEN: usize = 8192;
 
 impl AsyncRead for Script {
     fn poll_read(
@@ -104,9 +109,9 @@ impl AsyncRead for Script {
                     *at += n;
                     n
                 }
-                Part::Fill(left) => {
-                    let n = (*left).min(buf.remaining()).min(FILLER.len());
-                    buf.put_slice(FILLER.get(..n).unwrap_or_default());
+                Part::Fill(byte, left) => {
+                    let n = (*left).min(buf.remaining()).min(FILLER_LEN);
+                    buf.put_slice([*byte; FILLER_LEN].get(..n).unwrap_or_default());
                     *left -= n;
                     n
                 }
@@ -254,6 +259,197 @@ async fn many_small_responses_add_up_to_the_budget() {
         session.noop().await,
         Err(ImapError::ResponseTooLarge)
     ));
+}
+
+// ---- #2094: the text an untagged line keeps counts toward the total ----
+
+/// `count` lines of `prefix`, `len` copies of `byte` and `suffix`, then the
+/// tagged OK for the command under test and one for the next.
+fn long_lines(prefix: &str, byte: u8, len: usize, suffix: &str, count: usize) -> Script {
+    let mut script = Script::new();
+    for _ in 0..count {
+        script = script
+            .text(prefix)
+            .fill_with(byte, len)
+            .text(&format!("{suffix}\r\n"));
+    }
+    script.text("A0001 OK done\r\n").text("A0002 OK done\r\n")
+}
+
+/// 2,000 lines of about 65,000 bytes: under both the line cap and the
+/// 128 MiB byte budget, so only the count of what they keep can stop them.
+const LONG_LINES: usize = 2_000;
+const LONG_TEXT: usize = 65_000;
+
+/// The command under test failed with `ResponseTooLarge`, the rest was
+/// read past, and the next command runs. Read-only commands such as
+/// [`search`] keep the session (#1512).
+async fn refused_then_next_runs(mut session: Session, result: Result<(), ImapError>) {
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn many_untagged_no_lines_with_invalid_utf8_are_counted_by_what_they_keep() {
+    // Each `0xFF` is kept as U+FFFD, 3 bytes: about 195,000 bytes a line,
+    // 390 MB in all from 130 MB read, each line counted as 1 item before.
+    let limits = Limits::default();
+    let line = "* NO ".len() + LONG_TEXT + 2;
+    assert!(line <= limits.max_line);
+    assert!(LONG_LINES * line < limits.max_command_bytes);
+    let (mut session, _) = long_lines("* NO ", 0xFF, LONG_TEXT, "", LONG_LINES).session();
+    assert!(matches!(
+        session.noop().await,
+        Err(ImapError::ResponseTooLarge)
+    ));
+    // A read-only command keeps the session.
+    let (mut session, _) = long_lines("* NO ", 0xFF, LONG_TEXT, "", LONG_LINES).session();
+    let result = search(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn many_untagged_ok_lines_with_ascii_text_are_counted_by_what_they_keep() {
+    // Valid text is kept 1:1: 130 MB held, each line counted as 1 item
+    // before.
+    let (mut session, _) = long_lines("* OK ", b'a', LONG_TEXT, "", LONG_LINES).session();
+    let result = search(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn untagged_response_code_arguments_are_counted_by_what_they_keep() {
+    // `[FOO <args>]`: the args are kept lossily too, so 3 bytes for each
+    // `0xFF`. `[ALERT <args>]` is the same code path.
+    for prefix in ["* NO [FOO ", "* OK [ALERT "] {
+        let (mut session, _) = long_lines(prefix, 0xFF, LONG_TEXT, "] x", LONG_LINES).session();
+        let result = search(&mut session).await;
+        refused_then_next_runs(session, result).await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_untagged_names_are_counted_by_what_they_keep() {
+    // `* AAAA..`: an unknown response keeps its name, an atom up to a line
+    // long.
+    let (mut session, _) = long_lines("* ", b'A', LONG_TEXT, "", LONG_LINES).session();
+    let result = search(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn esearch_tags_are_counted_by_what_they_keep() {
+    // Another command's ESEARCH keeps its `(TAG ..)` string, up to a line
+    // long.
+    let (mut session, _) = long_lines(
+        "* ESEARCH (TAG \"",
+        b'a',
+        LONG_TEXT,
+        "\") UID ALL 1",
+        LONG_LINES,
+    )
+    .session();
+    let result = search(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn a_long_invalid_utf8_bye_keeps_nothing() {
+    // `* BYE` ends the command before its text is kept, and the error holds
+    // no text.
+    let limits = Limits::default();
+    let len = limits.max_line - "* BYE ".len() - 2;
+    let (mut session, _) = long_lines("* BYE ", 0xFF, len, "", 1).session();
+    assert!(matches!(session.noop().await, Err(ImapError::ServerBye)));
+}
+
+#[tokio::test]
+async fn real_answers_with_a_few_long_status_lines_fit() {
+    // 1,000 FETCH answers and a handful of long `* OK` lines, as a server
+    // that chats during a sync might send.
+    let mut text = String::new();
+    for uid in 1..=1_000 {
+        text.push_str(&format!(
+            "* {uid} FETCH (UID {uid} FLAGS (\\Seen \\Answered))\r\n"
+        ));
+    }
+    let mut script = Script::new().text(&text);
+    for _ in 0..5 {
+        script = script.text("* OK ").fill(LONG_TEXT).text("\r\n");
+    }
+    let (mut session, _) = script.text("A0001 OK done\r\n").session();
+    session.noop().await.expect("fits");
+}
+
+// ---- #2097: the text a FETCH keeps counts toward the total -------------
+
+/// 60,000,000 bytes: under `max_literal` (64 MiB), and two fit the 128 MiB
+/// byte budget.
+const BIG_LITERAL: usize = 60_000_000;
+
+/// Two FETCH responses, each `* n FETCH (UID n <before>{len}` + `len` copies
+/// of `byte` + `<after>)`, then the tagged OK for the command under test and
+/// one for the next.
+fn two_fetches(before: &str, byte: u8, len: usize, after: &str) -> Script {
+    let limits = Limits::default();
+    assert!(len < limits.max_literal);
+    assert!(2 * (len + 2 * limits.max_line) < limits.max_command_bytes);
+    let mut script = Script::new();
+    for uid in 1..=2 {
+        script = script
+            .text(&format!("* {uid} FETCH (UID {uid} {before}{{{len}}}\r\n"))
+            .fill_with(byte, len)
+            .text(&format!("{after})\r\n"));
+    }
+    script.text("A0001 OK done\r\n").text("A0002 OK done\r\n")
+}
+
+async fn fetch_flags(session: &mut Session) -> Result<(), ImapError> {
+    session.uid_fetch_flags(1, 10, None).await.map(|_| ())
+}
+
+#[tokio::test]
+async fn fetch_flags_with_invalid_utf8_are_counted_by_what_they_keep() {
+    // Each `0xFF` is kept as U+FFFD, 3 bytes: 360 MB kept from 120 MB read,
+    // counted as 2 flags before.
+    let (mut session, _) = two_fetches("FLAGS (", 0xFF, BIG_LITERAL, ")").session();
+    let result = fetch_flags(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn fetch_flags_with_ascii_text_are_counted_by_what_they_keep() {
+    // Kept 1:1, so it takes more than the 125 MB `MAX_COMMAND_ITEMS`
+    // allows: 2 x 63 MB is 2.52 M items, still under the byte budget.
+    let (mut session, _) = two_fetches("FLAGS (", b'a', 63_000_000, ")").session();
+    let result = fetch_flags(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn fetch_internal_dates_with_invalid_utf8_are_counted_by_what_they_keep() {
+    // Counted as nothing before.
+    let (mut session, _) = two_fetches("INTERNALDATE ", 0xFF, BIG_LITERAL, "").session();
+    let result = fetch_flags(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn fetch_envelope_text_is_kept_as_read_and_fits() {
+    // ENVELOPE strings are kept as the bytes sent, 1:1 with what was read,
+    // so the byte budget alone bounds them: two 60 MB subjects fit (#2097).
+    let (mut session, _) = two_fetches(
+        "ENVELOPE (NIL ",
+        b'a',
+        BIG_LITERAL,
+        " NIL NIL NIL NIL NIL NIL NIL NIL)",
+    )
+    .session();
+    session.noop().await.expect("fits");
 }
 
 #[tokio::test]

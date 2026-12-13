@@ -572,7 +572,89 @@ foreach ($c in 'adb shell dumpsys window windows', 'adb devices -l', 'git checko
     Check ((Get-Verdict $c) -eq 'ask') "still asks: $c (got $(Get-Verdict $c))"
 }
 
-Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+# #2013: no start under 4 GB of free memory unless -Force.
+Check ($null -ne (Get-MemoryRefusal 3000 $false)) 'under 4 GB free: the start is refused'
+Check ((Get-MemoryRefusal 3000 $false) -match '3,000 MB.*-Force') 'the refusal names the free memory and -Force'
+Check ($null -eq (Get-MemoryRefusal 3000 $true)) '-Force starts anyway'
+Check ($null -eq (Get-MemoryRefusal 4096 $false)) 'exactly 4 GB free: allowed'
+$env:MAILCRANE_START_FREE_MB = '2000'
+Check ($null -ne (Get-MemoryRefusal)) 'a mocked reading of 2000 MB is refused'
+$env:MAILCRANE_START_FREE_MB = '8000'
+Check ($null -eq (Get-MemoryRefusal)) 'a mocked reading of 8000 MB is allowed'
+Remove-Item Env:MAILCRANE_START_FREE_MB
+# The memory is read again before each seat, not once for the whole start: the gate sits in the seat loop.
+$src = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+Check ($src -match '(?s)foreach \(\$seat in \$Seats\) \{\s*\r?\n\s*# Memory again before each seat.*?Get-MemoryRefusal.*?Start-Process powershell') 'the memory gate runs before each seat starts'
+
+# #1289 item 1: taskkill complaining on stderr (the window already closed) never ends -Restart half-way.
+# Under Windows PowerShell 5.1 a native command's stderr read with 2>&1 is an error under Stop.
+$fakeKill = Join-Path $tmp 'fake-taskkill.cmd'
+[IO.File]::WriteAllText($fakeKill, "@echo ERROR: the process was not found. 1>&2`r`n@exit /b 128`r`n", (New-Object Text.ASCIIEncoding))
+$threw = $null
+try { Stop-WindowTree 4242 $fakeKill } catch { $threw = $_.Exception.Message }
+Check ($null -eq $threw) "Stop-WindowTree carries on when taskkill writes to stderr and fails (threw: $threw)"
+
+# #1289 item 2: `2>$null` under Stop throws in 5.1, so the friendly messages never showed.
+$fakeGhFail = Join-Path $tmp 'fake-gh-fail.cmd'
+[IO.File]::WriteAllText($fakeGhFail, "@echo gh: not logged in 1>&2`r`n@exit /b 4`r`n", (New-Object Text.ASCIIEncoding))
+$fakeGhOk = Join-Path $tmp 'fake-gh-ok.cmd'
+[IO.File]::WriteAllText($fakeGhOk, "@echo octo-account`r`n@exit /b 0`r`n", (New-Object Text.ASCIIEncoding))
+$threw = $null; $login = 'unset'
+try { $login = Get-GhLogin $fakeGhFail } catch { $threw = $_.Exception.Message }
+Check ($null -eq $threw -and -not $login) "Get-GhLogin returns nothing, without throwing, when gh isn't signed in (threw: $threw, got '$login')"
+Check ((Get-GhLogin $fakeGhOk) -eq 'octo-account') 'Get-GhLogin returns the login gh prints'
+$outside = Join-Path $tmp 'not-a-repo'
+New-Item -ItemType Directory -Force -Path $outside | Out-Null
+$savedCeiling = $env:GIT_CEILING_DIRECTORIES
+$env:GIT_CEILING_DIRECTORIES = $tmp
+Push-Location $outside
+try {
+    $threw = $null; $top = 'unset'
+    try { $top = Get-RepoTopLevel } catch { $threw = $_.Exception.Message }
+    Check ($null -eq $threw -and -not $top) "Get-RepoTopLevel returns nothing, without throwing, outside a repository (threw: $threw, got '$top')"
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'start-fleet.ps1') 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($LASTEXITCODE -eq 1 -and $out -match 'start-fleet: run this from inside the mailcrane repository\.') "start-fleet.ps1 outside a repository says so and exits 1 (got $LASTEXITCODE):`n$out"
+} finally {
+    Pop-Location
+    if ($null -eq $savedCeiling) { Remove-Item Env:GIT_CEILING_DIRECTORIES } else { $env:GIT_CEILING_DIRECTORIES = $savedCeiling }
+}
+Check ((Get-RepoTopLevel) -match '[\\/]') 'Get-RepoTopLevel returns the repository root inside a repository'
+
+# #1289 item 6: a corrupt unattended-restart state file keeps the one-restart-an-hour limit (#984).
+$goodState = Join-Path $tmp 'unattended-good.json'
+[IO.File]::WriteAllText($goodState, '{"dev1":"2026-11-29T10:00:00.0000000Z"}', $utf8)
+Check ((Get-LastUnattendedRestart $goodState 'dev1').ToString('HH:mm') -eq '10:00') 'a readable state file gives the last restart'
+Check ($null -eq (Get-LastUnattendedRestart $goodState 'qa')) 'a seat not in the state file has no last restart'
+Check ($null -eq (Get-LastUnattendedRestart (Join-Path $tmp 'no-such-state.json') 'dev1')) 'no state file: no last restart'
+foreach ($case in @(@('invalid JSON', '{not json'), @('an empty file', ''), @('a bad date', '{"dev1":"yesterday-ish"}'))) {
+    $bad = Join-Path $tmp 'unattended-bad.json'
+    [IO.File]::WriteAllText($bad, $case[1], $utf8)
+    $when = Get-LastUnattendedRestart $bad 'dev1' 3>$null
+    Check ($null -ne $when -and ([datetime]::UtcNow - $when).TotalMinutes -lt 1) "$($case[0]) in the state file counts as a restart just now, so no second restart within the hour (got '$when')"
+    $script:unattendedWarned = $false   # a warning is printed once per run
+    $warn = @(& { $null = Get-LastUnattendedRestart $bad 'dev1' } 3>&1 | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    Check ($warn.Count -eq 1 -and "$($warn[0])" -match 'unattended-bad\.json') "$($case[0]): one warning names the state file"
+}
+$bad = Join-Path $tmp 'unattended-bad.json'
+[IO.File]::WriteAllText($bad, '{not json', $utf8)
+$st = Read-UnattendedState $bad 3>$null
+Check ($null -eq $st) 'Read-UnattendedState gives nothing for a corrupt file, so the caller can tell it from an empty one'
+Check ((Read-UnattendedState (Join-Path $tmp 'no-such-state.json')) -is [hashtable]) 'Read-UnattendedState gives an empty table for no file'
+# The limit is one hour, not forever (#2087 review): an unreadable file counts as a restart at its own last write,
+# so a restart an hour later is allowed, and the write path then replaces the file.
+foreach ($case in @(@('invalid JSON', '{not json'), @('an empty file', ''), @('a bad date', '{"dev1":"yesterday-ish"}'))) {
+    $old = Join-Path $tmp 'unattended-old.json'
+    [IO.File]::WriteAllText($old, $case[1], $utf8)
+    (Get-Item -LiteralPath $old).LastWriteTimeUtc = [datetime]::UtcNow.AddHours(-2)
+    $script:unattendedWarned = $false
+    $when = Get-LastUnattendedRestart $old 'dev1' 3>$null
+    Check ($null -ne $when -and ([datetime]::UtcNow - $when).TotalMinutes -gt 61) "$($case[0]), last written 2 hours ago: the last restart is that old, so a restart now is allowed (got '$when')"
+    $script:unattendedWarned = $false
+    $fresh = Join-Path $tmp 'unattended-fresh.json'
+    [IO.File]::WriteAllText($fresh, $case[1], $utf8)
+    $when = Get-LastUnattendedRestart $fresh 'dev1' 3>$null
+    Check ($null -ne $when -and ([datetime]::UtcNow - $when).TotalMinutes -lt 1) "$($case[0]), just written: still counts as a restart just now"
+}Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0

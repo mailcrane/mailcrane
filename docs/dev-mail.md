@@ -9,6 +9,7 @@ The mail is synthetic: every `.eml` file in `tests/fixtures/`, some of them host
 ```sh
 cargo xtask dev-mail
 cargo xtask dev-mail --new-mail-every 60   # also deliver a new message every 60 s (IDLE, notifications)
+cargo xtask dev-mail --no-build            # run the already built binary; never starts cargo (#2035)
 ```
 
 It prints the account settings and keeps running until you press Ctrl+C.
