@@ -25,6 +25,7 @@ $fake = Join-Path $dir 'heavy.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $log = Join-Path $env:FAKE_DIR 'heavy.txt'
 Set-Content -LiteralPath $log -Value (@("wait=$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS") + $args)
+Set-Content -LiteralPath (Join-Path $env:FAKE_DIR 'target.txt') -Value "$env:CARGO_TARGET_DIR"
 exit [int]$env:FAKE_HEAVY_EXIT
 '@
 
@@ -77,6 +78,38 @@ try {
     Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Base origin/no-such-branch-1289) -join "`n"
     Check ($LASTEXITCODE -eq 2 -and $out -match 'prepush: no merge base with origin/no-such-branch-1289; fetch it \(git fetch origin main\) and run again') "no merge base: exit 2 with the fetch message (got $LASTEXITCODE):`n$out"
+
+    # #1877: a worktree with no CARGO_TARGET_DIR gets its own sibling target-<name> folder; a set one is kept; the
+    # main checkout stays on core/target. Each case runs in a throwaway repository at that path.
+    $targetLog = Join-Path $dir 'target.txt'
+    function Get-HeavyTarget([string] $Where) {
+        New-Item -ItemType Directory -Force $Where | Out-Null
+        Push-Location $Where
+        try {
+            git init -q . 2>&1 | Out-Null
+            Remove-Item -LiteralPath $targetLog -ErrorAction SilentlyContinue
+            $null = Invoke-Clippy @('core/Cargo.lock')
+            if (Test-Path $targetLog) { "$((Get-Content -LiteralPath $targetLog) -join '')".Trim() } else { '<heavy not run>' }
+        } finally { Pop-Location }
+    }
+    $savedTarget = $env:CARGO_TARGET_DIR
+    try {
+        Remove-Item Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+        $t = Get-HeavyTarget (Join-Path $dir 'wt1\.worktrees\dev2')
+        Check ($t -eq (Join-Path $dir 'wt1\.worktrees\target-dev2')) "a .worktrees seat worktree gets .worktrees\target-<name> (got '$t')"
+        $t = Get-HeavyTarget (Join-Path $dir 'wt2\.claude\worktrees\agent-abc')
+        Check ($t -eq (Join-Path $dir 'wt2\.claude\worktrees\target-agent-abc')) "a .claude\worktrees worktree gets target-<name> beside it (got '$t')"
+        $t = Get-HeavyTarget (Join-Path $dir 'main-checkout')
+        Check ($t -eq '') "the main checkout keeps cargo's own target (got '$t')"
+        $t = Get-HeavyTarget (Join-Path $dir 'other\worktrees\x')
+        Check ($t -eq '') "a folder named worktrees outside .claude is not a worktree root (got '$t')"
+        $env:CARGO_TARGET_DIR = Join-Path $dir 'mine'
+        $t = Get-HeavyTarget (Join-Path $dir 'wt3\.worktrees\dev3')
+        Check ($t -eq (Join-Path $dir 'mine')) "a CARGO_TARGET_DIR already set is kept (got '$t')"
+        Check ($env:CARGO_TARGET_DIR -eq (Join-Path $dir 'mine')) 'the caller keeps its own CARGO_TARGET_DIR'
+    } finally {
+        if ($savedTarget) { $env:CARGO_TARGET_DIR = $savedTarget } else { Remove-Item Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
+    }
 
     # #2130: with MAILCRANE_PREPUSH_SKIP_CLIPPY=1 the push goes on and the skip is marked on the branch's open PR,
     # once per head. Run in a throwaway repository on a branch, with a fake gh.
