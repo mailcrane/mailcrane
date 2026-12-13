@@ -777,6 +777,126 @@ async fn a_destination_that_cant_be_selected_is_still_copied_into() {
     assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
 }
 
+/// The second attempt of a move whose first COPY ran with its OK lost,
+/// against a server that shares `imap`'s mailbox, has no MOVE and answers
+/// with `fault`.
+async fn replay_again_with(
+    imap: &FakeImap,
+    s: &Setup,
+    events: &Events,
+    fault: Fault,
+) -> ReplayReport {
+    let other = FakeImap::builder()
+        .mailbox(imap.mailbox().clone())
+        .user(USER, PASSWORD)
+        .quirk(Quirk::NoMove)
+        .fault(fault)
+        .start()
+        .await
+        .expect("starts");
+    let mut session = connect(&other).await;
+    let report = replay(&s.store, &mut session, events, s.account, NOW + 60)
+        .await
+        .expect("replay");
+    session.logout().await;
+    report
+}
+
+/// A first attempt of a move of INBOX message 1 to Archive whose COPY ran
+/// but whose OK was lost (#2197).
+async fn archive_with_lost_copy_reply() -> (FakeImap, Setup, Events) {
+    let imap = fake_with_ids(
+        &[Quirk::NoMove],
+        &[Fault::DropAfterCommandOnce("UID COPY".into())],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    let first = replay_now(&imap, &s, &events, NOW).await;
+    assert_eq!(first.remaining, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "the COPY ran");
+    assert_eq!(op_step(&s), 0, "its OK never came");
+    (imap, s, events)
+}
+
+/// #2197 review: the copy the lost COPY made was deleted in another client
+/// (flagged `\Deleted`, not expunged yet) before the retry. It isn't taken
+/// for this move's copy, so the original is never expunged with only a
+/// deleted copy left.
+#[tokio::test]
+async fn a_copy_flagged_deleted_is_not_taken_for_this_moves_copy() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+    let copy = *server_uids(&imap, "Archive").await.first().expect("a copy");
+    imap.mailbox().add_flag("Archive", copy, "\\Deleted").await;
+
+    let second = replay_now(&imap, &s, &events, NOW + 60).await;
+    assert_eq!(second.done, 1);
+    let live = imap
+        .mailbox()
+        .messages("Archive")
+        .await
+        .into_iter()
+        .filter(|m| m.raw == with_id(1) && !m.flags.iter().any(|f| f == "\\Deleted"))
+        .count();
+    assert_eq!(live, 1, "copied again, not deleted");
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197 review: on the retry the server refuses to select the destination
+/// for now (`NO [INUSE]`, RFC 5530 §3). The op waits; it doesn't copy
+/// everything again without looking, and the next try finds the copy.
+#[tokio::test]
+async fn a_destination_refused_for_now_on_the_retry_is_not_copied_into_again() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+
+    let second = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::RefuseCommandWithCode {
+            text: "SELECT Archive".into(),
+            code: "INUSE".into(),
+        },
+    )
+    .await;
+    assert_eq!((second.remaining, second.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "not copied again");
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 2, 3]);
+
+    let third = replay_now(&imap, &s, &events, NOW + 600).await;
+    assert_eq!(third.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
+/// #2197 review: on the retry the server refuses the Message-ID search for
+/// now (`NO [UNAVAILABLE]`, RFC 5530 §3). The op waits instead of copying
+/// again, and the next try finds the copy.
+#[tokio::test]
+async fn a_message_id_search_refused_for_now_does_not_copy_again() {
+    let (imap, s, events) = archive_with_lost_copy_reply().await;
+
+    let second = replay_again_with(
+        &imap,
+        &s,
+        &events,
+        Fault::RefuseCommandWithCode {
+            text: "HEADER MESSAGE-ID".into(),
+            code: "UNAVAILABLE".into(),
+        },
+    )
+    .await;
+    assert_eq!((second.remaining, second.failed), (1, 0));
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1, "not copied again");
+    assert_eq!(server_uids(&imap, "INBOX").await, [1, 2, 3]);
+
+    let third = replay_now(&imap, &s, &events, NOW + 600).await;
+    assert_eq!(third.done, 1);
+    assert_eq!(copies_of(&imap, "Archive", 1).await, 1);
+    assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
+}
+
 /// #2197: the destination was renumbered since its UIDNEXT was recorded
 /// (another UIDVALIDITY): the old floor means nothing there, so the
 /// message is copied again. A rare duplicate beats a lost message.

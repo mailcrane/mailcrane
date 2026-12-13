@@ -827,8 +827,9 @@ pub(super) const COPY_SEARCH_TRIES: u32 = 4;
 /// and every message is copied. A `SELECT` without UIDNEXT records nothing
 /// and copies everything, as before #2197; so does a `to` the server won't
 /// select (copy-only rights, RFC 4314 `i` without `r`), which takes a COPY
-/// all the same. A search the server refuses copies too; see
-/// [`copies_since`] for one whose answer can't be read.
+/// all the same. One it refuses only for now (`NO [INUSE]`, RFC 5530 §3)
+/// defers the op instead: a COPY may have run on an earlier attempt. See
+/// [`copies_since`] for a search refused or whose answer can't be read.
 async fn not_yet_copied(
     store: &Store,
     session: &mut Session,
@@ -841,7 +842,7 @@ async fn not_yet_copied(
         .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
     let mut selected = false;
     let found = session
-        .in_folder(to, async |session, target| {
+        .in_folder_for_now(to, async |session, target| {
             selected = true;
             let Some(floor) = op
                 .target
@@ -909,20 +910,27 @@ async fn not_yet_copied(
 }
 
 /// The UIDs in the selected folder, at `floor` or above, of messages with
-/// Message-ID `header` (#2197). A search the server refuses finds none (the
-/// message is then copied, as before #2197). One whose answer can't be read
-/// is a transient refusal, so nothing is copied on a guess (#1924), until
-/// the op has had [`COPY_SEARCH_TRIES`] attempts; then it finds none too.
+/// Message-ID `header` not flagged `\Deleted` (#2197): a copy deleted in
+/// another client and not expunged yet is no copy (#2197 review). A search
+/// the server refuses finds none (the message is then copied, as before
+/// #2197). One refused only for now (RFC 5530 §3), or whose answer can't be
+/// read, is a transient refusal, so nothing is copied on a guess (#1924),
+/// until the op has had [`COPY_SEARCH_TRIES`] attempts; then it finds none
+/// too.
 async fn copies_since(
     session: &mut Session,
     header: &str,
     floor: u32,
     attempts: u32,
 ) -> Result<Vec<u32>, ChangeError> {
-    let answer = match session.uid_search_message_id(header).await {
+    let answer = match session.uid_search_live_message_id(header).await {
         Ok(answer) => answer,
         Err(ChangeError::Refused { transient: false }) => {
             tracing::info!("Message-ID search refused; copying again");
+            return Ok(Vec::new());
+        }
+        Err(ChangeError::Refused { transient: true }) if attempts >= COPY_SEARCH_TRIES => {
+            tracing::info!(attempts, "Message-ID search refused for now; copying again");
             return Ok(Vec::new());
         }
         Err(e) => return Err(e),
