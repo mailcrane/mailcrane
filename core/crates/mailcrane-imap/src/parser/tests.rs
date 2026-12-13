@@ -563,6 +563,11 @@ fn a_malformed_fetch_recovers_only_a_top_level_uid() {
             "* 5 FETCH (X-GM-LABELS (uid 99) UID 12 MODSEQ 5)\r\n",
             Some(12),
         ),
+        // A closer that doesn't match its opener ends nothing (#2068
+        // self-review): `]` doesn't close the list, so `uid` is no name.
+        ("* 5 FETCH (FLAGS (\\Seen foo] uid 99) UID 12)\r\n", None),
+        ("* 5 FETCH (X-GM-LABELS (foo] uid 99) UID 12)\r\n", None),
+        ("* 5 FETCH (BODY[HEADER) uid 99] NIL UID 12)\r\n", None),
     ] {
         assert_eq!(
             fetch(line),

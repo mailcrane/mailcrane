@@ -935,16 +935,24 @@ impl<'a> UidScan<'a> {
     }
 
     /// A `(...)` or `[...]` group, nested ones included, up to its close.
+    /// Each closer must match its opener: `(a]` is unreadable, not a group
+    /// (#2068 self-review), so a stray `]` can't end a list early and put a
+    /// keyword where an item name stands.
     fn group(&mut self) -> Option<()> {
-        let mut depth = 0u32;
+        let mut open = Vec::new();
         loop {
             match self.peek()? {
-                b'(' | b'[' => depth = depth.checked_add(1)?,
-                b')' | b']' => depth = depth.checked_sub(1)?,
+                b'(' => open.push(b')'),
+                b'[' => open.push(b']'),
+                close @ (b')' | b']') => {
+                    if open.pop()? != close {
+                        return None;
+                    }
+                }
                 _ => {}
             }
             self.step();
-            if depth == 0 {
+            if open.is_empty() {
                 return Some(());
             }
         }
