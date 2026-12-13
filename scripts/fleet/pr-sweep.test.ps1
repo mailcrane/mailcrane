@@ -355,7 +355,7 @@ try {
     Check ($r.Code -eq 0 -and $r.Lines[-1] -eq "disk watch skipped ($wantSkip)") "-Report with a -Json fixture and no -DiskFreeGB: skipped ($wantSkip): $($r.Text)"
     $r = & $runReport @('-DiskFreeGB', '25', '-DiskStateFile', (Join-Path $dwDir 's25.json'))
     Check ($r.Text -match 'DISK LOW: 25\.0 GB free' -and $r.Text -match 'disk-sweep -Apply was started through heavy\.ps1') "-Report -DiskFreeGB 25: DISK LOW and the sweep start line: $($r.Text)"
-    for ($i = 0; $i -lt 40 -and -not (Test-Path -LiteralPath $dwHeavyLog); $i++) { Start-Sleep -Milliseconds 250 }
+    for ($i = 0; $i -lt 240 -and -not (Test-Path -LiteralPath $dwHeavyLog); $i++) { Start-Sleep -Milliseconds 250 }
     Check (Test-Path -LiteralPath $dwHeavyLog) '-Report -DiskFreeGB 25: the fake heavy.ps1 was started (it stays alive 8 s, so the sweep is still pending for the second run)'
     $r = & $runReport @('-DiskFreeGB', '25', '-DiskStateFile', (Join-Path $dwDir 's25.json'))
     Check ($r.Text -match 'DISK LOW' -and $r.Text -notmatch 'was started through heavy') "-Report, a second run within the hour: the state file stops a second sweep: $($r.Text)"

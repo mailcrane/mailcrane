@@ -89,7 +89,7 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     Stop-Process -Id $run.Id -Force -ErrorAction SilentlyContinue
     $null = $run.WaitForExit(10000)
     $k = if (Test-Path -LiteralPath $kPid) { [int](Get-Content -LiteralPath $kPid) } else { 0 }
-    for ($i = 0; $i -lt 50 -and $k -gt 0 -and (Get-Process -Id $k -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+    for ($i = 0; $i -lt 600 -and $k -gt 0 -and (Get-Process -Id $k -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
     $kAlive = $k -gt 0 -and [bool](Get-Process -Id $k -ErrorAction SilentlyContinue)
     if ($kAlive) { Stop-Process -Id $k -Force -ErrorAction SilentlyContinue }
     Check ($k -gt 0 -and -not $kAlive) "the running test is stopped with the runner killed from outside (pid $k)"

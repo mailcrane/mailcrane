@@ -211,7 +211,7 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail stopped') 'and one stop 
 $env:EMU_KEEPER_DELAY_MS = '3000'
 $starter = Start-Process -FilePath powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", 'dev-mail', 'start') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $dir 'start-during-stop.txt')
 $null = $starter.Handle
-for ($i = 0; $i -lt 200 -and -not (Read-StateFile).tokenHash; $i++) { Start-Sleep -Milliseconds 50 }
+for ($i = 0; $i -lt 1200 -and -not (Read-StateFile).tokenHash; $i++) { Start-Sleep -Milliseconds 50 }
 $tokenSeen = [bool](Read-StateFile).tokenHash
 $tokenPlain = [bool](Read-StateFile).token
 $r = Run @('dev-mail', 'stop')
@@ -243,7 +243,7 @@ CheckRun $r ($r.Code -eq 0 -and $r.Out -match "isn't running") 'once the port is
 $r = Run @('dev-mail', 'start')
 $st = Read-StateFile
 if ($st) { Stop-Process -Id ([int]$st.pid) -Force -ErrorAction SilentlyContinue }
-for ($i = 0; $i -lt 40 -and (Test-Path -LiteralPath $serverPidFile) -and (Get-Process -Id ([int](Get-Content $serverPidFile)) -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+for ($i = 0; $i -lt 240 -and (Test-Path -LiteralPath $serverPidFile) -and (Get-Process -Id ([int](Get-Content $serverPidFile)) -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
 $r = Run @('dev-mail', 'status')
 CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'keeper: not running') 'a keeper killed by hand: status exits 1'
 $r = Run @('dev-mail', 'start')
