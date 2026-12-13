@@ -12,16 +12,28 @@ Dot-source this file. It needs Invoke-Gh (gh's stdout, or $null when gh fails) i
 
 $ReviewStatusContext = 'mailbot-review/cleared'
 
+# Marks "-Statuses not given" (#1838), apart from $null, which is a failed read.
+$script:NoStatuses = [pscustomobject]@{ NoStatuses = $true }
+
+# The statuses a helper decides from: the caller's list (@() or more; $null for a failed read) when -Statuses
+# was given, else read now. Newest first, per_page=100 (not paged: the newest of each context is there).
+function Resolve-HeadStatuses([string] $Repo, [string] $Head, $Statuses) {
+    if (-not [object]::ReferenceEquals($Statuses, $script:NoStatuses)) { return $Statuses }
+    return (Read-HeadStatuses $Repo $Head)
+}
+
 # When review cleared $Head, as a UTC DateTime, or $null when it hasn't: the newest
 # mailbot-review/cleared status on the commit must be success and set by $Account, the fleet's account.
 # With no account there's nothing to check the creator against, so nothing clears (#830): any writer
 # could set the status.
-function Get-ReviewClearance([string] $Repo, [string] $Head, [string] $Account) {
+# -Statuses (#1838): the head's statuses already read (Read-HeadStatuses), so pr-sweep reads them once per
+# head; without it the statuses are read here. A $null -Statuses (a failed read) is not cleared.
+function Get-ReviewClearance([string] $Repo, [string] $Head, [string] $Account, $Statuses = $script:NoStatuses) {
     if (-not "$Account".Trim()) { return $null }
-    $raw = Invoke-Gh @('api', "repos/$Repo/commits/$Head/statuses?per_page=100")
-    if (-not $raw) { return $null }
+    $list = Resolve-HeadStatuses $Repo $Head $Statuses
+    if ($null -eq $list) { return $null }
     # Newest first; the newest one for the context decides (a later failure takes a clearance back).
-    foreach ($s in ($raw | ConvertFrom-Json)) {
+    foreach ($s in $list) {
         if ($s.context -ne $ReviewStatusContext) { continue }
         if ($s.state -ne 'success') { return $null }
         if ("$($s.creator.login)" -ne "$Account".Trim()) { return $null }
@@ -71,11 +83,11 @@ $QaStatusContext = 'mailbot-qa/passed'
 # When QA passed $Head (#762), as @{ At; Level }, or $null: the newest mailbot-qa/passed status on the
 # commit must be success and set by $Account; with no account, nothing passes (#830). Like review's
 # clearance, it belongs to the commit QA tested, so it can't pass a head QA never saw (rule 100).
-function Get-QaPass([string] $Repo, [string] $Head, [string] $Account) {
+function Get-QaPass([string] $Repo, [string] $Head, [string] $Account, $Statuses = $script:NoStatuses) {
     if (-not "$Account".Trim()) { return $null }
-    $raw = Invoke-Gh @('api', "repos/$Repo/commits/$Head/statuses?per_page=100")
-    if (-not $raw) { return $null }
-    foreach ($s in ($raw | ConvertFrom-Json)) {
+    $list = Resolve-HeadStatuses $Repo $Head $Statuses
+    if ($null -eq $list) { return $null }
+    foreach ($s in $list) {
         if ($s.context -ne $QaStatusContext) { continue }
         if ($s.state -ne 'success') { return $null }
         if ("$($s.creator.login)" -ne "$Account".Trim()) { return $null }
@@ -118,9 +130,9 @@ $QaFindingsContext = 'mailbot-qa/findings'
 # QA's pass) settles them, and they stay settled if it's revoked later: a revoke asks for a new look, not
 # for the old findings back (review of #1837). A failed read gives $null. Only pr-sweep reads this: no gate
 # does, so a forged one can only relabel whose turn a PR is.
-function Get-FindingsState([string] $Repo, [string] $Head, [string] $Account, [string] $Context, [string] $SettledBy) {
+function Get-FindingsState([string] $Repo, [string] $Head, [string] $Account, [string] $Context, [string] $SettledBy, $Statuses = $script:NoStatuses) {
     if (-not "$Account".Trim()) { return $null }
-    $statuses = Read-HeadStatuses $Repo $Head
+    $statuses = Resolve-HeadStatuses $Repo $Head $Statuses
     if ($null -eq $statuses) { return $null }
     # Newest first; the newest one for the context decides (a second round, or -Answered).
     foreach ($s in $statuses) {
@@ -137,24 +149,24 @@ function Get-FindingsState([string] $Repo, [string] $Head, [string] $Account, [s
 }
 
 # Open findings on $Head in $Context, as @{ At; Description }, or $null (see Get-FindingsState).
-function Get-FindingsStatus([string] $Repo, [string] $Head, [string] $Account, [string] $Context, [string] $SettledBy) {
-    $state = Get-FindingsState $Repo $Head $Account $Context $SettledBy
+function Get-FindingsStatus([string] $Repo, [string] $Head, [string] $Account, [string] $Context, [string] $SettledBy, $Statuses = $script:NoStatuses) {
+    $state = Get-FindingsState $Repo $Head $Account $Context $SettledBy $Statuses
     if ($state -and $state.ContainsKey('At')) { return $state }
     return $null
 }
 
 # Review's findings on $Head (findings.ps1's mailbot-review/findings); a clearance settles them.
-function Get-ReviewFindings([string] $Repo, [string] $Head, [string] $Account) {
-    return (Get-FindingsStatus $Repo $Head $Account $ReviewFindingsContext $ReviewStatusContext)
+function Get-ReviewFindings([string] $Repo, [string] $Head, [string] $Account, $Statuses = $script:NoStatuses) {
+    return (Get-FindingsStatus $Repo $Head $Account $ReviewFindingsContext $ReviewStatusContext $Statuses)
 }
 
 # QA's findings on $Head (qa-pass.ps1 -Fail's mailbot-qa/findings); a QA pass settles them.
-function Get-QaFindings([string] $Repo, [string] $Head, [string] $Account) {
-    return (Get-FindingsStatus $Repo $Head $Account $QaFindingsContext $QaStatusContext)
+function Get-QaFindings([string] $Repo, [string] $Head, [string] $Account, $Statuses = $script:NoStatuses) {
+    return (Get-FindingsStatus $Repo $Head $Account $QaFindingsContext $QaStatusContext $Statuses)
 }
 
 # QA's findings on $Head for pr-sweep: open (@{ At; Description }), answered without a push (@{ AnsweredAt },
 # which restarts the QA-STALL clock), or $null.
-function Get-QaFindingsState([string] $Repo, [string] $Head, [string] $Account) {
-    return (Get-FindingsState $Repo $Head $Account $QaFindingsContext $QaStatusContext)
+function Get-QaFindingsState([string] $Repo, [string] $Head, [string] $Account, $Statuses = $script:NoStatuses) {
+    return (Get-FindingsState $Repo $Head $Account $QaFindingsContext $QaStatusContext $Statuses)
 }

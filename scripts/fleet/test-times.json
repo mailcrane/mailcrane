@@ -15,7 +15,7 @@
   "emu-direct.test.ps1": 58,
   "emu-restore.test.ps1": 139,
   "emu.test.ps1": 100,
-  "findings.test.ps1": 13,
+  "findings.test.ps1": 17,
   "fleet-sections.test.ps1": 2,
   "gh-call.test.ps1": 12,
   "heavy-jobs.test.ps1": 15,
