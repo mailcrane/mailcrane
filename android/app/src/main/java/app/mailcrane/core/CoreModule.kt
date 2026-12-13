@@ -104,6 +104,19 @@ object CoreModule {
         outbox: OutboxSender,
     ): InviteCore = UniffiInviteCore(dbPath = dbPath(context), outbox = outbox)
 
+    /** Read receipts (#264): Send queues one through the outbox, as an invite's answer; Don't send pushes its flag. */
+    @Provides
+    fun provideReceiptCore(
+        @ApplicationContext context: Context,
+        outbox: OutboxSender,
+        mailbox: dagger.Lazy<MailboxCore>,
+    ): ReceiptCore =
+        UniffiReceiptCore(
+            dbPath = dbPath(context),
+            outbox = outbox,
+            pushLocalChanges = { mailbox.get().pushLocalChangesSoon(it) },
+        )
+
     /** The accounts whose outbox may have changed (#1358): the open Outbox re-reads on each. */
     @Provides
     @OutboxChangeFlow

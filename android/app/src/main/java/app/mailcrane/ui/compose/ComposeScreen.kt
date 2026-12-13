@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -59,10 +60,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -196,6 +201,7 @@ fun ComposeScreen(
                 onDismissAttachNotice = viewModel::dismissAttachNotice,
                 onRemoveForwarded = viewModel::removeForwarded,
                 onPriority = viewModel::setPriority,
+                onRequestReadReceipt = viewModel::setRequestReadReceipt,
             ),
         modifier = modifier,
     )
@@ -234,6 +240,8 @@ data class ComposeActions(
     val onDeclineContacts: () -> Unit = {},
     /** The priority picked in More options (#264). */
     val onPriority: (Priority) -> Unit = {},
+    /** "Request read receipt" turned on or off in More options (#264). */
+    val onRequestReadReceipt: (Boolean) -> Unit = {},
 )
 
 /**
@@ -457,7 +465,7 @@ private fun SendButton(
 
 /**
  * "More options": schedule send (needs a valid recipient, as Send does), the priority (#264), with the current one
- * beside it, and discard.
+ * beside it, "Request read receipt" (#264) with its check box, and discard.
  */
 @Composable
 private fun ComposeMoreMenu(
@@ -499,6 +507,23 @@ private fun ComposeMoreMenu(
             },
         )
         DropdownMenuItem(
+            text = { Text(stringResource(R.string.compose_request_receipt)) },
+            leadingIcon = { Spacer(Modifier.size(24.dp)) },
+            // The row is the check box for TalkBack: one node that says its state, not a row and a box (#264).
+            trailingIcon = { Checkbox(checked = state.requestReadReceipt, onCheckedChange = null) },
+            // As the priority: a draft or reply still loading overwrites the whole form (#435).
+            enabled = !state.loadingContent,
+            onClick = {
+                open = false
+                actions.onRequestReadReceipt(!state.requestReadReceipt)
+            },
+            modifier =
+                Modifier.testTag(COMPOSE_REQUEST_RECEIPT).semantics {
+                    role = Role.Checkbox
+                    toggleableState = ToggleableState(state.requestReadReceipt)
+                },
+        )
+        DropdownMenuItem(
             text = { Text(stringResource(R.string.compose_discard)) },
             leadingIcon = { Icon(painterResource(R.drawable.ic_mc_trash), contentDescription = null) },
             onClick = {
@@ -529,6 +554,9 @@ private fun ComposeMoreMenu(
         )
     }
 }
+
+/** The More options item that asks for a read receipt (#264), for tests. */
+internal const val COMPOSE_REQUEST_RECEIPT = "compose-request-receipt"
 
 /** The priorities Compose offers, most urgent first (#264). */
 private val PRIORITIES = listOf(Priority.HIGH, Priority.NORMAL, Priority.LOW)

@@ -7,6 +7,7 @@ import app.mailcrane.core.AccountSettingsCore
 import app.mailcrane.core.AccountSignature
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.OutboxFailure
+import app.mailcrane.core.ReceiptPolicy
 import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
@@ -65,6 +66,25 @@ internal class FakeSettings : AccountSettingsCore {
     ) {
         saveSentFailure?.let { throw it }
         saveSent = setting
+    }
+
+    /** "Read receipts" (#264). */
+    var receiptPolicy = ReceiptPolicy.ASK
+    var receiptPolicyFailure: SettingsFailure? = null
+    val receiptPolicySaves = mutableListOf<ReceiptPolicy>()
+
+    override suspend fun getReadReceiptPolicy(accountId: Long): ReceiptPolicy {
+        readFailure?.let { throw it }
+        return receiptPolicy
+    }
+
+    override suspend fun setReadReceiptPolicy(
+        accountId: Long,
+        policy: ReceiptPolicy,
+    ) {
+        receiptPolicySaves += policy
+        receiptPolicyFailure?.let { throw it }
+        receiptPolicy = policy
     }
 
     var color: Int? = null

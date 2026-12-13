@@ -259,10 +259,50 @@ fn a_sent_receipt_is_not_kept_in_sent() {
     send_read_receipt(&s.store, m, NOW).expect("sent");
     let id = s.store.list_outbox(s.account).expect("outbox")[0].id;
     assert!(s.store.claim_due_outbox(id, NOW).expect("claim"));
-    s.store.outbox_sent(id, &[], NOW).expect("sent");
+    // Through the outbox run's own record (#2113), not `Store::outbox_sent`.
+    let accepted = crate::outbox::AcceptedSend {
+        id,
+        rejected: vec![],
+        filed_in_sent: false,
+        at: NOW,
+    };
+    assert!(crate::outbox::record_sent(&s.store, &accepted).expect("recorded"));
     let sent = s.store.get_outbox(id).expect("read").expect("there");
     assert_eq!(sent.state, OutboxState::Sent);
     assert_eq!(sent.sent_copy, SentCopy::Skipped);
+}
+
+/// #2113: a receipt an older build recorded with its copy `pending` is
+/// never uploaded to Sent, nor counted, nor wakes the copy run.
+#[test]
+fn a_receipt_left_pending_by_an_older_build_is_not_copied() {
+    let s = Setup::new(None);
+    let m = s.deliver(&fixture("mdn-request.eml"));
+    send_read_receipt(&s.store, m, NOW).expect("sent");
+    let id = s.store.list_outbox(s.account).expect("outbox")[0].id;
+    assert!(s.store.claim_due_outbox(id, NOW).expect("claim"));
+    assert!(s
+        .store
+        .outbox_sent_as(id, &[], NOW, SentCopy::Pending)
+        .expect("recorded"));
+    let later = NOW + 3600;
+    assert!(s
+        .store
+        .pending_sent_copies(s.account, later)
+        .expect("store")
+        .is_empty());
+    assert_eq!(
+        s.store.count_pending_sent_copies(s.account).expect("store"),
+        0
+    );
+    assert!(s.store.sent_copy_accounts(later).expect("store").is_empty());
+    assert_eq!(
+        s.store
+            .next_sent_copy_at(s.account, NOW - 1)
+            .expect("store"),
+        None
+    );
+    assert_eq!(s.store.next_sent_copy_wake(NOW - 1).expect("store"), None);
 }
 
 #[test]

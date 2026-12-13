@@ -70,6 +70,7 @@ class AccountPageStructureTest {
                     yourName = { Text("YOUR-NAME") },
                     signature = { Text("SIGNATURE") },
                     sentCopies = { Text("SENT-COPIES") },
+                    readReceipts = { Text("READ-RECEIPTS") },
                     colour = { Text("COLOUR") },
                     onUpdatePassword = { shown += "update-password" },
                     trustedImages = { Text("TRUSTED-IMAGES") },
@@ -96,6 +97,7 @@ class AccountPageStructureTest {
                             yourName = { Text("YOUR-NAME") },
                             signature = { Text("SIGNATURE") },
                             sentCopies = { Text("SENT-COPIES") },
+                            readReceipts = { Text("READ-RECEIPTS") },
                             colour = { Text("COLOUR") },
                             trustedImages = { Text("TRUSTED-IMAGES") },
                         )
@@ -114,7 +116,15 @@ class AccountPageStructureTest {
                         )
                 }.map { it.key }
         assertEquals(
-            listOf("display_name", "signature", "save_sent", "account_color", TRUSTED_IMAGES_KEY, "sign_in"),
+            listOf(
+                "display_name",
+                "signature",
+                "save_sent",
+                "read_receipts",
+                "account_color",
+                TRUSTED_IMAGES_KEY,
+                "sign_in",
+            ),
             onThePage,
         )
         val shownAs =
@@ -122,6 +132,7 @@ class AccountPageStructureTest {
                 "display_name" to "YOUR-NAME",
                 "signature" to "SIGNATURE",
                 "save_sent" to "SENT-COPIES",
+                "read_receipts" to "READ-RECEIPTS",
                 "account_color" to "COLOUR",
                 TRUSTED_IMAGES_KEY to "TRUSTED-IMAGES",
                 "sign_in" to "Signs in with a password",
@@ -153,6 +164,8 @@ class AccountPageStructureTest {
                 "SIGNATURE",
                 "Notifications",
                 "SENT-COPIES",
+                // #264: below Sent copies.
+                "READ-RECEIPTS",
                 "COLOUR",
                 "Rules",
                 "Server settings",

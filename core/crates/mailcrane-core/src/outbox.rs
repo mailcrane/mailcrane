@@ -426,7 +426,8 @@ fn mark_bcc(store: &Store, id: OutboxId, attempt: &SendAttempt) -> Result<(), St
 /// claimed to be saved). Then counts its recipients for suggestions. Only a
 /// message still `sending`, or queued again by a recovery that ran
 /// meanwhile: false, with nothing written, for one deleted or recorded
-/// already. One try; [`record_attempt`] tries again itself.
+/// already. A read receipt gets no copy (#264). One try; [`record_attempt`]
+/// tries again itself.
 pub fn record_sent(store: &Store, sent: &AcceptedSend) -> Result<bool, StoreError> {
     let Some(message) = store.get_outbox(sent.id)? else {
         return Ok(false);
@@ -440,6 +441,9 @@ pub fn record_sent(store: &Store, sent: &AcceptedSend) -> Result<bool, StoreErro
         } else {
             mailcrane_store::SentCopy::Skipped
         }
+    } else if message.receipt {
+        // A read receipt is never kept in Sent (#264, #2113).
+        mailcrane_store::SentCopy::Skipped
     } else {
         mailcrane_store::SentCopy::Pending
     };
