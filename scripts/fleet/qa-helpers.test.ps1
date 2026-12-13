@@ -23,21 +23,24 @@ function CheckRun($Run, [bool] $ok, [string] $what) {
 
 # Fake adb: logs each call. FAKE_PHONE=1 answers like a phone (no qemu property). FAKE_FOCUS is the focused
 # window line (default: the debug app). FAKE_NIGHT0 and FAKE_SCALE0 are the original night mode and font
-# scale. FAKE_PULL_FAIL=n fails the n-th `pull`. FAKE_INSTALL_FAIL=1 fails the install.
+# scale. FAKE_PULL_FAIL=n fails the n-th `pull`. FAKE_INSTALL_FAIL=1 fails the install. FAKE_OFFLINE=1 makes
+# get-state fail as for a device that is gone. FAKE_NOTICE=1 adds a stray line before the night and font reads. FAKE_FAIL is a regex: a call (without `-s <serial>`) that
+# matches it prints an error and exits 1.
 Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value @'
 $all = $args -join ' '
 Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
 $rest = @($args | Select-Object -Skip 2)
 $j = $rest -join ' '
+if ($env:FAKE_FAIL -and ($(if ($args[0] -eq '-s') { $j } else { $all })) -match $env:FAKE_FAIL) { 'error: fake failure'; exit 1 }
 if ($args[0] -eq 'disconnect') { "disconnected $($args[1])" }
-elseif ($rest[0] -eq 'get-state') { 'device' }
+elseif ($rest[0] -eq 'get-state') { if ($env:FAKE_OFFLINE) { 'error: device offline'; exit 1 } else { 'device' } }
 elseif ($j -eq 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE) { '' } else { '1' } }
 elseif ($j -eq 'shell getprop ro.boot.qemu') { '' }
 elseif ($j -eq 'shell dumpsys window') {
     if ($env:FAKE_FOCUS) { "  mCurrentFocus=$($env:FAKE_FOCUS)" } else { '  mCurrentFocus=Window{1a2b u0 app.mailcrane.debug/app.mailcrane.MainActivity}' }
 }
-elseif ($j -eq 'shell cmd uimode night') { "Night mode: $(if ($env:FAKE_NIGHT0) { $env:FAKE_NIGHT0 } else { 'yes' })" }
-elseif ($j -eq 'shell settings get system font_scale') { if ($env:FAKE_SCALE0) { $env:FAKE_SCALE0 } else { 'null' } }
+elseif ($j -eq 'shell cmd uimode night') { if ($env:FAKE_NOTICE) { 'note: a stray line' }; "Night mode: $(if ($env:FAKE_NIGHT0) { $env:FAKE_NIGHT0 } else { 'yes' })" }
+elseif ($j -eq 'shell settings get system font_scale') { if ($env:FAKE_NOTICE) { 'note: a stray line' }; if ($env:FAKE_SCALE0) { $env:FAKE_SCALE0 } else { 'null' } }
 elseif ($rest[0] -eq 'pull') {
     $c = Join-Path (Split-Path $env:FAKE_LOG) 'pulls.txt'
     $n = 1 + $(if (Test-Path $c) { [int](Get-Content $c) } else { 0 })
@@ -81,6 +84,12 @@ Set-Content -LiteralPath (Join-Path $dir 'gh.cmd') -Encoding ascii -Value @"
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0gh.ps1" %*
 exit /b %ERRORLEVEL%
 "@
+# Fake gradlew: logs the call, never runs Gradle.
+Set-Content -LiteralPath (Join-Path $dir 'gradlew.cmd') -Encoding ascii -Value @"
+@echo off
+echo gradlew %*>>"%FAKE_LOG%"
+exit /b 0
+"@
 $env:QA_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_GH = Join-Path $dir 'gh.cmd'
 $env:QA_SETTLE_MS = '0'
@@ -92,7 +101,7 @@ function Run([string] $Helper, [string[]] $HelperArgs, [hashtable] $EnvVars = @{
     New-Item -ItemType Directory -Force $work | Out-Null
     $env:FAKE_LOG = Join-Path $work 'log.txt'
     Set-Content -LiteralPath $env:FAKE_LOG -Value ''
-    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK') {
+    foreach ($k in 'FAKE_PHONE', 'FAKE_FOCUS', 'FAKE_NIGHT0', 'FAKE_SCALE0', 'FAKE_PULL_FAIL', 'FAKE_INSTALL_FAIL', 'FAKE_OFFLINE', 'FAKE_FAIL', 'FAKE_NOTICE', 'FAKE_HEAD', 'FAKE_HEAD2', 'FAKE_FORK', 'FAKE_RUN_SHA', 'FAKE_NOAPK') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     foreach ($k in $EnvVars.Keys) { Set-Item "Env:$k" $EnvVars[$k] }
@@ -149,6 +158,18 @@ Check (-not ($r.Log -match 'font-1\.3')) 'modes.ps1 stops at the failure'
 $r = Run 'modes.ps1' @('-Serial', $S, '-Shot', 'inbox', '-OutDir', (Join-Path $dir 'modes3')) @{ FAKE_FOCUS = 'Window{1 u0 com.android.launcher/com.android.Main}' }
 $sets = @($r.Log | Where-Object { $_ -match 'uimode night (yes|no|auto)$|font_scale|settings delete' })
 CheckRun $r ($r.Code -eq 1 -and -not ($r.Log -match 'screencap') -and $sets[-1] -match 'settings delete system font_scale$') 'modes.ps1 takes no screenshot of another app, and still restores'
+# A value that can't be read exactly is not written back (#2125 review): custom night mode, failed font read.
+$r = Run 'modes.ps1' @('-Serial', $S, '-Shot', 'inbox', '-OutDir', (Join-Path $dir 'modes5')) @{ FAKE_NIGHT0 = 'custom'; FAKE_SCALE0 = '1.15' }
+$nights = @($r.Log | Where-Object { $_ -match 'uimode night (yes|no|auto)$' })
+CheckRun $r ($r.Code -eq 1 -and $nights.Count -eq 3 -and $r.Out -match 'night mode not restored' -and $r.Out -match 'font scale restored to 1\.15' -and ($r.Log[-1] -match 'font_scale 1\.15$')) 'modes.ps1 does not write back a night mode it read as custom, warns and exits 1, and still restores the font scale'
+$r = Run 'modes.ps1' @('-Serial', $S, '-Shot', 'inbox', '-OutDir', (Join-Path $dir 'modes6')) @{ FAKE_NIGHT0 = 'auto'; FAKE_FAIL = 'settings get system font_scale' }
+$scales = @($r.Log | Where-Object { $_ -match 'font_scale' -and $_ -notmatch 'settings get' })
+CheckRun $r ($r.Code -eq 1 -and $scales.Count -eq 3 -and -not ($r.Log -match 'settings delete') -and $r.Out -match 'font scale not restored' -and $r.Log[-1] -match 'uimode night auto$') 'modes.ps1 neither deletes nor sets a font scale it could not read, warns and exits 1'
+$r = Run 'modes.ps1' @('-Serial', $S, '-Shot', 'inbox', '-OutDir', (Join-Path $dir 'modes8')) @{ FAKE_NIGHT0 = 'auto'; FAKE_SCALE0 = '1.15'; FAKE_NOTICE = '1' }
+CheckRun $r ($r.Code -eq 0 -and $r.Log[-2] -match 'uimode night auto$' -and $r.Log[-1] -match 'font_scale 1\.15$') 'modes.ps1 reads the night mode and font scale past a stray output line'
+# A failed restore is reported, not called restored (#2125 review).
+$r = Run 'modes.ps1' @('-Serial', $S, '-Shot', 'inbox', '-OutDir', (Join-Path $dir 'modes7')) @{ FAKE_NIGHT0 = 'auto'; FAKE_SCALE0 = '1.15'; FAKE_FAIL = 'uimode night auto$|font_scale 1\.15$' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'night mode NOT restored to auto' -and $r.Out -match 'font scale NOT restored to 1\.15' -and $r.Out -notmatch '(mode|scale) restored to') 'modes.ps1 exits 1 and names each restore that failed'
 $r = Run 'modes.ps1' @('-Serial', $S, '-Shot', '../x', '-OutDir', (Join-Path $dir 'modes4'))
 CheckRun $r ($r.Code -eq 2 -and @($r.Log | Where-Object { $_ -match '^adb' }).Count -eq 0) 'modes.ps1 refuses a shot name with a path in it before any adb call'
 
@@ -176,6 +197,18 @@ CheckRun $r ($r.Code -eq 0 -and ($r.Log -contains "adb -s $S shell reboot -p") -
 $r = Run 'teardown.ps1' @('-Serial', $S, '-Keep')
 CheckRun $r ($r.Code -eq 0 -and -not ($r.Log -match 'reboot|emu kill')) 'teardown.ps1 -Keep leaves the emulator up'
 Check ($r.Out -match 'MB of memory free|could not be read') 'teardown.ps1 reports free memory'
+# A device that is gone still gets the Gradle stop and the memory report (#2125 review).
+$env:QA_GRADLEW = Join-Path $dir 'gradlew.cmd'
+$r = Run 'teardown.ps1' @('-Serial', $S, '-Gradle') @{ FAKE_OFFLINE = '1' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'offline or not connected: emulator step skipped' -and ($r.Log -contains 'gradlew --stop') -and $r.Out -match 'gradlew --stop done' -and $r.Out -match 'MB of memory free|could not be read' -and -not ($r.Log -match 'reboot|emu kill|getprop') -and ($r.Log -contains "adb disconnect $S")) 'teardown.ps1 -Gradle on an offline remote device skips the emulator step, disconnects, stops Gradle, reports memory and exits 1'
+$r = Run 'teardown.ps1' @('-Serial', $S, '-Gradle') @{ FAKE_PHONE = '1' }
+CheckRun $r ($r.Code -eq 2 -and -not ($r.Log -match 'gradlew|reboot')) 'teardown.ps1 still refuses a reachable phone before anything runs'
+Remove-Item Env:QA_GRADLEW
+# A failed power-off is reported, not called powered off (#2125 review).
+$r = Run 'teardown.ps1' @('-Serial', 'emulator-5554') @{ FAKE_FAIL = '^emu kill$' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'emu kill failed' -and $r.Out -notmatch 'emu kill sent') 'teardown.ps1 exits 1 when emu kill fails'
+$r = Run 'teardown.ps1' @('-Serial', $S) @{ FAKE_FAIL = 'reboot -p$|^disconnect ' }
+CheckRun $r ($r.Code -eq 1 -and $r.Out -match 'reboot -p failed' -and $r.Out -match 'disconnect .* failed' -and $r.Out -notmatch 'powered off|disconnected;') 'teardown.ps1 exits 1 when reboot -p or disconnect fails'
 
 # ---- no helper names another package
 $names = @(Get-ChildItem -LiteralPath $qa -Filter *.ps1 | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Select-String -Pattern '\b(?:com|org|net)\.[a-z]+\.[a-z.]+|app\.mailcrane\.[a-z]+(?:\.[a-z]+)*' -AllMatches | ForEach-Object { $_.Matches.Value } | Sort-Object -Unique)

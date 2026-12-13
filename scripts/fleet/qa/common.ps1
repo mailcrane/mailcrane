@@ -18,8 +18,11 @@ function Exit-Refused([string] $Why) { [Console]::Out.WriteLine("${QaName}: refu
 
 # The target device, or the run stops (exit 2) before anything else touches it: the given -Serial, or the
 # first enabled emulator of qa-emulators.json; it must be up, and ro.kernel.qemu or ro.boot.qemu must be 1.
-# Never the serial's look: a remote emulator is 127.0.0.1:5557 (#575).
-function Resolve-QaDevice([string] $Serial, [string] $Config) {
+# Never the serial's look: a remote emulator is 127.0.0.1:5557 (#575). With -AllowOffline (teardown only), a
+# device that is offline or gone sets $QaOffline and returns the serial, so the steps that need no device
+# still run; a reachable device that isn't an emulator is still refused.
+$QaOffline = $false
+function Resolve-QaDevice([string] $Serial, [string] $Config, [switch] $AllowOffline) {
     if (-not $Serial) {
         $cfg = if ($Config) { $Config } else { Join-Path $PSScriptRoot '..\qa-emulators.json' }
         try { $emus = @(Read-EmulatorConfig $cfg) } catch { Exit-Refused "cannot read $cfg ($($_.Exception.Message))" }
@@ -27,7 +30,10 @@ function Resolve-QaDevice([string] $Serial, [string] $Config) {
         $Serial = Get-Serial $emus[0]
     }
     if ($Serial -notmatch '^[A-Za-z0-9][A-Za-z0-9.:_-]*$') { Exit-Refused 'odd serial.' }
-    if (-not (Test-DeviceState $Serial)) { Exit-Refused "$Serial is offline or not connected." }
+    if (-not (Test-DeviceState $Serial)) {
+        if ($AllowOffline) { $script:QaOffline = $true; return $Serial }
+        Exit-Refused "$Serial is offline or not connected."
+    }
     if (-not (Test-IsEmulator $Serial)) { Exit-Refused "$Serial is not an emulator (ro.kernel.qemu / ro.boot.qemu isn't 1). Nothing was done." }
     return $Serial
 }
@@ -40,9 +46,10 @@ function Test-Foreground([string] $Serial) {
     return ("$focus" -match "[ /{]$([regex]::Escape($QaPackage))[/}]")
 }
 
-# The repository's .worktrees/qa-artifacts folder, from any worktree.
+# The repository's .worktrees/qa-artifacts folder, from any worktree: found from this script's checkout, not
+# from the shell's current folder.
 function Get-QaArtifactRoot {
-    $g = Invoke-Native 'git' @('rev-parse', '--path-format=absolute', '--git-common-dir')
+    $g = Invoke-Native 'git' @('-C', $PSScriptRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     $common = $g.Out.Trim()
     if ($g.Code -ne 0 -or -not $common) { Exit-Refused 'not inside the repository: pass -OutDir.' }
     return (Join-Path (Split-Path $common -Parent) '.worktrees/qa-artifacts')
