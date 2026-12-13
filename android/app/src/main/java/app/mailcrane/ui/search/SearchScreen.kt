@@ -458,11 +458,12 @@ class SearchViewModel
          * Whether the search key asks the server about [query] without a tap (#2052): only when this phone found no
          * message for it, some messages it looked at have text never downloaded, and the network is one the
          * "Download messages in the background" setting allows (the core decides). Otherwise the line under the
-         * results offers Search the server.
+         * results offers Search the server. Once the server answered for the query, the search key doesn't ask it
+         * again; the button still does.
          */
         private suspend fun asksUnasked(query: String): Boolean {
             val now = _state.value
-            if (now.query.trim() != query || now.resultsQuery != query) return false
+            if (now.query.trim() != query || now.resultsQuery != query || now.serverSearched) return false
             if (now.results?.isEmpty() != true || now.unsearched <= 0) return false
             return core.searchMayAskServer()
         }

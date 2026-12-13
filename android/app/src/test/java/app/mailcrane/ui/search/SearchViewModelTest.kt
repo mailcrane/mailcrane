@@ -1154,7 +1154,7 @@ class SearchViewModelTest {
         assertFalse(vm.state.value.indexing)
         assertEquals(1, vm.state.value.unsearched)
         // Its last batch got the rest: the line goes without leaving the screen.
-        core.unsearched = mapOf("okapi" to 0)
+        core.unsearched = mapOf("okapi" to 0, "is:unread" to 0)
         changed(core)
         assertEquals(0, vm.state.value.unsearched)
         vm.onQueryChange("is:unread")
