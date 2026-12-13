@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::subject_hash::{certificate_der, md5, subject_hash_old};
-use crate::{cargo, run, say, Ctx, Error};
+use crate::{cargo, say, Ctx, Error};
 
 /// Where the copied CA lands on the emulator, for Settings to install.
 const DEVICE_CA: &str = "/sdcard/Download/mailcrane-dev-ca.crt";
@@ -26,11 +26,14 @@ const PORTS: [u16; 5] = [1993, 1143, 1465, 1587, 1443];
 struct Args {
     extra: Vec<String>,
     serial: Option<String>,
+    /// `--no-build` (#2035): run the built binary, never cargo.
+    no_build: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Error> {
     let mut extra = Vec::new();
     let mut serial: Option<String> = None;
+    let mut no_build = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--new-mail-every" => {
@@ -49,14 +52,92 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Error> {
                     return Err("--serial is given once".into());
                 }
             }
+            "--no-build" => {
+                if std::mem::replace(&mut no_build, true) {
+                    return Err("--no-build is given once".into());
+                }
+            }
             other => return Err(format!("unknown argument `{other}` for dev-mail")),
         }
     }
-    Ok(Args { extra, serial })
+    Ok(Args {
+        extra,
+        serial,
+        no_build,
+    })
+}
+
+/// What starts the server: a program and the arguments that come before `--state`.
+#[derive(Debug, PartialEq)]
+struct Launcher {
+    program: std::ffi::OsString,
+    prefix: Vec<&'static str>,
+}
+
+/// The built `dev-mail` binary: `CARGO_TARGET_DIR` if set, else `<core>/target`, then `debug/`.
+/// It never asks cargo, so `--no-build` can't start one (#2035).
+fn built_binary(core: &Path, target_dir: Option<std::ffi::OsString>) -> PathBuf {
+    let target = target_dir
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| core.join("target"), PathBuf::from);
+    target
+        .join("debug")
+        .join(format!("dev-mail{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// `cargo run` of the testkit's binary, or with `no_build` the built binary itself (whatever its age).
+/// A missing binary is an error that says how to build it; a half-written one fails when it starts.
+fn launcher(
+    no_build: bool,
+    core: &Path,
+    target_dir: Option<std::ffi::OsString>,
+) -> Result<Launcher, Error> {
+    if !no_build {
+        return Ok(Launcher {
+            program: cargo().into(),
+            prefix: vec![
+                "run",
+                "--quiet",
+                "-p",
+                "mailcrane-testkit",
+                "--bin",
+                "dev-mail",
+                "--",
+            ],
+        });
+    }
+    let bin = built_binary(core, target_dir);
+    if !bin.is_file() {
+        return Err(format!(
+            "--no-build: {} doesn't exist; build it first with \
+             `cargo build -p mailcrane-testkit --bin dev-mail`",
+            bin.display()
+        ));
+    }
+    Ok(Launcher {
+        program: bin.into_os_string(),
+        prefix: Vec::new(),
+    })
+}
+
+/// Runs `program` in `dir` with stdio inherited; `Err` when it can't start.
+fn run_os(dir: &Path, program: &OsStr, args: &[&OsStr]) -> Result<bool, Error> {
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .map_err(|e| format!("could not start `{}`: {e}", program.to_string_lossy()))?;
+    Ok(status.success())
 }
 
 pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitCode, Error> {
-    let Args { extra, serial } = parse_args(args)?;
+    let Args {
+        extra,
+        serial,
+        no_build,
+    } = parse_args(args)?;
+    // Before any step: a missing binary stops here, with no emulator touched.
+    let launch = launcher(no_build, &ctx.core, std::env::var_os("CARGO_TARGET_DIR"))?;
 
     let state = state_dir(ctx);
     let old = ctx.root.join(OLD_STATE_DIR);
@@ -78,26 +159,20 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
     let ca = state.join(CA_FILE);
     // Paths go through as `OsStr`, so a folder name that isn't valid
     // Unicode still works.
-    let bin: Vec<&OsStr> = [
-        "run",
-        "--quiet",
-        "-p",
-        "mailcrane-testkit",
-        "--bin",
-        "dev-mail",
-        "--",
-        "--state",
-    ]
-    .into_iter()
-    .map(OsStr::new)
-    .chain([state.as_os_str()])
-    .collect();
+    let bin: Vec<&OsStr> = launch
+        .prefix
+        .iter()
+        .copied()
+        .chain(["--state"])
+        .map(OsStr::new)
+        .chain([state.as_os_str()])
+        .collect();
 
     // Make the certificates first, so the CA can be copied before serving.
     let before = std::fs::read(&ca).ok();
     let mut certs = bin.clone();
     certs.push(OsStr::new("--certs-only"));
-    if !run(&ctx.core, &cargo(), &certs)? {
+    if !run_os(&ctx.core, &launch.program, &certs)? {
         return Err("could not make the dev mail certificates".into());
     }
     // The server's own banner can't tell that this step just made the CA,
@@ -121,7 +196,7 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
     serve.push(OsStr::new("--fixtures"));
     serve.push(fixtures.as_os_str());
     serve.extend(extra.iter().map(OsStr::new));
-    Ok(if run(&ctx.core, &cargo(), &serve)? {
+    Ok(if run_os(&ctx.core, &launch.program, &serve)? {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -1219,6 +1294,7 @@ mod tests {
             Ok(Args {
                 extra: vec!["--new-mail-every".to_owned(), "30".to_owned()],
                 serial: Some("127.0.0.1:5557".to_owned()),
+                no_build: false,
             })
         );
         assert_eq!(parse_args(args(&[])).map(|a| a.serial), Ok(None));
@@ -1231,6 +1307,48 @@ mod tests {
         ] {
             assert!(parse_args(args(bad)).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    /// #2035: `--no-build` runs the built binary and never cargo; a missing binary is an error that names it.
+    #[test]
+    fn no_build_runs_the_binary_and_never_cargo() {
+        let a = parse_args(args(&["--no-build", "--new-mail-every", "5"])).unwrap();
+        assert!(a.no_build);
+        assert_eq!(a.extra, ["--new-mail-every", "5"]);
+        assert!(!parse_args(args(&[])).unwrap().no_build);
+        assert!(parse_args(args(&["--no-build", "--no-build"])).is_err());
+        assert!(parse_args(args(&["--no-build", "--bogus"])).is_err());
+
+        let dir = std::env::temp_dir().join(format!("xtask-nobuild-{}", std::process::id()));
+        let debug = dir.join("target").join("debug");
+        let bin = debug.join(format!("dev-mail{}", std::env::consts::EXE_SUFFIX));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Missing: the message names the path and the build command; nothing is launched.
+        let e = launcher(true, &dir, None).unwrap_err();
+        assert!(e.contains(&bin.display().to_string()), "{e}");
+        assert!(
+            e.contains("cargo build -p mailcrane-testkit --bin dev-mail"),
+            "{e}"
+        );
+        std::fs::create_dir_all(&debug).unwrap();
+        std::fs::write(&bin, b"x").unwrap();
+        let l = launcher(true, &dir, None).unwrap();
+        assert_eq!(
+            l,
+            Launcher {
+                program: bin.clone().into_os_string(),
+                prefix: vec![]
+            }
+        );
+        // CARGO_TARGET_DIR wins over core/target.
+        let other = dir.join("other");
+        let e = launcher(true, &dir, Some(other.clone().into_os_string())).unwrap_err();
+        assert!(e.contains(&other.display().to_string()), "{e}");
+        // Without the option: cargo run, as before.
+        let l = launcher(false, &dir, None).unwrap();
+        assert_eq!(l.prefix[0], "run");
+        assert_eq!(l.prefix.last(), Some(&"--"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1515: on a TCP emulator where root works and the store holds two

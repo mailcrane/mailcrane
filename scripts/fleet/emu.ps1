@@ -36,7 +36,7 @@ dev-mail:
 - start: the device check, then a hidden keeper process (this script's internal keep-dev-mail verb) runs
   `heavy.ps1 -Priority cargo xtask dev-mail [--new-mail-every <s>]` from the repo root, logging to
   .worktrees/emu-dev-mail.log. When xtask.exe and dev-mail.exe are both newer than every file under core/
-  and not being written (#2020), the keeper runs xtask directly instead, outside the heavy slot (the
+  and not being written (#2020), the keeper runs `xtask dev-mail --no-build ...` directly instead, outside the heavy slot, so it can never compile (#2035) (the
   record says mode direct; stop and status handle it); otherwise -Priority puts the build ahead of queued
   dev jobs in the slot. Test overrides: EMU_CORE_DIR, EMU_TARGET_DIR, EMU_XTASK_RUN.
   On the heavy path, heavy builds in the slot, then runs the server outside it, and stops the
@@ -712,10 +712,10 @@ function Invoke-Keeper {
         $xtaskExe = Get-FreshXtask ([ref]$why)
         $ran = $false
         if ($xtaskExe) {
-            $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: the dev-mail binaries are current ($why); running $xtaskExe $($devArgs -join ' ') outside the heavy slot")
+            $w.WriteLine("emu: $([DateTime]::UtcNow.ToString('u')) keeper pid ${PID}: the dev-mail binaries are current ($why); running $xtaskExe $($devArgs -join ' ') --no-build outside the heavy slot")
             $started = [DateTime]::UtcNow
             $script:directFallback = $null
-            $code = Invoke-KeeperRun $w $mine $st $true $xtaskExe $devArgs
+            $code = Invoke-KeeperRun $w $mine $st $true $xtaskExe (@('dev-mail', '--no-build') + $devArgs[1..($devArgs.Count - 1)])
             if ($script:directFallback) {
                 # Cargo started compiling (a change the freshness check can't see), or there was no job object: the
                 # build belongs in the slot, with its memory gate.

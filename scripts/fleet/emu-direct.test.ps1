@@ -62,7 +62,7 @@ Set-Direct; Set-Fresh
 $r = Run @('dev-mail', 'start', '-NewMailEvery', '7')
 CheckRun $r ($r.Code -eq 0 -and $r.Out -match 'dev-mail is up') 'current binaries: dev-mail start comes up'
 $calls = @(Get-Content -LiteralPath $heavyLog | Where-Object { $_ })
-Check ((Get-HeavyCalls).Count -eq 0 -and $calls.Count -eq 1 -and $calls[0] -like 'xtask dev-mail --new-mail-every 7*') "current binaries: xtask runs directly with no heavy.ps1 call (got $($calls -join ' | '))"
+Check ((Get-HeavyCalls).Count -eq 0 -and $calls.Count -eq 1 -and $calls[0] -like 'xtask dev-mail --no-build --new-mail-every 7*') "current binaries: xtask runs directly with no heavy.ps1 call (got $($calls -join ' | '))"
 $st = Read-StateFile
 Check ($st.mode -eq 'direct' -and $st.runPid) "the record names the direct run (got $($st | ConvertTo-Json -Compress))"
 $r = Run @('dev-mail', 'status')
