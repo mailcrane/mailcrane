@@ -1,0 +1,1 @@
+The board-sync cron and dispatch runs now pass -Unstick, -Archive and -Fields, so the three #1064 housekeeping writes are live (an event run still writes only its own item); board-sync-triggers.test.ps1 checks it.

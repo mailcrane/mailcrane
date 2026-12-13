@@ -116,4 +116,8 @@ jobs:
         # room for a dozen event runs that hit their cap. Bigger work waits for the cron.
         run: |
           $max = if ($env:GITHUB_EVENT_NAME -in @('pull_request_target', 'issues')) { 5 } else { 60 }
-          scripts/fleet/board-sync.ps1 -MaxWrites $max
+          # The housekeeping writes (#1064: un-stick a hand-set status after 48 h, archive Done items closed over 14
+          # days ago, Phase from the milestone) belong to the cron and the dispatch, not to an event run, which
+          # stops at 5 writes and writes its own item. Each is capped by -MaxWrites like any other write.
+          $switches = if ($env:GITHUB_EVENT_NAME -in @('pull_request_target', 'issues')) { @{} } else { @{ Unstick = $true; Archive = $true; Fields = $true } }
+          scripts/fleet/board-sync.ps1 -MaxWrites $max @switches

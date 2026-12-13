@@ -64,6 +64,36 @@ $runs = foreach ($m in [regex]::Matches($code, '(?m)^( +)run:.*$')) {
 }
 Check (@($runs | Where-Object { $_ -match '\$\{\{\s*github\.event' }).Count -eq 0) 'no github.event field is expanded inside a run: block'
 
+# #1064: the three write switches (-Unstick, -Archive, -Fields) are on in the cron's and the dispatch's runs, where
+# the cap is 60 writes, and off in an event run, which stops at 5 and writes its own item. Otherwise the code
+# merged behind those switches only ever says what it would do.
+$sync = @($runs | Where-Object { $_ -match 'board-sync\.ps1' })
+Check ($sync.Count -eq 1) "exactly one run: block starts board-sync.ps1 (got $($sync.Count))"
+$syncText = ($sync -join "`n")
+foreach ($sw in 'Unstick', 'Archive', 'Fields') {
+    Check ($syncText -match ("$sw = " + [regex]::Escape('$true'))) "the scheduled run passes $sw"
+}
+Check ($syncText -match '\$switches = if \(\$env:GITHUB_EVENT_NAME -in @\(.pull_request_target., .issues.\)\) \{ @\{\} \} else \{ @\{[^}]*Unstick[^}]*\}' -and $syncText -match 'board-sync\.ps1 -MaxWrites \$max @switches') 'an event run passes no switch: they are chosen by the event name and splatted as a hashtable (an array of '-Switch' strings would bind as positional values)'
+
+# The splat has to bind: the real `$switches = ...` line from the workflow runs against a stub with board-sync.ps1's
+# parameter shape (no positional binding), once as an event run and once as the cron (the review of #1064 caught an
+# array of '-Switch' strings, which binds as positional values and throws).
+$line = ($syncText -split "`n" | Where-Object { $_ -match '^\s*\$switches = ' } | Select-Object -First 1)
+Check ($null -ne $line) 'the workflow sets $switches on one line'
+$stub = Join-Path ([IO.Path]::GetTempPath()) "bs-stub-$([guid]::NewGuid().ToString('N')).ps1"
+Set-Content -LiteralPath $stub -Encoding utf8 -Value @'
+[CmdletBinding(PositionalBinding = $false)]
+param([int] $MaxWrites = 60, [switch] $Unstick, [switch] $Archive, [switch] $Fields)
+"U=$Unstick A=$Archive F=$Fields"
+'@
+try {
+    foreach ($case in @(@{ Name = 'schedule'; Want = 'U=True A=True F=True' }, @{ Name = 'issues'; Want = 'U=False A=False F=False' })) {
+        $env:GITHUB_EVENT_NAME = $case.Name
+        $got = try { & ([scriptblock]::Create("$line`n& '$stub' -MaxWrites 60 @switches")) } catch { "error: $($_.Exception.Message)" }
+        Check ("$got" -eq $case.Want) "a $($case.Name) run binds its switches: want '$($case.Want)', got '$got'"
+    }
+} finally { Remove-Item Env:\GITHUB_EVENT_NAME -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $stub -ErrorAction SilentlyContinue }
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
