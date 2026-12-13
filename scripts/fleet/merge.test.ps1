@@ -26,6 +26,7 @@ if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)$') {
     if ($Matches[1] -eq '99') { '{"state":"open"}' } elseif ($Matches[1] -eq '97') { '{"state":"closed","pull_request":{"merged_at":null}}' } else { '{"state":"closed"}' }
     exit 0
 }
+if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/pulls/\d+/files$') { if ($env:FAKE_PR_FILES_FAIL) { exit 1 }; $env:FAKE_PR_FILES; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { $env:FAKE_THREADS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'mergeQueueEntry') { $env:FAKE_STATE; exit 0 }
 if ($args[0] -eq 'pr' -and $args[1] -eq 'merge' -and $env:FAKE_MERGE_FAIL) {
@@ -218,6 +219,18 @@ try {
     Test-Merge 'exactly 100 files' (New-Pr -Files @(1..100 | ForEach-Object { "core/f$_.rs" })) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'a dependency PR closed unmerged' (New-Pr -Body "Depends on #97`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #97, not merged'
     Test-Merge 'dependencies all done' (New-Pr -Body "Depends on #98 & #96`nSelf-review: done (0 findings, 0 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # #2177: past gh's 100-file cap, the full list is read through the paginated REST call and decides.
+    $first100 = @(1..100 | ForEach-Object { "core/f$_.rs" })
+    $env:FAKE_PR_FILES = (@(1..112 | ForEach-Object { "core/f$_.rs" })) -join "`n"
+    Test-Merge '112 files, none under android/' (New-Pr -Files $first100 -ChangedFiles 112) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    $env:FAKE_PR_FILES = (@(1..111 | ForEach-Object { "core/f$_.rs" }) + @('android/app/src/Main.kt')) -join "`n"
+    Test-Merge '112 files, one under android/ past 100' (New-Pr -Files $first100 -ChangedFiles 112) 2 'it changes 1 file\(s\) under android/ and QA hasn''t passed'
+    $env:FAKE_PR_FILES_FAIL = '1'
+    Test-Merge '112 files, the paginated call fails' (New-Pr -Files $first100 -ChangedFiles 112) 2 'file list is cut short \(100 of 112\)'
+    Remove-Item Env:FAKE_PR_FILES_FAIL
+    $env:FAKE_PR_FILES = (@(1..105 | ForEach-Object { "core/f$_.rs" })) -join "`n"
+    Test-Merge '112 files, the paginated call comes back short' (New-Pr -Files $first100 -ChangedFiles 112) 2 'file list is cut short \(100 of 112\)'
+    Remove-Item Env:FAKE_PR_FILES
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'
     $env:FAKE_JOBS = ''
     Test-Merge 'red CI' (New-Pr -Ci 'FAILURE') 2 'ci-ok on the head is failure'

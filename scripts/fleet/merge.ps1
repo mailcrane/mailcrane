@@ -125,6 +125,14 @@ $info = $json | ConvertFrom-Json
 $head = $info.headRefOid
 $labels = @($info.labels | ForEach-Object { $_.name })
 $files = @($info.files | ForEach-Object { $_.path })
+# gh lists at most 100 files. When changedFiles is higher, read the full list from the REST API (#2177) and
+# decide on that; if the call fails or still comes back short, the list stays cut short and the rules below refuse.
+$filesFull = $false
+if ([int]$info.changedFiles -gt $files.Count) {
+    $allRaw = Invoke-Gh @('api', '--paginate', "repos/$Repo/pulls/$Pr/files", '--jq', '.[].filename')
+    $all = @("$allRaw" -split "\r?\n" | Where-Object { $_ })
+    if ($all.Count -ge [int]$info.changedFiles) { $files = $all; $filesFull = $true }
+}
 
 Write-Output "merge: #$Pr at $($head.Substring(0, [Math]::Min(12, $head.Length))), $($files.Count) file(s):"
 foreach ($f in $files) { Write-Output "  $f" }
@@ -177,7 +185,7 @@ if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not me
 # A missing or empty file refuses, as auto-ready does: an empty pattern would match any body (#1223).
 $selfReviewFile = Join-Path $PSScriptRoot 'self-review.pattern'
 $selfReviewPattern = if (Test-Path -LiteralPath $selfReviewFile) { "$(Get-Content -Raw -Encoding UTF8 -LiteralPath $selfReviewFile)".Trim() } else { '' }
-$docsOnly = $files.Count -gt 0 -and $files.Count -lt 100 -and
+$docsOnly = $files.Count -gt 0 -and ($files.Count -lt 100 -or $filesFull) -and
     @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
 if (-not $renovate -and -not $docsOnly -and -not $selfReviewPattern) {
     Exit-Refused "scripts/fleet/self-review.pattern is missing or empty, so the self-review line can't be checked (#1223)."
