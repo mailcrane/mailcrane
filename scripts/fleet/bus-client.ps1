@@ -112,7 +112,7 @@ function Read-BusHttpResponse([IO.Stream] $Stream, [Diagnostics.Stopwatch] $Cloc
 # failed (...)' before any key byte is written; a failure after the key request started is 'bus call failed (...)'.
 # For localhost it tries ::1, then 127.0.0.1, moving on only after a 'bus proof failed'. Throws, with no key in any message: 'bus host is not loopback',
 # 'bus proof failed (<reason>)', 'bus call failed (<reason>)', 'bus answered HTTP <code>', 'bus key is not a
-# token', 'no bus secret'. $TimeoutMs bounds the whole call, $MaxBytes the keyed answer's body (the proof's is
+# token', 'no bus secret'. $TimeoutMs bounds each address attempt, $MaxBytes the keyed answer's body (the proof's is
 # capped at 64 KB).
 function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port, [string] $Key, [string] $Method,
     [string] $Path, [AllowNull()] $Body = $null, [string] $Project = 'mailcrane', [int] $TimeoutMs = 5000, [int] $MaxBytes = 4194304) {
@@ -129,9 +129,9 @@ function Invoke-BusKeyed([string] $SynapseHome, [string] $HostName, [int] $Port,
     # either (::1 first, as Windows resolves it). The next address is tried only after a 'bus proof failed', which
     # always means no key byte was written; once the key is written nothing is retried.
     $addrs = if ($HostName -eq '::1') { @([Net.IPAddress]::IPv6Loopback) } elseif ($HostName -eq 'localhost') { @([Net.IPAddress]::IPv6Loopback, [Net.IPAddress]::Loopback) } else { @([Net.IPAddress]::Loopback) }
-    $clock = [Diagnostics.Stopwatch]::StartNew()
     $failure = $null
     foreach ($addr in $addrs) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()   # each address gets its own budget: a stalled ::1 must not starve 127.0.0.1
         try { return (Invoke-BusKeyedOnce $addr $clock $secret $HostName $Port $Key $Method $Path $Body $Project $TimeoutMs $MaxBytes) }
         catch { $failure = $_; if ("$($_.Exception.Message)" -notlike 'bus proof failed*') { throw } }
     }
@@ -145,10 +145,11 @@ function Invoke-BusKeyedOnce([Net.IPAddress] $addr, [Diagnostics.Stopwatch] $clo
     [string] $Key, [string] $Method, [string] $Path, $Body, [string] $Project, [int] $TimeoutMs, [int] $MaxBytes) {
     $nonce = New-BusNonce
     $hostHeader = if ($HostName -eq '::1') { "[::1]:$Port" } else { "${HostName}:$Port" }
-    $client = New-Object Net.Sockets.TcpClient ($addr.AddressFamily)
+    $client = $null
     $phase = 'proof'
     try {
         try {
+            $client = New-Object Net.Sockets.TcpClient ($addr.AddressFamily)
             $client.NoDelay = $true
             $iar = $client.BeginConnect($addr, $Port, $null, $null)
             if (-not $iar.AsyncWaitHandle.WaitOne([Math]::Max(1, $TimeoutMs - [int]$clock.ElapsedMilliseconds))) { throw 'BUSIO:no answer' }
@@ -187,7 +188,7 @@ function Invoke-BusKeyedOnce([Net.IPAddress] $addr, [Diagnostics.Stopwatch] $clo
             if ($phase -eq 'proof') { throw "bus proof failed ($why)" }
             throw "bus call failed ($why)"
         }
-    } finally { $client.Close() }
+    } finally { if ($client) { $client.Close() } }
     if ($answer.Status -lt 200 -or $answer.Status -gt 299) { throw "bus answered HTTP $($answer.Status)" }
     if (-not $answer.Body.Trim()) { return $null }
     try { return ($answer.Body | ConvertFrom-Json -ErrorAction Stop) } catch { throw 'bus call failed (the answer is not JSON)' }

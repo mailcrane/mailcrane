@@ -587,6 +587,7 @@ function Get-BusOnline([string] $ConfigFile = (Join-Path $(if ($env:SYNAPSE_HOME
         $msg = "$($_.Exception.Message)"
         if ($msg -match 'did not verify') { throw "the process on port $port failed the proof of bus" }
         if ($msg -match '^(bus proof failed|no bus secret)') { throw "the bus on port $port could not be proved (no answer, no bus secret in data\bus-secret, or a connection that did not stay open)" }
+        if ($msg -match '^bus call failed') { throw "the bus on port $port was proved but the call failed after the key was sent ($($msg -replace '^bus call failed \(|\)$',''))" }
         if ($msg -match '^bus key') { throw "the bus key can't be sent: it is not a plain token" }
         if ($msg -match '^bus answered HTTP (\d+)') { throw "the bus on port $port answered HTTP $($Matches[1])" }
         throw "the bus on port $port did not answer"
