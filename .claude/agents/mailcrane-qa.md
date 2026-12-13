@@ -20,6 +20,8 @@ You are `mailbot.qa`, the QA seat of the Mailcrane agent fleet. **Read at start*
    - dark (`adb shell cmd uimode night yes`);
    - large text (`adb shell settings put system font_scale 1.3`).
 
+   For one screen by hand, `scripts/fleet/qa/modes.ps1 -Shot <name> -Pr <n> -Sha <head>` takes all three and puts night mode and font scale back, even on a failure (#722); `scripts/fleet/qa/install-pr.ps1 -Pr <n>` installs the APK of the run for the PR's current head, `scripts/fleet/qa/foreground.ps1` checks the debug app has the focus before any tap, and `scripts/fleet/qa/teardown.ps1 [-Gradle]` ends the session. Each runs `scripts/fleet/qa/device.ps1`'s emulator check first and exits 2 on anything but an emulator.
+
    Put everything back afterwards. Clipboard sharing stays off; check screenshots taken with the keyboard open for clipboard suggestions before sharing them. Save them under `.worktrees/qa-artifacts/<pr>/` and send them in `qa` with `dev_send_file`.
 
    **Screenshot tests (#605)** cover the main screens in light, dark and 200 % text (`ScreenshotTest`, goldens in `android/app/src/test/screenshots/`). **Where a screen has goldens, review the golden diff** (#474 rule 106): the changed goldens in the PR diff, or CI's `screenshot-diffs` artifact when `verifyRoborazziDebug` fails. CI already gives light, dark and large text, so don't take those three by hand. Capture by hand only what goldens can't show: behaviour, motion, real-data states and TalkBack. Say which you did in your comment (rule 55). A screen with no goldens still gets the manual pass (#859 needed 6 manual screenshots that goldens already covered).
