@@ -1583,3 +1583,61 @@ async fn an_upload_whose_record_failed_is_adopted_next_time() {
         assert!(!draft.dirty, "{quirks:?}");
     }
 }
+
+/// One leftover the server won't delete doesn't keep the later ones on the
+/// server (#2205 review).
+#[tokio::test]
+async fn a_refused_leftover_does_not_hold_back_the_next_one() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let first = save_draft(&store, account, None, &fields("First"), NOW).expect("saved");
+    let first_id = store
+        .get_draft(first)
+        .expect("read")
+        .expect("kept")
+        .message_id_header;
+    upload_losing_the_append_ok(&imap, &store, account, NOW).await;
+    let refused = live_drafts(&imap).await[0].0;
+    delete_draft(&store, first, NOW + 1).expect("deleted");
+    // The first leftover's search gets no answer, so it stays; the second
+    // draft's OK is lost too.
+    let second = save_draft(&store, account, None, &fields("Second"), NOW + 2).expect("saved");
+    let lost = flaky(
+        &imap,
+        &[
+            Fault::EsearchUnreadableOnce(first_id.trim_matches(['<', '>']).into()),
+            Fault::DropAfterCommandOnce("APPEND".into()),
+        ],
+    )
+    .await;
+    let report = upload(&lost, &store, account, NOW + 3).await;
+    assert_eq!(
+        (report.uploaded, report.remaining),
+        (0, 1),
+        "the OK was lost"
+    );
+    delete_draft(&store, second, NOW + 4).expect("deleted");
+    assert_eq!(live_drafts(&imap).await.len(), 2, "two leftovers");
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        2
+    );
+
+    let refusing = flaky(
+        &imap,
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: format!("STORE {refused} "),
+        }],
+    )
+    .await;
+    upload(&refusing, &store, account, LATER).await;
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].0, refused);
+    assert_eq!(
+        store.draft_upload_leftovers(account).expect("read").len(),
+        1
+    );
+}

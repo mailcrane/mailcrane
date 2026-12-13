@@ -584,11 +584,14 @@ async fn remove_leftovers(
         // A draft of the account with the same id (an undone send, #1042)
         // takes over its copies as its own unfinished upload's, so its next
         // upload replaces them rather than keep them as conflicts. No version
-        // of it matches, so none is taken as that upload.
+        // of it matches, so none is taken as that upload. Only a draft still
+        // to upload: its upload clears the floor, so the window doesn't stay
+        // open (#2205 review). A clean one keeps its own copy (`kept`) and
+        // the leftovers go. Message-IDs are unique among drafts.
         let restored = store
             .find_draft(&leftover.message_id_header)
             .map_err(store_error)?
-            .filter(|d| d.account_id == account);
+            .filter(|d| d.account_id == account && d.dirty);
         if let (false, Some(draft)) = (void, &restored) {
             let first_uidnext = store
                 .draft_upload_floor(draft.id)
@@ -610,25 +613,18 @@ async fn remove_leftovers(
                 )
                 .map_err(store_error)?;
         } else if !void {
-            // No answer (#1924): tried again next time.
-            let Some(hits) = session
-                .uid_search_message_id(&leftover.message_id_header)
-                .await?
-                .hits()
-            else {
-                continue;
-            };
-            let gone: Vec<u32> = hits
-                .into_iter()
-                .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid))
-                .collect();
-            if !gone.is_empty() {
-                session
-                    .uid_store_flag(&gone, SystemFlag::Deleted, true)
-                    .await?;
-                if session.supports_uid_expunge() {
-                    session.uid_expunge(&gone).await?;
+            match remove_copies(session, leftover, &kept).await {
+                Ok(true) => {}
+                // No answer (#1924): tried again next time.
+                Ok(false) => continue,
+                // Refused for this one: the others are still tried, so one
+                // copy the server won't delete doesn't hold back the rest
+                // (#2205 review). It is tried again next time.
+                Err(ChangeError::Refused { .. }) => {
+                    tracing::info!("a draft leftover was refused; tried again later");
+                    continue;
                 }
+                Err(error) => return Err(error),
             }
         }
         store
@@ -636,6 +632,35 @@ async fn remove_leftovers(
             .map_err(store_error)?;
     }
     Ok(())
+}
+
+/// Deletes `leftover`'s copies other than `kept`. False when the server's
+/// search had no answer, so it is tried again later.
+async fn remove_copies(
+    session: &mut Session,
+    leftover: &DraftUploadLeftover,
+    kept: &BTreeSet<u32>,
+) -> Result<bool, ChangeError> {
+    let Some(hits) = session
+        .uid_search_message_id(&leftover.message_id_header)
+        .await?
+        .hits()
+    else {
+        return Ok(false);
+    };
+    let gone: Vec<u32> = hits
+        .into_iter()
+        .filter(|uid| *uid >= leftover.first_uidnext && !kept.contains(uid))
+        .collect();
+    if !gone.is_empty() {
+        session
+            .uid_store_flag(&gone, SystemFlag::Deleted, true)
+            .await?;
+        if session.supports_uid_expunge() {
+            session.uid_expunge(&gone).await?;
+        }
+    }
+    Ok(true)
 }
 
 /// Puts off `draft`'s next upload after `error`. A draft is never dropped:
@@ -811,10 +836,12 @@ async fn upload_one(
         .map_err(store_error)?
         .contains(&draft.id)
     {
-        // Our own leftovers go too, not only the copy just added (#2205).
+        // Our own leftovers go too, not only the copy just added (#2205),
+        // but never the old copy, which is left to the op.
         let ours_now: Vec<u32> = new_uid
             .into_iter()
             .chain(leftovers.iter().copied())
+            .filter(|uid| Some(*uid) != ours)
             .collect::<BTreeSet<u32>>()
             .into_iter()
             .collect();
