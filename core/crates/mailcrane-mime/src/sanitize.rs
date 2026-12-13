@@ -2250,11 +2250,12 @@ mod tests {
     /// build: `cargo test -p mailcrane-mime --release -- --ignored
     /// profile_2162 --nocapture`. Ammonia's time is the whole call with no
     /// budget, less the passes after it, each timed on the output.
-    /// #2162: one `sanitize_html` call, with a 10 s backstop against a
-    /// hang (a debug build; the times are measured in release in the PR).
-    fn run_timed(label: &str, html: &str) -> SanitizedHtml {
+    /// #2162: one sanitiser call within `limits`, with a 10 s backstop
+    /// against a hang (a debug build; the times are measured in release in
+    /// the PR).
+    fn run_timed_within(label: &str, html: &str, limits: &Limits) -> SanitizedHtml {
         let start = std::time::Instant::now();
-        let out = run(html, true);
+        let out = sanitize_within(&UnsanitisedHtml::new(html.to_owned()), &opts(true), limits);
         let took = start.elapsed();
         assert!(
             took < std::time::Duration::from_secs(10),
@@ -2263,18 +2264,46 @@ mod tests {
         out
     }
 
-    /// #2162: `html` stays HTML, as the sanitiser without budgets makes it.
-    fn stays_html(label: &str, html: &str) {
-        let out = run_timed(label, html);
+    /// [`run_timed_within`] the real limits.
+    fn run_timed(label: &str, html: &str) -> SanitizedHtml {
+        run_timed_within(label, html, &LIMITS)
+    }
+
+    /// The real limits, with `work` for the work caps: a small cap keeps
+    /// the cap and cap+1 inputs quick in a debug build (#2162).
+    fn limits_with(work: nesting::Work) -> Limits {
+        Limits {
+            budget: nesting::Budget {
+                work,
+                ..LIMITS.budget
+            },
+            ..LIMITS
+        }
+    }
+
+    /// #2162: `html` stays HTML within `limits`, as the sanitiser without
+    /// budgets makes it.
+    fn stays_html_within(label: &str, html: &str, limits: &Limits) {
+        let out = run_timed_within(label, html, limits);
         assert!(!out.html.starts_with("<pre>"), "{label}");
         assert!(out.html == run_unlimited(html).html, "{label}");
     }
 
-    /// #2162: `html` is shown as plain text, with no links.
-    fn falls_back(label: &str, html: &str) {
-        let out = run_timed(label, html);
+    /// #2162: `html` is shown as plain text within `limits`, with no links.
+    fn falls_back_within(label: &str, html: &str, limits: &Limits) {
+        let out = run_timed_within(label, html, limits);
         assert!(out.html == fallback(html), "{label}");
         assert!(out.links.is_empty(), "{label}");
+    }
+
+    /// [`stays_html_within`] the real limits.
+    fn stays_html(label: &str, html: &str) {
+        stays_html_within(label, html, &LIMITS);
+    }
+
+    /// [`falls_back_within`] the real limits.
+    fn falls_back(label: &str, html: &str) {
+        falls_back_within(label, html, &LIMITS);
     }
 
     /// The walk of `levels` `<div>`s: each at the depth of those before it.
@@ -2319,17 +2348,49 @@ mod tests {
     /// #2162: a `<br>` or a `</b>` makes html5ever walk nothing at 1,000
     /// levels (no formatting element open), so it adds no walk, and only
     /// [`MAX_NESTING_TAGS`] bounds it: the `<div>`s and the tags up to the
-    /// cap stay HTML, one more falls back.
+    /// cap stay HTML, one more falls back. At the real cap the scan alone
+    /// decides it; the whole sanitiser runs at a cap of 5,000, which a
+    /// debug build does quickly. The real cap through the whole sanitiser
+    /// is [`cap_sized_inputs_in_release`].
     #[test]
     fn the_tag_cap_is_the_boundary() {
+        let levels = 1000;
+        let small = 5_000;
+        let small_limits = limits_with(nesting::Work {
+            tags: small,
+            ..LIMITS.budget.work
+        });
+        for tag in ["<br>", "</b>"] {
+            let html = |n: usize| format!("{}{}", "<div>".repeat(levels), tag.repeat(n));
+            let n = MAX_NESTING_TAGS - levels;
+            let at_cap = nesting::work_classes(&html(n));
+            assert_eq!(at_cap.tags, MAX_NESTING_TAGS, "{tag}");
+            assert_eq!(at_cap.walk, walk_of_divs(levels), "{tag}");
+            assert!(!nesting::over_budget(&html(n), &LIMITS.budget), "{tag}");
+            assert!(nesting::over_budget(&html(n + 1), &LIMITS.budget), "{tag}");
+            stays_html_within(tag, &html(small - levels), &small_limits);
+            falls_back_within(tag, &html(small - levels + 1), &small_limits);
+        }
+    }
+
+    /// #2162: the inputs at the real caps, through the whole sanitiser:
+    /// [`MAX_NESTING_TAGS`] of `<br>` and `</b>` under 1,000 levels, and the
+    /// large real mail of [`large_real_mail_stays_html`]. Too slow for a
+    /// debug build on CI, so run by hand in release: `cargo test -p
+    /// mailcrane-mime --release --lib cap_sized_inputs_in_release --
+    /// --ignored`.
+    #[test]
+    #[ignore = "release only: cap-sized inputs"]
+    fn cap_sized_inputs_in_release() {
         let levels = 1000;
         for tag in ["<br>", "</b>"] {
             let n = MAX_NESTING_TAGS - levels;
             let html = |n: usize| format!("{}{}", "<div>".repeat(levels), tag.repeat(n));
-            assert_eq!(nesting::walk_work(&html(n)), walk_of_divs(levels), "{tag}");
             stays_html(tag, &html(n));
             falls_back(tag, &html(n + 1));
         }
+        stays_html("30,000 paragraphs", &paragraphs_at_twenty(30_000));
+        stays_html("20 attributes", &twenty_attributes(30_000));
     }
 
     /// #2162: tags of [`MAX_ATTRS_PER_TAG`] attributes, as many as
@@ -2395,16 +2456,28 @@ mod tests {
         }
     }
 
+    /// `n` paragraphs at depth 20.
+    fn paragraphs_at_twenty(n: usize) -> String {
+        format!("{}{}", "<div>".repeat(20), "<p>x</p>".repeat(n))
+    }
+
+    /// `n` paragraphs of 20 attributes each.
+    fn twenty_attributes(n: usize) -> String {
+        let attrs: String = (0..20).map(|i| format!(" a{i}=\"v\"")).collect();
+        format!("<p{attrs}>x</p>").repeat(n)
+    }
+
     /// #2162: real mail's top: 30,000 paragraphs at depth 20, and a page of
-    /// 30,000 tags of 20 attributes each, stay HTML.
+    /// 30,000 tags of 20 attributes each, are within every budget; 3,000 of
+    /// each stay HTML through the whole sanitiser here, 30,000 in
+    /// [`cap_sized_inputs_in_release`].
     #[test]
     fn large_real_mail_stays_html() {
-        stays_html(
-            "30,000 paragraphs",
-            &format!("{}{}", "<div>".repeat(20), "<p>x</p>".repeat(30_000)),
-        );
-        let attrs: String = (0..20).map(|i| format!(" a{i}=\"v\"")).collect();
-        stays_html("20 attributes", &format!("<p{attrs}>x</p>").repeat(30_000));
+        for html in [paragraphs_at_twenty(30_000), twenty_attributes(30_000)] {
+            assert!(!nesting::over_budget(&html, &LIMITS.budget));
+        }
+        stays_html("3,000 paragraphs", &paragraphs_at_twenty(3_000));
+        stays_html("20 attributes", &twenty_attributes(3_000));
     }
 
     /// #2162: the link pass's `Visibility::close` looks for the closer's
