@@ -79,7 +79,7 @@ function New-Commit([string] $Message, [hashtable] $Files) {
 Invoke-Git @('init', '-q') | Out-Null
 $c0 = New-Commit 'base' @{ 'core/src/lib.rs' = "a`n"; 'android/app/A.kt' = "a`n"; 'scripts/fleet/x.ps1' = "a`n"; 'docs/a.md' = "a`n"; '.github/workflows/ci.yml' = "a`n"; '.github/workflows/other.yml' = "a`n" }
 $fleet = New-Commit 'fleet' @{ 'scripts/fleet/x.ps1' = "b`n"; '.claude/agents/r.md' = "b`n" }
-$docs = New-Commit 'docs' @{ 'docs/a.md' = "b`n"; 'README.md' = "b`n" }
+$docs = New-Commit 'docs' @{ 'docs/a.md' = "b`n"; 'website/index.html' = "b`n" }
 $core = New-Commit 'core' @{ 'core/src/lib.rs' = "b`n" }
 $fleet2 = New-Commit 'fleet again' @{ 'scripts/fleet/x.ps1' = "c`n" }
 $android = New-Commit 'android' @{ 'android/app/A.kt' = "b`n" }
@@ -87,6 +87,33 @@ $ciFile = New-Commit 'ci.yml' @{ '.github/workflows/ci.yml' = "b`n" }
 $otherWf = New-Commit 'another workflow' @{ '.github/workflows/other.yml' = "b`n" }
 $unknown = New-Commit 'a new top-level file' @{ 'foo.txt' = "b`n" }
 $mixed = New-Commit 'core and fleet together' @{ 'core/src/lib.rs' = "a`n"; 'scripts/fleet/x.ps1' = "d`n" }
+# Files a fleet test reads without being under scripts/fleet (#1990), one commit each; the pull request
+# cases below compare each with its parent.
+$fleetDoc = New-Commit 'docs/fleet.md' @{ 'docs/fleet.md' = "# Rules for every seat`n" }
+$agentMd = New-Commit 'a role file' @{ '.claude/agents/mailcrane-dev.md' = "b`n" }
+$boardSync = New-Commit 'board-sync.yml' @{ '.github/workflows/board-sync.yml' = "b`n" }
+$agentsMd = New-Commit 'AGENTS.md' @{ 'AGENTS.md' = "b`n" }
+$readme = New-Commit 'README.md' @{ 'README.md' = "b`n" }
+$changelog = New-Commit 'a changelog fragment' @{ 'docs/changelog.d/1234.fix.md' = "Fixed a thing.`n" }
+# fleet-sections.test.ps1 reads every .md under docs, fragments too, so a linked fragment runs fleet.
+$changelogLinked = New-Commit 'a changelog fragment with a link' @{ 'docs/changelog.d/1235.fix.md' = "See fleet.md#rules-for-every-seat.`n" }
+$arch = New-Commit 'docs/architecture.md' @{ 'docs/architecture.md' = "No link to the fleet doc here.`n" }
+$linked = New-Commit 'a doc that links to fleet.md#' @{ 'docs/guide.md' = "See [rules](fleet.md#rules-for-every-seat).`n" }
+$linkedSh = New-Commit 'a script that links to fleet.md#' @{ 'scripts/helper.sh' = "# see docs/fleet.md#rules-for-every-seat`n" }
+$plainSh = New-Commit 'a script with no fleet link' @{ 'scripts/other.sh' = "echo hi`n" }
+$maestro = New-Commit 'the maestro screens map' @{ 'android/maestro/screens.json' = "{}`n" }
+# qa-batch.test.ps1 lists android/app/src/main (git ls-files) and checks the Maestro flow files exist: a file
+# added or edited under src/main is fine, one deleted or renamed away is not; any maestro change counts.
+$srcAdded = New-Commit 'a file under src/main' @{ 'android/app/src/main/K.kt' = "a`n" }
+$srcEdited = New-Commit 'edit it' @{ 'android/app/src/main/K.kt' = "b`n" }
+$flow = New-Commit 'a maestro flow' @{ 'android/maestro/flows/open.yaml' = "b`n" }
+Invoke-Git @('rm', '-q', 'android/app/src/main/K.kt') | Out-Null
+Invoke-Git @('commit', '-q', '-m', 'delete it') | Out-Null
+$srcDeleted = Invoke-Git @('rev-parse', 'HEAD')
+# A doc with a link, then moved out of docs/: --no-renames lists the old path, absent at HEAD.
+Invoke-Git @('mv', 'docs/guide.md', 'website/guide.md') | Out-Null
+$moved = Invoke-Git @('commit', '-q', '-m', 'move the linked doc out of docs/') | Out-Null
+$moved = Invoke-Git @('rev-parse', 'HEAD')
 # The step fetches `before` from origin: here the repository itself, which has every commit.
 Invoke-Git @('remote', 'add', 'origin', ($repo -replace '\\', '/')) | Out-Null
 
@@ -152,8 +179,8 @@ Test-Pick 'an android push not from the queue skips only Windows and fleet' (Inv
 # ci.yml means every job; actionlint stays off on a push (#1201).
 Test-Pick 'a ci.yml push not from the queue runs everything, actionlint off' (Invoke-Pick -Head $ciFile -Before $android) $all
 Test-Pick 'a queued ci.yml push builds the APK' (Invoke-Pick -Head $ciFile -Before $android -Queued 1) $apkOnly
-# Another workflow file is fleet work, as in a pull request.
-Test-Pick 'another workflow file runs lint only, actionlint off' (Invoke-Pick -Head $otherWf -Before $ciFile) 'lint=true linux=false apk=false windows=false fleet=false actionlint=false'
+# Another workflow file is fleet work, as in a pull request; fleet tests read workflow files (#1990).
+Test-Pick 'another workflow file runs lint and fleet (#1990), actionlint off' (Invoke-Pick -Head $otherWf -Before $ciFile) 'lint=true linux=false apk=false windows=false fleet=true actionlint=false'
 Test-Pick 'an unknown top-level file runs every job but fleet' (Invoke-Pick -Head $unknown -Before $otherWf) 'lint=true linux=true apk=true windows=true fleet=false actionlint=false'
 Test-Pick 'a queued unknown top-level file builds the APK' (Invoke-Pick -Head $unknown -Before $otherWf -Queued 1) $apkOnly
 # One commit that changes app code and fleet files (or reverts app code) is code.
@@ -191,6 +218,35 @@ Check ($r.Out -match 'no successful CI run') "the log says why: $($r.Out)"
 $r = Invoke-Pick -Head $fleet -Before $c0 -LookupFails
 Test-Pick 'a failing run lookup runs everything' $r $all
 Test-Pick 'a failed before with a queue pass builds the APK only' (Invoke-Pick -Head $fleet -Before $c0 -Passed 0 -Queued 1) $apkOnly
+
+# 4. The files a fleet test reads run the fleet jobs (#1990), on a pull request (against HEAD^1).
+$fleetOnly = 'lint=false linux=false apk=false windows=false fleet=true actionlint=false'
+$none = 'lint=false linux=false apk=false windows=false fleet=false actionlint=false'
+foreach ($c in @(
+        @('docs/fleet.md', $fleetDoc, $fleetOnly),
+        @('a role file under .claude/agents', $agentMd, 'lint=true linux=false apk=false windows=false fleet=true actionlint=false'),
+        @('AGENTS.md', $agentsMd, $fleetOnly),
+        @('README.md', $readme, $fleetOnly),
+        @('a docs file that links to fleet.md#rules-for-every-seat', $linked, $fleetOnly),
+        @('a docs file with no fleet.md#', $arch, $none),
+        @('a changelog fragment', $changelog, $none),
+        @('a changelog fragment that links to fleet.md#', $changelogLinked, $fleetOnly),
+        @('a file added under android/app/src/main', $srcAdded, 'lint=true linux=true apk=true windows=false fleet=false actionlint=false'),
+        @('an edit under android/app/src/main', $srcEdited, 'lint=true linux=true apk=true windows=false fleet=false actionlint=false'),
+        @('a Maestro flow', $flow, 'lint=true linux=true apk=true windows=false fleet=true actionlint=false'),
+        @('a file deleted under android/app/src/main', $srcDeleted, 'lint=true linux=true apk=true windows=false fleet=true actionlint=false'),
+        @('a script outside scripts/fleet that links to fleet.md#', $linkedSh, 'lint=true linux=true apk=true windows=true fleet=true actionlint=false'),
+        @('a script outside scripts/fleet with no link', $plainSh, 'lint=true linux=true apk=true windows=true fleet=false actionlint=false'),
+        @('android/maestro/screens.json', $maestro, 'lint=true linux=true apk=true windows=false fleet=true actionlint=false'),
+        # A doc moved out of docs/: the old path is gone at HEAD and must not fail the step.
+        @('a linked doc moved out of docs/', $moved, $none)
+    )) {
+    Test-Pick "a pull request that changes only $($c[0]) runs fleet as expected" (Invoke-Pick -Event 'pull_request' -Head $c[1]) $c[2]
+}
+# board-sync.yml: another workflow keeps lint and actionlint and now also runs fleet.
+Test-Pick 'a pull request that changes only board-sync.yml runs fleet, lint and actionlint' (Invoke-Pick -Event 'pull_request' -Head $boardSync) 'lint=true linux=false apk=false windows=false fleet=true actionlint=true'
+# A queued push of these files still builds nothing: the queue ran fleet on the commit already.
+Test-Pick 'a queued docs/fleet.md push builds nothing' (Invoke-Pick -Head $fleetDoc -Before $mixed -Queued 1) $none
 
 # Hand-started runs check everything, whatever changed.
 Test-Pick 'a hand-started run checks everything' (Invoke-Pick -Event 'workflow_dispatch' -Head $fleet -Before $c0) $all

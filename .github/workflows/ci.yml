@@ -6,7 +6,7 @@
 #   changes       which of the jobs below this change needs (#530), and the
 #                 changelog fragments' names and types (scripts/release_notes.py)
 #   lint          design, fmt, clippy and xtask's lints, cargo deny
-#   test          the core's tests
+#   test          the core's tests, in three parallel shards (#2045)
 #   android-lint  ktlint, then Android lint
 #   android-test  the app's unit tests
 #   android-apk   the debug build and its checks; uploads the debug APK
@@ -56,10 +56,15 @@
 # What `changes` picks, from the files a pull request, merge group or push to
 # main changes (renames count as both paths); #729 measured fleet-only PRs
 # running every job, #2054 fleet-only pushes to main:
-#   docs only (docs/**, website/**, *.md at the top level)
+#   docs only (docs/**, website/**, *.md at the top level, but see the fleet-read files below)
 #            every job is skipped; ci-ok still runs and passes
 #   fleet (scripts/fleet/**, .claude/**, the PR and issue templates)
 #            lint, and fleet when scripts/fleet changed
+#   files a fleet test reads (#1990): docs/fleet.md, .claude/**, every .github/workflows/**
+#            file, AGENTS.md, CONTRIBUTING.md, README.md, android/maestro/**, a file deleted or
+#            renamed under android/app/src/main, and any other docs/** (changelog fragments too)
+#            or scripts/** .md/.ps1/.sh/.yml file that links to fleet.md#<anchor> also run
+#            fleet; other docs don't
 #   android/**   lint, test, android-lint, android-test, android-apk
 #   .github/workflows/ci.yml, .github/actions/**   every job, and actionlint
 #   another .github/workflows/** file, .github/actionlint.yaml
@@ -250,11 +255,31 @@ jobs:
             fleet_scripts=false
             workflows=false
             other=false
+            # Files a fleet test reads without being under scripts/fleet (#1990): fleet-sections.test.ps1
+            # reads docs, .claude and scripts and checks their fleet.md# links, board-sync-triggers.test.ps1
+            # reads board-sync.yml, qa-batch.test.ps1 reads android/maestro/screens.json.
+            # scripts/fleet/ci-fleet-paths.test.ps1 keeps this list honest.
+            fleet_reads=false
+            # Does the file, as it is at HEAD, link to a fleet.md anchor? A file deleted or renamed
+            # away isn't at HEAD, has no links left to check, and must not fail the step.
+            links_fleet() { git show "HEAD:$1" 2>/dev/null | grep -q 'fleet\.md#' || return 1; }
             while IFS= read -r f; do
               case "$f" in
                 "") ;;
-                docs/dev-mail.md) other=true ;;
-                docs/* | website/*) ;;
+                docs/dev-mail.md) other=true; if links_fleet "$f"; then fleet_reads=true; fi ;;
+                docs/fleet.md) fleet_reads=true ;;
+                # Other docs, changelog fragments too (fleet-sections.test.ps1 reads every .md under
+                # docs), run the fleet tests only when they link to fleet.md#<anchor> (#1990).
+                docs/*) if links_fleet "$f"; then fleet_reads=true; fi ;;
+                website/*) ;;
+                # qa-batch.test.ps1 reads screens.json and each flow file it names.
+                android/maestro/*) android=true; fleet_reads=true ;;
+                # It also lists the tracked files here (git ls-files) to check screens.json's path
+                # rules: a file deleted or renamed away (not at HEAD) can break a rule.
+                android/app/src/main/*)
+                  android=true
+                  if ! git cat-file -e "HEAD:$f" 2>/dev/null; then fleet_reads=true; fi
+                  ;;
                 android/*) android=true ;;
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 # actionlint's canary: only the actionlint job reads it (#1201 review).
@@ -262,17 +287,23 @@ jobs:
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
                 # actionlint's configuration, fleet work like the workflows it reads (#1201).
                 .github/actionlint.yaml) fleet_files=true; actionlint=true ;;
-                .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
+                .claude/*) fleet_files=true; fleet_reads=true ;;
+                .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
                 # Only ci.yml and its actions mean every job (#1031): another workflow file is
                 # fleet work, linted here and checked by zizmor in security.yml.
                 .github/workflows/ci.yml) workflows=true; other=true; actionlint=true ;;
                 .github/actions/*) workflows=true; other=true; actionlint=true ;;
-                .github/workflows/*) fleet_files=true; actionlint=true ;;
+                .github/workflows/*) fleet_files=true; actionlint=true; fleet_reads=true ;;
                 # CI's own helper scripts; their tests run in lint. pr_checks.py's
                 # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
                 scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
                 scripts/*.py) fleet_files=true ;;
+                scripts/*.md | scripts/*.ps1 | scripts/*.sh | scripts/*.yml)
+                  other=true
+                  if links_fleet "$f"; then fleet_reads=true; fi
+                  ;;
                 */*) other=true ;;
+                AGENTS.md | CONTRIBUTING.md | README.md) fleet_reads=true ;;
                 *.md) ;;
                 *) other=true ;;
               esac
@@ -296,9 +327,10 @@ jobs:
             # Skipped only for docs, fleet files and android/**.
             windows=false
             if [ "$core" = true ] || [ "$other" = true ]; then windows=true; fi
-            # Its tests cover scripts/fleet (and pr_checks.py's queue gate).
+            # Its tests cover scripts/fleet (and pr_checks.py's queue gate), and read the files
+            # fleet_reads names above.
             fleet="$fleet_scripts"
-            if [ "$workflows" = true ]; then fleet=true; fi
+            if [ "$workflows" = true ] || [ "$fleet_reads" = true ]; then fleet=true; fi
           fi
           # A push to main that came through the merge queue (#752): the queue ran
           # the full CI on this exact commit (main moves to the group's commit),
@@ -689,9 +721,22 @@ jobs:
       - run: cargo xtask ci --strict --only design,fmt,lint,deny,advisories
 
 
+  # The core's tests, in three parallel shards (#2045); needs.test.result is failure if any
+  # failed, so ci-ok and ready-gate need the job, not shard names. Fail fast, as windows and
+  # unlike fleet: cancel-on-test waits for the whole matrix, so a failed shard cancels its
+  # siblings at once. The job keeps its id, so its cache key is the one main already saved.
+  # One runner took 701 s of a 12 min job and set the PR run's length. Hash partitioning
+  # (nextest's --partition hash:m/3, no list to maintain) puts every test in exactly one shard;
+  # each shard still compiles the test binaries itself, as a shared nextest archive would
+  # serialise before the shards start.
   test:
+    name: test (${{ matrix.shard }}/3)
     needs: changes
     if: needs.changes.outputs.linux == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -706,11 +751,14 @@ jobs:
         with:
           toolchain: "1.100.0"
 
+      # All shards build the same workspace tests, so they share the key; only shard 3 saves it, as
+      # it also builds the doctests and the fixture builds (so its cache covers all), and three
+      # shards saving one key on main would race.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
           key: test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 3 }}
 
       # The test step runs cargo-nextest when it's installed: a process per test, binaries side by
       # side (#1541). The ci profile is in core/.config/nextest.toml. release.yml and nightly.yml's
@@ -721,6 +769,7 @@ jobs:
       - run: cargo xtask ci --strict --only test
         env:
           NEXTEST_PROFILE: ci
+          MAILCRANE_TEST_PARTITION: ${{ matrix.shard }}/3
 
 
   android-lint:
