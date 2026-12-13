@@ -577,21 +577,19 @@ function Get-BusOnline([string] $ConfigFile = (Join-Path $(if ($env:SYNAPSE_HOME
         $cfgPort = (Get-Content -Raw -LiteralPath $ConfigFile -ErrorAction Stop | ConvertFrom-Json).server.port
         if ($cfgPort -and [int]$cfgPort -gt 0 -and [int]$cfgPort -lt 65536) { $port = [int]$cfgPort }
     } catch { }
-    # Now that the key is always at hand, it goes only to a process that proves it is this install's bus
-    # (bus-client.ps1 Test-BusProof: an HMAC under <home>/data/bus-secret; no key is sent for the proof).
-    # The status call follows at once; a process that takes the port between the two calls is the same
-    # remaining gap Invoke-Bus has.
-    $proved = $false
-    try { $proved = Test-BusProof "http://127.0.0.1:$port" (Split-Path -Parent $ConfigFile) } catch { throw "the bus on port $port could not be proved (no answer, or no bus secret in data\bus-secret)" }
-    if (-not $proved) { throw "the process on port $port failed the proof of bus" }
+    # The key goes only to a process that proves it is this install's bus, on the same connection that carries the
+    # status call (#2169, bus-client.ps1 Invoke-BusKeyed: an HMAC under <home>/data/bus-secret; no key is sent for
+    # the proof, and nothing reconnects after it).
     $answer = $null
     try {
-        $answer = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/status" -Method Get -UseBasicParsing -TimeoutSec ([int][Math]::Ceiling($TimeoutSeconds)) `
-            -Headers @{ 'X-Dev-Project' = $Project; 'X-Dev-Key' = $key }
+        $answer = Invoke-BusKeyed (Split-Path -Parent $ConfigFile) '127.0.0.1' $port $key 'GET' 'status' $null $Project ([int][Math]::Ceiling($TimeoutSeconds * 1000))
     } catch {
-        $code = 0
-        try { $code = [int]$_.Exception.Response.StatusCode } catch { }
-        if ($code -gt 0) { throw "the bus on port $port answered HTTP $code" }
+        $msg = "$($_.Exception.Message)"
+        if ($msg -match 'did not verify') { throw "the process on port $port failed the proof of bus" }
+        if ($msg -match '^(bus proof failed|no bus secret)') { throw "the bus on port $port could not be proved (no answer, no bus secret in data\bus-secret, or a connection that did not stay open)" }
+        if ($msg -match '^bus call failed') { throw "the bus on port $port was proved but the call failed after the key was sent ($($msg -replace '^bus call failed \(|\)$',''))" }
+        if ($msg -match '^bus key') { throw "the bus key can't be sent: it is not a plain token" }
+        if ($msg -match '^bus answered HTTP (\d+)') { throw "the bus on port $port answered HTTP $($Matches[1])" }
         throw "the bus on port $port did not answer"
     }
     if ($null -eq $answer -or $null -eq $answer.online) { throw "the bus on port $port gave no online list" }
@@ -620,6 +618,7 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
     $onBus = @{}
     $busRead = $false
     $busWhy = ''
+    $busStopped = $false
     while ($true) {
         $last = ((& $Elapsed) -ge $TimeoutSeconds)
         $procs = $null
@@ -628,10 +627,16 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
             try { $procs = @(& $List); break } catch { $procs = $null; if ($try -eq 1) { & $Wait 1 } }
         }
         $names = @()
-        if ($Bus) {
+        # Asked only while it can still tell something (#2169): never again after the process on the port failed the
+        # proof of bus (a timeout or a refused connection is asked again), and not once every seat is listed.
+        if ($Bus -and -not $busStopped) {
             try { $names = @(& $Bus); $busRead = $true }
-            catch { $busWhy = "$($_.Exception.Message)" }
+            catch {
+                $busWhy = "$($_.Exception.Message)"
+                if ($busWhy -match 'failed the proof') { $busStopped = $true }
+            }
         }
+
         foreach ($seat in $Seats) {
             # The last poll decides: a seat can't pass on an earlier sighting.
             if ($null -eq $procs) { if ($last) { $result[$seat] = 'unknown' }; continue }
@@ -645,6 +650,7 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
             elseif ($seen[$seat]) { $result[$seat] = 'exited' }
             else { $result[$seat] = 'never' }
         }
+        if ($Bus -and -not $busStopped -and @($Seats | Where-Object { -not $onBus["mailbot.$_"] }).Count -eq 0) { $busStopped = $true }
         if ($last) { $result['_busWhy'] = $busWhy; return $result }
         & $Wait ([math]::Min($PollSeconds, [math]::Max(0.1, $TimeoutSeconds - (& $Elapsed))))
     }

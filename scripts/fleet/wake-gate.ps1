@@ -109,12 +109,11 @@ function Read-Bus([string] $What) {
     # The key goes in a header over plain http: only to this machine.
     if ($hostName -notin '127.0.0.1', 'localhost', '::1') { throw 'bus host is not loopback' }
     $synapseHome = if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path $env:USERPROFILE '.synapse' }
-    if (-not (Test-BusProof "http://${hostName}:$port" $synapseHome)) { throw 'bus proof failed' }
     $query = if ($What -eq 'tasks') { 'tasks' } else { "messages?channel=direct&limit=50&developer=$([uri]::EscapeDataString($full))" }
     $key = Get-BusKey $synapseHome $full
     if (-not $key) { throw 'no bus key' }
-    $headers = @{ 'X-Dev-Key' = $key; 'X-Dev-Project' = 'mailcrane' }
-    return Invoke-RestMethod -Uri "http://${hostName}:$port/api/$query" -Headers $headers -TimeoutSec 5 -ErrorAction Stop
+    # Proof of bus and the keyed read on one connection (#2169): the key reaches only the process that proved itself.
+    return Invoke-BusKeyed $synapseHome $hostName $port $key 'GET' $query $null 'mailcrane'
 }
 
 function Read-Gh([string[]] $ghArgs) {
