@@ -3,7 +3,9 @@
 # ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when
 # Rust changed, then clippy on the changed crates through heavy.ps1
 # (prepush-clippy.ps1, #908). No Gradle; clippy waits for heavy.ps1's slot
-# for at most two minutes, else it's skipped and CI runs it. Then actionlint
+# for at most two minutes, else the push fails, unless
+# MAILCRANE_PREPUSH_SKIP_CLIPPY=1 lets it through and records the skip on the
+# PR, so review waits for CI's lint job (#2130). Then actionlint
 # on the workflow files when one changed and it's on PATH (#1201).
 # scripts/fleet/prepush.ps1 is the PowerShell twin.
 #
@@ -27,6 +29,11 @@ set -eu
 # pre-push hook, the branches are the refs git is pushing (on stdin): a tag or
 # a branch deletion checks nothing. Run by hand, it's the checked-out branch.
 # A run that can't be read (no gh, no network, a detached HEAD) never blocks.
+# The same refs give each pushed branch and its commit, with or without
+# MAILCRANE_PREPUSH_FORCE, so a clippy skip is marked on what is pushed
+# (#2130): prepush-clippy.ps1 gets them as MAILCRANE_PREPUSH_REFS ("<sha>
+# <branch>" lines). This block stays whole: prepush-queue.test.ps1 runs it alone.
+pushed=""
 if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then
     gh_cmd=${PREPUSH_GH:-gh}
     branches=""
@@ -42,7 +49,13 @@ if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then
             [ -n "${rref:-}" ] || continue
             had_refs=1
             case "$lsha" in *[!0]*) ;; *) continue ;; esac
-            case "$rref" in refs/heads/*) branches="$branches ${rref#refs/heads/}" ;; esac
+            case "$rref" in
+                refs/heads/*)
+                    branches="$branches ${rref#refs/heads/}"
+                    pushed="$pushed$lsha ${rref#refs/heads/}
+"
+                    ;;
+            esac
         done <<EOF
 $refs
 EOF
@@ -66,6 +79,37 @@ EOF
     fi
 else
     echo "prepush: the queued-run check is skipped (MAILCRANE_PREPUSH_FORCE=1)."
+    # The same stdin read as above: a hook from before #1146 sends the refs
+    # without MAILCRANE_PREPUSH_HOOK. No refs: prepush-clippy.ps1 uses HEAD.
+    refs=""
+    if [ "${MAILCRANE_PREPUSH_HOOK:-}" = 1 ]; then
+        refs=$(cat)
+    elif [ ! -t 0 ] && command -v timeout >/dev/null 2>&1; then
+        refs=$(timeout 2 cat 2>/dev/null || true)
+    fi
+    if [ -n "$refs" ]; then
+        while read -r _lref lsha rref _rsha; do
+            case "$lsha" in *[!0]*) ;; *) continue ;; esac
+            case "${rref:-}" in
+                refs/heads/*)
+                    pushed="$pushed$lsha ${rref#refs/heads/}
+"
+                    ;;
+            esac
+        done <<EOF
+$refs
+EOF
+    fi
+fi
+if [ -n "$pushed" ]; then
+    MAILCRANE_PREPUSH_REFS=$pushed
+    export MAILCRANE_PREPUSH_REFS
+elif [ -n "${refs:-}" ]; then
+    # Refs came in but none is a branch (a tag, a deletion): nothing to mark, not HEAD.
+    MAILCRANE_PREPUSH_REFS=none
+    export MAILCRANE_PREPUSH_REFS
+else
+    unset MAILCRANE_PREPUSH_REFS
 fi
 
 KTLINT_VERSION=1.5.0
@@ -140,7 +184,9 @@ if [ -n "$rust" ]; then
         failed=1
     fi
     # Clippy on the changed crates, through heavy.ps1 (#908); not worth its
-    # minutes when fmt already failed. heavy.ps1 needs PowerShell.
+    # minutes when fmt already failed. heavy.ps1 needs PowerShell. Any non-zero
+    # exit fails the push, 4 included: heavy.ps1 busy without
+    # MAILCRANE_PREPUSH_SKIP_CLIPPY=1 (#2130).
     if [ "$failed" = 0 ]; then
         ps=""
         if command -v powershell.exe >/dev/null 2>&1; then ps=powershell.exe
