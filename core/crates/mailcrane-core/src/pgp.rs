@@ -13,9 +13,14 @@
 //! Nothing here reaches the app yet: it stays behind the crypto flag (#529).
 
 pub mod autocrypt;
+mod keys;
 mod open;
 mod send;
 
+pub use keys::{
+    export_secret, generate_for_address, policy_for, policy_unusable, preview, set_screen_lock,
+    unusable_secret_key_count, user_id_address, MAX_KEY_NAME_CHARS,
+};
 pub use open::{
     may_be_for, open_protected, open_stored, Binding, CannotDecrypt, Content, ContentKind,
     Coverage, CryptoStatus, Encryption, Opened, PublicKey, Recipients, Secrets, Signature,
@@ -28,7 +33,8 @@ pub use send::{
 
 use std::collections::BTreeMap;
 
-use mailcrane_pgp::{KeyError, KeyInfo, SecretKeyMaterial, SecretState};
+use mailcrane_pgp::SecretKeyMaterial;
+pub use mailcrane_pgp::{KeyError, KeyInfo, ParsedKey, SecretState};
 use mailcrane_store::{AccountId, PgpKeyRow, Store, StoreError, WrappedPrivate};
 
 use crate::secret_at_rest::{self, KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
@@ -59,9 +65,12 @@ pub enum PgpError {
     /// The platform's wrapping failed for another reason.
     #[error("the platform couldn't wrap or unwrap the key")]
     Platform,
-    /// No stored key has this fingerprint, or it has no secret part.
+    /// No stored key has this fingerprint, or it has no secret part; or no account has this id.
     #[error("no such key")]
     NotFound,
+    /// The address isn't the account's own or one of its identities' (#2030).
+    #[error("the address isn't one of the account's")]
+    UnknownAddress,
     /// Debug builds import only keys whose addresses are on RFC 2606 domains (example.com, .net,
     /// .org and their subdomains, and .test, .example, .invalid, .localhost), so no real person's
     /// key gets into a test install (AGENTS.md: no real personal data).
@@ -87,6 +96,9 @@ pub struct StoredKey {
     pub info: KeyInfo,
     /// Whether this install holds its secret part (it's one of the user's own keys).
     pub has_secret: bool,
+    /// The policy its secret part is wrapped under; `None` with no secret part, or with a policy
+    /// code this build doesn't know (a damaged row, whose secret won't unwrap).
+    pub policy: Option<WrapPolicy>,
     /// False when the stored public key no longer parses (say after a library upgrade made parsing
     /// stricter): `info` then holds only the fingerprint, version and creation time from the row,
     /// with no user ids and no capabilities. The row is listed anyway, so it can be seen and deleted.
@@ -102,6 +114,7 @@ impl std::fmt::Debug for StoredKey {
         f.debug_struct("StoredKey")
             .field("info", &self.info)
             .field("has_secret", &self.has_secret)
+            .field("policy", &self.policy)
             .field("readable", &self.readable)
             .field("account", &self.account)
             .finish()
@@ -303,6 +316,10 @@ pub fn list(store: &Store) -> Result<Vec<StoredKey>, PgpError> {
             StoredKey {
                 info,
                 has_secret: row.wrapped.is_some(),
+                policy: row
+                    .wrapped
+                    .as_ref()
+                    .and_then(|w| WrapPolicy::from_code(w.policy)),
                 readable,
                 account: row.account,
                 added_at: row.added_at,
