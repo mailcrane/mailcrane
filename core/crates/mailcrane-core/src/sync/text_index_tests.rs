@@ -10,7 +10,7 @@ use mailcrane_imap::{ImapConfig, ImapSecurity, Secret};
 use mailcrane_store::{
     AccountId, BodyState, FetchedBody, NewAccount, NewFolder, SearchFilter, Security,
 };
-use mailcrane_testkit::FakeImap;
+use mailcrane_testkit::{FakeImap, Fault, Quirk};
 use std::time::Duration;
 
 const USER: &str = "alice@example.org";
@@ -305,26 +305,195 @@ async fn encrypted_mail_is_marked_with_no_text_and_no_snippet() {
         .is_empty());
 }
 
+/// #2071 review: what lies past the cap is unknown, and may be a PGP
+/// block that the full parse would hide the whole text for (#526). So a
+/// part over the cap is not indexed from its start: it is marked as having
+/// no text to index (3), with no snippet, and waits for the body download.
 #[tokio::test]
-async fn a_part_over_the_cap_is_indexed_from_its_start_only() {
+async fn a_part_over_the_cap_is_left_to_the_body_download() {
     let mut text = String::from("beginning ");
     while text.len() < usize::try_from(TEXT_PART_MAX_OCTETS).expect("fits") + 4096 {
         text.push_str("middle ");
     }
-    text.push_str("ending\r\n");
+    text.push_str(
+        "\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA0pastthecut\r\n-----END PGP MESSAGE-----\r\n",
+    );
     let raw = format!(
         "From: bob@example.org\r\nSubject: Long\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}"
     )
     .into_bytes();
+    // The full parse hides it all.
+    assert_eq!(parse_body(MessageId(0), &raw).into_text().0, "");
     let imap = start(vec![raw]).await;
     let (store, folder) = synced(&imap).await;
     assert_eq!(index_all(&imap, &store, folder).await, 1);
-    assert_eq!(found(&store, folder, "beginning"), [1]);
-    assert!(found(&store, folder, "ending").is_empty());
+    assert!(found(&store, folder, "beginning").is_empty());
+    assert_eq!(row(&store, folder, 1).details.snippet, "");
+    assert!(candidates(&store, folder, 20, &HashSet::new())
+        .expect("candidates")
+        .is_empty());
+}
+
+/// #2071 review: a PGP block in a text part after the first one hides the
+/// whole text in the full parse (#526, #1610), so the text pass must not
+/// give the note before it as a preview or search text.
+#[tokio::test]
+async fn armour_in_a_later_text_part_gives_no_preview_or_text() {
+    let raw = include_bytes!("../../tests/fixtures/text_parts/pgp_after_note.eml").to_vec();
+    assert_eq!(parse_body(MessageId(0), &raw).into_text().0, "");
+    let imap = start(vec![raw]).await;
+    let (store, folder) = synced(&imap).await;
+    assert_eq!(index_all(&imap, &store, folder).await, 1);
+    for word in ["quoll", "inlinesecret", "hQEMA0inlinesecret", "PGP"] {
+        assert!(found(&store, folder, word).is_empty(), "{word}");
+    }
+    assert_eq!(row(&store, folder, 1).details.snippet, "");
+    assert!(candidates(&store, folder, 20, &HashSet::new())
+        .expect("candidates")
+        .is_empty());
+}
+
+/// #2071 review: readable text followed by a `multipart/encrypted` part
+/// is indexed, as the full parse shows it; the ciphertext is not.
+#[tokio::test]
+async fn text_before_an_encrypted_part_is_found() {
+    let raw = include_bytes!("../../tests/fixtures/text_parts/text_then_encrypted.eml").to_vec();
+    assert!(parse_body(MessageId(0), &raw)
+        .into_text()
+        .0
+        .contains("numbat"));
+    let imap = start(vec![raw]).await;
+    let (store, folder) = synced(&imap).await;
+    assert_eq!(index_all(&imap, &store, folder).await, 1);
+    assert_eq!(found(&store, folder, "numbat"), [1]);
+    assert!(found(&store, folder, "hQEMA0fwdcipher").is_empty());
+}
+
+/// #2071 review: a message the server doesn't describe (its FETCH can't
+/// be read), or whose text part comes back `NIL`, is marked as having no
+/// text (3), so a later run, and the background job's check for work,
+/// don't take it up again and again.
+#[tokio::test]
+async fn a_message_the_server_does_not_describe_is_not_tried_again() {
+    let imap = start(vec![
+        include_bytes!("../../tests/fixtures/text_parts/base64.eml").to_vec(),
+        include_bytes!("../../tests/fixtures/text_parts/no_charset.eml").to_vec(),
+    ])
+    .await;
+    let (store, folder) = synced(&imap).await;
+    imap.mailbox().corrupt_envelope("INBOX", 1).await;
+    index_all(&imap, &store, folder).await;
+    assert_eq!(found(&store, folder, "bilby"), [2]);
+    assert!(candidates(&store, folder, 20, &HashSet::new())
+        .expect("candidates")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_text_part_answered_nil_is_not_tried_again() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![include_bytes!("../../tests/fixtures/text_parts/base64.eml").to_vec()],
+        )
+        .quirk(Quirk::PartBodyNil)
+        .start()
+        .await
+        .expect("fake imap");
+    let (store, folder) = synced(&imap).await;
+    assert_eq!(index_all(&imap, &store, folder).await, 1);
+    assert!(found(&store, folder, "wombat").is_empty());
+    assert!(candidates(&store, folder, 20, &HashSet::new())
+        .expect("candidates")
+        .is_empty());
+}
+
+/// One batch over a fresh session, as the background job runs it.
+async fn one_batch(
+    imap: &FakeImap,
+    store: &Store,
+    folder: FolderId,
+) -> Result<BatchOutcome, SyncError> {
+    let mut session = connect(imap).await;
+    session.select("INBOX").await.expect("select");
+    let todo = candidates(store, folder, 20, &HashSet::new()).expect("candidates");
+    let outcome = imap_text_batch(
+        store,
+        &mut session,
+        folder,
+        uidvalidity(store, folder),
+        &todo,
+    )
+    .await;
+    session.logout().await;
+    outcome
+}
+
+/// #2071 review: a short outage (`NO [UNAVAILABLE]`, RFC 5530 §3) is the
+/// server's, not the messages': the batch fails and every message stays
+/// unsearched (0), for the next run.
+#[tokio::test]
+async fn a_temporary_refusal_leaves_every_message_for_later() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![
+                include_bytes!("../../tests/fixtures/text_parts/base64.eml").to_vec(),
+                include_bytes!("../../tests/fixtures/text_parts/no_charset.eml").to_vec(),
+            ],
+        )
+        .fault(Fault::RefuseCommandWithCode {
+            text: "BODY.PEEK[1".into(),
+            code: "UNAVAILABLE".into(),
+        })
+        .start()
+        .await
+        .expect("fake imap");
+    let (store, folder) = synced(&imap).await;
+    assert!(one_batch(&imap, &store, folder).await.is_err());
+    assert_eq!(
+        candidates(&store, folder, 20, &HashSet::new())
+            .expect("candidates")
+            .len(),
+        2
+    );
+}
+
+/// #2071 review: a server that refuses every message, together and one at
+/// a time, marks none of them: they stay unsearched (0) for a later run.
+#[tokio::test]
+async fn a_server_refusing_every_message_leaves_them_for_later() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![
+                include_bytes!("../../tests/fixtures/text_parts/base64.eml").to_vec(),
+                include_bytes!("../../tests/fixtures/text_parts/no_charset.eml").to_vec(),
+            ],
+        )
+        .fault(Fault::RefuseCommand {
+            folder: None,
+            text: "BODY.PEEK[1".into(),
+        })
+        .start()
+        .await
+        .expect("fake imap");
+    let (store, folder) = synced(&imap).await;
+    let outcome = one_batch(&imap, &store, folder).await.expect("batch");
+    assert_eq!(outcome.saved, 0);
+    assert_eq!(
+        candidates(&store, folder, 20, &HashSet::new())
+            .expect("candidates")
+            .len(),
+        2
+    );
 }
 
 #[test]
-fn a_cut_part_decodes_only_whole_groups_and_words() {
+fn a_whole_part_is_decoded_as_its_labels_say() {
     let part = |encoding: &str| TextPart {
         section: "1".into(),
         html: false,
@@ -332,14 +501,11 @@ fn a_cut_part_decodes_only_whole_groups_and_words() {
         encoding: Some(encoding.into()),
         size: 0,
     };
-    // base64 of "alpha beta gamma", cut mid-group: never a garbled tail.
-    let (text, _) = decode(&part("base64"), b"YWxwaGEgYmV0YSBnYW1t", true);
-    assert_eq!(text, "alpha beta");
-    // A quoted-printable escape cut in half is left out.
-    let (text, _) = decode(&part("quoted-printable"), b"caf=C3=A9 numbat cr=C3", true);
+    let (text, _) = decode(&part("base64"), b"YWxwaGEgYmV0YSBnYW1tYQ==");
+    assert_eq!(text, "alpha beta gamma");
+    let (text, _) = decode(&part("quoted-printable"), b"caf=C3=A9 numbat");
     assert_eq!(text, "café numbat");
-    // A whole part keeps its last word.
-    let (text, _) = decode(&part("7bit"), b"one two", false);
+    let (text, _) = decode(&part("7bit"), b"one two");
     assert_eq!(text, "one two");
 }
 

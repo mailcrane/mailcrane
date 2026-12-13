@@ -2411,7 +2411,7 @@ async fn text_parts_are_asked_for_by_number_and_peeked() {
 #[tokio::test]
 async fn a_refused_text_part_is_singled_out() {
     let (mut session, written) = text_script(&[
-        "A0001 NO [SERVERBUG] try again\r\n".into(),
+        "A0001 NO cannot\r\n".into(),
         "* 1 FETCH (UID 7 BODY[1]<0> {2}\r\nok)\r\nA0002 OK done\r\n".into(),
         "A0003 NO cannot\r\n".into(),
         "A0004 OK nothing\r\n".into(),
@@ -2426,6 +2426,62 @@ async fn a_refused_text_part_is_singled_out() {
     );
     let sent = sent(&written);
     assert!(sent.contains("A0004 UID FETCH 6 "), "{sent}");
+}
+
+/// #2071 review: a refusal the server calls temporary (RFC 5530 §3:
+/// `UNAVAILABLE`, `SERVERBUG`, `LIMIT`, `INUSE`) is about the server, not
+/// a message. The call fails, whether the code comes for the whole command,
+/// a lone message or a one-at-a-time retry, so no message is marked and a
+/// later run asks again.
+#[tokio::test]
+async fn a_temporary_refusal_marks_no_message() {
+    type Wanted = Vec<(u32, String)>;
+    for code in ["UNAVAILABLE", "SERVERBUG", "LIMIT", "INUSE"] {
+        let refusal = |tag: &str| format!("{tag} NO [{code}] try later\r\n");
+        let cases: [(Vec<String>, Wanted); 3] = [
+            (
+                vec![refusal("A0001")],
+                vec![(7, "1".into()), (8, "1".into())],
+            ),
+            (vec![refusal("A0001")], vec![(7, "1".into())]),
+            (
+                vec![
+                    "A0001 NO cannot\r\n".into(),
+                    "* 1 FETCH (UID 7 BODY[1]<0> {2}\r\nok)\r\nA0002 OK done\r\n".into(),
+                    refusal("A0003"),
+                ],
+                vec![(7, "1".into()), (8, "1".into())],
+            ),
+        ];
+        for (answers, wanted) in cases {
+            let (mut session, _) = text_script(&answers);
+            let got = session.uid_fetch_text_parts(&wanted).await;
+            assert!(
+                matches!(got, Err(ImapError::CommandFailed)),
+                "{code} {wanted:?}: {got:?}"
+            );
+        }
+    }
+}
+
+/// #2071 review: when every message of a refused command is refused alone
+/// too, the server is refusing everything, not those messages: each is
+/// `Later` (asked again in a later run), never `Refused`.
+#[tokio::test]
+async fn a_server_refusing_every_message_marks_none() {
+    let (mut session, _) = text_script(&[
+        "A0001 NO cannot\r\n".into(),
+        "A0002 NO cannot\r\n".into(),
+        "A0003 NO cannot\r\n".into(),
+    ]);
+    let got = session
+        .uid_fetch_text_parts(&[(7, "1".into()), (8, "1".into())])
+        .await
+        .expect("fetched");
+    assert_eq!(
+        got,
+        [(7, crate::PartText::Later), (8, crate::PartText::Later)]
+    );
 }
 
 /// A server that ignores the partial and sends more: only the first

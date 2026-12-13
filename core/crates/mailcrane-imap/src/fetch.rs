@@ -8,6 +8,7 @@ use crate::command::Arg;
 use crate::error::ImapError;
 use crate::parser::{Code, FetchData, Untagged};
 use crate::session::{expect_ok, Session};
+use crate::store_cmds::refused_for_now;
 
 /// The most messages one `UID SEARCH` asks about. Its `* SEARCH` answer is
 /// then at most 4096 UIDs of at most 10 digits and a space each, about
@@ -942,6 +943,10 @@ pub enum PartText {
     /// The server refused this message alone (`NO`), or answered with
     /// more than the limit: asking again won't help.
     Refused,
+    /// The server refused every message of the command, together and one
+    /// at a time: the fault is likely the server's, so the message is asked
+    /// for again in a later run.
+    Later,
 }
 
 impl Session {
@@ -952,11 +957,15 @@ impl Session {
     /// message's UID and part number ([`crate::TextPart::section`]); one
     /// command is sent per part number.
     ///
-    /// A message the server didn't answer for (it's gone) is left out, so
-    /// it is asked for again next time. A command the server refuses, or
-    /// whose answer is over a limit, is asked again one message at a time,
-    /// and a message refused alone is [`PartText::Refused`]. Any other
-    /// error ends the call.
+    /// A message the server didn't answer for (it's gone, or its part is
+    /// `NIL`) is left out. A command the server refuses (`NO`, `BAD`), or
+    /// whose answer is over a limit, is asked again one message at a time:
+    /// a message refused alone is [`PartText::Refused`], unless every one
+    /// was, which says more about the server than the messages: then each
+    /// is [`PartText::Later`]. A refusal the server calls temporary (RFC
+    /// 5530 §3: `[UNAVAILABLE]`, `[SERVERBUG]` and the like) ends the call
+    /// with [`ImapError::CommandFailed`], as does any other error, so no
+    /// message is marked for an outage.
     pub async fn uid_fetch_text_parts(
         &mut self,
         wanted: &[(u32, String)],
@@ -968,31 +977,40 @@ impl Session {
         }
         let mut out: Vec<(u32, PartText)> = Vec::new();
         let mut taken: HashSet<u32> = HashSet::new();
-        for (section, mut uids) in groups {
-            let got = match self.uid_fetch_text_batch(&uids, section).await {
-                Ok(got) => got,
-                // Refused or over a limit together: one at a time, so
-                // one bad message doesn't keep the others from being read.
-                Err(e) if refused_alone(&e) && !self.is_poisoned() => {
-                    let mut got = Vec::new();
+        for (section, uids) in groups {
+            let got = match self.uid_fetch_text_batch(&uids, section).await? {
+                Answer::Got(got) => got,
+                Answer::Refused => {
                     if let [uid] = uids.as_slice() {
                         tracing::warn!(uid, "text part refused or over the limit");
-                        got.push((*uid, PartText::Refused));
-                        uids.clear();
-                    }
-                    for uid in uids {
-                        match self.uid_fetch_text_batch(&[uid], section).await {
-                            Ok(one) => got.extend(one),
-                            Err(e) if refused_alone(&e) && !self.is_poisoned() => {
-                                tracing::warn!(uid, "text part refused or over the limit");
-                                got.push((uid, PartText::Refused));
+                        vec![(*uid, PartText::Refused)]
+                    } else {
+                        // Refused or over a limit together: one at a time,
+                        // so one bad message doesn't keep the others from
+                        // being read.
+                        let mut got = Vec::new();
+                        let mut refused = Vec::new();
+                        for uid in uids {
+                            match self.uid_fetch_text_batch(&[uid], section).await? {
+                                Answer::Got(one) => got.extend(one),
+                                Answer::Refused => refused.push(uid),
                             }
-                            Err(e) => return Err(e),
                         }
+                        let alone = if got.is_empty() {
+                            tracing::warn!("every text part refused; asked again later");
+                            PartText::Later
+                        } else {
+                            PartText::Refused
+                        };
+                        for uid in refused {
+                            if alone == PartText::Refused {
+                                tracing::warn!(uid, "text part refused or over the limit");
+                            }
+                            got.push((uid, alone.clone()));
+                        }
+                        got
                     }
-                    got
                 }
-                Err(e) => return Err(e),
             };
             for (uid, text) in got {
                 if taken.insert(uid) {
@@ -1009,7 +1027,7 @@ impl Session {
         &mut self,
         uids: &[u32],
         section: &str,
-    ) -> Result<Vec<(u32, PartText)>, ImapError> {
+    ) -> Result<Answer, ImapError> {
         let valid = !section.is_empty()
             && section
                 .split('.')
@@ -1019,7 +1037,7 @@ impl Session {
         }
         let set = uid_set(uids);
         let items = format!("(UID BODY.PEEK[{section}]<0.{TEXT_PART_MAX_OCTETS}>)");
-        let done = self
+        let done = match self
             .run_capped(
                 "UID",
                 &[
@@ -1029,8 +1047,22 @@ impl Session {
                 ],
                 TEXT_PART_MAX_LITERAL,
             )
-            .await?;
-        expect_ok(&done)?;
+            .await
+        {
+            Ok(done) => done,
+            // An answer over a limit that was read past: the session goes
+            // on, and one message at a time can single it out.
+            Err(ImapError::ResponseTooLarge | ImapError::LineTooLong) if !self.is_poisoned() => {
+                return Ok(Answer::Refused);
+            }
+            Err(e) => return Err(e),
+        };
+        if refused_for_now(&done) {
+            return Err(ImapError::CommandFailed);
+        }
+        if expect_ok(&done).is_err() {
+            return Ok(Answer::Refused);
+        }
         let limit = usize::try_from(TEXT_PART_MAX_OCTETS).unwrap_or(usize::MAX);
         let wanted: HashSet<u32> = uids.iter().copied().collect();
         let mut taken: HashSet<u32> = HashSet::new();
@@ -1050,18 +1082,16 @@ impl Session {
             bytes.truncate(limit);
             out.push((uid, PartText::Text { bytes, cut }));
         }
-        Ok(out)
+        Ok(Answer::Got(out))
     }
 }
 
-/// Whether a text part command failed in a way that asking for one
-/// message at a time can single out: refused (`NO`, `BAD`), or an answer
-/// over a limit that was read past.
-fn refused_alone(e: &ImapError) -> bool {
-    matches!(
-        e,
-        ImapError::CommandFailed | ImapError::ResponseTooLarge | ImapError::LineTooLong
-    )
+/// How the server answered one text part command.
+enum Answer {
+    /// What it sent: the messages it answered for.
+    Got(Vec<(u32, PartText)>),
+    /// Refused (`NO` without a temporary code, `BAD`), or over a limit.
+    Refused,
 }
 
 /// `text` as a number if it is `min` to `max` ASCII digits, with no sign.

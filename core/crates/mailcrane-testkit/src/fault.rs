@@ -195,4 +195,7 @@ pub enum Quirk {
     /// IMAP: `CAPABILITY` lists `IMAP4rev2` without `IMAP4rev1`, so the
     /// server has to answer every `SEARCH` (RFC 9051 §6.4.4; #1924).
     Imap4Rev2Only,
+    /// IMAP: every `BODY[<part>]` fetch is answered `NIL`, as a server that
+    /// can't read the part does (#2071 review).
+    PartBodyNil,
 }

@@ -2331,7 +2331,8 @@ async fn handle_uid_text(
                 }
                 if let Some((section, range)) = section_fetch(&items) {
                     // One part, `BODY[1.2]<0.n>`, answered as `BODY[1.2]<0>`.
-                    let whole = mime_part(&message.raw, &section);
+                    let whole = mime_part(&message.raw, &section)
+                        .filter(|_| !quirks.contains(&Quirk::PartBodyNil));
                     let part = match (whole, range) {
                         (Some(whole), Some((start, length))) => {
                             let from = start.min(whole.len());

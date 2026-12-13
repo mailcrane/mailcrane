@@ -1,0 +1,21 @@
+From: Bob <bob@example.org>
+To: alice@example.org
+Message-ID: <note-pgp@example.org>
+Date: Mon, 1 Jan 2024 10:00:00 +0000
+Subject: Details
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b4"
+
+--b4
+Content-Type: text/plain; charset=utf-8
+
+Hi Alice, the quoll details are below.
+--b4
+Content-Type: text/plain; charset=utf-8
+Content-Disposition: inline
+
+-----BEGIN PGP MESSAGE-----
+
+hQEMA0inlinesecret
+-----END PGP MESSAGE-----
+--b4--

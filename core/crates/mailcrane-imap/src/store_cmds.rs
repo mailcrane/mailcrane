@@ -54,6 +54,14 @@ impl ChangeError {
 /// RFC 5530 response codes that describe a temporary condition.
 const TRANSIENT_CODES: &[&str] = &["UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG"];
 
+/// Whether `done` is a `NO` whose response code says the condition is
+/// temporary (RFC 5530 §3): the server's, not the command's.
+pub(crate) fn refused_for_now(done: &Done) -> bool {
+    done.status == StatusKind::No
+        && matches!(&done.text.code, Some(Code::Other { name, .. })
+            if TRANSIENT_CODES.iter().any(|c| name.eq_ignore_ascii_case(c)))
+}
+
 /// The target UID from a `[COPYUID <uidvalidity> <source-uids> <target-uids>]`
 /// code (RFC 4315 §3) in the tagged reply or an untagged OK (RFC 6851
 /// §4.3), when it names exactly one message. A range or list (several
@@ -88,10 +96,9 @@ fn check(done: &Done) -> Result<(), ChangeError> {
     if done.status == StatusKind::Ok {
         return Ok(());
     }
-    let transient = done.status == StatusKind::No
-        && matches!(&done.text.code, Some(Code::Other { name, .. })
-            if TRANSIENT_CODES.iter().any(|c| name.eq_ignore_ascii_case(c)));
-    Err(ChangeError::Refused { transient })
+    Err(ChangeError::Refused {
+        transient: refused_for_now(done),
+    })
 }
 
 /// A keyword is an atom (RFC 9051 §9: `flag-keyword = atom`, minus

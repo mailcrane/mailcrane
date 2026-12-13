@@ -6,8 +6,10 @@
 //! `BODYSTRUCTURE` names it (RFC 9051 §7.5.2), with a partial
 //! `BODY.PEEK[<part>]<0.n>` (RFC 9051 §6.4.5): no attachment is downloaded,
 //! no `\Seen` flag is set, and the body stays not downloaded. At most
-//! [`mailcrane_imap::TEXT_PART_MAX_OCTETS`] of a part are read; a longer one is indexed from
-//! its start. An encrypted message (RFC 1847 `multipart/encrypted`, S/MIME
+//! [`mailcrane_imap::TEXT_PART_MAX_OCTETS`] of a part are read; a longer one
+//! is left to the body download, as is a message with more than one text
+//! part shown: the full parse checks all of its text for armour (#526),
+//! which one part, or the start of one, can't stand for. An encrypted message (RFC 1847 `multipart/encrypted`, S/MIME
 //! `application/pkcs7-mime`) has no text to index: its rows are marked so,
 //! and so is a message with no text part a reader shows.
 //!
@@ -47,8 +49,12 @@ pub fn candidates(
 
 /// Indexes one batch over an IMAP session that has the batch's `folder`
 /// selected with `uidvalidity`. `saved` counts the rows written (text or
-/// no text). A message the server doesn't describe or doesn't return is
-/// left as it was, for a later run.
+/// no text). Every message of the batch is written, so none is taken up
+/// again by a later run, except those the server refused for now
+/// ([`PartText::Later`]) and, when the call fails, all of them. A message
+/// the server doesn't describe, or whose text part it doesn't return, is
+/// marked as having no text to index: its text is found once its body is
+/// downloaded.
 pub async fn imap_text_batch(
     store: &Store,
     session: &mut Session,
@@ -64,8 +70,6 @@ pub async fn imap_text_batch(
     let described = session.uid_fetch_headers(&uids).await?;
     let mut wanted: Vec<(u32, String)> = Vec::new();
     let mut parts: Vec<(u32, TextPart)> = Vec::new();
-    // A message whose description can't be read stays unsearched: only
-    // this run leaves it out (`tried`).
     let mut none: Vec<u32> = Vec::new();
     for message in described.messages {
         let (Some(uid), Some(location)) = (message.uid, message.text_part) else {
@@ -79,7 +83,11 @@ pub async fn imap_text_batch(
                 wanted.push((uid, part.section.clone()));
                 parts.push((uid, part));
             }
-            TextLocation::Encrypted | TextLocation::NoText => none.push(uid),
+            // Several text parts: the full parse checks them all for
+            // armour (#526), so one part alone can't be indexed.
+            TextLocation::Encrypted | TextLocation::NoText | TextLocation::Several => {
+                none.push(uid)
+            }
         }
     }
     let identity = |uid| RowIdentity::Imap {
@@ -96,19 +104,28 @@ pub async fn imap_text_batch(
         }
         Ok(())
     };
+    // Every message but those asked for again later gets a row state.
+    let mut left: HashSet<u32> = uids.iter().copied().collect();
     for uid in none {
+        left.remove(&uid);
         write(uid, "", "", TextState::NoText)?;
     }
-    if wanted.is_empty() {
-        return Ok(outcome);
-    }
-    for (uid, fetched) in session.uid_fetch_text_parts(&wanted).await? {
+    let fetched = if wanted.is_empty() {
+        Vec::new()
+    } else {
+        session.uid_fetch_text_parts(&wanted).await?
+    };
+    for (uid, fetched) in fetched {
         let Some((_, part)) = parts.iter().find(|(u, _)| *u == uid) else {
             continue;
         };
+        left.remove(&uid);
         let (text, snippet) = match fetched {
-            PartText::Text { bytes, cut } => decode(part, &bytes, cut),
-            PartText::Refused => (String::new(), String::new()),
+            // What lies past the cut is unknown: armour there hides the
+            // whole text in the full parse (#526), so none is indexed.
+            PartText::Text { cut: true, .. } | PartText::Refused => (String::new(), String::new()),
+            PartText::Text { bytes, cut: false } => decode(part, &bytes),
+            PartText::Later => continue,
         };
         if text.trim().is_empty() {
             write(uid, "", "", TextState::NoText)?;
@@ -116,20 +133,19 @@ pub async fn imap_text_batch(
             write(uid, &text, &snippet, TextState::TextPart)?;
         }
     }
+    // Not described, no text part, or its part not returned (`NIL`).
+    for uid in left {
+        write(uid, "", "", TextState::NoText)?;
+    }
     Ok(outcome)
 }
 
-/// The readable text and snippet of a text part's content, decoded as its
-/// transfer encoding and charset say (RFC 2045), through the same parser
-/// as a downloaded body, so an HTML part gives its visible words and armour
-/// gives nothing. A `cut` part is decoded only up to its last whole word.
-fn decode(part: &TextPart, bytes: &[u8], cut: bool) -> (String, String) {
+/// The readable text and snippet of a whole text part's content, decoded
+/// as its transfer encoding and charset say (RFC 2045), through the same
+/// parser as a downloaded body, so an HTML part gives its visible words and
+/// armour gives nothing.
+fn decode(part: &TextPart, bytes: &[u8]) -> (String, String) {
     let encoding = part.encoding.as_deref().unwrap_or("7bit");
-    let content = if cut {
-        whole_groups(bytes, encoding)
-    } else {
-        bytes
-    };
     // The labels are checked by the parser (letters, digits and `-_.:+`
     // only), so they can't end the header line or add a parameter.
     let mut raw = format!(
@@ -143,43 +159,8 @@ fn decode(part: &TextPart, bytes: &[u8], cut: bool) -> (String, String) {
         "\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n"
     ));
     let mut raw = raw.into_bytes();
-    raw.extend_from_slice(content);
-    let (mut text, snippet) = parse_body(MessageId(0), &raw).into_text();
-    if cut {
-        // The last word may be half of one, or half a character.
-        match text.rfind(char::is_whitespace) {
-            Some(end) => text.truncate(end),
-            None => text.clear(),
-        }
-    }
-    (text, snippet)
-}
-
-/// `bytes` cut back so a transfer encoding decodes them whole: base64 to
-/// whole groups of four characters, quoted-printable without a half escape
-/// at the end (RFC 2045 §6.7, §6.8).
-fn whole_groups<'a>(bytes: &'a [u8], encoding: &str) -> &'a [u8] {
-    if encoding.eq_ignore_ascii_case("base64") {
-        let mut count: usize = 0;
-        let mut end: usize = 0;
-        for (i, b) in bytes.iter().enumerate() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
-                count = count.saturating_add(1);
-                if count.is_multiple_of(4) {
-                    end = i.saturating_add(1);
-                }
-            }
-        }
-        bytes.get(..end).unwrap_or_default()
-    } else if encoding.eq_ignore_ascii_case("quoted-printable") {
-        let tail = bytes.len().saturating_sub(2);
-        match bytes.iter().rposition(|b| *b == b'=') {
-            Some(at) if at >= tail => bytes.get(..at).unwrap_or_default(),
-            _ => bytes,
-        }
-    } else {
-        bytes
-    }
+    raw.extend_from_slice(bytes);
+    parse_body(MessageId(0), &raw).into_text()
 }
 
 #[cfg(test)]

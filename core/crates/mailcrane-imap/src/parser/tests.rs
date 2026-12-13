@@ -1538,25 +1538,65 @@ fn an_encrypted_attachment_leaves_the_text_readable() {
 /// `text/html` one (RFC 2046 §5.1.4: the same content).
 #[test]
 fn plain_wins_over_html_only_as_its_alternative() {
-    // An HTML body and a plain footer added by a list: the body.
-    assert_eq!(
-        text_of(
-            "((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 10 1)(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 20 1 NIL (\"INLINE\" NIL) NIL) \"MIXED\")"
-        ),
-        part("1", true, None, "7BIT", 10)
-    );
     assert_eq!(
         text_of(
             "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)(\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 20 1) \"ALTERNATIVE\")"
         ),
         part("1", false, None, "7BIT", 10)
     );
-    // A plain part outside the HTML's alternative is not its version.
+    // An HTML version beside a related image is still the same text.
     assert_eq!(
-        text_of(
-            "(((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 10 1)(\"IMAGE\" \"PNG\" NIL NIL NIL \"BASE64\" 5 NIL) \"ALTERNATIVE\")(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 20 1 NIL (\"INLINE\" NIL) NIL) \"MIXED\")"
-        ),
-        part("1.1", true, None, "7BIT", 10)
+        text_of(&format!(
+            "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 20 1){IMAGE} \"RELATED\") \"ALTERNATIVE\")"
+        )),
+        part("1", false, None, "7BIT", 10)
+    );
+}
+
+/// #2071 review: the full parse reads every text part it shows (#1610)
+/// and checks them all for armour (#526), so a message with more than one
+/// text beside another (not its alternative version) is `Several`: a list
+/// footer after the body, a note before an inline PGP block.
+#[test]
+fn text_beside_more_text_is_several() {
+    const PLAIN: &str = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)";
+    const INLINE: &str = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 20 1 NIL (\"INLINE\" NIL) NIL)";
+    const HTML: &str = "(\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 30 1)";
+    for structure in [
+        format!("({PLAIN}{INLINE} \"MIXED\")"),
+        format!("({HTML}{INLINE} \"MIXED\")"),
+        // A plain part outside the HTML's alternative is not its version.
+        format!("(({HTML}{IMAGE} \"ALTERNATIVE\"){INLINE} \"MIXED\")"),
+        format!("(({PLAIN}{HTML} \"ALTERNATIVE\"){INLINE} \"MIXED\")"),
+        // Two parts in one branch of an alternative are both shown.
+        format!("(({PLAIN}{INLINE} \"MIXED\"){HTML} \"ALTERNATIVE\")"),
+    ] {
+        assert_eq!(text_of(&structure), TextLocation::Several, "{structure}");
+    }
+}
+
+/// #2071 review: a `multipart/encrypted` after readable text (a forwarded
+/// or partly encrypted message) leaves that text readable; only one the
+/// reader opens as the message hides it (RFC 1847 §2.2).
+#[test]
+fn encrypted_content_after_the_text_leaves_it_readable() {
+    const ENCRYPTED: &str = "((\"APPLICATION\" \"PGP-ENCRYPTED\" NIL NIL NIL \"7BIT\" 10)(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"7BIT\" 900) \"ENCRYPTED\" (\"PROTOCOL\" \"application/pgp-encrypted\" \"BOUNDARY\" \"b\"))";
+    const PLAIN: &str = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)";
+    assert_eq!(
+        text_of(&format!("({PLAIN}{ENCRYPTED} \"MIXED\")")),
+        part("1", false, None, "7BIT", 10)
+    );
+    // Deeper, still after the text.
+    assert_eq!(
+        text_of(&format!(
+            "({PLAIN}({ENCRYPTED}{IMAGE} \"MIXED\") \"MIXED\")"
+        )),
+        part("1", false, None, "7BIT", 10)
+    );
+    // First, it is the message.
+    assert_eq!(
+        text_of(&format!("({ENCRYPTED}{PLAIN} \"MIXED\")")),
+        TextLocation::Encrypted
     );
 }
 

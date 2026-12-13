@@ -177,6 +177,11 @@ pub enum TextLocation {
     /// No part a reader shows as text: images only, a calendar, an
     /// attached message, text only in attachments.
     NoText,
+    /// More than one text part a reader shows beside each other (not
+    /// versions of one text in a `multipart/alternative`): the full parse
+    /// reads them all and checks them all for armour (#526), so one part
+    /// alone can't stand for the message.
+    Several,
 }
 
 /// The longest `charset` or transfer encoding name a [`TextPart`] keeps.
@@ -209,15 +214,29 @@ struct Found {
     alternative: Option<String>,
     /// The first such `text/plain` sibling.
     plain_sibling: Option<TextPart>,
-    /// Whether any part is encrypted content.
+    /// Whether the message is encrypted content: the message itself, or
+    /// what comes first in it, before any text.
     encrypted: bool,
+    /// The part numbers of the `multipart/alternative` parts walked, at
+    /// most [`MAX_ALTERNATIVES`]: text in one of their parts is another
+    /// version of text in another.
+    alternatives: Vec<String>,
+    /// Whether a text part is shown beside `text`, not as a version of it.
+    more_text: bool,
 }
+
+/// The most `multipart/alternative` part numbers [`Found`] keeps. Past
+/// them, later text is taken as more text, never as a version of `text`:
+/// the message is then left to the full parse.
+const MAX_ALTERNATIVES: usize = 64;
 
 impl Found {
     /// Where the text is, once the whole structure is walked.
     fn text_location(&mut self) -> TextLocation {
         if self.encrypted {
             TextLocation::Encrypted
+        } else if self.more_text {
+            TextLocation::Several
         } else if let Some(part) = self.plain_sibling.take().or_else(|| self.text.take()) {
             TextLocation::Part(part)
         } else {
@@ -264,6 +283,9 @@ impl Found {
                 && self.plain_sibling.is_none()
                 && self.alternative.as_deref() == Some(parent);
             if !sibling {
+                if !self.is_version_of_text(section) {
+                    self.more_text = true;
+                }
                 return;
             }
         }
@@ -299,6 +321,26 @@ impl Found {
             }
             self.text = Some(part);
         }
+    }
+}
+
+impl Found {
+    /// Whether the part numbered `section` is another version of `text`:
+    /// the smallest multipart holding both is a `multipart/alternative`
+    /// (RFC 2046 §5.1.4), so they are in different ones of its parts.
+    fn is_version_of_text(&self, section: &str) -> bool {
+        let Some(text) = &self.text else {
+            return false;
+        };
+        let mut common: Vec<&str> = Vec::new();
+        for (a, b) in text.section.split('.').zip(section.split('.')) {
+            if a != b {
+                break;
+            }
+            common.push(a);
+        }
+        let holder = common.join(".");
+        self.alternatives.contains(&holder)
     }
 }
 
@@ -595,8 +637,14 @@ fn structure(
             Parent::Other
         };
         // RFC 1847 §2.2: whatever its protocol, its parts are ciphertext
-        // and the key exchange, never text to index.
-        found.encrypted |= subtype.text_is("ENCRYPTED");
+        // and the key exchange, never text to index. It is the message
+        // when it comes first, before any text; after readable text (a
+        // forwarded encrypted message), that text is still what the full
+        // parse shows.
+        found.encrypted |= place.first && found.text.is_none() && subtype.text_is("ENCRYPTED");
+        if parent == Parent::Alternative && found.alternatives.len() < MAX_ALTERNATIVES {
+            found.alternatives.push(section.to_owned());
+        }
         let protocol = protocol_parts(items, bodies);
         for (i, item) in items.iter().take(bodies).enumerate() {
             let place = Place {

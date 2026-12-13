@@ -1,0 +1,28 @@
+From: Bob <bob@example.org>
+To: alice@example.org
+Message-ID: <fwd-pgp@example.org>
+Date: Mon, 1 Jan 2024 10:00:00 +0000
+Subject: Forwarded
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b5"
+
+--b5
+Content-Type: text/plain; charset=utf-8
+
+Forwarding the numbat file, encrypted below.
+--b5
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="b6"
+
+--b6
+Content-Type: application/pgp-encrypted
+
+Version: 1
+--b6
+Content-Type: application/octet-stream
+
+-----BEGIN PGP MESSAGE-----
+
+hQEMA0fwdcipher
+-----END PGP MESSAGE-----
+--b6--
+--b5--
