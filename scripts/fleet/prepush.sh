@@ -202,7 +202,7 @@ fi
 
 # A fleet test the branch adds needs its entry in test-times.json, and the shard plan must fit CI's limit (#2092,
 # prepush.ps1's twin): only the plan runs, no test. The shard count is the one ci.yml gives run-fleet-tests.ps1.
-fleet_tests=$(printf '%s\n' "$changed" | grep -E '^scripts/fleet/([^/]+\.test\.ps1|test-times\.json)$' || true)
+fleet_tests=$(printf '%s\n' "$changed" | grep -E '^scripts/fleet/([^/]+\.test\.ps1|test-[^/]+\.ps1|test-times\.json)$' || true)
 if [ -n "$fleet_tests" ]; then
     ps=""
     if command -v powershell.exe >/dev/null 2>&1; then ps=powershell.exe
@@ -211,8 +211,8 @@ if [ -n "$fleet_tests" ]; then
         echo "prepush: no PowerShell on PATH, so CI's fleet job checks test-times.json."
     else
         shards=$(sed -n 's/.*run-fleet-tests\.ps1.* -Shards \([0-9][0-9]*\).*/\1/p' .github/workflows/ci.yml 2>/dev/null | head -n 1)
-        new_tests=$(printf '%s\n' "$fleet_tests" | grep -E '\.test\.ps1$' | sed 's|.*/||' | paste -sd, - || true)
-        "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/run-fleet-tests.ps1" -CheckTimes -Dir "$root/scripts/fleet" -Shards "${shards:-4}" -Files "$new_tests" || failed=1
+        new_tests=$(printf '%s\n' "$fleet_tests" | grep -E '\.ps1$' | sed 's|.*/||' | paste -sd, - || true)
+        "$ps" -NoProfile -ExecutionPolicy Bypass -File "$(cd "$(dirname "$0")" && pwd)/run-fleet-tests.ps1" -CheckTimes -Dir "$root/scripts/fleet" -Shards "${shards:-4}" ${new_tests:+-Files "$new_tests"} || failed=1
     fi
 fi
 if [ -z "$kotlin" ] && [ -z "$rust" ]; then

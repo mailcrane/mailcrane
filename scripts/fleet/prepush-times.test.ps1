@@ -66,6 +66,21 @@ try {
         $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $prepush -Base main 2>&1 | ForEach-Object { "$_" }) -join "`n"
         Check ($LASTEXITCODE -eq 0 -and $out -match 'fleet-times: ok') "prepush.ps1: with its entry it passes (got $LASTEXITCODE):`n$out"
 
+        # Only test-times.json changes (no new test): the check still runs and passes. Then a test-*.ps1 with no entry fails.
+        git add -A 2>&1 | Out-Null
+        git -c user.name=t -c user.email=t@example.invalid commit -q -m times 2>&1 | Out-Null
+        git checkout -q -b json main 2>&1 | Out-Null
+        [IO.File]::WriteAllText((Join-Path $repo 'scripts/fleet/test-times.json'), '{ "a.test.ps1": 6 }', $utf8)
+        git add -A 2>&1 | Out-Null
+        git -c user.name=t -c user.email=t@example.invalid commit -q -m json 2>&1 | Out-Null
+        $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $prepush -Base main 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        Check ($LASTEXITCODE -eq 0 -and $out -match 'fleet-times: ok') "prepush.ps1: a times-only change passes (got $LASTEXITCODE):`n$out"
+        [IO.File]::WriteAllText((Join-Path $repo 'scripts/fleet/test-widget.ps1'), "exit 0`n", $utf8)
+        git add -A 2>&1 | Out-Null
+        git -c user.name=t -c user.email=t@example.invalid commit -q -m widget 2>&1 | Out-Null
+        $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $prepush -Base main 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        Check ($LASTEXITCODE -eq 1 -and $out -match '"test-widget\.ps1": <seconds>,') "prepush.ps1: a new test-*.ps1 with no entry fails (got $LASTEXITCODE):`n$out"
+        git checkout -q topic 2>&1 | Out-Null
         # The POSIX twin, with Git's own sh when there is one.
         $sh = Join-Path (Split-Path (Split-Path (Get-Command git).Source -Parent) -Parent) 'bin\sh.exe'
         if (Test-Path -LiteralPath $sh) {
