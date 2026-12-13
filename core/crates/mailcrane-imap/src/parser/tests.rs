@@ -550,6 +550,19 @@ fn a_malformed_fetch_recovers_only_a_top_level_uid() {
         ("* 5 FETCH (FLAGS (\\Seen UID 3\r\n", None),
         ("* 5 FETCH ) UID 3 (\r\n", None),
         ("* 5 FETCH (MODSEQ (x)) UID 3\r\n", None),
+        // #2068 review: FLAGS without its list puts `uid` where an item name
+        // stands; the order is broken, so nothing is trusted.
+        ("* 11 FETCH (FLAGS \\Seen uid 99 UID 12)\r\n", None),
+        ("* 5 FETCH (X-UNKNOWN 1 UID 12 MODSEQ (x))\r\n", None),
+        ("* 5 FETCH (UID[12] MODSEQ (x))\r\n", None),
+        (
+            "* 5 FETCH (RFC822.SIZE 9 BODY[HEADER]<0> NIL FLAGS () UID 12 MODSEQ (x))\r\n",
+            Some(12),
+        ),
+        (
+            "* 5 FETCH (X-GM-LABELS (uid 99) UID 12 MODSEQ 5)\r\n",
+            Some(12),
+        ),
     ] {
         assert_eq!(
             fetch(line),

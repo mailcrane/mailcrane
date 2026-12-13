@@ -798,52 +798,157 @@ pub(crate) fn parse_uid_ranges(set: &[u8]) -> Option<Vec<(u32, u32)>> {
         .collect()
 }
 
-/// Looks for a top-level `UID <nz-number>` item in an unreadable FETCH,
-/// before any literal or string (#1994). RFC 9051 §7.5.2: `msg-att` is a
-/// parenthesised list of item names and values, so `UID` names an item only
-/// at the top level of that list, never inside `FLAGS (...)` or a
-/// `BODY[...]` section; its value is a `uniqueid`, an `nz-number` (§9).
-/// Anything it can't be sure of gives `None`, which makes the caller delete
-/// nothing.
+/// Looks for a `UID <nz-number>` item in an unreadable FETCH, before any
+/// literal or string (#1994). RFC 9051 §7.5.2: `msg-att` is a parenthesised
+/// list of item names, each followed by its value, so the items are read in
+/// order from the start: a known name, then a value of the kind that name
+/// takes. `UID` counts only where a name stands, never inside `FLAGS (...)`
+/// or a `BODY[...]` section, nor as the value of an item whose list is
+/// missing (`FLAGS \Seen uid 99 UID 12`, #2068 review). Its value is a
+/// `uniqueid`, an `nz-number` (§9). An unknown name, a value of the wrong
+/// kind, a string or a literal before the UID gives `None`, which makes the
+/// caller delete nothing.
 fn find_uid(bytes: &[u8]) -> Option<u32> {
-    // Depth 1 is inside the items' own `(`, where an item name stands.
-    let mut depth = 0u32;
-    let mut word_start: Option<usize> = None;
-    // The word before was a top-level `UID`.
-    let mut after_uid = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if !matches!(
-            b,
-            b' ' | b'(' | b')' | b'[' | b']' | b'\r' | b'\n' | b'"' | b'{'
-        ) {
-            word_start.get_or_insert(i);
-            continue;
+    let mut scan = UidScan { bytes, pos: 0 };
+    while scan.peek()? == b' ' {
+        scan.step();
+    }
+    scan.expect(b'(')?;
+    loop {
+        let name = scan.word()?;
+        let section = scan.peek()? == b'[';
+        if section {
+            scan.group()?;
+            // A partial fetch's `<origin>` (RFC 9051 §7.5.2).
+            if scan.peek()? == b'<' {
+                scan.word()?;
+            }
         }
-        if let Some(start) = word_start.take() {
-            let word = bytes.get(start..i)?;
-            if after_uid {
-                // The value ends at a space, a `)` or the line's end; `{`,
-                // `"`, `(` or `[` straight after it is no number.
-                return matches!(b, b' ' | b')' | b'\r' | b'\n')
-                    .then(|| nz_number(word))
+        scan.expect(b' ')?;
+        match fetch_item_kind(name, section)? {
+            ItemKind::Uid => {
+                let value = scan.word()?;
+                return matches!(scan.peek()?, b' ' | b')')
+                    .then(|| nz_number(value))
                     .flatten();
             }
-            after_uid = depth == 1 && word.eq_ignore_ascii_case(b"UID");
-        } else if after_uid && b != b' ' {
-            // `UID (` or `UID [`: no number follows.
-            return None;
+            ItemKind::List => {
+                if scan.peek()? != b'(' {
+                    return None;
+                }
+                scan.group()?;
+            }
+            ItemKind::Word => {
+                scan.word()?;
+            }
         }
-        match b {
-            b'(' | b'[' => depth = depth.checked_add(1)?,
-            // Back at depth 0, the items have ended without a top-level UID;
-            // below it, the brackets don't balance.
-            b')' | b']' => depth = depth.checked_sub(1).filter(|d| *d > 0)?,
-            b' ' => {}
-            // A string, a literal or the line's end: stop.
-            _ => return None,
+        // Another item after a space; `)` ends the items with no UID.
+        scan.expect(b' ')?;
+    }
+}
+
+/// What value a FETCH item name takes, for [`find_uid`].
+enum ItemKind {
+    Uid,
+    /// A parenthesised list.
+    List,
+    /// An atom or number (`NIL` included); a string or literal stops the scan.
+    Word,
+}
+
+/// The kind of value each FETCH item takes: RFC 9051 §7.5.2, RFC 7162
+/// §3.1.4.1 (`MODSEQ`), RFC 8474 §5 (`EMAILID`, `THREADID`), RFC 8514 §4
+/// (`SAVEDATE`), RFC 8970 §3 (`PREVIEW`) and Gmail's `X-GM-*`. An unknown
+/// name gives `None`.
+fn fetch_item_kind(name: &[u8], section: bool) -> Option<ItemKind> {
+    let is = |n: &str| name.eq_ignore_ascii_case(n.as_bytes());
+    if section {
+        // `BODY[...]`, `BINARY[...]`, `BINARY.SIZE[...]`:
+        // an nstring, or a number for `BINARY.SIZE`.
+        return ["BODY", "BINARY", "BINARY.SIZE"]
+            .iter()
+            .any(|n| is(n))
+            .then_some(ItemKind::Word);
+    }
+    if is("UID") {
+        Some(ItemKind::Uid)
+    } else if ["FLAGS", "ENVELOPE", "BODYSTRUCTURE", "BODY", "MODSEQ"]
+        .iter()
+        .chain(&["EMAILID", "THREADID", "X-GM-LABELS"])
+        .any(|n| is(n))
+    {
+        Some(ItemKind::List)
+    } else if [
+        "RFC822.SIZE",
+        "INTERNALDATE",
+        "RFC822",
+        "RFC822.HEADER",
+        "RFC822.TEXT",
+        "SAVEDATE",
+        "PREVIEW",
+        "X-GM-MSGID",
+        "X-GM-THRID",
+    ]
+    .iter()
+    .any(|n| is(n))
+    {
+        Some(ItemKind::Word)
+    } else {
+        None
+    }
+}
+
+/// A cursor over an unreadable FETCH for [`find_uid`]. Every step returns
+/// `None` at a string, a literal, the line's end or the end of the bytes.
+struct UidScan<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> UidScan<'a> {
+    fn step(&mut self) {
+        self.pos = self.pos.saturating_add(1);
+    }
+
+    fn peek(&self) -> Option<u8> {
+        match self.bytes.get(self.pos).copied()? {
+            b'"' | b'{' | b'\r' | b'\n' => None,
+            b => Some(b),
         }
     }
-    None
+
+    fn expect(&mut self, want: u8) -> Option<()> {
+        if self.peek()? != want {
+            return None;
+        }
+        self.step();
+        Some(())
+    }
+
+    /// A non-empty run of bytes up to a space, bracket, string or literal.
+    fn word(&mut self) -> Option<&'a [u8]> {
+        let start = self.pos;
+        while !matches!(self.peek()?, b' ' | b'(' | b')' | b'[' | b']') {
+            self.step();
+        }
+        self.bytes.get(start..self.pos).filter(|w| !w.is_empty())
+    }
+
+    /// A `(...)` or `[...]` group, nested ones included, up to its close.
+    fn group(&mut self) -> Option<()> {
+        let mut depth = 0u32;
+        loop {
+            match self.peek()? {
+                b'(' | b'[' => depth = depth.checked_add(1)?,
+                b')' | b']' => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+            self.step();
+            if depth == 0 {
+                return Some(());
+            }
+        }
+    }
 }
 
 /// An `nz-number` (RFC 9051 §9) that fits a `u32`: digits only, not 0.

@@ -3054,25 +3054,30 @@ async fn a_zero_uidnext_does_not_fail_the_sync() {
 }
 
 /// #1994: an unreadable flags response with `uid 99` among its keywords
-/// and the real `UID 12` after them. The compare takes 12 as present, not
-/// 99, so it keeps 12 and deletes only the real expunge.
+/// and the real `UID 12` after them, or (#2068 review) `FLAGS` without its
+/// list, which puts `uid` where an item name stands. The compare never
+/// takes 99 for 12, so it keeps 12 and deletes only the real expunge.
 #[tokio::test]
 async fn a_uid_keyword_in_an_unreadable_fetch_deletes_nothing_else() {
-    let imap = fake(12, Some(Quirk::NoCondstore), &[]).await;
-    let mailbox = imap.mailbox();
-    let (store, account, folder) = setup();
-    let events = Events::default();
-    let mut session = connect(&imap).await;
-    synced(&store, &mut session, &events, account, folder).await;
+    for line in [
+        "* 11 FETCH (FLAGS (\\Seen uid 99) UID 12 MODSEQ (x))",
+        "* 11 FETCH (FLAGS \\Seen uid 99 UID 12)",
+    ] {
+        let imap = fake(12, Some(Quirk::NoCondstore), &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
 
-    mailbox.expunge(INBOX, 3).await;
-    mailbox
-        .replace_flags_line_once(12, "* 11 FETCH (FLAGS (\\Seen uid 99) UID 12 MODSEQ (x))")
-        .await;
-    let report = sync_changes(&store, &mut session, &events, account, folder).await;
-    assert_eq!(report.strategy, Strategy::Compare);
-    assert_eq!(
-        store.list_uids(folder).expect("uids"),
-        [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    );
+        mailbox.expunge(INBOX, 3).await;
+        mailbox.replace_flags_line_once(12, line).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Compare, "{line}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            "{line}"
+        );
+    }
 }
