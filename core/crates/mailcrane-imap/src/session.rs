@@ -1618,7 +1618,8 @@ pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 /// name 1 plus 2 a parameter (a key and a value, #1884). Text a response
 /// keeps as a whole string counts 1 item for each [`KEPT_BYTES_PER_ITEM`]
 /// bytes kept (#2094): an untagged OK/NO/BAD's text and code, an unknown
-/// response's name and an ESEARCH tag. It counts what was kept, not what
+/// response's name and an ESEARCH tag, and a FETCH's flags (all of them
+/// summed) and INTERNALDATE (#2097). It counts what was kept, not what
 /// was read: `String::from_utf8_lossy` keeps each invalid byte as U+FFFD,
 /// 3 bytes. The byte budget counts what was read, not what parsing it
 /// kept, which can be about 20 times as much.
@@ -1676,9 +1677,20 @@ fn items(u: &Untagged, tag: &str) -> usize {
                     n.saturating_add(1).saturating_add(params.saturating_mul(2))
                 })
             });
+            // Flags and the date are quoted strings or literals, kept
+            // lossily: the bytes of all flags are summed, then counted, so
+            // short real flags add little (#2097).
+            let flag_bytes = data.flags.as_ref().map_or(0, |flags| {
+                flags
+                    .iter()
+                    .fold(0usize, |n, flag| n.saturating_add(flag.len()))
+            });
+            let date_bytes = data.internal_date.as_ref().map_or(0, String::len);
             flags
                 .saturating_add(addresses.saturating_mul(4))
                 .saturating_add(names)
+                .saturating_add(text_items(flag_bytes))
+                .saturating_add(text_items(date_bytes))
         }
         Untagged::Search(list) => list.len(),
         // Each UID a range stands for, as `* SEARCH` would list it: the
@@ -1781,6 +1793,42 @@ mod items_tests {
         assert_eq!(
             items(&condition(Some(caps), "d".repeat(100)), "A0001"),
             1 + 3 + 2
+        );
+    }
+
+    /// #2097: a FETCH counts 1, 1 a flag, and 1 for each 50 bytes of all
+    /// its flags and its INTERNALDATE kept, rounded down; hand-counted.
+    #[test]
+    fn fetch_flags_and_date_count_one_item_each_50_bytes_kept() {
+        let fetch = |flags: Vec<String>, date: Option<String>| {
+            Untagged::Fetch(Box::new(FetchData {
+                flags: Some(flags),
+                internal_date: date,
+                ..FetchData::default()
+            }))
+        };
+        let real = vec!["\\Seen".to_owned(), "\\Answered".to_owned()];
+        let date = "17-Jul-1996 02:44:25 -0700".to_owned();
+        assert_eq!(date.len(), 26);
+        // As before: the response and 2 flags.
+        assert_eq!(items(&fetch(real, Some(date)), "A0001"), 3);
+        // 100 U+FFFD are 300 bytes: the response, the flag, 6.
+        let wide = "\u{FFFD}".repeat(100);
+        assert_eq!(items(&fetch(vec![wide], None), "A0001"), 8);
+        // A 300-byte date: the response, 6.
+        assert_eq!(items(&fetch(Vec::new(), Some("a".repeat(300))), "A0001"), 7);
+        // Bytes of all flags add up before rounding: 2 x 25 is 1 more.
+        assert_eq!(
+            items(&fetch(vec!["a".repeat(25); 2], None), "A0001"),
+            1 + 2 + 1
+        );
+        // 49 and 50 bytes: 0 and 1 more.
+        assert_eq!(items(&fetch(vec!["a".repeat(49)], None), "A0001"), 2);
+        assert_eq!(items(&fetch(vec!["a".repeat(50)], None), "A0001"), 3);
+        // `MAX_FLAGS` short flags: 4,096 x 5 bytes is 409 more.
+        assert_eq!(
+            items(&fetch(vec!["\\Seen".to_owned(); 4_096], None), "A0001"),
+            1 + 4_096 + 409
         );
     }
 

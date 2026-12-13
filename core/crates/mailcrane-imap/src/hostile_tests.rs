@@ -385,6 +385,73 @@ async fn real_answers_with_a_few_long_status_lines_fit() {
     session.noop().await.expect("fits");
 }
 
+// ---- #2097: the text a FETCH keeps counts toward the total -------------
+
+/// 60,000,000 bytes: under `max_literal` (64 MiB), and two fit the 128 MiB
+/// byte budget.
+const BIG_LITERAL: usize = 60_000_000;
+
+/// Two FETCH responses, each `* n FETCH (UID n <before>{len}` + `len` copies
+/// of `byte` + `<after>)`, then the tagged OK for the command under test and
+/// one for the next.
+fn two_fetches(before: &str, byte: u8, len: usize, after: &str) -> Script {
+    let limits = Limits::default();
+    assert!(len < limits.max_literal);
+    assert!(2 * (len + 2 * limits.max_line) < limits.max_command_bytes);
+    let mut script = Script::new();
+    for uid in 1..=2 {
+        script = script
+            .text(&format!("* {uid} FETCH (UID {uid} {before}{{{len}}}\r\n"))
+            .fill_with(byte, len)
+            .text(&format!("{after})\r\n"));
+    }
+    script.text("A0001 OK done\r\n").text("A0002 OK done\r\n")
+}
+
+async fn fetch_flags(session: &mut Session) -> Result<(), ImapError> {
+    session.uid_fetch_flags(1, 10, None).await.map(|_| ())
+}
+
+#[tokio::test]
+async fn fetch_flags_with_invalid_utf8_are_counted_by_what_they_keep() {
+    // Each `0xFF` is kept as U+FFFD, 3 bytes: 360 MB kept from 120 MB read,
+    // counted as 2 flags before.
+    let (mut session, _) = two_fetches("FLAGS (", 0xFF, BIG_LITERAL, ")").session();
+    let result = fetch_flags(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn fetch_flags_with_ascii_text_are_counted_by_what_they_keep() {
+    // Kept 1:1, so it takes more than the 125 MB `MAX_COMMAND_ITEMS`
+    // allows: 2 x 63 MB is 2.52 M items, still under the byte budget.
+    let (mut session, _) = two_fetches("FLAGS (", b'a', 63_000_000, ")").session();
+    let result = fetch_flags(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn fetch_internal_dates_with_invalid_utf8_are_counted_by_what_they_keep() {
+    // Counted as nothing before.
+    let (mut session, _) = two_fetches("INTERNALDATE ", 0xFF, BIG_LITERAL, "").session();
+    let result = fetch_flags(&mut session).await;
+    refused_then_next_runs(session, result).await;
+}
+
+#[tokio::test]
+async fn fetch_envelope_text_is_kept_as_read_and_fits() {
+    // ENVELOPE strings are kept as the bytes sent, 1:1 with what was read,
+    // so the byte budget alone bounds them: two 60 MB subjects fit (#2097).
+    let (mut session, _) = two_fetches(
+        "ENVELOPE (NIL ",
+        b'a',
+        BIG_LITERAL,
+        " NIL NIL NIL NIL NIL NIL NIL NIL)",
+    )
+    .session();
+    session.noop().await.expect("fits");
+}
+
 #[tokio::test]
 async fn two_bodies_at_the_budget_fit_and_one_byte_more_does_not() {
     // The budget is at least one whole response (`max_literal` and a line
