@@ -54,6 +54,12 @@ const MAX_CHANGE_PAGES: usize = 200;
 /// Deepest mailbox nesting followed when building folder paths.
 const MAX_DEPTH: usize = 32;
 
+/// Emails asked for one at a time after a text call's answer went over the
+/// response cap (#2139 self-review): the rest of the chunk keeps no state
+/// and waits for a later batch, so a server whose answers are all too large
+/// costs at most this many more calls per chunk while the account is locked.
+const TEXT_ONE_BY_ONE: usize = 4;
+
 /// Refused downloads in a row after which a prefetch batch stops (#886 review).
 const PREFETCH_REFUSALS_STOP: usize = 3;
 
@@ -444,10 +450,12 @@ impl<'a> JmapSyncer<'a> {
     /// most [`mailcrane_jmap::TEXT_VALUE_MAX_BYTES`] of each, in calls of at
     /// most the server's `maxObjectsInGet`. Each row is written only while
     /// it still holds that email (#503) and has no downloaded body. Every
-    /// row of the batch gets a state, so none is asked for again: one the
+    /// row asked for gets a state, so none is asked for again: one the
     /// server doesn't return, or whose answer alone is over the response
-    /// cap, has no text to index. When a call fails nothing more is
-    /// written, and the rest stay for a later run. Sends no events.
+    /// cap, has no text to index. After an answer over the cap only the
+    /// first few of its call are asked for again ([`TEXT_ONE_BY_ONE`]); the
+    /// others keep no state, for a later batch. When a call fails nothing
+    /// more is written, and the rest stay for a later run. Sends no events.
     pub async fn text_batch(
         &mut self,
         batch: &[super::prefetch::Candidate],
@@ -464,8 +472,8 @@ impl<'a> JmapSyncer<'a> {
         }
         for chunk in rows.chunks(self.get_batch()) {
             let ids: Vec<String> = chunk.iter().map(|(_, e)| e.clone()).collect();
-            let texts = self.text_bodies(&ids).await?;
-            for (message, email_id) in chunk {
+            let (texts, asked) = self.text_bodies(&ids).await?;
+            for (message, email_id) in chunk.get(..asked).unwrap_or(chunk) {
                 let (text, snippet, state) = texts
                     .iter()
                     .find(|t| t.id == *email_id)
@@ -486,30 +494,17 @@ impl<'a> JmapSyncer<'a> {
         Ok(outcome)
     }
 
-    /// [`mailcrane_jmap::get_text_bodies`] for `ids`; an answer over the
-    /// response cap is asked for again one email at a time, and an email
-    /// whose answer alone is over it is left out.
+    /// [`mailcrane_jmap::get_text_bodies`] for `ids`, with how many of
+    /// `ids`, from the first, were asked for. See [`text_bodies_with`].
     async fn text_bodies(
         &self,
         ids: &[String],
-    ) -> Result<Vec<mailcrane_jmap::EmailText>, JmapError> {
+    ) -> Result<(Vec<mailcrane_jmap::EmailText>, usize), JmapError> {
         let (session, auth, config) = (&self.session, &self.auth, &self.config);
-        match mailcrane_jmap::get_text_bodies(session, auth, config, ids).await {
-            Err(JmapError::TooLarge) if ids.len() > 1 => {
-                let mut out = Vec::new();
-                for id in ids {
-                    let one = std::slice::from_ref(id);
-                    match mailcrane_jmap::get_text_bodies(session, auth, config, one).await {
-                        Ok(texts) => out.extend(texts),
-                        Err(JmapError::TooLarge) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(out)
-            }
-            Err(JmapError::TooLarge) => Ok(Vec::new()),
-            other => other,
-        }
+        text_bodies_with(ids, |ids| {
+            mailcrane_jmap::get_text_bodies(session, auth, config, ids)
+        })
+        .await
     }
 
     /// Carries the account's queued message actions out on the server,
@@ -2326,5 +2321,87 @@ mod catch_up_list_tests {
         assert_eq!(list.len(), 3);
         assert_eq!(format_catch_up_list(&list), "3 7:41:1764000000 9");
         assert_eq!(parse_catch_up_list(&format_catch_up_list(&list)), list);
+    }
+}
+
+/// Asks `get` for the text of `ids`. An answer over the response cap is asked
+/// for again one email at a time, for the first [`TEXT_ONE_BY_ONE`] only; an
+/// email whose answer alone is over it is left out. Returns the texts and how
+/// many of `ids`, from the first, were asked for: the others were not, and
+/// keep no state for a later batch.
+async fn text_bodies_with<'a, F, Fut>(
+    ids: &'a [String],
+    get: F,
+) -> Result<(Vec<mailcrane_jmap::EmailText>, usize), JmapError>
+where
+    F: Fn(&'a [String]) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<mailcrane_jmap::EmailText>, JmapError>>,
+{
+    match get(ids).await {
+        Err(JmapError::TooLarge) if ids.len() > 1 => {
+            let asked = ids.len().min(TEXT_ONE_BY_ONE);
+            let mut out = Vec::new();
+            for id in ids.get(..asked).unwrap_or_default() {
+                match get(std::slice::from_ref(id)).await {
+                    Ok(texts) => out.extend(texts),
+                    Err(JmapError::TooLarge) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((out, asked))
+        }
+        Err(JmapError::TooLarge) => Ok((Vec::new(), ids.len())),
+        other => other.map(|texts| (texts, ids.len())),
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn text(id: &str) -> mailcrane_jmap::EmailText {
+        mailcrane_jmap::EmailText {
+            id: id.to_owned(),
+            encrypted: false,
+            parts: Vec::new(),
+            incomplete: false,
+        }
+    }
+
+    /// #2139 self-review: an answer over the cap costs at most
+    /// [`TEXT_ONE_BY_ONE`] more calls; the rest of the chunk isn't asked for.
+    #[tokio::test]
+    async fn an_answer_over_the_cap_asks_a_few_emails_one_at_a_time() {
+        let ids: Vec<String> = (0..25).map(|i| format!("e{i}")).collect();
+        let calls = Cell::new(0);
+        let all_too_large = |_: &[String]| {
+            calls.set(calls.get() + 1);
+            async { Err(JmapError::TooLarge) }
+        };
+        let (texts, asked) = text_bodies_with(&ids, all_too_large).await.expect("ok");
+        assert!(texts.is_empty());
+        assert_eq!(asked, TEXT_ONE_BY_ONE);
+        assert_eq!(calls.get(), 1 + TEXT_ONE_BY_ONE);
+        // One email too large: the others of the first few are read.
+        let one_large = |ids: &[String]| {
+            let r = if ids.len() > 1 || ids[0] == "e1" {
+                Err(JmapError::TooLarge)
+            } else {
+                Ok(vec![text(&ids[0])])
+            };
+            async move { r }
+        };
+        let (texts, asked) = text_bodies_with(&ids, one_large).await.expect("ok");
+        let got: Vec<&str> = texts.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(got, ["e0", "e2", "e3"]);
+        assert_eq!(asked, TEXT_ONE_BY_ONE);
+        // An answer that fits asks everything once.
+        let fits = |ids: &[String]| {
+            let r = Ok(ids.iter().map(|i| text(i)).collect());
+            async move { r }
+        };
+        let (texts, asked) = text_bodies_with(&ids, fits).await.expect("ok");
+        assert_eq!((texts.len(), asked), (25, 25));
     }
 }
