@@ -203,14 +203,12 @@ if (-not $renovate) {
     # #1507's "it needs its own fix: #1510", in its notes, closed #1510. Closed by GitHub (its
     # closingIssuesReferences: into main only, and with any issue linked in the sidebar) or by
     # close-merged.ps1 (every closing keyword in the body, into website too).
-    $byGitHub = @($info.closingIssuesReferences | Where-Object { $_ } | ForEach-Object {
-            $where = "$($_.repository.owner.login)/$($_.repository.name)"
-            if ($where -eq $Repo) { "#$($_.number)" } else { "$where#$($_.number)" }
-        })
-    $byKeyword = @((Get-ClosedIssues "$($info.body)" $Repo) | ForEach-Object { "#$_" })
-    $closing = @(@($byGitHub) + @($byKeyword) | Select-Object -Unique)
+    # One shared function (#1650), also run by auto-queue and ci.yml's queue gate on a body edited later.
+    $closes = Get-StrayClosingOf $info $Repo
+    $byKeyword = @($closes.ByKeyword)
+    $closing = @($closes.Closing)
     Write-Output "merge: closes $(if ($closing.Count) { $closing -join ', ' } else { 'no issue' })."
-    $stray = @((Get-StrayClosing $closing "$($info.body)" $Repo))
+    $stray = @($closes.Stray)
     if ($stray.Count -gt 0) {
         $list = if ($stray.Count -eq 1) { $stray[0] } else { "$(($stray | Select-Object -SkipLast 1) -join ', ') and $($stray[-1])" }
         $why = if (@($stray | Where-Object { $byKeyword -notcontains $_ }).Count -gt 0) {

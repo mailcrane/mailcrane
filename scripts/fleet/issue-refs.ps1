@@ -97,6 +97,29 @@ function Get-StrayClosing([string[]] $Closing, [string] $Body, [string] $Repo) {
     return , @(@($Closing) | Where-Object { $_ -and $named -notcontains $_ })
 }
 
+# What merging a PR would close and which of it no closing line names (#1650): the one place merge.ps1 (when it
+# queues), auto-queue.ps1 (on an armed PR), ci.yml's queue gate (stray-closing.ps1) and the tests all read it, so a
+# body edited after the queueing is judged by the rule it was queued under. $Info has `body` and
+# `closingIssuesReferences` as `gh pr view --json` gives them (an array of {number, repository{name, owner{login}}});
+# the merge closes what GitHub links (closingIssuesReferences, into main only, and any Development-sidebar link)
+# and, through close-merged.ps1, every closing keyword in the body. Returns Closing (both, each once), ByKeyword,
+# ByGitHub and Stray (Closing without a closing line in the opening section), as "#n" or "owner/name#n".
+function Get-StrayClosingOf($Info, [string] $Repo) {
+    $body = "$($Info.body)"
+    $byGitHub = @(@($Info.closingIssuesReferences) | Where-Object { $_ } | ForEach-Object {
+            $where = "$($_.repository.owner.login)/$($_.repository.name)"
+            if ($where -eq $Repo) { "#$($_.number)" } else { "$where#$($_.number)" }
+        })
+    $byKeyword = @((Get-ClosedIssues $body $Repo) | ForEach-Object { "#$_" })
+    $closing = @(@($byGitHub) + @($byKeyword) | Select-Object -Unique)
+    return [pscustomobject]@{
+        Closing   = $closing
+        ByKeyword = $byKeyword
+        ByGitHub  = $byGitHub
+        Stray     = @((Get-StrayClosing $closing $body $Repo))
+    }
+}
+
 # Why this body names no issue, or $null when it does.
 function Test-IssueRefs([string] $Body, [string] $Repo) {
     $b = Remove-BodyNoise $Body

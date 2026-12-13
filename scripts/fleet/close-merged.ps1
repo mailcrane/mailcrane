@@ -190,7 +190,14 @@ foreach ($commit in @($Sha -split '[\s,]+' | Where-Object { $_ })) {
         Update-PartOf $pr
         $issues = Get-ClosedIssues "$($pr.body)" $Repo
         if ($issues.Count -eq 0) { Write-Output "close-merged: #$($pr.number) closes no issue."; continue }
+        # Only an issue a closing line at the top names (#1650): merge.ps1 checks that when it queues, but a body
+        # edited afterwards, or a PR merged by hand, can name one in its notes ("its own fix: #1510").
+        $named = @((Get-ClosingLineIssues "$($pr.body)" $Repo))
         foreach ($n in $issues) {
+            if ($named -notcontains "#$n") {
+                Write-Output "close-merged: #$($pr.number) | refused: #$n isn't named on a Closes line at the top (#1650)."
+                continue
+            }
             [string[]] $closeArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $closeIssue, "$n", '-Repo', $Repo)
             if ($DryRun) { $closeArgs += '-DryRun' }
             $out = & (Get-Process -Id $PID).Path @closeArgs
