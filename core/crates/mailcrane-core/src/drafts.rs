@@ -845,9 +845,15 @@ async fn upload_one(
             session.uid_expunge(&stale).await?;
         }
     }
-    store
-        .draft_uploaded(draft.id, draft.version, folder, new_uid)
-        .map_err(store_error)?;
+    // The server has the copy now: a failed write is tried again for a
+    // moment (#2056, as #1996 does after a send). If it still fails, the
+    // floor written before the APPEND stays, and the next try adopts the
+    // copy rather than append again or keep it as a conflict (#2205).
+    crate::outbox::retrying("an uploaded draft", || {
+        store.draft_uploaded(draft.id, draft.version, folder, new_uid)
+    })
+    .await
+    .map_err(store_error)?;
     Ok(kept)
 }
 

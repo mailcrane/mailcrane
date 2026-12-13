@@ -1539,3 +1539,47 @@ async fn a_leftover_the_server_keeps_refusing_does_not_hold_back_drafts() {
         "kept for the next try"
     );
 }
+
+/// The APPEND went through but recording it kept failing (#2056): the next
+/// pass adopts the copy, with no second APPEND and no conflict draft.
+#[tokio::test]
+async fn an_upload_whose_record_failed_is_adopted_next_time() {
+    for quirks in [vec![], vec![Quirk::NoUidplus]] {
+        let imap = fake(&quirks, true).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("m.db");
+        let store = Store::open(&path).expect("store");
+        let account = setup(&imap, &store).await;
+        let id = save_draft(&store, account, None, &fields("Version one"), NOW).expect("saved");
+        assert_eq!(upload(&imap, &store, account, NOW).await.uploaded, 1);
+        save_draft(&store, account, Some(id), &fields("Version two"), NOW + 1).expect("saved");
+        let db = rusqlite::Connection::open(&path).expect("open");
+        db.execute_batch(
+            "CREATE TRIGGER no_record BEFORE UPDATE OF server_uid ON drafts \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .expect("trigger");
+        let mut session = connect(&imap).await;
+        assert!(upload_drafts(&store, &mut session, account, NOW + 2)
+            .await
+            .is_err());
+        session.logout().await;
+        assert_eq!(live_drafts(&imap).await.len(), 1, "{quirks:?}: stored");
+        db.execute_batch("DROP TRIGGER no_record;").expect("drop");
+
+        let retry = fake_sharing(&imap, &quirks).await;
+        let report = upload(&retry, &store, account, LATER).await;
+        assert_eq!((report.uploaded, report.conflicts), (1, 0), "{quirks:?}");
+        let received = retry.received_commands().await;
+        assert!(
+            !received.iter().any(|c| c == "APPEND"),
+            "{quirks:?}: {received:?}"
+        );
+        let live = live_drafts(&imap).await;
+        assert_eq!(live.len(), 1, "{quirks:?}: {live:?}");
+        assert!(live[0].1.contains("Version two"), "{quirks:?}");
+        let draft = store.get_draft(id).expect("read").expect("kept");
+        assert_eq!(draft.server_uid, Some(live[0].0), "{quirks:?}");
+        assert!(!draft.dirty, "{quirks:?}");
+    }
+}
