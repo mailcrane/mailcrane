@@ -19,9 +19,11 @@ mod top_bar;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Display;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::Mutex;
+use std::thread;
 
 type Error = String;
 
@@ -247,6 +249,7 @@ fn real_main() -> Result<ExitCode, Error> {
     for step in steps {
         say(format_args!("\n==> {}", step.name));
         let outcome = match (step.run)(&ctx) {
+            Ok(Outcome::Failed(why)) => Outcome::Failed(with_cause(why, take_first_error())),
             Ok(outcome) => outcome,
             Err(message) => Outcome::Failed(message),
         };
@@ -411,6 +414,92 @@ fn escape_annotation(text: &str, property: bool) -> String {
 
 // ---------------------------------------------------------------- helpers
 
+/// The first error line the last command printed (#1206), set by [`run_env`] on
+/// GitHub Actions, where its output is read as it is passed on.
+static FIRST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keeps the first one a step sees: a step that runs several commands names the first cause.
+fn set_first_error(line: Option<String>) {
+    if let Ok(mut slot) = FIRST_ERROR.lock() {
+        if slot.is_none() {
+            *slot = line;
+        }
+    }
+}
+
+fn take_first_error() -> Option<String> {
+    FIRST_ERROR.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// `why` with the first error line of the failed command after it, so the
+/// annotation and ci-ok's summary say what went wrong and not only which
+/// check. Only a generic "`...` failed": a message that names its own cause
+/// stays as it is.
+fn with_cause(why: String, cause: Option<String>) -> String {
+    match cause {
+        Some(line) if why.ends_with(" failed") => format!("{why}: {line}"),
+        _ => why,
+    }
+}
+
+/// `line` without ANSI colour codes.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.next() == Some('[') {
+            // A CSI sequence ends at its first byte in `@`..=`~`.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The line, when it reads as an error from cargo, rustc, clippy, rustfmt,
+/// nextest, Kotlin or Gradle (at most 200 characters); else `None`.
+fn first_error_line(line: &str) -> Option<String> {
+    let line = strip_ansi(line);
+    let line = line.trim();
+    let is_error = line.starts_with("error:")
+        || line.starts_with("error[")
+        || line.starts_with("FAIL [")
+        || line.starts_with("Diff in ")
+        || line.starts_with("e: ")
+        || line.contains("panicked at")
+        || line.ends_with(" FAILED");
+    is_error.then(|| line.chars().take(200).collect())
+}
+
+/// Copies `reader` to `sink` as it comes (nothing is held back or changed),
+/// and returns the first line [`first_error_line`] accepts.
+fn forward(mut reader: impl Read, mut sink: impl Write) -> Option<String> {
+    let mut first = None;
+    let mut pending = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let _ = sink.write_all(&buf[..n]);
+        let _ = sink.flush();
+        if first.is_some() {
+            continue;
+        }
+        pending.extend_from_slice(&buf[..n]);
+        while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            first = first.or_else(|| first_error_line(&String::from_utf8_lossy(&line)));
+        }
+    }
+    first.or_else(|| first_error_line(&String::from_utf8_lossy(&pending)))
+}
 /// Runs a command in `dir`, inheriting stdio. Failure to start is an `Err`.
 fn run<S: AsRef<OsStr>>(dir: &Path, program: &str, args: &[S]) -> Result<bool, Error> {
     run_env(dir, program, args, &[])
@@ -423,12 +512,39 @@ fn run_env<S: AsRef<OsStr>>(
     args: &[S],
     env: &[(&str, &str)],
 ) -> Result<bool, Error> {
-    let status = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .envs(env.iter().copied())
-        .current_dir(dir)
-        .status()
+        .current_dir(dir);
+    // On GitHub Actions the output is passed on as it comes and read for the
+    // first error line (#1206); elsewhere it stays the terminal's own.
+    if !env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true") {
+        let status = command
+            .status()
+            .map_err(|e| format!("could not start `{program}`: {e}"))?;
+        return Ok(status.success());
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not start `{program}`: {e}"))?;
+    let out = child
+        .stdout
+        .take()
+        .map(|r| thread::spawn(move || forward(r, io::stdout())));
+    let err = child
+        .stderr
+        .take()
+        .map(|r| thread::spawn(move || forward(r, io::stderr())));
+    let status = child
+        .wait()
+        .map_err(|e| format!("could not wait for `{program}`: {e}"))?;
+    // stderr first: rustc and cargo put their errors there.
+    let err = err.and_then(|h| h.join().ok()).flatten();
+    let out = out.and_then(|h| h.join().ok()).flatten();
+    set_first_error(err.or(out).filter(|_| !status.success()));
     Ok(status.success())
 }
 
@@ -1744,5 +1860,79 @@ mod tests {
     fn a_flag_without_a_value_is_an_error() {
         assert!(parse(&["--only"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
+    }
+    /// #1206: the first error line of a failed command names the cause in the annotation.
+    #[test]
+    fn the_first_error_line_is_found_in_each_tools_output() {
+        for (line, want) in [
+            ("error[E0425]: cannot find value `x` in this scope", true),
+            ("error: unused variable: `y`", true),
+            ("\x1b[1m\x1b[31merror\x1b[0m\x1b[1m: boom\x1b[0m", true),
+            (
+                "        FAIL [   0.012s] mailcrane-core imap::tests::a",
+                true,
+            ),
+            ("Diff in /w/core/src/lib.rs:3:", true),
+            ("e: file:///w/Main.kt:1:2 Unresolved reference: x", true),
+            ("> Task :app:lintDebug FAILED", true),
+            ("test mime::parse ... FAILED", true),
+            ("thread 'x' panicked at src/a.rs:1:2:", true),
+            ("warning: unused import: `z`", false),
+            ("   Compiling xtask v0.1.0", false),
+            ("test result: FAILED. 1 passed; 1 failed", false),
+            ("note: the error was here", false),
+            ("", false),
+        ] {
+            assert_eq!(first_error_line(line).is_some(), want, "{line:?}");
+        }
+        assert_eq!(
+            first_error_line("\x1b[31merror\x1b[0m: boom").as_deref(),
+            Some("error: boom")
+        );
+        // A very long line is cut, on a character boundary.
+        let long = format!("error: {}", "é".repeat(500));
+        assert_eq!(
+            first_error_line(&long).map(|l| l.chars().count()),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn forwarding_copies_every_byte_and_returns_the_first_error_line() {
+        let input: &[u8] =
+            b"   Compiling a\nwarning: x\nerror[E0308]: mismatched\nerror: second\n\xff\xfe bad utf8\nlast without newline";
+        let mut sink = Vec::new();
+        let first = forward(input, &mut sink);
+        assert_eq!(sink, input);
+        assert_eq!(first.as_deref(), Some("error[E0308]: mismatched"));
+        let mut sink = Vec::new();
+        assert_eq!(forward(&b"all fine\n"[..], &mut sink), None);
+        assert_eq!(sink, b"all fine\n");
+    }
+
+    #[test]
+    fn a_generic_failure_gets_its_cause_and_a_specific_one_does_not() {
+        let cause = Some("error: unused variable: `y`".to_string());
+        assert_eq!(
+            with_cause("`cargo clippy` failed".into(), cause.clone()),
+            "`cargo clippy` failed: error: unused variable: `y`"
+        );
+        assert_eq!(
+            with_cause("strings: a.xml has no b".into(), cause.clone()),
+            "strings: a.xml has no b"
+        );
+        assert_eq!(
+            with_cause("`cargo test` failed".into(), None),
+            "`cargo test` failed"
+        );
+        // In the annotation the cause is one escaped line after the check's name.
+        let results = [(
+            "lint",
+            Outcome::Failed(with_cause("`cargo clippy` failed".into(), cause)),
+        )];
+        assert_eq!(
+            failure_lines(&results, false, true)[0],
+            "::error title=xtask ci%3A lint::`cargo clippy` failed: error: unused variable: `y`"
+        );
     }
 }
