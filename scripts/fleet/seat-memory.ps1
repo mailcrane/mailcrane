@@ -21,7 +21,7 @@ CommandLine, WorkingSetSize), -FreeMB the free memory to assume, -StateFile the 
 time.
 
 Context (#1090): a seat's latest transcript (the newest <SessionRoot>/*mailcrane*/*.jsonl whose first records name
-`mailbot.<seat>`) says how many tokens its last turn read: input plus cache-read. Over -ContextTokens (300000)
+`mailbot.<seat>`) says how many tokens its last turn sent: input plus cache-creation plus cache-read. Over -ContextTokens (300000)
 the seat is flagged RESTART as well, for the lead's next merge boundary: a context that big makes every turn
 cost its whole size again. -SessionRoot defaults to ~/.claude/projects; with -ProcessFile and no -SessionRoot
 (the tests) no transcript is read. A seat with no transcript just shows no context.
@@ -66,7 +66,7 @@ function Get-SeatProcesses($Processes) {
     }
 }
 
-# The tokens a seat's latest turn read (input + cache read, #1090), from its newest transcript under $Root, or
+# The tokens a seat's latest turn read (input + cache creation + cache read, #1090), from its newest transcript under $Root, or
 # $null when there is none. A seat's sessions share its name (every launch starts a new one), so the newest
 # by last write is the current one. The name is in the first records; the usage is in the last 2 MB.
 function Get-SeatContextTokens([string] $Root, [string] $Seat) {
@@ -95,9 +95,9 @@ function Get-SeatContextTokens([string] $Root, [string] $Seat) {
                 $total = $null
                 foreach ($line in $text.Split("`n")) {
                     if ($line.Contains('"isSidechain":true')) { continue }
-                    $m = [regex]::Match($line, '"input_tokens":(\d+)[^}]*?"cache_read_input_tokens":(\d+)')
+                    $m = [regex]::Match($line, '"input_tokens":(\d+)(?:[^}]*?"cache_creation_input_tokens":(\d+))?[^}]*?"cache_read_input_tokens":(\d+)')
                     if (-not $m.Success) { continue }
-                    $sum = [double]$m.Groups[1].Value + [double]$m.Groups[2].Value
+                    $sum = [double]$m.Groups[1].Value + [double]$(if ($m.Groups[2].Success) { $m.Groups[2].Value } else { 0 }) + [double]$m.Groups[3].Value
                     if ($sum -gt 0) { $total = $sum }
                 }
                 return $total

@@ -147,6 +147,14 @@ $wf = Join-Path $wt 'wt-review.jsonl'
 $rv = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T22:00:00Z' -SessionRoot $sessRoot 2>&1) -join "`n"
 Check ($rv -match 'mailbot\.review[^\n]*350k tokens[^\n]*context 350k tokens') "a seat's transcript in another project folder is read, skipping sidechain and zero-usage lines:`n$rv"
 Remove-Item -Force $wf
+# A turn right after a cache rebuild: most of the prompt is cache creation, little is cache read.
+$cf = Join-Path $sessDir 'cur-creation.jsonl'
+[IO.File]::WriteAllLines($cf, @(
+    '{"type":"custom-title","customTitle":"mailbot.review"}',
+    '{"type":"assistant","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":320000,"cache_read_input_tokens":4000,"output_tokens":9}}}'))
+$cr = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T22:00:00Z' -SessionRoot $sessRoot 2>&1) -join "`n"
+Check ($cr -match 'mailbot\.review[^\n]*324k tokens[^\n]*context 324k tokens') "cache-creation tokens count toward the context:`n$cr"
+Remove-Item -Force $cf
 Remove-Item -Force $state -ErrorAction SilentlyContinue
 $ctx = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now '2026-11-28T22:00:00Z' -SessionRoot $sessRoot 2>&1) -join "`n"
 Check ($ctx -match 'mailbot\.dev1\s.*412k tokens.*RESTART \(over 600 MB, context 412k tokens, over 300k\)') "a seat over 300k tokens of context is flagged, from its newest transcript:`n$ctx"
