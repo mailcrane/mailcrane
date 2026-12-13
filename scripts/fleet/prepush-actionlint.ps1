@@ -39,7 +39,13 @@ $root = (git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
 # powershell -File passes a list as one comma-separated string.
 $Files = @($Files | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })
 if ($Files.Count -eq 0) {
-    $Files = @(git -C $root diff --name-only --diff-filter=ACMR "$Base...HEAD") +
+    # A failed diff (no merge base) gives an empty list that would pass the push unchecked: stop instead (#1289).
+    $sinceBase = @(git -C $root diff --name-only --diff-filter=ACMR "$Base...HEAD" 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "prepush: no merge base with $Base; fetch it (git fetch origin main) and run again"
+        exit 2
+    }
+    $Files = $sinceBase +
         @(git -C $root diff --name-only --diff-filter=ACMR HEAD) +
         @(git -C $root ls-files --others --exclude-standard) | Where-Object { $_ } | Sort-Object -Unique
 }

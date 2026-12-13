@@ -24,7 +24,8 @@ param(
 $ErrorActionPreference = 'Stop'
 & gh issue edit $Issue --repo $Repo --add-label agent-ready | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "label-ready: couldn't add agent-ready to #$Issue (gh exit $LASTEXITCODE)"
+    # Not Write-Error: under Stop it throws and the exit after it never runs (qa-batch.ps1 does the same).
+    [Console]::Error.WriteLine("label-ready: couldn't add agent-ready to #$Issue (gh exit $LASTEXITCODE)")
     exit 1
 }
 Write-Output "label-ready: #$Issue is agent-ready"

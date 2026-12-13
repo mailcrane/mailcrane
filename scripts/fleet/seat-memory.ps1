@@ -33,8 +33,9 @@ param(
     [double] $FreeMB = -1,
     [string] $StateFile,
     [string] $Now,
-    # The seats that should be running (#951): each one that isn't is printed as MISSING.
-    [string[]] $Expected = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach')
+    # The seats that should be running (#951): each one that isn't is printed as MISSING. The four always-on seats (#1234, #1289);
+    # dev2, dev3, spec, docs and coach start on demand, so their absence is normal.
+    [string[]] $Expected = @('lead', 'dev1', 'review', 'qa')
 )
 
 # The processes to look at: Win32_Process, or a test file.
@@ -69,7 +70,13 @@ function Get-SeatLastSeen([string] $StateFile, [string] $Seat) {
     try {
         $entry = (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).$Seat
         if ($entry -and $entry.time) { return ([datetime]$entry.time).ToUniversalTime() }
-    } catch { }
+    } catch {
+        # Unknown, not an error: a missing seat just shows no last-seen time. Said once per run (#1289).
+        if (-not $script:lastSeenWarned) {
+            $script:lastSeenWarned = $true
+            Write-Warning "seat-memory: the state file $StateFile can't be read ($($_.Exception.Message)); last-seen times are unknown."
+        }
+    }
     return $null
 }
 
@@ -126,7 +133,10 @@ if (-not $StateFile) {
 }
 $previous = @{}
 if (Test-Path -LiteralPath $StateFile) {
-    try { (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $previous[$_.Name] = $_.Value } } catch { }
+    try { (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $previous[$_.Name] = $_.Value } } catch {
+        # An unreadable file is the same as no earlier run: no growth rates this time, and the file is rewritten below (#1289).
+        Write-Output "seat-memory: warning: the state file $StateFile can't be read ($($_.Exception.Message)); growth is unknown this run."
+    }
 }
 
 # -Expected 'a,b' from powershell.exe -File arrives as one string (#811's lesson): split it.
@@ -158,9 +168,10 @@ foreach ($m in (Get-MissingSeats $processList $Expected)) {
     $seen = Get-SeatLastSeen $StateFile $m
     $when = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory before' }
     Write-Output ('  mailbot.{0,-8} MISSING ({1})' -f $m, $when)
-    # Keep its last entry, so "last seen" survives the next runs.
-    if ($previous.ContainsKey($m)) { $state[$m] = $previous[$m] }
 }
+# Keep the last entry of every seat not seen this run, expected or not (dev2, spec, ... start on demand), so
+# "last seen" survives the next runs.
+foreach ($k in @($previous.Keys)) { if (-not $state.Contains($k)) { $state[$k] = $previous[$k] } }
 try { $state | ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding utf8 } catch { Write-Output "seat-memory: couldn't save $StateFile" }
 if ($flagged -gt 0) { exit 1 }
 exit 0
