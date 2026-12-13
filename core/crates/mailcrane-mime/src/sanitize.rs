@@ -1716,6 +1716,27 @@ mod tests {
             // The same root cause at a void tag: each `<br>` reconstructs
             // too, and the per-tag walk already charges it.
             ("<b> <br>", format!("<b>{deep}{}", "<br>".repeat(1_000_000))),
+            // A copy html5ever opened again under 1,000 levels: the `</div>`
+            // pops the `<b>`, the first `<span>` opens it again (#2170
+            // self-review).
+            (
+                "copy x\\r",
+                format!(
+                    "<div><b></div>{}{}",
+                    "<span>".repeat(1000),
+                    "x\r".repeat(2_500_000)
+                ),
+            ),
+            // `<plaintext>` and an HTML integration point read the text with
+            // the in-body rules too.
+            (
+                "<plaintext> x\\r",
+                format!("<b>{deep}<plaintext>{}", "x\r".repeat(2_500_000)),
+            ),
+            (
+                "<foreignObject> x\\r",
+                format!("<b>{deep}<svg><foreignObject>{}", "x\r".repeat(2_500_000)),
+            ),
         ] {
             assert!(!nesting::too_deep(&html, MAX_NESTING), "{label}");
             // The arithmetic of the issue, not the code under test: over
@@ -1725,7 +1746,10 @@ mod tests {
             assert!(out.html.starts_with("<pre>"), "{label}");
             assert!(!out.html.contains("<div"), "{label}");
             assert!(out.html == fallback(&html), "{label}");
-            assert_eq!(run(&out.html, true).html, out.html, "{label}");
+            // html5ever drops the NULs of the fallback on a second pass.
+            if !html.contains('\0') {
+                assert_eq!(run(&out.html, true).html, out.html, "{label}");
+            }
         }
     }
 
@@ -1746,6 +1770,10 @@ mod tests {
         assert_eq!(added("<i>x</i>"), 0);
         // 1,000 `\r`s, 3,001 tokens at most, each charged 1,001 levels.
         assert_eq!(added("<b>"), 3001 * 1001);
+        // A cell's marker stops html5ever's walk: a `<b>` outside the cell
+        // costs nothing there, one inside it the levels above it.
+        assert_eq!(added("<b><table><tr><td>"), 0);
+        assert_eq!(added("<table><tr><td><b>"), 3001 * 1001);
     }
 
     /// #2170: a normal message with a formatting element left open at depth
@@ -2483,12 +2511,14 @@ mod tests {
     /// #2162: the link pass looks over its whole frame stack for each text
     /// in an open `<a>`, so such a text is charged as a walker: under a
     /// link, 1,000 levels at 1 to 1,000, then each `<span>t</span>` at
-    /// 1,001 (`<span>`), 1,002 (the text) and 1,002 (`</span>`).
+    /// 1,001 (`<span>`), 1,002 (the text) and 1,002 (`</span>`). The `<a>`
+    /// is a formatting element too, so html5ever's reconstruct walks down
+    /// to it at the text: 1,002 more (#2170).
     #[test]
     fn text_in_an_open_link_is_charged_to_the_walk() {
         let levels = 1000;
         let divs = walk_of_divs(levels + 1);
-        let each = (levels + 1) + 2 * (levels + 2);
+        let each = (levels + 1) + 3 * (levels + 2);
         let n = (MAX_WALK_WORK - divs) / each;
         let html = |n: usize| {
             format!(
@@ -2755,6 +2785,26 @@ mod tests {
             (
                 "<b> on top x\\r",
                 format!("{deep}<b>{}", "x\r".repeat(2_500_000)),
+            ),
+            (
+                "copy x\\r",
+                format!(
+                    "<div><b></div>{}{}",
+                    "<span>".repeat(1000),
+                    "x\r".repeat(2_500_000)
+                ),
+            ),
+            (
+                "<plaintext> x\\r",
+                format!("<b>{deep}<plaintext>{}", "x\r".repeat(2_500_000)),
+            ),
+            (
+                "<foreignObject> x\\r",
+                format!("<b>{deep}<svg><foreignObject>{}", "x\r".repeat(2_500_000)),
+            ),
+            (
+                "<b> outside <td> x\\r",
+                format!("<b><table><tr><td>{deep}{}", "x\r".repeat(2_500_000)),
             ),
         ];
         println!("| shape | bytes | walk | over_budget | unlimited | sanitize_html | fell back |");

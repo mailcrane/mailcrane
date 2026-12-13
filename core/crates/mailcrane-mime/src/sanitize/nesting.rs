@@ -70,8 +70,8 @@ pub(super) struct Work {
     /// The estimated open depth at each tag where html5ever may walk the
     /// stack of open elements, at each text inside an open `<a>` (the
     /// link pass walks its frames there) (#1530, #2162), and at each
-    /// character token of text while a formatting element is open
-    /// (html5ever reconstructs there, #2170). A tag the scan can't place is
+    /// character token of text, the levels html5ever's reconstruct may walk
+    /// there (#2170). A tag the scan can't place is
     /// charged as a walker.
     pub(super) walk: usize,
     /// The formatting elements html5ever opens again, [`STEPS_PER_COPY`]
@@ -1104,6 +1104,12 @@ impl Depth {
                 self.count_text_work(text)?;
                 self.hedge_markup(text)?;
             }
+            // `<plaintext>` leaves the tree builder in its mode: each
+            // character token of the rest reconstructs, as text between
+            // tags does (#2170 self-review).
+            if matches!(text, Text::Plain) {
+                self.charge_tokens(content, false);
+            }
             // The text stays in the tree unless ammonia drops the element
             // with its content, and its references are decoded there.
             if !super::policy::CLEAN_CONTENT_TAGS.contains(&name) {
@@ -1381,6 +1387,52 @@ impl Depth {
         }
     }
 
+    /// The levels html5ever's `reconstruct_active_formatting_elements` may
+    /// walk at one character token of text (#2170). Its first check,
+    /// `is_marker_or_open`, looks down the stack of open elements from the
+    /// top for the last entry on the list of active formatting elements,
+    /// and stops at once when that's a marker. So with nothing pending or
+    /// opened again in the current segment, the walk ends at the formatting
+    /// elements opened above the last marker (a cell, a caption, a
+    /// template, an object): the lowest of them bounds it, and with none it
+    /// costs nothing. With elements pending or copies opened again, or
+    /// where the model may not follow html5ever, the whole depth, to err
+    /// high.
+    fn reconstruct_walk(&self) -> usize {
+        let segment = self.segments.last();
+        if segment.is_some_and(|s| s.count > 0)
+            || self.removed > 0
+            || self.desync
+            || self.in_text > 0
+            || !self.inert.is_empty()
+        {
+            return self.depth();
+        }
+        let Some(formatting) = self.class.get(FORMATTING) else {
+            return 0;
+        };
+        let marker = segment.map_or(0, |s| s.start);
+        let from = formatting.partition_point(|&at| at < marker);
+        formatting
+            .get(from)
+            .map_or(0, |&lowest| self.open.len().saturating_sub(lowest))
+    }
+
+    /// Charges the walk for the character tokens html5ever makes of `text`
+    /// at a point where it reconstructs for each (#2170). `first_charged`:
+    /// [`Depth::text_gap`] charged the first token's walk already, with
+    /// elements pending (#2162).
+    fn charge_tokens(&mut self, text: &str, first_charged: bool) {
+        let walk = self.reconstruct_walk();
+        let mut tokens = text_tokens(text);
+        if first_charged {
+            tokens = tokens.saturating_sub(1);
+        }
+        if walk > 0 {
+            self.work.walk = self.work.walk.saturating_add(walk.saturating_mul(tokens));
+        }
+    }
+
     /// Text between tags: html5ever's in-body rules reconstruct for any
     /// character, whitespace too, and so do cells, captions and templates,
     /// and the table modes for text they foster parent. Whitespace in a
@@ -1393,11 +1445,12 @@ impl Depth {
     /// Inside an open `<a>` the link pass looks over its whole frame stack
     /// for each text (`Visibility::look`), and with pending formatting
     /// elements html5ever may walk the stack to open them again, so then
-    /// the text is charged the depth as a walker (#2162). With a formatting
-    /// element open, each character token of the text is charged the open
-    /// depth: see [`text_tokens`] (#2170).
+    /// the text is charged the depth as a walker (#2162). Each character
+    /// token of the text is charged what html5ever's reconstruct may walk
+    /// there: see [`Depth::reconstruct_walk`] and [`text_tokens`] (#2170).
     fn text_gap(&mut self, text: &str) {
-        if self.pending > 0 || self.at.get("a").is_some_and(|at| !at.is_empty()) {
+        let first_charged = self.pending > 0;
+        if first_charged || self.at.get("a").is_some_and(|at| !at.is_empty()) {
             self.work.walk = self.work.walk.saturating_add(self.depth());
         }
         let body = matches!(
@@ -1407,17 +1460,11 @@ impl Depth {
         let fostered = matches!(self.mode(), Mode::Table | Mode::TableBody | Mode::Row)
             && text.bytes().any(|b| !b.is_ascii_whitespace())
             && !self.foreign();
-        // With a formatting element open, each character token html5ever
-        // makes of the text reconstructs, and `is_marker_or_open` walks the
-        // stack down to it (#2170): the whole stack, to err high.
-        if !self.foreign()
-            && (body || fostered)
-            && self.class.get(FORMATTING).is_some_and(|f| !f.is_empty())
-        {
-            self.work.walk = self
-                .work
-                .walk
-                .saturating_add(self.open.len().saturating_mul(text_tokens(text)));
+        // Each character token html5ever makes of the text reconstructs
+        // (#2170). Text in SVG or MathML is charged too: at an integration
+        // point html5ever reads it with the in-body rules.
+        if body || fostered || self.foreign() {
+            self.charge_tokens(text, first_charged);
         }
         if self.not_yet {
             if !self.foreign() && (body || fostered) {
