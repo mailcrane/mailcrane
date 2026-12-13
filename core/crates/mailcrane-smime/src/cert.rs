@@ -227,7 +227,7 @@ pub fn parse_certificate(input: &[u8]) -> Result<CertInfo, CertError> {
         addresses,
         can_sign,
         can_encrypt,
-        der,
+        der: der.to_vec(),
     })
 }
 

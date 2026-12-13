@@ -197,7 +197,7 @@ pub fn parse(input: &[u8], password: &str) -> Result<Pkcs12Contents, Pkcs12Error
         return Err(Pkcs12Error::OverLimit);
     }
     // A plain keyBag in an unencrypted safe is in here: zeroised on drop.
-    let der = Zeroizing::new(normalise(input)?);
+    let der = normalise(input)?;
     let pfx = Pfx::from_der(&der).map_err(|_| Pkcs12Error::Malformed)?;
     if pfx.auth_safe.content_type != ID_DATA {
         // Public-key integrity mode (signed-data) isn't used for S/MIME identities.
@@ -228,7 +228,7 @@ pub fn parse(input: &[u8], password: &str) -> Result<Pkcs12Contents, Pkcs12Error
     Err(Pkcs12Error::WrongPassword)
 }
 
-fn normalise(input: &[u8]) -> Result<Vec<u8>, Pkcs12Error> {
+fn normalise(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
     ber::to_der(input, &ber::Limits::new(MAX_PKCS12_BYTES)).map_err(|e| match e {
         BerError::TooLarge | BerError::TooManyElements | BerError::TooDeep => {
             Pkcs12Error::OverLimit
@@ -370,7 +370,7 @@ enum Bag {
 }
 
 fn read_safes(auth_safe: &[u8], ctx: &Ctx<'_>) -> Result<Vec<Bag>, Pkcs12Error> {
-    let auth_safe = Zeroizing::new(normalise(auth_safe)?);
+    let auth_safe = normalise(auth_safe)?;
     let infos = Vec::<ContentInfo>::from_der(&auth_safe).map_err(|_| Pkcs12Error::Malformed)?;
     if infos.len() > MAX_BAGS {
         return Err(Pkcs12Error::OverLimit);
@@ -446,9 +446,9 @@ fn read_bags(
     if depth > MAX_BAG_DEPTH {
         return Err(Pkcs12Error::OverLimit);
     }
-    // Decrypted SafeContents can hold a plain keyBag. The normalised copy is zeroised on drop;
-    // the normaliser's own intermediate buffers aren't yet (#2147).
-    let data = Zeroizing::new(normalise(data)?);
+    // Decrypted SafeContents can hold a plain keyBag: the normaliser wipes its own buffers, and
+    // the copy it returns is zeroised on drop (#2147).
+    let data = normalise(data)?;
     let bags = SafeBags(Vec::<SafeBag>::from_der(&data).map_err(|_| Pkcs12Error::Malformed)?);
     for bag in &bags.0 {
         if out.len() >= MAX_BAGS {
@@ -759,11 +759,9 @@ fn assemble(bags: Vec<Bag>) -> Result<Pkcs12Contents, Pkcs12Error> {
     let (pkcs8, key_id) = key.ok_or(Pkcs12Error::NoKey)?;
     // Every key goes through the normaliser: a valid outer header says nothing of what's
     // inside, and the keystore must get DER (#2146 self-review). DER comes out unchanged. The
-    // normaliser's intermediate buffers aren't zeroised yet (ADR 0015, #2147).
-    let pkcs8 = Zeroizing::new(
-        ber::to_der(&pkcs8, &ber::Limits::new(MAX_PKCS12_BYTES))
-            .map_err(|_| Pkcs12Error::Malformed)?,
-    );
+    // normaliser wipes its own buffers and returns a zeroised copy (ADR 0015, #2147).
+    let pkcs8 = ber::to_der(&pkcs8, &ber::Limits::new(MAX_PKCS12_BYTES))
+        .map_err(|_| Pkcs12Error::Malformed)?;
     let (algorithm, public) = key_identity(&pkcs8)?;
     let by_id = key_id.as_ref().and_then(|id| {
         certs

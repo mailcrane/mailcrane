@@ -90,7 +90,7 @@ fn ber_messages_parse_the_same_as_their_der_form() {
     }
     let streamed = fixture("cms-signed-stream.der");
     assert_ne!(
-        to_der(&streamed, &Limits::new(MAX_CMS_BYTES)).unwrap(),
+        *to_der(&streamed, &Limits::new(MAX_CMS_BYTES)).unwrap(),
         streamed,
         "the stream fixture really is BER"
     );
@@ -104,7 +104,7 @@ fn every_certificate_fixture_is_already_der() {
     {
         let der = fixture(&name);
         assert_eq!(
-            to_der(&der, &Limits::new(MAX_CMS_BYTES)).unwrap(),
+            *to_der(&der, &Limits::new(MAX_CMS_BYTES)).unwrap(),
             der,
             "{name}"
         );
