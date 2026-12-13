@@ -124,9 +124,7 @@ fn hashes_blob(hashes: &[[u8; 32]]) -> Vec<u8> {
 }
 
 fn hashes_from(blob: &[u8]) -> Vec<[u8; 32]> {
-    blob.chunks_exact(32)
-        .filter_map(|c| <[u8; 32]>::try_from(c).ok())
-        .collect()
+    blob.as_chunks::<32>().0.to_vec()
 }
 
 /// The floor of a draft deleted with an upload unfinished (#2205): its copies
