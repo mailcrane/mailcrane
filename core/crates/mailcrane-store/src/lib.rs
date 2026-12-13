@@ -69,7 +69,7 @@ pub use repo::{is_valid_authserv_id, MAX_AUTHSERV_ID_LEN};
 pub use repo::{
     schedule_recheck_gap, CancelReport, ColourLabel, Correspondent, Draft, DraftAttachment,
     DraftFields, DraftId, DraftOrigin, DraftSecurity, DroppedOp, HalfDoneMessage, HalfDoneOp,
-    KeptCandidate, KeptRow, NewOp, NewOutboxMessage, NewRule, OpId, OpKind, OpMessage,
+    KeptCandidate, KeptRow, NewOp, NewOutboxMessage, NewRule, OpId, OpKind, OpMessage, OpTarget,
     OutboxBccCopy, OutboxId, OutboxMessage, OutboxState, PendingOp, QueuedOps, ReadReceiptPolicy,
     Rule, RuleAction, RuleCondition, RuleId, SaveSentCopy, ScheduleMode, SearchFilter, SentCopy,
     ServerCopy, SignatureSetting, ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT,

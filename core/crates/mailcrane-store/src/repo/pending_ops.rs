@@ -178,7 +178,29 @@ pub struct PendingOp {
     pub attempts: u32,
     /// Unix seconds before which it isn't tried again.
     pub next_attempt_at: i64,
+    /// For a move without `MOVE`: the destination's `UIDVALIDITY` and
+    /// `UIDNEXT` (RFC 9051 §2.3.1.1) recorded before its first `UID COPY`
+    /// (#2197), so a replay can tell a copy that COPY made from older
+    /// messages. `None` until recorded ([`Store::set_op_target`]).
+    pub target: Option<OpTarget>,
     pub messages: Vec<OpMessage>,
+}
+
+/// A destination's `UIDVALIDITY` and its `UIDNEXT` at one moment (see
+/// [`PendingOp::target`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpTarget {
+    pub uidvalidity: u32,
+    pub uidnext: u32,
+}
+
+/// Both columns of [`PendingOp::target`], or `None` unless both are there
+/// and fit a `u32`.
+fn op_target(uidvalidity: Option<i64>, uidnext: Option<i64>) -> Option<OpTarget> {
+    Some(OpTarget {
+        uidvalidity: u32::try_from(uidvalidity?).ok()?,
+        uidnext: u32::try_from(uidnext?).ok()?,
+    })
 }
 
 /// One action for [`Store::queue_ops`].
@@ -1964,7 +1986,8 @@ impl Store {
     /// that isn't due, so later actions never overtake earlier ones).
     pub fn pending_ops(&self, account: AccountId) -> Result<Vec<PendingOp>, StoreError> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT id, {KIND}, folder_id, dest_folder_id, step, attempts, next_attempt_at \
+            "SELECT id, {KIND}, folder_id, dest_folder_id, step, attempts, next_attempt_at, \
+             target_uidvalidity, target_uidnext \
              FROM pending_ops WHERE account_id = ?1 ORDER BY id"
         ))?;
         let mut rows = stmt.query(params![account.0])?;
@@ -1981,6 +2004,7 @@ impl Store {
                 step: narrow(r.get(4)?, "step")?,
                 attempts: narrow(r.get(5)?, "attempts")?,
                 next_attempt_at: r.get(6)?,
+                target: op_target(r.get(7)?, r.get(8)?),
                 messages: Vec::new(),
             });
         }
@@ -2354,6 +2378,44 @@ impl Store {
             params![op.0, attempts, next_attempt_at, error],
         )?;
         Ok(())
+    }
+
+    /// Records the destination of a move without `MOVE` as its `SELECT`
+    /// showed it before the first `UID COPY` (#2197). Only once per
+    /// `UIDVALIDITY`: a later attempt never moves the floor up past a copy
+    /// an earlier COPY may have made. A new `UIDVALIDITY` replaces it, as
+    /// the old floor names nothing in the renumbered folder.
+    pub fn set_op_target(&self, op: OpId, target: OpTarget) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE pending_ops SET target_uidvalidity = ?2, target_uidnext = ?3 \
+             WHERE id = ?1 AND (target_uidnext IS NULL OR target_uidvalidity IS NOT ?2)",
+            params![op.0, target.uidvalidity, target.uidnext],
+        )?;
+        Ok(())
+    }
+
+    /// The `Message-ID` (without angle brackets) of each of `messages`, in
+    /// order, read from its local row while the row is still that message
+    /// in `folder` (#503); `None` for a message without one, or whose row
+    /// is gone or holds another message now (#2197).
+    pub fn op_message_id_headers(
+        &self,
+        folder: FolderId,
+        messages: &[OpMessage],
+    ) -> Result<Vec<Option<String>>, StoreError> {
+        let mut out = Vec::with_capacity(messages.len());
+        for m in messages {
+            let header: Option<Option<String>> = self
+                .conn
+                .query_row(
+                    &format!("SELECT message_id_header FROM messages {SAME_MESSAGE}"),
+                    params![m.message_id.0, folder.0, m.uid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            out.push(header.flatten().filter(|h| !h.is_empty()));
+        }
+        Ok(out)
     }
 
     /// Records that a multi-command action got past `step`, so a replay
