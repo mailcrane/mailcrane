@@ -6,6 +6,9 @@
 #   changes       which of the jobs below this change needs (#530), and the
 #                 changelog fragments' names and types (scripts/release_notes.py)
 #   lint          design, fmt, clippy and xtask's lints, cargo deny
+#   advisories    cargo deny's advisory check, a job of its own that no cancel-on job
+#                 watches (#1016): a new RustSec advisory shows red on its own and
+#                 doesn't cancel the other jobs; ci-ok still needs it
 #   test          the core's tests, in three parallel shards (#2045)
 #   android-lint  ktlint, then Android lint
 #   android-test  the app's unit tests
@@ -717,10 +720,36 @@ jobs:
           # cargo-about checks the in-app licences list (#366).
           tool: cargo-deny,cargo-about@0.9.3
 
-      # `advisories` stays here until ci.yml gives it a job of its own outside the fast fail
-      # (#1016): splitting it out of `deny` must not drop it from PR CI meanwhile.
-      - run: cargo xtask ci --strict --only design,fmt,lint,deny,advisories
+      - run: cargo xtask ci --strict --only design,fmt,lint,deny
 
+
+  # RustSec advisories, apart from lint (#1016, rule 127). A new advisory turns this red on every
+  # open PR at once, whatever the PR changed. It is in ci-ok's needs (an unhandled vulnerability
+  # blocks a merge) but has no cancel-on-advisories: it must not cancel fmt, clippy and the tests
+  # of unrelated PRs, which is what cancel-on-lint did on 29 Nov. Same `changes` output as lint.
+  # advisories.yml checks main every hour, so the first red is seen there, once.
+  advisories:
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          # Same version as rust-toolchain.toml.
+          toolchain: "1.100.0"
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny
+
+      - run: cargo xtask ci --strict --only advisories
 
   # The core's tests, in three parallel shards (#2045); needs.test.result is failure if any
   # failed, so ci-ok and ready-gate need the job, not shard names. Fail fast, as windows and
@@ -1326,7 +1355,7 @@ jobs:
     # shows its own result on the PR.
     # Not ready-gate (#1616): ci-ok judges the build jobs itself, both Windows
     # jobs included, so nothing merges without a green Windows run.
-    needs: [changes, lint, test, android-lint, android-test, android-apk, windows-lint, windows, fleet, actionlint]
+    needs: [changes, lint, advisories, test, android-lint, android-test, android-apk, windows-lint, windows, fleet, actionlint]
     runs-on: ubuntu-latest
     # The queue gate's API calls, with their retries, fit (#1115 review).
     timeout-minutes: 10
@@ -1448,7 +1477,7 @@ jobs:
           # The output of `changes` that says whether this change needs the job.
           output_of() {
             case "$1" in
-              lint) echo lint ;;
+              lint | advisories) echo lint ;;
               test | android-lint | android-test) echo linux ;;
               android-apk) echo apk ;;
               windows | windows-lint) echo windows ;;
@@ -1538,7 +1567,7 @@ jobs:
   # merge condition: whatever it says, ci-ok still needs Windows.
   ready-gate:
     if: always()
-    needs: [changes, lint, test, android-lint, android-test, android-apk, fleet, actionlint]
+    needs: [changes, lint, advisories, test, android-lint, android-test, android-apk, fleet, actionlint]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
