@@ -122,6 +122,47 @@ function Get-LogCauses([string] $Log) {
     return @($causes | Select-Object -Unique)
 }
 
+# Maintainer pings (#2012): the seats' dev_notify_human calls in the window, counted from their Claude Code
+# transcripts (<root>/<project>/*.jsonl; a tool call is a line with the tool's name and a timestamp). The
+# maintainer's own bus messages need the bus secret, so they aren't counted. A transcript last written before
+# the window is skipped unread.
+function Get-NotifyPingCount([string[]] $Roots, [datetime] $FromUtc, [datetime] $ToUtc) {
+    $count = 0
+    foreach ($root in $Roots) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($f in @(Get-ChildItem -LiteralPath $root -Filter '*.jsonl' -File -Recurse -Depth 1 -ErrorAction SilentlyContinue)) {
+            if ($f.LastWriteTimeUtc -lt $FromUtc) { continue }
+            try {
+                foreach ($line in [IO.File]::ReadLines($f.FullName)) {
+                    if (-not $line.Contains('dev_notify_human') -or $line -notmatch '"type":"tool_use"[^}]*"name":"[^"]*dev_notify_human"|"name":"[^"]*dev_notify_human"[^}]*"type":"tool_use"') { continue }
+                    if ($line -notmatch '"timestamp":"([^"]+)"') { continue }
+                    $at = [DateTimeOffset]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+                    if ($at -ge $FromUtc -and $at -le $ToUtc) { $count++ }
+                }
+            } catch { }
+        }
+    }
+    return $count
+}
+
+# Memory kills (#2012): heavy jobs that ended 'killed' (heavy.ps1's watchdog, after the process was killed
+# for low memory, or went away: a cancel or an orphan counts too, so it can overstate memory pressure) in the window, from the job records beside the heavy lock. One record is kept per
+# seat and worktree, so a second kill there replaces the first: a floor, not an exact count.
+function Get-MemoryKillCount([string] $LockPath, [datetime] $FromUtc, [datetime] $ToUtc) {
+    $dir = Split-Path -Parent $LockPath
+    $leaf = (Split-Path -Leaf $LockPath) + '.job-*.json'
+    $count = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter $leaf -File -ErrorAction SilentlyContinue)) {
+        try {
+            $r = Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json
+            if ("$($r.exit)" -ne 'killed' -or $null -eq $r.endedTicks) { continue }
+            $at = [datetime]::new([long]$r.endedTicks, [DateTimeKind]::Utc)
+            if ($at -ge $FromUtc -and $at -le $ToUtc) { $count++ }
+        } catch { }
+    }
+    return $count
+}
+
 if ($env:MAILCRANE_RETRO_LIB -eq '1') { return }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Stop-Retro "'gh' is not on PATH." }
@@ -531,6 +572,17 @@ $lines.Add('## Claims on issues without agent-ready')
 $lines.Add('')
 if ($unlabelled.Count -eq 0) { $lines.Add('None.') }
 foreach ($u in $unlabelled) { $lines.Add("- #$($u.issue), claimed $(Format-Local $u.at)") }
+$lines.Add('')
+
+$lines.Add('## Maintainer pings and memory kills')
+$lines.Add('')
+$transcriptRoots = @(if ($env:MAILCRANE_RETRO_TRANSCRIPTS) { $env:MAILCRANE_RETRO_TRANSCRIPTS -split ';' } else {
+        @(Get-ChildItem -LiteralPath (Join-Path $HOME '.claude\projects') -Directory -Filter '*mailcrane*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) })
+$heavyLock = if ($env:MAILCRANE_HEAVY_LOCK_FILE) { $env:MAILCRANE_HEAVY_LOCK_FILE } else { Join-Path $env:LOCALAPPDATA 'mailcrane\heavy.lock' }
+$pings = Get-NotifyPingCount $transcriptRoots $fromUtc $nowUtc
+$kills = Get-MemoryKillCount $heavyLock $fromUtc $nowUtc
+$lines.Add("- Maintainer pings: $pings dev_notify_human call(s) in the seats' transcripts (the maintainer's own bus messages need the bus secret and aren't counted).")
+$lines.Add("- Memory kills: $kills heavy job(s) ended killed (low memory, a cancel or an orphaned job: heavy.ps1 records them alike; one record per seat and worktree).")
 $lines.Add('')
 
 $lines.Add('## Merge-queue ejections')
