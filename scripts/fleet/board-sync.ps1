@@ -22,7 +22,7 @@ For an open issue:
   (In progress, In review, QA) is left alone, so a lead's correction isn't undone, until it has stood
   for -StuckHours (48) with no open PR: then it goes back to Ready (agent-ready) or Backlog (#1064, gap C).
   The 48 h run from the Status value's own updatedAt. Those writes are planned and printed on every run
-  but made only with -Unstick; the workflow doesn't pass it yet.
+  but made only with -Unstick; the cron and dispatch runs of board-sync.yml pass it, an event run doesn't (#1064).
 
 Two boards (#1015): the app board (project -Project, "Mailcrane") and the fleet board ("Mailcrane
 fleet", found by title; board-setup.ps1 creates it). board-route.ps1's Get-ItemBoard says which board an
@@ -63,15 +63,15 @@ param(
     # before board-setup.ps1 creates it.
     [switch] $PlanFleet,
     # Gap C of #1064: write the un-sticking of a hand-set In progress, In review or QA with no open PR after
-    # -StuckHours. Without it the run only says what it would do (the new write is opt-in).
+    # -StuckHours. Without it the run only says what it would do (the cron and dispatch runs pass it, an event run doesn't).
     [switch] $Unstick,
     [int] $StuckHours = 48,
     # Gap B of #1064: archive Done items closed over -ArchiveDays ago. Without -Archive the run only says what it
-    # would archive (board-archive.ps1): the write is opt-in.
+    # would archive (board-archive.ps1): the cron and dispatch runs pass it, an event run doesn't.
     [switch] $Archive,
     [int] $ArchiveDays = 14,
     # Gap D of #1064: set Phase from the milestone on the app board (Priority, gap E, is dropped: no P labels) (board-fields.ps1).
-    # Without -Fields the run only says what it would set or clear: the write is opt-in.
+    # Without -Fields the run only says what it would set or clear: the cron and dispatch runs pass it, an event run doesn't.
     [switch] $Fields,
     # Only this item (and the issues its PR closes), from -Item or BOARD_SYNC_ITEM, for a run by hand. The
     # workflow no longer passes it (#1203): its event runs share one queued concurrency group, where a newer
