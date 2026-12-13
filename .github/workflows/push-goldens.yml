@@ -10,10 +10,13 @@
 # (rule 96): the run was a workflow_dispatch on a branch that isn't main, that
 # branch is the head of exactly one open PR from this repository, opened by the
 # fleet's account and labelled fleet, and the PR's head is still the commit that
-# was recorded, and that the PR can merge with main (#878): GitHub starts no CI on a conflicting PR, so a goldens
-# commit pushed to one could never get ci-ok (#873). A conflicting PR gets one note, "rebase on main first, then
-# run record-goldens again", and nothing is pushed. That check runs scripts/fleet/pr-mergeable.ps1 from main's
-# copy (a sparse checkout of main), before any PR code is checked out.
+# was recorded.
+#
+# It also refuses a PR that conflicts with main (#878): GitHub starts no CI on a conflicting PR, so a goldens
+# commit pushed to one could never get ci-ok (#873). The PR gets one note, "rebase on main first, then run
+# record-goldens again", and nothing is pushed. That check runs scripts/fleet/pr-mergeable.ps1 from main's
+# copy (a sparse checkout of main), before any PR code is checked out. The job's token can write PR comments
+# for that note; the push itself uses the roadmap app's token.
 #
 # A compare run (record-goldens.yml with compare=true, run name "Compare goldens",
 # #1081) records nothing, so it is skipped by name. The name is record-goldens.yml's
