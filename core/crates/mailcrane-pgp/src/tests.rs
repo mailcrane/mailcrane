@@ -911,3 +911,369 @@ fn an_encrypted_message_with_no_session_key_packet_is_not_password_only() {
         MessageError::NoKey
     );
 }
+
+// --- Locked secret export (#2030) ---
+
+const EXPORT_PASSPHRASE: &[u8] = b"example export passphrase";
+
+fn alice_material() -> SecretKeyMaterial {
+    unlock(only(&fixture("alice.sec.asc")), None).unwrap()
+}
+
+/// The packets of a binary OpenPGP stream as (tag, body), read by hand from
+/// the headers (RFC 9580 §4.2), not by rPGP: the oracle for what's on the wire.
+fn raw_packets(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut packets = Vec::new();
+    while let Some((&first, rest)) = bytes.split_first() {
+        assert!(first & 0x80 != 0, "not a packet header");
+        let (tag, len, rest) = if first & 0x40 != 0 {
+            let tag = first & 0x3f;
+            match rest[0] {
+                n @ 0..=191 => (tag, usize::from(n), &rest[1..]),
+                n @ 192..=223 => (
+                    tag,
+                    ((usize::from(n) - 192) << 8) + usize::from(rest[1]) + 192,
+                    &rest[2..],
+                ),
+                255 => (
+                    tag,
+                    u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize,
+                    &rest[5..],
+                ),
+                _ => panic!("partial body length in a key"),
+            }
+        } else {
+            let tag = (first >> 2) & 0x0f;
+            match first & 3 {
+                0 => (tag, usize::from(rest[0]), &rest[1..]),
+                1 => (
+                    tag,
+                    usize::from(u16::from_be_bytes([rest[0], rest[1]])),
+                    &rest[2..],
+                ),
+                2 => (
+                    tag,
+                    u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize,
+                    &rest[4..],
+                ),
+                _ => panic!("indeterminate length in a key"),
+            }
+        };
+        packets.push((tag, rest[..len].to_vec()));
+        bytes = &rest[len..];
+    }
+    packets
+}
+
+/// The binary body of an ASCII-armored block, decoded by hand.
+fn dearmor(armored: &[u8]) -> Vec<u8> {
+    let text = std::str::from_utf8(armored).unwrap();
+    let body: String = text
+        .lines()
+        .skip_while(|l| !l.starts_with("-----BEGIN"))
+        .skip(1)
+        .skip_while(|l| !l.trim().is_empty())
+        .take_while(|l| !l.starts_with("-----END") && !l.starts_with('='))
+        .map(str::trim)
+        .collect();
+    base64_decode(&body).unwrap()
+}
+
+/// The S2K usage octet of every secret key and subkey packet in `armored`
+/// (RFC 9580 §5.5.3): each secret packet starts with its public packet's
+/// body, and the octet right after it says how the secret part is protected.
+fn s2k_usage_octets(armored: &[u8], public: &[u8]) -> Vec<u8> {
+    let secret: Vec<_> = raw_packets(&dearmor(armored))
+        .into_iter()
+        .filter(|(tag, _)| *tag == 5 || *tag == 7)
+        .collect();
+    let public: Vec<_> = raw_packets(public)
+        .into_iter()
+        .filter(|(tag, _)| *tag == 6 || *tag == 14)
+        .collect();
+    assert_eq!(secret.len(), public.len());
+    secret
+        .iter()
+        .zip(&public)
+        .map(|((_, s), (_, p))| {
+            assert!(
+                s.starts_with(p),
+                "the secret packet starts with its public body"
+            );
+            s[p.len()]
+        })
+        .collect()
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn a_locked_export_unlocks_with_its_passphrase_only() {
+    let material = alice_material();
+    let armored = export_secret_locked(&material, EXPORT_PASSPHRASE).unwrap();
+    assert!(armored.starts_with(b"-----BEGIN PGP PRIVATE KEY BLOCK-----"));
+    let parsed = || only(&armored);
+    assert_eq!(parsed().secret_state(), SecretState::Locked);
+    assert_eq!(parsed().info().fingerprint, gpg_fingerprint("alice"));
+    assert_eq!(
+        unlock(parsed(), None).unwrap_err(),
+        KeyError::PassphraseRequired
+    );
+    assert_eq!(
+        unlock(parsed(), Some(b"example export passphrasf")).unwrap_err(),
+        KeyError::WrongPassphrase
+    );
+    let again = unlock(parsed(), Some(EXPORT_PASSPHRASE)).unwrap();
+    assert_eq!(again.info().fingerprint, material.info().fingerprint);
+    let sig = again.sign_detached(b"a short test text").unwrap();
+    verify_detached(
+        &material.public_key_bytes().unwrap(),
+        b"a short test text",
+        &sig,
+    )
+    .unwrap();
+}
+
+#[test]
+fn every_secret_packet_of_a_locked_export_is_encrypted() {
+    let material = alice_material();
+    let armored = export_secret_locked(&material, EXPORT_PASSPHRASE).unwrap();
+    let public = material.public_key_bytes().unwrap();
+    let octets = s2k_usage_octets(&armored, &public);
+    // The primary key and alice's encryption subkey: S2K usage 254, AES-256
+    // (cipher 9) and an iterated and salted S2K (type 3) with SHA-256 (hash 8).
+    assert_eq!(octets, vec![254, 254]);
+    for (tag, body) in raw_packets(&dearmor(&armored)) {
+        if tag == 5 || tag == 7 {
+            let public_len = raw_packets(&public)
+                .into_iter()
+                .find(|(_, p)| body.starts_with(p))
+                .unwrap()
+                .1
+                .len();
+            assert_eq!(&body[public_len..public_len + 4], &[254, 9, 3, 8]);
+        }
+    }
+    // The unprotected input, read the same way: the oracle sees usage 0 there.
+    let plain = s2k_usage_octets(&fixture("alice.sec.asc"), &public);
+    assert_eq!(plain, vec![0, 0]);
+}
+
+#[test]
+fn a_locked_export_holds_neither_the_key_nor_the_passphrase_in_clear() {
+    let material = alice_material();
+    let armored = export_secret_locked(&material, EXPORT_PASSPHRASE).unwrap();
+    assert!(!contains(&armored, EXPORT_PASSPHRASE));
+    let binary = dearmor(&armored);
+    assert!(!contains(&binary, EXPORT_PASSPHRASE));
+    // No secret key packet body of the unlocked key appears in the export:
+    // the secret material after the S2K usage octet is all different.
+    let public = material.public_key_bytes().unwrap();
+    let unlocked = raw_packets(material.expose());
+    for (tag, body) in unlocked.iter().filter(|(t, _)| *t == 5 || *t == 7) {
+        let public_len = raw_packets(&public)
+            .into_iter()
+            .find(|(_, p)| body.starts_with(p))
+            .unwrap()
+            .1
+            .len();
+        let secret = &body[public_len + 1..];
+        assert!(!contains(&binary, secret), "tag {tag}");
+        assert!(!contains(&armored, secret), "tag {tag}");
+    }
+    assert!(!contains(&binary, material.expose()));
+}
+
+#[test]
+fn a_new_passphrase_is_checked_before_any_s2k_work() {
+    let material = alice_material();
+    assert_eq!(
+        export_secret_locked(&material, b"").unwrap_err(),
+        KeyError::PassphraseEmpty
+    );
+    assert_eq!(
+        export_secret_locked(&material, b"7 bytes").unwrap_err(),
+        KeyError::PassphraseTooShort
+    );
+    assert_eq!(
+        export_secret_locked(&material, &[b'a'; MAX_PASSPHRASE_BYTES + 1]).unwrap_err(),
+        KeyError::PassphraseTooLong
+    );
+}
+
+#[test]
+fn awkward_passphrases_round_trip_as_the_bytes_given() {
+    let material = alice_material();
+    let nfc = "Pässwörter für Tests".as_bytes().to_vec();
+    let nfd = "Pa\u{308}sswo\u{308}rter fu\u{308}r Tests"
+        .as_bytes()
+        .to_vec();
+    assert_ne!(nfc, nfd);
+    let cases: Vec<Vec<u8>> = vec![
+        b"8 bytes!".to_vec(),
+        vec![b'x'; MAX_PASSPHRASE_BYTES],
+        nfc.clone(),
+        nfd.clone(),
+        b"with a \0 NUL inside".to_vec(),
+        b"-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n=abcd".to_vec(),
+    ];
+    for pass in &cases {
+        let armored = export_secret_locked(&material, pass).unwrap();
+        let again = unlock(only(&armored), Some(pass)).unwrap();
+        assert_eq!(again.info().fingerprint, material.info().fingerprint);
+    }
+    // The other form of the same text is another passphrase.
+    let armored = export_secret_locked(&material, &nfc).unwrap();
+    assert_eq!(
+        unlock(only(&armored), Some(&nfd)).unwrap_err(),
+        KeyError::WrongPassphrase
+    );
+}
+
+#[test]
+fn a_generated_and_a_locked_rsa_key_both_export() {
+    let generated = generate("Test Example <test@example.org>").unwrap();
+    let bob = unlock(
+        only(&fixture("bob-rsa.sec-protected.asc")),
+        Some(BOB_PASSPHRASE),
+    )
+    .unwrap();
+    for material in [generated, bob] {
+        let armored = export_secret_locked(&material, EXPORT_PASSPHRASE).unwrap();
+        let public = material.public_key_bytes().unwrap();
+        assert!(s2k_usage_octets(&armored, &public)
+            .iter()
+            .all(|&o| o == 254));
+        let again = unlock(only(&armored), Some(EXPORT_PASSPHRASE)).unwrap();
+        assert_eq!(again.info().fingerprint, material.info().fingerprint);
+    }
+}
+
+/// alice's key with its primary secret part replaced by an Argon2 S2K
+/// (RFC 9580 §3.7.1.4) with memory exponent `m_enc` and `t` passes.
+fn argon2_locked_alice(m_enc: u8, t: u8) -> Vec<u8> {
+    use pgp::crypto::aead::AeadAlgorithm;
+    use pgp::crypto::sym::SymmetricKeyAlgorithm;
+    let (mut key, _) =
+        SignedSecretKey::from_armor_single(Cursor::new(fixture("alice.sec.asc"))).unwrap();
+    let params = S2kParams::Aead {
+        sym_alg: SymmetricKeyAlgorithm::AES256,
+        aead_mode: AeadAlgorithm::Ocb,
+        s2k: StringToKey::Argon2 {
+            salt: [7; 16],
+            t,
+            p: 1,
+            m_enc,
+        },
+        nonce: vec![0; 15].into(),
+    };
+    let encrypted = pgp::types::EncryptedSecretParams::new(vec![0x5a; 48].into(), params);
+    key.primary_key = pgp::packet::SecretKey::new(
+        key.primary_key.public_key().clone(),
+        SecretParams::Encrypted(encrypted),
+    )
+    .unwrap();
+    key.to_armored_bytes(ArmorOptions::default()).unwrap()
+}
+
+#[test]
+fn an_argon2_protection_asking_too_much_is_unsupported_not_a_crash() {
+    // 2^40 KiB overflows rPGP's own check (a panic in a debug build); 2^22
+    // KiB (4 GiB) and 64 passes are under rPGP's limits but more than a phone
+    // can give. None is a wrong passphrase: retyping can't help.
+    for (m_enc, t) in [
+        (40, 1),
+        (22, 1),
+        (MAX_ARGON2_MEMORY_EXPONENT + 1, 1),
+        (10, 64),
+    ] {
+        let armored = argon2_locked_alice(m_enc, t);
+        let key = only(&armored);
+        assert_eq!(key.secret_state(), SecretState::Locked);
+        assert_eq!(
+            unlock(key, Some(EXPORT_PASSPHRASE)).unwrap_err(),
+            KeyError::Unsupported {
+                what: "an Argon2 passphrase protection this costly"
+            },
+            "m_enc {m_enc}, t {t}"
+        );
+    }
+}
+
+#[test]
+fn an_argon2_protection_within_the_cap_is_tried() {
+    // Within the cap the passphrase is checked (here the data is junk, so
+    // it's refused, but not as too costly).
+    let key = only(&argon2_locked_alice(8, 1));
+    assert_ne!(
+        unlock(key, Some(EXPORT_PASSPHRASE)).unwrap_err(),
+        KeyError::Unsupported {
+            what: "an Argon2 passphrase protection this costly"
+        }
+    );
+}
+
+/// [`check_unlock_cost`] of `n` keys like [`argon2_locked_alice`], each parsed on its own: armored
+/// blocks put one after another in a file parse as the first block only.
+fn argon2_file(n: usize, m_enc: u8, t: u8) -> Result<(), KeyError> {
+    let one = argon2_locked_alice(m_enc, t);
+    let keys: Vec<ParsedKey> = (0..n).map(|_| only(&one)).collect();
+    check_unlock_cost(&keys)
+}
+
+#[test]
+fn one_file_is_capped_in_protected_parts_and_in_argon2_work() {
+    // At the per-part cap, two parts fit the file's budget and a third doesn't.
+    let max = (MAX_ARGON2_MEMORY_EXPONENT, MAX_ARGON2_PASSES);
+    assert_eq!(argon2_file(2, max.0, max.1), Ok(()));
+    assert_eq!(
+        argon2_file(3, max.0, max.1),
+        Err(KeyError::Unsupported {
+            what: "an Argon2 passphrase protection this costly"
+        })
+    );
+    // Cheap parts: the count cap.
+    assert_eq!(argon2_file(MAX_PROTECTED_PARTS, 8, 1), Ok(()));
+    assert_eq!(
+        argon2_file(MAX_PROTECTED_PARTS + 1, 8, 1),
+        Err(KeyError::Unsupported {
+            what: "this many passphrase-protected keys in one file"
+        })
+    );
+    // One part over its own cap is refused as before.
+    assert_eq!(
+        argon2_file(1, max.0 + 1, 1),
+        Err(KeyError::Unsupported {
+            what: "an Argon2 passphrase protection this costly"
+        })
+    );
+    // Unprotected keys cost nothing.
+    assert_eq!(
+        check_unlock_cost(&parse_keys(&fixture("alice.sec.asc")).unwrap()),
+        Ok(())
+    );
+}
+
+proptest::proptest! {
+    // Each case derives four 16 MiB S2Ks: few cases, every length in range.
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4))]
+
+    /// Any passphrase of an accepted length round-trips, and one bit off is
+    /// a wrong passphrase.
+    #[test]
+    fn any_passphrase_round_trips_and_one_bit_off_fails(
+        pass in proptest::collection::vec(proptest::prelude::any::<u8>(), MIN_PASSPHRASE_BYTES..=MAX_PASSPHRASE_BYTES),
+        bit in proptest::prelude::any::<usize>(),
+    ) {
+        let material = alice_material();
+        let armored = export_secret_locked(&material, &pass).unwrap();
+        let again = unlock(only(&armored), Some(&pass)).unwrap();
+        proptest::prop_assert_eq!(&again.info().fingerprint, &material.info().fingerprint);
+        let mut off = pass.clone();
+        let bit = bit % (off.len() * 8);
+        off[bit / 8] ^= 1 << (bit % 8);
+        proptest::prop_assert_eq!(unlock(only(&armored), Some(&off)).unwrap_err(), KeyError::WrongPassphrase);
+    }
+}

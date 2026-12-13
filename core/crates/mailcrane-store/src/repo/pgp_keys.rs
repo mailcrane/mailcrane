@@ -84,7 +84,10 @@ impl Store {
     /// Adds a key, or updates the public part of one already stored (a refreshed copy: new user ids
     /// or subkeys). For a key already stored, `row.public_key` must be the stored copy merged with
     /// the new one (`mailcrane_pgp::merge_public`), never the new copy alone: a stale or stripped
-    /// copy would erase a revocation or a renewed expiry (#824 review). An update keeps the stored account when `row.account` is `None`, and keeps any
+    /// copy would erase a revocation or a renewed expiry (#824 review). An update keeps the account the key
+    /// already has (its first owner, whose screen-lock setting covers it, #2030 review), takes
+    /// `row.account` only when it has none (pass `None` not to give it one: a caller adopting a key
+    /// that still holds a secret must first wrap that secret for the new account), and keeps any
     /// wrapped private part: `row.wrapped` is ignored here, set it with
     /// [`Store::set_pgp_wrapped_private`].
     pub fn upsert_pgp_public_key(&self, row: &PgpKeyRow) -> Result<(), StoreError> {
@@ -93,7 +96,7 @@ impl Store {
              added_at, account_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT (fingerprint) DO UPDATE SET public_key = excluded.public_key, \
              primary_user_id = excluded.primary_user_id, created_at = excluded.created_at, \
-             account_id = COALESCE(excluded.account_id, pgp_keys.account_id)",
+             account_id = COALESCE(pgp_keys.account_id, excluded.account_id)",
             params![
                 row.fingerprint,
                 row.key_version,
@@ -105,6 +108,21 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Gives a stored key to `account`. Returns false if there's no such key. Only for a key whose
+    /// secret part is being stored for that account in the same transaction (#2030 review): the
+    /// upsert otherwise keeps a key's first account.
+    pub fn set_pgp_key_account(
+        &self,
+        fingerprint: &str,
+        account: AccountId,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE pgp_keys SET account_id = ?2 WHERE fingerprint = ?1",
+            params![fingerprint, account.0],
+        )?;
+        Ok(n > 0)
     }
 
     /// Stores the wrapped private part of a key already stored. Returns false if there's no such key.
@@ -174,5 +192,47 @@ impl Store {
             params![policy],
             |r| r.get(0),
         )?)
+    }
+
+    /// Every key of `account` with a wrapped private part, by fingerprint. Keys whose account was
+    /// removed (`account_id` NULL) and other accounts' keys are not listed.
+    pub fn pgp_wrapped_keys_of(&self, account: AccountId) -> Result<Vec<PgpKeyRow>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM pgp_keys WHERE account_id = ?1 AND wrapped_private IS NOT NULL \
+             ORDER BY fingerprint"
+        ))?;
+        let rows = stmt
+            .query_map(params![account.0], row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Whether the account's secret keys are wrapped under the platform key that needs the screen
+    /// lock (#2030); `None` when the account doesn't exist.
+    pub fn pgp_require_screen_lock(&self, account: AccountId) -> Result<Option<bool>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pgp_require_screen_lock FROM accounts WHERE id = ?1",
+                params![account.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|v| v != 0))
+    }
+
+    /// Saves the account's screen-lock setting. Returns whether the account exists. It opens no
+    /// transaction of its own, so it can run inside [`Store::in_transaction`] with the re-wrapped
+    /// keys' [`Store::set_pgp_wrapped_private`].
+    pub fn set_pgp_require_screen_lock(
+        &self,
+        account: AccountId,
+        require: bool,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE accounts SET pgp_require_screen_lock = ?2 WHERE id = ?1",
+            params![account.0, require],
+        )?;
+        Ok(n > 0)
     }
 }

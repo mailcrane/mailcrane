@@ -13,9 +13,14 @@
 //! Nothing here reaches the app yet: it stays behind the crypto flag (#529).
 
 pub mod autocrypt;
+mod keys;
 mod open;
 mod send;
 
+pub use keys::{
+    export_secret, generate_for_address, policy_for, policy_unusable, preview, set_screen_lock,
+    unusable_secret_key_count, user_id_address, MAX_KEY_NAME_CHARS,
+};
 pub use open::{
     may_be_for, open_protected, open_stored, Binding, CannotDecrypt, Content, ContentKind,
     Coverage, CryptoStatus, Encryption, Opened, PublicKey, Recipients, Secrets, Signature,
@@ -28,7 +33,8 @@ pub use send::{
 
 use std::collections::BTreeMap;
 
-use mailcrane_pgp::{KeyError, KeyInfo, SecretKeyMaterial, SecretState};
+use mailcrane_pgp::SecretKeyMaterial;
+pub use mailcrane_pgp::{KeyError, KeyInfo, ParsedKey, SecretState};
 use mailcrane_store::{AccountId, PgpKeyRow, Store, StoreError, WrappedPrivate};
 
 use crate::secret_at_rest::{self, KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
@@ -59,9 +65,12 @@ pub enum PgpError {
     /// The platform's wrapping failed for another reason.
     #[error("the platform couldn't wrap or unwrap the key")]
     Platform,
-    /// No stored key has this fingerprint, or it has no secret part.
+    /// No stored key has this fingerprint, or it has no secret part; or no account has this id.
     #[error("no such key")]
     NotFound,
+    /// The address isn't the account's own or one of its identities' (#2030).
+    #[error("the address isn't one of the account's")]
+    UnknownAddress,
     /// Debug builds import only keys whose addresses are on RFC 2606 domains (example.com, .net,
     /// .org and their subdomains, and .test, .example, .invalid, .localhost), so no real person's
     /// key gets into a test install (AGENTS.md: no real personal data).
@@ -87,6 +96,9 @@ pub struct StoredKey {
     pub info: KeyInfo,
     /// Whether this install holds its secret part (it's one of the user's own keys).
     pub has_secret: bool,
+    /// The policy its secret part is wrapped under; `None` with no secret part, or with a policy
+    /// code this build doesn't know (a damaged row, whose secret won't unwrap).
+    pub policy: Option<WrapPolicy>,
     /// False when the stored public key no longer parses (say after a library upgrade made parsing
     /// stricter): `info` then holds only the fingerprint, version and creation time from the row,
     /// with no user ids and no capabilities. The row is listed anyway, so it can be seen and deleted.
@@ -102,6 +114,7 @@ impl std::fmt::Debug for StoredKey {
         f.debug_struct("StoredKey")
             .field("info", &self.info)
             .field("has_secret", &self.has_secret)
+            .field("policy", &self.policy)
             .field("readable", &self.readable)
             .field("account", &self.account)
             .finish()
@@ -109,7 +122,9 @@ impl std::fmt::Debug for StoredKey {
 }
 
 /// Makes a new key for `user_id` and stores it, its secret part wrapped under `policy`. Returns its
-/// fingerprint.
+/// fingerprint. With an `account`, that account's screen-lock setting decides in the end: `policy`
+/// should be [`policy_for`] it, and if the setting changes meanwhile the key is wrapped again under
+/// the new one.
 pub fn generate(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -120,17 +135,53 @@ pub fn generate(
 ) -> Result<String, PgpError> {
     check_test_user_ids([user_id.as_bytes()])?;
     let secret = mailcrane_pgp::generate(user_id)?;
-    let mut batch = Batch::default();
-    batch.add_secret(store, kw, &secret, policy)?;
-    batch.write(store, account, now)?;
-    Ok(secret.info().fingerprint.clone())
+    for attempt in 0..RACE_ATTEMPTS {
+        let policy = current_policy(store, account, policy, attempt)?;
+        let mut batch = Batch::default();
+        batch.add_secret(store, kw, &secret, account, policy)?;
+        if batch.write(store, account, now)?.is_some() {
+            return Ok(secret.info().fingerprint.clone());
+        }
+    }
+    Err(raced())
+}
+
+/// How many times a write that wraps a secret key starts again when the screen-lock setting it
+/// read changed under it (the switch and an import running at once); each attempt writes nothing
+/// until it has checked the setting inside its own transaction.
+pub(crate) const RACE_ATTEMPTS: usize = 3;
+
+/// The error once every attempt lost the race: a storage failure, since nothing was written.
+pub(crate) fn raced() -> PgpError {
+    PgpError::Store(StoreError::Invalid {
+        field: "pgp_require_screen_lock",
+    })
+}
+
+/// The policy to wrap under: the caller's on the first attempt, the account's setting read again
+/// on a retry (the race was over that setting).
+fn current_policy(
+    store: &Store,
+    account: Option<AccountId>,
+    policy: WrapPolicy,
+    attempt: usize,
+) -> Result<WrapPolicy, PgpError> {
+    match account {
+        Some(account) if attempt > 0 => policy_for(store, account),
+        _ => Ok(policy),
+    }
 }
 
 /// Imports every key in `input` (armored or binary; a keyring is fine). Public keys are stored
 /// public; a secret key is unlocked with `passphrase` and stored wrapped under `policy`. Nothing is
 /// stored unless every key is accepted: a wrong passphrase or a GnuPG stub refuses the whole
 /// import. A key already stored is merged with the new copy, never replaced, so a stale or
-/// stripped copy can't erase a revocation (#824 review). Returns the fingerprints.
+/// stripped copy can't erase a revocation (#824 review). Returns the fingerprints. A secret key
+/// stays with the account that holds its secret already, else belongs to `account`
+/// (`secret_owner`), and that account's screen-lock setting decides
+/// its policy in the end, as in [`generate`]; `policy` is used as given for a key with no account.
+/// A public copy alone never gives `account` a key that has no account but still holds a secret:
+/// that secret is wrapped under its old account's setting, which may be weaker.
 pub fn import(
     store: &Store,
     kw: &dyn KeyWrap,
@@ -144,8 +195,11 @@ pub fn import(
         Public(Vec<u8>),
         Secret(SecretKeyMaterial),
     }
+    let keys = mailcrane_pgp::parse_keys(input)?;
+    // Before any key derivation: a hostile file can't keep the phone busy for minutes.
+    mailcrane_pgp::check_unlock_cost(&keys)?;
     let mut ready = Vec::new();
-    for key in mailcrane_pgp::parse_keys(input)? {
+    for key in keys {
         // Every user id packet, verified or not: an unsigned one is stored too.
         check_test_user_ids(key.all_user_ids().iter().map(Vec::as_slice))?;
         ready.push(match key.secret_state() {
@@ -158,16 +212,22 @@ pub fn import(
     }
     // Merged and wrapped in memory first, so a failure here (a wrap error, a stored copy that won't
     // merge) stores nothing; then every write in one transaction (AGENTS.md §3, #857 review).
-    let mut batch = Batch::default();
-    for item in ready {
-        match item {
-            Ready::Public(bytes) => {
-                batch.add_public(store, &bytes)?;
+    for attempt in 0..RACE_ATTEMPTS {
+        let policy = current_policy(store, account, policy, attempt)?;
+        let mut batch = Batch::default();
+        for item in &ready {
+            match item {
+                Ready::Public(bytes) => {
+                    batch.add_public(store, bytes)?;
+                }
+                Ready::Secret(secret) => batch.add_secret(store, kw, secret, account, policy)?,
             }
-            Ready::Secret(secret) => batch.add_secret(store, kw, &secret, policy)?,
+        }
+        if let Some(fingerprints) = batch.write(store, account, now)? {
+            return Ok(fingerprints);
         }
     }
-    Ok(batch.write(store, account, now)?)
+    Err(raced())
 }
 
 /// Keys merged and wrapped in memory, written in one transaction by [`Batch::write`].
@@ -207,11 +267,18 @@ impl Batch {
         store: &Store,
         kw: &dyn KeyWrap,
         secret: &SecretKeyMaterial,
+        account: Option<AccountId>,
         policy: WrapPolicy,
     ) -> Result<(), PgpError> {
         let merged = self.add_public(store, &secret.public_key_bytes()?)?;
         let secret = secret.with_public_signatures(&merged)?;
         let fingerprint = secret.info().fingerprint.clone();
+        // The secret is wrapped under its owner's setting ([`secret_owner`]), never a weaker one
+        // from another account.
+        let policy = match secret_owner(store.pgp_key(&fingerprint)?.as_ref(), account) {
+            Some(owner) if Some(owner) != account => policy_for(store, owner)?,
+            _ => policy,
+        };
         let wrapped = secret_at_rest::wrap_secret(
             kw,
             policy,
@@ -231,44 +298,94 @@ impl Batch {
         Ok(())
     }
 
-    /// Writes every key in one transaction: all of them or none. Returns the fingerprints.
+    /// Writes every key in one transaction: all of them or none. Returns the fingerprints, or
+    /// `None`, with nothing written, when a secret's account no longer has the setting it was
+    /// wrapped for (the screen-lock switch ran meanwhile): wrap again and retry.
     fn write(
         self,
         store: &Store,
         account: Option<AccountId>,
         now: i64,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<Option<Vec<String>>, StoreError> {
         let Batch {
             order,
             public,
             secret,
         } = self;
-        store.in_transaction(|tx| {
-            for fingerprint in &order {
-                let Some((bytes, info)) = public.get(fingerprint) else {
-                    continue;
-                };
-                let primary_user_id = info
-                    .primary_user_id
-                    .and_then(|i| info.user_ids.get(i))
-                    .map(|id| String::from_utf8_lossy(id).into_owned());
-                tx.upsert_pgp_public_key(&PgpKeyRow {
-                    fingerprint: fingerprint.clone(),
-                    key_version: info.version,
-                    public_key: bytes.clone(),
-                    primary_user_id,
-                    created_at: info.created_at,
-                    added_at: now,
-                    account,
-                    wrapped: None,
-                })?;
-                if let Some(wrapped) = secret.get(fingerprint) {
-                    tx.set_pgp_wrapped_private(fingerprint, wrapped)?;
+        store
+            .in_transaction(|tx| {
+                // Each secret's owner, once it is known to exist.
+                let mut owners = BTreeMap::new();
+                for (fingerprint, wrapped) in &secret {
+                    let row = tx.pgp_key(fingerprint)?;
+                    let Some(owner) = secret_owner(row.as_ref(), account) else {
+                        continue;
+                    };
+                    let expected = match tx.pgp_require_screen_lock(owner)? {
+                        Some(true) => WrapPolicy::ScreenLock.code(),
+                        Some(false) => WrapPolicy::Plain.code(),
+                        // Removed meanwhile, and the key has another account: the secret was
+                        // wrapped for the removed one, maybe weaker than the key's own setting,
+                        // so start again (#2030 self-review).
+                        None if row.is_some_and(|row| row.account.is_some()) => return Ok(None),
+                        // Removed meanwhile: the key will have no account, any policy will do.
+                        None => continue,
+                    };
+                    if wrapped.policy != expected {
+                        return Ok(None);
+                    }
+                    owners.insert(fingerprint, owner);
                 }
-            }
-            Ok(())
-        })?;
-        Ok(order)
+                for fingerprint in &order {
+                    let Some((bytes, info)) = public.get(fingerprint) else {
+                        continue;
+                    };
+                    // A public copy never adopts a key left with no account whose secret is still
+                    // stored: that secret is wrapped under its old account's setting, maybe weaker
+                    // than this one's (#2030 review). A secret in this batch is wrapped for this
+                    // account (checked above), so it may adopt.
+                    let adopts = secret.contains_key(fingerprint)
+                        || !tx
+                            .pgp_key(fingerprint)?
+                            .is_some_and(|row| row.account.is_none() && row.wrapped.is_some());
+                    let primary_user_id = info
+                        .primary_user_id
+                        .and_then(|i| info.user_ids.get(i))
+                        .map(|id| String::from_utf8_lossy(id).into_owned());
+                    tx.upsert_pgp_public_key(&PgpKeyRow {
+                        fingerprint: fingerprint.clone(),
+                        key_version: info.version,
+                        public_key: bytes.clone(),
+                        primary_user_id,
+                        created_at: info.created_at,
+                        added_at: now,
+                        account: if adopts { account } else { None },
+                        wrapped: None,
+                    })?;
+                    if let Some(wrapped) = secret.get(fingerprint) {
+                        tx.set_pgp_wrapped_private(fingerprint, wrapped)?;
+                        if let Some(owner) = owners.get(fingerprint) {
+                            tx.set_pgp_key_account(fingerprint, *owner)?;
+                        }
+                    }
+                }
+                Ok(Some(()))
+            })
+            .map(|done| done.map(|()| order))
+    }
+}
+
+/// The account a secret key stored for `account` belongs to, given its stored row: the row's
+/// account when that account holds its secret already (or when no account imports it), else
+/// `account`. So a secret imported for an account is that account's even when another account
+/// held the key public-only, and is wrapped under its setting, never the other's weaker one
+/// (#2030 review); and a key already holding a secret stays with its owner.
+fn secret_owner(row: Option<&PgpKeyRow>, account: Option<AccountId>) -> Option<AccountId> {
+    match row {
+        Some(row) if row.account.is_some() && (row.wrapped.is_some() || account.is_none()) => {
+            row.account
+        }
+        _ => account,
     }
 }
 
@@ -303,6 +420,10 @@ pub fn list(store: &Store) -> Result<Vec<StoredKey>, PgpError> {
             StoredKey {
                 info,
                 has_secret: row.wrapped.is_some(),
+                policy: row
+                    .wrapped
+                    .as_ref()
+                    .and_then(|w| WrapPolicy::from_code(w.policy)),
                 readable,
                 account: row.account,
                 added_at: row.added_at,
@@ -339,34 +460,48 @@ pub fn secret_key(
     Ok(secret)
 }
 
-/// Clears every secret key that can't be unwrapped any more because its platform key is gone,
-/// keeping their public parts, so the policy's platform key can be made again (ADR 0010). Returns
-/// how many were cleared.
+/// Clears every secret key that can't be unwrapped any more because its platform key is gone, or
+/// whose policy code this build doesn't know (a damaged row), keeping their public parts, so the
+/// policy's platform key can be made again (ADR 0010). Returns how many were cleared.
 ///
 /// It asks the platform once per policy whether its key is missing or invalidated, and unwraps
-/// nothing: no key is decrypted, and no screen-lock prompt is raised (#857 review).
+/// nothing: no key is decrypted, and no screen-lock prompt is raised (#857 review). Every verdict
+/// is reached before anything is cleared, and the clears run in one transaction, each only while
+/// the row still holds the blob that was judged: a secret stored again meanwhile is kept.
 pub fn remove_unusable_secret_keys(store: &Store, kw: &dyn KeyWrap) -> Result<usize, PgpError> {
     let mut gone: BTreeMap<i64, bool> = BTreeMap::new();
-    let mut cleared = 0;
+    let mut doomed = Vec::new();
     for row in store.pgp_keys()? {
-        let Some(wrapped) = &row.wrapped else {
+        let Some(wrapped) = row.wrapped else {
             continue;
         };
-        // An unknown policy code is damage, not a lost platform key: not this function's to clear.
-        let Some(policy) = WrapPolicy::from_code(wrapped.policy) else {
-            continue;
+        // An unknown policy code is damage: no platform key can unwrap it, so it is as unusable
+        // as a lost one's, and listed so (#2030 review). The platform isn't asked about it.
+        let unusable = match WrapPolicy::from_code(wrapped.policy) {
+            Some(policy) => *gone.entry(wrapped.policy).or_insert_with(|| {
+                matches!(
+                    kw.key_state(policy),
+                    Ok(KeyState::Missing) | Err(WrapError::Invalidated)
+                )
+            }),
+            None => true,
         };
-        let unusable = *gone.entry(wrapped.policy).or_insert_with(|| {
-            matches!(
-                kw.key_state(policy),
-                Ok(KeyState::Missing) | Err(WrapError::Invalidated)
-            )
-        });
-        if unusable && store.clear_pgp_wrapped_private(&row.fingerprint)? {
-            cleared += 1;
+        if unusable {
+            doomed.push((row.fingerprint, wrapped));
         }
     }
-    Ok(cleared)
+    Ok(store.in_transaction(|tx| {
+        let mut cleared = 0;
+        for (fingerprint, judged) in &doomed {
+            let still = tx
+                .pgp_key(fingerprint)?
+                .is_some_and(|row| row.wrapped.as_ref() == Some(judged));
+            if still && tx.clear_pgp_wrapped_private(fingerprint)? {
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    })?)
 }
 
 /// In debug builds, every address in every user id must be on an RFC 2606 domain.

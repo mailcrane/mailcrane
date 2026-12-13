@@ -56,6 +56,37 @@ pub const MAX_KEYS: usize = 100;
 /// The longest user id [`generate`] accepts, in bytes.
 pub const MAX_USER_ID_BYTES: usize = 4096;
 
+/// The longest passphrase [`export_secret_locked`] accepts, in bytes.
+pub const MAX_PASSPHRASE_BYTES: usize = 1024;
+
+/// The shortest passphrase [`export_secret_locked`] accepts, in bytes.
+pub const MIN_PASSPHRASE_BYTES: usize = 8;
+
+/// The most memory an Argon2 S2K (RFC 9580 §3.7.1.4) may ask for before
+/// [`unlock`] refuses the key as `Unsupported`, as the exponent of KiB:
+/// 2^18 KiB is 256 MiB, four times rPGP's own default for new keys. rPGP's own
+/// limit is 2 GiB, more than a phone has to give, so a hostile key file could
+/// get the app killed on import; and an exponent of 32 or more overflows in
+/// rPGP before its limit is checked.
+pub const MAX_ARGON2_MEMORY_EXPONENT: u8 = 18;
+
+/// The most passes an Argon2 S2K may ask for, for the same reason.
+pub const MAX_ARGON2_PASSES: u8 = 16;
+
+/// The most passphrase-protected key parts (primary keys and subkeys) one
+/// file may hold for [`check_unlock_cost`]: each costs a key derivation, and
+/// a file of [`MAX_KEYS`] keys with many subkeys each would keep a phone busy
+/// for minutes. A user's own keys have a handful.
+pub const MAX_PROTECTED_PARTS: usize = 16;
+
+/// The most Argon2 work, in KiB times passes, one file's protected parts may
+/// ask for together: twice the most one part may.
+const MAX_ARGON2_WORK: u64 = 2 * (1 << MAX_ARGON2_MEMORY_EXPONENT) * MAX_ARGON2_PASSES as u64;
+
+/// The iteration count byte of the S2K [`export_secret_locked`] writes
+/// (RFC 9580 §3.7.1.3): 224 is 16,777,216 bytes hashed, rPGP's default.
+const EXPORT_S2K_COUNT: u8 = 224;
+
 /// Why a key couldn't be parsed, generated, unlocked or used.
 ///
 /// No variant carries key material, a passphrase, a user id or rPGP's own
@@ -86,6 +117,15 @@ pub enum KeyError {
     /// The passphrase is wrong.
     #[error("the passphrase is wrong")]
     WrongPassphrase,
+    /// A new passphrase is empty.
+    #[error("the passphrase is empty")]
+    PassphraseEmpty,
+    /// A new passphrase is shorter than [`MIN_PASSPHRASE_BYTES`].
+    #[error("the passphrase is too short")]
+    PassphraseTooShort,
+    /// A new passphrase is longer than [`MAX_PASSPHRASE_BYTES`].
+    #[error("the passphrase is too long")]
+    PassphraseTooLong,
     /// The key has no secret part.
     #[error("the key has no secret part")]
     NoSecret,
@@ -311,6 +351,7 @@ pub fn unlock(key: ParsedKey, passphrase: Option<&[u8]>) -> Result<SecretKeyMate
         SecretState::Locked if passphrase.is_none() => return Err(KeyError::PassphraseRequired),
         _ => {}
     }
+    check_s2k_cost(&secret)?;
     let password = passphrase.map_or_else(Password::empty, Password::from);
     secret
         .primary_key
@@ -324,6 +365,153 @@ pub fn unlock(key: ParsedKey, passphrase: Option<&[u8]>) -> Result<SecretKeyMate
         bytes,
         info: key.info,
     })
+}
+
+/// Whether `passphrase` may protect an export: empty is `PassphraseEmpty`,
+/// over [`MAX_PASSPHRASE_BYTES`] `PassphraseTooLong`, under
+/// [`MIN_PASSPHRASE_BYTES`] `PassphraseTooShort`. [`export_secret_locked`]
+/// checks it too; a caller checks it first to refuse before unwrapping.
+pub fn check_new_passphrase(passphrase: &[u8]) -> Result<(), KeyError> {
+    if passphrase.is_empty() {
+        return Err(KeyError::PassphraseEmpty);
+    }
+    if passphrase.len() > MAX_PASSPHRASE_BYTES {
+        return Err(KeyError::PassphraseTooLong);
+    }
+    if passphrase.len() < MIN_PASSPHRASE_BYTES {
+        return Err(KeyError::PassphraseTooShort);
+    }
+    Ok(())
+}
+
+/// The unlocked key in `key`, protected again with `passphrase` and
+/// ASCII-armored, for the user to keep as a backup or move to another app.
+///
+/// The primary key and every secret subkey are encrypted with AES-256 under
+/// an iterated and salted SHA-256 S2K (RFC 9580 §3.7.1.3, S2K usage 254), each
+/// with its own salt and IV. The passphrase is used as the bytes given (no
+/// normalisation: the NFC and NFD forms of the same text are different
+/// passphrases). It's checked before any S2K work: empty is
+/// `PassphraseEmpty`, under [`MIN_PASSPHRASE_BYTES`] `PassphraseTooShort`,
+/// over [`MAX_PASSPHRASE_BYTES`] `PassphraseTooLong`. There is no export
+/// without a passphrase.
+pub fn export_secret_locked(
+    key: &SecretKeyMaterial,
+    passphrase: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    check_new_passphrase(passphrase)?;
+    let mut secret = parse_secret(&key.bytes)?;
+    let password = Password::from(passphrase);
+    secret
+        .primary_key
+        .set_password_with_s2k(&password, export_s2k())
+        .map_err(lock_error)?;
+    for sub in &mut secret.secret_subkeys {
+        sub.key
+            .set_password_with_s2k(&password, export_s2k())
+            .map_err(lock_error)?;
+    }
+    secret
+        .to_armored_bytes(ArmorOptions::default())
+        .map(Zeroizing::new)
+        .map_err(|_| KeyError::Operation)
+}
+
+/// A fresh S2K for [`export_secret_locked`]: its own salt and IV.
+fn export_s2k() -> S2kParams {
+    use pgp::crypto::sym::SymmetricKeyAlgorithm;
+    use rand::RngCore;
+    let sym_alg = SymmetricKeyAlgorithm::AES256;
+    let mut iv = vec![0u8; sym_alg.block_size()];
+    rand::rngs::OsRng.fill_bytes(&mut iv);
+    S2kParams::Cfb {
+        sym_alg,
+        s2k: StringToKey::new_iterated(rand::rngs::OsRng, HashAlgorithm::Sha256, EXPORT_S2K_COUNT),
+        iv: iv.into(),
+    }
+}
+
+/// A key rPGP can't encrypt (a v2, v3 or v5 key) is `Unsupported`; anything
+/// else is a failed operation.
+fn lock_error(e: pgp::errors::Error) -> KeyError {
+    match e {
+        pgp::errors::Error::Unimplemented { .. } | pgp::errors::Error::Unsupported { .. } => {
+            KeyError::Unsupported {
+                what: "protecting this kind of key",
+            }
+        }
+        _ => KeyError::Operation,
+    }
+}
+
+/// Refuses a key whose Argon2 S2K asks for more than
+/// [`MAX_ARGON2_MEMORY_EXPONENT`] or [`MAX_ARGON2_PASSES`], before any key is
+/// derived: a hostile file must not get the app killed for its memory.
+fn check_s2k_cost(key: &SignedSecretKey) -> Result<(), KeyError> {
+    for s2k in protected_parts(key) {
+        if let Some(StringToKey::Argon2 { t, m_enc, .. }) = s2k {
+            if *m_enc > MAX_ARGON2_MEMORY_EXPONENT || *t > MAX_ARGON2_PASSES {
+                return Err(too_costly());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn too_costly() -> KeyError {
+    KeyError::Unsupported {
+        what: "an Argon2 passphrase protection this costly",
+    }
+}
+
+/// The S2K of each passphrase-protected part of `key` (`None` for a legacy
+/// one without an S2K specifier).
+fn protected_parts(key: &SignedSecretKey) -> impl Iterator<Item = Option<&StringToKey>> {
+    std::iter::once(key.primary_key.secret_params())
+        .chain(key.secret_subkeys.iter().map(|s| s.key.secret_params()))
+        .filter_map(|params| {
+            let SecretParams::Encrypted(enc) = params else {
+                return None;
+            };
+            match enc.string_to_key_params() {
+                S2kParams::Cfb { s2k, .. }
+                | S2kParams::MalleableCfb { s2k, .. }
+                | S2kParams::Aead { s2k, .. } => Some(Some(s2k)),
+                S2kParams::LegacyCfb { .. } => Some(None),
+                S2kParams::Unprotected => None,
+            }
+        })
+}
+
+/// Whether unlocking every key in `keys` (one file) costs no more than a
+/// phone can give: each part within [`MAX_ARGON2_MEMORY_EXPONENT`] and
+/// [`MAX_ARGON2_PASSES`], at most [`MAX_PROTECTED_PARTS`] protected parts,
+/// and twice one part's most Argon2 work in all. `Unsupported` otherwise,
+/// checked before any key derivation, so a hostile file can't hang an import.
+pub fn check_unlock_cost(keys: &[ParsedKey]) -> Result<(), KeyError> {
+    let mut parts = 0usize;
+    let mut work = 0u64;
+    for key in keys {
+        let PublicOrSecret::Secret(secret) = &key.key else {
+            continue;
+        };
+        check_s2k_cost(secret)?;
+        for s2k in protected_parts(secret) {
+            parts += 1;
+            if let Some(StringToKey::Argon2 { t, m_enc, .. }) = s2k {
+                work = work.saturating_add((1u64 << m_enc) * u64::from(*t));
+            }
+        }
+    }
+    if parts > MAX_PROTECTED_PARTS {
+        return Err(KeyError::Unsupported {
+            what: "this many passphrase-protected keys in one file",
+        });
+    }
+    if work > MAX_ARGON2_WORK {
+        return Err(too_costly());
+    }
+    Ok(())
 }
 
 /// Generates a new key for `user_id`: an Ed25519 primary key for signing and
