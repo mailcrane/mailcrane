@@ -879,11 +879,31 @@ fn peer_keys_list_and_a_change_is_acknowledged() {
         .is_empty());
 
     assert_eq!(
-        pgp_acknowledge_peer_key_change(path.clone(), id, "Alice@Example.org".into()),
+        pgp_acknowledge_peer_key_change(
+            path.clone(),
+            id,
+            "alice@example.org".into(),
+            "E".repeat(40)
+        ),
+        Ok(false),
+        "not the key the user was shown"
+    );
+    assert_eq!(
+        pgp_acknowledge_peer_key_change(
+            path.clone(),
+            id,
+            "Alice@Example.org".into(),
+            alice_fp.clone()
+        ),
         Ok(true)
     );
     assert_eq!(
-        pgp_acknowledge_peer_key_change(path.clone(), id, "alice@example.org".into()),
+        pgp_acknowledge_peer_key_change(
+            path.clone(),
+            id,
+            "alice@example.org".into(),
+            alice_fp.clone()
+        ),
         Ok(false)
     );
     let again = pgp_list_peer_keys(path.clone(), id, 0, 1).unwrap();
@@ -898,7 +918,12 @@ fn peer_keys_list_and_a_change_is_acknowledged() {
     let failures = tracing::subscriber::with_default(log.clone(), || {
         (
             pgp_list_peer_keys(path.clone(), id + 1000, 0, 10),
-            pgp_acknowledge_peer_key_change(path.clone(), id + 1000, "alice@example.org".into()),
+            pgp_acknowledge_peer_key_change(
+                path.clone(),
+                id + 1000,
+                "alice@example.org".into(),
+                alice_fp.clone(),
+            ),
         )
     });
     assert_eq!(

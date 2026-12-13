@@ -175,10 +175,19 @@ fn a_key_change_mark_keeps_the_known_key_and_needs_the_current_one() -> R {
 fn clearing_the_mark_says_whether_there_was_one() -> R {
     let (s, a) = store()?;
     s.update_autocrypt_peer(a, BOB, 100, seen(b"k2", false))?;
-    assert!(!s.clear_peer_key_change(a, BOB)?);
+    assert!(!s.clear_peer_key_change(a, BOB, b"k2")?);
     s.record_peer_key_change(a, BOB, b"k2", FP1, FP2, 100)?;
-    assert!(s.clear_peer_key_change(a, BOB)?);
-    assert!(!s.clear_peer_key_change(a, BOB)?);
+    assert!(
+        !s.clear_peer_key_change(a, BOB, b"k1")?,
+        "a key the user wasn't shown clears nothing"
+    );
+    assert!(s
+        .autocrypt_peer(a, BOB)?
+        .ok_or("row")?
+        .key_changed_at
+        .is_some());
+    assert!(s.clear_peer_key_change(a, BOB, b"k2")?);
+    assert!(!s.clear_peer_key_change(a, BOB, b"k2")?);
     let peer = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
     assert_eq!(
         (peer.key_changed_at, peer.previous_fingerprint),
@@ -291,5 +300,50 @@ fn the_peer_keys_page_pages_without_gaps_or_repeats() -> R {
     assert!(s.autocrypt_peer_keys_page(a, 0, 0)?.is_empty());
     assert_eq!(s.autocrypt_peer_keys_page(a, 2 * n - 1, 10)?.len(), 1);
     assert!(s.autocrypt_peer_keys_page(a, u32::MAX, 10)?.is_empty());
+    Ok(())
+}
+
+/// #2030: the mark is written with the key, in one transaction, so a key is never replaced
+/// unmarked; a fingerprint the store refuses replaces nothing.
+#[test]
+fn a_marked_update_replaces_the_key_and_marks_it_together() -> R {
+    let (s, a) = store()?;
+    let fp = |key: &[u8]| match key {
+        b"k1" => Some(FP1.to_owned()),
+        b"k2" => Some(FP2.to_owned()),
+        b"k3" => Some("short".to_owned()),
+        b"k4" => Some(FP1.to_owned()),
+        _ => None,
+    };
+    let first = s.update_autocrypt_peer_marking(a, BOB, 100, seen(b"k1", false), &fp)?;
+    assert!(!first.marked, "a first key isn't a change");
+    let change = s.update_autocrypt_peer_marking(a, BOB, 200, seen(b"k2", false), &fp)?;
+    assert!(change.marked);
+    let peer = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
+    assert_eq!(
+        (peer.key_changed_at, peer.previous_fingerprint.as_deref()),
+        (Some(200), Some(FP1))
+    );
+
+    assert!(s
+        .update_autocrypt_peer_marking(a, BOB, 300, seen(b"k3", false), &fp)
+        .is_err());
+    let peer = s.autocrypt_peer(a, BOB)?.ok_or("row")?;
+    assert_eq!(peer.public_key.as_deref(), Some(&b"k2"[..]), "rolled back");
+    assert_eq!(peer.autocrypt_timestamp, Some(200));
+
+    // Unreadable keys set no mark; the same fingerprint re-armored neither.
+    let unread = s.update_autocrypt_peer_marking(a, BOB, 400, seen(b"k9", false), &fp)?;
+    assert!(unread.replaced.is_some() && !unread.marked);
+    s.clear_peer_key_change(a, BOB, b"k9")?;
+    s.update_autocrypt_peer_marking(a, BOB, 500, seen(b"k1", false), &fp)?;
+    let same = s.update_autocrypt_peer_marking(a, BOB, 600, seen(b"k4", false), &fp)?;
+    assert!(same.replaced.is_some() && !same.marked);
+    assert_eq!(s.autocrypt_peer(a, BOB)?.ok_or("row")?.key_changed_at, None);
+
+    // The plain update never marks.
+    let plain = s.update_autocrypt_peer(a, BOB, 700, seen(b"k2", false))?;
+    assert!(plain.replaced.is_some() && !plain.marked);
+    assert_eq!(s.autocrypt_peer(a, BOB)?.ok_or("row")?.key_changed_at, None);
     Ok(())
 }

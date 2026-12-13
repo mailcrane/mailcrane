@@ -806,18 +806,27 @@ pub fn pgp_list_peer_keys(
     Ok(keys.iter().map(PgpPeerKey::from).collect())
 }
 
-/// Clears the key-change mark on `addr`'s key once the user has seen the change; `false` when
-/// there was none (safe to repeat). Needs no key wrap. `NotFound` for an unknown account.
+/// Clears the key-change mark on `addr`'s key once the user has seen the change. `fingerprint` is
+/// the [`PgpPeerKey::fingerprint`] the user was shown: if the key changed again since, the mark
+/// stays and this is `false`, so list again. `false` too when there was no mark (safe to repeat).
+/// Needs no key wrap. `NotFound` for an unknown account.
 #[uniffi::export]
 pub fn pgp_acknowledge_peer_key_change(
     db_path: String,
     account_id: i64,
     addr: String,
+    fingerprint: String,
 ) -> Result<bool, PgpFailure> {
     const CALL: &str = "pgp_acknowledge_peer_key_change";
     let store = open(CALL, &db_path)?;
-    autocrypt::acknowledge_key_change(&store, AccountId(account_id), &addr)
-        .map_err(|e| logged(CALL, (&e).into()))
+    autocrypt::acknowledge_key_change(
+        &store,
+        AccountId(account_id),
+        &addr,
+        &fingerprint,
+        unix_now(),
+    )
+    .map_err(|e| logged(CALL, (&e).into()))
 }
 
 #[cfg(test)]

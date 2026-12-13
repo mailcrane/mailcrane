@@ -467,16 +467,20 @@ fn a_key_change_is_marked_until_acknowledged() {
     intake(&s, a, None, &from(t1 + DAY / 2, k2), now()).unwrap();
     assert_eq!(bob(&s, a).key_changed_at, Some(t1 + 2 * DAY));
 
-    assert!(acknowledge_key_change(&s, a, " Bob@Example.org ").unwrap());
+    // The user was shown k2, but k3 has arrived since: that change stays marked.
+    assert!(!acknowledge_key_change(&s, a, "bob@example.org", &fingerprint(k2), now()).unwrap());
+    assert_eq!(bob(&s, a).key_changed_at, Some(t1 + 2 * DAY));
+    let shown = fingerprint(k3).to_ascii_lowercase();
+    assert!(acknowledge_key_change(&s, a, " Bob@Example.org ", &shown, now()).unwrap());
     let p = bob(&s, a);
     assert_eq!((p.key_changed_at, p.previous_fingerprint), (None, None));
     assert!(
-        !acknowledge_key_change(&s, a, "bob@example.org").unwrap(),
+        !acknowledge_key_change(&s, a, "bob@example.org", &shown, now()).unwrap(),
         "safe to repeat"
     );
-    assert!(!acknowledge_key_change(&s, a, "nobody@example.org").unwrap());
+    assert!(!acknowledge_key_change(&s, a, "nobody@example.org", &shown, now()).unwrap());
     assert!(matches!(
-        acknowledge_key_change(&s, AccountId(a.0 + 1000), "bob@example.org"),
+        acknowledge_key_change(&s, AccountId(a.0 + 1000), "bob@example.org", &shown, now()),
         Err(PgpError::NotFound)
     ));
 

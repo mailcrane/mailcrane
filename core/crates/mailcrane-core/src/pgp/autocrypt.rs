@@ -191,7 +191,12 @@ pub fn intake(
         key: &h.keydata,
         prefer_encrypt: h.prefer_encrypt == PreferEncrypt::Mutual,
     });
-    let update = store.update_autocrypt_peer(account, &from, effective, seen)?;
+    // The key-change mark is written in the same transaction as the key (#2030). The same key
+    // re-armored (another minimal form) isn't a change the user needs to see, and a stored key
+    // that no longer parses has no fingerprint to show as the previous one: neither is marked.
+    let update = store.update_autocrypt_peer_marking(account, &from, effective, seen, &|key| {
+        fingerprint(key, now)
+    })?;
     let (Some(old), Some(header)) = (update.replaced, header) else {
         return Ok(None);
     };
@@ -200,20 +205,7 @@ pub fn intake(
         new_fingerprint: fingerprint(&header.keydata, now).unwrap_or_default(),
         addr: from,
     };
-    // The same key re-armored (another minimal form) isn't a change the user needs to see, and a
-    // stored key that no longer parses has no fingerprint to show as the previous one.
-    let marked = match change.old_fingerprint.as_deref() {
-        Some(old) if old != change.new_fingerprint && !change.new_fingerprint.is_empty() => store
-            .record_peer_key_change(
-            account,
-            &change.addr,
-            &header.keydata,
-            old,
-            &change.new_fingerprint,
-            effective,
-        )?,
-        _ => false,
-    };
+    let marked = update.marked;
     // No fingerprints in the log (AGENTS.md §4.4): the caller gets them in the `KeyChange`.
     tracing::info!(marked, "Autocrypt peer key changed");
     Ok(Some(change))
@@ -513,17 +505,32 @@ pub fn peer_keys(
 }
 
 /// Clears the key-change mark on `addr` in `account`, once the user has seen the change (#2030).
-/// Safe to repeat: no peer or no mark is `Ok(false)`. `NotFound` for an unknown account.
+/// `fingerprint` is the key the user was shown: if `addr`'s key has changed again since, nothing
+/// is cleared, so a newer change is never acknowledged unseen. Safe to repeat: no peer, no mark
+/// or another key is `Ok(false)`. `NotFound` for an unknown account.
 pub fn acknowledge_key_change(
     store: &Store,
     account: AccountId,
     addr: &str,
+    fingerprint: &str,
+    now: i64,
 ) -> Result<bool, PgpError> {
     if own_address(store, account)?.is_none() {
         return Err(PgpError::NotFound);
     }
     let addr = addr.trim().to_ascii_lowercase();
-    Ok(store.clear_peer_key_change(account, &addr)?)
+    let Some(key) = store
+        .autocrypt_peer(account, &addr)?
+        .and_then(|p| p.public_key)
+    else {
+        return Ok(false);
+    };
+    let shown = self::fingerprint(&key, now)
+        .is_some_and(|current| current.eq_ignore_ascii_case(fingerprint.trim()));
+    if !shown {
+        return Ok(false);
+    }
+    Ok(store.clear_peer_key_change(account, &addr, &key)?)
 }
 
 #[cfg(test)]

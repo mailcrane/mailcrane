@@ -123,6 +123,9 @@ pub struct PeerUpdate {
     /// The key it replaced, when that was a different one: for the core to log the change by
     /// fingerprint.
     pub replaced: Option<Vec<u8>>,
+    /// Whether the replacement set, moved or cleared the peer's key-change mark (#2030), in the
+    /// same transaction ([`Store::update_autocrypt_peer_marking`]).
+    pub marked: bool,
 }
 
 impl fmt::Debug for PeerUpdate {
@@ -130,6 +133,7 @@ impl fmt::Debug for PeerUpdate {
         f.debug_struct("PeerUpdate")
             .field("key_stored", &self.key_stored)
             .field("replaced", &self.replaced.is_some())
+            .field("marked", &self.marked)
             .finish()
     }
 }
@@ -203,6 +207,38 @@ fn peer_in(
         .optional()?)
 }
 
+/// [`Store::record_peer_key_change`] on `conn`, which may be a transaction.
+fn mark_change(
+    conn: &rusqlite::Connection,
+    account: AccountId,
+    addr: &str,
+    key: &[u8],
+    previous_fingerprint: &str,
+    new_fingerprint: &str,
+    at: i64,
+) -> Result<bool, StoreError> {
+    check_fingerprint(previous_fingerprint)?;
+    check_fingerprint(new_fingerprint)?;
+    // SET expressions read the row as it was, so both see the old previous_fingerprint.
+    let n = conn.execute(
+        "UPDATE autocrypt_peers SET \
+         key_changed_at = CASE WHEN COALESCE(previous_fingerprint, ?4) = ?5 \
+             THEN NULL ELSE ?6 END, \
+         previous_fingerprint = CASE WHEN COALESCE(previous_fingerprint, ?4) = ?5 \
+             THEN NULL ELSE COALESCE(previous_fingerprint, ?4) END \
+         WHERE account_id = ?1 AND addr = ?2 AND public_key = ?3",
+        params![
+            account.0,
+            addr,
+            key,
+            previous_fingerprint,
+            new_fingerprint,
+            at
+        ],
+    )?;
+    Ok(n > 0)
+}
+
 impl Store {
     /// The state kept for `addr` (lower-cased) in `account`, if any.
     pub fn autocrypt_peer(
@@ -216,13 +252,29 @@ impl Store {
     /// Level 1 "Updating Autocrypt Peer State" for one message from `addr` (lower-cased) with
     /// effective date `effective`: `header` is its valid Autocrypt header, or `None` when it had
     /// none that counts. A message older than the stored header changes nothing; otherwise
-    /// `last_seen` moves forward, and a header replaces the key and preference.
+    /// `last_seen` moves forward, and a header replaces the key and preference. No key-change
+    /// mark is set: [`Self::update_autocrypt_peer_marking`] does that.
     pub fn update_autocrypt_peer(
         &self,
         account: AccountId,
         addr: &str,
         effective: i64,
         header: Option<AutocryptSeen<'_>>,
+    ) -> Result<PeerUpdate, StoreError> {
+        self.update_autocrypt_peer_marking(account, addr, effective, header, &|_| None)
+    }
+
+    /// [`Self::update_autocrypt_peer`], also marking a key change in the same transaction
+    /// (#2030), so a key is never replaced without its mark: when the header's key replaces one
+    /// of another fingerprint, as `fingerprint` reads both, the mark is set as
+    /// [`Self::record_peer_key_change`] sets it. A key `fingerprint` can't read sets no mark.
+    pub fn update_autocrypt_peer_marking(
+        &self,
+        account: AccountId,
+        addr: &str,
+        effective: i64,
+        header: Option<AutocryptSeen<'_>>,
+        fingerprint: &dyn Fn(&[u8]) -> Option<String>,
     ) -> Result<PeerUpdate, StoreError> {
         check(addr, header.map(|h| h.key))?;
         let tx = self.write_tx()?;
@@ -260,9 +312,17 @@ impl Store {
                         h.prefer_encrypt
                     ],
                 )?;
+                let replaced = old_key.filter(|k| *k != h.key);
+                let marked = match replaced.map(|k| (fingerprint(k), fingerprint(h.key))) {
+                    Some((Some(old), Some(new))) if old != new => {
+                        mark_change(&tx, account, addr, h.key, &old, &new, effective)?
+                    }
+                    _ => false,
+                };
                 PeerUpdate {
                     key_stored: true,
-                    replaced: old_key.filter(|k| *k != h.key).map(<[u8]>::to_vec),
+                    replaced: replaced.map(<[u8]>::to_vec),
+                    marked,
                 }
             }
             None => {
@@ -312,6 +372,7 @@ impl Store {
         let update = PeerUpdate {
             key_stored: true,
             replaced: old_key.filter(|k| *k != key).map(<[u8]>::to_vec),
+            marked: false,
         };
         tx.commit()?;
         Ok(update)
@@ -333,39 +394,31 @@ impl Store {
         at: i64,
     ) -> Result<bool, StoreError> {
         check(addr, Some(key))?;
-        check_fingerprint(previous_fingerprint)?;
-        check_fingerprint(new_fingerprint)?;
-        // SET expressions read the row as it was, so both see the old previous_fingerprint.
-        let n = self.conn.execute(
-            "UPDATE autocrypt_peers SET \
-             key_changed_at = CASE WHEN COALESCE(previous_fingerprint, ?4) = ?5 \
-                 THEN NULL ELSE ?6 END, \
-             previous_fingerprint = CASE WHEN COALESCE(previous_fingerprint, ?4) = ?5 \
-                 THEN NULL ELSE COALESCE(previous_fingerprint, ?4) END \
-             WHERE account_id = ?1 AND addr = ?2 AND public_key = ?3",
-            params![
-                account.0,
-                addr,
-                key,
-                previous_fingerprint,
-                new_fingerprint,
-                at
-            ],
-        )?;
-        Ok(n > 0)
+        mark_change(
+            &self.conn,
+            account,
+            addr,
+            key,
+            previous_fingerprint,
+            new_fingerprint,
+            at,
+        )
     }
 
-    /// Clears the key-change mark on `addr` (lower-cased), once the user has seen it. Returns
-    /// whether a mark was set.
+    /// Clears the key-change mark on `addr` (lower-cased), once the user has seen it, while `key`
+    /// is still the stored `public_key`: a change that arrived after the user looked stays
+    /// marked. Returns whether a mark was cleared.
     pub fn clear_peer_key_change(
         &self,
         account: AccountId,
         addr: &str,
+        key: &[u8],
     ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE autocrypt_peers SET previous_fingerprint = NULL, key_changed_at = NULL \
-             WHERE account_id = ?1 AND addr = ?2 AND key_changed_at IS NOT NULL",
-            params![account.0, addr],
+             WHERE account_id = ?1 AND addr = ?2 AND public_key = ?3 \
+             AND key_changed_at IS NOT NULL",
+            params![account.0, addr, key],
         )?;
         Ok(n > 0)
     }
