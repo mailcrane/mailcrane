@@ -131,7 +131,7 @@ $what = if ($workspace) { 'the whole workspace' } else { $crates -join ', ' }
 Write-Host "prepush: clippy on $what (through heavy.ps1)"
 
 # One target folder per worktree (#1877). A worktree under .worktrees/ or .claude/worktrees/ that has no
-# CARGO_TARGET_DIR gets <that folder>/target-<its name> (what start-fleet.ps1 gives a seat, and a folder
+# CARGO_TARGET_DIR gets <that folder>/target-<its name> (start-fleet.ps1 gives a seat .worktrees/target-<seat>, the same place, and a folder
 # disk-sweep trims), so two worktrees never build into one target or core/target. Any CARGO_TARGET_DIR already
 # set is kept; the main checkout stays on core/target.
 $targetBefore = $env:CARGO_TARGET_DIR
