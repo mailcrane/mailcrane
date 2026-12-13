@@ -39,7 +39,17 @@ jobs:
           persist-credentials: false
 
       # No toolchain step: rustup reads rust-toolchain.toml itself, so there's no second pin to update.
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - id: install-tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: cargo-deny
+      - if: steps.install-tools.outcome == 'failure'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-deny
 
