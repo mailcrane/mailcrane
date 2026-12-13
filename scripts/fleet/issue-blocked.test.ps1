@@ -69,7 +69,9 @@ $issues = @(
     (Issue 21 @('fleet', 'blocked') @((Spec 'Depends on: none'))),                     # a hand-set label stays
     (Issue 22 @('fleet') @((Spec '**Depends on:** #592'))),                            # bold line: blocked
     (Issue 23 @('fleet', 'blocked') @((Spec "- Depends on: #593`nDepends on: #592"))), # every line counts: still blocked
-    (Issue 24 @('fleet') @((Spec 'Depends on: #592, #999')))                           # open beside unreadable: blocked
+    (Issue 24 @('fleet') @((Spec 'Depends on: #592, #999'))),                          # open beside unreadable: blocked
+    (Issue 25 @('fleet') @((Spec '**Depends on #593** (merged) and on **#592** (open)'))),              # a second ref after bold: blocked
+    (Issue 26 @('fleet', 'blocked') @((Spec '**Depends on #593** (merged) and on **#595** (merged)')))  # all named done: unblocked
 )
 ConvertTo-Json -Depth 8 -InputObject $issues | Set-Content -LiteralPath (Join-Path $dir 'list.json') -Encoding utf8
 function Dep([int] $N, [string] $State, [string] $Reason = 'completed', [bool] $Pr = $false) {
@@ -110,6 +112,8 @@ try {
     Check ($c -match 'issue edit 22 .*--add-label blocked') 'a bold "Depends on:" line counts'
     Check ($c -notmatch 'issue (edit|comment) 23 ') 'every Depends on line is read: one done, one open, stays blocked'
     Check ($c -match 'issue edit 24 .*--add-label blocked') 'an open dependency blocks even beside an unreadable one'
+    Check ($c -match 'issue edit 25 .*--add-label blocked') 'a ref after the bold run (#1839''s line shape) is checked too: blocked'
+    Check ($c -match 'issue edit 26 .*--remove-label blocked') 'every named ref done: unblocked'
     Check (@($r.Changes | Where-Object { $_ -match 'label create blocked' }).Count -le 1) 'the label is created at most once'
 
     $d = Invoke-Blocked -DryRun

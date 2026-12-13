@@ -81,8 +81,13 @@ foreach ($issue in $issues) {
     if (-not [regex]::IsMatch($line, '#\d+')) { continue }
 
     $has = @($issue.labels | Where-Object { $_.name -eq 'blocked' }).Count -gt 0
-    $open = Get-OpenDependencies $Repo $line -IssuesNeedCompleted   # an array, wrapped once by its `return ,`
-    $open = @($open)
+    # Each #N the line names is checked on its own: Get-OpenDependencies reads only the run of refs right after
+    # "depends on" (so `**Depends on #1804** (...) and on **#1831**` would give #1804 alone), and a ref it didn't
+    # read must not count as done (review on #2105).
+    $open = @()
+    foreach ($ref in @([regex]::Matches($line, '(?:[\w.-]+/[\w.-]+)?#\d+') | ForEach-Object { $_.Value } | Select-Object -Unique)) {
+        $open += @(Get-OpenDependencies $Repo "Depends on $ref" -IssuesNeedCompleted | ForEach-Object { $_ } | Where-Object { $_ })   # an array, wrapped once by its `return ,`
+    }
     $unreadable = @($open | Where-Object { $_ -match '\(unreadable\)' })
     if ($unreadable.Count -gt 0 -and $unreadable.Count -eq $open.Count) {
         Write-Output "issue-blocked: #${n}: can't read $($open -join ', '); left as it is."
