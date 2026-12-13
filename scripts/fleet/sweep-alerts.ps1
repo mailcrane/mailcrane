@@ -139,8 +139,11 @@ function Test-EmuHasStatus([string] $EmuPath) {
 # checkout stops them all. $null (the list wasn't read) gives $null.
 function Get-GradleDaemons($Procs) {
     if ($null -eq $Procs) { return $null }
-    return @(@($Procs) | Where-Object { $_ -and "$($_.CommandLine)" -match 'GradleDaemon' } |
+    $found = @(@($Procs) | Where-Object { $_ -and "$($_.CommandLine)" -match 'GradleDaemon' } |
         ForEach-Object { [pscustomobject]@{ Id = [int]$_.ProcessId; MB = [int]([double]$_.WorkingSetSize / 1MB) } })
+    # A process whose command line couldn't be read (elevated, another user) might be a daemon: with none found, say unknown.
+    if ($found.Count -eq 0 -and @(@($Procs) | Where-Object { $_ -and -not "$($_.CommandLine)" }).Count -gt 0) { return $null }
+    return $found
 }
 
 # The MEMORY LOW row (#1971, #2066), or $null when memory is fine. Below $StopUnder (2.5 GB) it names the top

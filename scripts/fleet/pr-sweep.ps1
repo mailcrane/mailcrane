@@ -1432,12 +1432,12 @@ if ($clashes.Count -gt 0) {
 }
 if ($offline.Count -gt 0) {
     # Before idle seats: a seat that isn't running can't take anything (rule 119).
-    Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; '). Start each with start-fleet.ps1 -Seats <seat> (or tell the lead if it should stay off)."
+    Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; '). The lead restarts a seat listed on 2 sweeps in a row with start-fleet.ps1 -Restart <seat> -Unattended, at most once an hour (docs/fleet.md, a seat that crashed or vanished)."
 }
 if ($staleTasks.Count -gt 0) {
     # Not expected and not running, with work still on the board (#1234): fix the item, or start the seat
     # (start-fleet.ps1 -Seats <seat>), rather than treat the seat as missing.
-    Write-Output "STALE SEAT TASKS (not an expected seat, not running): $(@($staleTasks | ForEach-Object { "$($_.Seat) $($_.Item) $($_.Status)" }) -join '; '). Move the item to a running seat, or start that seat with start-fleet.ps1 -Seats <seat>."
+    Write-Output "STALE SEAT TASKS (not an expected seat, not running): $(@($staleTasks | ForEach-Object { "$($_.Seat) $($_.Item) $($_.Status)" }) -join '; '). Fix the item's Seat field or move it to a running seat; don't restart the seat for it."
 }
 if ($seatRows.Count -gt 0) {
     Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
@@ -1491,7 +1491,7 @@ if (-not $NoMemory -and ($MemoryFreeMB -ge 0 -or (-not $Json -and $Out -eq 'tabl
             if ([int]$perf.AvailableMBytes -gt 0) { $availMB = [int]$perf.AvailableMBytes }
         } catch {}
     }
-    # heavy.ps1's floor, which MAILCRANE_HEAVY_MIN_FREE_MB_OTHER changes there too (#1977 review).
+    # The hold-heavy-jobs floor is heavy.ps1's, which MAILCRANE_HEAVY_MIN_FREE_MB_OTHER changes there too (#1977 review).
     $lowUnder = 2048
     if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { $lowUnder = [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER }
     # Below 2.5 GB the row also suggests `gradlew --stop` (#2066).
