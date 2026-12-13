@@ -26,7 +26,8 @@ success on -Sha ("answered without a push: back to review"), and pr-sweep shows 
 review again. -Qa -Answered does the same for QA's findings (`qa-pass.ps1 -Fail`'s `mailbot-qa/findings`,
 "answered without a push: back to QA"), and pr-sweep shows the PR as waiting on QA again. QA itself records
 findings with qa-pass.ps1 -Fail, so -Qa goes only with -Answered. -Answered refuses unless the newest status of its context on -Sha is a failure by the fleet account
-("no findings recorded on <short>"), so a mistyped -Pr or -Sha sets nothing (#1838).
+("no findings recorded on <short>"), or
+if a clearance (QA's pass for -Qa) already settled them, so a mistyped -Pr or -Sha sets nothing (#1838).
 
 The red status this leaves on the PR page means "review has findings", not a CI failure. No gate reads it:
 ci-ok, qa-gate, auto-queue and merge.ps1 read CheckRuns or their own named contexts only (rule 107).
@@ -122,7 +123,9 @@ if ($null -eq $statuses) { Exit-Error "the statuses of $short couldn't be read, 
 if ($Answered) {
     # -Answered ends a round of findings: with none open on this head (a mistyped -Pr or -Sha, already
     # answered, or set by another account) it would leave a green "answered" where there was nothing (#1838).
-    if (-not (Find-FleetStatus $statuses $context 'failure' $account)) {
+    # Findings a clearance (or QA's pass) already settled count as closed, as in pr-sweep.
+    $settledBy = if ($Qa) { $QaStatusContext } else { $ReviewStatusContext }
+    if (-not (Get-FindingsStatus $Repo $head $account $context $settledBy $statuses)) {
         Exit-Refused "no $(if ($Qa) { 'QA ' })findings recorded on $short (no open $context failure by the fleet account), so there is nothing to answer"
     }
 } elseif (Find-FleetStatus $statuses $ReviewStatusContext 'success' $account) {

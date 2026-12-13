@@ -149,7 +149,7 @@ Remove-Item Env:FAKE_FAIL_STATUSES
 $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered') -User ''
 Check ($r.Code -eq 1 -and $r.Calls.Count -eq 0) "-Answered with no fleet account: nothing set (exit $($r.Code))"
 
-# 10. #1838: -Answered needs open findings by the fleet account on the head.
+# 9b. #1838: -Answered needs open findings by the fleet account on the head.
 $noOpen = @(
     @{ What = 'no findings status at all'; F = '' },
     @{ What = 'findings already answered (newest is success)'; F = 'mailbot-review/findings|success|fleet-bot' },
@@ -162,6 +162,8 @@ foreach ($c in $noOpen) {
 }
 $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Answered') -Findings 'mailbot-review/findings|failure|fleet-bot'
 Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0) "-Qa -Answered refused with only review's findings (exit $($r.Code))"
+$r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Answered') -Cleared 'fleet-bot' -Findings 'mailbot-review/findings|failure|fleet-bot'
+Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0) "-Answered refused when a clearance settled the findings (exit $($r.Code))"
 $r = Invoke-Findings @('-Pr', '1', '-Sha', 'aaaaaaa', '-Qa', '-Answered') -Findings ''
 Check ($r.Code -eq 2 -and $r.Calls.Count -eq 0 -and $r.Out -match 'QA findings') "-Qa -Answered refused with none (exit $($r.Code)): $($r.Out)"
 
