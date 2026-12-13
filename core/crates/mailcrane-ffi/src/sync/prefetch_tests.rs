@@ -625,3 +625,108 @@ fn mail_too_big_to_download_is_text_indexed_under_the_same_conditions() {
     idle(&engine);
     assert_eq!(runtime.block_on(imap.received_fetch_items()).len(), asked);
 }
+
+#[test]
+fn search_may_ask_the_server_unasked_only_on_a_network_the_setting_allows() {
+    // #2052 part D: the conditions last reported decide; none reported
+    // means no.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("p.db").to_string_lossy().into_owned();
+    let engine = SyncEngine::new(path, Arc::new(Collect::default()));
+    assert!(!engine.search_may_ask_server());
+    let metered = DeviceConditions {
+        unmetered: false,
+        ..on_wifi()
+    };
+    for (conditions, allowed) in [
+        (on_wifi(), true),
+        (metered, false),
+        (
+            DeviceConditions {
+                setting: BackgroundDownload::Always,
+                ..metered
+            },
+            true,
+        ),
+        (
+            DeviceConditions {
+                setting: BackgroundDownload::Never,
+                ..on_wifi()
+            },
+            true,
+        ),
+        (
+            DeviceConditions {
+                setting: BackgroundDownload::Never,
+                ..metered
+            },
+            false,
+        ),
+        (
+            DeviceConditions {
+                battery_saver: true,
+                free_bytes: 0,
+                ..on_wifi()
+            },
+            true,
+        ),
+    ] {
+        engine.set_device_conditions(conditions);
+        assert_eq!(engine.search_may_ask_server(), allowed, "{conditions:?}");
+    }
+}
+
+#[test]
+fn the_end_of_a_background_run_is_said_and_its_text_is_no_longer_unsearched() {
+    // #2052 part D: search's line counts the message until the run indexes
+    // its text, and hears when the run ends.
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", vec![too_big_with_text("okapi")])
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let events = Arc::new(Collect::default());
+    let (_lease, engine, path, folder) = imap_engine_with(&dir, &imap, events.clone());
+    let account = Store::open(&path)
+        .expect("store")
+        .get_folder(folder)
+        .expect("folder")
+        .expect("a folder")
+        .details
+        .account_id;
+    assert_eq!(engine.sync_folder(folder.0), Ok(1));
+    let unsearched = || {
+        crate::search::search_unsearched_count(path.clone(), Some(account.0), None, "okapi".into())
+    };
+    assert_eq!(unsearched(), 1);
+    assert!(!engine.downloading_in_background(Some(account.0)));
+    assert!(!engine.downloading_in_background(None));
+
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(folder);
+    wait_while_progressing(
+        "text index",
+        Duration::from_millis(50),
+        || 0,
+        || engine.prefetch.wait(Duration::ZERO),
+    );
+    assert_eq!(found(&path, folder, "okapi"), [1]);
+    assert_eq!(unsearched(), 0);
+    assert!(!engine.downloading_in_background(Some(account.0)));
+    assert!(!engine.downloading_in_background(None));
+    let ended = events
+        .0
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|e| {
+            matches!(e, CoreEvent::BackgroundDownloadEnded { account_id } if *account_id == account.0)
+        })
+        .count();
+    assert_eq!(ended, 1);
+}

@@ -80,6 +80,22 @@ impl SyncEngine {
     pub fn set_device_conditions(&self, conditions: DeviceConditions) {
         self.prefetch.set_conditions(conditions.into());
     }
+
+    /// Whether search may ask the server by itself now, without the user
+    /// tapping Search the server (#2052): on an unmetered network, or on
+    /// any network with the setting Always, by the conditions last passed
+    /// to [`Self::set_device_conditions`]. False before that.
+    pub fn search_may_ask_server(&self) -> bool {
+        self.prefetch.allows_unasked_search()
+    }
+
+    /// Whether a background download, which also indexes the text of
+    /// messages never downloaded (#2052), runs now for `account_id`, or
+    /// with `None` for any account. A `BackgroundDownloadEnded` event says
+    /// when one ends.
+    pub fn downloading_in_background(&self, account_id: Option<i64>) -> bool {
+        self.prefetch.downloading(account_id.map(AccountId))
+    }
 }
 
 /// One account's writer lock (issue #282) and who is waiting for it. The
@@ -196,6 +212,16 @@ struct Running {
     thread: JoinHandle<()>,
     /// Set to stop this thread alone after its current batch (#1452).
     cancel: Arc<AtomicBool>,
+    /// Set by the thread once it is done downloading, just before it says
+    /// so with `BackgroundDownloadEnded` (#2052), so a caller that hears
+    /// the event never still sees the download running.
+    ended: Arc<AtomicBool>,
+}
+
+impl Running {
+    fn downloading(&self) -> bool {
+        !self.ended.load(Ordering::SeqCst) && !self.thread.is_finished()
+    }
 }
 
 /// Background downloads of one engine: the conditions and the running
@@ -249,6 +275,27 @@ impl Prefetcher {
                 .allows()
     }
 
+    /// Whether search may ask the server without a tap now (#2052), by
+    /// the network the app last reported.
+    pub(crate) fn allows_unasked_search(&self) -> bool {
+        !self.stopped.load(Ordering::SeqCst)
+            && self
+                .conditions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .allows_unasked_search()
+    }
+
+    /// Whether a background download runs for `account`, or with `None`
+    /// for any account (#2052).
+    pub(crate) fn downloading(&self, account: Option<AccountId>) -> bool {
+        let running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        match account {
+            Some(account) => running.get(&account.0).is_some_and(Running::downloading),
+            None => running.values().any(Running::downloading),
+        }
+    }
+
     fn limits(&self) -> PrefetchLimits {
         *self.limits.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -300,12 +347,26 @@ impl Prefetcher {
         let prefetcher = self.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let done = ended.clone();
         let spawned =
             crate::worker::job_thread(format!("mailcrane-prefetch-{account}"), move || {
-                download(&prefetcher, &job, &cancelled)
+                download(&prefetcher, &job, &cancelled);
+                // Search's "still indexing" ends here (#2052).
+                done.store(true, Ordering::SeqCst);
+                job.listener.on_event(CoreEvent::BackgroundDownloadEnded {
+                    account_id: account,
+                });
             });
         if let Ok(thread) = spawned {
-            running.insert(account, Running { thread, cancel });
+            running.insert(
+                account,
+                Running {
+                    thread,
+                    cancel,
+                    ended,
+                },
+            );
         }
     }
 

@@ -1,0 +1,149 @@
+package app.mailcrane.ui.search
+
+import android.app.Application
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.R
+import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
+import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/** #2052: search says how many messages weren't searched by their text, under the results or in the empty state. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class SearchUnsearchedLineTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val resources get() = ApplicationProvider.getApplicationContext<Application>().resources
+
+    private fun string(id: Int) = resources.getString(id)
+
+    private fun line(
+        count: Int,
+        indexing: Boolean = false,
+    ) = resources.getQuantityString(
+        if (indexing) R.plurals.search_unsearched_text_indexing else R.plurals.search_unsearched_text,
+        count,
+        count,
+    )
+
+    private fun show(
+        state: SearchState,
+        onSearchServer: () -> Unit = {},
+    ) {
+        compose.setContent {
+            MailcraneTheme {
+                SearchContent(
+                    state = state,
+                    recent = emptyList(),
+                    onQueryChange = {},
+                    onSubmit = {},
+                    onSearchServer = onSearchServer,
+                    onRecent = {},
+                    onClearRecent = {},
+                    onOpenMessage = {},
+                    onOpenDraft = {},
+                    onBack = {},
+                )
+            }
+        }
+    }
+
+    private val found =
+        SearchState(
+            query = "okapi",
+            resultsQuery = "okapi",
+            results =
+                listOf(
+                    MessageSummary(
+                        1,
+                        "Ana",
+                        "ana@example.org",
+                        "Okapi",
+                        "",
+                        1_000,
+                        false,
+                        false,
+                        false,
+                        priority = Priority.NORMAL,
+                    ),
+                ),
+            canSearchServer = true,
+            unsearched = 3,
+        )
+
+    private fun lineNode() = compose.onNodeWithTag("search-unsearched", useUnmergedTree = true)
+
+    @Test
+    fun underTheResultsItSaysHowManyWereNotSearchedAndOffersTheServer() {
+        var serverSearches = 0
+        show(found, onSearchServer = { serverSearches++ })
+        lineNode().assertExists()
+        compose.onNodeWithText(line(3)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).performClick()
+        compose.runOnIdle { assertEquals(1, serverSearches) }
+    }
+
+    @Test
+    fun withNothingUnsearchedThereIsNoLine() {
+        show(found.copy(unsearched = 0))
+        lineNode().assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+    }
+
+    @Test
+    fun whileTheBackgroundDownloadRunsItSaysStillIndexing() {
+        show(found.copy(unsearched = 1, indexing = true))
+        compose.onNodeWithText(line(1, indexing = true)).assertIsDisplayed()
+    }
+
+    @Test
+    fun aJmapAccountMentionsNoServer() {
+        show(found.copy(canSearchServer = false))
+        compose.onNodeWithText(line(3)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+    }
+
+    @Test
+    fun fromAllInboxesItSaysToOpenOneAccountsFolder() {
+        show(found.copy(canSearchServer = false, everyAccount = true))
+        compose
+            .onNodeWithText(resources.getString(R.string.search_unsearched_every_account, line(3)))
+            .assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+    }
+
+    @Test
+    fun afterTheServerWasAskedTheLineStaysWithoutTheButton() {
+        show(found.copy(serverSearched = true))
+        compose.onNodeWithText(line(3)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertDoesNotExist()
+    }
+
+    @Test
+    fun withNothingFoundTheCountReplacesOnlyDownloaded() {
+        show(found.copy(results = emptyList()))
+        compose.onNodeWithText(string(R.string.search_no_results_on_phone)).assertIsDisplayed()
+        compose.onNodeWithText(line(3)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_only_downloaded)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertIsDisplayed()
+    }
+
+    @Test
+    fun aCountForAnotherQueryIsNotShown() {
+        // The query changed and its search hasn't answered yet: the count was for the last one.
+        show(found.copy(query = "okapis"))
+        compose.onNodeWithText(line(3)).assertDoesNotExist()
+    }
+}

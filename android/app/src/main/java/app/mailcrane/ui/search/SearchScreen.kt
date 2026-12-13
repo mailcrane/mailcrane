@@ -58,6 +58,7 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -172,6 +173,13 @@ data class SearchState(
      * is already one of [results].
      */
     val drafts: List<DraftSearchResult> = emptyList(),
+    /**
+     * How many messages the search for [resultsQuery] looked at without their text, as it was never downloaded
+     * (#2052): said under the results. 0 for a query without a word or phrase.
+     */
+    val unsearched: Int = 0,
+    /** The background download is indexing that text now (#2052): for this account, or any from the Unified Inbox. */
+    val indexing: Boolean = false,
 )
 
 /**
@@ -285,6 +293,13 @@ class SearchViewModel
                     if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
                 }
             }
+            // The background download ended (#2052): the line under the results stops saying it is still indexing.
+            // Each batch it indexed already sent MessagesChanged, which searched again above.
+            viewModelScope.launch {
+                core.events
+                    .filter { it is CoreEvent.BackgroundDownloadEnded && (everyAccount || it.accountId == accountId) }
+                    .collectLatest { refreshUnsearched() }
+            }
         }
 
         // Only an IMAP account's folder has a server search to offer (#1339 review).
@@ -350,8 +365,9 @@ class SearchViewModel
         }
 
         /**
-         * The search key: local results now, then the server's matches added to them (#1339), and remembers the
-         * query. A server search that fails says nothing here: the local results stand.
+         * The search key: local results now, and remembers the query. The server is asked by itself only when that
+         * can find what this phone couldn't (#2052, [asksUnasked]); its matches are added to the results (#1339). A
+         * server search that fails says nothing here: the local results stand.
          */
         fun submit() = search(fromButton = false)
 
@@ -377,6 +393,7 @@ class SearchViewModel
                     // The Unified Inbox is no one folder to ask the server about, nor is a JMAP or local account's
                     // folder (#1339 review).
                     if (everyAccount || !_state.value.canSearchServer) return@launch
+                    if (!fromButton && !asksUnasked(query)) return@launch
                     _state.update { it.copy(searchingServer = true) }
                     val found =
                         try {
@@ -410,6 +427,8 @@ class SearchViewModel
                     // A draft whose copy the server just matched is listed once, as that message (#1300). A failed
                     // read shows no drafts, as one shown before may now be listed as its copy, and says it failed.
                     val drafts = findDrafts(query, results)
+                    // The headers just stored have no text yet: they count as unsearched too.
+                    val (unsearched, indexing) = unsearchedHint(query)
                     _state.update {
                         when {
                             // Another folder shown while this was merged: its own search shows, not this answer
@@ -426,11 +445,46 @@ class SearchViewModel
                                     drafts = drafts.orEmpty(),
                                     resultsQuery = query,
                                     failed = drafts == null || (if (local == null) it.failed else false),
+                                    unsearched = unsearched,
+                                    indexing = indexing,
                                 )
                             }
                         }
                     }
                 }
+        }
+
+        /**
+         * Whether the search key asks the server about [query] without a tap (#2052): only when this phone found no
+         * message for it, some messages it looked at have text never downloaded, and the network is one the
+         * "Download messages in the background" setting allows (the core decides). Otherwise the line under the
+         * results offers Search the server.
+         */
+        private suspend fun asksUnasked(query: String): Boolean {
+            val now = _state.value
+            if (now.query.trim() != query || now.resultsQuery != query) return false
+            if (now.results?.isEmpty() != true || now.unsearched <= 0) return false
+            return core.searchMayAskServer()
+        }
+
+        /**
+         * How many messages a search for [query] looked at without their text (#2052), and whether the background
+         * download is indexing it now: this account's, or every account's from the Unified Inbox.
+         */
+        private suspend fun unsearchedHint(query: String): Pair<Int, Boolean> {
+            val account = if (everyAccount) null else accountId
+            val count = core.unsearchedTextCount(account, query)
+            return count to (count > 0 && core.indexingText(account))
+        }
+
+        /** The line under the results said again for the query they are for (#2052). */
+        private suspend fun refreshUnsearched() {
+            val query = _state.value.query.trim()
+            if (query.isEmpty() || _state.value.resultsQuery != query) return
+            val (unsearched, indexing) = unsearchedHint(query)
+            _state.update {
+                if (it.resultsQuery != query) it else it.copy(unsearched = unsearched, indexing = indexing)
+            }
         }
 
         /** A chip turned an on/off filter on or off. */
@@ -510,6 +564,7 @@ class SearchViewModel
             // Drafts after messages, so a draft already listed as a message isn't listed twice (#1300). A failed
             // read is said, never "no drafts", and the messages found still show.
             val drafts = findDrafts(query.trim(), results)
+            val (unsearched, indexing) = unsearchedHint(query.trim())
             // Only if the query hasn't changed meanwhile, and no newer server search answered (it lists its own).
             _state.update {
                 when {
@@ -522,6 +577,8 @@ class SearchViewModel
                             drafts = drafts.orEmpty(),
                             failed = drafts == null,
                             resultsQuery = query.trim(),
+                            unsearched = unsearched,
+                            indexing = indexing,
                         )
                 }
             }
@@ -536,7 +593,8 @@ class SearchViewModel
                 when {
                     it.query.trim() != query.trim() -> it
                     it.resultsQuery == query.trim() -> it.copy(failed = true)
-                    else -> it.copy(failed = true, results = null, drafts = emptyList())
+                    else ->
+                        it.copy(failed = true, results = null, drafts = emptyList(), unsearched = 0, indexing = false)
                 }
             }
         }
@@ -872,6 +930,7 @@ fun SearchContent(
                             serverSearched = state.serverSearched,
                             canSearchServer = state.canSearchServer,
                             everyAccount = state.everyAccount,
+                            unsearched = unsearchedText(state),
                             onSearchServer = {
                                 onSearchServer()
                                 keyboard?.hide()
@@ -908,8 +967,67 @@ fun SearchContent(
                             } else {
                                 null
                             },
+                        // What wasn't searched, under the messages found (#2052); without messages,
+                        // NoMessagesFound says it.
+                        unsearched =
+                            unsearchedText(state)?.takeIf { results.isNotEmpty() }?.let { line ->
+                                {
+                                    UnsearchedLine(
+                                        line = line,
+                                        state = state,
+                                        onSearchServer = {
+                                            onSearchServer()
+                                            keyboard?.hide()
+                                            focusManager.clearFocus()
+                                        },
+                                    )
+                                }
+                            },
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * "Text of N messages hasn't been searched on this phone yet." for the results shown (#2052), with "Still indexing."
+ * while the background download is getting it; null when every message found was searched by its text.
+ */
+@Composable
+internal fun unsearchedText(state: SearchState): String? {
+    if (state.unsearched <= 0 || state.resultsQuery != state.query.trim()) return null
+    val plural = if (state.indexing) R.plurals.search_unsearched_text_indexing else R.plurals.search_unsearched_text
+    return pluralStringResource(plural, state.unsearched, state.unsearched)
+}
+
+/**
+ * Under the messages found (#2052): [line] says how many messages weren't searched by their text, so a missing
+ * match isn't a silent one (P1). An IMAP folder offers Search the server while it wasn't asked; the Unified Inbox
+ * says to open one account's folder; a JMAP or local account says nothing of a server. Plain text in a polite live
+ * region, as it can appear after the typing pause (P8).
+ */
+@Composable
+private fun UnsearchedLine(
+    line: String,
+    state: SearchState,
+    onSearchServer: () -> Unit,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 16.dp)
+            .testTag("search-unsearched"),
+    ) {
+        Text(
+            onlyDownloaded(line, everyAccount = state.everyAccount && !state.canSearchServer),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        if (state.canSearchServer && !state.serverSearched) {
+            Button(onClick = onSearchServer, modifier = Modifier.padding(top = 12.dp)) {
+                Text(stringResource(R.string.search_the_server))
             }
         }
     }
@@ -955,6 +1073,8 @@ private fun Results(
     accounts: List<AccountSummary>,
     openMessageIds: Set<Long> = emptySet(),
     noMessages: (@Composable () -> Unit)? = null,
+    /** Under the messages: what wasn't searched by its text (#2052). */
+    unsearched: (@Composable () -> Unit)? = null,
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val accountLabels = remember(accounts) { accountLabels(accounts) }
@@ -994,6 +1114,7 @@ private fun Results(
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }
         if (noMessages != null) item(key = "no-messages") { noMessages() }
+        if (unsearched != null) item(key = "unsearched") { unsearched() }
     }
 }
 
@@ -1024,12 +1145,9 @@ private fun NoMessagesFound(
             )
             if (!state.serverSearched) {
                 Text(
-                    stringResource(
-                        if (state.everyAccount && !state.canSearchServer) {
-                            R.string.search_only_downloaded_every_account
-                        } else {
-                            R.string.search_only_downloaded
-                        },
+                    onlyDownloaded(
+                        unsearched = unsearchedText(state),
+                        everyAccount = state.everyAccount && !state.canSearchServer,
                     ),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1328,6 +1446,8 @@ internal fun SearchNoResultsState(
     canSearchServer: Boolean,
     onSearchServer: () -> Unit,
     everyAccount: Boolean = false,
+    /** "Text of N messages hasn't been searched…" (#2052), said instead of "Only messages downloaded…"; or null. */
+    unsearched: String? = null,
     modifier: Modifier = Modifier,
 ) {
     when {
@@ -1341,7 +1461,7 @@ internal fun SearchNoResultsState(
         canSearchServer -> {
             NoResultsState(
                 title = stringResource(R.string.search_no_results_on_phone),
-                body = stringResource(R.string.search_only_downloaded),
+                body = onlyDownloaded(unsearched, everyAccount = false),
                 modifier = modifier,
                 action = { Button(onClick = onSearchServer) { Text(stringResource(R.string.search_the_server)) } },
             )
@@ -1350,19 +1470,36 @@ internal fun SearchNoResultsState(
         !everyAccount -> {
             NoResultsState(
                 title = stringResource(R.string.search_no_results_on_phone),
-                body = stringResource(R.string.search_only_downloaded),
+                body = onlyDownloaded(unsearched, everyAccount = false),
                 modifier = modifier,
             )
         }
         else -> {
             NoResultsState(
                 title = stringResource(R.string.search_no_results_on_phone),
-                body = stringResource(R.string.search_only_downloaded_every_account),
+                body = onlyDownloaded(unsearched, everyAccount = true),
                 modifier = modifier,
             )
         }
     }
 }
+
+/**
+ * What a search before the server was asked covered (#1339): [unsearched], the count of messages whose text wasn't
+ * searched (#2052), when there is one; otherwise that only downloaded messages are searched by their text. From the
+ * Unified Inbox ([everyAccount]) it adds how to search a server.
+ */
+@Composable
+private fun onlyDownloaded(
+    unsearched: String?,
+    everyAccount: Boolean,
+): String =
+    when {
+        unsearched == null && everyAccount -> stringResource(R.string.search_only_downloaded_every_account)
+        unsearched == null -> stringResource(R.string.search_only_downloaded)
+        everyAccount -> stringResource(R.string.search_unsearched_every_account, unsearched)
+        else -> unsearched
+    }
 
 /**
  * The colours the query chooses, in query order (#1126). [SearchFilters.labels] lists them all; should a

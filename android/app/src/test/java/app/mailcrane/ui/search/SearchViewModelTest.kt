@@ -193,6 +193,34 @@ private class FakeSearch : MailboxCore {
         return drafts[query].orEmpty()
     }
 
+    /**
+     * How many messages each query looked at without their text (#2052); [unsearchedOtherwise] for any other.
+     * Not 0 by default, so the search key still asks the server when nothing is found here, as before #2052.
+     */
+    var unsearched = mapOf<String, Int>()
+    var unsearchedOtherwise = 1
+
+    /** The accounts the unsearched count was asked for: null for every account. */
+    val unsearchedAsked = mutableListOf<Long?>()
+
+    /** The network allows asking the server without a tap (#2052): false on a metered one under Unmetered only. */
+    var mayAskServer = true
+
+    /** The background download is indexing text now (#2052). */
+    var indexing = false
+
+    override suspend fun unsearchedTextCount(
+        accountId: Long?,
+        query: String,
+    ): Int {
+        unsearchedAsked += accountId
+        return unsearched[query] ?: unsearchedOtherwise
+    }
+
+    override suspend fun searchMayAskServer() = mayAskServer
+
+    override suspend fun indexingText(accountId: Long?) = indexing
+
     var everywhere = mapOf<String, List<MessageSummary>>()
     var everywhereAsked = 0
 
@@ -811,7 +839,8 @@ class SearchViewModelTest {
             }
         val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
         vm.onQueryChange("lunch")
-        vm.submit()
+        // Local results: the search key no longer asks the server (#2052); the button does.
+        vm.searchServer()
         scheduler.runCurrent()
         assertEquals(listOf(1L, 6L), ids(vm))
         changed(core)
@@ -887,7 +916,7 @@ class SearchViewModelTest {
             }
         val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
         vm.onQueryChange("lunch")
-        vm.submit()
+        vm.searchServer()
         scheduler.runCurrent()
         assertEquals(listOf(2L, 1L), ids(vm))
     }
@@ -1018,6 +1047,150 @@ class SearchViewModelTest {
         assertTrue(core.everywhereAsked > 0)
         assertEquals(0, core.serverAsked)
         assertFalse(vm.state.value.searchingServer)
+    }
+
+    @Test
+    fun theSearchKeyAsksTheServerByItselfOnlyWhenThatCanFindWhatThisPhoneCouldnt() {
+        // #2052: the auto-ask rules. Each case submits "okapi" once; the button is never pressed.
+        data class Case(
+            val name: String,
+            val local: List<MessageSummary> = emptyList(),
+            val unsearched: Int = 3,
+            val mayAsk: Boolean = true,
+            val imap: Boolean = true,
+            val folder: Long = 7,
+            val asks: Boolean,
+        )
+        val cases =
+            listOf(
+                Case("nothing found, text unsearched, network allowed", asks = true),
+                Case("results already found here", local = listOf(summary(1)), asks = false),
+                Case("every text searched", unsearched = 0, asks = false),
+                Case("metered network under Unmetered only", mayAsk = false, asks = false),
+                Case("a JMAP or local account", imap = false, asks = false),
+                Case("All inboxes", folder = UNIFIED_FOLDER_ID, asks = false),
+            )
+        for (case in cases) {
+            val core =
+                FakeSearch().apply {
+                    local = mapOf("okapi" to case.local)
+                    everywhere = mapOf("okapi" to case.local)
+                    unsearched = mapOf("okapi" to case.unsearched)
+                    mayAskServer = case.mayAsk
+                    imap = case.imap
+                }
+            val vm = SearchViewModel(core, FakeAppSettings(), 1, case.folder)
+            scheduler.runCurrent()
+            vm.onQueryChange("okapi")
+            vm.submit()
+            scheduler.runCurrent()
+            assertEquals(case.name, if (case.asks) 1 else 0, core.serverAsked)
+            assertEquals(case.name, case.asks, vm.state.value.serverSearched)
+        }
+    }
+
+    @Test
+    fun searchTheServerStillAsksWhereTheSearchKeyWouldNot() {
+        // #2052: the button remains for asking (again), whatever the network or the results.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to listOf(summary(1)))
+                server = mapOf("okapi" to listOf(summary(9)))
+                mayAskServer = false
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(0, core.serverAsked)
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertEquals(1, core.serverAsked)
+        assertEquals(listOf(1L, 9L), ids(vm)?.sorted())
+    }
+
+    @Test
+    fun theSearchKeyAsksTheServerOnceForAQuery() {
+        // #2052: once the server answered, submitting the same query again doesn't ask again.
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to emptyList())
+                server = mapOf("okapi" to emptyList())
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(1, core.serverAsked)
+        assertTrue(vm.state.value.serverSearched)
+        vm.submit()
+        scheduler.runCurrent()
+        assertEquals(1, core.serverAsked)
+    }
+
+    @Test
+    fun theUnsearchedCountIsShownForTheQueryAndFollowsTheIndexing() {
+        // #2052: the count for the query searched, for this account; 0 for one with no word (from:, is:unread).
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to listOf(summary(1)))
+                unsearched = mapOf("okapi" to 4, "is:unread" to 0)
+                indexing = true
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(4, vm.state.value.unsearched)
+        assertTrue("still indexing", vm.state.value.indexing)
+        assertEquals(1L, core.unsearchedAsked.last())
+        // The background run indexed a batch (MessagesChanged), then ended.
+        core.unsearched = mapOf("okapi" to 1)
+        changed(core)
+        assertEquals(1, vm.state.value.unsearched)
+        core.indexing = false
+        assertTrue(core.events.tryEmit(CoreEvent.BackgroundDownloadEnded(1)))
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.indexing)
+        assertEquals(1, vm.state.value.unsearched)
+        // Its last batch got the rest: the line goes without leaving the screen.
+        core.unsearched = mapOf("okapi" to 0)
+        changed(core)
+        assertEquals(0, vm.state.value.unsearched)
+        vm.onQueryChange("is:unread")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(0, vm.state.value.unsearched)
+    }
+
+    @Test
+    fun anotherAccountsBackgroundRunEndingChangesNothing() {
+        val core =
+            FakeSearch().apply {
+                local = mapOf("okapi" to listOf(summary(1)))
+                indexing = true
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("okapi")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        val asked = core.unsearchedAsked.size
+        core.indexing = false
+        assertTrue(core.events.tryEmit(CoreEvent.BackgroundDownloadEnded(2)))
+        scheduler.runCurrent()
+        assertEquals(asked, core.unsearchedAsked.size)
+        assertTrue(vm.state.value.indexing)
+    }
+
+    @Test
+    fun allInboxesCountsEveryAccount() {
+        val core = FakeSearch().apply { everywhere = mapOf("okapi" to listOf(summary(1))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.onQueryChange("okapi")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertNull(core.unsearchedAsked.last())
+        assertEquals(1, vm.state.value.unsearched)
     }
 
     /** #481 review: each opening of search is fresh once; the screen coming back for it isn't. */
