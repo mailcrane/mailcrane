@@ -998,3 +998,44 @@ fn a_secret_imported_for_an_account_takes_a_key_another_holds_public_only() {
     pgp::set_screen_lock(&store, &kw, b, false).unwrap();
     assert_eq!(policy_of(&store, ALICE), WrapPolicy::Plain.code());
 }
+
+#[test]
+fn a_secret_whose_importing_account_is_removed_meanwhile_is_not_stored_for_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).unwrap();
+    let kw = Racing::default();
+    let a = new_account(&store, "ann@example.org");
+    let b = new_account(&store, "ben@example.org");
+    // a requires the screen lock and holds the key public-only; b doesn't.
+    pgp::set_screen_lock(&store, &kw.memory, a, true).unwrap();
+    pgp::import(
+        &store,
+        &kw.memory,
+        &fixture("alice.pub.asc"),
+        None,
+        Some(a),
+        WrapPolicy::ScreenLock,
+        NOW,
+    )
+    .unwrap();
+    let other = path.clone();
+    *kw.hook.lock().unwrap() = Some(Box::new(move |_: &MemoryKeyWrap| {
+        // b is removed after its secret was wrapped Plain, before the write.
+        let store = Store::open(&other).unwrap();
+        assert!(store.delete_account(b).unwrap());
+    }));
+    let imported = pgp::import(
+        &store,
+        &kw,
+        &fixture("alice.sec.asc"),
+        None,
+        Some(b),
+        WrapPolicy::Plain,
+        NOW,
+    );
+    assert!(imported.is_err(), "{imported:?}");
+    let row = store.pgp_key(ALICE).unwrap().unwrap();
+    assert_eq!(row.account, Some(a));
+    assert_eq!(row.wrapped, None);
+}

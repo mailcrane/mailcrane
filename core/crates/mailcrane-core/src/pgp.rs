@@ -317,13 +317,17 @@ impl Batch {
                 // Each secret's owner, once it is known to exist.
                 let mut owners = BTreeMap::new();
                 for (fingerprint, wrapped) in &secret {
-                    let Some(owner) = secret_owner(tx.pgp_key(fingerprint)?.as_ref(), account)
-                    else {
+                    let row = tx.pgp_key(fingerprint)?;
+                    let Some(owner) = secret_owner(row.as_ref(), account) else {
                         continue;
                     };
                     let expected = match tx.pgp_require_screen_lock(owner)? {
                         Some(true) => WrapPolicy::ScreenLock.code(),
                         Some(false) => WrapPolicy::Plain.code(),
+                        // Removed meanwhile, and the key has another account: the secret was
+                        // wrapped for the removed one, maybe weaker than the key's own setting,
+                        // so start again (#2030 self-review).
+                        None if row.is_some_and(|row| row.account.is_some()) => return Ok(None),
                         // Removed meanwhile: the key will have no account, any policy will do.
                         None => continue,
                     };
