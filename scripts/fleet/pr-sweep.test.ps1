@@ -1194,6 +1194,121 @@ Check (@(Get-TunnelRows $qaRows @{ Down = $false; Since = $null } $aNow).Count -
 Check (@(Get-TunnelRows $qaRows $null $aNow).Count -eq 0) 'TUNNEL-DOWN is skipped quietly with no status command'
 Check (@(Get-TunnelRows @([pscustomobject]@{ PR = 651; Waiting = 'review' }) @{ Down = $true; Since = [datetime]'2026-12-12T10:00:00Z' } $aNow).Count -eq 0) 'TUNNEL-DOWN is absent with no PR waiting on QA'
 
+# #2128: QUEUE BLOCKED reads auto-queue's note on the current head (Add-HeadNote, #871); #2129: STAGE-WAIT.
+$sNow = [datetime]::Parse('2026-12-13T12:00:00Z').ToUniversalTime()
+$qbHead = 'abc1234def5678abc1234def5678abc1234def56'
+function Qb-Note([string] $Head = $qbHead, [string] $Reason = 'merge.ps1 refused it: the ci-ok check is not green on the head.', [string] $Type = 'Bot', [string] $Login = 'mailcrane-roadmap', [string] $At = '2026-12-13T11:30:00Z') {
+    @{ createdAt = $At; author = @{ __typename = $Type; login = $Login }
+        body = "**auto-queue:** cleared at $($Head.Substring(0, 7)), but not queued: $Reason It's tried again on every run; this note isn't repeated for this head (#871).`n`n<!-- auto-queue-note $Head -->" }
+}
+function Sw-Pr([int] $N, [object[]] $Comments = @(), [string[]] $Labels = @('fleet'), [bool] $Draft = $false, [bool] $Fork = $false, $Queue = $null) {
+    @{ number = $N; isDraft = $Draft; isCrossRepository = $Fork; headRefOid = $qbHead; mergeQueueEntry = $Queue
+        labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }; comments = @{ nodes = @($Comments) } }
+}
+function Sw-Data([object[]] $Prs) { @{ data = @{ repository = @{ pullRequests = @{ nodes = @($Prs) } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json }
+function Sw-Row([int] $N, [string] $Waiting, [bool] $Cleared = $false, $ClearedAt = $null, $GreenAt = $null, $ReadyAt = $null, [string] $ReadySource = 'ready', $PushedAt = $null, $FindingsAt = $null, [string] $Flags = '', $ReviewAnsweredAt = $null) {
+    [pscustomobject]@{ PR = $N; Waiting = $Waiting; Cleared = $Cleared; ClearedAt = $ClearedAt; GreenAt = $GreenAt; ReadyAt = $ReadyAt
+        ReadySource = $ReadySource; PushedAt = $PushedAt; FindingsAt = $FindingsAt; Flags = $Flags; ReviewAnsweredAt = $ReviewAnsweredAt }
+}
+$minAgo = { param([int] $Min) $sNow.AddMinutes(-$Min) }
+
+# QUEUE BLOCKED: the note's reason and the owner, for a cleared head not queued.
+$qbData = Sw-Data @((Sw-Pr 2201 @(Qb-Note)), (Sw-Pr 2202 @(Qb-Note -Head 'fff1234def5678abc1234def5678abc1234def56')),
+    (Sw-Pr 2203 @(Qb-Note -Type 'User' -Login 'stranger')), (Sw-Pr 2204 @(Qb-Note) -Queue @{ state = 'QUEUED' }),
+    (Sw-Pr 2205), (Sw-Pr 2206 @(Qb-Note -Type 'User' -Login 'fleet-account')), (Sw-Pr 2207 @(Qb-Note) -Labels @('fleet', 'hold')),
+    (Sw-Pr 2208 @(Qb-Note -Reason 'merge.ps1 refused it: @someone | pipes')), (Sw-Pr 2209 @(Qb-Note)), (Sw-Pr 2210 @(Qb-Note -At '2026-12-13T11:51:00Z')))
+$qbRows = @((Sw-Row 2201 'owner' $true), (Sw-Row 2202 'owner' $true), (Sw-Row 2203 'owner' $true), (Sw-Row 2204 'queue' $true),
+    (Sw-Row 2205 'owner' $true), (Sw-Row 2206 'owner' $true), (Sw-Row 2207 'owner' $true), (Sw-Row 2208 'lead' $true),
+    (Sw-Row 2209 'QA' $true), (Sw-Row 2210 'lead' $true))
+$qb = @(Get-QueueBlockedRows $qbData $qbRows $sNow @{ 2201 = 'dev2' } 'fleet-account')
+function QbRow([int] $N) { $qb | Where-Object { $_.Ref -eq "#$N" } }
+Check ((QbRow 2201).Flag -eq 'QUEUE BLOCKED' -and (QbRow 2201).Detail -match 'the ci-ok check is not green on the head\.' -and (QbRow 2201).Detail -match 'Owner: mailbot\.dev2' -and (QbRow 2201).Detail -match '30 min after' -and (QbRow 2201).Detail -match 'cleared at abc1234') "QUEUE BLOCKED names the note's reason, the owner and the age (got '$((QbRow 2201).Detail)')"
+Check (-not (QbRow 2202)) 'QUEUE BLOCKED: a note on an older head is not the current head''s'
+Check (-not (QbRow 2203)) 'QUEUE BLOCKED: a note from someone else (not an app or the fleet account) is ignored (rule 96)'
+Check (-not (QbRow 2204)) 'QUEUE BLOCKED: a queued PR has no row'
+Check (-not (QbRow 2205)) 'QUEUE BLOCKED: no note, no row'
+Check ((QbRow 2206) -and (QbRow 2206).Detail -match 'Owner: lead') "QUEUE BLOCKED: the fleet account's note counts; no seat means lead (got '$((QbRow 2206).Detail)')"
+Check (-not (QbRow 2207)) 'QUEUE BLOCKED: a held PR has no row'
+Check ((QbRow 2208).Detail -notmatch '@' -and (QbRow 2208).Detail -notmatch '\|') "QUEUE BLOCKED: the reason loses @ and | (got '$((QbRow 2208).Detail)')"
+Check (-not (QbRow 2209)) 'QUEUE BLOCKED: a head waiting on QA (refused for that) has no row'
+Check (-not (QbRow 2210)) 'QUEUE BLOCKED: none 9 min after the note (auto-queue tries again first)'
+Check ($qb.Count -eq 3) "QUEUE BLOCKED: three rows (got $($qb.Count))"
+
+# STAGE-WAIT review: 90 min ready with no review; 89 min none; from the later of ready and green.
+$swData = Sw-Data @(2211..2240 | ForEach-Object { Sw-Pr $_ })
+$sw = { param($Rows, $Existing = @(), $Seat = @{}) @(Get-StageWaitRows $swData $Rows $sNow $Seat $Existing) }
+$swr = @(& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 90) -GreenAt (& $minAgo 95))))
+Check ($swr.Count -eq 1 -and $swr[0].Flag -eq 'STAGE-WAIT' -and $swr[0].Detail -match '^review: waiting 90 min' -and $swr[0].Detail -match 'Owner: mailbot\.review') "STAGE-WAIT review at 90 min (got '$($swr.Detail)')"
+Check ((& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 89) -GreenAt (& $minAgo 95)))).Count -eq 0) 'STAGE-WAIT review: none at 89 min'
+Check ((& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 120) -GreenAt (& $minAgo 89)))).Count -eq 0) 'STAGE-WAIT review counts from the later green ci-ok'
+$swr = @(& $sw @((Sw-Row 2212 'review' -ReadyAt (& $minAgo 100) -ReadySource 'opened')))
+Check ((& $sw @((Sw-Row 2219 'review' -ReadyAt (& $minAgo 200) -ReviewAnsweredAt (& $minAgo 10)))).Count -eq 0) 'STAGE-WAIT review counts from findings answered without a push'
+$ans = @(& $sw @((Sw-Row 2219 'review' -ReadyAt (& $minAgo 200) -ReviewAnsweredAt (& $minAgo 95))))
+Check ($ans.Count -eq 1 -and $ans[0].Detail -match '^review: waiting 95 min since its findings were answered') "STAGE-WAIT review says it counts from the answer (got '$($ans.Detail)')"
+Check ($swr.Count -eq 1 -and $swr[0].Detail -match '\(since opened\)') "STAGE-WAIT review says when it counts from opening (got '$($swr.Detail)')"
+
+# queue: cleared 60 min and not queued; the owner from Waiting.
+$swr = @(& $sw @((Sw-Row 2213 'owner' $true -ClearedAt (& $minAgo 60))) @() @{ 2213 = 'dev3' })
+Check ($swr.Count -eq 1 -and $swr[0].Detail -match '^queue: cleared 60 min' -and $swr[0].Detail -match 'Owner: mailbot\.dev3') "STAGE-WAIT queue at 60 min names the dev seat (got '$($swr.Detail)')"
+Check ((& $sw @((Sw-Row 2213 'owner' $true -ClearedAt (& $minAgo 59)))).Count -eq 0) 'STAGE-WAIT queue: none at 59 min'
+Check ((& $sw @((Sw-Row 2214 'lead' $true -ClearedAt (& $minAgo 61)))).Detail -match 'Owner: lead \(auto-queue\)') 'STAGE-WAIT queue waiting on lead names auto-queue'
+Check ((& $sw @((Sw-Row 2215 'CI' $true -ClearedAt (& $minAgo 61)))).Detail -match 'Owner: ci;') 'STAGE-WAIT queue waiting on CI names ci'
+Check ((& $sw @((Sw-Row 2213 'owner' $true -ClearedAt (& $minAgo 70) -Flags 'UNQUEUED (70 min)'))).Count -eq 0) 'STAGE-WAIT queue: none where UNQUEUED already names the PR'
+$qbExisting = @([pscustomobject]@{ Flag = 'QUEUE BLOCKED'; Ref = '#2213'; Detail = 'x' })
+Check ((& $sw @((Sw-Row 2213 'owner' $true -ClearedAt (& $minAgo 70))) $qbExisting).Count -eq 0) 'STAGE-WAIT queue: none where QUEUE BLOCKED already names the PR'
+Check ((& $sw @((Sw-Row 2216 'queue' $true -ClearedAt (& $minAgo 200)))).Count -eq 0) 'STAGE-WAIT: a queued PR has none'
+
+# push: findings 120 min old with no push since; none at 119; none for findings older than the push.
+$swr = @(& $sw @((Sw-Row 2217 'owner (findings)' -FindingsAt (& $minAgo 120) -PushedAt (& $minAgo 200))) @() @{ 2217 = 'dev1' })
+Check ($swr.Count -eq 1 -and $swr[0].Detail -match "^push: review's findings 120 min" -and $swr[0].Detail -match 'Owner: mailbot\.dev1') "STAGE-WAIT push at 120 min (got '$($swr.Detail)')"
+Check ((& $sw @((Sw-Row 2217 'owner (findings)' -FindingsAt (& $minAgo 119) -PushedAt (& $minAgo 200)))).Count -eq 0) 'STAGE-WAIT push: none at 119 min'
+Check ((& $sw @((Sw-Row 2218 'owner (QA findings)' -FindingsAt (& $minAgo 130)))).Detail -match "QA's findings") 'STAGE-WAIT push covers QA findings'
+Check ((& $sw @((Sw-Row 2217 'owner (findings)' -FindingsAt (& $minAgo 130) -PushedAt (& $minAgo 120)))).Count -eq 0) 'STAGE-WAIT push: none when the head was pushed after the findings'
+$fsExisting = @([pscustomobject]@{ Flag = 'FINDINGS-STALE'; Ref = '#2217'; Detail = 'x' })
+$fsReview = @([pscustomobject]@{ Flag = 'FINDINGS-STALE'; Ref = '#2211'; Detail = 'x' })
+Check ((& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 300))) $fsReview).Count -eq 0) 'STAGE-WAIT review: none where FINDINGS-STALE already names the PR'
+Check (@(& $sw @((Sw-Row 2211 'review' -ReadyAt (& $minAgo 300) -ReviewAnsweredAt (& $minAgo 95))) $fsReview).Count -eq 1) 'STAGE-WAIT review: kept beside FINDINGS-STALE when the findings were answered without a push'
+Check ((& $sw @((Sw-Row 2217 'owner (findings)' -FindingsAt (& $minAgo 300))) $fsExisting).Count -eq 0) 'STAGE-WAIT push: none where FINDINGS-STALE already names the PR'
+
+# Parked, forks and non-fleet PRs have none; a time in the future has none.
+$parked = Sw-Data @((Sw-Pr 2221 -Draft $true), (Sw-Pr 2222 -Labels @('fleet', 'wip')), (Sw-Pr 2223 -Fork $true), (Sw-Pr 2224 -Labels @()), (Sw-Pr 2225))
+$parkedRows = @(Get-StageWaitRows $parked @((Sw-Row 2221 'review' -ReadyAt (& $minAgo 300)), (Sw-Row 2222 'review' -ReadyAt (& $minAgo 300)),
+        (Sw-Row 2223 'review' -ReadyAt (& $minAgo 300)), (Sw-Row 2224 'review' -ReadyAt (& $minAgo 300)), (Sw-Row 2225 'review' -ReadyAt $sNow.AddMinutes(30))) $sNow @{})
+Check ($parkedRows.Count -eq 0) "STAGE-WAIT: none for a draft, wip, fork, non-fleet PR or a future time (got $($parkedRows.Ref -join ', '))"
+
+# Through Get-SweepRows: the hidden times STAGE-WAIT reads.
+$swPr = New-Pr 2230 -Pushed '2026-11-28T17:00:00Z' -Timeline @(@{ __typename = 'ReadyForReviewEvent'; createdAt = '2026-11-28T17:10:00Z' })
+$swPr.createdAt = '2026-11-28T16:00:00Z'
+$swRow = (Find-Rows @($swPr)).Rows | Where-Object { $_.PR -eq 2230 }
+Check ($swRow.ReadySource -eq 'ready' -and ([datetime]$swRow.ReadyAt).ToUniversalTime() -eq [datetime]::Parse('2026-11-28T17:10:00Z').ToUniversalTime()) "Get-SweepRows keeps the ReadyForReviewEvent time (got $($swRow.ReadyAt) $($swRow.ReadySource))"
+$swPr2 = New-Pr 2231; $swPr2.createdAt = '2026-11-28T16:00:00Z'
+$swRow2 = (Find-Rows @($swPr2)).Rows | Where-Object { $_.PR -eq 2231 }
+Check ($swRow2.ReadySource -eq 'opened') "Get-SweepRows falls back to the opening time (got $($swRow2.ReadySource))"
+$fRow = (Find-Rows @((New-Pr 2232 -Head $oldHead)) $onOld).Rows | Where-Object { $_.PR -eq 2232 }
+$aRow = (Find-Rows @((New-Pr 2233)) { param($pr) @{ AnsweredAt = [datetime]'2026-11-28T19:20:00Z' } }).Rows | Where-Object { $_.PR -eq 2233 }
+Check ($aRow.Waiting -eq 'review' -and ([datetime]$aRow.ReviewAnsweredAt).ToUniversalTime() -eq [datetime]::Parse('2026-11-28T19:20:00Z').ToUniversalTime()) "Get-SweepRows: review's findings answered without a push are review's turn, from the answer (got $($aRow.Waiting) $($aRow.ReviewAnsweredAt))"
+Check ($fRow.Waiting -eq 'owner (findings)' -and ([datetime]$fRow.FindingsAt).ToUniversalTime() -eq [datetime]::Parse('2026-11-28T19:05:00Z').ToUniversalTime()) "Get-SweepRows keeps the findings time (got $($fRow.FindingsAt))"
+
+# End to end: a fixture sweep prints both rows and fails, and -Out json has them in alerts; the cleared PR
+# QUEUE BLOCKED names gets no STAGE-WAIT queue row as well.
+$swDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-stage-$PID"
+New-Item -ItemType Directory -Force $swDir | Out-Null
+try {
+    $swFix = Join-Path $swDir 'prs.json'
+    $blocked = New-Pr 2240 -Cleared $true -ClearedAt '2026-11-28T19:05:00Z' -Comments @(Qb-Note -Head $head -At '2026-11-28T19:10:00Z')
+    $waitingReview = New-Pr 2241 -Pushed '2026-11-28T19:00:00Z'
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = @($blocked, $waitingReview) } } } } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $swFix -Encoding utf8
+    $swJson = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $swFix -Out json -Now '2026-11-28T21:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory -NoDisk 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $swTable = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $swFix -Now '2026-11-28T21:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory -NoDisk 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $swExit = $LASTEXITCODE
+    Check ($swTable -match 'QUEUE BLOCKED' -and $swTable -match 'STAGE-WAIT') "the table prints both rows: $swTable"
+    $swAlerts = @(($swJson | ConvertFrom-Json).alerts)
+    Check (@($swAlerts | Where-Object { $_.Flag -eq 'QUEUE BLOCKED' -and $_.Ref -eq '#2240' }).Count -eq 1) "the sweep's json has the QUEUE BLOCKED row: $swJson"
+    Check (@($swAlerts | Where-Object { $_.Flag -eq 'STAGE-WAIT' -and $_.Ref -eq '#2241' -and $_.Detail -match '^review: waiting 120 min' }).Count -eq 1) "the sweep's json has the STAGE-WAIT review row: $swJson"
+    Check (@($swAlerts | Where-Object { $_.Ref -eq '#2240' }).Count -eq 1) 'one row for the blocked PR, not a STAGE-WAIT queue row too'
+    Check ($swExit -eq 1) "the rows fail the sweep (exit $swExit)"
+} finally { Remove-Item -Recurse -Force -LiteralPath $swDir -ErrorAction SilentlyContinue }
+
 # #2066: the MEMORY LOW row's daemon count and advice.
 $gp = @([pscustomobject]@{ ProcessId = 1; CommandLine = 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9'; WorkingSetSize = 512MB },
     [pscustomobject]@{ ProcessId = 2; CommandLine = 'java -jar other.jar'; WorkingSetSize = 900MB })

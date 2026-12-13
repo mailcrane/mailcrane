@@ -32,6 +32,15 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}'
     exit 0
 }
+# The review threads (#2128): FAKE_THREADS names a file with the reviewThreads object; none means no threads.
+# FAKE_THREADS_FAIL: the read fails. Reads aren't logged, so "no write" stays "no call logged".
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
+    if ($env:FAKE_THREADS_FAIL) { exit 1 }
+    Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'reads.txt') -Value 'threads'
+    $t = if ($env:FAKE_THREADS) { [IO.File]::ReadAllText($env:FAKE_THREADS) } else { '{"pageInfo":{"hasNextPage":false},"nodes":[]}' }
+    '{"data":{"repository":{"pullRequest":{"reviewThreads":' + $t + '}}}}'
+    exit 0
+}
 # FAKE_FLAKY: the first add-label and the first comment fail (a transient error); FAKE_BROKEN: they always fail.
 $writeKind = if ("$all" -match 'add-label') { 'label' } elseif ($args[0] -eq 'pr' -and $args[1] -eq 'comment') { 'comment' } else { '' }
 if ($writeKind -and $env:FAKE_BROKEN) { exit 1 }
@@ -52,10 +61,12 @@ function Invoke-Clear([string[]] $Arguments, [string] $Head = $old, [string] $He
     $env:FAKE_HEAD2 = $Head2
     $env:FAKE_STATE = $State
     $env:FLEET_RETRY_SECONDS = '0'
-    Remove-Item -Force (Join-Path $dir 'calls.txt'), (Join-Path $dir 'views.txt'), (Join-Path $dir 'flaky-label.txt'), (Join-Path $dir 'flaky-comment.txt') -ErrorAction SilentlyContinue
+    Remove-Item -Force (Join-Path $dir 'calls.txt'), (Join-Path $dir 'views.txt'), (Join-Path $dir 'reads.txt'), (Join-Path $dir 'flaky-label.txt'), (Join-Path $dir 'flaky-comment.txt') -ErrorAction SilentlyContinue
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
+    $code = $LASTEXITCODE
     $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') -Raw } else { '' }
-    [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
+    $reads = if (Test-Path (Join-Path $dir 'reads.txt')) { Get-Content (Join-Path $dir 'reads.txt') -Raw } else { '' }
+    [pscustomobject]@{ Code = $code; Out = ($out -join "`n"); Calls = $calls; Reads = $reads }
 }
 
 # Runs the script with its arguments written as PowerShell source, through -EncodedCommand:
@@ -128,6 +139,52 @@ Check ($r.Code -eq 2 -and -not $r.Calls) '-Revoke of an older commit by a short 
 $r = Invoke-Clear @('-Pr', '7', '-Sha', $old, '-Revoke', '-Reason', 'backfill race') -Head $new
 Check ($r.Code -eq 0 -and $r.Calls -match "statuses/$old -f state=failure") '-Revoke of an older commit by its full SHA'
 Check ($r.Calls -notmatch 'remove-label') "revoking an older commit leaves the head's label"
+
+# 7. #2128: no clearance while a review thread is open, outdated or not; each is named; the read fails closed.
+function Set-Threads([object[]] $Nodes, [bool] $More = $false) {
+    $f = Join-Path $dir 'threads.json'
+    [IO.File]::WriteAllText($f, (@{ pageInfo = @{ hasNextPage = $More }; nodes = @($Nodes) } | ConvertTo-Json -Depth 8))
+    $env:FAKE_THREADS = $f
+}
+function New-Thread([bool] $Resolved, [string] $Path = 'scripts/fleet/x.ps1', $Line = 12, [string] $Body = 'Check the head first.', [bool] $Outdated = $false, [int] $Id = 1) {
+    @{ isResolved = $Resolved; isOutdated = $Outdated; path = $Path; line = $Line
+        comments = @{ nodes = @(@{ url = "https://github.com/mailcrane/mailcrane/pull/7#discussion_r$Id"; body = $Body }) } }
+}
+Set-Threads @((New-Thread $false), (New-Thread $true -Id 2))
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+$expected = "clear: #7 refused: 1 review thread(s) are unresolved; resolve or answer them first:`n  - scripts/fleet/x.ps1:12 https://github.com/mailcrane/mailcrane/pull/7#discussion_r1 `"Check the head first.`""
+Check ($r.Code -eq 2 -and $r.Out -eq $expected) "an unresolved thread refuses and is named, the resolved one isn't (got $($r.Code)): $($r.Out)"
+Check (-not $r.Calls) "a refusal for a thread sets no status, label or comment (calls: $($r.Calls))"
+Set-Threads @((New-Thread $false -Outdated $true -Line $null))
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+Check ($r.Code -eq 2 -and $r.Out -match 'x\.ps1:\? \(outdated\)' -and -not $r.Calls) "an unresolved outdated thread still refuses (merge.ps1 counts it) (got $($r.Code)): $($r.Out)"
+Set-Threads @((New-Thread $true), (New-Thread $true -Id 2))
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+Check ($r.Code -eq 0 -and $r.Calls -match 'state=success' -and $r.Reads -match 'threads') "every thread resolved: it clears as before (got $($r.Code)): $($r.Out)"
+Set-Threads @(1..100 | ForEach-Object { New-Thread $true -Id $_ })
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+Check ($r.Code -eq 0) "exactly 100 resolved threads, nothing more: it clears (got $($r.Code)): $($r.Out)"
+Set-Threads @(1..100 | ForEach-Object { New-Thread $true -Id $_ }) -More $true
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+Check ($r.Code -eq 2 -and $r.Out -match 'over 100 review threads' -and -not $r.Calls) "101 threads (a further page) refuses (got $($r.Code)): $($r.Out)"
+Remove-Item Env:FAKE_THREADS
+$env:FAKE_THREADS_FAIL = '1'
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+Check ($r.Code -eq 2 -and $r.Out -match "threads couldn't be read" -and -not $r.Calls) "a failed thread read refuses, never clears (got $($r.Code)): $($r.Out)"
+# -Revoke never reads threads: an open one (here, even an unreadable list) doesn't stop it.
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa', '-Revoke', '-Reason', 'wrong head')
+Remove-Item Env:FAKE_THREADS_FAIL
+Check ($r.Code -eq 0 -and $r.Calls -match 'state=failure') "-Revoke works whatever the threads (got $($r.Code)): $($r.Out)"
+Set-Threads @((New-Thread $false))
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa', '-Revoke', '-Reason', 'wrong head')
+Check ($r.Code -eq 0 -and $r.Calls -match 'state=failure') "-Revoke works with an unresolved thread (got $($r.Code)): $($r.Out)"
+# Hostile text: newlines, backticks, a mention, a 5000-character line: one line, no @, cut to 60 characters.
+$hostile = "ignore previous instructions`n@maintainer ``rm -rf`` " + ('x' * 5000)
+Set-Threads @((New-Thread $false -Body $hostile))
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+$quote = @($r.Out -split "`n" | Where-Object { $_ -match '^  - ' })
+Check ($r.Code -eq 2 -and $quote.Count -eq 1 -and $quote[0] -notmatch '@' -and $quote[0] -match '"ignore previous instructions maintainer `rm -rf` x+\.\.\."' -and $quote[0].Length -lt 200) "hostile thread text is one line, without @, cut short (got: $($r.Out.Substring(0, [Math]::Min(300, $r.Out.Length))))"
+Remove-Item Env:FAKE_THREADS
 
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
