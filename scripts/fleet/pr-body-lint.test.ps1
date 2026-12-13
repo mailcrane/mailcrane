@@ -18,8 +18,11 @@ function Check([bool] $Ok, [string] $What) {
 $repo = 'mailcrane/mailcrane'
 $pattern = "$(Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'self-review.pattern'))".Trim()
 $review = 'Self-review: done (5 findings, 4 fixed)'
-function Lint([string] $Body, [int[]] $Bugs = @(), [switch] $Exempt, [string[]] $Sidebar = @()) {
-    return , @(Get-BodyProblems -Body $Body -Repo $repo -BugIssues $Bugs -SelfReviewExempt:$Exempt -SelfReviewPattern $pattern -ByGitHub $Sidebar)
+# A full Self-check section (#2181): the older cases get it unless they test it.
+$selfCheck = "Self-check:`n- On an error or failed read: it refuses`n- On a double call or a race: n/a: a pure function`n- On stale or newer state: the head is re-read`n- Past a paging limit: n/a: one call`n- Docs rules touched: docs/fleet.md rule 117`n"
+function Lint([string] $Body, [int[]] $Bugs = @(), [switch] $Exempt, [string[]] $Sidebar = @(), [switch] $NoSelfCheck, [string] $Head = '', [scriptblock] $Compare = $null) {
+    if (-not $NoSelfCheck) { $Body = "$Body$selfCheck" }
+    return , @(Get-BodyProblems -Body $Body -Repo $repo -BugIssues $Bugs -SelfReviewExempt:$Exempt -SelfReviewPattern $pattern -ByGitHub $Sidebar -SelfCheckExempt:$Exempt -HeadSha $Head -CompareHead $Compare)
 }
 
 # A clean body, and a clean bug fix.
@@ -62,12 +65,64 @@ Check (@($p | Where-Object { $_ -match 'Fails-without-fix' }).Count -eq 1) 'a bu
 $p = Lint "Closes #10`n$review`n" @(11) -Sidebar @('#11')
 Check (@($p | Where-Object { $_ -match 'Fails-without-fix' }).Count -eq 1) 'a bug linked in the sidebar needs the line'
 # Renovate bodies quote release notes: no stray-closing problem.
-$p = @(Get-BodyProblems -Body "Bump x`nfixes #12`n" -Repo $repo -BugIssues @() -SelfReviewExempt $true -SelfReviewPattern $pattern -SkipClosing $true)
+$p = @(Get-BodyProblems -Body "Bump x`nfixes #12`n" -Repo $repo -BugIssues @() -SelfReviewExempt $true -SelfReviewPattern $pattern -SkipClosing $true -SelfCheckExempt $true)
 Check ($p.Count -eq 0) 'a Renovate body is not checked for closing keywords'
 # The shared check, as merge.ps1 calls it.
 $stray = @((Get-StrayClosing @('#10', '#20') "Closes #10`nand fixes #20`n" $repo))
 Check ($stray.Count -eq 0 -or $stray -contains '#20') 'Get-StrayClosing returns the issues the Closes lines do not name'
 Check ((@((Get-StrayClosing @('#10') "Closes #10`n" $repo))).Count -eq 0) 'Get-StrayClosing: all named'
+
+
+# Self-check (#2181). Fixed literals: the section is checked outside comments and code blocks.
+$base = "Closes #10`n$review`n"
+$p = Lint $base -NoSelfCheck
+Check ($p.Count -eq 1 -and $p[0] -match "no 'Self-check:' section" -and $p[0] -match 'On an error or failed read' -and $p[0] -match 'Past a paging limit') "no section: one problem naming the questions (got $($p -join ' | '))"
+Check ((Lint $base).Count -eq 0) 'a full section is clean'
+Check ((Lint $base -NoSelfCheck -Exempt).Count -eq 0) 'a docs-only or Renovate PR needs no section'
+Check ((Lint ($base + ($selfCheck -replace "`n", "`r`n")) -NoSelfCheck).Count -eq 0) 'a CRLF body, as gh returns it, is clean'
+Check ((Lint ($base + ($selfCheck.ToUpper().Replace('N/A', 'n/a').Replace('- ', '* '))) -NoSelfCheck).Count -eq 0) 'keys in any case and * bullets are clean'
+Check ((Lint "$base<!--`n$selfCheck-->`n" -NoSelfCheck).Count -eq 1) 'the section inside an HTML comment (as the template ships a copy) does not count'
+Check ((Lint "$base``````n$selfCheck``````n" -NoSelfCheck).Count -eq 1) 'the section inside a fenced code block does not count'
+Check ((Lint '' -NoSelfCheck -Exempt).Count -eq 0) 'an empty body, exempt'
+$tmpl = "Self-check:`n- On an error or failed read: <what happens>`n- On a double call or a race: <what happens>`n- On stale or newer state: <what happens>`n- Past a paging limit: <what happens>`n- Docs rules touched: <rule or file>`n"
+$p = Lint ($base + $tmpl) -NoSelfCheck
+Check ($p.Count -eq 1 -and $p[0] -match 'no answer for: On an error or failed read; On a double call or a race; On stale or newer state; Past a paging limit; Docs rules touched') "the template's own placeholders do not pass (got $($p -join ' | '))"
+$p = Lint ($base + ($selfCheck -replace '- On an error or failed read: it refuses', '- On an error or failed read:   ')) -NoSelfCheck
+Check ($p.Count -eq 1 -and $p[0] -match 'no answer for: On an error or failed read\s*\(') "a whitespace-only answer is missing, naming that key only (got $($p -join ' | '))"
+$p = Lint ($base + ($selfCheck -replace '- Past a paging limit: n/a: one call\r?\n', '')) -NoSelfCheck
+Check ($p.Count -eq 1 -and $p[0] -match 'no answer for: Past a paging limit\s*\(') "a missing key line is named (got $($p -join ' | '))"
+$p = Lint ($base + ($selfCheck -replace 'n/a: one call', 'n/a')) -NoSelfCheck
+Check ($p.Count -eq 1 -and $p[0] -match 'Past a paging limit') "a bare n/a is not an answer (got $($p -join ' | '))"
+$p = Lint ($base + ($selfCheck -replace 'n/a: one call', 'n/a: one call')) -NoSelfCheck
+Check ($p.Count -eq 0) 'n/a: <reason> is an answer'
+
+# Reviewed head (#2182): the compare is a fake; each case fixes what GitHub would answer.
+$head = 'b' * 40
+$sha = 'a' * 40
+$same = { param($r, $h) [pscustomobject]@{ status = 'identical'; ahead_by = 0 } }
+$ahead2 = { param($r, $h) [pscustomobject]@{ status = 'ahead'; ahead_by = 2 } }
+$diverged = { param($r, $h) [pscustomobject]@{ status = 'diverged'; ahead_by = 3 } }
+$notFound = { param($r, $h) $null }
+$rh = "`nReviewed head: $sha`n"
+Check ((Lint ($base + $rh) -Head $head -Compare $same).Count -eq 0) 'Reviewed head equal to the head: clean'
+$p = Lint ($base + $rh) -Head $head -Compare $ahead2
+Check ($p.Count -eq 1 -and $p[0] -eq 'Reviewed head: aaaaaaa is 2 commit(s) before the head bbbbbbb: review will read them unreviewed (#2182).') "an ancestor 2 commits behind (got $($p -join ' | '))"
+$p = Lint ($base + $rh) -Head $head -Compare $diverged
+Check ($p.Count -eq 1 -and $p[0] -match 'not an ancestor of the head bbbbbbb \(rebased or force-pushed') "diverged is not an ancestor (got $($p -join ' | '))"
+$p = Lint ($base + $rh) -Head $head -Compare $notFound
+Check ($p.Count -eq 1 -and $p[0] -match 'not an ancestor') 'a sha GitHub does not know is not an ancestor'
+$p = Lint ($base + $rh) -Head $head -Compare { param($r, $h) [pscustomobject]@{ status = 'behind'; ahead_by = 0 } }
+Check ($p.Count -eq 1 -and $p[0] -match 'not an ancestor') 'a reviewed sha ahead of the head is not an ancestor'
+Check ((Lint $base -Head $head -Compare $ahead2).Count -eq 0) 'a body without the line: unchanged'
+Check ((Lint ($base + "<!-- Reviewed head: $sha -->`n") -Head $head -Compare $ahead2).Count -eq 0) 'the line inside an HTML comment is ignored'
+$p = Lint ($base + "`nReviewed head: not-a-sha`n") -Head $head -Compare $same
+Check ($p.Count -eq 1 -and $p[0] -match "holds 'not-a-sha'") "a non-hex value is a problem, not a crash (got $($p -join ' | '))"
+Check ((Lint ($base + "`nReviewed head: $($sha.Substring(0, 7))`n") -Head $head -Compare $same).Count -eq 0) 'a 7-hex sha is accepted'
+Check ((Lint ($base + "`n> Reviewed head: $sha   `n") -Head $head -Compare $same).Count -eq 0) 'a quoted line with trailing spaces is read'
+$p = Lint ($base + "`nReviewed head: $('c' * 40)`nReviewed head: $sha`n") -Head $head -Compare $ahead2
+Check ($p.Count -eq 1 -and $p[0] -match 'Reviewed head: aaaaaaa ') 'with two lines the last one is checked'
+Check ((Lint ($base + $rh) -Head $head).Count -eq 0) 'without a compare function (-BodyFile) the line is not checked'
+Check ((Lint ($base + $rh -replace "`n", "`r`n") -Head $head -Compare $same).Count -eq 0) 'a CRLF body is read'
 
 # The script itself: a body file, the exit code and one line per problem.
 $ErrorActionPreference = 'Continue'
@@ -75,11 +130,11 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) "pr-body-lint-test-$PID"
 New-Item -ItemType Directory -Force $dir | Out-Null
 try {
     $bad = Join-Path $dir 'bad.md'
-    [IO.File]::WriteAllText($bad, "Closes #10`nSelf-review: nope`n`n## Notes`nfixes #20`n", (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText($bad, "Closes #10`nSelf-review: nope`n`n## Notes`nfixes #20`n$selfCheck", (New-Object Text.UTF8Encoding $false))
     $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-body-lint.ps1') -BodyFile $bad 2>&1 | ForEach-Object { "$_" })
     Check ($LASTEXITCODE -eq 1 -and $out.Count -eq 2 -and @($out | Where-Object { $_ -match '^pr-body-lint: ' }).Count -eq 2) "-BodyFile with 2 problems: exit 1, two lines (got $LASTEXITCODE, $($out -join ' | '))"
     $good = Join-Path $dir 'good.md'
-    [IO.File]::WriteAllText($good, "Closes #10`n$review`n", (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText($good, "Closes #10`n$review`n$selfCheck", (New-Object Text.UTF8Encoding $false))
     $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-body-lint.ps1') -BodyFile $good 2>&1 | ForEach-Object { "$_" })
     Check ($LASTEXITCODE -eq 0 -and "$out" -match 'ok') "-BodyFile clean: exit 0 (got $LASTEXITCODE, $($out -join ' | '))"
     $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-body-lint.ps1') 2>&1 | ForEach-Object { "$_" })

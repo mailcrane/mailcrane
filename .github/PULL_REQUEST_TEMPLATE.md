@@ -14,6 +14,20 @@ Self-review: done (medium, <n> findings, <m> fixed)
      auto-ready only sees the line on the next push's green ci-ok. Until the line has numbers, auto-ready keeps the PR a
      draft and merge.ps1 won't queue it (#981, rule 117). Push new code later? Review it again and update the line.
      Exempt: docs-only PRs (every file under docs/, website/, .claude/agents/ or a top-level *.md). -->
+Self-check:
+- On an error or failed read: <what happens>
+- On a double call or a race: <what happens>
+- On stale or newer state: <what happens>
+- Past a paging limit: <what happens>
+- Docs rules touched: <rule or file, found by grepping docs/ and AGENTS.md>
+<!-- Fleet code PRs (#2181): answer these five in one line each before you mark the PR ready; they are the questions
+     behind the review findings that repeat. Keep the heading and the five keys as they are, a "- " or "* " bullet each.
+     An answer says what happens ("n/a: <reason>" is a valid answer, a bare "n/a" or a "<...>" placeholder is not).
+     scripts/fleet/pr-body-lint.ps1 checks that the section is there and filled in, not that it is true: review reads it.
+     Exempt: docs-only PRs and Renovate's. -->
+<!-- Reviewed head (#2182): run scripts/fleet/reviewed-head.ps1 -Pr <n> after the self-review fixes are committed and
+     before you push; it writes the line "Reviewed head: <40-hex sha>" from your worktree's HEAD. pr-body-lint.ps1 flags a
+     sha that is not the PR head or one of its ancestors, with how many commits came after it. -->
 <!-- A PR that closes a bug or flaky issue (label bug or flaky, or flaky in the title) needs one line of its own, in this form, from your run of the new test against the old code (#2091; auto-ready keeps the PR a draft without it, and `scripts/fleet/pr-body-lint.ps1 -Pr <n>` checks it, with the Self-review line and stray closing keywords):
      Fails-without-fix: <test name> failed on <sha7 or main> with <what it showed>
      Leave it out for a feature PR; a line that is empty or starts with < does not count. -->
