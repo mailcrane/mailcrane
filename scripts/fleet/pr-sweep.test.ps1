@@ -980,7 +980,7 @@ Check ((($cIdle | Where-Object { $_.Seat -eq 'dev1' }).Evidence) -match 'last co
 # #1822, live: the sweep asks for findings only for a ready, green, uncleared head, through the fake gh.
 $liveDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-findings-$PID"
 New-Item -ItemType Directory -Force $liveDir | Out-Null
-$sha = @{ draft = 'd' * 40; red = 'e' * 40; queued = 'f' * 40; cleared = 'c' * 40; found = 'a' * 40; plain = 'b' * 40; qafound = '9' * 40 }
+$sha = @{ draft = 'd' * 40; red = 'e' * 40; queued = 'f' * 40; cleared = 'c' * 40; found = 'a' * 40; plain = 'b' * 40; qafound = '9' * 40; waitqa = '8' * 40; failed = '7' * 40 }
 $green = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; completedAt = '2026-11-28T19:00:00Z'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
 $livePrs = @(
     (New-Pr 1961 -Head $sha.draft -Draft $true),
@@ -989,7 +989,9 @@ $livePrs = @(
     (New-Pr 1964 -Head $sha.cleared -Checks $green),
     (New-Pr 1965 -Head $sha.found -Checks $green),
     (New-Pr 1966 -Head $sha.plain -Checks $green),
-    (New-Pr 1967 -Head $sha.qafound -Checks $green -Files @('android/app/x.kt')))
+    (New-Pr 1967 -Head $sha.qafound -Checks $green -Files @('android/app/x.kt')),
+    (New-Pr 1968 -Head $sha.waitqa -Checks $green -Files @('android/app/x.kt')),
+    (New-Pr 1969 -Head $sha.failed -Checks $green))
 foreach ($p in $livePrs) { $p.baseRefName = 'main'; $p.author = @{ login = 'fleet-account' }; $p.body = '' }
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $livePrs }; mergedPrs = @{ nodes = @() }; closedIssues = @{ nodes = @() }
             readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }; openIssues = @{ nodes = @() } } } |
@@ -998,11 +1000,14 @@ $st = { param($ctx, $state) "{`"context`":`"$ctx`",`"state`":`"$state`",`"create
 Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.cleared).json") -Encoding utf8 -Value "[$(& $st 'mailbot-review/cleared' 'success')]"
 Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.found).json") -Encoding utf8 -Value "[$(& $st 'mailbot-review/findings' 'failure')]"
 Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.qafound).json") -Encoding utf8 -Value "[$(& $st 'mailbot-qa/findings' 'failure'),$(& $st 'mailbot-review/cleared' 'success')]"
+Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.waitqa).json") -Encoding utf8 -Value "[$(& $st 'mailbot-review/cleared' 'success')]"
+Set-Content -LiteralPath (Join-Path $liveDir "fail-$($sha.failed)") -Value 'x'
 $fakeGh = Join-Path $liveDir 'gh.ps1'
 Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { Get-Content -Raw -LiteralPath (Join-Path $env:FAKE_DIR 'graphql.json'); exit 0 }
 if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/([0-9a-f]{40})/statuses') {
     Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'status-calls.txt') -Value $Matches[1]
+    if (Test-Path (Join-Path $env:FAKE_DIR "fail-$($Matches[1])")) { exit 1 }
     $f = Join-Path $env:FAKE_DIR "status-$($Matches[1]).json"
     if (Test-Path $f) { Get-Content -Raw -LiteralPath $f } else { '[]' }
     exit 0
@@ -1023,8 +1028,11 @@ try {
     Check ((LRow 1965).Waiting -eq 'owner (findings)' -and (LRow 1966).Waiting -eq 'review' -and (LRow 1964).Waiting -eq 'lead') "live: findings by the fleet account at the head give owner (findings) (got '$((LRow 1965).Waiting)', '$((LRow 1966).Waiting)', '$((LRow 1964).Waiting)')"
     Check ((LRow 1967).Waiting -eq 'owner (QA findings)') "live: QA findings give owner (QA findings) (got '$((LRow 1967).Waiting)')"
     $calls = @(Get-Content -LiteralPath (Join-Path $liveDir 'status-calls.txt') | Group-Object | ForEach-Object { "$($_.Name.Substring(0, 1)):$($_.Count)" } | Sort-Object)
-    # Every head is asked twice already (clearance, QA pass); findings add one only where they decide.
-    Check (($calls -join ',') -eq '9:3,a:3,b:3,c:2,d:2,e:2,f:2') "live: one more status call only for the PRs findings decide, none for draft, red, queued or cleared (got '$($calls -join ',')')"
+    # #2073: each head's statuses are read once per run, however many of the four questions it decides; a failed
+    # read is cached too (not retried), and the row is the usual review row.
+    Check (($calls -join ',') -eq '7:1,8:1,9:1,a:1,b:1,c:1,d:1,e:1,f:1') "live: exactly one statuses call per head, including the QA-waiting PR and the failed read (got '$($calls -join ',')')"
+    Check ((LRow 1968).Waiting -eq 'QA') "live: a cleared android head with no QA pass waits on QA (got '$((LRow 1968).Waiting)')"
+    Check ((LRow 1969).Waiting -eq 'review') "live: a failed statuses read gives the usual review row (got '$((LRow 1969).Waiting)')"
 } finally {
     Remove-Item Env:\PR_SWEEP_GH, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     if ($savedAccount) { $env:MERGE_FLEET_ACCOUNT = $savedAccount } else { Remove-Item Env:\MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }

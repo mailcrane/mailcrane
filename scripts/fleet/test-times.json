@@ -14,7 +14,7 @@
   "disk-watch.test.ps1": 42,
   "emu-direct.test.ps1": 58,
   "emu-restore.test.ps1": 139,
-  "emu.test.ps1": 100,
+  "emu.test.ps1": 115,
   "findings.test.ps1": 17,
   "fleet-sections.test.ps1": 2,
   "gh-call.test.ps1": 12,

@@ -114,7 +114,9 @@ EMU_POLL_MS shortens the port polls and EMU_STOP_WAIT_SECONDS caps stop's waits 
 EMU_KEEPER_DELAY_MS makes the keeper wait before it reads start's record (the stop-during-start test);
 EMU_SSH, EMU_SSH_CONFIG and EMU_FREE_MB swap ssh, its config and the memory reading (EMU_WAIT_SECONDS also
 caps restore's waits and polls fast). They are
-honoured only when EMU_TEST=1 is set too, and the script then prints a warning line.
+honoured only when EMU_TEST=1 is set too, and the script then prints a warning line. The overrides that name a
+program, a file or a folder (all but EMU_PORT, EMU_WAIT_SECONDS, EMU_KEEPER_DELAY_MS, EMU_FREE_MB, EMU_POLL_MS and
+EMU_STOP_WAIT_SECONDS) must also lie under the temp folder, or the run is refused (#1962).
 #>
 param(
     [Parameter(Mandatory, Position = 0)] [ValidateSet('install', 'dev-mail', 'keep-dev-mail', 'restore', 'shutdown')] [string] $Verb,
@@ -143,6 +145,22 @@ function Exit-Refused([string] $Why) {
 # script at another adb, config or device.
 $testMode = $env:EMU_TEST -eq '1'
 $overrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_PORT', 'EMU_WAIT_SECONDS', 'EMU_KEEPER_DELAY_MS', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_FREE_MB', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN', 'EMU_POLL_MS', 'EMU_STOP_WAIT_SECONDS')
+# A path override counts only under the temp folder, where the tests put their fakes (#1962): one variable can no
+# longer point the script at any program. Resolved with GetFullPath and compared case-insensitively with a
+# trailing separator, so C:\Temp2 isn't under C:\Temp.
+$pathOverrideNames = @('EMU_ADB', 'EMU_AAPT2', 'EMU_HEAVY', 'EMU_CONFIG', 'EMU_STATE_DIR', 'EMU_SSH', 'EMU_SSH_CONFIG', 'EMU_CORE_DIR', 'EMU_TARGET_DIR', 'EMU_XTASK_RUN')
+if ($testMode) {
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + '\'
+    foreach ($n in $pathOverrideNames) {
+        $v = [Environment]::GetEnvironmentVariable($n)
+        if (-not $v) { continue }
+        $full = $null
+        try { $full = [IO.Path]::GetFullPath($v) } catch { }
+        if (-not $full -or -not $full.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            Exit-Refused "$n ($v) isn't under the temp folder ($tempRoot), so the test overrides are refused. Nothing was run."
+        }
+    }
+}
 if ($testMode) {
     $set = @($overrideNames | Where-Object { [Environment]::GetEnvironmentVariable($_) })
     if ($set.Count -gt 0) { Write-Output "emu: WARNING: EMU_TEST=1, test overrides in use: $($set -join ', ')." }
@@ -227,10 +245,34 @@ function Resolve-Emulator {
     return $hit[0]
 }
 
+# Drops the link this run made (adb disconnect), if it made one; the connection is never ours otherwise.
+$script:connectedByUs = $false
+$script:connectedSerial = $null
+function Disconnect-Ours {
+    if ($script:connectedByUs -and $script:connectedSerial) {
+        # The link is shared by every seat (#1962 review): never drop a serial that a live keeper's record names,
+        # whoever connected first. It is that keeper's (or its stop's) to drop.
+        $rec = Read-State
+        if ($rec -and "$($rec.serial)" -ceq $script:connectedSerial -and (Test-Keeper $rec) -ne 'no') {
+            $script:connectedByUs = $false
+            return
+        }
+        Invoke-Native $adbExe @('disconnect', $script:connectedSerial) | Out-Null
+        $script:connectedByUs = $false
+    }
+}
+
 # connect (remote only), get-state, then the qemu properties: before any other adb call (as qa-batch).
 function Assert-Emulator($Entry) {
     $serial = Get-Serial $Entry
-    if ($Entry.local -ne $true) { Invoke-Native $adbExe @('connect', $serial) | Out-Null }
+    if ($Entry.local -ne $true) {
+        $c = Invoke-Native $adbExe @('connect', $serial)
+        # adb says `connected to <serial>` for a new link and `already connected to <serial>` otherwise (#1962).
+        if (@($c.Out -split "`n" | Where-Object { $_.Trim() -match '^connected to ' }).Count -gt 0) {
+            $script:connectedByUs = $true
+            $script:connectedSerial = $serial
+        }
+    }
     if (-not (Test-DeviceState $serial)) {
         Exit-Refused "$serial is offline or not connected (adb get-state isn't 'device'). Nothing was installed or changed."
     }
@@ -301,11 +343,13 @@ function Install-Copy([string] $Aapt2, [string] $Copy, [string] $Full, $Entry) {
     if ($r.Out -cne $DebugAppId) {
         Exit-Refused "the APK's app id is '$($r.Out)', not $DebugAppId. Only the debug app is installed here; nothing was installed."
     }
+    $script:onRefuse = { Disconnect-Ours }
     $serial = Assert-Emulator $Entry
     $res = Invoke-Adb $serial @('install', '-r', $Copy) -KeepErr
     $lines = @($res.Out -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($res.Code -eq 0 -and @($lines | Where-Object { $_ -ceq 'Success' }).Count -gt 0) {
         Write-Output "emu: installed $DebugAppId on $serial from $Full."
+        Disconnect-Ours
         exit 0
     }
     $last = if ($lines.Count -gt 0) { $lines[-1] } else { '(no output)' }
@@ -470,18 +514,24 @@ function Write-LogTail {
 
 function Start-DevMail {
     $entry = Resolve-Emulator
+    $script:onRefuse = { Disconnect-Ours }
     $serial = Assert-Emulator $entry
     Enter-StartLock
     $st = Read-State
     $alive = Test-Keeper $st
     if ($alive -eq 'unknown') { Exit-Refused "can't tell whether the recorded keeper (pid $($st.pid)) still runs (WMI didn't answer). Nothing was started." }
     if ($alive -eq 'yes') {
+        # The keeper serves one emulator (--serial): another one gets no ports and no CA from it (#1962 review).
+        if ("$($st.serial)" -cne $serial) {
+            Exit-Refused "dev-mail's keeper (pid $($st.pid), started by $($st.seat)) serves $($st.serial), not $serial, so $serial would get no ports and no CA. Run 'emu.ps1 dev-mail stop' first, then start it for $serial."
+        }
         # Its build may still be running (an earlier start that gave up): the ports only once they listen.
         $kp = Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue
         if ((Wait-Port $startWait $kp) -ne 'open') {
             Exit-Refused "dev-mail's keeper is running (pid $($st.pid), started by $($st.seat)), but port $port doesn't listen yet. Log: $logPath"
         }
         Write-Output "emu: dev-mail is already running (pid $($st.pid), started by $($st.seat)). Ports: $Ports."
+        Disconnect-Ours   # a link this start made isn't recorded anywhere, so nothing else would drop it
         exit 0
     }
     # A keeper killed from outside leaves its direct run listening (no heavy.ps1 watchdog to stop it): stop it first.
@@ -494,7 +544,7 @@ function Start-DevMail {
     if (Test-PortOpen) { Exit-Refused "port $port is in use (another seat's dev-mail?). Nothing was started." }
     $token = [guid]::NewGuid().ToString('N')
     $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { Split-Path -Leaf (Get-Location) }
-    Write-State ([pscustomobject]@{ tokenHash = (Get-TokenHash $token); seat = $seat; serial = $serial; created = [DateTime]::UtcNow.Ticks })
+    Write-State ([pscustomobject]@{ tokenHash = (Get-TokenHash $token); seat = $seat; serial = $serial; connectedByUs = $script:connectedByUs; created = [DateTime]::UtcNow.Ticks })
     $keeperArgs = @('-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`"", 'keep-dev-mail')
     if ($NewMailEvery) { $keeperArgs += @('-NewMailEvery', "$NewMailEvery") }
     $psExe = (Get-Process -Id $PID).Path
@@ -503,6 +553,8 @@ function Start-DevMail {
     finally { Remove-Item Env:\EMU_DEV_MAIL_TOKEN -ErrorAction SilentlyContinue }
     # Read the handle now, so ExitCode is still there once it has exited.
     $null = $keeper.Handle
+    # The keeper is up: the link stays for adb reverse, and stop drops it (its record says whether it's ours).
+    $script:onRefuse = $null
     Write-Output "emu: dev-mail starting (keeper pid $($keeper.Id)); a cold build can take minutes. Log: $logPath"
     $waited = Wait-Port $startWait $keeper
     if ($waited -eq 'open') {
@@ -512,6 +564,7 @@ function Start-DevMail {
     if ($waited -eq 'exited') {
         $st = Read-State
         if ($st -and $st.tokenHash -eq (Get-TokenHash $token)) { Clear-State }
+        Disconnect-Ours
         [Console]::Error.WriteLine("emu: dev-mail's keeper exited (code $($keeper.ExitCode)) before port $port listened.")
         Write-LogTail
         exit 1
@@ -537,6 +590,13 @@ function Wait-PortClosed([int] $Seconds) {
     return (-not (Test-PortOpen))
 }
 
+# The link start made, from the record (also when its keeper was killed without stop): adb disconnect <serial>.
+function Disconnect-Recorded($St) {
+    if ($St -and $St.connectedByUs -eq $true -and "$($St.serial)" -match ':') {
+        Invoke-Native $adbExe @('disconnect', "$($St.serial)") | Out-Null
+    }
+}
+
 function Stop-DevMail {
     Enter-StartLock
     $st = Read-State
@@ -547,6 +607,7 @@ function Stop-DevMail {
     if ($script:directUnknown -and $alive -ne 'yes') { Exit-Refused "can't list the processes of the direct dev-mail run (WMI didn't answer); the record is kept. Try again." }
     if ($alive -eq 'no' -and $run.Count -eq 0) {
         # Nothing of ours is left to stop, so the record goes; a port still open is someone else's server.
+        Disconnect-Recorded $st
         Clear-State
         if (Test-PortOpen) { Exit-Refused "dev-mail's keeper and heavy run are gone, but port $port still listens: not a process this script started. heavy.ps1 -Status says whose server it is." }
         Write-Output "emu: dev-mail isn't running (no live keeper recorded)."
@@ -576,6 +637,7 @@ function Stop-DevMail {
         # Kept, so a retry can still reach the run while it lives.
         Exit-Refused "the keeper is stopped, but port $port still listens; the record is kept. heavy.ps1 -Status says whose server it is; run stop again once it is down."
     }
+    Disconnect-Recorded $st
     Clear-State
     Write-Output 'emu: dev-mail stopped.'
     exit 0
@@ -619,9 +681,11 @@ function Invoke-Keeper {
         Exit-Refused 'keep-dev-mail runs only when `emu.ps1 dev-mail start` starts it. Use that.'
     }
     $mine = Get-StartTicks $PID
-    Write-State ([pscustomobject]@{ pid = $PID; start = $mine; seat = $st.seat; serial = $st.serial; since = [DateTime]::UtcNow.Ticks })
+    Write-State ([pscustomobject]@{ pid = $PID; start = $mine; seat = $st.seat; serial = $st.serial; connectedByUs = $st.connectedByUs; since = [DateTime]::UtcNow.Ticks })
     $devArgs = @('dev-mail')
     if ($NewMailEvery) { $devArgs += @('--new-mail-every', "$NewMailEvery") }
+    # Only the checked device is set up (#1962): xtask's emulator step would otherwise restart every emulator adb lists.
+    if ($st.serial) { $devArgs += @('--serial', "$($st.serial)") }
     New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
     $fs = [IO.File]::Open($logPath, 'Create', 'Write', 'ReadWrite')
     $w = New-Object IO.StreamWriter($fs)
@@ -696,7 +760,7 @@ function Invoke-KeeperRun($W, $Mine, $St, [bool] $Direct, [string] $File, [strin
             return 1
         }
         # Its pid and start time, so stop can find this run and status its server line.
-        $rec = [ordered]@{ pid = $PID; start = $Mine; seat = $St.seat; serial = $St.serial; since = [DateTime]::UtcNow.Ticks }
+        $rec = [ordered]@{ pid = $PID; start = $Mine; seat = $St.seat; serial = $St.serial; connectedByUs = $St.connectedByUs; since = [DateTime]::UtcNow.Ticks }
         if ($Direct) { $rec.mode = 'direct'; $rec.runPid = $p.Id; $rec.runStart = (Get-StartTicks $p.Id) }
         else { $rec.heavyPid = $p.Id; $rec.heavyStart = (Get-StartTicks $p.Id) }
         Write-State ([pscustomobject]$rec)
