@@ -21,9 +21,16 @@ const DEVICE_CA: &str = "/sdcard/Download/mailcrane-dev-ca.crt";
 /// `mailcrane-testkit/src/bin/dev-mail.rs`; a test checks they do.
 const PORTS: [u16; 5] = [1993, 1143, 1465, 1587, 1443];
 
-pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitCode, Error> {
+/// What `dev-mail` was asked: the arguments for the server, and the one serial to set up (#1962).
+#[derive(Debug, PartialEq)]
+struct Args {
+    extra: Vec<String>,
+    serial: Option<String>,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Error> {
     let mut extra = Vec::new();
-    let mut args = args;
+    let mut serial: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--new-mail-every" => {
@@ -33,9 +40,23 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
                 extra.push(arg);
                 extra.push(value);
             }
+            "--serial" => {
+                let value = args
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .ok_or("--serial needs a device serial")?;
+                if serial.replace(value).is_some() {
+                    return Err("--serial is given once".into());
+                }
+            }
             other => return Err(format!("unknown argument `{other}` for dev-mail")),
         }
     }
+    Ok(Args { extra, serial })
+}
+
+pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitCode, Error> {
+    let Args { extra, serial } = parse_args(args)?;
 
     let state = state_dir(ctx);
     let old = ctx.root.join(OLD_STATE_DIR);
@@ -88,7 +109,13 @@ pub fn run_server(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<ExitC
              install it on any other emulator again (docs/dev-mail.md).",
         );
     }
-    prepare_emulators(&mut RealAdb(adb()), &ca, &after.unwrap_or_default(), &state);
+    prepare_emulators_for(
+        &mut RealAdb(adb()),
+        &ca,
+        &after.unwrap_or_default(),
+        &state,
+        serial.as_deref(),
+    );
 
     let mut serve = bin;
     serve.push(OsStr::new("--fixtures"));
@@ -454,6 +481,19 @@ fn adb() -> PathBuf {
 /// `state` is the state folder, where a lock per emulator keeps two runs
 /// from restarting its adbd at once.
 fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8], state: &Path) {
+    prepare_emulators_for(adb, ca, ca_der, state, None);
+}
+
+/// [`prepare_emulators`], or with `only` (`--serial`, #1962) just that one
+/// device: every other device is left alone, with no line for it, so a second
+/// emulator someone else is using isn't restarted under them.
+fn prepare_emulators_for(
+    adb: &mut dyn Adb,
+    ca: &Path,
+    ca_der: &[u8],
+    state: &Path,
+    only: Option<&str>,
+) {
     let listing = adb.run(&["devices"]);
     if !listing.ok {
         say(format_args!(
@@ -466,7 +506,17 @@ fn prepare_emulators(adb: &mut dyn Adb, ca: &Path, ca_der: &[u8], state: &Path) 
     }
     // Stdout only: a warning the adb client prints on stderr isn't a device.
     let listing = String::from_utf8_lossy(&listing.out);
-    let (ready, not_ready) = devices(&listing);
+    let (mut ready, mut not_ready) = devices(&listing);
+    if let Some(only) = only {
+        ready.retain(|serial| *serial == only);
+        not_ready.retain(|(serial, _)| *serial == only);
+        if ready.is_empty() && not_ready.is_empty() {
+            say(format_args!(
+                "dev-mail: {only} isn't listed by `adb devices`, so nothing was set up."
+            ));
+            return;
+        }
+    }
     for (serial, state) in &not_ready {
         say(format_args!(
             "dev-mail: {serial} is {state}, so it wasn't checked or set up. If it's an \
@@ -1052,6 +1102,134 @@ mod tests {
                 None => format!("-s {serial} {step}"),
             })
             .collect()
+    }
+
+    /// Two emulators answering one `adb`: `devices` lists both, anything else goes to the one it names.
+    fn two_emulators<'a>(first: &'a str, second: &'a str) -> impl FnMut(&str) -> Reply + 'a {
+        let mut one = emulator(first, false, Some(""), |_| Vec::new());
+        let mut two = emulator(second, false, Some(""), |_| Vec::new());
+        move |line| {
+            if line == "devices" {
+                ok(format!(
+                    "List of devices attached\n{first}\tdevice\n{second}\tdevice\n"
+                ))
+            } else if line.starts_with(&format!("-s {second} ")) {
+                two(line)
+            } else {
+                one(line)
+            }
+        }
+    }
+
+    /// #1962: with `--serial`, root, the CA and the port forwards go to that serial only.
+    #[test]
+    fn with_a_serial_only_that_emulator_is_set_up() {
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: two_emulators("emulator-5554", "emulator-5556"),
+        };
+        prepare_emulators_for(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-serial"),
+            Some("emulator-5556"),
+        );
+        assert!(
+            adb.log.iter().any(|l| l == "-s emulator-5556 root"),
+            "{:?}",
+            adb.log
+        );
+        for port in PORTS {
+            let line = format!("-s emulator-5556 reverse tcp:{port} tcp:{port}");
+            assert!(adb.log.contains(&line), "{line} missing: {:?}", adb.log);
+        }
+        assert!(
+            adb.log
+                .iter()
+                .all(|l| l == "devices" || l.starts_with("-s emulator-5556 ")),
+            "another device was touched: {:?}",
+            adb.log
+        );
+    }
+
+    /// #1962: without `--serial`, every ready emulator gets them, as before.
+    #[test]
+    fn without_a_serial_both_emulators_are_set_up() {
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: two_emulators("emulator-5554", "emulator-5556"),
+        };
+        prepare_emulators(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-both"),
+        );
+        for serial in ["emulator-5554", "emulator-5556"] {
+            assert!(
+                adb.log.contains(&format!("-s {serial} root")),
+                "{serial} not rooted: {:?}",
+                adb.log
+            );
+            assert!(
+                adb.log
+                    .contains(&format!("-s {serial} reverse tcp:1993 tcp:1993")),
+                "{serial} not forwarded: {:?}",
+                adb.log
+            );
+        }
+    }
+
+    /// #1962: a serial `adb devices` doesn't list: one line, and nothing but `adb devices` runs.
+    #[test]
+    fn an_unlisted_serial_calls_only_adb_devices() {
+        let mut adb = FakeAdb {
+            log: Vec::new(),
+            answer: two_emulators("emulator-5554", "emulator-5556"),
+        };
+        prepare_emulators_for(
+            &mut adb,
+            Path::new("ca.crt"),
+            &test_ca(),
+            &temp_dir("adb-unlisted"),
+            Some("emulator-5558"),
+        );
+        assert_eq!(adb.log, vec!["devices".to_owned()]);
+    }
+
+    fn args(list: &[&str]) -> impl Iterator<Item = String> {
+        list.iter()
+            .map(|a| (*a).to_owned())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// #1962: `--serial` takes one value, once.
+    #[test]
+    fn the_serial_argument_is_checked_before_the_server_starts() {
+        assert_eq!(
+            parse_args(args(&[
+                "--serial",
+                "127.0.0.1:5557",
+                "--new-mail-every",
+                "30"
+            ])),
+            Ok(Args {
+                extra: vec!["--new-mail-every".to_owned(), "30".to_owned()],
+                serial: Some("127.0.0.1:5557".to_owned()),
+            })
+        );
+        assert_eq!(parse_args(args(&[])).map(|a| a.serial), Ok(None));
+        for bad in [
+            &["--serial"][..],
+            &["--serial", ""],
+            &["--serial", "--new-mail-every", "5"],
+            &["--serial", "a", "--serial", "b"],
+            &["--serial", "a", "--serial", "a"],
+        ] {
+            assert!(parse_args(args(bad)).is_err(), "{bad:?} was accepted");
+        }
     }
 
     /// #1515: on a TCP emulator where root works and the store holds two

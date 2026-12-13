@@ -27,12 +27,14 @@ function Write-FakeLog([string] $Line) {
 }
 '@
 # adb: logs every call. FAKE_KERNEL and FAKE_BOOT are the qemu properties ('EMPTY' for none; defaults 1 and
-# none), FAKE_STATE get-state's answer, FAKE_INSTALL the install's output and FAKE_INSTALL_EXIT its exit.
+# none), FAKE_CONNECT=already (connect says `already connected`),
+# FAKE_STATE get-state's answer, FAKE_INSTALL the install's output and FAKE_INSTALL_EXIT its exit.
 Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value ($fakeLogHelper + @'
 Write-FakeLog ("adb " + ($args -join ' '))
 function Prop([string] $v, [string] $def) { if (-not $v) { return $def }; if ($v -eq 'EMPTY') { return '' }; return $v }
 $rest = @($args | Select-Object -Skip 2)
-if ($args[0] -eq 'connect') { "connected to $($args[1])" }
+if ($args[0] -eq 'connect') { if ($env:FAKE_CONNECT -eq 'already') { "already connected to $($args[1])" } else { "connected to $($args[1])" } }
+elseif ($args[0] -eq 'disconnect') { "disconnected $($args[1])" }
 elseif ($rest[0] -eq 'get-state') { if ($env:FAKE_STATE) { $env:FAKE_STATE } else { 'device' } }
 elseif ($rest -join ' ' -eq 'shell getprop ro.kernel.qemu') { [Console]::Out.Write((Prop $env:FAKE_KERNEL '1') + "`r`n") }
 elseif ($rest -join ' ' -eq 'shell getprop ro.boot.qemu') { [Console]::Out.Write((Prop $env:FAKE_BOOT '') + "`r`n") }
@@ -153,7 +155,7 @@ function Set-TestEnv {
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAVY_LOG = $heavyLog
     $env:FAKE_PKG = 'app.mailcrane.debug'
-    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_SWAP', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
+    foreach ($n in 'FAKE_KERNEL', 'FAKE_BOOT', 'FAKE_STATE', 'FAKE_INSTALL', 'FAKE_INSTALL_EXIT', 'FAKE_AAPT2_EXIT', 'FAKE_HEAVY_FAIL', 'FAKE_HEAVY_ORPHAN', 'FAKE_SWAP', 'FAKE_CONNECT', 'EMU_KEEPER_DELAY_MS', 'EMU_DEV_MAIL_TOKEN', 'EMU_XTASK_RUN', 'EMU_STOP_WAIT_SECONDS') {
         Remove-Item "Env:\$n" -ErrorAction SilentlyContinue
     }
 }
