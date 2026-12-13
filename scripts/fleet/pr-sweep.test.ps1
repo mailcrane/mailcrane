@@ -1057,6 +1057,109 @@ try {
     Remove-Item -Recurse -Force -LiteralPath $memDir -ErrorAction SilentlyContinue
 }
 
+# #2012: NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE and TUNNEL-DOWN, each present with its trigger and
+# absent without it, and a failed read an "unknown" row rather than an error.
+$aNow = [datetime]::Parse('2026-12-12T12:00:00Z').ToUniversalTime()
+$failedRun = @{ databaseId = 9; status = 'completed'; conclusion = 'failure'; url = 'https://github.com/o/n/actions/runs/9'; createdAt = '2026-12-12T02:30:00Z' }
+$goodRun = @{ databaseId = 8; status = 'completed'; conclusion = 'success'; url = 'https://github.com/o/n/actions/runs/8'; createdAt = '2026-12-11T02:30:00Z' }
+$nr = @(Get-NightlyRows @($goodRun, $failedRun) @('android-release'))
+Check ($nr.Count -eq 1 -and $nr[0].Flag -eq 'NIGHTLY-FAILED' -and $nr[0].Detail -match 'runs/9' -and $nr[0].Detail -match 'android-release') "NIGHTLY-FAILED names the run link and the failing job (got $($nr.Detail))"
+Check (@(Get-NightlyRows @($failedRun, @{ databaseId = 10; status = 'completed'; conclusion = 'success'; url = 'u'; createdAt = '2026-12-12T09:00:00Z' }) @()).Count -eq 0) 'NIGHTLY-FAILED is absent when the newest scheduled run succeeded'
+Check (@(Get-NightlyRows @(@{ databaseId = 10; status = 'in_progress'; conclusion = ''; url = 'u'; createdAt = '2026-12-12T09:00:00Z' }) @()).Count -eq 0) 'NIGHTLY-FAILED is absent while the newest run has not concluded'
+Check (@(Get-NightlyRows @(@{ databaseId = 11; status = 'completed'; conclusion = 'timed_out'; url = 'u'; createdAt = '2026-12-12T02:30:00Z' }) @()).Count -eq 1) 'NIGHTLY-FAILED also fires for a timed-out run'
+$nu = @(Get-NightlyRows $null $null)
+Check ($nu.Count -eq 1 -and $nu[0].Detail -match '^unknown') 'NIGHTLY-FAILED is an unknown row when gh failed'
+$nj = @(Get-NightlyRows @($failedRun) $null)
+Check ($nj.Count -eq 1 -and $nj[0].Detail -match 'failing job unknown') 'NIGHTLY-FAILED still shows when only the job read failed'
+
+$iss = @(
+    @{ number = 1; title = 'flaky test in sync'; labels = @(); createdAt = '2026-12-12T11:00:00Z' },
+    @{ number = 2; title = 'intermittent sync failure'; labels = @(@{ name = 'flaky' }); createdAt = '2026-12-12T11:00:00Z' },
+    @{ number = 3; title = 'flake in the store'; labels = @(@{ name = 'agent-ready' }); createdAt = '2026-12-12T11:00:00Z' },
+    @{ number = 4; title = 'flaky but new'; labels = @(); createdAt = '2026-12-12T11:45:00Z' },
+    @{ number = 5; title = 'unrelated'; labels = @(); createdAt = '2026-12-12T08:00:00Z' },
+    @{ number = 6; title = 'flaky but held'; labels = @(@{ name = 'needs-human' }); createdAt = '2026-12-12T08:00:00Z' },
+    @{ number = 7; title = 'a flakiness story'; labels = @(); createdAt = '2026-12-12T11:00:00Z' }
+)
+$fl = (@(Get-FlakyRows $iss $aNow @('needs-human')) | ForEach-Object { $_.Ref }) -join ','
+Check ($fl -eq '#1,#2,#7') "FLAKY-UNSPECCED: title or label, over 30 min, not agent-ready, not held (got '$fl')"
+Check (@(Get-FlakyRows $null $aNow @())[0].Detail -match '^unknown') 'FLAKY-UNSPECCED is an unknown row when gh failed'
+
+function New-ThreadPr([string] $Head, [string[]] $Threads, [string[]] $Resolved = @(), [string[]] $Labels = @('fleet'), [string[]] $Replies = @(), [bool] $Draft = $false) {
+    @{ number = 77; isDraft = $Draft; labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
+        commits = @{ nodes = @(@{ commit = @{ committedDate = $Head } }) }
+        reviewThreads = @{ nodes = @(@($Threads | ForEach-Object { @{ isResolved = $false; comments = @{ nodes = (@(@{ createdAt = $_; body = '**mailbot.review:** finding' }) + @($Replies | ForEach-Object { @{ createdAt = $_; body = '**mailbot.dev1:** Fixed in abc1234' } })) } } }) +
+                @($Resolved | ForEach-Object { @{ isResolved = $true; comments = @{ nodes = @(@{ createdAt = $_ }) } } })) } }
+}
+function Stale-Data($Pr) { @{ data = @{ repository = @{ pullRequests = @{ nodes = @($Pr) } } } } }
+$f50 = @(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T11:10:00Z'))) $aNow)
+Check ($f50.Count -eq 1 -and $f50[0].Flag -eq 'FINDINGS-STALE' -and $f50[0].Detail -notmatch 're-dispatch') "FINDINGS-STALE at 50 min is flagged without a re-dispatch (got $($f50.Detail))"
+$f100 = @(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:20:00Z'))) $aNow)
+Check ($f100.Count -eq 1 -and $f100[0].Detail -match 're-dispatch') 'FINDINGS-STALE at 100 min says to re-dispatch'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T11:30:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE is absent at 30 min'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T11:00:00Z' @('2026-12-12T10:00:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE is absent once a push is newer than the thread'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @() @('2026-12-12T10:00:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE is absent when every thread is resolved'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z') -Labels @('bug'))) $aNow).Count -eq 0) 'FINDINGS-STALE skips a PR that is not a fleet PR'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T13:00:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE: a thread dated in the future (clock skew) is never stale'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T14:00:00Z' @('2026-12-12T10:00:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE: a head commit dated in the future (clock skew) is no stale finding'
+
+# Review's thread, then the owner's "Fixed in" reply after the fixing push: answered, whatever the reply's age.
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T10:30:00Z' @('2026-12-12T10:00:00Z') -Replies @('2026-12-12T10:40:00Z'))) $aNow).Count -eq 0) 'FINDINGS-STALE: an owner reply after the push answers the thread'
+# The finding comes after the push and the owner's reply is from before it: still waiting on the owner.
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z') -Replies @('2026-12-12T08:00:00Z'))) $aNow).Count -eq 1) 'FINDINGS-STALE: an owner reply from before the push does not answer it'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z') -Draft $true)) $aNow).Count -eq 0) 'FINDINGS-STALE skips a draft'
+Check (@(Get-FindingsStaleRows (Stale-Data (New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z') -Labels @('fleet', 'needs-human'))) $aNow @('needs-human')).Count -eq 0) 'FINDINGS-STALE skips a PR with a held label'
+$trunc = @(Get-FlakyRows @() $aNow @() $true)
+Check ($trunc.Count -eq 1 -and $trunc[0].Detail -match '^unknown: a search hit its limit') 'FLAKY-UNSPECCED says unknown when a search hit its limit'
+# A head committed before the thread but pushed after it (its CI run starts then) has had a push since.
+$pushedPr = New-ThreadPr '2026-12-12T09:00:00Z' @('2026-12-12T10:00:00Z')
+$pushedPr.commits.nodes[0].commit.checkSuites = @{ nodes = @(@{ workflowRun = @{ createdAt = '2026-12-12T10:50:00Z'; event = 'pull_request'; workflow = @{ name = 'CI' } } }) }
+Check (@(Get-FindingsStaleRows (Stale-Data $pushedPr) $aNow).Count -eq 0) 'FINDINGS-STALE: a head pushed after the thread (commit made before it) is not stale'
+
+$qaRows = @([pscustomobject]@{ PR = 650; Waiting = 'QA' }, [pscustomobject]@{ PR = 651; Waiting = 'review' })
+$td = @(Get-TunnelRows $qaRows @{ Down = $true; Since = [datetime]'2026-12-12T11:40:00Z' } $aNow)
+Check ($td.Count -eq 1 -and $td[0].Flag -eq 'TUNNEL-DOWN' -and $td[0].Ref -eq '#650') "TUNNEL-DOWN names the PR waiting on QA (got $($td.Ref))"
+Check (@(Get-TunnelRows $qaRows @{ Down = $true; Since = [datetime]'2026-12-12T11:55:00Z' } $aNow).Count -eq 0) 'TUNNEL-DOWN is absent when down for 5 min'
+Check (@(Get-TunnelRows $qaRows @{ Down = $false; Since = $null } $aNow).Count -eq 0) 'TUNNEL-DOWN is absent when the tunnel is up'
+Check (@(Get-TunnelRows $qaRows $null $aNow).Count -eq 0) 'TUNNEL-DOWN is skipped quietly with no status command'
+Check (@(Get-TunnelRows @([pscustomobject]@{ PR = 651; Waiting = 'review' }) @{ Down = $true; Since = [datetime]'2026-12-12T10:00:00Z' } $aNow).Count -eq 0) 'TUNNEL-DOWN is absent with no PR waiting on QA'
+$tState = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-tunnel-$PID.json"
+try {
+    $first = Update-TunnelState $tState $true $aNow
+    $later = Update-TunnelState $tState $true $aNow.AddMinutes(20)
+    Check ($first -eq $aNow -and $later -eq $aNow) 'the tunnel state keeps the time it first went down'
+    $newOutage = Update-TunnelState $tState $true $aNow.AddHours(8)
+    Check ($newOutage -eq $aNow.AddHours(8)) 'a gap of hours between sweeps starts a new outage, not the old time'
+    $null = Update-TunnelState $tState $false $aNow.AddMinutes(30)
+    Check (-not (Test-Path $tState)) 'the tunnel state is cleared when the tunnel is up'
+} finally { Remove-Item -Force -LiteralPath $tState -ErrorAction SilentlyContinue }
+Check (-not (Test-EmuHasStatus (Join-Path $PSScriptRoot 'emu.ps1'))) 'emu.ps1 has no top-level status command yet (TUNNEL-DOWN stays skipped)'
+$fakeEmu = Join-Path ([IO.Path]::GetTempPath()) "fake-emu-$PID.ps1"
+try {
+    Set-Content -LiteralPath $fakeEmu -Value "param(`n    [Parameter(Mandatory, Position = 0)] [ValidateSet('install', 'status')] [string] `$Verb`n)"
+    Check (Test-EmuHasStatus $fakeEmu) 'an emu.ps1 whose verbs include status is detected'
+} finally { Remove-Item -Force -LiteralPath $fakeEmu -ErrorAction SilentlyContinue }
+
+# The alert reads: no variable named like a parameter (PowerShell names ignore case: $since is -Since), and each
+# read in its own try, so one failing never clears another's result (#2061 review).
+$sweepText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'pr-sweep.ps1')
+$alertBlock = $sweepText.Substring($sweepText.IndexOf('$alerts = @()'), $sweepText.IndexOf('$alerts += @(Get-NightlyRows') - $sweepText.IndexOf('$alerts = @()'))
+Check ($alertBlock -notmatch '(?i)\$since\b') 'the alert reads use no variable named since (it is the -Since parameter)'
+Check ([regex]::Matches($alertBlock, '\btry \{').Count -ge 4) 'each alert read has its own try'
+
+# End to end through the script: the rows print under ALERTS and fail the sweep; a clean fixture prints none.
+$alDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-alerts-$PID"
+New-Item -ItemType Directory -Force $alDir | Out-Null
+try {
+    $alFix = Join-Path $alDir 'prs.json'
+    $alBody = @{ data = @{ repository = @{ pullRequests = @{ nodes = @() } } }
+        alertInputs = @{ nightlyRuns = @($failedRun); nightlyFailedJobs = @('android-release'); openIssues = @($iss[0]); tunnel = @{ down = $false } } } | ConvertTo-Json -Depth 10
+    Set-Content -LiteralPath $alFix -Encoding utf8 -Value $alBody
+    $alOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $alFix -Now '2026-12-12T12:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($alOut -match 'NIGHTLY-FAILED' -and $alOut -match 'FLAKY-UNSPECCED' -and $alOut -match '2 alert\(s\)') "the sweep prints the alert rows and counts them: $alOut"
+    Check ($LASTEXITCODE -eq 1) 'an alert row fails the sweep'
+} finally { Remove-Item -Recurse -Force -LiteralPath $alDir -ErrorAction SilentlyContinue }
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

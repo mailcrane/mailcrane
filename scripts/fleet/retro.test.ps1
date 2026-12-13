@@ -75,6 +75,29 @@ $quoted = "$t   test       FAILED: x`n$t assert!(line.contains(`"XTASK FAILED: d
 Check ((@(Get-LogCauses $quoted) -join ',') -eq 'Rust test failure') "XTASK FAILED inside other text is not the marker line (got $(@(Get-LogCauses $quoted) -join ','))"
 Check (@(Get-LogCauses "$t Summary`n$t   fmt        passed`n").Count -eq 0) 'a log with nothing failed gives no cause'
 
+# #2012: the maintainer-ping count (dev_notify_human tool calls inside the window, in transcripts) and the
+# memory-kill count (heavy job records that ended killed inside the window).
+$rtDir = Join-Path ([IO.Path]::GetTempPath()) "retro-test-$PID"
+$null = New-Item -ItemType Directory -Force (Join-Path $rtDir 'proj')
+try {
+    $from = [datetime]::Parse('2026-12-12T10:00:00Z').ToUniversalTime(); $to = [datetime]::Parse('2026-12-12T12:00:00Z').ToUniversalTime()
+    $tool = '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__synapse__dev_notify_human","input":{}}]},"timestamp":"%T%"}'
+    $lines = @(
+        $tool.Replace('%T%', '2026-12-12T11:00:00.000Z'), $tool.Replace('%T%', '2026-12-12T09:00:00.000Z'),
+        $tool.Replace('%T%', '2026-12-12T11:30:00.000Z'),
+        '{"type":"user","message":{"content":"call dev_notify_human please"},"timestamp":"2026-12-12T11:10:00.000Z"}')
+    Set-Content -LiteralPath (Join-Path $rtDir 'proj\a.jsonl') -Value $lines -Encoding utf8
+    Check ((Get-NotifyPingCount @((Join-Path $rtDir 'proj')) $from $to) -eq 2) 'two notify calls in the window count; one before it and a mention in text do not'
+    Check ((Get-NotifyPingCount @((Join-Path $rtDir 'missing')) $from $to) -eq 0) 'a missing transcript folder counts nothing'
+    $lock = Join-Path $rtDir 'heavy.lock'
+    $rec = { param($exit, $ended) (@{ exit = $exit; endedTicks = $ended } | ConvertTo-Json -Compress) }
+    Set-Content -LiteralPath "$lock.job-1.json" -Value (& $rec 'killed' $from.AddMinutes(30).Ticks)
+    Set-Content -LiteralPath "$lock.job-2.json" -Value (& $rec 'killed' $from.AddHours(-3).Ticks)
+    Set-Content -LiteralPath "$lock.job-3.json" -Value (& $rec '0' $from.AddMinutes(40).Ticks)
+    Set-Content -LiteralPath "$lock.job-4.json" -Value '{"exit":"killed"}'
+    Check ((Get-MemoryKillCount $lock $from $to) -eq 1) 'one job killed inside the window counts; one outside, a finished one and an unfinished record do not'
+} finally { Remove-Item -Recurse -Force -LiteralPath $rtDir -ErrorAction SilentlyContinue }
+
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0

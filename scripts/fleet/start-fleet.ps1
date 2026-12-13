@@ -83,6 +83,8 @@ param(
     # Restart one running seat (#723): close its window and open it again. Needs -Confirm.
     [string] $Restart,
     [switch] $Confirm,
+    # Start even when under 4 GB of memory is free (#2013).
+    [switch] $Force,
     # With -Restart: bring back a seat that isn't running, with no prompts (#984). See the example above.
     [switch] $Unattended,
     # With -Restart -Unattended: a seat that is running but doesn't answer (#1821). See the example above.
@@ -602,6 +604,24 @@ function Get-SeatMcpConfig([string] $Seat, [string] $ProjectMcp) {
     return ConvertTo-Json -InputObject ([ordered]@{ mcpServers = [ordered]@{ synapse = $copy } }) -Depth 10
 }
 
+# Memory gate (#2013): a seat started with under 4 GB of memory free is killed by the low-memory guard (QA's
+# tunnel and the lead's watchers went down 4 times on 11 Dec). Returns the refusal text, or $null when the
+# start may go ahead: -Force, or no reading. The free memory in MB is -FreeMB, or (tests) the number in
+# MAILCRANE_START_FREE_MB, or what the OS reports.
+$MinStartFreeMB = 4096
+function Get-MemoryRefusal([double] $FreeMB = -1, [bool] $ForceStart = $false) {
+    if ($ForceStart) { return $null }
+    if ($FreeMB -lt 0 -and $env:MAILCRANE_START_FREE_MB) { $FreeMB = [double]$env:MAILCRANE_START_FREE_MB }
+    if ($FreeMB -lt 0) {
+        # Available memory (free plus the standby cache Windows reclaims at once, as heavy.ps1 counts it, #763);
+        # a reading of 0 or none is unknown, never a refusal (#1636).
+        try { $FreeMB = [double](Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes } catch { return $null }
+        if ($FreeMB -le 0) { return $null }
+    }
+    if ($FreeMB -ge $MinStartFreeMB) { return $null }
+    return ('only {0:n0} MB of memory free, under {1:n0} MB: a seat started now is likely to be killed. Free memory (stop idle Gradle daemons, close apps) or add -Force.' -f $FreeMB, $MinStartFreeMB)
+}
+
 if ($env:START_FLEET_LIB -eq '1') { return }
 
 # --- Checks ------------------------------------------------------------------
@@ -622,6 +642,10 @@ if ($Seats.Count -eq 0) { Stop-Fleet "no seats given. Seats: $($roles.Keys -join
 foreach ($s in $Seats) {
     if (-not $roles.ContainsKey($s)) { Stop-Fleet "unknown seat '$s'. Seats: $($roles.Keys -join ', ')." }
 }
+
+# Not for -Restart: bringing a dead seat back must work when memory is short (it can't pass -Force unattended).
+$memoryRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
+if ($memoryRefusal) { Stop-Fleet $memoryRefusal }
 
 $wiring = @('.mcp.json', '.synapse\config.json', '.claude\settings.local.json')
 foreach ($f in $wiring) {
@@ -936,6 +960,9 @@ foreach ($try in 1, 2) {
 
 try {
 foreach ($seat in $Seats) {
+    # Memory again before each seat, not once for the whole start: each seat costs about 0.6 GB (#2013).
+    $seatRefusal = if ($Restart) { $null } else { Get-MemoryRefusal -1 $Force.IsPresent }
+    if ($seatRefusal) { Stop-Fleet "before mailbot.${seat}: $seatRefusal" }
     $dir = if ($seat -eq 'lead') { $root } else { Initialize-Worktree $seat }
     $target = Join-Path $root ".worktrees\target-$seat"
     # Per seat, every start (#1098 B; #984 for the synapse pre-approval): the maintainer's own settings

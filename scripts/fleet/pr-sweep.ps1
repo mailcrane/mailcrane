@@ -190,6 +190,8 @@ param(
     [string] $SeatStatusFile = '',
     # Skip the schedule kick (schedule-kick.ps1, #1166). It's skipped anyway with -Json, -Out json, -Report and in CI.
     [switch] $NoBoardSync,
+    # Skip the live reads for the ALERTS rows (#2012): the nightly, the flaky issues and QA's tunnel.
+    [switch] $NoAlerts,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'review', 'qa'),
     [string] $ProcessFile,
     [string] $SeatStateFile
@@ -220,6 +222,8 @@ query($o: String!, $n: String!, $sq: String!) {
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path changeType } }
         mergeQueueEntry { state position }
+        # Unresolved threads' newest comment, for FINDINGS-STALE (#2012).
+        reviewThreads(first: 50) { nodes { isResolved comments(last: 10) { nodes { createdAt body } } } }
         timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT]) {
           nodes {
             __typename
@@ -1057,6 +1061,7 @@ function Get-MigrationClashes($Data) {
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'board-route.ps1')
+. (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012)
 
 if ($env:PR_SWEEP_LIB) { return }
 
@@ -1179,6 +1184,69 @@ $gaps = if ($NoBoard) { @() } else { Get-BoardGaps $data }
 $decisions = Get-DecisionRows $data $Now.ToUniversalTime()
 $clashes = Get-MigrationClashes $data
 $stale = @($decisions | Where-Object { $_.Flag })
+
+# The #2012 rows. A fixture (-Json) supplies its own inputs in `alertInputs` (nightlyRuns, nightlyFailedJobs,
+# openIssues, tunnel); a table sweep on this machine reads them live. Anything else gets no such row. A failed
+# read is an "unknown" row, never an error.
+$alerts = @()
+$alertNow = $Now.ToUniversalTime()
+$alertIn = if ($Json) { $data.alertInputs } else { $null }
+if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)) {
+    $nightlyRuns = $null; $nightlyJobs = $null; $openIssues = $null; $tunnel = $null; $flakyTruncated = $false
+    if ($alertIn) {
+        if ($alertIn.PSObject.Properties['nightlyRuns']) { $nightlyRuns = @($alertIn.nightlyRuns) }
+        if ($alertIn.PSObject.Properties['nightlyFailedJobs']) { $nightlyJobs = @($alertIn.nightlyFailedJobs) }
+        if ($alertIn.PSObject.Properties['openIssues']) { $openIssues = @($alertIn.openIssues) }
+        if ($alertIn.tunnel) { $tunnel = @{ Down = [bool]$alertIn.tunnel.down; Since = $(if ($alertIn.tunnel.since) { [datetime]$alertIn.tunnel.since } else { $null }) } }
+    } else {
+        # Each read has its own try: one failing never wipes another's result. gh reads go through Invoke-Gh
+        # (stdout and exit code only); emu.ps1 runs under 'Continue', since a stderr line is an error in 5.1.
+        try {
+            $nr = Invoke-Gh @('run', 'list', '--repo', $Repo, '--workflow', 'nightly.yml', '--event', 'schedule', '--limit', '5', '--json', 'databaseId,status,conclusion,url,createdAt')
+            if ($null -ne $nr) { $nightlyRuns = ConvertFrom-JsonList $nr }
+            $latest = @($nightlyRuns | Where-Object { $_ -and "$($_.status)" -eq 'completed' } | Sort-Object { [datetime]$_.createdAt } -Descending | Select-Object -First 1)
+            if ($latest.Count -gt 0 -and "$($latest[0].conclusion)" -in 'failure', 'timed_out', 'startup_failure', 'cancelled') {
+                try {
+                    $jr = Invoke-Gh @('run', 'view', "$($latest[0].databaseId)", '--repo', $Repo, '--json', 'jobs')
+                    if ($jr) { $nightlyJobs = @(($jr | ConvertFrom-Json).jobs | Where-Object { "$($_.conclusion)" -eq 'failure' } | ForEach-Object { "$($_.name)" }) }
+                } catch { $nightlyJobs = $null }
+            }
+        } catch { Write-Warning "pr-sweep: nightly read failed: $($_.Exception.Message)"; $nightlyRuns = $null }
+        # Flaky candidates by search (a plain list is newest-first and cut at its limit, and the repo has more
+        # open issues than that): two title searches and the label, merged. A search at its limit is flagged.
+        try {
+            $found = @{}
+            $flakyTruncated = $false
+            $flakyReads = @(@('--search', 'flaky in:title'), @('--search', 'flake in:title'), @('--label', 'flaky'))
+            $flakyOk = $true
+            foreach ($q in $flakyReads) {
+                $ir = Invoke-Gh (@('issue', 'list', '--repo', $Repo, '--state', 'open', '--limit', '200', '--json', 'number,title,labels,createdAt') + $q)
+                if ($null -eq $ir) { $flakyOk = $false; break }
+                $list = @(ConvertFrom-JsonList $ir)
+                if ($list.Count -ge 200) { $flakyTruncated = $true }
+                foreach ($i in $list) { if ($i) { $found[[int]$i.number] = $i } }
+            }
+            if ($flakyOk) { $openIssues = @($found.Values) }
+        } catch { Write-Warning "pr-sweep: flaky issue read failed: $($_.Exception.Message)"; $openIssues = $null }
+        # QA's tunnel: only once emu.ps1 has a status command (#2011); exit 0 is up. How long it has been down
+        # is remembered between sweeps, next to the heavy lock.
+        try {
+            $emu = Join-Path $PSScriptRoot 'emu.ps1'
+            if (Test-EmuHasStatus $emu) {
+                $ErrorActionPreference = 'Continue'
+                $null = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $emu status 2>$null
+                $isDown = $LASTEXITCODE -ne 0
+                $ErrorActionPreference = 'Stop'
+                $tunnelSince = Update-TunnelState (Join-Path $env:LOCALAPPDATA 'mailcrane\pr-sweep-tunnel.json') $isDown $alertNow
+                $tunnel = @{ Down = $isDown; Since = $tunnelSince }
+            }
+        } catch { $ErrorActionPreference = 'Stop'; Write-Warning "pr-sweep: tunnel check failed: $($_.Exception.Message)"; $tunnel = $null }
+    }
+    $alerts += @(Get-NightlyRows $nightlyRuns $nightlyJobs)
+    $alerts += @(Get-FlakyRows $openIssues $alertNow $NotNow $flakyTruncated)
+    $alerts += @(Get-TunnelRows $rows $tunnel $alertNow)
+}
+$alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
 
 if ($Report) {
     # UTF-8 out: the arrows and marks would reach gh garbled in the console's code page.
@@ -1345,6 +1413,7 @@ if ($Out -eq 'json') {
         seatsOffline = @($offline)
         staleSeatTasks = @($staleTasks)
         migrationClashes = @($clashes)
+        alerts = @($alerts)
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
 }
@@ -1352,6 +1421,10 @@ if ($Out -eq 'json') {
 $rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle, Flags | Out-String -Width 220 | Write-Output
 if ($issues.Count -gt 0) {
     $issues | Format-Table -AutoSize Issue, Flag, Detail | Out-String -Width 220 | Write-Output
+}
+if ($alerts.Count -gt 0) {
+    Write-Output 'ALERTS (#2012; each row says what to do):'
+    $alerts | Format-Table -AutoSize -Wrap Flag, Ref, Detail | Out-String -Width 240 | Write-Output
 }
 if ($clashes.Count -gt 0) {
     Write-Output 'MIGRATION CLASH (store migrations apply in order; rule 126):'
@@ -1478,6 +1551,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0
