@@ -147,6 +147,7 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
     $repo = $Data.data.repository
     $want = [ordered]@{}
     $fromPr = @{}
+    $partOf = @{}   # numbers an open fleet PR names with Part of / Refs: it has a PR, so it isn't stuck
     foreach ($pr in $repo.pullRequests.nodes) {
         $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
         if ($labels -notcontains 'fleet') { continue }
@@ -155,6 +156,7 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
         # String keys: an ordered dictionary takes an integer index as a position.
         $want["$($pr.number)"] = @{ Number = [int]$pr.number; NodeId = $pr.id; Status = $status; Seat = $seat.Seat
             Why = "PR: $status; seat: $($seat.Note)" }
+        foreach ($m in [regex]::Matches("$($pr.body)", '(?im)\b(?:part of|refs?|related to)\s+#(\d+)')) { $partOf[[int]$m.Groups[1].Value] = $true }
         foreach ($n in (Get-ClosedRefs "$($pr.body)")) {
             if (-not $fromPr.ContainsKey($n)) { $fromPr[$n] = @{ Status = $status; Seat = $seat.Seat; Pr = [int]$pr.number } }
         }
@@ -174,8 +176,8 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
             # Set by hand: left alone, until it has stood past $StaleBefore with no open PR (#1064, gap C). No
             # timestamp (an older read) never counts as stale.
             $at = $Current[$n].StatusAt
-            if ($null -eq $at -or $at -ge $StaleBefore) { continue }
-            $stuck = $true
+            if ($null -eq $at -or $at -ge $StaleBefore -or $partOf.ContainsKey($n)) { continue }
+            $stuck = $true   # its Seat is kept: the old owner stays visible until someone sets it
         }
         if ($labels -contains 'agent-ready') {
             $want["$n"] = @{ Number = $n; NodeId = $issue.id; Status = 'Ready'; Seat = $null; Unstick = $stuck
@@ -441,11 +443,19 @@ $newItem = @{}   # "board/number" -> item id of an item added this run
 $setFailed = @{} # numbers with a field that couldn't be set: their old board's item isn't deleted
 $errors = 0
 $writes = 0
+# A stuck item's whole plan waits for -Unstick (its add and delete too, so a move can't drop its Status).
+$gatedNumbers = @{}
+foreach ($a in $plan) { if ($a.Gated) { $gatedNumbers[[int]$a.Number] = $true } }
+$held = 0
 foreach ($a in $plan) {
     $board = $meta[$a.Board]
     $text = switch ($a.Kind) { 'add' { "add to the $($a.Board) board" } 'delete' { "remove from the $($a.Board) board" } default { "$($a.Field) $($a.Value) on the $($a.Board) board" } }
     Write-Output "board-sync: #$($a.Number) -> $text ($($a.Why))"
-    if ($a.Gated -and -not $Unstick) { Write-Output "board-sync: #$($a.Number) not written: un-sticking is opt-in (-Unstick, #1064)."; continue }
+    if ($gatedNumbers.ContainsKey([int]$a.Number) -and -not $Unstick) {
+        $held++
+        if ($a.Gated) { Write-Output "board-sync: #$($a.Number) not written: un-sticking is opt-in (-Unstick, #1064)." }
+        continue
+    }
     if ($DryRun) { continue }
     if ($writes -ge $MaxWrites) {
         Write-Output "board-sync: $MaxWrites writes this run (rule 128): the rest waits for the next run."
@@ -479,7 +489,8 @@ foreach ($a in $plan) {
         }
     }
 }
-if ($DryRun) { Write-Output "board-sync: $($plan.Count) change(s) planned (dry run: none written)." }
-else { Write-Output "board-sync: $writes written$(if ($plan.Count -gt $writes) { ", up to $($plan.Count - $writes) left for the next run" })." }
+$todo = $plan.Count - $held
+if ($DryRun) { Write-Output "board-sync: $todo change(s) planned (dry run: none written)$(if ($held) { "; $held held for -Unstick" })." }
+else { Write-Output "board-sync: $writes written$(if ($todo -gt $writes) { ", up to $($todo - $writes) left for the next run" })." }
 if ($errors -gt 0) { exit 1 }
 exit 0
