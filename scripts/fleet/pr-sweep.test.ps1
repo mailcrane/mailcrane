@@ -1184,6 +1184,185 @@ try {
     Check ($LASTEXITCODE -eq 1) 'an alert row fails the sweep'
 } finally { Remove-Item -Recurse -Force -LiteralPath $alDir -ErrorAction SilentlyContinue }
 
+
+# #1979: the sweep's issue list is flat. Nothing flagged: 0 issues, exit 0, `issues` is []; two
+# ISSUE-OPEN-AFTER-MERGE rows and a SPECCED-UNLABELLED row count as 3, in the json and the table.
+$isDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-issues-$PID"
+New-Item -ItemType Directory -Force $isDir | Out-Null
+$savedFleet = $env:MERGE_FLEET_ACCOUNT
+try {
+    $isScript = Join-Path $PSScriptRoot 'pr-sweep.ps1'
+    $cleanFix = Join-Path $isDir 'clean.json'
+    Set-Content -LiteralPath $cleanFix -Encoding utf8 -Value '{"data":{"repository":{"pullRequests":{"nodes":[]}}}}'
+    $cleanOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $isScript -Json $cleanFix -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($LASTEXITCODE -eq 0 -and $cleanOut -match '; 0 issue\(s\) flagged;') "a clean sweep flags 0 issues and exits 0 (exit $LASTEXITCODE): $cleanOut"
+    $cleanJson = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $isScript -Json $cleanFix -Out json -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($cleanJson -match '"issues":\s*\[\s*\]' -and $cleanJson -notmatch '"issues":\s*\[\s*\[') "-Out json gives issues: [] for a clean sweep: $cleanJson"
+
+    $env:MERGE_FLEET_ACCOUNT = 'fleet-account'
+    $rowsFix = Join-Path $isDir 'rows.json'
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = @() }
+                mergedPrs = @{ nodes = @(
+                        @{ number = 901; baseRefName = 'website'; body = 'Closes #801'; mergedAt = '2026-12-12T10:00:00Z' },
+                        @{ number = 902; baseRefName = 'website'; body = 'Closes #802'; mergedAt = '2026-12-12T10:00:00Z' }) }
+                closedIssues = @{ nodes = @() } }
+            openIssues = @{ nodes = @(@{ number = 803; labels = @{ nodes = @() }
+                        comments = @{ nodes = @(@{ createdAt = '2026-12-12T06:00:00Z'; author = @{ login = 'fleet-account' }; body = "**mailbot.spec:**`n`n<!-- mailcrane:spec -->`n`nGoal" }) } }) } }
+        issueStates = @{ '801' = 'OPEN'; '802' = 'OPEN' } } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $rowsFix -Encoding utf8
+    $rowsOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $isScript -Json $rowsFix -NoBoard -NoBus -NoHeavy -NoMemory -Now '2026-12-12T12:00:00Z' 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($rowsOut -match '; 3 issue\(s\) flagged;' -and $LASTEXITCODE -eq 1) "2 ISSUE-OPEN-AFTER-MERGE and 1 SPECCED-UNLABELLED count 3 and exit 1: $rowsOut"
+    Check (@([regex]::Matches($rowsOut, '(?m)^\s*80[123]\s+(ISSUE-OPEN-AFTER-MERGE|SPECCED-UNLABELLED)')).Count -eq 3) "the table prints one line per issue row: $rowsOut"
+    $rowsJson = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $isScript -Json $rowsFix -Out json -NoBoard -NoBus -NoHeavy -NoMemory -Now '2026-12-12T12:00:00Z' 2>&1 | ForEach-Object { "$_" }) -join "`n" | ConvertFrom-Json
+    $jr = @($rowsJson.issues)
+    Check ($jr.Count -eq 3 -and @($jr | Where-Object { $_.Issue -and $_.Flag -and $_.Detail }).Count -eq 3) "-Out json issues holds 3 flat objects with Issue, Flag and Detail (got $($jr.Count))"
+} finally {
+    if ($savedFleet) { $env:MERGE_FLEET_ACCOUNT = $savedFleet } else { Remove-Item Env:\MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
+    Remove-Item -Recurse -Force -LiteralPath $isDir -ErrorAction SilentlyContinue
+}
+# Get-IssueRows with 0, 1 and 2 rows: always a flat list, however the caller counts it.
+$noIssue = Get-IssueRows @{ data = @{ repository = @{ mergedPrs = @{ nodes = @() }; closedIssues = @{ nodes = @() } } } } $now { param($n) 'OPEN' }
+Check (@($noIssue).Count -eq 0) '#1979: Get-IssueRows gives no rows for no PRs'
+foreach ($want in 1, 2) {
+    $mp = @(1..$want | ForEach-Object { @{ number = 900 + $_; baseRefName = 'website'; body = "Closes #$(800 + $_)" } })
+    $got = Get-IssueRows @{ data = @{ repository = @{ mergedPrs = @{ nodes = $mp }; closedIssues = @{ nodes = @() } } } } $now { param($n) 'OPEN' }
+    Check (@($got).Count -eq $want -and "$($got[0].Flag)" -eq 'ISSUE-OPEN-AFTER-MERGE') "#1979: Get-IssueRows gives $want flat row(s) (got $(@($got).Count))"
+}
+
+# The flaky-issue read (#2061): "[]" is an empty answer, a nested list from ConvertFrom-JsonList doesn't fail it,
+# and a failed gh call is the only unknown.
+$flakyReads = @(@('--search', 'flaky in:title'), @('--label', 'flaky'))
+$readNone = Read-FlakyIssueCandidates { param($a) '[]' } 'o/n' $flakyReads
+Check ($null -ne $readNone -and @($readNone.Issues).Count -eq 0 -and -not $readNone.Truncated) 'the flaky issue read treats [] as no issues, not a failure'
+$readTwo = Read-FlakyIssueCandidates { param($a) '[{"number":5,"title":"flaky a","labels":[],"createdAt":"2026-12-12T08:00:00Z"},{"number":6,"title":"flake b","labels":[],"createdAt":"2026-12-12T08:00:00Z"}]' } 'o/n' $flakyReads
+Check ($null -ne $readTwo -and @($readTwo.Issues).Count -eq 2) 'the flaky issue read merges the same issues from several searches by number'
+Check ($null -eq (Read-FlakyIssueCandidates { param($a) $null } 'o/n' $flakyReads)) 'the flaky issue read is $null when gh failed'
+$readOne = Read-FlakyIssueCandidates { param($a) '[{"number":5,"title":"flaky a","labels":[],"createdAt":"2026-12-12T08:00:00Z"}]' } 'o/n' @(, @('--label', 'flaky'))
+Check ($null -ne $readOne -and @($readOne.Issues).Count -eq 1) 'the flaky issue read handles a single issue'
+
+# FLAKY rows (#1951): fixtures shaped like the runs listing, the jobs lists and the logs of the Actions API.
+$esc = [char]27
+$flNow = [datetime]::Parse('2026-12-12T12:00:00Z').ToUniversalTime()
+function New-FlRun([int64] $Id, [string] $Conclusion, [string] $Event, [string] $Sha, [string] $Created, [int] $Attempt = 1, [string] $Branch = 'feature', $Pr = $null) {
+    @{ id = $Id; run_attempt = $Attempt; conclusion = $Conclusion; event = $Event; head_sha = $Sha; head_branch = $Branch; created_at = $Created
+        pull_requests = @(if ($Pr) { @{ number = $Pr } }) }
+}
+function New-FlJob([int64] $Id, [string] $Name = 'test', [string] $Step = 'Run cargo xtask ci --strict --only test', [string] $Conclusion = 'failure') {
+    @{ id = $Id; name = $Name; conclusion = $Conclusion; steps = @(@{ number = 1; name = 'Set up job'; conclusion = 'success' }, @{ number = 2; name = $Step; conclusion = $Conclusion }) }
+}
+$nextestLine = "2026-12-12T10:01:02.1234567Z $esc[31m        FAIL$esc[0m [   0.123s] mailcrane-store sync::tests::flaky_one"
+$longName = 'x' * 500
+$flFix = @{
+    flakyRuns = @(
+        (New-FlRun 100 'success' 'pull_request' ('a' * 40) '2026-12-12T10:30:00Z' 2 'feature' 11),
+        (New-FlRun 200 'failure' 'merge_group' ('b' * 40) '2026-12-12T09:00:00Z' 1 'gh-readonly-queue/main/pr-77-abc123'),
+        (New-FlRun 201 'success' 'pull_request' ('c' * 40) '2026-12-12T09:30:00Z' 1 'feature' 77),
+        (New-FlRun 300 'failure' 'pull_request' ('d' * 40) '2026-12-12T08:00:00Z' 1 'fix' 12),
+        (New-FlRun 301 'success' 'pull_request' ('e' * 40) '2026-12-12T08:30:00Z' 1 'fix' 12),
+        (New-FlRun 400 'success' 'pull_request' ('f' * 40) '2026-12-12T07:00:00Z' 2 'feature' 13),
+        (New-FlRun 500 'cancelled' 'pull_request' ('1' * 40) '2026-12-12T06:00:00Z' 1 'feature' 14),
+        (New-FlRun 501 'success' 'pull_request' ('1' * 40) '2026-12-12T06:30:00Z' 1 'feature' 14),
+        (New-FlRun 600 'success' 'pull_request' ('2' * 40) '2026-12-12T05:30:00Z' 2 'feature' 15))
+    flakyJobs = @{
+        '100/1' = @((New-FlJob 1001))
+        '200/1' = @((New-FlJob 2001 'windows (1/2)'))
+        '300/1' = @((New-FlJob 3001))
+        '400/1' = @((New-FlJob 4001 'test' 'Install toolchain'), (New-FlJob 4002 'ci-ok' 'Every needed job passed'))
+        '500/1' = @((New-FlJob 5001 'test' 'Run cargo xtask ci --strict --only test' 'cancelled'))
+        '600/1' = @((New-FlJob 6001))
+    }
+    flakyLogs = @{ '1001' = "$nextestLine`n2026-12-12T10:01:03Z other output"; '2001' = '        TIMEOUT [  60.000s] mailcrane-sync idle::wakes_up'; '6001' = "        FAIL [   1.0s] crate $longName$esc[0m" }
+    flakyIssues = @{}
+    flakyParents = @{ ('b' * 40) = ('c' * 40) }
+}
+function Merge-Fl($Base, $Extra) { $h = $Base.Clone(); foreach ($k in $Extra.Keys) { $h[$k] = $Extra[$k] }; $h }
+function ConvertTo-FlFixture($Fix) { $Fix | ConvertTo-Json -Depth 12 | ConvertFrom-Json }
+function New-FlCounter($Io) {
+    $count = @{ n = 0 }
+    $wrapped = @{}
+    foreach ($k in $Io.Keys) { $inner = $Io[$k]; $wrapped[$k] = { $count.n++; & $inner @args }.GetNewClosure() }
+    return @{ Io = $wrapped; Count = $count }
+}
+$flState = Read-FlakyState ''
+$flRes = Get-FlakeTestRows (New-FlakyFixtureIo (ConvertTo-FlFixture $flFix)) $flState $flNow
+$flRows = @($flRes.Rows)
+Check ($flRows.Count -eq 3) "FLAKY: a re-run pass, a merge-queue fail then pass and a long name give 3 rows; a fix by a new push, a cancel and an Install toolchain failure give none (got $($flRows.Count): $(($flRows | ForEach-Object { $_.text }) -join ' | '))"
+$r1 = @($flRows | Where-Object { $_.runId -eq 100 })
+Check ($r1.Count -eq 1 -and $r1[0].test -eq 'mailcrane-store sync::tests::flaky_one' -and $r1[0].job -eq 'test' -and $r1[0].attempt -eq 1 -and $r1[0].pr -eq 11 -and $null -eq $r1[0].issue) 'FLAKY: a re-run that passed after a failed attempt 1 names the nextest test, with no issue yet'
+Check ($r1[0].text -eq 'FLAKY test > Run cargo xtask ci --strict --only test: mailcrane-store sync::tests::flaky_one  PR #11  run 100 attempt 1  UNFILED') "FLAKY: the row text (got '$($r1[0].text)')"
+$r2 = @($flRows | Where-Object { $_.runId -eq 200 })
+Check ($r2.Count -eq 1 -and $r2[0].text -match '  \(merge queue\)$' -and $r2[0].pr -eq 77 -and $r2[0].test -eq 'mailcrane-sync idle::wakes_up' -and $r2[0].job -eq 'windows (1/2)') "FLAKY: a merge-group failure then a pass on the same PR head is a (merge queue) row for pr-77 (got '$($r2.text)')"
+$r3 = @($flRows | Where-Object { $_.runId -eq 600 })
+Check ($r3.Count -eq 1 -and $r3[0].test.Length -le 200 -and $r3[0].test -notmatch "[\x00-\x1f]" -and $r3[0].test.StartsWith('crate xxx')) "FLAKY: ANSI escapes are stripped and a 500-character name is capped at 200 (got length $($r3[0].test.Length))"
+Check ((@($flRows | ForEach-Object { $_.runId }) -join ',') -eq '100,200,600') "FLAKY: rows are newest first (got $(($flRows | ForEach-Object { $_.runId }) -join ','))"
+
+# The issue match: a member's open Flaky: issue files it; an outsider's, or a title that isn't Flaky:, doesn't; closed flags again.
+function FlIssueRows($Found) {
+    $f = ConvertTo-FlFixture (Merge-Fl $flFix @{ flakyIssues = @{ flaky_one = $Found } })
+    @((Get-FlakeTestRows (New-FlakyFixtureIo $f) (Read-FlakyState '') $flNow).Rows | Where-Object { $_.runId -eq 100 })[0]
+}
+$m = FlIssueRows @(@{ number = 50; title = 'Flaky: sync::tests::flaky_one fails on CI'; state = 'OPEN'; authorAssociation = 'MEMBER' })
+Check ($m.issue -eq 50 -and $m.issueState -eq 'open' -and -not $m.flagged -and $m.text -match 'filed #50$') 'FLAKY: an open Flaky: issue by a member files it, no flag'
+$m = FlIssueRows @(@{ number = 51; title = 'Flaky: sync::tests::flaky_one'; state = 'OPEN'; authorAssociation = 'NONE' })
+Check ($null -eq $m.issue -and $m.flagged -and $m.text -match 'UNFILED$') 'FLAKY: a Flaky: issue by an outside author is ignored'
+$m = FlIssueRows @(@{ number = 52; title = 'sync::tests::flaky_one is slow'; state = 'OPEN'; authorAssociation = 'OWNER' })
+Check ($null -eq $m.issue -and $m.flagged) 'FLAKY: an issue whose title does not start with Flaky: is ignored'
+$m = FlIssueRows @(@{ number = 53; title = 'flaky: flaky_one'; state = 'CLOSED'; authorAssociation = 'COLLABORATOR' })
+Check ($m.issue -eq 53 -and $m.issueState -eq 'closed' -and $m.flagged -and $m.text -match 'filed #53 \(closed: flaked again\)$') 'FLAKY: a closed match is flagged (flaked again)'
+$m = FlIssueRows @(@{ number = 53; title = 'flaky: flaky_one'; state = 'CLOSED'; authorAssociation = 'OWNER' }, @{ number = 54; title = 'Flaky: flaky_one again'; state = 'OPEN'; authorAssociation = 'OWNER' })
+Check ($m.issue -eq 54 -and -not $m.flagged) 'FLAKY: an open match wins over a closed one'
+
+# Names: one fixture line per log format.
+Check ((Get-FlakyTestNames $nextestLine)[0] -eq 'mailcrane-store sync::tests::flaky_one') 'FLAKY: the nextest FAIL line names <binary> <test>'
+Check ((Get-FlakyTestNames '        TIMEOUT [ 180.002s] a-bin b::c')[0] -eq 'a-bin b::c') 'FLAKY: the nextest TIMEOUT line names the test'
+Check ((Get-FlakyTestNames 'ComposeViewModelTest > sends the mail FAILED')[0] -eq 'ComposeViewModelTest > sends the mail') 'FLAKY: the Gradle FAILED line names class > test'
+Check ((Get-FlakyTestNames '::error title=Fleet script tests::failed: pr-sweep.test.ps1, merge.test.ps1')[1] -eq 'merge.test.ps1') 'FLAKY: the fleet ::error line names each failed script'
+Check ((Get-FlakyTestNames 'FAIL gh-call.test.ps1')[0] -eq 'gh-call.test.ps1') 'FLAKY: the fleet FAIL line names the script'
+Check ((Get-FlakyTestNames ((1..8 | ForEach-Object { "        FAIL [ 1.0s] b t$_" }) -join "`n")).Count -eq 5) 'FLAKY: at most 5 names per job'
+Check ((Get-FlakySearchName 'mailcrane-store sync::tests::foo[param]') -eq 'foo' -and (Get-FlakySearchName 'A > b c') -eq 'b c' -and (Get-FlakySearchName 'bin ns::gen::<T>') -eq 'gen') 'FLAKY: the search name is the last segment, parameters and generics cut'
+
+# The cache: a second sweep within the ttl makes no call; the cache file survives a round trip.
+$flFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-flaky-$PID.json"
+try {
+    $c1 = New-FlCounter (New-FlakyFixtureIo (ConvertTo-FlFixture $flFix))
+    $st1 = Read-FlakyState $flFile
+    $first = @((Get-FlakeTestRows $c1.Io $st1 $flNow).Rows)
+    Save-FlakyState $flFile $st1
+    $c2 = New-FlCounter (New-FlakyFixtureIo (ConvertTo-FlFixture $flFix))
+    $second = @((Get-FlakeTestRows $c2.Io (Read-FlakyState $flFile) $flNow.AddMinutes(5)).Rows)
+    Check ($c1.Count.n -gt 0 -and $c2.Count.n -eq 0 -and $second.Count -eq $first.Count) "FLAKY: a second sweep within the ttl makes no call (first $($c1.Count.n), second $($c2.Count.n))"
+    $c3 = New-FlCounter (New-FlakyFixtureIo (ConvertTo-FlFixture $flFix))
+    $null = Get-FlakeTestRows $c3.Io (Read-FlakyState $flFile) $flNow.AddMinutes(11)
+    Check ($c3.Count.n -ge 1) 'FLAKY: after the listing ttl the listing is read again'
+    Set-Content -LiteralPath $flFile -Value 'not json {'
+    Check ((Read-FlakyState $flFile).jobs.Count -eq 0) 'FLAKY: a bad cache file is discarded'
+} finally { Remove-Item -Force -LiteralPath $flFile -ErrorAction SilentlyContinue }
+$cNone = Get-FlakeTestRows @{ Runs = { $null }; PrHead = { $null } } (Read-FlakyState '') $flNow
+Check ($cNone.Rows.Count -eq 0 -and $cNone.Notes[0] -match 'could not be read') 'FLAKY: an unreadable run list is a note, never an error'
+
+# End to end through the script: a table row and exit 1 for UNFILED, the json `flaky` array, and a filed one
+# alone doesn't flag.
+$flDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-flaky-e2e-$PID"
+New-Item -ItemType Directory -Force $flDir | Out-Null
+try {
+    $e2e = ConvertTo-FlFixture (Merge-Fl $flFix @{ data = @{ repository = @{ pullRequests = @{ nodes = @() } } } })
+    $e2eFile = Join-Path $flDir 'prs.json'
+    $e2e | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $e2eFile -Encoding utf8
+    $flScript = Join-Path $PSScriptRoot 'pr-sweep.ps1'
+    $flOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $flScript -Json $e2eFile -Now '2026-12-12T12:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($flOut -match 'FLAKY test > Run cargo xtask ci --strict --only test: mailcrane-store sync::tests::flaky_one  PR #11  run 100 attempt 1  UNFILED' -and $flOut -match '3 flaky test\(s\) to file' -and $LASTEXITCODE -eq 1) "the sweep prints the FLAKY rows, counts them and exits 1: $flOut"
+    $flJson = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $flScript -Json $e2eFile -Out json -Now '2026-12-12T12:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n" | ConvertFrom-Json
+    $fj = @($flJson.flaky)
+    Check ($fj.Count -eq 3 -and $fj[0].runId -eq 100 -and $fj[0].test -and $fj[0].job -and $fj[0].step -and $fj[0].headSha -and $fj[0].event -eq 'pull_request' -and $fj[0].PSObject.Properties['issue'] -and $fj[0].PSObject.Properties['issueState']) "-Out json has the flaky array with its fields (got $($fj.Count))"
+    # Every flake filed: no flag.
+    $filedFix = ConvertTo-FlFixture (Merge-Fl $flFix @{ data = @{ repository = @{ pullRequests = @{ nodes = @() } } }
+            flakyIssues = @{ flaky_one = @(@{ number = 50; title = 'Flaky: flaky_one'; state = 'OPEN'; authorAssociation = 'MEMBER' }); wakes_up = @(@{ number = 51; title = 'Flaky: wakes_up'; state = 'OPEN'; authorAssociation = 'OWNER' })
+                ("x" * 194) = @(@{ number = 52; title = 'Flaky: ' + ('x' * 200); state = 'OPEN'; authorAssociation = 'OWNER' }) } })
+    $filedFile = Join-Path $flDir 'filed.json'
+    $filedFix | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $filedFile -Encoding utf8
+    $filedOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $flScript -Json $filedFile -Now '2026-12-12T12:00:00Z' -NoBoard -NoBus -NoHeavy -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($filedOut -match 'filed #50' -and $filedOut -match '0 flaky test\(s\) to file' -and $LASTEXITCODE -eq 0) "open filed flakes alone don't flag the sweep (exit $LASTEXITCODE): $filedOut"
+} finally { Remove-Item -Recurse -Force -LiteralPath $flDir -ErrorAction SilentlyContinue }
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

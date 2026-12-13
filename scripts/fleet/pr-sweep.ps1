@@ -194,7 +194,9 @@ param(
     [switch] $NoAlerts,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'review', 'qa'),
     [string] $ProcessFile,
-    [string] $SeatStateFile
+    [string] $SeatStateFile,
+    # For the tests: the FLAKY step's cache file (#1951); a table sweep otherwise keeps it in .worktrees.
+    [string] $FlakyStateFile
 )
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:PR_SWEEP_GH) { $env:PR_SWEEP_GH } else { 'gh' }
@@ -1061,6 +1063,7 @@ function Get-MigrationClashes($Data) {
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'board-route.ps1')
+. (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
 . (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012)
 
 if ($env:PR_SWEEP_LIB) { return }
@@ -1149,7 +1152,11 @@ $stateOf = if ($Json) {
     }
 }
 $fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
-$issues = @(Get-IssueRows $data $Now.ToUniversalTime() $stateOf) + @(Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin)
+# Plain assignment: Get-IssueRows ends with `return , $rows`, so @(Get-IssueRows ...) would wrap the whole array
+# as one element (an empty list counted as one issue, #1979). Get-LifecycleRows emits its rows plainly.
+$issueRows = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
+$lifecycleRows = Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin
+$issues = @(@($issueRows) + @($lifecycleRows) | Where-Object { $_ })
 # Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
 # a child scope: dot-sourcing it here would run its param() block in this scope and reset same-named
 # variables ($Now, $ProcessFile) to its defaults. It also gives the seats that are running (#1234), so a
@@ -1218,15 +1225,9 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
             $found = @{}
             $flakyTruncated = $false
             $flakyReads = @(@('--search', 'flaky in:title'), @('--search', 'flake in:title'), @('--label', 'flaky'))
-            $flakyOk = $true
-            foreach ($q in $flakyReads) {
-                $ir = Invoke-Gh (@('issue', 'list', '--repo', $Repo, '--state', 'open', '--limit', '200', '--json', 'number,title,labels,createdAt') + $q)
-                if ($null -eq $ir) { $flakyOk = $false; break }
-                $list = @(ConvertFrom-JsonList $ir)
-                if ($list.Count -ge 200) { $flakyTruncated = $true }
-                foreach ($i in $list) { if ($i) { $found[[int]$i.number] = $i } }
-            }
-            if ($flakyOk) { $openIssues = @($found.Values) }
+            $flakyGh = { param($ghArgs) Invoke-Gh $ghArgs }
+            $flakyRead = Read-FlakyIssueCandidates $flakyGh $Repo $flakyReads
+            if ($flakyRead) { $openIssues = @($flakyRead.Issues); $flakyTruncated = $flakyRead.Truncated }
         } catch { Write-Warning "pr-sweep: flaky issue read failed: $($_.Exception.Message)"; $openIssues = $null }
         # QA's tunnel: only once emu.ps1 has a status command (#2011); exit 0 is up. How long it has been down
         # is remembered between sweeps, next to the heavy lock.
@@ -1247,6 +1248,39 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
     $alerts += @(Get-TunnelRows $rows $tunnel $alertNow)
 }
 $alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
+
+# FLAKY rows (#1951): a failed test that passed on a re-run of the same head. A fixture supplies flakyRuns,
+# flakyJobs, flakyLogs, flakyIssues and flakyParents and makes no call; a table sweep on this machine reads
+# them live (one listing, cached 10 minutes in .worktrees\pr-sweep-flaky.json). Skipped under 500 API calls left.
+$flaky = @()
+$flakyNotes = @()
+$flakyFixture = [bool]($Json -and $data.PSObject.Properties['flakyRuns'])
+$flakyLive = (-not $NoAlerts -and -not $Report -and -not $Json -and -not $env:PR_SWEEP_GH -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS)
+if ($flakyFixture -or $flakyLive) {
+    try {
+        $flakyIo = $null
+        if ($flakyFixture) { $flakyIo = New-FlakyFixtureIo $data }
+        else {
+            $remaining = Invoke-Gh @('api', 'rate_limit', '--jq', '.resources.core.remaining')
+            if ($remaining -and [int]$remaining -lt $FlakyMinRateRemaining) { $flakyNotes += "flaky: skipped, only $remaining GitHub API calls left." }
+            else { $flakyIo = New-FlakyLiveIo { param($ghArgs) Invoke-Gh $ghArgs } $Repo $Now }
+        }
+        if ($flakyIo) {
+            $flakyFile = if ($FlakyStateFile) { $FlakyStateFile } elseif ($flakyLive) {
+                $sf = Get-SeatStateFile "$(& git rev-parse --path-format=absolute --git-common-dir 2>$null)"
+                if ($sf) { Join-Path (Split-Path $sf -Parent) 'pr-sweep-flaky.json' } else { '' }
+            } else { '' }
+            $flakyState = Read-FlakyState $flakyFile
+            $flakyNow = $Now.ToUniversalTime()
+            $flakyRes = Get-FlakeTestRows $flakyIo $flakyState $flakyNow
+            Optimize-FlakyState $flakyState $flakyNow
+            Save-FlakyState $flakyFile $flakyState
+            $flaky = @($flakyRes.Rows)
+            $flakyNotes += @($flakyRes.Notes)
+        }
+    } catch { Write-Warning "pr-sweep: flaky check failed: $($_.Exception.Message)"; $flakyNotes += 'flaky: the check failed, see the warning.' }
+}
+$flakyFlagged = @($flaky | Where-Object { $_.flagged })
 
 if ($Report) {
     # UTF-8 out: the arrows and marks would reach gh garbled in the console's code page.
@@ -1414,6 +1448,8 @@ if ($Out -eq 'json') {
         staleSeatTasks = @($staleTasks)
         migrationClashes = @($clashes)
         alerts = @($alerts)
+        flaky = @($flaky | ForEach-Object { $_ | Select-Object test, job, step, pr, runId, attempt, event, headSha, issue, issueState })
+        flakyNotes = @($flakyNotes)
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
 }
@@ -1422,6 +1458,11 @@ $rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle,
 if ($issues.Count -gt 0) {
     $issues | Format-Table -AutoSize Issue, Flag, Detail | Out-String -Width 220 | Write-Output
 }
+if ($flaky.Count -gt 0) {
+    Write-Output 'FLAKY (#1951; a test failed and passed on a re-run of the same code; file a Flaky: issue for UNFILED):'
+    $flaky | ForEach-Object { Write-Output $_.text }
+}
+foreach ($n in $flakyNotes) { Write-Output "pr-sweep: $n" }
 if ($alerts.Count -gt 0) {
     Write-Output 'ALERTS (#2012; each row says what to do):'
     $alerts | Format-Table -AutoSize -Wrap Flag, Ref, Detail | Out-String -Width 240 | Write-Output
@@ -1558,6 +1599,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep; run schedule-kick.ps1 by hand to see why."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $kickFlag) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es); $($alerts.Count) alert(s); $($flakyFlagged.Count) flaky test(s) to file$(if ($kickFlag) { '; a schedule needs a look' })$(if ($memoryLow) { '; memory is low' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })$(if ($stalled.Count -gt 0) { "; $($stalled.Count) stalled wait(s)" })$(if ($stalledError) { '; the stalled-wait check failed' })."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $stalled.Count -gt 0 -or $stalledError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $alerts.Count -gt 0 -or $flakyFlagged.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0
