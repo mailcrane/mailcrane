@@ -24,7 +24,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use spki::AlgorithmIdentifierOwned;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ber::{self, BerError};
 use crate::cert::{parse_certificate, CertError, CertInfo, PublicKeyAlgorithm};
@@ -128,6 +128,42 @@ pub struct Pkcs12Contents {
     pub key: PrivateKeyMaterial,
 }
 
+/// The most KDF work one [`parse`] call does, in hash iterations (iteration count times output
+/// blocks, summed over the MAC, every PBE and PBKDF2 run and every password encoding tried).
+/// [`MAX_KDF_ITERATIONS`] caps each run; this caps their sum, so a file with many encrypted bags
+/// can't multiply it. Four runs at the per-run cap fit, which covers every exporter seen.
+pub const MAX_KDF_WORK: u64 = 4 * MAX_KDF_ITERATIONS as u64;
+
+/// What is left of [`MAX_KDF_WORK`] for one parse.
+struct Work(std::cell::Cell<u64>);
+
+impl Work {
+    fn new() -> Self {
+        Self(std::cell::Cell::new(MAX_KDF_WORK))
+    }
+
+    /// Takes `rounds` iterations for `len` output bytes of a hash with `hash_len`-byte output,
+    /// before the KDF runs. [`Pkcs12Error::OverLimit`] when the budget can't cover it.
+    fn charge(&self, rounds: u32, len: usize, hash_len: usize) -> Result<(), Pkcs12Error> {
+        let blocks =
+            u64::try_from(len.div_ceil(hash_len.max(1))).map_err(|_| Pkcs12Error::OverLimit)?;
+        let cost = u64::from(rounds).saturating_mul(blocks.max(1));
+        let left = self
+            .0
+            .get()
+            .checked_sub(cost)
+            .ok_or(Pkcs12Error::OverLimit)?;
+        self.0.set(left);
+        Ok(())
+    }
+}
+
+/// The password encoding being tried and the work budget, passed down the decryption path.
+struct Ctx<'a> {
+    pw: &'a Password,
+    work: &'a Work,
+}
+
 /// One password encoding to try: the PKCS #12 KDF takes a BMPString with a two-byte
 /// terminator (RFC 7292 Appendix B.1); PBES2 takes the UTF-8 bytes.
 struct Password {
@@ -168,13 +204,14 @@ pub fn parse(input: &[u8], password: &str) -> Result<Pkcs12Contents, Pkcs12Error
     }
     let auth_safe = octets(&pfx.auth_safe.content)?;
     let candidates = password_candidates(password);
+    let work = Work::new();
     let (passwords, mac_checked) = match &pfx.mac_data {
-        Some(mac) => (vec![verify_mac(mac, auth_safe, &candidates)?], true),
+        Some(mac) => (vec![verify_mac(mac, auth_safe, &candidates, &work)?], true),
         None => (candidates.iter().collect(), false),
     };
     let mut last = Pkcs12Error::WrongPassword;
     for pw in passwords {
-        match read_safes(auth_safe, pw) {
+        match read_safes(auth_safe, &Ctx { pw, work: &work }) {
             Ok(bags) => return assemble(bags),
             // With a verified MAC the password is right, so a decryption failure is corruption.
             Err(Pkcs12Error::WrongPassword) if mac_checked => return Err(Pkcs12Error::Malformed),
@@ -218,6 +255,7 @@ fn verify_mac<'p>(
     mac: &pkcs12::mac_data::MacData,
     data: &[u8],
     candidates: &'p [Password],
+    work: &Work,
 ) -> Result<&'p Password, Pkcs12Error> {
     let rounds = iterations(i64::from(mac.iterations))?;
     let salt = mac.mac_salt.as_bytes();
@@ -225,10 +263,16 @@ fn verify_mac<'p>(
     let algorithm = mac.mac.algorithm.oid;
     for pw in candidates {
         let ok = match algorithm {
-            ID_SHA1 => check_mac::<Hmac<Sha1>, Sha1>(64, pw, salt, rounds, data, expected),
-            ID_SHA256 => check_mac::<Hmac<Sha256>, Sha256>(64, pw, salt, rounds, data, expected),
-            ID_SHA384 => check_mac::<Hmac<Sha384>, Sha384>(128, pw, salt, rounds, data, expected),
-            ID_SHA512 => check_mac::<Hmac<Sha512>, Sha512>(128, pw, salt, rounds, data, expected),
+            ID_SHA1 => check_mac::<Hmac<Sha1>, Sha1>(64, pw, salt, rounds, data, expected, work),
+            ID_SHA256 => {
+                check_mac::<Hmac<Sha256>, Sha256>(64, pw, salt, rounds, data, expected, work)
+            }
+            ID_SHA384 => {
+                check_mac::<Hmac<Sha384>, Sha384>(128, pw, salt, rounds, data, expected, work)
+            }
+            ID_SHA512 => {
+                check_mac::<Hmac<Sha512>, Sha512>(128, pw, salt, rounds, data, expected, work)
+            }
             _ => return Err(Pkcs12Error::Malformed),
         }?;
         if ok {
@@ -245,7 +289,10 @@ fn check_mac<M: Mac + hmac::digest::KeyInit, D: Digest>(
     rounds: u32,
     data: &[u8],
     expected: &[u8],
+    work: &Work,
 ) -> Result<bool, Pkcs12Error> {
+    let out = <D as Digest>::output_size();
+    work.charge(rounds, out, out)?;
     let key = kdf::<D>(
         block,
         3,
@@ -269,16 +316,14 @@ fn kdf<D: Digest>(
     rounds: u32,
     len: usize,
 ) -> Zeroizing<Vec<u8>> {
-    let fill = |src: &[u8]| -> Vec<u8> {
-        if src.is_empty() {
-            return Vec::new();
-        }
-        let n = block * src.len().div_ceil(block);
-        src.iter().copied().cycle().take(n).collect()
-    };
+    // I = S || P, each repeated to a multiple of v bytes. Sized up front so no reallocation
+    // leaves a copy of the password behind; every buffer below is zeroised on drop.
+    let filled = |src: &[u8]| block * src.len().div_ceil(block);
+    let mut i = Zeroizing::new(Vec::with_capacity(filled(salt) + filled(password)));
+    for src in [salt, password] {
+        i.extend(src.iter().copied().cycle().take(filled(src)));
+    }
     let d = vec![id; block];
-    let mut i = Zeroizing::new(fill(salt));
-    i.extend_from_slice(&fill(password));
     let mut out = Zeroizing::new(Vec::with_capacity(len));
     while out.len() < len {
         let mut a = D::new().chain_update(&d).chain_update(&*i).finalize();
@@ -288,10 +333,12 @@ fn kdf<D: Digest>(
         let take = (len - out.len()).min(a.len());
         out.extend_from_slice(&a[..take]);
         if out.len() >= len {
+            a.as_mut_slice().zeroize();
             break;
         }
         // I_j = (I_j + B + 1) mod 2^(8v), B = A repeated to v bytes.
-        let b: Vec<u8> = a.iter().copied().cycle().take(block).collect();
+        let b = Zeroizing::new(a.iter().copied().cycle().take(block).collect::<Vec<u8>>());
+        a.as_mut_slice().zeroize();
         for chunk in i.chunks_mut(block) {
             let mut carry = 1u16;
             for (x, y) in chunk.iter_mut().rev().zip(b.iter().rev()) {
@@ -316,7 +363,7 @@ enum Bag {
     },
 }
 
-fn read_safes(auth_safe: &[u8], pw: &Password) -> Result<Vec<Bag>, Pkcs12Error> {
+fn read_safes(auth_safe: &[u8], ctx: &Ctx<'_>) -> Result<Vec<Bag>, Pkcs12Error> {
     let auth_safe = normalise(auth_safe)?;
     let infos = Vec::<ContentInfo>::from_der(&auth_safe).map_err(|_| Pkcs12Error::Malformed)?;
     if infos.len() > MAX_BAGS {
@@ -325,10 +372,10 @@ fn read_safes(auth_safe: &[u8], pw: &Password) -> Result<Vec<Bag>, Pkcs12Error> 
     let mut bags = Vec::new();
     for info in &infos {
         match info.content_type {
-            ID_DATA => read_bags(octets(&info.content)?, pw, 0, &mut bags)?,
+            ID_DATA => read_bags(octets(&info.content)?, ctx, 0, &mut bags)?,
             ID_ENCRYPTED_DATA => {
-                let plain = decrypt_encrypted_data(&info.content, pw)?;
-                read_bags(&plain, pw, 0, &mut bags)?;
+                let plain = decrypt_encrypted_data(&info.content, ctx)?;
+                read_bags(&plain, ctx, 0, &mut bags)?;
             }
             _ => return Err(Pkcs12Error::Malformed),
         }
@@ -338,7 +385,7 @@ fn read_safes(auth_safe: &[u8], pw: &Password) -> Result<Vec<Bag>, Pkcs12Error> 
 
 /// EncryptedData (RFC 5652 §8), read field by field so a constructed `[0]` encryptedContent
 /// (which some exporters write) still decrypts.
-fn decrypt_encrypted_data(content: &Any, pw: &Password) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
+fn decrypt_encrypted_data(content: &Any, ctx: &Ctx<'_>) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
     let fields = content
         .decode_as::<Vec<Any>>()
         .map_err(|_| Pkcs12Error::Malformed)?;
@@ -353,7 +400,7 @@ fn decrypt_encrypted_data(content: &Any, pw: &Password) -> Result<Zeroizing<Vec<
         .map_err(|_| Pkcs12Error::Malformed)?;
     let encrypted = info.get(2).ok_or(Pkcs12Error::Malformed)?;
     let ciphertext = implicit_octets(encrypted)?;
-    decrypt(&algorithm, pw, &ciphertext)
+    decrypt(&algorithm, ctx, &ciphertext)
 }
 
 /// The bytes of a `[0] IMPLICIT OCTET STRING`, primitive or (BER) constructed of OCTET STRINGs.
@@ -386,23 +433,24 @@ fn implicit_octets(field: &Any) -> Result<Vec<u8>, Pkcs12Error> {
 
 fn read_bags(
     data: &[u8],
-    pw: &Password,
+    ctx: &Ctx<'_>,
     depth: usize,
     out: &mut Vec<Bag>,
 ) -> Result<(), Pkcs12Error> {
     if depth > MAX_BAG_DEPTH {
         return Err(Pkcs12Error::OverLimit);
     }
-    let data = normalise(data)?;
-    let bags = Vec::<SafeBag>::from_der(&data).map_err(|_| Pkcs12Error::Malformed)?;
-    for bag in bags {
+    // Decrypted SafeContents can hold a plain keyBag, so every copy of it is zeroised on drop.
+    let data = Zeroizing::new(normalise(data)?);
+    let bags = SafeBags(Vec::<SafeBag>::from_der(&data).map_err(|_| Pkcs12Error::Malformed)?);
+    for bag in &bags.0 {
         if out.len() >= MAX_BAGS {
             return Err(Pkcs12Error::OverLimit);
         }
         // bag_value is the whole `[0] EXPLICIT` element.
         let wrapper = AnyRef::from_der(&bag.bag_value).map_err(|_| Pkcs12Error::Malformed)?;
         let value = wrapper.value();
-        let local_key_id = local_key_id(&bag);
+        let local_key_id = local_key_id(bag);
         match bag.bag_id {
             pkcs12::PKCS_12_KEY_BAG_OID => out.push(Bag::Key {
                 pkcs8: Zeroizing::new(value.to_vec()),
@@ -421,7 +469,7 @@ fn read_bags(
                     .decode_as::<OctetStringRef<'_>>()
                     .map_err(|_| Pkcs12Error::Malformed)?;
                 out.push(Bag::Key {
-                    pkcs8: decrypt(&algorithm, pw, encrypted.as_bytes())?,
+                    pkcs8: decrypt(&algorithm, ctx, encrypted.as_bytes())?,
                     local_key_id,
                 });
             }
@@ -435,12 +483,23 @@ fn read_bags(
                     });
                 }
             }
-            pkcs12::PKCS_12_SAFE_CONTENTS_BAG_OID => read_bags(value, pw, depth + 1, out)?,
+            pkcs12::PKCS_12_SAFE_CONTENTS_BAG_OID => read_bags(value, ctx, depth + 1, out)?,
             // CRL, secret and unknown bags carry nothing S/MIME imports.
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Decoded bags, whose values are zeroised on drop: a keyBag's value is a plain private key.
+struct SafeBags(Vec<SafeBag>);
+
+impl Drop for SafeBags {
+    fn drop(&mut self) {
+        for bag in &mut self.0 {
+            bag.bag_value.zeroize();
+        }
+    }
 }
 
 fn local_key_id(bag: &SafeBag) -> Option<Vec<u8>> {
@@ -456,7 +515,7 @@ fn local_key_id(bag: &SafeBag) -> Option<Vec<u8>> {
 /// [`Pkcs12Error::WrongPassword`].
 fn decrypt(
     algorithm: &AlgorithmIdentifierOwned,
-    pw: &Password,
+    ctx: &Ctx<'_>,
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
     let params = || -> Result<&Any, Pkcs12Error> {
@@ -464,21 +523,21 @@ fn decrypt(
     };
     match algorithm.oid {
         pkcs12::PKCS_12_PBE_WITH_SHAAND3_KEY_TRIPLE_DES_CBC => {
-            let (key, iv) = pkcs12_pbe(params()?, pw, 24, 8)?;
+            let (key, iv) = pkcs12_pbe(params()?, ctx, 24, 8)?;
             cbc_decrypt::<des::TdesEde3>(&key, &iv, ciphertext)
         }
         pkcs12::PKCS_12_PBE_WITH_SHAAND128_BIT_RC2_CBC => {
-            let (key, iv) = pkcs12_pbe(params()?, pw, 16, 8)?;
+            let (key, iv) = pkcs12_pbe(params()?, ctx, 16, 8)?;
             rc2_decrypt(&key, 128, &iv, ciphertext)
         }
         pkcs12::PKCS_12_PBEWITH_SHAAND40_BIT_RC2_CBC => {
-            let (key, iv) = pkcs12_pbe(params()?, pw, 5, 8)?;
+            let (key, iv) = pkcs12_pbe(params()?, ctx, 5, 8)?;
             rc2_decrypt(&key, 40, &iv, ciphertext)
         }
         pkcs12::PKCS_12_PBE_WITH_SHAAND128_BIT_RC4
         | pkcs12::PKCS_12_PBE_WITH_SHAAND40_BIT_RC4
         | pkcs12::PKCS_12_PBE_WITH_SHAAND2_KEY_TRIPLE_DES_CBC => Err(Pkcs12Error::LegacyCipher),
-        PBES2 => pbes2(params()?, pw, ciphertext),
+        PBES2 => pbes2(params()?, ctx, ciphertext),
         oid if oid.as_bytes().starts_with(PKCS5_V15_ARC) => Err(Pkcs12Error::LegacyCipher),
         _ => Err(Pkcs12Error::Malformed),
     }
@@ -490,7 +549,7 @@ type KeyAndIv = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
 /// Key and IV for a PKCS #12 PBE (RFC 7292 Appendix C), SHA-1 based.
 fn pkcs12_pbe(
     params: &Any,
-    pw: &Password,
+    ctx: &Ctx<'_>,
     key_len: usize,
     iv_len: usize,
 ) -> Result<KeyAndIv, Pkcs12Error> {
@@ -499,9 +558,12 @@ fn pkcs12_pbe(
         .map_err(|_| Pkcs12Error::Malformed)?;
     let rounds = iterations(i64::from(params.iterations))?;
     let salt = params.salt.as_bytes();
+    ctx.work.charge(rounds, key_len, 20)?;
+    ctx.work.charge(rounds, iv_len, 20)?;
+    let bmp = &ctx.pw.bmp;
     Ok((
-        kdf::<Sha1>(64, 1, &pw.bmp, salt, rounds, key_len),
-        kdf::<Sha1>(64, 2, &pw.bmp, salt, rounds, iv_len),
+        kdf::<Sha1>(64, 1, bmp, salt, rounds, key_len),
+        kdf::<Sha1>(64, 2, bmp, salt, rounds, iv_len),
     ))
 }
 
@@ -535,7 +597,7 @@ fn small_uint(value: UintRef<'_>) -> Result<u32, Pkcs12Error> {
 /// PBES2 (RFC 8018 §6.2) with PBKDF2.
 fn pbes2(
     params: &Any,
-    pw: &Password,
+    ctx: &Ctx<'_>,
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
     let params = params
@@ -598,6 +660,15 @@ fn pbes2(
     let salt = kdf_params.salt.as_bytes();
     let mut key = Zeroizing::new(vec![0u8; key_len]);
     let prf = kdf_params.prf.as_ref().map_or(HMAC_SHA1, |p| p.oid);
+    let hash_len = match prf {
+        HMAC_SHA1 => 20,
+        HMAC_SHA224 => 28,
+        HMAC_SHA256 => 32,
+        HMAC_SHA384 => 48,
+        _ => 64,
+    };
+    ctx.work.charge(rounds, key_len, hash_len)?;
+    let pw = ctx.pw;
     match prf {
         HMAC_SHA1 => pbkdf2::pbkdf2_hmac::<Sha1>(&pw.utf8, salt, rounds, &mut key),
         HMAC_SHA224 => pbkdf2::pbkdf2_hmac::<Sha224>(&pw.utf8, salt, rounds, &mut key),
@@ -679,10 +750,16 @@ fn assemble(bags: Vec<Bag>) -> Result<Pkcs12Contents, Pkcs12Error> {
         }
     }
     let (pkcs8, key_id) = key.ok_or(Pkcs12Error::NoKey)?;
-    let pkcs8 = Zeroizing::new(
-        ber::to_der(&pkcs8, &ber::Limits::new(MAX_PKCS12_BYTES))
-            .map_err(|_| Pkcs12Error::Malformed)?,
-    );
+    // A DER key (every exporter seen) is used as is. Only a BER one goes through the
+    // normaliser, whose intermediate buffers aren't zeroised (ADR 0015, decision 6).
+    let pkcs8 = if Any::from_der(&pkcs8).is_ok() {
+        pkcs8
+    } else {
+        Zeroizing::new(
+            ber::to_der(&pkcs8, &ber::Limits::new(MAX_PKCS12_BYTES))
+                .map_err(|_| Pkcs12Error::Malformed)?,
+        )
+    };
     let (algorithm, public) = key_identity(&pkcs8)?;
     let by_id = key_id.as_ref().and_then(|id| {
         certs
@@ -697,7 +774,12 @@ fn assemble(bags: Vec<Bag>) -> Result<Pkcs12Contents, Pkcs12Error> {
             .ok_or(Pkcs12Error::NoMatchingCertificate)?,
     };
     let leaf = certs.remove(index).0;
-    if !public.matches(&leaf) {
+    // An ECPrivateKey may leave out its public key (RFC 5915 §3, `[1]` is OPTIONAL): then the
+    // localKeyId match stands, as long as the certificate's key is on the same curve.
+    let unchecked_ec = matches!(public, PublicPart::Ec(None))
+        && by_id.is_some()
+        && leaf.key.algorithm == public_algorithm(algorithm);
+    if !unchecked_ec && !public.matches(&leaf) {
         return Err(Pkcs12Error::NoMatchingCertificate);
     }
     Ok(Pkcs12Contents {
@@ -705,6 +787,15 @@ fn assemble(bags: Vec<Bag>) -> Result<Pkcs12Contents, Pkcs12Error> {
         chain: certs.into_iter().map(|(c, _)| c).collect(),
         key: PrivateKeyMaterial { algorithm, pkcs8 },
     })
+}
+
+/// The certificate key type a private key of `algorithm` pairs with.
+fn public_algorithm(algorithm: KeyAlgorithm) -> PublicKeyAlgorithm {
+    match algorithm {
+        KeyAlgorithm::Rsa => PublicKeyAlgorithm::Rsa,
+        KeyAlgorithm::EcdsaP256 => PublicKeyAlgorithm::EcdsaP256,
+        KeyAlgorithm::EcdsaP384 => PublicKeyAlgorithm::EcdsaP384,
+    }
 }
 
 /// The public half of a private key, to match against certificates.
@@ -886,6 +977,81 @@ mod tests {
         let shown = format!("{key:?}");
         assert!(shown.contains("Rsa"));
         assert!(!shown.contains("171") && !shown.to_ascii_lowercase().contains("ab, "));
+    }
+
+    #[test]
+    fn the_kdf_work_budget_caps_the_sum_of_all_runs() {
+        let work = Work::new();
+        // SHA-1 for a 24-byte 3DES key is two output blocks.
+        assert_eq!(work.charge(MAX_KDF_ITERATIONS, 24, 20), Ok(()));
+        assert_eq!(work.charge(MAX_KDF_ITERATIONS, 20, 20), Ok(()));
+        assert_eq!(work.charge(MAX_KDF_ITERATIONS - 1, 32, 32), Ok(()));
+        // One iteration is left: a whole run no longer fits, and a refused charge takes
+        // nothing, so the last iteration still does.
+        assert_eq!(
+            work.charge(MAX_KDF_ITERATIONS, 8, 20),
+            Err(Pkcs12Error::OverLimit)
+        );
+        assert_eq!(work.charge(1, 8, 20), Ok(()));
+        assert_eq!(work.charge(1, 8, 20), Err(Pkcs12Error::OverLimit));
+    }
+
+    /// PKCS #8 for a P-256 ECPrivateKey with no `[1] publicKey` (RFC 5915 §3). The scalar is a
+    /// made-up test value, never used for any cryptography.
+    fn p256_pkcs8_without_public_key() -> Zeroizing<Vec<u8>> {
+        let mut der = vec![
+            0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+            0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x27,
+            0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20,
+        ];
+        der.extend_from_slice(&[0x11; 32]);
+        Zeroizing::new(der)
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../../../tests/fixtures/smime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(path).unwrap_or_default()
+    }
+
+    fn ec_bags(key_id: Option<&[u8]>, cert: &str, cert_id: Option<&[u8]>) -> Vec<Bag> {
+        vec![
+            Bag::Key {
+                pkcs8: p256_pkcs8_without_public_key(),
+                local_key_id: key_id.map(<[u8]>::to_vec),
+            },
+            Bag::Cert {
+                der: fixture(cert),
+                local_key_id: cert_id.map(<[u8]>::to_vec),
+            },
+        ]
+    }
+
+    #[test]
+    fn an_ec_key_without_its_public_key_pairs_by_local_key_id_on_the_same_curve() {
+        let id: &[u8] = &[1, 2, 3, 4];
+        let contents = assemble(ec_bags(Some(id), "carol.der", Some(id)));
+        assert!(
+            matches!(&contents, Ok(c) if c.key.algorithm() == KeyAlgorithm::EcdsaP256
+                && c.leaf.der == fixture("carol.der")),
+            "{contents:?}"
+        );
+        // Without a localKeyId there is nothing to pair it by.
+        assert_eq!(
+            assemble(ec_bags(None, "carol.der", None)).err(),
+            Some(Pkcs12Error::NoMatchingCertificate)
+        );
+        // A localKeyId pointing at a certificate on another curve (P-384) or an RSA one is
+        // refused.
+        for other in ["dave.der", "alice.der"] {
+            assert_eq!(
+                assemble(ec_bags(Some(id), other, Some(id))).err(),
+                Some(Pkcs12Error::NoMatchingCertificate),
+                "{other}"
+            );
+        }
     }
 
     #[test]

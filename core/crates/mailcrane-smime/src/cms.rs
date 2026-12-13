@@ -10,7 +10,7 @@ use cms::enveloped_data::{
 };
 use cms::signed_data::{SignedData, SignerIdentifier};
 use der::asn1::ObjectIdentifier;
-use der::{Any, Decode, Encode, Tag, TagNumber, Tagged};
+use der::{Any, Decode, Encode, Reader, SliceReader, Tag, TagNumber, Tagged};
 use spki::AlgorithmIdentifierOwned;
 use thiserror::Error;
 
@@ -183,15 +183,7 @@ fn identifier_from_issuer_serial(
 
 fn signed(content: &[u8]) -> Result<SignedSummary, CmsError> {
     let data = SignedData::from_der(content).map_err(|_| CmsError::Malformed)?;
-    let mut certificates = Vec::new();
-    for choice in data.certificates.iter().flat_map(|set| set.0.iter()) {
-        if let cms::cert::CertificateChoices::Certificate(cert) = choice {
-            if certificates.len() == MAX_CERTS_PER_MESSAGE {
-                return Err(CmsError::TooManyCertificates);
-            }
-            certificates.push(cert.to_der().map_err(|_| CmsError::Malformed)?);
-        }
-    }
+    let certificates = certificate_bytes(content)?;
     if data.signer_infos.0.len() > MAX_SIGNERS {
         return Err(CmsError::TooManySigners);
     }
@@ -232,6 +224,36 @@ fn signed(content: &[u8]) -> Result<SignedSummary, CmsError> {
         certificates,
         signers,
     })
+}
+
+/// The certificates of a SignedData (RFC 5652 §5.1, `certificates [0] IMPLICIT
+/// CertificateSet`) as the bytes the message carries, not as `x509-cert` would re-encode them:
+/// a certificate's signature covers its exact encoding. Only the `certificate` choice (a plain
+/// SEQUENCE) is kept; the other choices are context-tagged (RFC 5652 §10.2.2).
+fn certificate_bytes(content: &[u8]) -> Result<Vec<Vec<u8>>, CmsError> {
+    let fields = Vec::<Any>::from_der(content).map_err(|_| CmsError::Malformed)?;
+    let Some(set) = fields.iter().find(|f| {
+        f.tag()
+            == Tag::ContextSpecific {
+                constructed: true,
+                number: TagNumber::N0,
+            }
+    }) else {
+        return Ok(Vec::new());
+    };
+    let mut reader = SliceReader::new(set.value()).map_err(|_| CmsError::Malformed)?;
+    let mut certificates = Vec::new();
+    while !reader.is_finished() {
+        let choice = Any::decode(&mut reader).map_err(|_| CmsError::Malformed)?;
+        if choice.tag() != Tag::Sequence {
+            continue;
+        }
+        if certificates.len() == MAX_CERTS_PER_MESSAGE {
+            return Err(CmsError::TooManyCertificates);
+        }
+        certificates.push(choice.to_der().map_err(|_| CmsError::Malformed)?);
+    }
+    Ok(certificates)
 }
 
 /// Reads EnvelopedData (RFC 5652 §6.1) field by field rather than with `cms`'s strict type, so

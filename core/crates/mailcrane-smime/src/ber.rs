@@ -6,7 +6,7 @@
 //!
 //! - every length becomes definite and minimal (X.690 §10.1);
 //! - a constructed universal string (OCTET STRING, BIT STRING and the character strings) becomes
-//!   one primitive string holding its pieces in order (X.690 §8.7.3, §8.6.3, §10.2);
+//!   one primitive string holding its pieces in order (X.690 §8.7.3, §8.6.3, §8.23.5, §10.2);
 //! - everything else, context-specific and application tags included, keeps its form.
 //!
 //! Content that was already DER comes out byte for byte the same, so a SET OF (signed attributes
@@ -18,7 +18,8 @@ use thiserror::Error;
 /// The most elements (tag-length-value triples) one input may hold.
 pub const MAX_BER_ELEMENTS: usize = 200_000;
 
-/// The most direct members of one SET or SET OF. `der` sorts a SET OF when decoding it, in time
+/// The most direct members of one SET or SET OF, or of one constructed context-specific element
+/// (an IMPLICIT SET such as signedAttrs). `der` sorts a SET OF when decoding it, in time
 /// that grows with the square of its length, so a hostile message must not hold a huge one.
 pub const MAX_SET_ELEMENTS: usize = 1024;
 
@@ -56,7 +57,8 @@ pub enum BerError {
     /// Constructed elements nest deeper than `max_depth`.
     #[error("encoding nests too deep")]
     TooDeep,
-    /// More than `max_elements` elements, or a SET with more than [`MAX_SET_ELEMENTS`] members.
+    /// More than `max_elements` elements, or a SET or constructed context-specific element with
+    /// more than [`MAX_SET_ELEMENTS`] members.
     #[error("encoding has too many elements")]
     TooManyElements,
     /// The input ends inside an element, or a length claims more bytes than there are.
@@ -260,7 +262,10 @@ impl State<'_> {
             }
             return Ok(Element { tag, contents });
         }
-        if first == SET_CONSTRUCTED && children.len() > MAX_SET_ELEMENTS {
+        // `der` sorts IMPLICIT SETs too (signedAttrs [0], certificates [0], unprotectedAttrs
+        // [1]), so the cap covers every constructed context-specific element as well.
+        let context_specific = first & 0xc0 == 0x80;
+        if (first == SET_CONSTRUCTED || context_specific) && children.len() > MAX_SET_ELEMENTS {
             return Err(BerError::TooManyElements);
         }
         let mut contents = Vec::new();
@@ -309,7 +314,11 @@ fn flatten(number: u8, pieces: Vec<Element>) -> Result<Vec<u8>, BerError> {
     let mut out = Vec::new();
     let mut unused = 0u8;
     for (i, piece) in pieces.into_iter().enumerate() {
-        if piece.tag.as_slice() != [number] {
+        // X.690 §8.23.5: the pieces of a constructed restricted character string are OCTET
+        // STRINGs (a nested constructed one is already flattened to primitive 0x04 here).
+        let character = number != 3 && number != 4;
+        let tag = piece.tag.as_slice();
+        if tag != [number] && !(character && tag == [4]) {
             return Err(BerError::BadString);
         }
         if number == 3 {
@@ -460,6 +469,41 @@ mod tests {
         }
         set.extend_from_slice(&[0x00, 0x00]);
         assert_eq!(der(&set), Err(BerError::TooManyElements));
+        // An IMPLICIT SET such as signedAttrs [0] is sorted by `der` too.
+        let mut implicit = vec![0xa0, 0x80];
+        for _ in 0..=MAX_SET_ELEMENTS {
+            implicit.extend_from_slice(&[0x05, 0x00]);
+        }
+        implicit.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(der(&implicit), Err(BerError::TooManyElements));
+        let mut sequence = vec![0x30, 0x80];
+        for _ in 0..=MAX_SET_ELEMENTS {
+            sequence.extend_from_slice(&[0x05, 0x00]);
+        }
+        sequence.extend_from_slice(&[0x00, 0x00]);
+        assert!(der(&sequence).is_ok());
+    }
+
+    #[test]
+    fn a_character_string_may_be_built_from_octet_strings() -> Result<(), BerError> {
+        // X.690 §8.23.5: a constructed UTF8String whose pieces are OCTET STRINGs, one of them
+        // itself constructed.
+        let input = [
+            0x2c, 0x80, 0x04, 0x01, b'a', 0x24, 0x80, 0x04, 0x01, b'b', 0x00, 0x00, 0x0c, 0x01,
+            b'c', 0x00, 0x00,
+        ];
+        assert_eq!(der(&input)?, [0x0c, 0x03, b'a', b'b', b'c']);
+        // An OCTET STRING may not be built from UTF8String pieces.
+        assert_eq!(
+            der(&[0x24, 0x80, 0x0c, 0x01, b'a', 0x00, 0x00]),
+            Err(BerError::BadString)
+        );
+        // Nor a BIT STRING from OCTET STRINGs.
+        assert_eq!(
+            der(&[0x23, 0x80, 0x04, 0x02, 0x00, 0x01, 0x00, 0x00]),
+            Err(BerError::BadString)
+        );
+        Ok(())
     }
 
     impl Limits {
