@@ -18,14 +18,19 @@ interface ReceiptCore {
         messageId: Long,
     )
 
-    /** Turns down message [messageId]'s request. @throws ReceiptFailure */
-    suspend fun decline(messageId: Long)
+    /** Turns down message [messageId]'s request, and tells account [accountId]'s server soon. @throws ReceiptFailure */
+    suspend fun decline(
+        accountId: Long,
+        messageId: Long,
+    )
 }
 
 class UniffiReceiptCore(
     private val dbPath: String,
     private val outbox: OutboxSender? = null,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    // Pushes the account's local changes soon: Don't send's $MDNSent flag (#2069 review), as UniffiComposeCore does.
+    private val pushLocalChanges: (accountId: Long) -> Unit = {},
     // Seams for tests: the FFI calls, and waking the outbox.
     private val queue: (String, Long) -> Unit = ::sendReadReceipt,
     private val turnDown: (String, Long) -> Unit = ::declineReadReceipt,
@@ -47,5 +52,19 @@ class UniffiReceiptCore(
         }
     }
 
-    override suspend fun decline(messageId: Long) = withContext(io) { turnDown(dbPath, messageId) }
+    override suspend fun decline(
+        accountId: Long,
+        messageId: Long,
+    ) {
+        // Not cancellable, as send: once the core has queued the flag, the push must hear of it. Without the push,
+        // other devices keep asking until the next sync.
+        withContext(NonCancellable) {
+            withContext(io) { turnDown(dbPath, messageId) }
+            try {
+                pushLocalChanges(accountId)
+            } catch (_: Exception) {
+                // It's queued, so not a refusal: the next sync pushes it.
+            }
+        }
+    }
 }

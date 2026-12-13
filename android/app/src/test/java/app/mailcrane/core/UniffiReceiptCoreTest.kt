@@ -60,17 +60,54 @@ class UniffiReceiptCoreTest {
         }
 
     @Test
-    fun dontSendWakesNothing() =
+    fun dontSendPushesTheFlagAndWakesNoOutbox() =
         runTest {
             val calls = mutableListOf<String>()
             val core =
                 UniffiReceiptCore(
                     dbPath = "db",
                     io = StandardTestDispatcher(testScheduler),
+                    pushLocalChanges = { calls += "push $it" },
                     turnDown = { db, id -> calls += "decline $db $id" },
                     wake = { calls += "wake $it" },
                 )
-            core.decline(42)
-            assertEquals(listOf("decline db 42"), calls)
+            core.decline(accountId = 7, messageId = 42)
+            assertEquals(listOf("decline db 42", "push 7"), calls)
+        }
+
+    @Test
+    fun aDeclineIsNotARefusalWhenThePushFails() =
+        runTest {
+            val core =
+                UniffiReceiptCore(
+                    dbPath = "db",
+                    io = StandardTestDispatcher(testScheduler),
+                    pushLocalChanges = { throw IllegalStateException("no mailbox yet") },
+                    turnDown = { _, _ -> },
+                )
+            // Returns: the next sync pushes the flag.
+            core.decline(accountId = 7, messageId = 42)
+        }
+
+    @Test
+    fun aRefusedDeclinePushesNothing() =
+        runTest {
+            val pushed = mutableListOf<Long>()
+            val core =
+                UniffiReceiptCore(
+                    dbPath = "db",
+                    io = StandardTestDispatcher(testScheduler),
+                    pushLocalChanges = { pushed += it },
+                    turnDown = { _, _ -> throw ReceiptFailure.NotAsked() },
+                )
+            val thrown =
+                try {
+                    core.decline(7, 42)
+                    null
+                } catch (e: ReceiptFailure) {
+                    e
+                }
+            assertTrue(thrown is ReceiptFailure.NotAsked)
+            assertEquals(emptyList<Long>(), pushed)
         }
 }

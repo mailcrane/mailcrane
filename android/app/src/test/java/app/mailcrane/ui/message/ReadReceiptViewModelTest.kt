@@ -44,7 +44,10 @@ internal class FakeReceiptCore : ReceiptCore {
         failure?.let { throw it }
     }
 
-    override suspend fun decline(messageId: Long) {
+    override suspend fun decline(
+        accountId: Long,
+        messageId: Long,
+    ) {
         declined += messageId
         gate?.await()
         failure?.let { throw it }
@@ -108,8 +111,8 @@ class ReadReceiptViewModelTest {
     @Test
     fun dontSendCallsTheCoreOnceAndHidesTheBanner() {
         val vm = ReadReceiptViewModel(core)
-        vm.decline(ID)
-        vm.decline(ID)
+        vm.decline(ID, ACCOUNT)
+        vm.decline(ID, ACCOUNT)
         vm.send(ID, ACCOUNT)
         assertEquals(listOf(ID), core.declined)
         assertEquals(emptyList<Pair<Long, Long>>(), core.sent)
@@ -124,7 +127,7 @@ class ReadReceiptViewModelTest {
             vm.send(ID, ACCOUNT)
             assertTrue(ID in vm.waiting.value)
             vm.send(ID, ACCOUNT)
-            vm.decline(ID)
+            vm.decline(ID, ACCOUNT)
             gate.complete(Unit)
             assertEquals(listOf(ACCOUNT to ID), core.sent)
             assertEquals(emptyList<Long>(), core.declined)
@@ -159,7 +162,7 @@ class ReadReceiptViewModelTest {
 
             // Anything else, such as a UniFFI internal error, is the same: never a crash (AGENTS.md §3).
             core.failure = IllegalStateException("internal")
-            vm.decline(ID)
+            vm.decline(ID, ACCOUNT)
             assertEquals(asked, receiptOffer(detail(asked), vm.answered.value))
             assertEquals(2, failures.size)
 

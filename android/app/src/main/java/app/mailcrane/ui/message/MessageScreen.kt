@@ -392,7 +392,7 @@ fun MessageScreen(
             ReceiptAnswering(
                 waiting = m.id in receiptsWaiting,
                 onSend = { receipts.send(m.id, m.accountId) },
-                onDecline = { receipts.decline(m.id) },
+                onDecline = { receipts.decline(m.id, m.accountId) },
             )
         }
     MessageContent(

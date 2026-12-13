@@ -91,7 +91,10 @@ class ReadReceiptViewModel
         ) = answer(messageId) { core.send(accountId, messageId) }
 
         /** Don't send: sends nothing, and the message isn't asked again. */
-        fun decline(messageId: Long) = answer(messageId) { core.decline(messageId) }
+        fun decline(
+            messageId: Long,
+            accountId: Long,
+        ) = answer(messageId) { core.decline(accountId, messageId) }
 
         private fun answer(
             messageId: Long,
