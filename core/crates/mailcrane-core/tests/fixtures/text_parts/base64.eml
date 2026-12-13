@@ -1,0 +1,21 @@
+From: Bob <bob@example.org>
+To: alice@example.org
+Message-ID: <b64@example.org>
+Date: Mon, 1 Jan 2024 10:00:00 +0000
+Subject: Base64
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b1"
+
+--b1
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: base64
+
+RW5jb2RlZCB3b21iYXQga8Okc2UNCg==
+--b1
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: inline
+
+iVBORw0KGgoAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8w
+MTIzNDU2Nzg5Ojs8PT4/
+--b1--

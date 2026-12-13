@@ -483,3 +483,145 @@ fn live_updates_and_a_download_share_one_writer_and_never_hit_busy() {
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// A message of about 1.5 MiB, over the body download's size limit: a
+/// short text part and an inline image (#2052).
+fn too_big_with_text(word: &str) -> Vec<u8> {
+    let mut raw = format!(
+        "From: Bob <bob@example.org>\r\nTo: alice@example.org\r\n\
+         Subject: Holiday photo\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/related; boundary=\"bb\"\r\n\r\n\
+         --bb\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nLook at the {word}\r\n\
+         --bb\r\nContent-Type: image/jpeg\r\nContent-Transfer-Encoding: base64\r\n\
+         Content-Disposition: inline\r\n\r\n"
+    )
+    .into_bytes();
+    let line = b"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0\r\n";
+    while raw.len() < 1536 * 1024 {
+        raw.extend_from_slice(line);
+    }
+    raw.extend_from_slice(b"--bb--\r\n");
+    raw
+}
+
+/// The UIDs of `folder`'s messages whose words include `word`.
+fn found(path: &str, folder: FolderId, word: &str) -> Vec<u32> {
+    Store::open(path)
+        .expect("store")
+        .search_messages(&mailcrane_store::SearchFilter {
+            account: None,
+            account_name: None,
+            folder: Some(folder),
+            folder_name: None,
+            folder_role: None,
+            fts: Some(format!("\"{word}\"")),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            labels: Vec::new(),
+            after: None,
+            before: None,
+            limit: 10,
+        })
+        .expect("search")
+        .iter()
+        .map(|m| m.details.uid)
+        .collect()
+}
+
+/// Whether the fake server was asked for any part's content by number.
+fn asked_for_a_part(runtime: &tokio::runtime::Runtime, imap: &FakeImap) -> bool {
+    runtime
+        .block_on(imap.received_fetch_items())
+        .iter()
+        .any(|items| items.contains("BODY.PEEK[1"))
+}
+
+#[test]
+fn mail_too_big_to_download_is_text_indexed_under_the_same_conditions() {
+    let runtime = runtime_for_fakes();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", vec![too_big_with_text("aardwolf")])
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_lease, engine, path, folder) = imap_engine(&dir, &imap);
+    let idle = |engine: &SyncEngine| {
+        wait_while_progressing(
+            "text index",
+            Duration::from_millis(50),
+            || 0,
+            || engine.prefetch.wait(Duration::ZERO),
+        );
+    };
+    // Until the app reports, and whenever the conditions stop the body
+    // download, no text is fetched either.
+    assert_eq!(engine.sync_folder(folder.0), Ok(1));
+    idle(&engine);
+    for conditions in [
+        DeviceConditions {
+            unmetered: false,
+            ..on_wifi()
+        },
+        DeviceConditions {
+            setting: BackgroundDownload::Never,
+            ..on_wifi()
+        },
+        DeviceConditions {
+            battery_saver: true,
+            ..on_wifi()
+        },
+        DeviceConditions {
+            free_bytes: MIN_FREE_BYTES,
+            ..on_wifi()
+        },
+    ] {
+        engine.set_device_conditions(conditions);
+        engine.prefetch_after_sync(folder);
+        idle(&engine);
+        assert!(!asked_for_a_part(&runtime, &imap), "{conditions:?}");
+    }
+    assert!(found(&path, folder, "aardwolf").is_empty());
+
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(found(&path, folder, "aardwolf"), [1]);
+    // Only the text part, peeked: the body stays not downloaded and the
+    // message unread on the server.
+    assert_eq!(cached(&path, folder), 0);
+    let items = runtime.block_on(imap.received_fetch_items());
+    assert!(
+        items.iter().any(|i| i.contains("BODY.PEEK[1]<0.262144>")),
+        "{items:?}"
+    );
+    assert!(
+        !items.iter().any(|i| i.contains("BODY.PEEK[]")),
+        "{items:?}"
+    );
+    let flags = runtime
+        .block_on(imap.mailbox().flags("INBOX", 1))
+        .expect("flags");
+    assert!(!flags.iter().any(|f| f == "\\Seen"), "{flags:?}");
+    // The list row gets a preview it had none of.
+    let row = Store::open(&path)
+        .expect("store")
+        .list_messages(folder, 1, 0)
+        .expect("list")
+        .pop()
+        .expect("a message");
+    assert!(
+        row.details.snippet.contains("aardwolf"),
+        "{}",
+        row.details.snippet
+    );
+    // A later run has nothing to fetch again.
+    let asked = items.len();
+    engine.prefetch_after_sync(folder);
+    idle(&engine);
+    assert_eq!(runtime.block_on(imap.received_fetch_items()).len(), asked);
+}

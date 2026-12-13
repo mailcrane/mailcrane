@@ -1,0 +1,10 @@
+From: Bob <bob@example.org>
+To: alice@example.org
+Message-ID: <sj@example.org>
+Date: Mon, 1 Jan 2024 10:00:00 +0000
+Subject: Shift JIS
+MIME-Version: 1.0
+Content-Type: text/plain; charset="Shift_JIS"
+Content-Transfer-Encoding: 8bit
+
+“Œ‹ž tanuki

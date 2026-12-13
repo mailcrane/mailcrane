@@ -49,13 +49,13 @@ pub use append::{AppendFlags, SearchKey};
 pub use condstore::{FetchedFlags, FlagUpdate, QresyncParams, QresyncSelect};
 pub use error::ImapError;
 pub use fetch::{
-    parse_internal_date, FetchedHeaders, SelectInfo, UidScan, MAX_UID_WINDOWS, PREFETCH_MAX_OCTETS,
-    SEARCH_WINDOW,
+    parse_internal_date, FetchedHeaders, PartText, SelectInfo, UidScan, MAX_UID_WINDOWS,
+    PREFETCH_MAX_OCTETS, SEARCH_WINDOW, TEXT_PART_MAX_OCTETS,
 };
 pub use idle::IdleOutcome;
 pub use parser::{
-    parse_response, Envelope, EnvelopeAddress, FetchData, Limits, RawAttachmentName,
-    MAX_ATTACHMENT_KEY_BYTES, MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES,
+    parse_response, Envelope, EnvelopeAddress, FetchData, Limits, RawAttachmentName, TextLocation,
+    TextPart, MAX_ATTACHMENT_KEY_BYTES, MAX_ATTACHMENT_NAMES, MAX_ATTACHMENT_NAME_BYTES,
     MAX_ATTACHMENT_NAME_PARAMS, MAX_ATTACHMENT_PARAMS,
 };
 pub use quirks::{detect as detect_quirks, FolderCommandError, ServerQuirk};

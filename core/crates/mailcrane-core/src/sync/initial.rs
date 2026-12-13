@@ -795,6 +795,11 @@ pub(crate) struct ParsedBody {
 }
 
 impl ParsedBody {
+    /// Its search text and snippet, for a text part indexed alone (#2052).
+    pub(crate) fn into_text(self) -> (String, String) {
+        (self.body_text, self.snippet)
+    }
+
     /// The files to store, with the paperclip; `None` when the message couldn't be parsed.
     fn files(&self) -> Option<BodyFiles<'_>> {
         self.attachments.as_deref().map(|parts| BodyFiles {

@@ -13,6 +13,7 @@ mod local;
 pub mod prefetch;
 pub mod push;
 mod search;
+pub mod text_index;
 pub use search::{drop_other_copies, server_match_keeps, ServerSearch};
 
 pub use incremental::{Strategy, SyncReport};

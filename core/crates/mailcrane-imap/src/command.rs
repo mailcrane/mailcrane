@@ -23,8 +23,10 @@ pub(crate) enum Arg<'a> {
     /// Only for fixed strings in our own code, never for user data.
     Raw(&'static str),
     /// Protocol syntax our own code built from numbers and fixed keywords,
-    /// e.g. `(CHANGEDSINCE 42)` or `4097:*`. Checked before sending: only
-    /// letters, digits, space, `:`, `,`, `*`, `(` and `)` are allowed.
+    /// e.g. `(CHANGEDSINCE 42)`, `4097:*` or `BODY.PEEK[1.2]<0.262144>`.
+    /// Checked before sending: only letters, digits, space, `:`, `,`, `*`,
+    /// `(`, `)`, `.`, `[`, `]`, `<` and `>` are allowed, none of which
+    /// starts a quoted string, a literal or a new line.
     Built(&'a str),
     /// A flag keyword, sent as `(<keyword>)`. Checked before sending to be
     /// a keyword atom (RFC 9051 §9).
@@ -85,7 +87,7 @@ pub(crate) fn build(tag: String, name: &str, args: &[Arg<'_>]) -> Result<Command
                 let safe = !text.is_empty()
                     && text
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b" :,*()".contains(&b));
+                        .all(|b| b.is_ascii_alphanumeric() || b" :,*().[]<>".contains(&b));
                 if !safe {
                     return Err(ImapError::InvalidInput);
                 }
@@ -247,7 +249,11 @@ mod tests {
             one(&[Arg::Built("4097:*")]),
             [b"A0001 LOGIN 4097:*\r\n".to_vec()]
         );
-        for bad in ["", "1\r\nA2 LOGOUT", "\"x\"", "{5}"] {
+        assert_eq!(
+            one(&[Arg::Built("(UID BODY.PEEK[1.2]<0.262144>)")]),
+            [b"A0001 LOGIN (UID BODY.PEEK[1.2]<0.262144>)\r\n".to_vec()]
+        );
+        for bad in ["", "1\r\nA2 LOGOUT", "\"x\"", "{5}", "x\\y", "a%"] {
             assert!(matches!(
                 build("A1".into(), "X", &[Arg::Built(bad)]),
                 Err(ImapError::InvalidInput)

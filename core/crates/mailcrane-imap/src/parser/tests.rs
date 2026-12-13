@@ -1493,3 +1493,216 @@ fn a_fetch_numbered_zero_or_unreadable_is_malformed() {
         Response::Untagged(Untagged::FetchMalformed { uid: Some(6) })
     );
 }
+
+// ---- #2052: where a message's text is, and one part's body -------------
+
+fn text_of(structure: &str) -> TextLocation {
+    let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {structure})\r\n");
+    let Untagged::Fetch(d) = fetch(&line) else {
+        panic!("expected FETCH: {structure}");
+    };
+    d.text_part.expect("a location with BODYSTRUCTURE")
+}
+
+fn part(
+    section: &str,
+    html: bool,
+    charset: Option<&str>,
+    encoding: &str,
+    size: u64,
+) -> TextLocation {
+    TextLocation::Part(TextPart {
+        section: section.into(),
+        html,
+        charset: charset.map(Into::into),
+        encoding: Some(encoding.into()),
+        size,
+    })
+}
+
+const IMAGE: &str = "(\"IMAGE\" \"JPEG\" (\"NAME\" \"photo.jpg\") NIL NIL \"BASE64\" 3145728 NIL (\"INLINE\" (\"FILENAME\" \"photo.jpg\")) NIL)";
+
+/// RFC 9051 §6.4.5's part numbers: a message of one part has part 1; the
+/// parts of a multipart are numbered from 1, nested ones with a dot.
+#[test]
+fn the_text_part_is_numbered_as_the_rfc_says() {
+    assert_eq!(
+        text_of("(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"ISO-8859-2\") NIL NIL \"QUOTED-PRINTABLE\" 2048 40)"),
+        part("1", false, Some("ISO-8859-2"), "QUOTED-PRINTABLE", 2048)
+    );
+    // A 3 MiB message: 2 KiB of text and an inline image.
+    assert_eq!(
+        text_of(&format!(
+            "((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 2048 40){IMAGE} \"MIXED\")"
+        )),
+        part("1", false, Some("UTF-8"), "7BIT", 2048)
+    );
+    // text/plain wins over an earlier text/html; nested parts get dots.
+    assert_eq!(
+        text_of(&format!(
+            "(((\"TEXT\" \"HTML\" NIL NIL NIL \"BASE64\" 10 1)(\"TEXT\" \"PLAIN\" NIL NIL NIL \"BASE64\" 20 1) \"ALTERNATIVE\"){IMAGE} \"MIXED\")"
+        )),
+        part("1.2", false, None, "BASE64", 20)
+    );
+    // Only HTML: that is the text.
+    assert_eq!(
+        text_of(&format!(
+            "(((\"TEXT\" \"HTML\" (\"CHARSET\" \"Shift_JIS\") NIL NIL \"8BIT\" 10 1){IMAGE} \"RELATED\")(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" NIL) NIL) \"MIXED\")"
+        )),
+        part("1.1", true, Some("Shift_JIS"), "8BIT", 10)
+    );
+}
+
+/// Tricky inputs: text only in an attachment, images only, an attached
+/// message or a calendar have no text to index; an encrypted message
+/// has none either, whatever text parts its structure claims.
+#[test]
+fn messages_without_readable_text_say_so() {
+    for structure in [
+        format!("((\"TEXT\" \"PLAIN\" (\"NAME\" \"notes.txt\") NIL NIL \"7BIT\" 5 1 NIL (\"ATTACHMENT\" (\"FILENAME\" \"notes.txt\")) NIL){IMAGE} \"MIXED\")"),
+        IMAGE.to_string(),
+        "(\"TEXT\" \"CALENDAR\" (\"METHOD\" \"REQUEST\") NIL NIL \"7BIT\" 5 1)".into(),
+        "(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 50 (NIL \"Hi\" NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 5 1) 3)".into(),
+    ] {
+        assert_eq!(text_of(&structure), TextLocation::NoText, "{structure}");
+    }
+    for structure in [
+        "((\"APPLICATION\" \"PGP-ENCRYPTED\" NIL NIL NIL \"7BIT\" 10)(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"7BIT\" 900) \"ENCRYPTED\" (\"PROTOCOL\" \"application/pgp-encrypted\" \"BOUNDARY\" \"b\"))",
+        // The protocol parameter missing: still RFC 1847 encrypted.
+        "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 900 9) \"ENCRYPTED\")",
+        "(\"APPLICATION\" \"PKCS7-MIME\" (\"SMIME-TYPE\" \"enveloped-data\") NIL NIL \"BASE64\" 900)",
+        // RFC 8551 §3.2.1: often sent with `filename=smime.p7m`.
+        "(\"APPLICATION\" \"PKCS7-MIME\" (\"NAME\" \"smime.p7m\") NIL NIL \"BASE64\" 900 NIL (\"ATTACHMENT\" (\"FILENAME\" \"smime.p7m\")) NIL)",
+        "((\"APPLICATION\" \"X-PKCS7-MIME\" NIL NIL NIL \"BASE64\" 900)(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1) \"MIXED\")",
+    ] {
+        assert_eq!(text_of(structure), TextLocation::Encrypted, "{structure}");
+    }
+}
+
+/// An encrypted file attached after readable text leaves the text
+/// readable: only encrypted content the reader opens as the message hides
+/// it.
+#[test]
+fn an_encrypted_attachment_leaves_the_text_readable() {
+    for attached in [
+        "(\"APPLICATION\" \"PKCS7-MIME\" (\"NAME\" \"contract.p7m\") NIL NIL \"BASE64\" 900 NIL (\"ATTACHMENT\" (\"FILENAME\" \"contract.p7m\")) NIL)",
+        "(\"APPLICATION\" \"X-PKCS7-MIME\" NIL NIL NIL \"BASE64\" 900)",
+    ] {
+        assert_eq!(
+            text_of(&format!(
+                "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1){attached} \"MIXED\")"
+            )),
+            part("1", false, None, "7BIT", 10),
+            "{attached}"
+        );
+    }
+}
+
+/// The text is the first part a reader shows; only inside one
+/// `multipart/alternative` does its `text/plain` version win over its
+/// `text/html` one (RFC 2046 §5.1.4: the same content).
+#[test]
+fn plain_wins_over_html_only_as_its_alternative() {
+    assert_eq!(
+        text_of(
+            "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)(\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 20 1) \"ALTERNATIVE\")"
+        ),
+        part("1", false, None, "7BIT", 10)
+    );
+    // An HTML version beside a related image is still the same text.
+    assert_eq!(
+        text_of(&format!(
+            "((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)((\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 20 1){IMAGE} \"RELATED\") \"ALTERNATIVE\")"
+        )),
+        part("1", false, None, "7BIT", 10)
+    );
+}
+
+/// #2071 review: the full parse reads every text part it shows (#1610)
+/// and checks them all for armour (#526), so a message with more than one
+/// text beside another (not its alternative version) is `Several`: a list
+/// footer after the body, a note before an inline PGP block.
+#[test]
+fn text_beside_more_text_is_several() {
+    const PLAIN: &str = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)";
+    const INLINE: &str = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 20 1 NIL (\"INLINE\" NIL) NIL)";
+    const HTML: &str = "(\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 30 1)";
+    for structure in [
+        format!("({PLAIN}{INLINE} \"MIXED\")"),
+        format!("({HTML}{INLINE} \"MIXED\")"),
+        // A plain part outside the HTML's alternative is not its version.
+        format!("(({HTML}{IMAGE} \"ALTERNATIVE\"){INLINE} \"MIXED\")"),
+        format!("(({PLAIN}{HTML} \"ALTERNATIVE\"){INLINE} \"MIXED\")"),
+        // Two parts in one branch of an alternative are both shown.
+        format!("(({PLAIN}{INLINE} \"MIXED\"){HTML} \"ALTERNATIVE\")"),
+    ] {
+        assert_eq!(text_of(&structure), TextLocation::Several, "{structure}");
+    }
+}
+
+/// #2071 review: a `multipart/encrypted` after readable text (a forwarded
+/// or partly encrypted message) leaves that text readable; only one the
+/// reader opens as the message hides it (RFC 1847 §2.2).
+#[test]
+fn encrypted_content_after_the_text_leaves_it_readable() {
+    const ENCRYPTED: &str = "((\"APPLICATION\" \"PGP-ENCRYPTED\" NIL NIL NIL \"7BIT\" 10)(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"7BIT\" 900) \"ENCRYPTED\" (\"PROTOCOL\" \"application/pgp-encrypted\" \"BOUNDARY\" \"b\"))";
+    const PLAIN: &str = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)";
+    assert_eq!(
+        text_of(&format!("({PLAIN}{ENCRYPTED} \"MIXED\")")),
+        part("1", false, None, "7BIT", 10)
+    );
+    // Deeper, still after the text.
+    assert_eq!(
+        text_of(&format!(
+            "({PLAIN}({ENCRYPTED}{IMAGE} \"MIXED\") \"MIXED\")"
+        )),
+        part("1", false, None, "7BIT", 10)
+    );
+    // First, it is the message.
+    assert_eq!(
+        text_of(&format!("({ENCRYPTED}{PLAIN} \"MIXED\")")),
+        TextLocation::Encrypted
+    );
+}
+
+/// A charset or encoding that doesn't read as a name is not kept: it is
+/// the sender's text and goes into a header we build (#2052).
+#[test]
+fn odd_charset_and_encoding_labels_are_dropped() {
+    let long = "A".repeat(super::fetch::MAX_LABEL + 1);
+    assert_eq!(
+        text_of(&format!(
+            "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\\\"; x=y\") NIL NIL \"{long}\" 7 1)"
+        )),
+        TextLocation::Part(TextPart {
+            section: "1".into(),
+            html: false,
+            charset: None,
+            encoding: None,
+            size: 7,
+        })
+    );
+}
+
+/// `BODY[1.2]<0>` answers one part; `BODY[1.TEXT]` and `BODY[HEADER]` are
+/// not a part's body.
+#[test]
+fn one_part_s_body_is_read_with_its_number() {
+    let Untagged::Fetch(d) = fetch("* 1 FETCH (UID 7 BODY[1.2]<0> {5}\r\nhello)\r\n") else {
+        panic!("expected FETCH");
+    };
+    assert_eq!(d.part_body, Some(("1.2".to_string(), b"hello".to_vec())));
+    for key in [
+        "BODY[1.TEXT]",
+        "BODY[HEADER]",
+        "BODY[1.]",
+        "BODY[.1]",
+        "BODY[TEXT]",
+    ] {
+        let Untagged::Fetch(d) = fetch(&format!("* 1 FETCH (UID 7 {key} {{5}}\r\nhello)\r\n"))
+        else {
+            panic!("expected FETCH: {key}");
+        };
+        assert_eq!(d.part_body, None, "{key}");
+    }
+}
