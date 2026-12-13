@@ -13,12 +13,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DateRangePicker
 import androidx.compose.material3.DropdownMenu
@@ -43,9 +46,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -185,6 +190,17 @@ data class SearchState(
     val unsearched: Int = 0,
     /** The background download is indexing that text now (#2052): for this account, or any from the Unified Inbox. */
     val indexing: Boolean = false,
+    /**
+     * How many rows this device's search returned for [resultsQuery], read a page at a time (#2135): where the next
+     * page starts. A search again reads as many, so the pages already shown stay.
+     */
+    val localRead: Int = 0,
+    /** The last page read was full (#2135): more results may follow, read as the list nears its end. */
+    val moreResults: Boolean = false,
+    /** The next page of results is being read (#2135): a progress row ends the list. */
+    val loadingMore: Boolean = false,
+    /** Reading the next page failed (#2135): a row with Try again ends the list, and the results shown stay. */
+    val moreFailed: Boolean = false,
 )
 
 /**
@@ -197,9 +213,34 @@ internal fun mergeResults(
 ): List<MessageSummary> {
     if (server.isEmpty()) return local
     val seen = local.mapTo(HashSet()) { it.id }
-    return (local + server.filter { seen.add(it.id) })
-        .sortedWith(compareByDescending<MessageSummary> { it.date }.thenByDescending { it.id })
+    return (local + server.filter { seen.add(it.id) }).sortedWith(NEWEST_FIRST)
 }
+
+/** The core's order for search results: newest first, the higher id first on the same date. */
+private val NEWEST_FIRST = compareByDescending<MessageSummary> { it.date }.thenByDescending { it.id }
+
+/**
+ * This device's results [local] with [page], the next page of them (#2135), each message once: a sync between two
+ * pages can shift a row from one into the next. The page follows, as the core reads them in order.
+ */
+internal fun appendPage(
+    local: List<MessageSummary>,
+    page: List<MessageSummary>,
+): List<MessageSummary> {
+    val seen = local.mapTo(HashSet()) { it.id }
+    return local + page.filter { seen.add(it.id) }
+}
+
+/**
+ * This device's results read a page at a time (#2135): [read] rows from the core, [more] when the last was full, for
+ * a read [asked] to reach that many rows. A list that pages read further since is longer than this read.
+ */
+private class LocalRows(
+    val rows: List<MessageSummary>,
+    val read: Int,
+    val more: Boolean,
+    val asked: Int,
+)
 
 /** This state with the query set to [query]; a changed query drops the last one's server search (#1339). */
 private fun SearchState.withQuery(query: String): SearchState =
@@ -432,7 +473,8 @@ class SearchViewModel
                         notices.post(R.string.search_server_not_asked)
                     }
                     // The just-stored matches are found locally too now; a failed read keeps the results shown.
-                    val local = findLocal(query)
+                    val localFound = findLocal(query, pagesFor(query))
+                    val local = localFound?.rows
                     val ids = found.matches.map { it.id }
                     val before = _state.value
                     val localShown = local ?: before.results.orEmpty().filter { it.id !in before.serverIds }
@@ -443,28 +485,54 @@ class SearchViewModel
                     val drafts = findDrafts(query, results)
                     // The headers just stored have no text yet: they count as unsearched too.
                     val (unsearched, indexing) = unsearchedHint(query)
+                    var shorter = false
                     _state.update {
+                        shorter = false
+                        // The rows listed now with these matches, the last answer's left out: a page added while
+                        // this was merged stays (#2135 self-review).
+                        val listed = it.results.orEmpty().filter { r -> r.id !in it.serverIds }
+                        val intoListed = { mergeResults(listed, matches) }
                         when {
                             // Another folder shown while this was merged: its own search shows, not this answer
                             // for the last folder (#1390 review).
                             folder != folderId -> it
                             // Only for the query it was asked for (#808).
                             it.query.trim() != query -> it.copy(searchingServer = false)
-                            else -> {
+                            // A page was added while this read the local results (#2135): its rows stay, with these
+                            // matches, and the local search reads them all again, so a failed read still lists the
+                            // matches (#2135 self-review).
+                            localFound != null && it.resultsQuery == query && it.localRead > localFound.asked -> {
+                                shorter = true
                                 it.copy(
                                     searchingServer = false,
                                     serverSearched = found.asked,
                                     serverIds = ids,
-                                    results = results,
-                                    drafts = drafts.orEmpty(),
-                                    resultsQuery = query,
-                                    failed = drafts == null || (if (local == null) it.failed else false),
+                                    results = intoListed(),
                                     unsearched = unsearched,
                                     indexing = indexing,
                                 )
                             }
+                            else -> {
+                                val merged =
+                                    it.copy(
+                                        searchingServer = false,
+                                        serverSearched = found.asked,
+                                        serverIds = ids,
+                                        // A failed local read merges into the rows listed now, not those listed
+                                        // when this began.
+                                        results =
+                                            if (local == null && it.resultsQuery == query) intoListed() else results,
+                                        drafts = drafts.orEmpty(),
+                                        resultsQuery = query,
+                                        failed = drafts == null || (if (local == null) it.failed else false),
+                                        unsearched = unsearched,
+                                        indexing = indexing,
+                                    )
+                                if (localFound == null) merged else merged.readLocal(localFound)
+                            }
                         }
                     }
+                    if (shorter) searchLocal(query)
                 }
         }
 
@@ -568,14 +636,15 @@ class SearchViewModel
 
         private suspend fun searchLocal(query: String) {
             if (query.isBlank()) {
-                _state.update { it.copy(results = null, drafts = emptyList(), failed = false) }
+                _state.update { it.copy(results = null, drafts = emptyList(), failed = false, moreResults = false) }
                 return
             }
-            val found = findLocal(query)
-            if (found == null) {
+            val read = findLocal(query, pagesFor(query.trim()))
+            if (read == null) {
                 failedFor(query)
                 return
             }
+            val found = read.rows
             // The server's matches for this query stay listed (#1339), as stored now: one a sync removed leaves,
             // and one its filters no longer keep is hidden but kept, to show again when they do (#1339 review).
             val before = _state.value
@@ -589,22 +658,31 @@ class SearchViewModel
             val drafts = findDrafts(query.trim(), results)
             val (unsearched, indexing) = unsearchedHint(query.trim())
             // Only if the query hasn't changed meanwhile, and no newer server search answered (it lists its own).
+            var shorter = false
             _state.update {
+                shorter = false
                 when {
                     it.query.trim() != query.trim() -> it
                     // A fresh list per answer, so identity tells a newer one even with the same ids.
                     it.serverIds !== asked && (asked.isNotEmpty() || it.serverIds.isNotEmpty()) -> it
+                    // A page was added while this read (#2135): its rows stay, and the search reads as many again.
+                    it.resultsQuery == query.trim() && it.localRead > read.asked -> {
+                        shorter = true
+                        it
+                    }
                     else ->
-                        it.copy(
-                            results = results,
-                            drafts = drafts.orEmpty(),
-                            failed = drafts == null,
-                            resultsQuery = query.trim(),
-                            unsearched = unsearched,
-                            indexing = indexing,
-                        )
+                        it
+                            .copy(
+                                results = results,
+                                drafts = drafts.orEmpty(),
+                                failed = drafts == null,
+                                resultsQuery = query.trim(),
+                                unsearched = unsearched,
+                                indexing = indexing,
+                            ).readLocal(read)
                 }
             }
+            if (shorter) searchLocal(query)
         }
 
         /**
@@ -617,7 +695,15 @@ class SearchViewModel
                     it.query.trim() != query.trim() -> it
                     it.resultsQuery == query.trim() -> it.copy(failed = true)
                     else ->
-                        it.copy(failed = true, results = null, drafts = emptyList(), unsearched = 0, indexing = false)
+                        it.copy(
+                            failed = true,
+                            results = null,
+                            drafts = emptyList(),
+                            unsearched = 0,
+                            indexing = false,
+                            moreResults = false,
+                            moreFailed = false,
+                        )
                 }
             }
         }
@@ -655,17 +741,115 @@ class SearchViewModel
                 }
             }
 
-        /** This device's results for [query], or null when they couldn't be read. */
-        private suspend fun findLocal(query: String): List<MessageSummary>? =
+        /**
+         * This device's results for [query], at least [upTo] rows of them where there are as many (#2135), or null
+         * when they couldn't be read.
+         */
+        private suspend fun findLocal(
+            query: String,
+            upTo: Int,
+        ): LocalRows? {
+            val rows = mutableListOf<MessageSummary>()
+            val seen = HashSet<Long>()
+            var read = 0
+            while (true) {
+                val page = pageOf(query, read) ?: return null
+                read += page.size
+                page.filterTo(rows) { seen.add(it.id) }
+                val more = page.size == LIMIT
+                if (!more || read >= upTo) return LocalRows(rows, read, more, upTo)
+            }
+        }
+
+        /** The page of this device's results for [query] from the [offset]th on (#2135), or null when unread. */
+        private suspend fun pageOf(
+            query: String,
+            offset: Int,
+        ): List<MessageSummary>? =
             try {
                 if (everyAccount) {
-                    core.searchAllAccounts(query, LIMIT)
+                    core.searchAllAccounts(query, LIMIT, offset)
                 } else {
-                    core.searchMessages(accountId, null, query, LIMIT)
+                    core.searchMessages(accountId, null, query, LIMIT, offset)
                 }
             } catch (_: SyncFailure) {
                 null
             }
+
+        /**
+         * How many rows a search of [query] reads (#2135): as many as are shown for it, so searching again after a
+         * change keeps the pages read; one page for another query.
+         */
+        private fun pagesFor(query: String): Int {
+            val now = _state.value
+            return if (now.resultsQuery == query) maxOf(now.localRead, LIMIT) else LIMIT
+        }
+
+        /** This state with [read] as the rows this device's search has returned (#2135). */
+        private fun SearchState.readLocal(read: LocalRows) =
+            copy(localRead = read.read, moreResults = read.more, moreFailed = false)
+
+        /**
+         * The next page of results, as the list nears its end (#2135): added under those shown, each message once.
+         * Nothing while one is read, after the last, or after one failed ([retryMore] asks again). Its answer is
+         * dropped when the results changed meanwhile (another query, folder or search again): the list asks again
+         * if its end is still near.
+         */
+        fun loadMore() {
+            val before = _state.value
+            if (before.moreFailed) return
+            nextPage(before)
+        }
+
+        /**
+         * [shown] with [page] (#2135). With server matches shown, they are checked again against the local rows: one
+         * whose other copy the page holds leaves, as the local search lists one copy of each message (#1339 review),
+         * and the rest go in date order among the local rows.
+         */
+        private suspend fun withPage(
+            query: String,
+            before: SearchState,
+            shown: List<MessageSummary>,
+            page: List<MessageSummary>,
+        ): List<MessageSummary> {
+            if (before.serverIds.isEmpty()) return appendPage(shown, page)
+            val local = appendPage(shown.filter { it.id !in before.serverIds }, page)
+            val matches =
+                matchesNow(query, before.serverIds, local)
+                    ?: shown.filter { r -> r.id in before.serverIds && local.none { it.id == r.id } }
+            return mergeResults(local, matches)
+        }
+
+        /** Try again after the next page of results couldn't be read (#2135). */
+        fun retryMore() = nextPage(_state.value)
+
+        private fun nextPage(before: SearchState) {
+            val query = before.query.trim()
+            val shown = before.results ?: return
+            if (!before.moreResults || before.loadingMore || query.isEmpty() || before.resultsQuery != query) return
+            _state.update { it.copy(loadingMore = true, moreFailed = false) }
+            viewModelScope.launch {
+                val page = pageOf(query, before.localRead)
+                val results = page?.let { withPage(query, before, shown, it) }
+                // A draft whose copy the page holds is listed once, as that message (#1300).
+                val drafts =
+                    if (results != null && before.drafts.isNotEmpty()) findDrafts(query, results) else before.drafts
+                _state.update {
+                    when {
+                        it.results !== shown || it.resultsQuery != query -> it.copy(loadingMore = false)
+                        page == null || results == null -> it.copy(loadingMore = false, moreFailed = true)
+                        else ->
+                            it.copy(
+                                results = results,
+                                drafts = drafts ?: it.drafts,
+                                localRead = it.localRead + page.size,
+                                moreResults = page.size == LIMIT,
+                                loadingMore = false,
+                            )
+                    }
+                }
+            }
+        }
 
         /** Whether search takes what was handed for [accountId]: its own account's, any when it searches all. */
         fun takesFor(accountId: Long): Boolean = takesHandedFor(accountId, this.accountId, everyAccount)
@@ -698,7 +882,12 @@ class SearchViewModel
 
         companion object {
             const val TYPING_PAUSE_MS = 250L
+
+            /** Results read at a time (#2135): the first page, and each one after as the list nears its end. */
             const val LIMIT = 200
+
+            /** Rows from the end of the list at which the next page is read (#2135). */
+            const val LOAD_MORE_THRESHOLD = 20
 
             /** Most drafts listed (#1300); the core caps it at 50 too. */
             const val DRAFT_LIMIT = 50
@@ -790,6 +979,8 @@ fun SearchScreen(
         onOpenMessage = onOpenMessage,
         onBack = onBack,
         onRetry = viewModel::retry,
+        onLoadMore = viewModel::loadMore,
+        onRetryMore = viewModel::retryMore,
         onOpenDraft = onOpenDraft,
         chips =
             SearchChipActions(
@@ -837,6 +1028,10 @@ fun SearchContent(
     onBack: () -> Unit,
     /** Try again after a failed search (#792). */
     onRetry: () -> Unit = {},
+    /** The next page of results, as the list nears its end (#2135). */
+    onLoadMore: () -> Unit = {},
+    /** Try again after the next page couldn't be read (#2135). */
+    onRetryMore: () -> Unit = {},
     /** Opens a draft saved on this device in compose, by its id (#1300). */
     onOpenDraft: (Long) -> Unit = {},
     chips: SearchChipActions = SearchChipActions(),
@@ -988,6 +1183,17 @@ fun SearchContent(
                         onOpenDraft = onOpenDraft,
                         accounts = chips.accounts,
                         openMessageIds = openMessageIds,
+                        // Only for the query the results are for: a page of the last one isn't read (#2135).
+                        more =
+                            when {
+                                !forTheseResults -> MoreResults.NONE
+                                state.moreFailed -> MoreResults.FAILED
+                                state.loadingMore -> MoreResults.LOADING
+                                state.moreResults -> MoreResults.MORE
+                                else -> MoreResults.NONE
+                            },
+                        onLoadMore = onLoadMore,
+                        onRetryMore = onRetryMore,
                         // Drafts but no messages: still say so, and still offer the server (#1300 self-review).
                         noMessages =
                             if (results.isEmpty() && !state.searchingServer) {
@@ -1117,13 +1323,35 @@ private fun Results(
     accounts: List<AccountSummary>,
     openMessageIds: Set<Long> = emptySet(),
     noMessages: (@Composable () -> Unit)? = null,
-    /** Under the messages: what wasn't searched by its text (#2052). */
+    /**
+     * What wasn't searched by its text, with Search the server (#2052): under the messages, or above them while
+     * more pages follow, as nearing the end reads the next page and would keep it out of reach (#2135 review).
+     */
     unsearched: (@Composable () -> Unit)? = null,
+    /** Whether more results follow the messages (#2135). */
+    more: MoreResults = MoreResults.NONE,
+    onLoadMore: () -> Unit = {},
+    onRetryMore: () -> Unit = {},
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val accountLabels = remember(accounts) { accountLabels(accounts) }
     val now = remember { ZonedDateTime.now() }
-    LazyColumn(Modifier.fillMaxSize(), flingBehavior = tapThroughFling()) {
+    val listState = rememberLazyListState()
+    val loadMore by rememberUpdatedState(onLoadMore)
+    val nearEnd by remember(listState) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf false
+            last >= info.totalItemsCount - 1 - SearchViewModel.LOAD_MORE_THRESHOLD
+        }
+    }
+    // Asks again after each page arrives, in case the new end is still on screen.
+    LaunchedEffect(nearEnd, results.size, more) {
+        if (nearEnd && more == MoreResults.MORE) loadMore()
+    }
+    val unsearchedFirst = more != MoreResults.NONE
+    LazyColumn(Modifier.fillMaxSize(), state = listState, flingBehavior = tapThroughFling()) {
+        if (unsearched != null && unsearchedFirst) item(key = "unsearched") { unsearched() }
         if (drafts.isNotEmpty()) {
             item(key = "drafts-heading") {
                 Text(
@@ -1157,8 +1385,37 @@ private fun Results(
             )
             HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }
+        when (more) {
+            MoreResults.LOADING -> item(key = "loading-more") { LoadingMore() }
+            MoreResults.FAILED -> item(key = "more-failed") { MoreFailed(onRetryMore) }
+            MoreResults.MORE, MoreResults.NONE -> Unit
+        }
         if (noMessages != null) item(key = "no-messages") { noMessages() }
-        if (unsearched != null) item(key = "unsearched") { unsearched() }
+        if (unsearched != null && !unsearchedFirst) item(key = "unsearched") { unsearched() }
+    }
+}
+
+/** What ends the list of results (#2135): nothing more, more to read, a page being read, or one that failed. */
+internal enum class MoreResults { NONE, MORE, LOADING, FAILED }
+
+/** The next page of results being read (#2135), at the end of the list. */
+@Composable
+private fun LoadingMore() {
+    val described = stringResource(R.string.search_loading_more)
+    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = described })
+    }
+}
+
+/** The next page of results couldn't be read (#2135): said, with Try again; the results above stay. */
+@Composable
+private fun MoreFailed(onRetry: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(stringResource(R.string.search_more_failed))
+        TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
     }
 }
 

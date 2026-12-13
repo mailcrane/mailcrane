@@ -10,13 +10,14 @@ use crate::messages::{marker_color, marker_colors, MessageSummary};
 use crate::sync::{failed, SyncEngine, SyncFailure};
 use mailcrane_core::events;
 use mailcrane_core::search::{
-    format_day, label_key, local_search, local_search_all, parse_query, unsearched_count,
+    format_day, label_key, local_search_all_from, local_search_from, parse_query, unsearched_count,
     with_filter, Filter,
 };
 use mailcrane_core::sync::{drop_other_copies, server_match_keeps};
 use mailcrane_store::{AccountId, ColourLabel, FolderId, MessageId, Protocol, Store, StoreError};
 
-/// Most results returned at once.
+/// Most results returned at once: the cap on one page, not on a search
+/// (#2135), whose further pages an `offset` reaches.
 const MAX_RESULTS: u32 = 500;
 
 /// Searches the stored mail of `account_id` (or of one folder) for `query`
@@ -28,8 +29,10 @@ const MAX_RESULTS: u32 = 500;
 /// `allmail`; core `role_for_keyword`, #1404), so the drawer's English name
 /// for a standard folder works whatever the server calls it. A translated
 /// drawer name matches only by the folder's name.
-/// Newest first, at most `limit` (capped at 500). Works offline; reads only
-/// the database.
+/// Newest first, the matches from the `offset`th on, at most `limit`
+/// (capped at 500) of them: a page of the search (#2135). A page shorter
+/// than `limit` is the last one; an `offset` past the last match gives an
+/// empty page. Works offline; reads only the database.
 #[uniffi::export]
 pub fn search_messages(
     db_path: String,
@@ -37,15 +40,17 @@ pub fn search_messages(
     folder_id: Option<i64>,
     query: String,
     limit: u32,
+    offset: u32,
 ) -> Result<Vec<MessageSummary>, SyncFailure> {
     let storage = |_| failed(events::SyncErrorKind::Storage);
     let store = Store::open(&db_path).map_err(storage)?;
-    let found = local_search(
+    let found = local_search_from(
         &store,
         AccountId(account_id),
         folder_id.map(FolderId),
         &parse_query(&query),
         limit.min(MAX_RESULTS),
+        offset,
     )
     .map_err(storage)?;
     Ok(found.into_iter().map(MessageSummary::from).collect())
@@ -187,8 +192,10 @@ pub fn can_search_server(db_path: String, folder_id: i64) -> bool {
 /// one `query`'s filters no longer keep (read with `is:unread`, say); the
 /// others show their current flags. A match that is another copy of a
 /// message in `shown_ids` (the local results) is left out too, as the local
-/// search keeps one copy of each message (#1339 review). At most 500 of
-/// each. Reads only the database.
+/// search keeps one copy of each message (#1339 review). At most 500
+/// matches; every shown id counts, up to `MAX_SHOWN_IDS`, as the app reads
+/// the local results a page at a time past 500 (#2135). Reads only the
+/// database.
 #[uniffi::export]
 pub fn search_matches_now(
     db_path: String,
@@ -201,17 +208,18 @@ pub fn search_matches_now(
     let storage = |_| failed(events::SyncErrorKind::Storage);
     let store = Store::open(&db_path).map_err(storage)?;
     let cap = usize::try_from(MAX_RESULTS).unwrap_or(usize::MAX);
-    let ids =
-        |raw: Vec<i64>| -> Vec<MessageId> { raw.into_iter().take(cap).map(MessageId).collect() };
+    let ids = |raw: Vec<i64>, cap: usize| -> Vec<MessageId> {
+        raw.into_iter().take(cap).map(MessageId).collect()
+    };
     let account = AccountId(account_id);
     let found: Vec<_> = store
-        .headers_by_ids(account, &ids(message_ids))
+        .headers_by_ids(account, &ids(message_ids, cap))
         .map_err(storage)?
         .into_iter()
         .filter(|h| server_match_keeps(&query, h))
         .collect();
     let shown = store
-        .headers_by_ids(account, &ids(shown_ids))
+        .headers_by_ids(account, &ids(shown_ids, MAX_SHOWN_IDS))
         .map_err(storage)?;
     Ok(drop_other_copies(found, &shown)
         .into_iter()
@@ -222,17 +230,20 @@ pub fn search_matches_now(
 /// Searches the stored mail of every account (M4-21) for `query`, which
 /// may use `account:` to narrow it to accounts whose address or name
 /// contains the value. Each row names its account and marker colour.
-/// Newest first, at most `limit` (capped at 500). Reads only the database.
+/// Newest first, a page of at most `limit` (capped at 500) from the
+/// `offset`th match on, as [`search_messages`] pages (#2135). Reads only
+/// the database.
 #[uniffi::export]
 pub fn search_all_accounts(
     db_path: String,
     query: String,
     limit: u32,
+    offset: u32,
 ) -> Result<Vec<MessageSummary>, SyncFailure> {
     let storage = |_| failed(events::SyncErrorKind::Storage);
     let store = Store::open(&db_path).map_err(storage)?;
-    let found =
-        local_search_all(&store, &parse_query(&query), limit.min(MAX_RESULTS)).map_err(storage)?;
+    let found = local_search_all_from(&store, &parse_query(&query), limit.min(MAX_RESULTS), offset)
+        .map_err(storage)?;
     let colors = marker_colors(&store).map_err(storage)?;
     // Which account each folder belongs to.
     let mut owner: HashMap<i64, i64> = HashMap::new();
@@ -253,9 +264,10 @@ pub fn search_all_accounts(
         .collect())
 }
 
-/// Most `shown_message_ids` [`search_drafts`] reads (#1300): far more than
-/// a search lists (its local results and the server's matches), so every id
-/// shown counts, but bounded, as the app's input is.
+/// Most shown ids [`search_drafts`] and [`search_matches_now`] read (#1300,
+/// #2135): far more than a search lists (its local results, read a page at
+/// a time, and the server's matches), so every id shown counts, but
+/// bounded, as the app's input is.
 const MAX_SHOWN_IDS: usize = 10_000;
 
 /// A draft saved on this device that a search found (#1300).
@@ -440,6 +452,183 @@ pub fn search_with_label(query: String, label: Option<crate::actions::ColourFlag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2135: pages of a search, read one after the other, hold every
+    /// match once and in order, past 200 and past the 500 cap on a page.
+    /// The oracle is the inserted rows sorted here by date then id, newest
+    /// first. Dates tie in threes, so the id decides inside a date; every
+    /// tenth message has a copy in a second folder, which must not change
+    /// a page's size; a second account's matches mix in for every account.
+    /// Where in `shown` the other copy of `copy` is: the row with its Message-ID.
+    fn ann_first_copy_position(shown: &[i64], store: &Store, copy: i64) -> usize {
+        let key = |id: i64| {
+            store
+                .get_message_header(MessageId(id))
+                .expect("read")
+                .expect("row")
+                .details
+                .message_id_header
+        };
+        let want = key(copy);
+        shown.iter().position(|id| key(*id) == want).expect("shown")
+    }
+
+    #[test]
+    fn pages_of_a_search_hold_every_match_once_in_order() {
+        use mailcrane_store::{Flags, NewAccount, NewFolder, NewMessageHeader, Security};
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("s.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = |email: &str| {
+            store
+                .insert_account(&NewAccount {
+                    display_name: email.into(),
+                    email: email.into(),
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_security: Security::Tls,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 465,
+                    smtp_security: Security::Tls,
+                    username: email.into(),
+                })
+                .expect("account")
+        };
+        let folder = |account_id, name: &str| {
+            store
+                .upsert_folder(&NewFolder {
+                    account_id,
+                    remote_name: name.into(),
+                    display_name: name.into(),
+                    delimiter: Some("/".into()),
+                    role: None,
+                    uidvalidity: Some(1),
+                    uidnext: Some(10),
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+        };
+        let message = |folder_id, uid: u32, key: &str, date: i64| {
+            store
+                .upsert_message_header(&NewMessageHeader {
+                    folder_id,
+                    uid,
+                    message_id_header: Some(format!("<{key}@example.org>")),
+                    in_reply_to: None,
+                    references_json: "[]".into(),
+                    thread_id: None,
+                    subject: format!("Paging {key}"),
+                    from_name: None,
+                    from_addr: Some("bob@example.net".into()),
+                    to_json: "[]".into(),
+                    cc_json: "[]".into(),
+                    date,
+                    internal_date: date,
+                    size: 10,
+                    flags: Flags::default(),
+                    keywords_json: "[]".into(),
+                    has_attachments: false,
+                    snippet: String::new(),
+                    attachment_names: None,
+                })
+                .expect("message")
+                .0
+        };
+        let ann = account("ann@example.org");
+        let ben = account("ben@example.com");
+        let (inbox, work, ben_inbox) = (
+            folder(ann, "INBOX"),
+            folder(ann, "Work"),
+            folder(ben, "INBOX"),
+        );
+        let date = |n: u32| 1_700_000_000 + i64::from(n / 3);
+        let mut ann_rows = Vec::new();
+        for uid in 1..=1000 {
+            ann_rows.push((
+                date(uid),
+                message(inbox, uid, &format!("a{uid}"), date(uid)),
+            ));
+        }
+        // Copies come after the originals, so the original (lower id) is
+        // the copy each search shows.
+        let copies: Vec<i64> = (10..=1000)
+            .step_by(10)
+            .map(|uid| message(work, uid, &format!("a{uid}"), date(uid)))
+            .collect();
+        let mut all_rows = ann_rows.clone();
+        for uid in 1..=7 {
+            let d = date(uid * 150);
+            all_rows.push((d, message(ben_inbox, uid, &format!("b{uid}"), d)));
+        }
+        let newest_first = |mut rows: Vec<(i64, i64)>| {
+            rows.sort_by(|x, y| y.cmp(x));
+            rows.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        };
+        let ids = |found: Vec<MessageSummary>| found.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let page = |limit: u32, offset: u32| {
+            ids(
+                search_messages(path.clone(), ann.0, None, "paging".into(), limit, offset)
+                    .expect("page"),
+            )
+        };
+        let page_all = |limit: u32, offset: u32| {
+            ids(search_all_accounts(path.clone(), "paging".into(), limit, offset).expect("page"))
+        };
+        for (want, read) in [
+            (
+                newest_first(ann_rows),
+                &page as &dyn Fn(u32, u32) -> Vec<i64>,
+            ),
+            (newest_first(all_rows), &page_all),
+        ] {
+            let mut got = Vec::new();
+            let mut asked = 0;
+            loop {
+                let next = read(200, u32::try_from(got.len()).expect("small"));
+                asked += 1;
+                let last = next.len() < 200;
+                got.extend(next);
+                if last {
+                    break;
+                }
+            }
+            assert_eq!(got, want, "every match once, newest first");
+            // 1000 (or 1007) matches: 5 full pages and a short or empty one.
+            assert_eq!(asked, 6);
+            // A page asks for at most 500; the next page starts at the 501st.
+            assert_eq!(read(700, 0), want[..500]);
+            assert_eq!(read(700, 500), want[500..1000]);
+            assert_eq!(read(200, 201), want[201..401]);
+            assert_eq!(read(1, 499), want[499..500]);
+            assert!(read(200, u32::try_from(want.len()).expect("small")).is_empty());
+            assert!(read(200, u32::MAX).is_empty());
+            assert!(read(0, 0).is_empty());
+        }
+        // The server matched uid 10's other copy: its original is about the
+        // 990th row shown, past 500, and still counts (#2135).
+        let shown = page(500, 0)
+            .into_iter()
+            .chain(page(500, 500))
+            .collect::<Vec<_>>();
+        let oldest = *copies.first().expect("copies");
+        let original = ann_first_copy_position(&shown, &store, oldest);
+        assert!(original > 500, "past the first 500: {original}");
+        let matched = |shown: Vec<i64>| {
+            ids(
+                search_matches_now(path.clone(), ann.0, "paging".into(), vec![oldest], shown)
+                    .expect("matches"),
+            )
+        };
+        assert_eq!(matched(shown.clone()), Vec::<i64>::new(), "listed once");
+        assert_eq!(
+            matched(shown[..500].to_vec()),
+            vec![oldest],
+            "a copy not shown"
+        );
+    }
 
     /// #2052: the count is that of the store, for the same scope as a
     /// search: an account, a folder, `in:` and `account:`, every account;

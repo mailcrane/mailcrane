@@ -277,7 +277,7 @@ fn searching_every_account_names_each_rows_account() {
     let chosen = (account_color(a.0) + 3) % 8;
     set_account_color(path.clone(), a.0, Some(chosen)).expect("colour");
     let all =
-        crate::search::search_all_accounts(path.clone(), "is:unread".into(), 50).expect("all");
+        crate::search::search_all_accounts(path.clone(), "is:unread".into(), 50, 0).expect("all");
     assert_eq!(
         all.iter()
             .map(|m| (m.account_id, m.account_color))
@@ -285,7 +285,7 @@ fn searching_every_account_names_each_rows_account() {
         [(b.0, account_color(b.0)), (a.0, chosen)]
     );
     let only_b =
-        crate::search::search_all_accounts(path, "is:unread account:example.net".into(), 50)
+        crate::search::search_all_accounts(path, "is:unread account:example.net".into(), 50, 0)
             .expect("b");
     assert_eq!(
         only_b.iter().map(|m| m.account_id).collect::<Vec<_>>(),

@@ -75,10 +75,42 @@ private class FakeSearch : MailboxCore {
         folderId: Long?,
         query: String,
         limit: Int,
+        offset: Int,
     ): List<MessageSummary> {
         localFailure?.let { throw SyncFailure.Failed(it) }
         if (serverDone) afterServerGate?.await()
-        return (if (serverDone) afterServer[query] else null) ?: local[query].orEmpty()
+        return page(offset, limit) { (if (serverDone) afterServer[query] else null) ?: local[query].orEmpty() }
+    }
+
+    /** The offset of every page of this device's results read, in order (#2135). */
+    val pagesRead = mutableListOf<Int>()
+
+    /** When set, a page after the first waits for it (#2135). */
+    var pageGate: CompletableDeferred<Unit>? = null
+
+    /** When set, the first page waits for it (#2135 self-review). */
+    var firstPageGate: CompletableDeferred<Unit>? = null
+
+    /** When set, the first page fails (#2135 self-review). */
+    var firstPageFails = false
+
+    /** When set, a page after the first fails (#2135). */
+    var laterPagesFail = false
+
+    /** Rows [offset] to [offset] + [limit] of [rows], as the core pages them (#2135). */
+    private suspend fun page(
+        offset: Int,
+        limit: Int,
+        rows: () -> List<MessageSummary>,
+    ): List<MessageSummary> {
+        pagesRead += offset
+        if (offset == 0) firstPageGate?.await()
+        if (offset == 0 && firstPageFails) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
+        if (offset > 0) {
+            pageGate?.await()
+            if (laterPagesFail) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
+        }
+        return rows().drop(offset).take(limit)
     }
 
     /** When set, this device's search waits for it once the server has answered (#1390 review). */
@@ -130,6 +162,9 @@ private class FakeSearch : MailboxCore {
 
     var matchesReadAgain = 0
 
+    /** When set, the next read of the server's matches waits for it (#2135 self-review). */
+    var matchesGate: CompletableDeferred<Unit>? = null
+
     /** Server matches the query's filters no longer keep (read with `is:unread`, say). */
     var filteredOut = setOf<Long>()
 
@@ -143,6 +178,7 @@ private class FakeSearch : MailboxCore {
         shownIds: List<Long>,
     ): List<MessageSummary> {
         matchesReadAgain++
+        matchesGate?.also { matchesGate = null }?.await()
         return messageIds
             .filter { it !in gone && it !in filteredOut && copyOf[it] !in shownIds }
             .mapNotNull { stored[it] }
@@ -236,9 +272,10 @@ private class FakeSearch : MailboxCore {
     override suspend fun searchAllAccounts(
         query: String,
         limit: Int,
+        offset: Int,
     ): List<MessageSummary> {
         everywhereAsked++
-        return everywhere[query].orEmpty()
+        return page(offset, limit) { everywhere[query].orEmpty() }
     }
 
     // A tiny stand-in for the core's query editing: whole tokens only.
@@ -1329,5 +1366,264 @@ class SearchViewModelTest {
         assertFalse(vm.claimOpening(1)) // back from a result: same opening
         assertTrue(vm.claimOpening(2)) // closed and opened again
         assertFalse(vm.claimOpening(2))
+    }
+
+    /** [n] matches, newest first as the core orders them: ids 1 to [n], each a minute older (#2135). */
+    private fun matches(n: Int) = (1..n).map { summary(it.toLong(), date = 1_000_000L - it * 60) }
+
+    private fun SearchViewModel.searched(query: String) {
+        onQueryChange(query)
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+    }
+
+    /** Reads every page as scrolling to the end would, until no more follow (#2135); at most [cap] times. */
+    private fun SearchViewModel.scrolledToTheEnd(cap: Int = 20) {
+        repeat(cap) {
+            if (!state.value.moreResults) return
+            loadMore()
+            scheduler.runCurrent()
+        }
+    }
+
+    private fun SearchViewModel.shownIds() = state.value.results?.map { it.id }
+
+    @Test
+    fun scrollingReachesTheLastOfSixHundredMatchesAndThenReadsNoMore() {
+        // #2135: the 600th match was out of reach behind the 200 limit.
+        val all = matches(600)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.searched("lun")
+        assertEquals(all.take(200).map { it.id }, vm.shownIds())
+        assertTrue(vm.state.value.moreResults)
+        vm.loadMore()
+        scheduler.runCurrent()
+        // Pages 0 and 1: 400 distinct rows, no gap, no repeat.
+        assertEquals(all.take(400).map { it.id }, vm.shownIds())
+        vm.scrolledToTheEnd()
+        assertEquals(all.map { it.id }, vm.shownIds())
+        assertFalse(vm.state.value.moreResults)
+        // The third page was full, so one more read found nothing; then none.
+        assertEquals(listOf(0, 200, 400, 600), core.pagesRead)
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertEquals(4, core.pagesRead.size)
+    }
+
+    @Test
+    fun aShortPageEndsTheResultsAtEveryBoundary() {
+        // #2135: a page shorter than 200 is the last; exactly 200 (or 400...) costs one empty read.
+        for (n in listOf(0, 1, 199, 200, 201, 399, 400, 500, 501, 1000)) {
+            val all = matches(n)
+            val core = FakeSearch().apply { local = mapOf("lun" to all) }
+            val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+            vm.searched("lun")
+            vm.scrolledToTheEnd()
+            assertEquals("$n", all.map { it.id }, vm.shownIds())
+            assertEquals("$n", (0..n / 200).map { it * 200 }, core.pagesRead)
+            assertFalse("$n", vm.state.value.moreResults)
+        }
+    }
+
+    @Test
+    fun everyAccountsSearchPagesToo() {
+        val all = matches(450)
+        val core = FakeSearch().apply { everywhere = mapOf("lun" to all) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, UNIFIED_FOLDER_ID)
+        vm.searched("lun")
+        assertEquals(200, vm.shownIds()?.size)
+        vm.scrolledToTheEnd()
+        assertEquals(all.map { it.id }, vm.shownIds())
+        assertEquals(listOf(0, 200, 400), core.pagesRead)
+    }
+
+    @Test
+    fun aPageReadShowsProgressAndALatePageOfTheLastQueryIsDropped() {
+        // #2135: a new query starts at its first page; the last query's page, answered late, isn't added to it.
+        val gate = CompletableDeferred<Unit>()
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lun" to matches(600), "tea" to listOf(summary(9_001)))
+                pageGate = gate
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.searched("lun")
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.loadingMore)
+        // A second ask while one is read reads nothing more.
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+        vm.searched("tea")
+        assertEquals(listOf(9_001L), vm.shownIds())
+        assertFalse(vm.state.value.moreResults)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(listOf(9_001L), vm.shownIds())
+        assertFalse(vm.state.value.loadingMore)
+        assertEquals(1, vm.state.value.localRead)
+    }
+
+    @Test
+    fun aFailedPageSaysSoKeepsTheRowsAndTryAgainReadsIt() {
+        // #2135: never the end of the results for a page that failed.
+        val all = matches(300)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        core.laterPagesFail = true
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.searched("lun")
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.moreFailed)
+        assertFalse(vm.state.value.loadingMore)
+        assertEquals(all.take(200).map { it.id }, vm.shownIds())
+        // Scrolling doesn't ask again by itself: the row's Try again does.
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+        core.laterPagesFail = false
+        vm.retryMore()
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.moreFailed)
+        assertEquals(all.map { it.id }, vm.shownIds())
+        assertFalse(vm.state.value.moreResults)
+    }
+
+    @Test
+    fun aChangeSearchesAgainWithoutLosingThePagesRead() {
+        // #2135: a sync's refresh reads as many rows as are shown, not only the first page.
+        val all = matches(700)
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.searched("lun")
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertEquals(400, vm.shownIds()?.size)
+        // One of the shown rows left: the refresh reads up to the 400th again, so the rows shift up by one.
+        core.local = mapOf("lun" to all.filter { it.id != 5L })
+        core.pagesRead.clear()
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        assertEquals(listOf(0, 200), core.pagesRead)
+        assertEquals(all.filter { it.id != 5L }.take(400).map { it.id }, vm.shownIds())
+        vm.scrolledToTheEnd()
+        assertEquals(all.filter { it.id != 5L }.map { it.id }, vm.shownIds())
+    }
+
+    @Test
+    fun aPageShiftedByASyncListsEachMessageOnce() {
+        // #2135: a message arriving between two pages pushes the last row of one into the next.
+        val shown = matches(3)
+        val page = listOf(shown.last(), summary(4, date = 1_000_000L - 4 * 60))
+        assertEquals(listOf(1L, 2L, 3L, 4L), appendPage(shown, page).map { it.id })
+    }
+
+    @Test
+    fun aServerMatchStaysListedOnceInOrderAsPagesAreAdded() {
+        // #2135: the server matched one message on this phone past the first page (id 250, so listed among the
+        // first 200 by its date), one never downloaded before (id 5_000, between rows 300 and 301), and another copy
+        // (id 9_000) of the 350th. Scrolling lists each message once, newest first: the copy leaves when the page
+        // holding the 350th is read (self-review).
+        val all = matches(400)
+        val stored = summary(5_000, date = 1_000_000L - 300 * 60 - 30)
+        val copy = summary(9_000, date = all[349].date)
+        val core =
+            FakeSearch().apply {
+                local = mapOf("lun" to all)
+                afterServer = mapOf("lun" to (all + stored).sortedByDescending { it.date })
+                server = mapOf("lun" to listOf(all[249], stored, copy))
+                copyOf = mapOf(9_000L to 350L)
+            }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.searched("lun")
+        vm.searchServer()
+        scheduler.runCurrent()
+        assertTrue(9_000L in vm.shownIds().orEmpty())
+        vm.scrolledToTheEnd()
+        val want = (all + stored).sortedByDescending { it.date }.map { it.id }
+        assertEquals(want, vm.shownIds())
+    }
+
+    @Test
+    fun aPageAddedWhileARefreshReadsStays() {
+        // #2135 self-review: a refresh that read one page while the next was added doesn't put back the shorter list.
+        val all = matches(500)
+        val gate = CompletableDeferred<Unit>()
+        val core = FakeSearch().apply { local = mapOf("lun" to all) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.searched("lun")
+        // The refresh's read of the first page waits; the next page is added meanwhile.
+        core.firstPageGate = gate
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
+        scheduler.runCurrent()
+        core.firstPageGate = null
+        vm.loadMore()
+        scheduler.runCurrent()
+        assertEquals(400, vm.shownIds()?.size)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(all.take(400).map { it.id }, vm.shownIds())
+        assertEquals(400, vm.state.value.localRead)
+    }
+
+    /** A server search for "lun" over 500 local matches, its answer held while the next page is added. */
+    private fun serverAnswerHeldWhileAPageIsAdded(core: FakeSearch): SearchViewModel {
+        val all = matches(500)
+        val stored = summary(5_000, date = 2_000_000L)
+        core.local = mapOf("lun" to all)
+        core.afterServer = mapOf("lun" to listOf(stored) + all)
+        core.server = mapOf("lun" to listOf(stored))
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.searched("lun")
+        assertEquals(200, vm.shownIds()?.size)
+        return vm
+    }
+
+    @Test
+    fun theServersMatchesStayListedWhenTheReadAfterAPageAddedFails() {
+        // #2135 self-review: a page added while the server's answer was merged makes the local search read again;
+        // when that read fails, the server's matches are listed all the same, with every row read.
+        val core = FakeSearch()
+        val vm = serverAnswerHeldWhileAPageIsAdded(core)
+        val gate = CompletableDeferred<Unit>()
+        core.matchesGate = gate
+        vm.searchServer()
+        scheduler.runCurrent()
+        vm.loadMore()
+        scheduler.runCurrent()
+        core.localFailure = SyncErrorKind.STORAGE
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.serverSearched)
+        // The stored match moved every later row down one, so the added page began with one already listed.
+        assertEquals(listOf(5_000L) + (1..399L), vm.shownIds())
+    }
+
+    @Test
+    fun aPageAddedWhileTheServersMatchesMergeAfterAFailedReadStays() {
+        // #2135 self-review: the local search failed, so the answer goes into the rows listed; a page added while it
+        // was merged stays, rather than the list going back to the rows listed when it began.
+        val core = FakeSearch()
+        val vm = serverAnswerHeldWhileAPageIsAdded(core)
+        val gate = CompletableDeferred<Unit>()
+        core.matchesGate = gate
+        core.firstPageFails = true
+        vm.searchServer()
+        scheduler.runCurrent()
+        vm.loadMore()
+        scheduler.runCurrent()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        // The stored match moved every later row down one, so the added page began with one already listed.
+        assertEquals(listOf(5_000L) + (1..399L), vm.shownIds())
+        assertEquals(400, vm.state.value.localRead)
     }
 }

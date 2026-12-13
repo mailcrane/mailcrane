@@ -95,6 +95,30 @@ class SearchUnsearchedLineTest {
         compose.runOnIdle { assertEquals(1, serverSearches) }
     }
 
+    /** [n] results, newest first. */
+    private fun manyResults(n: Int) =
+        (1..n.toLong()).map { found.results!!.first().copy(id = it, subject = "Okapi $it", date = 1_000_000 - it) }
+
+    @Test
+    fun whileMorePagesFollowTheOfferIsAboveTheResults() {
+        // #2135 review: nearing the end reads the next page, so an offer under the results stayed out of reach
+        // until every page was read.
+        var serverSearches = 0
+        show(found.copy(results = manyResults(200), moreResults = true), onSearchServer = { serverSearches++ })
+        compose.onNodeWithText(line(3)).assertIsDisplayed()
+        compose.onNodeWithText(string(R.string.search_the_server)).assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(1, serverSearches) }
+        compose.onNodeWithText("Okapi 1", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Okapi 200", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun onceEveryPageIsReadTheOfferIsUnderTheResults() {
+        show(found.copy(results = manyResults(200)))
+        compose.onNodeWithText(line(3)).assertDoesNotExist()
+        compose.onNodeWithText("Okapi 1", useUnmergedTree = true).assertIsDisplayed()
+    }
+
     @Test
     fun withNothingUnsearchedThereIsNoLineButTheServerIsStillOffered() {
         // The search key doesn't ask the server when this phone found messages, so the button is the only way

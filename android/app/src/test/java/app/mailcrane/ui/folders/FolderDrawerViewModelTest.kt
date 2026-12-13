@@ -111,6 +111,7 @@ private class FakeFolders(
         folderId: Long?,
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<app.mailcrane.core.MessageSummary>()
 
     override suspend fun searchServer(

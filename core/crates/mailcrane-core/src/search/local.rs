@@ -65,7 +65,20 @@ pub fn local_search(
     q: &SearchQuery,
     limit: u32,
 ) -> Result<Vec<MessageHeader>, StoreError> {
-    search(store, Some(account), folder, q, limit)
+    search(store, Some(account), folder, q, limit, 0)
+}
+
+/// [`local_search`]'s matches from the `offset`th on, at most `limit` of
+/// them (#2135): the next page of the same order.
+pub fn local_search_from(
+    store: &Store,
+    account: AccountId,
+    folder: Option<FolderId>,
+    q: &SearchQuery,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<MessageHeader>, StoreError> {
+    search(store, Some(account), folder, q, limit, offset)
 }
 
 /// Searches the stored messages of every account (M4-21), newest first;
@@ -75,7 +88,18 @@ pub fn local_search_all(
     q: &SearchQuery,
     limit: u32,
 ) -> Result<Vec<MessageHeader>, StoreError> {
-    search(store, None, None, q, limit)
+    search(store, None, None, q, limit, 0)
+}
+
+/// [`local_search_all`]'s matches from the `offset`th on, at most `limit`
+/// of them (#2135).
+pub fn local_search_all_from(
+    store: &Store,
+    q: &SearchQuery,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<MessageHeader>, StoreError> {
+    search(store, None, None, q, limit, offset)
 }
 
 /// How many of the messages a search for `q` looks at (those of `account`,
@@ -112,11 +136,12 @@ fn search(
     folder: Option<FolderId>,
     q: &SearchQuery,
     limit: u32,
+    offset: u32,
 ) -> Result<Vec<MessageHeader>, StoreError> {
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    store.search_messages(&filter(account, folder, q, limit))
+    store.search_messages_from(&filter(account, folder, q, limit), offset)
 }
 
 /// The store's filter for a search for `q`.

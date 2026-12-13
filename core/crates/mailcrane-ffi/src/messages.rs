@@ -3072,10 +3072,11 @@ b@example.net"
             None,
             "has:attachment".into(),
             10,
+            0,
         )
         .expect("search");
         assert!(found.is_empty(), "{found:?}");
-        let all = crate::search::search_messages(path, account, None, "from:ana".into(), 10)
+        let all = crate::search::search_messages(path, account, None, "from:ana".into(), 10, 0)
             .expect("search");
         assert_eq!(all.len(), ids.len(), "both are there to find");
     }
@@ -3123,7 +3124,7 @@ b@example.net"
         let account = account_of(&path, folder);
         for term in ["image002", "photo1"] {
             let found =
-                crate::search::search_messages(path.clone(), account, None, term.into(), 10)
+                crate::search::search_messages(path.clone(), account, None, term.into(), 10, 0)
                     .expect("search");
             assert!(found.is_empty(), "{term}: {found:?}");
         }
@@ -3489,11 +3490,12 @@ b@example.net"
         assert_eq!(listed, want, "list_messages");
         let unified = snippets(list_unified_inbox(path.clone(), 0, 10).expect("unified"));
         assert_eq!(unified, want, "list_unified_inbox");
-        let mut found = crate::search::search_messages(path, account, None, "Message".into(), 10)
-            .expect("search")
-            .into_iter()
-            .map(|m| (m.id, m.snippet))
-            .collect::<Vec<_>>();
+        let mut found =
+            crate::search::search_messages(path, account, None, "Message".into(), 10, 0)
+                .expect("search")
+                .into_iter()
+                .map(|m| (m.id, m.snippet))
+                .collect::<Vec<_>>();
         found.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
         let found: Vec<_> = found.into_iter().map(|(_, s)| s).collect();
         assert_eq!(found, want, "search_messages");

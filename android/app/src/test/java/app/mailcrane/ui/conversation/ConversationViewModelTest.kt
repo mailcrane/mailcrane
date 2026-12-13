@@ -165,6 +165,7 @@ internal class FakeThreadCore : MailboxCore {
         folderId: Long?,
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<MessageSummary>()
 
     override suspend fun searchServer(
@@ -175,6 +176,7 @@ internal class FakeThreadCore : MailboxCore {
     override suspend fun searchAllAccounts(
         query: String,
         limit: Int,
+        offset: Int,
     ) = emptyList<MessageSummary>()
 
     override fun searchFilters(query: String) = NO_FILTERS
