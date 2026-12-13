@@ -1,0 +1,1 @@
+board-sync.ps1 can set the app board's Phase from the repository milestone (m3 to m8, or the post-1.0 label) and clear a Phase with no source (gap D of #1064). The write is opt-in with -Fields; without it the run only prints what it would do. Priority is not touched.
