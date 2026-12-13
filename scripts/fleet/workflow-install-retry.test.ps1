@@ -17,9 +17,8 @@ function Check([bool] $Ok, [string] $What) {
     Write-Host "FAIL: $What" -ForegroundColor Red
     $script:failed++
 }
-$root = Join-Path $PSScriptRoot '..\..\.github'
-$files = @(Get-ChildItem (Join-Path $root 'workflows') -Filter *.yml) +
-    @(Get-ChildItem (Join-Path $root 'actions') -Recurse -Filter action.yml)
+$files = @(Get-ChildItem (Join-Path $PSScriptRoot '..\..\.github\workflows') -Filter *.yml) +
+    @(Get-ChildItem (Join-Path $PSScriptRoot '..\..\.github\actions') -Recurse -Filter action.yml)
 $token = 'GITHUB_TOKEN: ${{ github.token }}'
 
 $total = 0
