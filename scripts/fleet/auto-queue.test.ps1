@@ -157,7 +157,7 @@ $nodes = @(
     (New-Node 45 -Auto $armed -Commit $before -Labels @('fleet', 'review-cleared', 'bug')),          # a bug fix: stays in the window
     (New-Node 46 -Auto $armed -Commit $before -Base 'website'),                                      # website: no window
     (New-Node 47 -Auto $armed -Commit $before -Body "Closes #50`n`nSome text`n`nThis fixes #57"),  # two problems: one note naming both
-    (New-Node 48 -Auto $armed -Commit $before -Body "Nothing`nfixes #58" -Author 'renovate')         # Renovate: no body rules   # Renovate: exempt (GraphQL's login has no app/ prefix)
+    (New-Node 48 -Auto $armed -Commit $before -Body "Nothing`nfixes #58" -Author 'renovate')         # Renovate: exempt (GraphQL's login has no app/ prefix)
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')

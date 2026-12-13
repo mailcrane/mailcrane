@@ -1479,7 +1479,7 @@ jobs:
             # the group counts as merged for a dependency. An unreadable body or dependency fails closed. Until the
             # PR that adds the script has merged, it is skipped.
             if [ -f "$stray" ]; then
-              earlier=$(awk -v n="$n" '$2 == n { exit } { print $2 }' "$RUNNER_TEMP/entries.txt" | tr '\n' ' ')
+              earlier=$(awk -v n="$n" 'NR == FNR { if ($2 == n) p = $1; next } $1 < p { print $2 }' "$RUNNER_TEMP/entries.txt" "$RUNNER_TEMP/entries.txt" | tr '\n' ' ')
               # Only until the PR that adds the parameter has merged: main's older script doesn't take it.
               extra=()
               if grep -q 'EarlierInGroup' "$stray"; then extra=(-EarlierInGroup "$earlier"); fi

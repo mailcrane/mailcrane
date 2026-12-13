@@ -98,7 +98,9 @@ function Get-QueuedProblems($Pr, [string] $Repo, [scriptblock] $Window, [string[
     if ($d) { Add-Problem 'depends' $d }
     if (-not $renovate) {
         $resolved = Resolve-PrFiles $Repo ([int]$Pr.Number) @($Pr.Files) ([int]$Pr.Total)
-        $sr = Get-SelfReviewProblem $body $false $resolved.Files $resolved.Full
+        # A file list cut short (the REST read failed) can't show a docs-only PR: the gate counts that against it, auto-queue
+        # leaves the PR as it is.
+        $sr = if ($resolved.Full -or $FailClosed) { Get-SelfReviewProblem $body $false $resolved.Files $resolved.Full } else { $null }
         if ($sr) { Add-Problem 'self-review' $sr }
         $refs = Test-IssueRefs $body $Repo
         if ($refs) { Add-Problem 'issue-refs' $refs }
