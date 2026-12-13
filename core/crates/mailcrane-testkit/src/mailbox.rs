@@ -88,12 +88,27 @@ pub struct Mailbox {
     pub notify: Arc<Notify>,
 }
 
+/// How an armed flags response is broken (#971, #1994).
+#[derive(Debug)]
+enum Spoil {
+    /// The `FLAGS` item is broken; the `UID` item stays.
+    KeepUid,
+    /// The `UID` item is left out.
+    DropUid,
+    /// The whole line is replaced with this one (without its CRLF).
+    Line(String),
+}
+
 #[derive(Debug)]
 struct MailboxInner {
     folders: HashMap<String, Folder>,
-    /// Armed by [`Mailbox::unreadable_flags_once`]: (UID, whether the broken
-    /// response keeps its UID).
-    unreadable: Vec<(u32, bool)>,
+    /// Armed by [`Mailbox::unreadable_flags_once`] and
+    /// [`Mailbox::replace_flags_line_once`]: the UID, and how its response
+    /// is broken.
+    unreadable: Vec<(u32, Spoil)>,
+    /// Set by [`Mailbox::report_uidnext`]: the `UIDNEXT` SELECT reports in
+    /// place of the real one.
+    reported_uidnext: Option<u32>,
     /// Folders whose new keywords the server keeps for the session only
     /// (#1112): no `\*` in PERMANENTFLAGS, and a keyword a connection stores
     /// is forgotten when that connection ends (RFC 9051 §7.1).
@@ -126,6 +141,7 @@ impl Mailbox {
             inner: Arc::new(Mutex::new(MailboxInner {
                 folders: map,
                 unreadable: Vec::new(),
+                reported_uidnext: None,
                 session_only: Vec::new(),
                 session_keywords: Vec::new(),
                 bump_on_session_end: false,
@@ -175,6 +191,22 @@ impl Mailbox {
     pub async fn uidnext(&self, folder: &str) -> u32 {
         let inner = self.inner.lock().await;
         inner.folders.get(folder).map_or(1, |f| f.next_uid)
+    }
+
+    /// Makes SELECT report `UIDNEXT` as `value` (or the real one again for
+    /// `None`), as a buggy server does (#1993). The UID the next delivered
+    /// message gets is unchanged.
+    pub async fn report_uidnext(&self, value: Option<u32>) {
+        self.inner.lock().await.reported_uidnext = value;
+    }
+
+    /// The `UIDNEXT` SELECT reports: the one set by [`Self::report_uidnext`],
+    /// or the real one.
+    pub(crate) async fn selected_uidnext(&self, folder: &str) -> u32 {
+        let inner = self.inner.lock().await;
+        inner
+            .reported_uidnext
+            .unwrap_or_else(|| inner.folders.get(folder).map_or(1, |f| f.next_uid))
     }
 
     /// Raises the UID the next delivered message gets, as a server whose
@@ -317,7 +349,23 @@ impl Mailbox {
     /// out, so it could be any message (a `None` skip). The server's state is
     /// unchanged.
     pub async fn unreadable_flags_once(&self, uid: u32, keep_uid: bool) {
-        self.inner.lock().await.unreadable.push((uid, keep_uid));
+        let spoil = if keep_uid {
+            Spoil::KeepUid
+        } else {
+            Spoil::DropUid
+        };
+        self.inner.lock().await.unreadable.push((uid, spoil));
+    }
+
+    /// The next `FETCH` response that carries `uid`'s flags, as for
+    /// [`Self::unreadable_flags_once`], is replaced whole with `line` (given
+    /// without its CRLF), once (#1994). The server's state is unchanged.
+    pub async fn replace_flags_line_once(&self, uid: u32, line: &str) {
+        self.inner
+            .lock()
+            .await
+            .unreadable
+            .push((uid, Spoil::Line(line.to_string())));
     }
 
     /// Forgets every armed [`Self::unreadable_flags_once`] that hasn't fired.
@@ -325,9 +373,9 @@ impl Mailbox {
         self.inner.lock().await.unreadable.clear();
     }
 
-    /// Applies an armed [`Self::unreadable_flags_once`] to a reply about to be
-    /// written: the first line with that UID's flags is broken, and the arm is
-    /// used up.
+    /// Applies an armed [`Self::unreadable_flags_once`] or
+    /// [`Self::replace_flags_line_once`] to a reply about to be written: the
+    /// first line with that UID's flags is broken, and the arm is used up.
     pub(crate) async fn spoil_flags(&self, reply: Vec<u8>) -> Vec<u8> {
         let mut inner = self.inner.lock().await;
         if inner.unreadable.is_empty() {
@@ -337,7 +385,7 @@ impl Mailbox {
             return reply;
         };
         let mut used = Vec::new();
-        for (i, (uid, keep_uid)) in inner.unreadable.iter().enumerate() {
+        for (i, (uid, spoil)) in inner.unreadable.iter().enumerate() {
             let needle = format!("FETCH (UID {uid} FLAGS (");
             // Only a flags reply (a flag fetch or a QRESYNC change), never one carrying
             // headers or a body, and never a line already broken (#1052 review).
@@ -350,12 +398,20 @@ impl Mailbox {
                         .any(|item| line.contains(item))
             });
             if let Some(at) = found {
-                let broken = if *keep_uid {
-                    format!("FETCH (UID {uid} FLAGS ((")
-                } else {
-                    "FETCH (FLAGS (".to_string()
-                };
-                text.replace_range(at..at + needle.len(), &broken);
+                match spoil {
+                    Spoil::KeepUid => text.replace_range(
+                        at..at + needle.len(),
+                        &format!("FETCH (UID {uid} FLAGS (("),
+                    ),
+                    Spoil::DropUid => {
+                        text.replace_range(at..at + needle.len(), "FETCH (FLAGS (");
+                    }
+                    Spoil::Line(line) => {
+                        let start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+                        let end = text[at..].find("\r\n").map_or(text.len(), |n| at + n);
+                        text.replace_range(start..end, line);
+                    }
+                }
                 used.push(i);
             }
         }

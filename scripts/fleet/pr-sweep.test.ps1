@@ -672,7 +672,7 @@ $allProcs = Join-Path $offDir 'all.json'
 @((Proc 1 'dev1'), (Proc 2 'docs'), (Proc 3 'spec')) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $allProcs -Encoding utf8
 try {
     $off = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $noSpecProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec') -join "`n"
-    Check ($off -match 'SEATS OFFLINE \(no running process; rule 119\): spec \(last seen 11:20 UTC 2026-11-29\)' -and $off -match '1 seat\(s\) offline') "with spec's process absent, SEATS OFFLINE names it:`n$off"
+    Check ($off -match 'SEATS OFFLINE \(no running process; rule 119\): spec \(last seen 11:20 UTC 2026-11-29\)' -and $off -match 'start-fleet\.ps1 -Restart <seat> -Unattended' -and $off -match '1 seat\(s\) offline') "with spec's process absent, SEATS OFFLINE names it and says what to do:`n$off"
     $on = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $allProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec') -join "`n"
     Check ($on -notmatch 'SEATS OFFLINE' -and $on -match '0 seat\(s\) offline') "with every seat present there's no row:`n$on"
     $offJson = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $noSpecProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec' -Out json) -join "`n" | ConvertFrom-Json
@@ -980,7 +980,7 @@ Check ((($cIdle | Where-Object { $_.Seat -eq 'dev1' }).Evidence) -match 'last co
 # #1822, live: the sweep asks for findings only for a ready, green, uncleared head, through the fake gh.
 $liveDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-findings-$PID"
 New-Item -ItemType Directory -Force $liveDir | Out-Null
-$sha = @{ draft = 'd' * 40; red = 'e' * 40; queued = 'f' * 40; cleared = 'c' * 40; found = 'a' * 40; plain = 'b' * 40; qafound = '9' * 40 }
+$sha = @{ draft = 'd' * 40; red = 'e' * 40; queued = 'f' * 40; cleared = 'c' * 40; found = 'a' * 40; plain = 'b' * 40; qafound = '9' * 40; waitqa = '8' * 40; failed = '7' * 40 }
 $green = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; completedAt = '2026-11-28T19:00:00Z'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
 $livePrs = @(
     (New-Pr 1961 -Head $sha.draft -Draft $true),
@@ -989,7 +989,9 @@ $livePrs = @(
     (New-Pr 1964 -Head $sha.cleared -Checks $green),
     (New-Pr 1965 -Head $sha.found -Checks $green),
     (New-Pr 1966 -Head $sha.plain -Checks $green),
-    (New-Pr 1967 -Head $sha.qafound -Checks $green -Files @('android/app/x.kt')))
+    (New-Pr 1967 -Head $sha.qafound -Checks $green -Files @('android/app/x.kt')),
+    (New-Pr 1968 -Head $sha.waitqa -Checks $green -Files @('android/app/x.kt')),
+    (New-Pr 1969 -Head $sha.failed -Checks $green))
 foreach ($p in $livePrs) { $p.baseRefName = 'main'; $p.author = @{ login = 'fleet-account' }; $p.body = '' }
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $livePrs }; mergedPrs = @{ nodes = @() }; closedIssues = @{ nodes = @() }
             readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }; openIssues = @{ nodes = @() } } } |
@@ -998,11 +1000,14 @@ $st = { param($ctx, $state) "{`"context`":`"$ctx`",`"state`":`"$state`",`"create
 Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.cleared).json") -Encoding utf8 -Value "[$(& $st 'mailbot-review/cleared' 'success')]"
 Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.found).json") -Encoding utf8 -Value "[$(& $st 'mailbot-review/findings' 'failure')]"
 Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.qafound).json") -Encoding utf8 -Value "[$(& $st 'mailbot-qa/findings' 'failure'),$(& $st 'mailbot-review/cleared' 'success')]"
+Set-Content -LiteralPath (Join-Path $liveDir "status-$($sha.waitqa).json") -Encoding utf8 -Value "[$(& $st 'mailbot-review/cleared' 'success')]"
+Set-Content -LiteralPath (Join-Path $liveDir "fail-$($sha.failed)") -Value 'x'
 $fakeGh = Join-Path $liveDir 'gh.ps1'
 Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { Get-Content -Raw -LiteralPath (Join-Path $env:FAKE_DIR 'graphql.json'); exit 0 }
 if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/([0-9a-f]{40})/statuses') {
     Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'status-calls.txt') -Value $Matches[1]
+    if (Test-Path (Join-Path $env:FAKE_DIR "fail-$($Matches[1])")) { exit 1 }
     $f = Join-Path $env:FAKE_DIR "status-$($Matches[1]).json"
     if (Test-Path $f) { Get-Content -Raw -LiteralPath $f } else { '[]' }
     exit 0
@@ -1023,8 +1028,11 @@ try {
     Check ((LRow 1965).Waiting -eq 'owner (findings)' -and (LRow 1966).Waiting -eq 'review' -and (LRow 1964).Waiting -eq 'lead') "live: findings by the fleet account at the head give owner (findings) (got '$((LRow 1965).Waiting)', '$((LRow 1966).Waiting)', '$((LRow 1964).Waiting)')"
     Check ((LRow 1967).Waiting -eq 'owner (QA findings)') "live: QA findings give owner (QA findings) (got '$((LRow 1967).Waiting)')"
     $calls = @(Get-Content -LiteralPath (Join-Path $liveDir 'status-calls.txt') | Group-Object | ForEach-Object { "$($_.Name.Substring(0, 1)):$($_.Count)" } | Sort-Object)
-    # Every head is asked twice already (clearance, QA pass); findings add one only where they decide.
-    Check (($calls -join ',') -eq '9:3,a:3,b:3,c:2,d:2,e:2,f:2') "live: one more status call only for the PRs findings decide, none for draft, red, queued or cleared (got '$($calls -join ',')')"
+    # #2073: each head's statuses are read once per run, however many of the four questions it decides; a failed
+    # read is cached too (not retried), and the row is the usual review row.
+    Check (($calls -join ',') -eq '7:1,8:1,9:1,a:1,b:1,c:1,d:1,e:1,f:1') "live: exactly one statuses call per head, including the QA-waiting PR and the failed read (got '$($calls -join ',')')"
+    Check ((LRow 1968).Waiting -eq 'QA') "live: a cleared android head with no QA pass waits on QA (got '$((LRow 1968).Waiting)')"
+    Check ((LRow 1969).Waiting -eq 'review') "live: a failed statuses read gives the usual review row (got '$((LRow 1969).Waiting)')"
 } finally {
     Remove-Item Env:\PR_SWEEP_GH, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     if ($savedAccount) { $env:MERGE_FLEET_ACCOUNT = $savedAccount } else { Remove-Item Env:\MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
@@ -1045,9 +1053,18 @@ try {
     $named = if ($row.Count -eq 1) { @(($row[0] -replace '^.*using the most: ', '' -replace '\. Claude Code.*$', '') -split '; ' | Where-Object { $_ -match '^.+ \d+ \d+ MB$' }).Count } else { 0 }
     Check ($row.Count -eq 1 -and $row[0] -match '^MEMORY LOW: 1500 MB available' -and $named -eq 5) "pr-sweep prints MEMORY LOW under 2 GB with 5 processes (name pid MB): $memOut"
     Check ($memOut -match 'memory is low') "MEMORY LOW is in the summary"
-    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 2048 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    Check ($memOut -notmatch 'MEMORY LOW' -and $memOut -notmatch 'memory is low') "no MEMORY LOW at 2 GB available: $memOut"
-    # The fixture flags an issue either way (exit 1); the row must not change the exit code.
+    # #2066: under 2.5 GB the row suggests `gradlew --stop`; at 2.5 GB there is no row. A process list with two daemons fixes the count.
+    $gradleProcs = Join-Path $memDir 'procs.json'
+    @(@{ ProcessId = 11; ParentProcessId = 1; Name = 'java.exe'; CommandLine = 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9'; WorkingSetSize = 600MB },
+      @{ ProcessId = 12; ParentProcessId = 1; Name = 'java.exe'; CommandLine = 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9'; WorkingSetSize = 400MB },
+      @{ ProcessId = 13; ParentProcessId = 1; Name = 'java.exe'; CommandLine = 'java -jar something.jar'; WorkingSetSize = 900MB }) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $gradleProcs -Encoding utf8
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 2300 -ProcessFile $gradleProcs 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($memOut -match 'MEMORY LOW: 2300 MB available \(under 2560\)' -and $memOut -match '2 Gradle daemon\(s\) hold 1000 MB: run `gradlew --stop`' -and $memOut -notmatch 'hold heavy jobs') "2.3 GB suggests gradlew --stop with the daemons, no hold: $memOut"
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 1500 -ProcessFile $gradleProcs 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $code = $LASTEXITCODE
+    Check ($memOut -match 'gradlew --stop' -and $memOut -match 'hold heavy jobs') "1.5 GB suggests gradlew --stop and holding heavy jobs: $memOut"
+    $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 2560 -ProcessFile $gradleProcs 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($memOut -notmatch 'MEMORY LOW' -and $memOut -notmatch 'memory is low') "no MEMORY LOW at 2.5 GB available: $memOut"
     Check ($LASTEXITCODE -eq $code) "MEMORY LOW doesn't change the sweep's exit code ($code with it, $LASTEXITCODE without)"
     $memOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sweepScript -Json $memFixture -NoBoard -NoBus -NoHeavy -MemoryFreeMB 1500 -NoMemory 2>&1 | ForEach-Object { "$_" }) -join "`n"
     Check ($memOut -notmatch 'MEMORY LOW') "-NoMemory skips the memory check: $memOut"
@@ -1123,6 +1140,21 @@ Check (@(Get-TunnelRows $qaRows @{ Down = $true; Since = [datetime]'2026-12-12T1
 Check (@(Get-TunnelRows $qaRows @{ Down = $false; Since = $null } $aNow).Count -eq 0) 'TUNNEL-DOWN is absent when the tunnel is up'
 Check (@(Get-TunnelRows $qaRows $null $aNow).Count -eq 0) 'TUNNEL-DOWN is skipped quietly with no status command'
 Check (@(Get-TunnelRows @([pscustomobject]@{ PR = 651; Waiting = 'review' }) @{ Down = $true; Since = [datetime]'2026-12-12T10:00:00Z' } $aNow).Count -eq 0) 'TUNNEL-DOWN is absent with no PR waiting on QA'
+
+# #2066: the MEMORY LOW row's daemon count and advice.
+$gp = @([pscustomobject]@{ ProcessId = 1; CommandLine = 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.9'; WorkingSetSize = 512MB },
+    [pscustomobject]@{ ProcessId = 2; CommandLine = 'java -jar other.jar'; WorkingSetSize = 900MB })
+$gd = @(Get-GradleDaemons $gp)
+Check ($gd.Count -eq 1 -and $gd[0].Id -eq 1 -and $gd[0].MB -eq 512) 'Get-GradleDaemons keeps only GradleDaemon processes, with their MB'
+Check ($null -eq (Get-GradleDaemons $null)) 'Get-GradleDaemons gives $null when the list was not read'
+Check (@(Get-GradleDaemons @()).Count -eq 0) 'Get-GradleDaemons gives none for an empty list'
+Check ($null -eq (Get-GradleDaemons @([pscustomobject]@{ ProcessId = 3; CommandLine = $null; WorkingSetSize = 1MB }))) 'Get-GradleDaemons gives unknown when a process command line could not be read'
+Check ($null -eq (Get-MemoryRow 3000 2048 2560 @('a 1 10 MB') @())) 'Get-MemoryRow gives no row above 2.5 GB'
+$mr = Get-MemoryRow 2400 2048 2560 @('a 1 10 MB') @()
+Check ($mr -match 'under 2560' -and $mr -match 'no Gradle daemon is running' -and $mr -notmatch 'gradlew --stop' -and $mr -match 'a 1 10 MB') 'Get-MemoryRow with no daemon does not suggest gradlew --stop'
+$mr = Get-MemoryRow 2400 2048 2560 @('a 1 10 MB') $null
+Check ($mr -match 'gradlew --stop' -and $mr -match 'could not be counted') 'Get-MemoryRow with unreadable daemons still suggests gradlew --stop'
+Check ((Get-MemoryRow 1000 2048 2560 @() $gd) -match 'under 2048.*gradlew --stop.*hold heavy jobs') 'Get-MemoryRow under 2 GB says both'
 $tState = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-tunnel-$PID.json"
 try {
     $first = Update-TunnelState $tState $true $aNow
