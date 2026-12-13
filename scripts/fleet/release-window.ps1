@@ -4,7 +4,9 @@
 # out once per run and sets RELEASE_WINDOW_KNOWN=1, so merge.ps1 takes RELEASE_WINDOW as the answer
 # instead of asking gh again for every PR. An answer gh can't give counts as open: refusing a feature PR
 # for a while is safe, letting it in isn't.
-function Test-ReleaseWindow([string] $Repo) {
+# $true or $false as the variable and gh say, or $null when gh couldn't say (#2195: auto-queue keeps an armed PR as
+# it is on a failed list call; every other caller treats the unknown as open, through Test-ReleaseWindow).
+function Get-ReleaseWindow([string] $Repo) {
     if ("$env:RELEASE_WINDOW".Trim() -eq '1') { return $true }
     if ("$env:RELEASE_WINDOW_KNOWN".Trim() -eq '1') { return $false }
     $out = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'release-window', '--state', 'open',
@@ -14,7 +16,11 @@ function Test-ReleaseWindow([string] $Repo) {
     $count = 0
     if (-not [int]::TryParse("$last".Trim(), [ref] $count)) {
         Write-Host "release window: couldn't tell whether it's open (the release-window issue list failed); treating it as open."
-        return $true
+        return $null
     }
     return $count -gt 0
+}
+function Test-ReleaseWindow([string] $Repo) {
+    $open = Get-ReleaseWindow $Repo
+    return $null -eq $open -or $open
 }

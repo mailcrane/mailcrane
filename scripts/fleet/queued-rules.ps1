@@ -1,0 +1,113 @@
+<#
+.SYNOPSIS
+The rules merge.ps1 judges a PR by when it queues it, as functions, so the re-checks after queueing read the same ones
+(#2192 self-review line, #2193 Depends on, #2194 issue references, #2195 release window; #1650 closing references).
+
+.DESCRIPTION
+Dot-source this file. It needs Invoke-Gh (gh's stdout, or $null when gh fails) in the caller's scope. merge.ps1 calls the
+single rules and refuses with their text; auto-queue.ps1 (an armed or queued PR) and ci.yml's queue gate
+(stray-closing.ps1, through main's checkout) call Get-QueuedProblems, which runs them all. A body, a label or a
+dependency can change with no new commit, so a PR that passed at queue time is judged again by the same rule.
+
+The body and labels are the PR author's and a writer's; they are read as data (regular expressions) and nothing here
+runs them. Only issue numbers and the rule's own fixed text are printed.
+#>
+$script:QueuedRulesDir = $PSScriptRoot
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')
+. (Join-Path $PSScriptRoot 'depends-on.ps1')
+. (Join-Path $PSScriptRoot 'release-window.ps1')
+
+# The self-review line (#981, rule 117), or why it is missing; $null when the PR passes. Exempt: Renovate's, and a
+# docs-only PR (docs/, website/, .claude/agents/ and top-level *.md files). $ListFull says $Files is the whole list: gh
+# lists at most 100 files, so a list that long may be cut short and doesn't count as docs-only. HTML comments in the
+# body (the template's) are dropped before matching. The pattern is self-review.pattern, which pr_checks.py and
+# auto-ready read too (#1200). A missing or empty file refuses, as auto-ready does: an empty pattern would match any
+# body (#1223). -cnotmatch: case-sensitive, as Python and grep -E read the pattern.
+function Get-SelfReviewProblem([string] $Body, [bool] $Renovate, [string[]] $Files, [bool] $ListFull) {
+    if ($Renovate) { return $null }
+    $files = @($Files | Where-Object { $_ })
+    $docsOnly = $files.Count -gt 0 -and $ListFull -and
+        @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
+    if ($docsOnly) { return $null }
+    $patternFile = Join-Path $script:QueuedRulesDir 'self-review.pattern'
+    $pattern = if (Test-Path -LiteralPath $patternFile) { "$(Get-Content -Raw -Encoding UTF8 -LiteralPath $patternFile)".Trim() } else { '' }
+    if (-not $pattern) {
+        return "scripts/fleet/self-review.pattern is missing or empty, so the self-review line can't be checked (#1223)."
+    }
+    if (("$Body" -replace '(?s)<!--.*?-->', '') -cnotmatch "(?m)$pattern") {
+        return "its body has no 'Self-review: done (<n> findings, <m> fixed)' line of its own, in exactly that form: run /code-review on the whole diff, push the fixes, then fill it in; remarks go on the next line (#981, #1200)."
+    }
+    return $null
+}
+
+# The fixes-only release window (#1018, #1072): only `bug` PRs queue into main, and the version PR (`release`).
+# $WindowOpen is a script block, run only when the labels don't already settle it (it may ask gh): $true, $false, or
+# $null when unknown, which the caller decides ($UnknownIsOpen, as Test-ReleaseWindow treats it).
+function Get-ReleaseWindowProblem([string[]] $Labels, [bool] $Website, [scriptblock] $WindowOpen, [bool] $UnknownIsOpen = $true) {
+    if ($Website -or $Labels -contains 'bug' -or $Labels -contains 'release') { return $null }
+    $open = & $WindowOpen
+    if ($null -eq $open) { $open = $UnknownIsOpen }
+    if (-not $open) { return $null }
+    return 'release window: fixes only (#1018). It queues after the tag, or once it carries the bug label (the version PR: release).'
+}
+
+# "Depends on #N" lines whose dependency isn't merged or closed (#647), as merge.ps1's refusal says it, or $null.
+# $Self is the PR's own number: a dependency on itself is never done, and the text says so. $Done lists "#N" that
+# count as done anyway (the PRs ahead of this one in a merge group, which merge before it). With $SkipUnreadable a
+# dependency gh couldn't read (a GitHub hiccup) is no reason to act (auto-queue); without, it is open.
+function Get-DependsProblem([string] $Repo, [string] $Body, [int] $Self = 0, [string[]] $Done = @(), [switch] $SkipUnreadable) {
+    $deps = @((Get-OpenDependencies $Repo $Body) | Where-Object { $_ -and $Done -notcontains $_ })
+    if ($SkipUnreadable) { $deps = @($deps | Where-Object { $_ -notmatch '\(unreadable\)$' }) }
+    if ($deps.Count -eq 0) { return $null }
+    $text = "it depends on $($deps -join ', '), not merged or closed yet."
+    if ($Self -gt 0 -and $deps -contains "#$Self") { $text += " (#$Self is this PR itself: a PR can't wait for itself, so remove that line.)" }
+    return $text
+}
+
+# The files of a PR for the self-review rule: gh lists at most 100, and when the PR has more, the full list comes from
+# the REST API (#2177, as merge.ps1 reads it). Returns Files and Full (the list is the whole one). A failed or short
+# read leaves the list cut short, which is never docs-only.
+function Resolve-PrFiles([string] $Repo, [int] $Pr, [string[]] $Files, [int] $Total) {
+    $files = @($Files | Where-Object { $_ })
+    if ($Total -le $files.Count) { return [pscustomobject]@{ Files = $files; Full = $true } }
+    $raw = Invoke-Gh @('api', '--paginate', "repos/$Repo/pulls/$Pr/files", '--jq', '.[].filename')
+    $all = @("$raw" -split "\r?\n" | Where-Object { $_ })
+    if ($all.Count -ge $Total) { return [pscustomobject]@{ Files = $all; Full = $true } }
+    return [pscustomobject]@{ Files = $files; Full = $false }
+}
+
+# Every rule above plus the issue references (#1075) and closing references (#1516, #1650) on one PR already queued
+# or armed, for auto-queue.ps1 and ci.yml's queue gate. $Pr is a PSObject with: Number, Body, Author (login), Labels
+# (names), Base (branch), Files, Total (the PR's file count), Linked (closingIssuesReferences as an array of
+# {number, repository}), and for the window -Window, a script block giving $true, $false or $null.
+# Returns the problems, each { Key; Text; Short }: Text is the rule's own refusal, Short a one-line form for a note.
+# $null when the PR's body isn't known (never a reason to act). -FailClosed is the gate's: an unreadable dependency
+# or window then counts against the PR; auto-queue leaves such a PR as it is.
+function Get-QueuedProblems($Pr, [string] $Repo, [scriptblock] $Window, [string[]] $EarlierInGroup = @(), [switch] $FailClosed) {
+    if ($null -eq $Pr.Body) { return $null }
+    $body = "$($Pr.Body)"
+    $renovate = "$($Pr.Author)" -in 'renovate', 'app/renovate'
+    $problems = New-Object System.Collections.Generic.List[object]
+    function Add-Problem([string] $Key, [string] $Text, [string] $Short = '') {
+        $problems.Add([pscustomobject]@{ Key = $Key; Text = $Text; Short = $(if ($Short) { $Short } else { $Text }) })
+    }
+    $site = "$($Pr.Base)" -eq 'website'
+    $w = Get-ReleaseWindowProblem @($Pr.Labels) $site $Window ([bool]$FailClosed)
+    if ($w) { Add-Problem 'window' $w }
+    $d = Get-DependsProblem $Repo $body ([int]$Pr.Number) $EarlierInGroup -SkipUnreadable:(-not $FailClosed)
+    if ($d) { Add-Problem 'depends' $d }
+    if (-not $renovate) {
+        $resolved = Resolve-PrFiles $Repo ([int]$Pr.Number) @($Pr.Files) ([int]$Pr.Total)
+        $sr = Get-SelfReviewProblem $body $false $resolved.Files $resolved.Full
+        if ($sr) { Add-Problem 'self-review' $sr }
+        $refs = Test-IssueRefs $body $Repo
+        if ($refs) { Add-Problem 'issue-refs' $refs }
+        $info = [pscustomobject]@{ body = $body; closingIssuesReferences = @($Pr.Linked) }
+        $stray = @((Get-StrayClosingOf $info $Repo).Stray)
+        if ($stray.Count -gt 0) {
+            $list = $stray -join ', '
+            Add-Problem "stray=$($stray -join ',')" "its merge would also close $list, which no Closes line at the top of its body names: name it there, or reword the mention (``deferred to #n``) or unlink it (#1516, #1650)." "its merge would also close $list, which no Closes line at the top names"
+        }
+    }
+    return $problems.ToArray()
+}

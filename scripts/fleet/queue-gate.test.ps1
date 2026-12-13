@@ -50,7 +50,8 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) "queue-gate-test-$PID"
 # The step writes into tmp (its RUNNER_TEMP); the fake gh reads from fake.
 New-Item -ItemType Directory -Force -Path "$dir\base\scripts\fleet", "$dir\fake", "$dir\tmp" | Out-Null
 # main's checkout holds the closing-reference check (#1650): the real script and the rules it dot-sources.
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'stray-closing.ps1'), (Join-Path $PSScriptRoot 'issue-refs.ps1') -Destination "$dir\base\scripts\fleet" -Force
+$baseFiles = 'stray-closing.ps1', 'issue-refs.ps1', 'queued-rules.ps1', 'depends-on.ps1', 'release-window.ps1', 'gh-call.ps1', 'self-review.pattern'
+Copy-Item -LiteralPath ($baseFiles | ForEach-Object { Join-Path $PSScriptRoot $_ }) -Destination "$dir\base\scripts\fleet" -Force
 $unix = $dir -replace '\\', '/'
 $pyUnix = ($python -replace '\\', '/') -replace '^([A-Za-z]):', '/$1'
 $utf8 = New-Object Text.UTF8Encoding $false
@@ -77,11 +78,33 @@ python3() { "PYTHON" "$@"; }
 pwsh() { powershell.exe -NoProfile -ExecutionPolicy Bypass "$@"; }
 '@).Replace('PYTHON', $pyUnix)
 [IO.File]::WriteAllText("$dir\step.sh", ($prelude + "`n" + $stepScript + "`n"), $utf8)
+# The PowerShell side's gh (QUEUE_GATE_GH): issue states from fake\issue-<n>.json (a missing file is unreadable), and the
+# release window from fake\window.txt (a count; missing is closed, 'x' is a failed call).
+$fakeGh = "$dir\fakegh.ps1"
+[IO.File]::WriteAllText($fakeGh, @'
+$all = $args -join ' '
+$d = $env:FAKE_WIN
+if ($args[0] -eq 'issue' -and $args[1] -eq 'list') {
+    $f = Join-Path $d 'window.txt'
+    if (-not (Test-Path $f)) { '0'; exit 0 }
+    $v = (Get-Content -Raw $f).Trim()
+    if ($v -eq 'x') { exit 1 }
+    $v; exit 0
+}
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)$') {
+    $f = Join-Path $d "issue-$($Matches[1]).json"
+    if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
+    exit 1
+}
+exit 1
+'@, $utf8)
 $mainGate = Join-Path $PSScriptRoot '..\pr_checks.py'
 
 function Set-Fake([string] $Name, [string] $Text) { [IO.File]::WriteAllText("$dir\fake\$Name", $Text, $utf8) }
-function New-Pr([int] $N, [string] $Head, [string[]] $Files = @('core/src/lib.rs'), [string[]] $Labels = @('fleet'), [string] $Author = 'fleet-account', $Body = '', [int[]] $Linked = @()) {
-    $pr = @{ headRefOid = $Head; author = @{ login = $Author }; body = $Body
+function New-Pr([int] $N, [string] $Head, [string[]] $Files = @('core/src/lib.rs'), [string[]] $Labels = @('fleet'), [string] $Author = 'fleet-account', $Body = 'No issue: a fixture', [int[]] $Linked = @(), [switch] $NoSelfReview, [string] $Base = 'main') {
+    # merge.ps1's rules are read again at the gate (#2192): a body carries the Self-review line unless the case is about it.
+    if (-not $NoSelfReview) { $Body = "$Body`nSelf-review: done (1 finding, 1 fixed)" }
+    $pr = @{ number = $N; baseRefName = $Base; changedFiles = @($Files).Count; headRefOid = $Head; author = @{ login = $Author }; body = $Body
         closingIssuesReferences = @($Linked | ForEach-Object { @{ number = $_; repository = @{ name = 'n'; owner = @{ login = 'o' } } } }); labels = @($Labels | ForEach-Object { @{ name = $_ } }); files = @($Files | ForEach-Object { @{ path = $_ } }) }
     Set-Fake "pr-$N.json" ($pr | ConvertTo-Json -Depth 4 -Compress)
 }
@@ -94,6 +117,7 @@ function Invoke-Gate([string] $Ref, [string] $Gate = $mainGate) {
     $env:FAKE = "$unix/fake"; $env:REPO = 'o/n'; $env:HEAD_REF = $Ref; $env:FLEET = 'fleet-account'
     $env:RUNNER_TEMP = "$unix/tmp"; $env:GH_TOKEN = 'unused'
     $env:QUEUE_GATE_WAITS = '0 0 0'
+    $env:QUEUE_GATE_GH = $fakeGh; $env:FAKE_WIN = "$dir\fake"
     Push-Location $dir
     $ErrorActionPreference = 'Continue'
     $out = & $bash "$unix/step.sh" 2>&1 | ForEach-Object { "$_" }
@@ -181,6 +205,59 @@ try {
     Set-Fake 'pr-7.json' ('{"headRefOid":"' + $h7 + '","author":{"login":"fleet-account"},"labels":[{"name":"fleet"}],"files":[]}')
     $r = Invoke-Gate $ref7
     Check ($r.Code -ne 0 -and $r.Out -match "can't read the PR's body") "a PR whose body can't be read fails closed (exit $($r.Code): $($r.Out))"
+    # #2192-#2195: the other rules merge.ps1 queued the PR under.
+    Set-Statuses $h7 @('mailbot-review/cleared')
+    New-Pr 7 $h7 -Body 'Closes #50' -NoSelfReview
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match "#7: its body has no 'Self-review: done") "a body that lost its Self-review line fails (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body 'nothing' -NoSelfReview -Files @('docs/a.md') -Labels @('fleet')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -notmatch 'Self-review' -and $r.Out -match 'names no issue') "a docs-only PR needs no Self-review line, but still names an issue (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body 'Closes #50' -Author 'app/renovate' -Labels @() -NoSelfReview
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "Renovate's PR needs no Self-review line (exit $($r.Code): $($r.Out))"
+    Set-Fake 'issue-99.json' '{"state":"open"}'
+    Set-Fake 'issue-98.json' '{"state":"closed"}'
+    New-Pr 7 $h7 -Body "Closes #50`nDepends on #98"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "a closed dependency passes (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body "Closes #50`nDepends on #99"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match '#7: it depends on #99, not merged or closed yet') "an open dependency fails (#2193) (exit $($r.Code): $($r.Out))"
+    Set-Fake 'entries.txt' "1 99`n2 7`n"
+    New-Pr 99 ('9' * 40)
+    Set-Statuses ('9' * 40) @('mailbot-review/cleared')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "a dependency on a PR ahead in the group counts as done (exit $($r.Code): $($r.Out))"
+    Set-Fake 'entries.txt' "1 7`n2 99`n"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'depends on #99') "one behind it in the queue does not (exit $($r.Code): $($r.Out))"
+    Set-Fake 'entries.txt' "1 7`n"
+    New-Pr 7 $h7 -Body "Closes #50`nDepends on #55"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match '#55 \(unreadable\)') "an unreadable dependency fails closed (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Body "Closes #50`nDepends on #7"
+    Set-Fake 'issue-7.json' '{"state":"open","pull_request":{"merged_at":null}}'
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'is this PR itself') "a PR depending on itself says so (exit $($r.Code): $($r.Out))"
+    # The release window: a feature PR fails while it is open, a bug fix, the version PR and the website don't.
+    New-Pr 7 $h7
+    Set-Fake 'window.txt' '1'
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match '#7: .*release window') "a feature PR fails while the release window is open (#2195) (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Labels @('fleet', 'bug')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "a bug fix passes in the window (exit $($r.Code): $($r.Out))"
+    New-Pr 7 $h7 -Base 'website' -Files @('website/index.html')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "a website PR passes in the window (exit $($r.Code): $($r.Out))"
+    Set-Fake 'window.txt' 'x'
+    New-Pr 7 $h7
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'release window') "a window gh can't read counts as open (exit $($r.Code): $($r.Out))"
+    Remove-Item -LiteralPath "$dir\fake\window.txt"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "and a closed one passes again (exit $($r.Code): $($r.Out))"
     # Until main has the script, the check is skipped.
     Remove-Item -LiteralPath "$dir\base\scripts\fleet\stray-closing.ps1"
     New-Pr 7 $h7 -Body "Closes #50`nfixes #51"
@@ -197,7 +274,7 @@ try {
     $r = Invoke-Gate $ref7 $old
     Check ($r.Code -eq 0 -and $r.Out -match 'no queue-gate yet') "main without queue-gate skips the gate (exit $($r.Code): $($r.Out))"
 } finally {
-    foreach ($v in 'FAKE', 'REPO', 'HEAD_REF', 'FLEET', 'RUNNER_TEMP', 'GH_TOKEN', 'QUEUE_GATE_WAITS') {
+    foreach ($v in 'FAKE', 'REPO', 'HEAD_REF', 'FLEET', 'RUNNER_TEMP', 'GH_TOKEN', 'QUEUE_GATE_WAITS', 'QUEUE_GATE_GH', 'FAKE_WIN') {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

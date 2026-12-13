@@ -32,7 +32,10 @@ if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'dequeuePull
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { '0'; exit 0 }
 # The fixes-only release window (#1072): closed in these tests; each call is recorded.
 if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') {
-    Add-Content -LiteralPath (Join-Path $d 'window.txt') -Value 'issue list release-window'; '0'; exit 0
+    Add-Content -LiteralPath (Join-Path $d 'window.txt') -Value 'issue list release-window'
+    if (Test-Path (Join-Path $d 'window-fail')) { exit 1 }
+    if (Test-Path (Join-Path $d 'window-open')) { '1'; exit 0 }
+    '0'; exit 0
 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'query=@') { Get-Content -Raw (Join-Path $d 'list.json'); exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
@@ -74,7 +77,7 @@ function Write-Status([string] $Sha, [string] $State = 'success', [string] $By =
     "[{`"context`":`"mailbot-review/cleared`",`"state`":`"$State`",`"created_at`":`"$At`",`"creator`":{`"login`":`"$By`"}}]" |
         Set-Content -Encoding utf8 (Join-Path $dir "status-$Sha.json")
 }
-function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = '', [string] $Base = 'main',
+function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = "$SR`nNo issue: a fixture", [string] $Base = 'main',
     $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @('core/src/lib.rs'), [string] $Commit = '', [int[]] $Linked = @(), [string] $Author = 'fleet-account') {
     @{
         id = "PR_node_$N"; number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft; author = @{ login = $Author }
@@ -100,6 +103,9 @@ function Write-Pr([int] $N, [string] $Ci = 'SUCCESS', [string] $Author = 'fleet-
     } | ConvertTo-Json -Depth 5 -Compress | Set-Content -Encoding utf8 (Join-Path $dir "pr-$N.json")
 }
 
+$SR = 'Self-review: done (1 finding, 1 fixed)'
+$armed = @{ enabledAt = '2026-11-28T21:00:00Z' }
+$before = '2026-11-28T20:00:00Z'
 $nodes = @(
     (New-Node 1),                                                     # queued
     (New-Node 2),                                                     # no status at all
@@ -135,20 +141,31 @@ $nodes = @(
     (New-Node 31 -Labels @('fleet', 'review-cleared') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'failed_checks' })),  # an outsider's marker: still an ejection
     (New-Node 32 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z'),   # armed on its current head (by hand): left alone
     # #1650: the body is re-checked, even for a PR armed on its current head.
-    (New-Node 33 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nIts own fix: fixes #51"),   # a stray keyword added after arming: disarmed
-    (New-Node 34 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50 and closes #51`n`n## Notes`nfixes #51 again; deferred to #60"),  # every closing issue named: left alone
-    (New-Node 35 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50" -Linked @(52)),   # a sidebar link no line names: disarmed
-    (New-Node 36 -Queue @{ state = 'QUEUED' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #53"),   # queued, stray: dequeued; its note is there already
-    (New-Node 37 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #54" -Removed @(@{ createdAt = '2026-11-28T21:30:00Z'; reason = 'removed' })),   # stray with a second set: a second note
-    (New-Node 38 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nupstream: fixes #55" -Author 'renovate')   # Renovate: exempt (GraphQL's login has no app/ prefix)
+    (New-Node 33 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nIts own fix: fixes #51`n$SR"),   # a stray keyword added after arming: disarmed
+    (New-Node 34 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50 and closes #51`n`n## Notes`nfixes #51 again; deferred to #60`n$SR"),  # every closing issue named: left alone
+    (New-Node 35 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n$SR" -Linked @(52)),   # a sidebar link no line names: disarmed
+    (New-Node 36 -Queue @{ state = 'QUEUED' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #53`n$SR"),   # queued, stray: dequeued; its note is there already
+    (New-Node 37 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nfixes #54`n$SR" -Removed @(@{ createdAt = '2026-11-28T21:30:00Z'; reason = 'removed' })),   # stray with a second set: a second note
+    (New-Node 38 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z' -Body "Closes #50`n`n## Notes`nupstream: fixes #55" -Author 'renovate'),   # Renovate: exempt (GraphQL's login has no app/ prefix)
+    # #2192-#2195: the other rules merge.ps1 queued the PR under, read again on an armed head.
+    (New-Node 39 -Auto $armed -Commit $before -Body "Closes #50"),                                  # the Self-review line lost: disarmed
+    (New-Node 40 -Auto $armed -Commit $before -Body "Tidying.`n$SR"),                                # no issue named any more: disarmed
+    (New-Node 41 -Auto $armed -Commit $before -Body "Closes #50`n$SR`nDepends on #99"),              # an open dependency: disarmed
+    (New-Node 42 -Auto $armed -Commit $before -Body "Closes #50`n$SR`nDepends on #98"),              # a closed one: left alone
+    (New-Node 43 -Auto $armed -Commit $before -Body "Closes #50`n$SR`nDepends on #56"),              # unreadable: left alone
+    (New-Node 44 -Auto $armed -Commit $before -Labels @('fleet', 'review-cleared')),                 # a feature PR: disarmed once the window opens
+    (New-Node 45 -Auto $armed -Commit $before -Labels @('fleet', 'review-cleared', 'bug')),          # a bug fix: stays in the window
+    (New-Node 46 -Auto $armed -Commit $before -Base 'website'),                                      # website: no window
+    (New-Node 47 -Auto $armed -Commit $before -Body "Closes #50`n`nSome text`n`nThis fixes #57"),  # two problems: one note naming both
+    (New-Node 48 -Auto $armed -Commit $before -Body "Nothing`nfixes #58" -Author 'renovate')         # Renovate: no body rules   # Renovate: exempt (GraphQL's login has no app/ prefix)
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..38) { Write-Pr $n }
+foreach ($n in 1..48) { Write-Pr $n }
 # #36 already has its note (this head, this stray set); #37 has a note for another set on the same head.
-@{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-disarmed $(Head 36) --><!-- auto-queue-body $(Head 36) #53 -->"; author = @{ login = 'github-actions' } }) } |
+@{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-disarmed $(Head 36) --><!-- auto-queue-body $(Head 36) stray=#53 -->"; author = @{ login = 'github-actions' } }) } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-36.json')
-@{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-disarmed $(Head 37) --><!-- auto-queue-body $(Head 37) #53 -->"; author = @{ login = 'github-actions' } }) } |
+@{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-disarmed $(Head 37) --><!-- auto-queue-body $(Head 37) stray=#53 -->"; author = @{ login = 'github-actions' } }) } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-37.json')
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
@@ -222,6 +239,15 @@ try {
     Check (-not ($out -match '#30 skipped: the merge queue removed it') -and @($lines -match '^pr merge 30 ').Count -eq 1) "auto-queue's own dequeue of this head isn't an ejection:`n$out"
     Check ($out -match '#31 skipped: the merge queue removed it \(failed_checks\)' -and @($lines -match '^pr merge 31 ').Count -eq 0) "an outsider's marker never forgives an ejection:`n$out"
     Check ($out -match '#32 skipped: already queued \(armed on this head\)' -and @($lines -match '^pr (merge|comment) 32 ').Count -eq 0) "a PR armed on its current head is left alone:`n$out"
+    # #2192-#2195: the other rules, on a PR armed on its current head.
+    Check ($out -match "#39 disarmed: .*Self-review: done" -and @($lines -match '^pr merge 39 .*--disable-auto').Count -eq 1 -and @($lines -match '^pr comment 39 ').Count -eq 1) "a lost Self-review line disarms (#2192):`n$out"
+    Check ($out -match '#40 disarmed: .*names no issue' -and @($lines -match '^pr merge 40 .*--disable-auto').Count -eq 1) "a body that names no issue any more disarms (#2194):`n$out"
+    Check ($out -match '#41 disarmed: it depends on #99, not merged or closed yet' -and @($lines -match '^pr merge 41 .*--disable-auto').Count -eq 1) "an open dependency disarms (#2193):`n$out"
+    Check ($out -match '#42 skipped: already queued' -and @($lines -match '^pr (merge|comment) 42 ').Count -eq 0) "a closed dependency leaves it alone:`n$out"
+    Check ($out -match '#43 skipped: already queued' -and @($lines -match '^pr (merge|comment) 43 ').Count -eq 0) "an unreadable dependency never disarms:`n$out"
+    Check ($out -match '#44 skipped: already queued' -and @($lines -match '^pr (merge|comment) 44 ').Count -eq 0) "a feature PR is left alone while the window is closed:`n$out"
+    Check ($out -match '#47 disarmed: .*Self-review: done.*; its merge would also close #57' -and @($lines -match '^pr comment 47 ').Count -eq 1) "two problems get one note and one line, naming both:`n$out"
+    Check ($out -match '#48 skipped' -and @($lines -match '^pr (merge|comment) 48 ').Count -eq 0) "Renovate's PR is exempt from the body rules:`n$out"
     # #1650: the body of an armed or queued PR is read again, before the armed-on-this-head skip.
     Check ($out -match '#33 disarmed: its merge would also close #51, which no Closes line' -and @($lines -match '^pr merge 33 .*--disable-auto').Count -eq 1) "a stray keyword added after arming disarms a PR armed on its head:`n$out"
     $note33 = @($lines -match '^pr comment 33 ')
@@ -266,6 +292,21 @@ try {
     Check ($code -eq 0 -and @($lines -match '^pr comment (20|6) ').Count -eq 0) "no second note for the same head (exit $code):`n$($lines -join "`n")"
     Check (@($lines -match '^pr comment 9 ').Count -eq 1) 'a note for an older head is no note for this one'
 
+    # #2195: with the window open, an armed feature PR is disarmed; a bug fix, the website and a failed list call are not.
+    Set-Content -LiteralPath (Join-Path $dir 'window-open') -Value 'x'
+    Remove-Item -LiteralPath $changes, (Join-Path $dir 'window.txt') -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    Check ($out -match '#44 disarmed: .*release window' -and @($lines -match '^pr merge 44 .*--disable-auto').Count -eq 1 -and @($lines -match '^pr comment 44 ').Count -eq 1) "an armed feature PR is disarmed while the window is open:`n$out"
+    Check (@($lines -match '^pr (merge|comment) (45|46) ').Count -eq 0) "a bug fix, a website PR and Renovate's PR stay armed:`n$out"
+    Check (@(Get-Content (Join-Path $dir 'window.txt')).Count -eq 1) 'the window is still asked once per run'
+    Remove-Item -LiteralPath (Join-Path $dir 'window-open')
+    Set-Content -LiteralPath (Join-Path $dir 'window-fail') -Value 'x'
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    Check (@($lines -match '^pr (merge|comment) 44 ').Count -eq 0) "a failed window lookup disarms nothing (#2195):`n$out"
+    Remove-Item -LiteralPath (Join-Path $dir 'window-fail')
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -DryRun) -join "`n"
     Check (-not (Test-Path $changes) -and $out -match '#1 \| merge: #1 passes every check \(dry run') "a dry run changes nothing:`n$out"

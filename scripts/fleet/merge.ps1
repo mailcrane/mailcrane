@@ -115,6 +115,7 @@ function Get-FirstFailedStep($Check) {
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'depends-on.ps1')
 . (Join-Path $PSScriptRoot 'issue-refs.ps1')
+. (Join-Path $PSScriptRoot 'queued-rules.ps1')
 
 $owner, $name = $Repo.Split('/', 2)
 
@@ -148,9 +149,9 @@ if ($labels -notcontains 'fleet') { Exit-Refused 'it has no fleet label: the fle
 # `release-window` label (the alpha tracking issue), or the RELEASE_WINDOW variable is 1 (the auto-queue
 # workflow passes it as an environment variable), only PRs labelled `bug` queue into main, and the
 # release's own version PR, labelled `release`.
-if (-not $website -and $labels -notcontains 'bug' -and $labels -notcontains 'release' -and (Test-ReleaseWindow $Repo)) {
-    Exit-Refused 'release window: fixes only (#1018). It queues after the tag, or once it carries the bug label (the version PR: release).'
-}
+# The rule is shared with auto-queue's and the queue gate's re-checks (#2195).
+$windowProblem = Get-ReleaseWindowProblem $labels $website { Test-ReleaseWindow $Repo }
+if ($windowProblem) { Exit-Refused $windowProblem }
 # The fleet's account: who gh is signed in as, or MERGE_FLEET_ACCOUNT where gh runs as an app that has
 # no user (the auto-queue workflow, #690).
 $me = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { Invoke-Gh @('api', 'user', '--jq', '.login') }
@@ -174,8 +175,9 @@ if (-not $clearedAt) {
 }
 
 # Every "Depends on #N" in the body is done (#647): merged PRs and closed issues.
-$deps = Get-OpenDependencies $Repo "$($info.body)"
-if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not merged or closed yet." }
+# Shared with the re-checks after queueing (#2193).
+$depsProblem = Get-DependsProblem $Repo "$($info.body)" $Pr
+if ($depsProblem) { Exit-Refused $depsProblem }
 
 # The self-review is recorded (#981, rule 117): #962 was queued and merged while its self-review was still
 # running. Exempt: docs-only PRs (docs/, website/, .claude/agents/ and top-level *.md files) and
@@ -183,17 +185,9 @@ if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not me
 # docs-only. HTML comments in the body (the template's) are dropped before matching. The pattern is the
 # one in self-review.pattern, which pr_checks.py and auto-ready read too (#1200).
 # A missing or empty file refuses, as auto-ready does: an empty pattern would match any body (#1223).
-$selfReviewFile = Join-Path $PSScriptRoot 'self-review.pattern'
-$selfReviewPattern = if (Test-Path -LiteralPath $selfReviewFile) { "$(Get-Content -Raw -Encoding UTF8 -LiteralPath $selfReviewFile)".Trim() } else { '' }
-$docsOnly = $files.Count -gt 0 -and ($files.Count -lt 100 -or $filesFull) -and
-    @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
-if (-not $renovate -and -not $docsOnly -and -not $selfReviewPattern) {
-    Exit-Refused "scripts/fleet/self-review.pattern is missing or empty, so the self-review line can't be checked (#1223)."
-}
-# -cnotmatch: case-sensitive, as Python and grep -E read the pattern (#1223).
-if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -cnotmatch "(?m)$selfReviewPattern") {
-    Exit-Refused "its body has no 'Self-review: done (<n> findings, <m> fixed)' line of its own, in exactly that form: run /code-review on the whole diff, push the fixes, then fill it in; remarks go on the next line (#981, #1200)."
-}
+# The rule is Get-SelfReviewProblem (queued-rules.ps1), shared with the re-checks after queueing (#2192).
+$selfReviewProblem = Get-SelfReviewProblem "$($info.body)" $renovate $files ($files.Count -lt 100 -or $filesFull)
+if ($selfReviewProblem) { Exit-Refused $selfReviewProblem }
 # It names its issue (#1075): "Closes #n", "Part of #n" with what's left or an item, or "No issue: <reason>"
 # (issue-refs.ps1). Read here, when it's queued, so an edited body counts at once. Renovate's are exempt.
 if (-not $renovate) {
