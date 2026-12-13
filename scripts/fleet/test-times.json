@@ -9,7 +9,7 @@
   "ci-cancel.test.ps1": 2,
   "ci-changes.test.ps1": 25,
   "ci-fleet-paths.test.ps1": 2,
-  "clear.test.ps1": 6,
+  "clear.test.ps1": 16,
   "close-issue.test.ps1": 12,
   "close-merged.test.ps1": 12,
   "closed-unproven.test.ps1": 3,

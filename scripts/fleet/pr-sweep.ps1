@@ -31,6 +31,12 @@ activity, while waiting on someone), READY-TO-QUEUE, and UNQUEUED (ready to queu
 not in the merge queue: a stuck auto-queue or a lapsed app token; #951, rule 120)
 (cleared at the head, green, QA done or not needed, not queued).
 
+In the ALERTS table (sweep-alerts.ps1), each failing the sweep and in `-Out json`'s `alerts`: QUEUE BLOCKED
+(#2128: a cleared head auto-queue refused, with the reason from its note on that head, the owner and the
+note's age) and STAGE-WAIT (#2129: a fleet PR waiting too long for the seat that owns its next step: review
+90 min, queue 60 min, push after findings 120 min; one row per PR, none where UNQUEUED, QUEUE BLOCKED or
+FINDINGS-STALE already names it).
+
 Two more tables (#738): IDLE SEATS, the seats with nothing on GitHub showing them at work (rule 114,
 #929): no board item In progress or In review (QA: in QA), no push to one of their PRs in the last 20
 minutes, and no open PR waiting on them. A PR's seat is its board item's Seat field. Each idle row says
@@ -235,16 +241,20 @@ query($o: String!, $n: String!, $sq: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
-        number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt createdAt
+        number title body isDraft isCrossRepository headRefOid baseRefName mergeable mergeStateStatus updatedAt createdAt
         author { login } editor { login }
+        # auto-queue's note on the head, for QUEUE BLOCKED (#2128): the reason a cleared head wasn't queued.
+        comments(last: 30) { nodes { createdAt body author { __typename login } } }
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path changeType } }
         mergeQueueEntry { state position }
         # Unresolved threads' newest comment, for FINDINGS-STALE (#2012).
         reviewThreads(first: 50) { nodes { isResolved comments(last: 10) { nodes { createdAt body } } } }
-        timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT]) {
+        timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT, READY_FOR_REVIEW_EVENT]) {
           nodes {
             __typename
+            # When a draft turned ready, for STAGE-WAIT review (#2129).
+            ... on ReadyForReviewEvent { createdAt }
             ... on RemovedFromMergeQueueEvent { createdAt reason }
             ... on AddedToMergeQueueEvent { createdAt }
             ... on HeadRefForcePushedEvent { createdAt }
@@ -546,6 +556,13 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $idle = [int]($At - ([datetime]$pr.updatedAt).ToUniversalTime()).TotalMinutes
         if ($idle -gt 60 -and $waiting -notin 'queue', 'owner (wip)') { $flags += 'IDLE' }
 
+        # For the STAGE-WAIT rows (#2129): when it turned ready (the newest ReadyForReviewEvent, or when it was
+        # opened when the timeline no longer holds one), and when the findings it waits on were set.
+        $readyEvent = @($pr.timelineItems.nodes) | Where-Object { $_ -and $_.__typename -eq 'ReadyForReviewEvent' -and $_.createdAt } |
+                ForEach-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Sort-Object | Select-Object -Last 1
+        $readyAt = if ($readyEvent) { $readyEvent } elseif ($pr.createdAt) { ([datetime]$pr.createdAt).ToUniversalTime() } else { $null }
+        $findingsAt = if ($waiting -in 'owner (findings)', 'owner (QA findings)' -and $findings -is [hashtable] -and $findings.At) { ([datetime]$findings.At).ToUniversalTime() } else { $null }
+
         if ($cleared) { $notes += 'cleared' }
         if ($android) { $notes += if ($qaDone) { 'QA passed' } else { 'needs QA' } }
         if ($findings -is [hashtable] -and "$($findings.Description)") { $notes += "$($findings.Description)" }
@@ -566,6 +583,12 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             PushedAt = $pushedAt
             # 'push' for a real push time, 'commit' when only the commit time is known (#1822).
             PushSource = if ($push) { $push.Kind } else { $null }
+            # Not in the table; for QUEUE BLOCKED and STAGE-WAIT (#2128, #2129).
+            ClearedAt = $clearedAt
+            GreenAt = $greenAt
+            ReadyAt = $readyAt
+            ReadySource = if ($readyEvent) { 'ready' } elseif ($readyAt) { 'opened' } else { $null }
+            FindingsAt = $findingsAt
         }
     }
     return , $rows
@@ -1088,7 +1111,7 @@ function Get-MigrationClashes($Data) {
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 . (Join-Path $PSScriptRoot 'sweep-flaky.ps1')
-. (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012)
+. (Join-Path $PSScriptRoot 'sweep-alerts.ps1')   # NIGHTLY-FAILED, FLAKY-UNSPECCED, FINDINGS-STALE, TUNNEL-DOWN (#2012), QUEUE BLOCKED (#2128), STAGE-WAIT (#2129)
 
 if ($env:PR_SWEEP_LIB) { return }
 
@@ -1295,6 +1318,15 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
     $alerts += @(Get-TunnelRows $rows $tunnel $alertNow)
 }
 $alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
+# QUEUE BLOCKED (#2128) and STAGE-WAIT (#2129), from data already read: no further call per PR (rule 128).
+# The owner is the PR's seat as the seat tables read it: the board Seat, or the Owner line (alone with -NoBoard).
+$alertPrSeat = if ($signals -and $signals.PrSeat) { $signals.PrSeat } else {
+    $ps = @{}
+    foreach ($pr in @($data.data.repository.pullRequests.nodes)) { if ($pr) { $s = Get-PrSeat $pr @{} $fleetLogin; if ($s) { $ps[[int]$pr.number] = $s } } }
+    $ps
+}
+$alerts += @(Get-QueueBlockedRows $data $rows $alertNow $alertPrSeat $fleetLogin $NotNow)
+$alerts += @(Get-StageWaitRows $data $rows $alertNow $alertPrSeat $alerts $NotNow)
 
 # FLAKY rows (#1951): a failed test that passed on a re-run of the same head. A fixture supplies flakyRuns,
 # flakyJobs, flakyLogs and flakyIssues and makes no call; a table sweep on this machine reads
