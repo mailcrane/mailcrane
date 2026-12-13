@@ -80,6 +80,7 @@ class LongListCompositionTest {
 
     @After
     fun noStepComposedTooMany() = assertTrue(overs.joinToString("\n"), overs.isEmpty())
+
     private val listState = LazyListState()
     private lateinit var state: androidx.compose.runtime.MutableState<MessageListState>
 
@@ -144,7 +145,9 @@ class LongListCompositionTest {
         compose.runOnIdle { runBlocking { listState.scrollToItem(listState.layoutInfo.totalItemsCount - 1) } }
 
     private fun fling() {
-        compose.onRoot().performTouchInput { swipeUp(startY = bottom * 0.9f, endY = bottom * 0.2f, durationMillis = 100) }
+        compose.onRoot().performTouchInput {
+            swipeUp(startY = bottom * 0.9f, endY = bottom * 0.2f, durationMillis = 100)
+        }
     }
 
     private fun checkLongList(apart: Long) {
