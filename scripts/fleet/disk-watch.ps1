@@ -180,7 +180,8 @@ if (Test-Path -LiteralPath $StateFile) {
         if (-not $alive) {
             $again = Read-State
             if ("$($again.lastExit)" -ne '') { $alive = $true }
-            elseif ($again.pid -and $again.started) { $state = $again }
+            elseif ("$($again.pid)" -ne "$($state.pid)") { $alive = $true }   # another run owns the state now: its row isn't ours to write
+            elseif ($again.started) { $state = $again }
         }
         if (-not $alive) {
             $reason = 'the sweep process ended without a result'

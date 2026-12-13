@@ -158,6 +158,16 @@ try {
     $j = Read-Json $sRace
     Check (-not (Test-Path -LiteralPath "$sRace.csv") -and "$($j.lastExit)" -eq '0') "no false 'lost' row when the result lands between the reads; lastExit stays 0 (got '$($j.lastExit)'): $($r.Out)"
 
+    # (#1968 review) A different run took over the state (another pid, still running): no 'lost' row, its state kept.
+    $sOther = Join-Path $dir 'other.json'
+    Set-Content -LiteralPath $sOther -Encoding utf8 -Value ('{"pid":' + $dead.Id + ',"startTicks":1,"started":"2026-11-29T00:00:00Z","freeBeforeGB":"21.0","lastExit":""}')
+    $hook2 = Join-Path $dir 'other-hook.ps1'
+    Set-Content -LiteralPath $hook2 -Encoding utf8 -Value ('Set-Content -LiteralPath ''' + $sOther + ''' -Encoding utf8 -Value ''{"pid":' + $PID + ',"started":"2026-12-13T00:00:00Z"}''')
+    $env:DISK_WATCH_TEST_AFTER_FIRST_READ = $hook2
+    try { $r = Invoke-Watch 45 $sOther } finally { Remove-Item Env:DISK_WATCH_TEST_AFTER_FIRST_READ -ErrorAction SilentlyContinue }
+    $j = Read-Json $sOther
+    Check (-not (Test-Path -LiteralPath "$sOther.csv") -and "$($j.pid)" -eq "$PID" -and "$($j.lastExit)" -eq '') "a state taken over by another pid gets no 'lost' row and is left as it is (got pid '$($j.pid)', lastExit '$($j.lastExit)'): $($r.Out)"
+
     # (#1968) The sweep's own start and free space, and UTF-8 output, reach the row.
     'utf8' | Set-Content -LiteralPath $heavyMode
     $sUtf = Join-Path $dir 'utf8.json'
