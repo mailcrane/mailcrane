@@ -259,7 +259,7 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         if ($null -ne $files -and $files.Count -ge 100) { $files = $null }
         # On the alpha path: listed (or a release item), or a PR closing one that is.
         $alphaPath = $Alpha.ContainsKey($n) -or ($null -ne $c.files -and @(Get-ClosedRefs "$($c.body)" | Where-Object { $Alpha.ContainsKey([int]$_) }).Count -gt 0)
-        $target = if ($hasFleet) { Get-ItemBoard $labels $files "$($c.body)" $alphaPath } else { 'app' }
+        $target = if ($hasFleet) { Get-ItemBoard $labels $files "$($c.body)" $alphaPath "$($c.milestone.title)" } else { 'app' }
         $other = if ($target -eq 'app') { 'fleet' } else { 'app' }
         $on = if ($where.ContainsKey($n)) { $where[$n] } else { @{} }
         $state = "$($c.state)"

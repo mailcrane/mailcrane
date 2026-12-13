@@ -135,10 +135,14 @@ The agent runs on a maintainer's Claude token, so:
 | `needs-human` | Needs real devices, real accounts or a judgement call |
 | `needs-decision` | Blocked until a maintainer decides |
 | `accepted` | A feature request maintainers have agreed to |
-| `security` | Touches sign-in, credentials, TLS, encryption or the sanitiser |
+| `bug` · `feature` | What kind of issue it is: something broken, or something new |
+| `data-loss` | A bug that can lose mail or data. Reports count open ones as serious. |
+| `blocked` | Waiting on something outside this item (see its comments) |
+| `security` | Touches sign-in, credentials, TLS, encryption or the sanitiser (an area, not a vulnerability report: see [SECURITY.md](SECURITY.md)) |
 | `post-1.0` | Not until after 1.0. Please don't claim yet. |
-| `m0` … `m8` | Milestone (see ROADMAP.md) |
 | `area:core` · `area:android` · `area:design` · `area:docs` · `area:ci` | Which part of the project |
+
+The roadmap's stage (M0 to M8, see ROADMAP.md) is the issue's **milestone** (`m0` … `m8`), not a label.
 
 ## Trying the app
 

@@ -972,7 +972,7 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
 # access counts, so a spec comment counts only from $Fleet (the fleet's account) and a PR names an issue only
 # if $Fleet opened it; with $Fleet unknown (a fixture without it), nothing from text counts.
 # - SPECCED-UNLABELLED: an open issue with a spec comment over 2 hours old and no agent-ready label, nor a
-#   label that holds it on purpose ($NotNow, wontfix, duplicate), so no seat can take it;
+#   label that holds it on purpose ($NotNow), so no seat can take it;
 # - READY-UNDISPATCHED: agent-ready for over 6 hours (by the label's own event; the issue's age when that
 #   isn't known), not held, not claimed (a claim assigns it), with no open fleet PR naming it (Closes, Fixes,
 #   Resolves or Part of, lists included) and no board item In progress or In review; bugs first, then the
@@ -982,7 +982,7 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
 function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
     $repo = $Data.data.repository
     $rows = @()
-    $held = @($NotNow) + @('wontfix', 'duplicate')
+    $held = @($NotNow)
     $labelsOf = { param($i) @($i.labels.nodes | ForEach-Object { "$($_.name)" }) }
     $isHeld = { param($labels) @($labels | Where-Object { $_ -in $held }).Count -gt 0 }
     foreach ($issue in @($Data.data.openIssues.nodes)) {
@@ -1128,7 +1128,7 @@ if ($Json) {
     $queryFile = [IO.Path]::GetTempFileName()
     [IO.File]::WriteAllText($queryFile, $query)
     try {
-        $held = (@('agent-ready') + $NotNow + @('wontfix', 'duplicate') | ForEach-Object { "-label:$_" }) -join ' '
+        $held = (@('agent-ready') + $NotNow | ForEach-Object { "-label:$_" }) -join ' '
         $specSearch = "repo:$Repo is:issue is:open comments:>0 $held"
         $raw = Invoke-Gh @('api', 'graphql', '-F', "query=@$queryFile", '-f', "o=$owner", '-f', "n=$name", '-f', "sq=$specSearch")
     } finally {

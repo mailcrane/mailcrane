@@ -40,7 +40,6 @@ LABELS = {
     "area:design": ("BFD0FF", "Brand, icons and UI design"),
     "area:docs": ("BFD0FF", "Documentation"),
     "area:ci": ("BFD0FF", "CI, tooling and repo setup"),
-    **{f"m{i}": ("E3EAFF", f"Milestone M{i}") for i in range(9)},
     "pre-launch": ("E3EAFF", "Checks before going public"),
 }
 
@@ -110,7 +109,9 @@ def parse_roadmap(text: str):
         # so imported tasks get a reminder rather than the label.
         agent_candidate = "agent-ready" in labels
         labels.discard("agent-ready")
-        labels.add(milestone)
+        # An mN task gets the milestone, not a label (#1079); "pre-launch" is a label.
+        if milestone == "pre-launch":
+            labels.add(milestone)
         if milestone == "m8":
             labels.add("post-1.0")
         if milestone != "pre-launch":
@@ -227,14 +228,16 @@ def main():
             print("\n".join(lines))
             continue
         title = f"{tag} {task['title']}"
-        print(f"issue  {title}  ({', '.join(task['labels'])})")
+        print(f"issue  {title}  ({', '.join(task['labels'])})  milestone {task['milestone']}")
         if apply:
             args = ["issue", "create", "--title", title, "--body", body_for(task)]
             for lab in task["labels"]:
                 args += ["--label", lab]
-            # Milestones are named like the labels: m0, m1, …
+            # The milestones are named m0, m1, … (#1079: no mN labels any more).
             if task["milestone"] in milestones:
                 args += ["--milestone", task["milestone"]]
+            elif task["milestone"] != "pre-launch":
+                print(f"warn   milestone {task['milestone']} doesn't exist: {tag} is created without one")
             gh(*args)
 
     print(f"\n{len(tasks)} open tasks found." + ("" if apply else " Dry run: add --apply to create them."))
