@@ -1618,10 +1618,10 @@ pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 /// name 1 plus 2 a parameter (a key and a value, #1884). Text a response
 /// keeps as a whole string counts 1 item for each [`KEPT_BYTES_PER_ITEM`]
 /// bytes kept (#2094): an untagged OK/NO/BAD's text and code, an unknown
-/// response's name and an ESEARCH tag, and a FETCH's flags (all of them
-/// summed) and INTERNALDATE (#2097). It counts what was kept, not what
-/// was read: `String::from_utf8_lossy` keeps each invalid byte as U+FFFD,
-/// 3 bytes. The byte budget counts what was read, not what parsing it
+/// response's name and an ESEARCH tag, and a FETCH's INTERNALDATE and
+/// flags (all of them summed, and never less than 1 a flag, #2097). It
+/// counts what was kept, not what was read: `String::from_utf8_lossy`
+/// keeps each invalid byte as U+FFFD, 3 bytes. The byte budget counts what was read, not what parsing it
 /// kept, which can be about 20 times as much.
 /// At about 50 bytes an item this is about 125 MiB at worst, where the
 /// byte budget alone allowed a few GiB. It is sized for the largest real
@@ -1665,7 +1665,6 @@ fn items(u: &Untagged, tag: &str) -> usize {
         }
         Untagged::List(item) => item.attributes.len(),
         Untagged::Fetch(data) => {
-            let flags = data.flags.as_ref().map_or(0, Vec::len);
             let addresses = data
                 .envelope
                 .as_ref()
@@ -1678,19 +1677,24 @@ fn items(u: &Untagged, tag: &str) -> usize {
                 })
             });
             // Flags and the date are quoted strings or literals, kept
-            // lossily: the bytes of all flags are summed, then counted, so
-            // short real flags add little (#2097).
-            let flag_bytes = data.flags.as_ref().map_or(0, |flags| {
-                flags
+            // lossily (#2097). The flags count 1 each, or 1 for each 50
+            // bytes of them all, whichever is more: real flags, even long
+            // keywords, cost what they did, so the largest real answer
+            // still fits, and huge ones cost what they keep.
+            let flags = data.flags.as_ref().map_or(0, |flags| {
+                let bytes = flags
                     .iter()
-                    .fold(0usize, |n, flag| n.saturating_add(flag.len()))
+                    .fold(0usize, |n, flag| n.saturating_add(flag.len()));
+                flags.len().max(text_items(bytes))
             });
-            let date_bytes = data.internal_date.as_ref().map_or(0, String::len);
+            let date = data
+                .internal_date
+                .as_ref()
+                .map_or(0, |d| text_items(d.len()));
             flags
                 .saturating_add(addresses.saturating_mul(4))
                 .saturating_add(names)
-                .saturating_add(text_items(flag_bytes))
-                .saturating_add(text_items(date_bytes))
+                .saturating_add(date)
         }
         Untagged::Search(list) => list.len(),
         // Each UID a range stands for, as `* SEARCH` would list it: the
@@ -1796,8 +1800,9 @@ mod items_tests {
         );
     }
 
-    /// #2097: a FETCH counts 1, 1 a flag, and 1 for each 50 bytes of all
-    /// its flags and its INTERNALDATE kept, rounded down; hand-counted.
+    /// #2097: a FETCH counts 1; its flags 1 each, or 1 for each 50 bytes of
+    /// them all if that is more; and 1 for each 50 bytes of INTERNALDATE,
+    /// rounded down. Hand-counted.
     #[test]
     fn fetch_flags_and_date_count_one_item_each_50_bytes_kept() {
         let fetch = |flags: Vec<String>, date: Option<String>| {
@@ -1812,23 +1817,31 @@ mod items_tests {
         assert_eq!(date.len(), 26);
         // As before: the response and 2 flags.
         assert_eq!(items(&fetch(real, Some(date)), "A0001"), 3);
-        // 100 U+FFFD are 300 bytes: the response, the flag, 6.
+        // 100 U+FFFD are 300 bytes: the response and 6.
         let wide = "\u{FFFD}".repeat(100);
-        assert_eq!(items(&fetch(vec![wide], None), "A0001"), 8);
-        // A 300-byte date: the response, 6.
+        assert_eq!(items(&fetch(vec![wide], None), "A0001"), 7);
+        // A 300-byte date: the response and 6.
         assert_eq!(items(&fetch(Vec::new(), Some("a".repeat(300))), "A0001"), 7);
-        // Bytes of all flags add up before rounding: 2 x 25 is 1 more.
+        // Bytes of all flags add up before rounding: 3 x 40 is 2, under
+        // the 3 flags; 2 x 75 is 3, over the 2 flags.
+        assert_eq!(items(&fetch(vec!["a".repeat(40); 3], None), "A0001"), 4);
+        assert_eq!(items(&fetch(vec!["a".repeat(75); 2], None), "A0001"), 4);
+        // 99 and 100 bytes in one flag: 1 and 2.
+        assert_eq!(items(&fetch(vec!["a".repeat(99)], None), "A0001"), 2);
+        assert_eq!(items(&fetch(vec!["a".repeat(100)], None), "A0001"), 3);
+        // A QRESYNC SELECT's flags with long real keywords (20 of 15
+        // bytes): 21, as before, so the largest real answer still fits.
         assert_eq!(
-            items(&fetch(vec!["a".repeat(25); 2], None), "A0001"),
-            1 + 2 + 1
+            items(
+                &fetch(vec!["$MailFlagBit0xx".to_owned(); 20], None),
+                "A0001"
+            ),
+            21
         );
-        // 49 and 50 bytes: 0 and 1 more.
-        assert_eq!(items(&fetch(vec!["a".repeat(49)], None), "A0001"), 2);
-        assert_eq!(items(&fetch(vec!["a".repeat(50)], None), "A0001"), 3);
-        // `MAX_FLAGS` short flags: 4,096 x 5 bytes is 409 more.
+        // `MAX_FLAGS` short flags: 1 each.
         assert_eq!(
             items(&fetch(vec!["\\Seen".to_owned(); 4_096], None), "A0001"),
-            1 + 4_096 + 409
+            1 + 4_096
         );
     }
 
