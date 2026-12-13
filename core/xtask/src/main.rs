@@ -22,8 +22,9 @@ use std::fmt::Display;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 type Error = String;
 
@@ -248,8 +249,12 @@ fn real_main() -> Result<ExitCode, Error> {
     let mut results = Vec::new();
     for step in steps {
         say(format_args!("\n==> {}", step.name));
-        let outcome = match (step.run)(&ctx) {
-            Ok(Outcome::Failed(why)) => Outcome::Failed(with_cause(why, take_first_error())),
+        let _ = take_first_error();
+        let result = (step.run)(&ctx);
+        // Taken after every step, so a cause never moves on to the next one.
+        let cause = take_first_error();
+        let outcome = match result {
+            Ok(Outcome::Failed(why)) => Outcome::Failed(with_cause(why, cause)),
             Ok(outcome) => outcome,
             Err(message) => Outcome::Failed(message),
         };
@@ -493,13 +498,18 @@ fn forward(mut reader: impl Read, mut sink: impl Write) -> Option<String> {
             continue;
         }
         pending.extend_from_slice(&buf[..n]);
-        while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+        // A line that never ends (a progress bar) is not kept for ever.
+        if pending.len() > 65_536 {
+            pending.clear();
+        }
+        while let Some(end) = pending.iter().position(|&b| b == b'\n' || b == b'\r') {
             let line: Vec<u8> = pending.drain(..=end).collect();
             first = first.or_else(|| first_error_line(&String::from_utf8_lossy(&line)));
         }
     }
     first.or_else(|| first_error_line(&String::from_utf8_lossy(&pending)))
 }
+
 /// Runs a command in `dir`, inheriting stdio. Failure to start is an `Err`.
 fn run<S: AsRef<OsStr>>(dir: &Path, program: &str, args: &[S]) -> Result<bool, Error> {
     run_env(dir, program, args, &[])
@@ -530,20 +540,27 @@ fn run_env<S: AsRef<OsStr>>(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start `{program}`: {e}"))?;
-    let out = child
-        .stdout
-        .take()
-        .map(|r| thread::spawn(move || forward(r, io::stdout())));
-    let err = child
-        .stderr
-        .take()
-        .map(|r| thread::spawn(move || forward(r, io::stderr())));
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    if let Some(r) = child.stdout.take() {
+        thread::spawn(move || {
+            let _ = out_tx.send(forward(r, io::stdout()));
+        });
+    }
+    if let Some(r) = child.stderr.take() {
+        thread::spawn(move || {
+            let _ = err_tx.send(forward(r, io::stderr()));
+        });
+    }
     let status = child
         .wait()
         .map_err(|e| format!("could not wait for `{program}`: {e}"))?;
+    // A daemon the command started may keep a pipe open for ever: wait a few
+    // seconds for the rest of the output, not until the job times out.
+    let wait = Duration::from_secs(5);
     // stderr first: rustc and cargo put their errors there.
-    let err = err.and_then(|h| h.join().ok()).flatten();
-    let out = out.and_then(|h| h.join().ok()).flatten();
+    let err = err_rx.recv_timeout(wait).ok().flatten();
+    let out = out_rx.recv_timeout(wait).ok().flatten();
     set_first_error(err.or(out).filter(|_| !status.success()));
     Ok(status.success())
 }
@@ -1895,6 +1912,15 @@ mod tests {
             first_error_line(&long).map(|l| l.chars().count()),
             Some(200)
         );
+    }
+
+    #[test]
+    fn a_carriage_return_ends_a_line_and_an_endless_one_is_dropped() {
+        let mut sink = Vec::new();
+        let first = forward(&b"Building 3/10\rerror: could not compile\r"[..], &mut sink);
+        assert_eq!(first.as_deref(), Some("error: could not compile"));
+        let endless = vec![b'x'; 200_000];
+        assert_eq!(forward(&endless[..], &mut Vec::new()), None);
     }
 
     #[test]
