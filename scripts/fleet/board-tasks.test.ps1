@@ -64,7 +64,9 @@ $tasks = @(
     (Task 'task-10' 'no number here' 'mailbot.dev1'),
     (Task 'task-11' '#109 retried as #110' 'mailbot.dev1'),
     (Task 'task-12' 'More work, follow-up of #100' 'mailbot.dev2' 'in-progress'),
-    (Task 'task-13' 'Spec #107, depends on #100' 'mailbot.dev3' 'in-progress')
+    (Task 'task-13' 'Spec #107, depends on #100' 'mailbot.dev3' 'in-progress'),
+    (Task 'task-14' 'Stacked work, builds on #100' 'mailbot.dev1' 'in-progress'),
+    (Task 'task-15' 'More stacked work (stacked on #100)' 'mailbot.dev2' 'in-progress')
 )
 @{ tasks = $tasks } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $dir 'tasks.json') -Encoding utf8
 function Node([string] $Type, [string] $State, [bool] $Merged = $false) { @{ __typename = $Type; state = $State; merged = $Merged } }
@@ -87,7 +89,7 @@ try {
     Check ($r.Code -eq 0) "dry run exits 0 (got $($r.Code)):`n$($r.Out)"
     Check ($r.Changes.Count -eq 0) 'without -Apply nothing is written'
     foreach ($t in 'task-1', 'task-3', 'task-4', 'task-8', 'task-9', 'task-11') { Check ($r.Out -match "(?m)^BOARD-TASK done $t\b") "dry run says $t would be done" }
-    Check ($r.Out -notmatch 'task-12|task-13') 'a number after follow-up of / depends on is not the task''s own'
+    Check ($r.Out -notmatch 'task-1[2-5]') 'a number after follow-up of / depends on is not the task''s own'
     Check ($r.Out -match '(?m)^BOARD-TASK left task-5\b.*#106') 'a PR closed unmerged with the issue open is listed'
 
     $r = Invoke-Tasks -Apply

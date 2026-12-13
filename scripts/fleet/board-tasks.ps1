@@ -57,10 +57,10 @@ $tasks = @(@($board.tasks) | Where-Object { $_ -and "$($_.status)" -ne 'done' })
 # The numbers each open task names: every #n in the title, and the branch's "<n>-" prefix.
 $refs = @{}
 foreach ($t in $tasks) {
-    # A number after "follow-up of", "after", "depends on", "blocked by" or "needs" is someone else's work, not this task's.
+    # A number after "follow-up of", "after", "depends on", "blocked by", "builds on", "stacked on" or "needs" is someone else's work, not this task's.
     $nums = @([regex]::Matches("$($t.title)", '#(\d{1,7})\b') | Where-Object {
             $before = "$($t.title)".Substring(0, $_.Index)
-            $before -cnotmatch '(?i)(follow-?ups?( (of|to|on))?|after|depends on|blocked by|needs|requires)[\s:(]*$'
+            $before -cnotmatch '(?i)(follow-?ups?( (of|to|on))?|after|depends on|blocked by|builds? on|stacked (on|atop|upon)|needs|requires)[\s:(]*$'
         } | ForEach-Object { [int]$_.Groups[1].Value })
     if ("$($t.branch)" -match '^(\d{1,7})-') { $nums += [int]$Matches[1] }
     $refs[$t.id] = @($nums | Select-Object -Unique)
