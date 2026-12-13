@@ -809,7 +809,17 @@ fn fixture_test_args(nextest: bool) -> [Vec<&'static str>; 2] {
         ("mailcrane-core", "fixtures"),
         ("mailcrane-ffi", DEBUG_FIXTURES),
     ]
-    .map(|(krate, feature)| test_args(nextest, &["-p", krate, "--features", feature, "--lib"]))
+    .map(|(krate, feature)| {
+        let rest = [
+            "-p",
+            krate,
+            "--features",
+            feature,
+            "--lib",
+            "--no-fail-fast",
+        ];
+        test_args(nextest, &rest)
+    })
 }
 
 // ---------------------------------------------------------- release guard
@@ -1409,15 +1419,26 @@ mod tests {
     fn the_fixture_commands_carry_no_name_filter() {
         for nextest in [true, false] {
             let [core, ffi] = fixture_test_args(nextest);
-            assert!(
-                core.ends_with(&["--features", "fixtures", "--lib"]),
-                "{core:?}"
-            );
-            assert!(
-                ffi.ends_with(&["--features", "debug-fixtures", "--lib"]),
-                "{ffi:?}"
-            );
-            assert!(core.contains(&"mailcrane-core") && ffi.contains(&"mailcrane-ffi"));
+            let head: &[&str] = if nextest {
+                &["nextest", "run"]
+            } else {
+                &["test"]
+            };
+            for (got, krate, feature) in [
+                (core, "mailcrane-core", "fixtures"),
+                (ffi, "mailcrane-ffi", "debug-fixtures"),
+            ] {
+                let tail = [
+                    "-p",
+                    krate,
+                    "--features",
+                    feature,
+                    "--lib",
+                    "--no-fail-fast",
+                ];
+                let want: Vec<&str> = head.iter().copied().chain(tail).collect();
+                assert_eq!(got, want);
+            }
         }
     }
 
