@@ -1615,8 +1615,13 @@ pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 /// each response counts 1, plus its capability atoms, LIST attributes,
 /// FETCH flags, SEARCH numbers and VANISHED ranges, 4 for each ENVELOPE
 /// address (it holds three byte strings), and for each BODYSTRUCTURE file
-/// name 1 plus 2 a parameter (a key and a value, #1884). The byte budget counts what was
-/// read, not what parsing it kept, which can be about 20 times as much.
+/// name 1 plus 2 a parameter (a key and a value, #1884). Text a response
+/// keeps as a whole string counts 1 item for each [`KEPT_BYTES_PER_ITEM`]
+/// bytes kept (#2094): an untagged OK/NO/BAD's text and code, an unknown
+/// response's name and an ESEARCH tag. It counts what was kept, not what
+/// was read: `String::from_utf8_lossy` keeps each invalid byte as U+FFFD,
+/// 3 bytes. The byte budget counts what was read, not what parsing it
+/// kept, which can be about 20 times as much.
 /// At about 50 bytes an item this is about 125 MiB at worst, where the
 /// byte budget alone allowed a few GiB. It is sized for the largest real
 /// answer: a QRESYNC SELECT's flag changes (CONDSTORE fetches are
@@ -1627,15 +1632,36 @@ pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 #[doc(hidden)]
 pub const MAX_COMMAND_ITEMS: usize = 2_500_000;
 
+/// Bytes of kept text that count as 1 item in [`MAX_COMMAND_ITEMS`]
+/// (#2094): the 50 bytes an item its worst case assumes, so text alone
+/// can't hold more than that. Rounded down, so a short `* OK done` still
+/// counts 1, its response; the bytes left over are under 50 a response.
+const KEPT_BYTES_PER_ITEM: usize = 50;
+
+/// The items `len` bytes of kept text count for.
+fn text_items(len: usize) -> usize {
+    len / KEPT_BYTES_PER_ITEM
+}
+
 /// How many items `u` counts for in [`MAX_COMMAND_ITEMS`], in the answer to
 /// the command tagged `tag`.
 fn items(u: &Untagged, tag: &str) -> usize {
     let inner = match u {
         Untagged::Capability(list) | Untagged::Enabled(list) => list.len(),
-        Untagged::Condition { text, .. } => match &text.code {
-            Some(Code::Capability(list)) => list.len(),
-            _ => 0,
-        },
+        // The text and code are kept until the tagged reply, each up to a
+        // line long and 3 times that once lossily decoded (#2094).
+        Untagged::Condition { text, .. } => {
+            let (code, kept) = match &text.code {
+                Some(Code::Capability(list)) => (list.len(), 0),
+                Some(Code::Other { name, args }) => (
+                    0,
+                    name.len()
+                        .saturating_add(args.as_ref().map_or(0, String::len)),
+                ),
+                None => (0, 0),
+            };
+            code.saturating_add(text_items(kept.saturating_add(text.text.len())))
+        }
         Untagged::List(item) => item.attributes.len(),
         Untagged::Fetch(data) => {
             let flags = data.flags.as_ref().map_or(0, Vec::len);
@@ -1657,25 +1683,35 @@ fn items(u: &Untagged, tag: &str) -> usize {
         Untagged::Search(list) => list.len(),
         // Each UID a range stands for, as `* SEARCH` would list it: the
         // collectors expand them (#1753).
+        // The `(TAG ..)` string is kept too, up to a line long (#2094).
         Untagged::Esearch {
             tag: their,
             uid,
             all,
-        } if answers(their.as_deref(), *uid, tag) => all.iter().fold(0usize, |n, (a, b)| {
-            let len = usize::try_from(b.saturating_sub(*a)).unwrap_or(usize::MAX);
-            n.saturating_add(len.saturating_add(1))
-        }),
+        } if answers(their.as_deref(), *uid, tag) => all
+            .iter()
+            .fold(0usize, |n, (a, b)| {
+                let len = usize::try_from(b.saturating_sub(*a)).unwrap_or(usize::MAX);
+                n.saturating_add(len.saturating_add(1))
+            })
+            .saturating_add(text_items(their.as_ref().map_or(0, String::len))),
         // One no collector reads (another command's, or in sequence
         // numbers) is never expanded, so each range counts once, not each
         // UID: a hostile `1:4000000000` for another tag can't fail the
         // command (#1923), and the ranges kept are still bounded.
-        Untagged::Esearch { all, .. } => all.len(),
+        Untagged::Esearch {
+            tag: their, all, ..
+        } => all
+            .len()
+            .saturating_add(text_items(their.as_ref().map_or(0, String::len))),
         Untagged::Vanished { uids, .. } => uids.len(),
+        // An unknown response keeps its name, an atom up to a line long
+        // (#2094).
+        Untagged::Other { name } => text_items(name.len()),
         Untagged::FetchMalformed { .. }
         | Untagged::Exists(_)
         | Untagged::Expunge(_)
-        | Untagged::Namespace { .. }
-        | Untagged::Other { .. } => 0,
+        | Untagged::Namespace { .. } => 0,
     };
     inner.saturating_add(1)
 }
@@ -1710,7 +1746,66 @@ fn push_untagged(
 #[cfg(test)]
 mod items_tests {
     use super::items;
-    use crate::parser::{FetchData, RawAttachmentName, Untagged};
+    use crate::parser::{Code, Condition, FetchData, RawAttachmentName, RespText, Untagged};
+
+    fn condition(code: Option<Code>, text: String) -> Untagged {
+        Untagged::Condition {
+            condition: Condition::No,
+            text: RespText { code, text },
+        }
+    }
+
+    /// #2094: an untagged OK/NO/BAD counts 1, plus 1 for each 50 bytes of
+    /// text and code it keeps, rounded down; the oracle is hand-counted.
+    #[test]
+    fn kept_text_counts_one_item_each_50_bytes() {
+        // A short line, as any session sees: only the response.
+        assert_eq!(items(&condition(None, "done".to_owned()), "A0001"), 1);
+        assert_eq!(items(&condition(None, "a".repeat(49)), "A0001"), 1);
+        assert_eq!(items(&condition(None, "a".repeat(50)), "A0001"), 2);
+        // 6,400 bytes: 128 items and the response.
+        assert_eq!(items(&condition(None, "a".repeat(6_400)), "A0001"), 129);
+        // Counted as kept: 100 U+FFFD are 300 bytes, 6 items.
+        assert_eq!(items(&condition(None, "\u{FFFD}".repeat(100)), "A0001"), 7);
+        // The code's name and args count with the text: 10 + 90 + 100.
+        let code = Code::Other {
+            name: "A".repeat(10),
+            args: Some("b".repeat(90)),
+        };
+        assert_eq!(
+            items(&condition(Some(code), "c".repeat(100)), "A0001"),
+            1 + 4
+        );
+        // A capability code still counts its atoms, and the text its bytes.
+        let caps = Code::Capability(vec!["IMAP4rev1".to_owned(); 3]);
+        assert_eq!(
+            items(&condition(Some(caps), "d".repeat(100)), "A0001"),
+            1 + 3 + 2
+        );
+    }
+
+    /// #2094: an unknown response's name and an ESEARCH tag count 1 for
+    /// each 50 bytes too.
+    #[test]
+    fn kept_names_and_esearch_tags_count_one_item_each_50_bytes() {
+        let other = Untagged::Other {
+            name: "A".repeat(6_400),
+        };
+        assert_eq!(items(&other, "A0001"), 129);
+        let short = Untagged::Other {
+            name: "XYZZY".to_owned(),
+        };
+        assert_eq!(items(&short, "A0001"), 1);
+        let esearch = |tag: String, uid| Untagged::Esearch {
+            tag: Some(tag),
+            uid,
+            all: vec![(1, 1)],
+        };
+        // Another command's: the response, the range, the tag.
+        assert_eq!(items(&esearch("a".repeat(6_400), true), "A0001"), 130);
+        // This command's tag is short: the response and the one UID.
+        assert_eq!(items(&esearch("A0001".to_owned(), true), "A0001"), 2);
+    }
 
     /// #1884: the attachment names a FETCH keeps count toward
     /// `MAX_COMMAND_ITEMS`: 1 a name and 2 a parameter (a key and a value).
