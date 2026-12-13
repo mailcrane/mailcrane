@@ -4,14 +4,16 @@ pr-sweep's FLAKY rows (#1951, rule 141): a test that failed in CI and passed on 
 
 .DESCRIPTION
 Dot-sourced by pr-sweep.ps1. Functions over data handed in, with an $Io table of readers (Runs, Jobs, Log,
-Issues, PrHead), so the tests and the -Json fixture make no network call. The step only reports; it never
+Issues), so the tests and the -Json fixture make no network call. The step only reports; it never
 re-runs anything.
 
 A candidate is a failed run or attempt of ci.yml in the last 24 h that a later run or attempt of the same
 head passed: (a) a re-run attempt that passed after an earlier attempt failed, or two runs of one head_sha
-(pull_request, workflow_dispatch, push), the earlier red and the later green; (b) a merge_group run for
-gh-readonly-queue/main/pr-<N>-<base> that failed, when the same PR head passed afterwards. Only a failed
-job whose first failed step is a test step counts (an Install toolchain failure or a cancel is no flake).
+(pull_request, workflow_dispatch, push), the earlier red and the later green. A run whose failed job makes
+the cancel-on-* jobs cancel the rest ends "cancelled", so failure, cancelled and timed_out all count. Only a failed
+job whose failed step is a test step counts (an Install toolchain failure or a job that was only cancelled is no flake).
+Not covered: the merge queue. Its group commits are squashes with one parent and its runs carry no pull request,
+so the PR head a later pass would have to match can't be read reliably; the rule was dropped, not guessed.
 The failed test is named from the job log, the issue found by a title search.
 Read-only; the cache is a local file, rebuilt when it is bad.
 #>
@@ -48,7 +50,7 @@ function Format-FlakyName([string] $Text) {
 
 # A log line without the runner's timestamp prefix and ANSI colours.
 function Format-FlakyLogLine([string] $Line) {
-    return ("$Line" -replace "\x1b\[[0-9;?]*[A-Za-z]", '' -replace '^\s*\d{4}-\d\d-\d\dT[\d:.]+Z ', '' -replace "`r$", '')
+    return ("$Line" -replace "\x1b\[[0-9;?]*[A-Za-z]", '' -replace '^\s*\d{4}-\d\d-\d\dT[\d:.]+Z ', '' -replace "`r$", '' -replace '^\ufeff', '')
 }
 
 # The failed tests named in one job's log (at most 5, sanitised); an empty list when none is found.
@@ -99,69 +101,77 @@ function Select-FlakyTestJobs($Jobs) {
     return , $out
 }
 
-# The candidate runs from a listing: each { Run; Attempts (the failed attempt numbers to look at); Queue (merge
-# queue); Pr; PrHead }. Rule: only a failed run or attempt that a later one of the same code passed.
-function Get-FlakyCandidates($Runs, $Io) {
+# The candidate runs from a listing: each { Run; Attempts (the failed attempt numbers to look at); Pr }.
+# Rule: only a failed run or attempt that a later one of the same code passed.
+function Get-FlakyCandidates($Runs) {
     $runs = @($Runs | Where-Object { $_ })
     $cands = @()
-    $byId = @{}
     # (a) re-run attempts: attempt > 1 that passed means the attempts before it were red or cancelled; the jobs say which.
     foreach ($r in $runs) {
         if ("$($r.event)" -eq 'merge_group') { continue }
         if ([int]$r.run_attempt -gt 1 -and "$($r.conclusion)" -eq 'success') {
-            $cands += [pscustomobject]@{ Run = $r; Attempts = @(1..([int]$r.run_attempt - 1)); Queue = $false; Pr = $null }
+            $cands += [pscustomobject]@{ Run = $r; Attempts = @(1..([int]$r.run_attempt - 1)); Pr = $null }
         }
     }
-    # (a) two runs of one head: the earlier failed, the later passed.
+    # (a) two runs of one head: the earlier failed (or ended cancelled by a failed job), the later passed.
     $plain = @($runs | Where-Object { "$($_.event)" -in 'pull_request', 'workflow_dispatch', 'push' })
-    foreach ($g in ($plain | Group-Object { "$($_.head_sha)" })) {
+    foreach ($g in ($plain | Group-Object { "$($_.head_sha)|$($_.event)" })) {
         $sorted = @($g.Group | Sort-Object { [datetime]$_.created_at })
         foreach ($f in $sorted) {
-            if ("$($f.conclusion)" -ne 'failure') { continue }
+            if ("$($f.conclusion)" -notin 'failure', 'cancelled', 'timed_out') { continue }
             $later = @($sorted | Where-Object { "$($_.conclusion)" -eq 'success' -and [datetime]$_.created_at -gt [datetime]$f.created_at -and $_.id -ne $f.id })
             if ($later.Count -gt 0) {
-                $cands += [pscustomobject]@{ Run = $f; Attempts = @([int]$f.run_attempt); Queue = $false; Pr = $null }
+                $cands += [pscustomobject]@{ Run = $f; Attempts = @(1..[math]::Max(1, [int]$f.run_attempt)); Pr = $null }
             }
         }
     }
-    # (b) merge queue: the PR number only from the branch the queue creates, the PR head from the group commit.
-    $mg = @($runs | Where-Object { "$($_.event)" -eq 'merge_group' -and "$($_.head_branch)" -match '^gh-readonly-queue/main/pr-(\d+)-' })
-    foreach ($f in @($mg | Where-Object { "$($_.conclusion)" -eq 'failure' })) {
-        $null = "$($f.head_branch)" -match '^gh-readonly-queue/main/pr-(\d+)-'
-        $n = [int]$Matches[1]
-        $prHead = & $Io.PrHead "$($f.head_sha)"
-        if (-not $prHead) { continue }
-        $ft = [datetime]$f.created_at
-        $laterPr = @($runs | Where-Object { "$($_.event)" -eq 'pull_request' -and "$($_.head_sha)" -eq "$prHead" -and "$($_.conclusion)" -eq 'success' -and [datetime]$_.created_at -gt $ft })
-        $laterMg = @($mg | Where-Object { [int]($_.head_branch -replace '^gh-readonly-queue/main/pr-(\d+)-.*$', '$1') -eq $n -and "$($_.conclusion)" -eq 'success' -and [datetime]$_.created_at -gt $ft -and "$(& $Io.PrHead "$($_.head_sha)")" -eq "$prHead" })
-        if ($laterPr.Count -gt 0 -or $laterMg.Count -gt 0) {
-            $cands += [pscustomobject]@{ Run = $f; Attempts = @([int]$f.run_attempt); Queue = $true; Pr = $n }
-        }
+    # The two rules can name one run twice (a re-run chain): one candidate per run, its attempts joined.
+    $merged = @()
+    foreach ($g in ($cands | Group-Object { "$($_.Run.id)" })) {
+        $att = @($g.Group | ForEach-Object { $_.Attempts } | Sort-Object -Unique)
+        $merged += [pscustomobject]@{ Run = $g.Group[0].Run; Attempts = $att; Pr = $null }
     }
-    return , $cands
+    return , $merged
 }
 
-# The issue tracking a flake, from one search's rows (number, title, state, authorAssociation): a title starting
-# "Flaky:" that holds the test's last segment, by an author with write access. Open wins over closed.
-function Select-FlakyIssue($Found, [string] $Segment) {
-    $ok = @($Found | Where-Object {
-            $_ -and "$($_.title)" -match '^(?i)\s*flaky:' -and "$($_.title)".IndexOf($Segment, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
-            "$($_.authorAssociation)".ToUpperInvariant() -in $FlakyTrustedAuthors })
-    $open = @($ok | Where-Object { "$($_.state)".ToUpperInvariant() -eq 'OPEN' } | Sort-Object { [int]$_.number })
-    if ($open.Count -gt 0) { return [pscustomobject]@{ Number = [int]$open[0].number; State = 'open' } }
-    $closed = @($ok | Sort-Object { [int]$_.number })
-    if ($closed.Count -gt 0) { return [pscustomobject]@{ Number = [int]$closed[0].number; State = 'closed' } }
+# A date as UTC, or $null when it isn't one.
+function ConvertTo-FlakyUtc($Value) {
+    $d = [datetime]::MinValue
+    if ($null -eq $Value -or "$Value" -eq '') { return $null }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $d)) { return $d }
     return $null
 }
 
-# The cache file: { listing: {at, runs}, jobs: {key: {at, jobs}}, logs: {key: {at, names}}, issues: {name: {at, found}}, parents: {sha: head} }.
+# The issue tracking a flake, from one search's rows (number, title, state, authorAssociation, closedAt): a title
+# starting "Flaky:" that holds the test's last segment as a whole word, by an author with write access. Open wins
+# over closed. A closed one that was closed after the failing run ($RunAt) is the fix for this very failure: it
+# counts as filed (State 'closed', Since $true); one closed before it means the test flaked again.
+function Select-FlakyIssue($Found, [string] $Segment, $RunAt = $null) {
+    $word = '(?<!\w)' + [regex]::Escape($Segment) + '(?!\w)'
+    $ok = @($Found | Where-Object {
+            $_ -and "$($_.title)" -match '^(?i)\s*flaky:' -and "$($_.title)" -match "(?i)$word" -and
+            "$($_.authorAssociation)".ToUpperInvariant() -in $FlakyTrustedAuthors })
+    $open = @($ok | Where-Object { "$($_.state)".ToUpperInvariant() -eq 'OPEN' } | Sort-Object { [int]$_.number })
+    if ($open.Count -gt 0) { return [pscustomobject]@{ Number = [int]$open[0].number; State = 'open'; Since = $false } }
+    $runUtc = ConvertTo-FlakyUtc $RunAt
+    $closed = @($ok | Sort-Object { [int]$_.number })
+    foreach ($c in $closed) {
+        $cl = ConvertTo-FlakyUtc $c.closedAt
+        if ($runUtc -and $cl -and $cl -gt $runUtc) { return [pscustomobject]@{ Number = [int]$c.number; State = 'closed'; Since = $true } }
+    }
+    if ($closed.Count -gt 0) { return [pscustomobject]@{ Number = [int]$closed[0].number; State = 'closed'; Since = $false } }
+    return $null
+}
+
+# The cache file: { listing: {at, runs}, jobs: {key: {at, jobs}}, logs: {key: {at, names}}, issues: {name: {at, found}} }.
 function Read-FlakyState([string] $Path) {
-    $empty = @{ listing = $null; jobs = @{}; logs = @{}; issues = @{}; parents = @{} }
+    $empty = @{ listing = $null; jobs = @{}; logs = @{}; issues = @{} }
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $empty }
     try {
         $o = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
-        $s = @{ listing = $o.listing; jobs = @{}; logs = @{}; issues = @{}; parents = @{} }
-        foreach ($k in 'jobs', 'logs', 'issues', 'parents') { if ($o.$k) { foreach ($p in $o.$k.PSObject.Properties) { $s[$k][$p.Name] = $p.Value } } }
+        $s = @{ listing = $o.listing; jobs = @{}; logs = @{}; issues = @{} }
+        foreach ($k in 'jobs', 'logs', 'issues') { if ($o.$k) { foreach ($p in $o.$k.PSObject.Properties) { $s[$k][$p.Name] = $p.Value } } }
         return $s
     } catch { return $empty }
 }
@@ -180,24 +190,12 @@ function Test-FlakyFresh($Entry, [datetime] $Now, [timespan] $Ttl) {
 }
 
 # The FLAKY rows. $Io: Runs (-> the run objects of the last 24 h, plus Capped via a second property), Jobs (runId, attempt -> jobs or $null),
-# Log (jobId -> text or $null when gone), Issues (search name -> rows or $null), PrHead (group commit sha -> PR head sha or $null).
-# Returns { Rows; Notes }. A reader that fails gives $null: that part is skipped, never an error.
+# Log (jobId -> text or $null when gone), Issues (search name -> rows or $null).
+# Returns { Rows; Notes }. A reader that fails gives $null: that part is skipped, never an error (a failed issue search shows "issue search failed", unflagged).
 function Get-FlakeTestRows($Io, $State, [datetime] $Now) {
     $notes = @()
     $now = $Now.ToUniversalTime()
     $iso = { param($d) $d.ToString('o') }
-    # The group commit's PR head never changes: cached with the rest.
-    $rawPrHead = $Io.PrHead
-    $Io = @{} + $Io
-    $Io.PrHead = {
-        param($sha)
-        $e = $State.parents["$sha"]
-        if ($e -and (Test-FlakyFresh $e $now $FlakyLogTtl)) { if ($e.head) { return "$($e.head)" } else { return $null } }
-        $h = & $rawPrHead "$sha"
-        # A group commit with one parent (a squash queue) has no PR head: that is cached too, so it costs one call.
-        $State.parents["$sha"] = @{ at = (& $iso $now); head = "$h" }
-        return $h
-    }.GetNewClosure()
     $runs = $null
     if (Test-FlakyFresh $State.listing $now $FlakyListingTtl) {
         $runs = @($State.listing.runs); $capped = [bool]$State.listing.capped
@@ -208,7 +206,7 @@ function Get-FlakeTestRows($Io, $State, [datetime] $Now) {
         $State.listing = @{ at = (& $iso $now); runs = $runs; capped = $capped }
     }
     if ($capped) { $notes += 'flaky: listing capped (more than 300 CI runs in 24 h; the oldest are missed).' }
-    $cands = Get-FlakyCandidates $runs $Io; $cands = @($cands)
+    $cands = Get-FlakyCandidates $runs; $cands = @($cands)
     $rows = @()
     foreach ($c in $cands) {
         $r = $c.Run
@@ -234,10 +232,13 @@ function Get-FlakeTestRows($Io, $State, [datetime] $Now) {
                     $logAt = if ($null -eq $log) { $now.Subtract($FlakyLogTtl).Add([timespan]::FromHours(1)) } else { $now }
                     $State.logs[$lk] = @{ at = (& $iso $logAt); names = @($names) }
                 }
-                if ($names.Count -eq 0) { $names = @('(test not found in log)') }
+                # No name in the log: shown, but not flagged. No issue could ever clear it.
+                $noName = ($names.Count -eq 0)
+                if ($noName) { $names = @('(test not found in log)') }
                 foreach ($name in $names) {
                     $issue = $null
-                    if ($name -ne '(test not found in log)') {
+                    $searchFailed = $false
+                    if (-not $noName) {
                         $seg = Get-FlakySearchName $name
                         $ik = $seg.ToLowerInvariant()
                         $found = $null
@@ -249,15 +250,15 @@ function Get-FlakeTestRows($Io, $State, [datetime] $Now) {
                                 $State.issues[$ik] = @{ at = (& $iso $now); found = @($found) }
                             }
                         }
-                        if ($null -ne $found) { $issue = Select-FlakyIssue $found $seg }
+                        if ($null -ne $found) { $issue = Select-FlakyIssue $found $seg $r.created_at } else { $searchFailed = $true }
                     }
-                    $filed = if (-not $issue) { 'UNFILED' } elseif ($issue.State -eq 'open') { "filed #$($issue.Number)" } else { "filed #$($issue.Number) (closed: flaked again)" }
-                    $text = "FLAKY $($j.Name) > $($j.Step): $name  PR $(if ($pr) { "#$pr" } else { 'unknown' })  run $($r.id) attempt $att  $filed$(if ($c.Queue) { '  (merge queue)' })"
+                    $filed = if ($noName) { 'no test name in the log' } elseif ($searchFailed) { 'issue search failed' } elseif (-not $issue) { 'UNFILED' } elseif ($issue.State -eq 'open') { "filed #$($issue.Number)" } elseif ($issue.Since) { "filed #$($issue.Number) (closed since)" } else { "filed #$($issue.Number) (closed: flaked again)" }
+                    $text = "FLAKY $($j.Name) > $($j.Step): $name  PR $(if ($pr) { "#$pr" } else { 'unknown' })  run $($r.id) attempt $att  $filed"
                     $rows += [pscustomobject][ordered]@{
                         test = $name; job = $j.Name; step = $j.Step; pr = $pr; runId = [int64]$r.id; attempt = [int]$att
                         event = "$($r.event)"; headSha = "$($r.head_sha)"
                         issue = $(if ($issue) { $issue.Number } else { $null }); issueState = $(if ($issue) { $issue.State } else { $null })
-                        flagged = [bool](-not $issue -or $issue.State -ne 'open'); text = $text; at = [datetime]$r.created_at
+                        flagged = [bool](-not $noName -and -not $searchFailed -and (-not $issue -or ($issue.State -ne 'open' -and -not $issue.Since))); text = $text; at = [datetime]$r.created_at
                     }
                 }
             }
@@ -269,14 +270,14 @@ function Get-FlakeTestRows($Io, $State, [datetime] $Now) {
 
 # Prune what is older than its ttl, so the file doesn't grow for ever.
 function Optimize-FlakyState($State, [datetime] $Now) {
-    foreach ($k in 'jobs', 'logs', 'parents') {
+    foreach ($k in 'jobs', 'logs') {
         foreach ($key in @($State[$k].Keys)) { if (-not (Test-FlakyFresh $State[$k][$key] $Now $FlakyLogTtl)) { $State[$k].Remove($key) } }
     }
     foreach ($key in @($State.issues.Keys)) { if (-not (Test-FlakyFresh $State.issues[$key] $Now $FlakyIssueTtl)) { $State.issues.Remove($key) } }
 }
 
 # The readers for a fixture: the keys flakyRuns (the listing), flakyJobs ("runId/attempt"), flakyLogs (job id),
-# flakyIssues (search name) and flakyParents (group commit -> PR head). Nothing reaches the network.
+# flakyIssues (search name). Nothing reaches the network.
 function New-FlakyFixtureIo($Fix) {
     $get = { param($obj, $key) if ($obj -and $obj.PSObject.Properties[$key]) { $obj.PSObject.Properties[$key].Value } else { $null } }
     return @{
@@ -284,7 +285,6 @@ function New-FlakyFixtureIo($Fix) {
         Jobs    = { param($id, $att) $v = & $get $Fix.flakyJobs "$id/$att"; if ($null -eq $v) { $null } else { , @($v) } }.GetNewClosure()
         Log     = { param($id) $v = & $get $Fix.flakyLogs "$id"; if ($null -eq $v) { $null } else { "$v" } }.GetNewClosure()
         Issues  = { param($name) $v = & $get $Fix.flakyIssues "$name"; if ($null -eq $v) { , @() } else { , @($v) } }.GetNewClosure()
-        PrHead  = { param($sha) & $get $Fix.flakyParents "$sha" }.GetNewClosure()
     }
 }
 
@@ -308,16 +308,18 @@ function New-FlakyLiveIo([scriptblock] $GhCall, [string] $Repo, [datetime] $Now)
         }.GetNewClosure()
         Jobs   = { param($id, $att) $raw = & $GhCall @('api', "repos/$Repo/actions/runs/$id/attempts/$att/jobs?per_page=100"); if (-not $raw) { $null } else { , @(($raw | ConvertFrom-Json).jobs) } }.GetNewClosure()
         Log    = { param($id) $raw = & $GhCall @('api', "repos/$Repo/actions/jobs/$id/logs"); if (-not $raw) { $null } else { "$raw" } }.GetNewClosure()
+        # The search API, not `gh issue list --json`: that has no author association (gh exits 1 on the field),
+        # and the search items carry author_association and closed_at. No phrase quotes: Windows PowerShell 5.1
+        # drops the quotes of an argument with spaces; the words are matched whole in Select-FlakyIssue.
         Issues = { param($name)
-            $q = ('"' + ("$name" -replace '["\x00-\x1f]', '') + '" in:title')
-            $raw = & $GhCall @('issue', 'list', '--repo', $Repo, '--state', 'all', '--search', $q, '--json', 'number,title,state,authorAssociation', '--limit', '5')
-            if ($null -eq $raw) { $null } else { $list = ConvertFrom-JsonList $raw; , $list }
-        }.GetNewClosure()
-        PrHead = { param($sha)
-            $raw = & $GhCall @('api', "repos/$Repo/commits/$sha")
-            if (-not $raw) { return $null }
-            $c = $raw | ConvertFrom-Json
-            if (@($c.parents).Count -ge 2) { "$($c.parents[1].sha)" } else { $null }
+            $words = ("$name" -replace '["\x00-\x1f]', ' ').Trim()
+            $q = [uri]::EscapeDataString("repo:$Repo is:issue in:title $words")
+            $raw = & $GhCall @('api', "search/issues?q=$q&per_page=20")
+            if ($null -eq $raw -or "$raw" -eq '') { return $null }
+            try { $res = "$raw" | ConvertFrom-Json } catch { return $null }
+            $rows = @(@($res.items) | Where-Object { $_ } | ForEach-Object {
+                    [pscustomobject]@{ number = $_.number; title = "$($_.title)"; state = "$($_.state)"; authorAssociation = "$($_.author_association)"; closedAt = $(if ($_.closed_at -is [datetime]) { $_.closed_at.ToUniversalTime().ToString('o') } else { "$($_.closed_at)" }) } })
+            , $rows
         }.GetNewClosure()
     }
 }

@@ -1261,7 +1261,7 @@ if ($alertIn -or (-not $NoAlerts -and -not $Report -and -not $Json -and -not $en
 $alerts += @(Get-FindingsStaleRows $data $alertNow $NotNow)
 
 # FLAKY rows (#1951): a failed test that passed on a re-run of the same head. A fixture supplies flakyRuns,
-# flakyJobs, flakyLogs, flakyIssues and flakyParents and makes no call; a table sweep on this machine reads
+# flakyJobs, flakyLogs and flakyIssues and makes no call; a table sweep on this machine reads
 # them live (one listing, cached 10 minutes in .worktrees\pr-sweep-flaky.json). Skipped under 500 API calls left.
 $flaky = @()
 $flakyNotes = @()
