@@ -326,8 +326,49 @@ try {
     $badSince = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Since 'yesterday-ish' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
     Check ($LASTEXITCODE -eq 2 -and ($badSince -join ' ') -match "isn't a date") "an unreadable -Since stops with exit 2 instead of being dropped"
 
+    # #1525: -Report runs the same disk check as a table sweep, after the report. disk-watch.ps1 gets fakes for its dry run and
+    # for heavy.ps1, so no real sweep starts, and -DiskStateFile keeps its state out of the real .worktrees.
+    $dwDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-diskwatch-$PID"
+    New-Item -ItemType Directory -Force -Path $dwDir | Out-Null
+    $dwHeavyLog = Join-Path $dwDir 'heavy.log'
+    Set-Content -LiteralPath (Join-Path $dwDir 'disk-sweep.ps1') -Encoding utf8 -Value "param([switch] `$Apply)`n'  total                       12.3 GB'"
+    Set-Content -LiteralPath (Join-Path $dwDir 'heavy.ps1') -Encoding utf8 -Value "Add-Content -LiteralPath '$dwHeavyLog' -Value (`$args -join ' ')`nStart-Sleep -Seconds 8`nexit 0"
+    $env:DISK_WATCH_SWEEP = Join-Path $dwDir 'disk-sweep.ps1'
+    $env:DISK_WATCH_HEAVY = Join-Path $dwDir 'heavy.ps1'
+    $runReport = {
+        param([string[]] $More)
+        $o = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -Now '2026-11-29T15:40:00Z' @More
+        [pscustomobject]@{ Code = $LASTEXITCODE; Lines = @($o | ForEach-Object { "$_" }); Text = (@($o | ForEach-Object { "$_" }) -join "`n") }
+    }
+    Write-ReportFixture @(@{ number = 978; title = 'feat(core): remote images for trusted senders (#555 part A)'; createdAt = '2026-11-29T14:00:00Z'; mergedAt = '2026-11-29T15:10:00Z'; labels = @(@{ name = 'fleet' }) })
+    $r = & $runReport @('-DiskFreeGB', '45', '-DiskStateFile', (Join-Path $dwDir 's45.json'))
+    Check ($r.Code -eq 0 -and $r.Lines[0] -eq '**Mailcrane progress, 29 Nov, 15:40 UTC (hourly edition)**') "-Report -DiskFreeGB 45: the report still starts the output, exit 0 (exit $($r.Code)): $($r.Text)"
+    $iDisk = [array]::FindIndex([string[]]$r.Lines, [Predicate[string]]{ param($l) $l -match 'DISK LOW: 45\.0 GB free' })
+    $iBody = [array]::FindIndex([string[]]$r.Lines, [Predicate[string]]{ param($l) $l -match 'Changes merged' })
+    Check ($iDisk -ge 0 -and $iBody -ge 0 -and $iDisk -gt $iBody) "-Report -DiskFreeGB 45: a DISK LOW row after the report body (disk at $iDisk, body at $iBody): $($r.Text)"
+    $r = & $runReport @('-DiskFreeGB', '60', '-DiskStateFile', (Join-Path $dwDir 's60.json'))
+    Check ($r.Code -eq 0 -and $r.Text -notmatch 'DISK' -and $r.Text -notmatch 'disk watch skipped') "-Report -DiskFreeGB 60: no DISK row, nothing about skipping (exit $($r.Code)): $($r.Text)"
+    $r = & $runReport @('-NoDisk')
+    Check ($r.Code -eq 0 -and $r.Lines[-1] -eq 'disk watch skipped (-NoDisk)' -and $r.Lines[-2] -eq 'bus watch skipped (-NoBus)') "-Report -NoDisk: the last line says the disk watch was skipped (-NoDisk): $($r.Text)"
+    $r = & $runReport @()
+    $wantSkip = if ($env:GITHUB_ACTIONS) { 'CI' } else { '-Json' }   # the script names CI first
+    Check ($r.Code -eq 0 -and $r.Lines[-1] -eq "disk watch skipped ($wantSkip)") "-Report with a -Json fixture and no -DiskFreeGB: skipped ($wantSkip): $($r.Text)"
+    $r = & $runReport @('-DiskFreeGB', '25', '-DiskStateFile', (Join-Path $dwDir 's25.json'))
+    Check ($r.Text -match 'DISK LOW: 25\.0 GB free' -and $r.Text -match 'disk-sweep -Apply was started through heavy\.ps1') "-Report -DiskFreeGB 25: DISK LOW and the sweep start line: $($r.Text)"
+    for ($i = 0; $i -lt 40 -and -not (Test-Path -LiteralPath $dwHeavyLog); $i++) { Start-Sleep -Milliseconds 250 }
+    Check (Test-Path -LiteralPath $dwHeavyLog) '-Report -DiskFreeGB 25: the fake heavy.ps1 was started (it stays alive 8 s, so the sweep is still pending for the second run)'
+    $r = & $runReport @('-DiskFreeGB', '25', '-DiskStateFile', (Join-Path $dwDir 's25.json'))
+    Check ($r.Text -match 'DISK LOW' -and $r.Text -notmatch 'was started through heavy') "-Report, a second run within the hour: the state file stops a second sweep: $($r.Text)"
+    # The disk check runs on an hour with nothing new too (exit 3), and beside -ReportDir's files.
+    Write-ReportFixture @()
+    $r = & $runReport @('-DiskFreeGB', '45', '-DiskStateFile', (Join-Path $dwDir 's45b.json'))
+    Check ($r.Code -eq 3 -and $r.Text -match 'nothing new' -and $r.Text -match 'DISK LOW: 45\.0 GB free') "-Report with nothing new: exit 3 and the DISK LOW row still shown (exit $($r.Code)): $($r.Text)"
+    Write-ReportFixture @(@{ number = 978; title = 'feat(core): remote images for trusted senders (#555 part A)'; createdAt = '2026-11-29T14:00:00Z'; mergedAt = '2026-11-29T15:10:00Z'; labels = @(@{ name = 'fleet' }) })
+    $r = & $runReport @('-DiskFreeGB', '45', '-DiskStateFile', (Join-Path $dwDir 's45c.json'), '-ReportDir', (Join-Path $dwDir 'out'))
+    Check ($r.Code -eq 0 -and $r.Text -match 'owner report written' -and $r.Text -match 'DISK LOW: 45\.0 GB free') "-Report -ReportDir: the disk row is printed beside the file sizes (exit $($r.Code)): $($r.Text)"
 } finally {
-    Remove-Item Env:MERGE_FLEET_ACCOUNT, $repFixture -ErrorAction SilentlyContinue
+    Remove-Item Env:MERGE_FLEET_ACCOUNT, Env:DISK_WATCH_SWEEP, Env:DISK_WATCH_HEAVY, $repFixture -ErrorAction SilentlyContinue
+    if ($dwDir) { Start-Sleep -Seconds 1; Remove-Item -Recurse -Force -LiteralPath $dwDir -ErrorAction SilentlyContinue }
 }
 
 # #1015: the fleet board's items join the app board's, every page; no fleet board, nothing added.
