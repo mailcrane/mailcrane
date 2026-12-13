@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Dispatches record-goldens.yml for a branch and prints the new run's id (#2090, rule 127).
+Dispatches record-goldens.yml for a branch and prints the new run's id (#2090, rule 148).
 
 .DESCRIPTION
 `gh workflow run record-goldens.yml --ref <b> && sleep 5; gh run list ...` in one blocking call stalled dev1

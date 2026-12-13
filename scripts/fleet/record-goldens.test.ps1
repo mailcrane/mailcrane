@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Tests record-goldens.ps1 (#2090, rule 127): it dispatches the run, finds the new run's id, gives every gh call
+Tests record-goldens.ps1 (#2090, rule 148): it dispatches the run, finds the new run's id, gives every gh call
 a timeout and ends non-zero on a hang. A fake gh stands in; the old one-call chain is shown to hang.
 
 .EXAMPLE
